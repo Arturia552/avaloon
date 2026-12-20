@@ -63,4 +63,3 @@ CREATE INDEX timeline_verification ON timeline(requirement,id DESC)
 CREATE INDEX timeline_conflict_resolved ON timeline(requirement,id DESC)
     WHERE task IS NULL AND json_extract(event,'$.kind')='conflict_resolved';
 CREATE TABLE receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,owner TEXT NOT NULL) STRICT;
-CREATE TABLE retrospectives(kind TEXT NOT NULL,session_id TEXT NOT NULL,updated_at INTEGER NOT NULL,report TEXT NOT NULL,PRIMARY KEY(kind,session_id)) STRICT;

@@ -505,7 +505,7 @@ impl State {
             tx.pragma_update(None, "user_version", SCHEMA)?;
         }
         tx.execute_batch(
-            "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects;",
+            "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects; DROP TABLE IF EXISTS retrospectives;",
         )?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS timeline_session_attempt
@@ -1204,6 +1204,13 @@ mod tests {
                     |r| r.get(0),
                 )?;
                 assert!(!pr_exists);
+
+                let retro_exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retrospectives')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(!retro_exists);
 
                 let sess_state: String = db.query_row(
                     "SELECT state FROM sessions WHERE id='s-await'",

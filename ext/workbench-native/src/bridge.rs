@@ -581,8 +581,6 @@ pub enum Operation {
     CheckAttachments,
     /// Reads saved retrospective data for a repository.
     Retrospective,
-    /// Triggers retrospective analysis over completed sessions.
-    RetrospectiveAnalyze,
     /// Returns current remote gateway status, pairing state, and devices.
     RemoteStatus,
     /// Updates remote gateway configuration (relay URL, name, enabled flag).
@@ -618,7 +616,6 @@ impl Operation {
             Self::ImagePreview => "/attachments/preview",
             Self::CheckAttachments => "/attachments/check",
             Self::Retrospective => "/retrospective",
-            Self::RetrospectiveAnalyze => "/retrospective/analyze",
             Self::RemoteStatus => "/remote/status",
             Self::RemoteConfigure => "/remote/configure",
             Self::RemoteBackground => "/remote/background",

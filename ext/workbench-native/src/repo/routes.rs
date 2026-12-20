@@ -476,10 +476,6 @@ pub(crate) fn request_for(
                 }
                 db.execute("DELETE FROM sessions WHERE id=?", [&s])?;
                 db.execute("DELETE FROM receipts WHERE owner=?", [&s])?;
-                db.execute(
-                    "DELETE FROM retrospectives WHERE kind='repo' AND session_id=?",
-                    [&s],
-                )?;
                 Ok(threads)
             })?;
             drop(guard);

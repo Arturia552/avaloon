@@ -1,82 +1,17 @@
 use crate::{
-    process, prompts, repo,
-    state::{State, field, now, one, rows},
+    repo,
+    state::{State, field, one, rows},
 };
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, params};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use anyhow::{Result, ensure};
+use rusqlite::Connection;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
-    sync::Arc,
 };
 
 mod tokens;
-
-/// 瓶颈对会话耗时或成功率的影响等级（high / medium / low）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum BottleneckImpact {
-    High,
-    Medium,
-    Low,
-}
-
-/// 改进建议所属分类，限定为复盘视图约定的四个固定中文类别。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-enum SuggestionCategory {
-    #[serde(rename = "任务拆解与并行")]
-    TaskDecompositionAndParallelism,
-    #[serde(rename = "提示词与需求表述")]
-    PromptAndRequirements,
-    #[serde(rename = "命令与环境")]
-    CommandsAndEnvironment,
-    #[serde(rename = "Skill 沉淀")]
-    SkillCapture,
-}
-
-/// 单条会话执行瓶颈定位记录。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct AiBottleneck {
-    /// 简明瓶颈标题。
-    title: String,
-    /// 瓶颈影响程度（high / medium / low）。
-    impact: BottleneckImpact,
-    /// 引用会话统计数据中的具体任务名、命令或耗时数值作为证据。
-    evidence: String,
-    /// 瓶颈成因及对整体耗时的具体影响说明。
-    detail: String,
-}
-
-/// 单条可落地的复盘反哺改进建议。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct AiSuggestion {
-    /// 建议分类，限定为复盘视图约定的四个固定中文类别之一。
-    category: SuggestionCategory,
-    /// 简明改进建议标题。
-    title: String,
-    /// 可直接执行的具体改进行动方案。
-    action: String,
-}
-
-/// 单次多代理会话的 AI 结构化复盘诊断报告。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct AiRetroReport {
-    /// 1-2 句直指核心原因的复盘结论。
-    summary: String,
-    /// 最关键的 1-4 个耗时、失败或串行瓶颈列表。
-    bottlenecks: Vec<AiBottleneck>,
-    /// 2-5 条可直接落地的反哺改进建议列表。
-    suggestions: Vec<AiSuggestion>,
-    /// 可直接发给下一次 AI 会话的精炼改进指令（3-6 行）。
-    feedback_prompt: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -277,17 +212,7 @@ fn span_window(group: &[&Value], origin: i64) -> (i64, i64, i64) {
     (first_at, first_at + dur, dur)
 }
 
-fn load_saved_ai(db: &Connection, kind: &str, session_id: &str) -> Result<Value> {
-    Ok(rows(
-        db,
-        "SELECT updated_at AS updatedAt, report AS 'report:json' FROM retrospectives WHERE kind=? AND session_id=?",
-        params![kind, session_id],
-    )?
-    .pop()
-    .unwrap_or(Value::Null))
-}
-
-fn finalize_retro(db: &Connection, mut d: RetroDraft) -> Result<Value> {
+fn finalize_retro(mut d: RetroDraft) -> Value {
     d.spans.sort_by_key(|s| (s.start_ms, s.exec_start_ms));
     let observed = union_span_ms(d.spans.iter().map(|s| (s.start_ms, s.end_ms)).collect());
     let role_wall = |role| {
@@ -321,7 +246,6 @@ fn finalize_retro(db: &Connection, mut d: RetroDraft) -> Result<Value> {
     slow_commands.sort_by_key(|a| Reverse(a.duration_ms));
     slow_commands.truncate(12);
 
-    let ai = load_saved_ai(db, d.kind, &d.id)?;
     let mut payload = json!({
         "kind": d.kind,
         "id": d.id,
@@ -352,14 +276,13 @@ fn finalize_retro(db: &Connection, mut d: RetroDraft) -> Result<Value> {
         },
         "spans": d.spans,
         "slowCommands": slow_commands,
-        "failedCommands": failed_commands,
-        "ai": ai
+        "failedCommands": failed_commands
     });
     payload["metrics"]["tokens"] = d.tokens;
     if let Some(root) = d.root {
         payload["root"] = json!(root);
     }
-    Ok(payload)
+    payload
 }
 
 fn solve_critical_path(
@@ -868,39 +791,49 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     let worker_wall_ms = union_span_ms(worker_intervals);
     let active_wall_ms = union_span_ms(active_intervals);
     let wall_ms = (last_at - origin).max(0);
-    let conflict_count = usize::from(
-        session_error
-            .as_deref()
-            .is_some_and(|e| e.contains("冲突") || e.contains("合并失败")),
-    );
+    let structured_conflicts = timeline
+        .iter()
+        .filter(|row| {
+            matches!(
+                row["event"]["kind"].as_str(),
+                Some("integration_conflict" | "conflict_resolved")
+            )
+        })
+        .count();
+    let conflict_count = if structured_conflicts > 0 {
+        structured_conflicts
+    } else {
+        usize::from(
+            session_error
+                .as_deref()
+                .is_some_and(|e| e.contains("冲突") || e.contains("合并失败")),
+        )
+    };
 
-    finalize_retro(
-        db,
-        RetroDraft {
-            kind: "repo",
-            id: session_id.to_owned(),
-            root: Some(root),
-            title: goal,
-            state,
-            error: session_error,
-            wall_ms,
-            active_wall_ms,
-            lead_ms,
-            worker_sum_ms,
-            worker_wall_ms,
-            worker_run_count: run_count,
-            wait_ms: wait_ms_total,
-            build_ms,
-            task_count: enabled_tasks.len(),
-            succeeded_tasks,
-            failed_tasks,
-            retry_count: replaced_count + task_retries,
-            conflict_count,
-            tokens: tokens::collect(&timeline, &task_titles, &build_attempts, origin),
-            spans,
-            commands: cmd_map.into_values().collect(),
-        },
-    )
+    Ok(finalize_retro(RetroDraft {
+        kind: "repo",
+        id: session_id.to_owned(),
+        root: Some(root),
+        title: goal,
+        state,
+        error: session_error,
+        wall_ms,
+        active_wall_ms,
+        lead_ms,
+        worker_sum_ms,
+        worker_wall_ms,
+        worker_run_count: run_count,
+        wait_ms: wait_ms_total,
+        build_ms,
+        task_count: enabled_tasks.len(),
+        succeeded_tasks,
+        failed_tasks,
+        retry_count: replaced_count + task_retries,
+        conflict_count,
+        tokens: tokens::collect(&timeline, &task_titles, &build_attempts, origin),
+        spans,
+        commands: cmd_map.into_values().collect(),
+    }))
 }
 
 fn collect(st: &State, kind: &str, session_id: &str) -> Result<Value> {
@@ -908,68 +841,367 @@ fn collect(st: &State, kind: &str, session_id: &str) -> Result<Value> {
     st.read_snapshot(|db| collect_repo(db, session_id))
 }
 
-pub fn request(st: &Arc<State>, route: &str, b: &Value) -> Result<Value> {
+pub fn request(st: &State, route: &str, b: &Value) -> Result<Value> {
+    ensure!(route == "/retrospective", "未知复盘路由 {route}");
     let kind = field(b, "kind")?;
     let session_id = field(b, "id")?;
     ensure!(!session_id.trim().is_empty(), "缺少会话 ID");
+    collect(st, kind, session_id)
+}
 
-    if route == "/retrospective" {
-        return collect(st, kind, session_id);
-    }
-    if route == "/retrospective/analyze" {
-        ensure!(kind == "repo", "未知复盘类型 {kind}");
-        let job = st.register_job(session_id, "retrospective");
-        let cancel = job.cancellation();
-        let mut payload = collect(st, kind, session_id)?;
-        if let Some(obj) = payload.as_object_mut() {
-            obj.remove("ai");
-        }
-        // Keep the per-event timeline out of the analysis prompt.
-        let breakdown = payload["metrics"]["tokens"]["breakdown"].take();
-        let prompt = prompts::retrospective_prompt(&payload);
-        payload["metrics"]["tokens"]["breakdown"] = breakdown;
-        let work_dir = payload["root"]
-            .as_str()
-            .map(Path::new)
-            .filter(|p| p.exists());
-        let temp_dir = if work_dir.is_none() {
-            Some(tempfile::tempdir()?)
-        } else {
-            None
-        };
-        let dir = work_dir.unwrap_or_else(|| temp_dir.as_ref().expect("tempdir created").path());
-        let schema = repo::schema::<AiRetroReport>()?;
-        let session = crate::SessionRef::Repository(session_id);
-        let agents = st.read_snapshot(|db| session.read_agents(db))?;
-        let raw = st.agent.call(
-            agents.lead,
-            process::Invocation {
-                dir,
-                system_prompt: None,
-                prompt: &prompt,
-                schema: Some(&schema),
-                images: &[],
-            },
-            &cancel,
-            |_| {},
-        )?;
-        ensure!(!cancel.is_cancelled(), "已停止");
-        let parsed: AiRetroReport = serde_json::from_str(&raw).context("AI 复盘报告格式无效")?;
-        let report_val = serde_json::to_value(&parsed)?;
-        let report_json = serde_json::to_string(&report_val)?;
-        let updated_at = now();
-        let topic = field(&payload, "root")?.to_owned();
-        st.write(&topic, |db| {
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn seed_session(st: &State, session_id: &str, state: &str, error: Option<&str>) -> Result<()> {
+        st.write_silent(|db| {
+            db.execute("INSERT OR IGNORE INTO projects(root) VALUES('/repo')", [])?;
             db.execute(
-                "INSERT INTO retrospectives(kind,session_id,updated_at,report) VALUES(?,?,?,?)
-                 ON CONFLICT(kind,session_id) DO UPDATE SET updated_at=excluded.updated_at, report=excluded.report",
-                params![kind, session_id, updated_at, report_json],
+                "INSERT INTO sessions(id, root, goal, state, error, branch, base)
+                 VALUES(?, '/repo', '复盘测试目标', ?, ?, 'main', 'base-sha')",
+                params![session_id, state, error],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn push_event(
+        st: &State,
+        session_id: &str,
+        task: Option<&str>,
+        attempt: Option<&str>,
+        at: i64,
+        event: &Value,
+    ) -> Result<()> {
+        let raw = serde_json::to_string(event)?;
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO timeline(requirement, task, attempt, at, event)
+                 VALUES(?, ?, ?, ?, ?)",
+                params![session_id, task, attempt, at, raw],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn retrospective_returns_objective_metrics_without_ai_field() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        seed_session(&st, "s-full", "merged", None)?;
+
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t1', 's-full', 'backend', ?, 0, 'artifact_ready', 1, 1500)",
+                [json!({"title": "清理后端复盘", "dependsOn": []}).to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO task_runs(attempt, task, thread, untracked, inputs, provider, session_model)
+                 VALUES('a1', 't1', 'th-1', '[]', '[]', 'codex', 'gpt-5')",
+                [],
             )?;
             Ok(())
         })?;
-        drop(job);
-        payload["ai"] = json!({ "updatedAt": updated_at, "report": report_val });
-        return Ok(payload);
+
+        push_event(
+            &st,
+            "s-full",
+            None,
+            Some("lead-1"),
+            1000,
+            &json!({
+                "kind": "coordinator_call",
+                "input": 1000,
+                "cached": 400,
+                "output": 200,
+                "provider": "codex",
+                "model": "gpt-5"
+            }),
+        )?;
+        push_event(
+            &st,
+            "s-full",
+            None,
+            Some("lead-1"),
+            1500,
+            &json!({"kind": "coordinator_analysis"}),
+        )?;
+        push_event(
+            &st,
+            "s-full",
+            Some("t1"),
+            Some("a1"),
+            2000,
+            &json!({
+                "kind": "command",
+                "op": "cmd-1",
+                "command": "cargo check",
+                "duration": 800,
+                "outcome": "success",
+                "exit": 0
+            }),
+        )?;
+        push_event(
+            &st,
+            "s-full",
+            Some("t1"),
+            Some("a1"),
+            2900,
+            &json!({
+                "kind": "command",
+                "op": "cmd-2",
+                "command": "cargo clippy",
+                "duration": 300,
+                "outcome": "failed",
+                "exit": 1,
+                "error": "lint error"
+            }),
+        )?;
+        push_event(
+            &st,
+            "s-full",
+            Some("t1"),
+            Some("a1"),
+            3200,
+            &json!({
+                "kind": "usage",
+                "input": 2000,
+                "cached": 600,
+                "output": 300
+            }),
+        )?;
+        push_event(
+            &st,
+            "s-full",
+            None,
+            Some("build:1"),
+            3200,
+            &json!({"kind": "stage", "text": "合成候选"}),
+        )?;
+        push_event(
+            &st,
+            "s-full",
+            None,
+            Some("build:1"),
+            3800,
+            &json!({
+                "kind": "verification_phase",
+                "op": "vp-1",
+                "text": "Rust 检查",
+                "command": "cargo check --tests",
+                "duration": 600,
+                "status": "passed"
+            }),
+        )?;
+
+        let payload = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-full"}),
+        )?;
+        assert!(
+            payload.get("ai").is_none(),
+            "payload must not contain ai field"
+        );
+        assert_eq!(payload["kind"], "repo");
+        assert_eq!(payload["id"], "s-full");
+        assert_eq!(payload["root"], "/repo");
+        assert_eq!(payload["title"], "复盘测试目标");
+        assert_eq!(payload["state"], "merged");
+        assert!(payload["error"].is_null());
+
+        let metrics = &payload["metrics"];
+        assert_eq!(metrics["wallMs"], 2800);
+        assert_eq!(metrics["activeWallMs"], 2300);
+        assert_eq!(metrics["leadWallMs"], 500);
+        assert_eq!(metrics["buildWallMs"], 600);
+        assert_eq!(metrics["waitOnlyWallMs"], 500);
+        assert_eq!(metrics["unobservedMs"], 0);
+        assert_eq!(metrics["leadMs"], 500);
+        assert_eq!(metrics["workerSumMs"], 1200);
+        assert_eq!(metrics["workerWallMs"], 1200);
+        assert_eq!(metrics["waitMs"], 500);
+        assert_eq!(metrics["buildMs"], 600);
+        assert_eq!(metrics["speedup"], 1.0);
+        assert_eq!(metrics["taskCount"], 1);
+        assert_eq!(metrics["succeededTasks"], 1);
+        assert_eq!(metrics["failedTasks"], 0);
+        assert_eq!(metrics["retryCount"], 0);
+        assert_eq!(metrics["commandCount"], 3);
+        assert_eq!(metrics["failedCommandCount"], 1);
+        assert_eq!(metrics["declinedCommandCount"], 0);
+        assert_eq!(metrics["conflictCount"], 0);
+        assert_eq!(metrics["tokens"]["recorded"], true);
+        assert_eq!(metrics["tokens"]["input"], 3000);
+        assert_eq!(metrics["tokens"]["cached"], 1000);
+        assert_eq!(metrics["tokens"]["output"], 500);
+        assert!(metrics["tokens"]["breakdown"]["summary"].is_object());
+
+        let spans = payload["spans"].as_array().expect("spans array");
+        assert_eq!(spans.len(), 3);
+        let slow = payload["slowCommands"]
+            .as_array()
+            .expect("slowCommands array");
+        assert_eq!(slow.len(), 3);
+        assert_eq!(slow[0]["command"], "cargo check");
+        assert_eq!(slow[1]["command"], "cargo check --tests");
+        assert_eq!(slow[2]["command"], "cargo clippy");
+        let failed = payload["failedCommands"]
+            .as_array()
+            .expect("failedCommands array");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["command"], "cargo clippy");
+        Ok(())
     }
-    anyhow::bail!("未知复盘路由 {route}")
+
+    #[test]
+    fn conflict_count_prefers_structured_events_and_falls_back_to_error_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+
+        // Auto-resolved conflict with no session error.
+        seed_session(&st, "s-resolved", "merged", None)?;
+        push_event(
+            &st,
+            "s-resolved",
+            None,
+            Some("build:1"),
+            1000,
+            &json!({"kind": "conflict_resolved", "paths": ["src/a.rs"]}),
+        )?;
+        let res = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-resolved"}),
+        )?;
+        assert_eq!(res["metrics"]["conflictCount"], 1);
+
+        // Integration conflict structured event takes precedence over error text (no double count).
+        seed_session(
+            &st,
+            "s-integration",
+            "integration_conflict",
+            Some("合并冲突"),
+        )?;
+        push_event(
+            &st,
+            "s-integration",
+            None,
+            Some("build:1"),
+            1000,
+            &json!({"kind": "integration_conflict", "paths": ["src/b.rs"]}),
+        )?;
+        let res = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-integration"}),
+        )?;
+        assert_eq!(res["metrics"]["conflictCount"], 1);
+
+        // Multiple structured conflict events accumulate.
+        seed_session(&st, "s-multi", "merged", None)?;
+        push_event(
+            &st,
+            "s-multi",
+            None,
+            Some("build:1"),
+            1000,
+            &json!({"kind": "integration_conflict", "paths": ["src/a.rs"]}),
+        )?;
+        push_event(
+            &st,
+            "s-multi",
+            None,
+            Some("build:2"),
+            2000,
+            &json!({"kind": "conflict_resolved", "paths": ["src/a.rs"]}),
+        )?;
+        let res = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-multi"}),
+        )?;
+        assert_eq!(res["metrics"]["conflictCount"], 2);
+
+        // Text fallback when structured conflict count is zero.
+        seed_session(
+            &st,
+            "s-fallback-conflict",
+            "failed",
+            Some("自动合并发生冲突"),
+        )?;
+        let res = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-fallback-conflict"}),
+        )?;
+        assert_eq!(res["metrics"]["conflictCount"], 1);
+
+        seed_session(&st, "s-fallback-merge", "failed", Some("候选合并失败"))?;
+        let res = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-fallback-merge"}),
+        )?;
+        assert_eq!(res["metrics"]["conflictCount"], 1);
+
+        // No conflict when neither structured events nor conflict error text exist.
+        seed_session(&st, "s-clean", "merged", None)?;
+        push_event(
+            &st,
+            "s-clean",
+            None,
+            Some("build:1"),
+            1000,
+            &json!({"kind": "stage", "text": "候选合成完成"}),
+        )?;
+        let res = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-clean"}),
+        )?;
+        assert_eq!(res["metrics"]["conflictCount"], 0);
+
+        seed_session(&st, "s-other-err", "failed", Some("候选验证失败"))?;
+        let res = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-other-err"}),
+        )?;
+        assert_eq!(res["metrics"]["conflictCount"], 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn retrospective_analyze_route_returns_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        seed_session(&st, "s-analyze", "merged", None)?;
+
+        let err = request(
+            &st,
+            "/retrospective/analyze",
+            &json!({"kind": "repo", "id": "s-analyze"}),
+        )
+        .expect_err("/retrospective/analyze should be rejected");
+        assert!(
+            err.to_string().contains("未知复盘路由"),
+            "unexpected error: {err}"
+        );
+
+        let dispatched = crate::bridge::dispatch(
+            &st,
+            "/retrospective/analyze",
+            &json!({"kind": "repo", "id": "s-analyze"}),
+            None,
+        );
+        assert!(
+            dispatched.is_err(),
+            "bridge dispatch should reject /retrospective/analyze"
+        );
+        Ok(())
+    }
 }

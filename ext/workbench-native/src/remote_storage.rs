@@ -535,7 +535,7 @@ pub fn request_response_with_conn(
                     "此跨机内部接口仅限自有对等电脑"
                 );
             }
-            "/retrospective" | "/retrospective/analyze" => {
+            "/retrospective" => {
                 match field(&body, "kind")? {
                     "repo" => {
                         let sid = field(&body, "id")?;

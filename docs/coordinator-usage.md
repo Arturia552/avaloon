@@ -28,7 +28,7 @@ Codex 按线程累计值做差，重复 turn 不再入账。恢复缺基线或�
 
 ## 会话复盘接口
 
-`/retrospective` 和 `/retrospective/analyze` 的 `metrics.tokens` 保留 `recorded`、`input`、`cached`、`output`、`cacheHitRate`。旧数值字段累加各自已知的值，缺报时可能只是部分用量。命中率只取输入和缓存均有效的记录，用缓存合计除以输入合计，无有效分母时旧字段返回 0。
+`/retrospective` 的 `metrics.tokens` 保留 `recorded`、`input`、`cached`、`output`、`cacheHitRate`。旧数值字段累加各自已知的值，缺报时可能只是部分用量。命中率只取输入和缓存均有效的记录，用缓存合计除以输入合计，无有效分母时旧字段返回 0。
 
 前端可选读 `metrics.tokens.breakdown`。各视图使用同一批记录，不能跨视图相加。
 

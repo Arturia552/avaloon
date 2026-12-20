@@ -1314,22 +1314,6 @@ pub(crate) fn candidate_simplify_prompt(input: &CandidateSimplifyPrompt<'_>) -> 
     out
 }
 
-/// Builds the read-only engineering efficiency retrospective prompt.
-#[must_use]
-pub(crate) fn retrospective_prompt(payload: &Value) -> String {
-    format!(
-        "你是工程效能复盘分析师（只读，禁止修改任何文件或运行耗时构建命令）。请基于以下单次多代理会话的量化执行数据，用简明中文输出结构化复盘诊断：\n\
-         wallMs 是整段墙钟时间。阶段占比以 activeWallMs 为分母，各角色可重叠。waitOnlyWallMs 是仅观测到等待的时间。unobservedMs 是没有执行或等待记录的空档，原因未知。区分用户显式暂停、排队和未观测间隔。\n\
-         解释重复验证时优先引用 decisions 中的实际原因。说明首个失败用例、末状态或失败阶段时使用 failure 中的观测值，字段为空表示未记录。\n\
-         命令结果以 outcome 为准，仅 failed 计入失败。no_match 表示无匹配，cancelled 表示取消，declined 表示拒绝。失败和拒绝总数分别取 failedCommandCount 和 declinedCommandCount，命令列表仅展示部分记录。\n\
-         1. summary：1-2 句直指核心原因（为什么慢、为什么快、或为什么失败）。\n\
-         2. bottlenecks：列出最关键的 1-4 个耗时/失败/串行瓶颈，impact 填 high/medium/low，evidence 必须引用下方数据中的具体任务名、命令或耗时数值。\n\
-         3. suggestions：给出 2-5 条可直接落地的反哺建议，category 仅从「任务拆解与并行」「提示词与需求表述」「命令与环境」「Skill 沉淀」中选取。\n\
-         4. feedbackPrompt：写一段可直接发给下一次 AI 会话的精炼改进指令（3-6 行，列出要优化的具体项）。\n\
-         会话统计数据：\n{payload}"
-    )
-}
-
 /// Builds the ACP structured-output schema instruction block.
 #[must_use]
 pub(crate) fn acp_schema_instruction(schema: &str) -> String {
