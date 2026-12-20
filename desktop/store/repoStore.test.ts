@@ -8,6 +8,7 @@ import {createPeerStore,createScopedPeerRequest} from './peerStore';
 import {messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
 import {
   applyRepoSnapshotResponse,canReviewCandidate,createRepoStore,getMessageAttachments,isControlAction,
+  shouldDemoteCandidateDelivery,
   type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement
 } from './repoStore';
 
@@ -683,5 +684,60 @@ test('sendCoordinator review and stop-review forward expected payloads and respe
     expect(coordinatorBodies.length).toBe(2);
   }finally{
     alive.set(false);
+  }
+});
+
+test('shouldDemoteCandidateDelivery demotes delivery button while review runs or inspector has unsubmitted findings',()=>{
+  const baseReq:Requirement={
+    id:'r1',rev:3,goal:'主按钮降级测试',state:'artifact_ready',executionState:'artifact_ready',
+    plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:'cand-1',dir:'/repo/demote',
+    candidateReview:null
+  };
+  const finding={id:'f1',title:'修复边界',body:'处理空值',path:'a.ts',startLine:1,endLine:2};
+  const makeReview=(
+    overrides:Partial<NonNullable<Requirement['candidateReview']>>
+  ):NonNullable<Requirement['candidateReview']>=>({
+    version:'rv-1',rev:3,base:'aaa',candidate:'cand-1',status:'succeeded',
+    error:null,summary:null,findings:[],...overrides
+  });
+
+  // No requirement or no review
+  expect(shouldDemoteCandidateDelivery(undefined,false)).toBe(false);
+  expect(shouldDemoteCandidateDelivery(undefined,true)).toBe(false);
+  expect(shouldDemoteCandidateDelivery(baseReq,false)).toBe(false);
+  expect(shouldDemoteCandidateDelivery(baseReq,true)).toBe(false);
+
+  // Review running: demote in both conversation card and inspector
+  const runningReq:Requirement={...baseReq,candidateReview:makeReview({status:'running'})};
+  expect(shouldDemoteCandidateDelivery(runningReq,false)).toBe(true);
+  expect(shouldDemoteCandidateDelivery(runningReq,true)).toBe(true);
+
+  // Unsubmitted findings: keep primary on conversation card, demote inside inspector
+  const findingsReq:Requirement={...baseReq,candidateReview:makeReview({status:'succeeded',findings:[finding],submission:null})};
+  expect(shouldDemoteCandidateDelivery(findingsReq,false)).toBe(false);
+  expect(shouldDemoteCandidateDelivery(findingsReq,true)).toBe(true);
+
+  // Clean pass: do not demote
+  const cleanPassReq:Requirement={...baseReq,candidateReview:makeReview({status:'succeeded',findings:[],submission:null})};
+  expect(shouldDemoteCandidateDelivery(cleanPassReq,false)).toBe(false);
+  expect(shouldDemoteCandidateDelivery(cleanPassReq,true)).toBe(false);
+
+  // Failed review: do not demote
+  const failedReq:Requirement={...baseReq,candidateReview:makeReview({status:'failed',error:'审查超时'})};
+  expect(shouldDemoteCandidateDelivery(failedReq,false)).toBe(false);
+  expect(shouldDemoteCandidateDelivery(failedReq,true)).toBe(false);
+
+  // Submitted / pending / failed submission: do not demote
+  for(const status of ['submitted','pending','failed'] as const){
+    const submittedReq:Requirement={
+      ...baseReq,
+      candidateReview:makeReview({
+        status:'succeeded',
+        findings:[finding],
+        submission:{sourceMessage:1,findingIds:['f1'],status}
+      })
+    };
+    expect(shouldDemoteCandidateDelivery(submittedReq,false)).toBe(false);
+    expect(shouldDemoteCandidateDelivery(submittedReq,true)).toBe(false);
   }
 });

@@ -1,6 +1,6 @@
 import {computed,View} from 'nsh';
 import {Action,IconButton,hapticImpact,layoutSpace,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
-import {canResumeCandidate,canReviewCandidate,canSimplifyCandidate,isControlAction,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
+import {canResumeCandidate,canReviewCandidate,canSimplifyCandidate,isControlAction,shouldDemoteCandidateDelivery,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
 
 const waits={
   resume:'正在继续执行',pause:'正在暂停',stop:'正在停止',start:'正在启动开发',
@@ -86,7 +86,7 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
 
 type CandidateAction='resume'|'verify'|'merge'|'apply'|'simplify'|'review';
 type CandidateButton={action:CandidateAction;label:string;disabled:boolean};
-type CandidateLayout={lead:CandidateAction|null;leadItem:CandidateButton|null;secondary:CandidateButton[];items:CandidateButton[]};
+type CandidateLayout={lead:CandidateAction|null;leadItem:CandidateButton|null;secondary:CandidateButton[];items:CandidateButton[];demoteLead?:boolean};
 
 export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null;touch:boolean;conversationCard?:boolean}){
   const req=p.repo.selectedRequirement;
@@ -160,8 +160,9 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
     items.sort((a,b)=>rank(a)-rank(b));
     const leadItem=lead?items.find(item=>item.action===lead)??null:null;
     const secondary=leadItem?items.filter(item=>item.action!==lead):items;
-    return {lead,leadItem,secondary,items};
+    return {lead,leadItem,secondary,items,demoteLead:shouldDemoteCandidateDelivery(current,!p.conversationCard)};
   });
+  const demoteLead=()=>!!layout().demoteLead;
   const leadItems=computed(()=>{
     const item=layout().leadItem;
     return item?[item]:[];
@@ -181,7 +182,7 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
           const isLead=()=>item().action===layout().lead;
           return <CoordinatorAction repo={p.repo} action={item().action} label={item().label}
             disabled={!!running() || item().disabled} running={item().action===running()}
-            variant={isLead()?'primary':'secondary'} size="md" touch={false}/>;
+            variant={isLead() && !demoteLead()?'primary':'secondary'} size="md" touch={false}/>;
         }}</Each>
       </View>
     }>
@@ -189,7 +190,7 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
         <Each of={leadItems()} key={item=>item.action}>{item=>
           <CoordinatorAction repo={p.repo} action={item().action} label={item().label}
             disabled={!!running() || item().disabled} running={item().action===running()}
-            variant="primary" size="lg" centered touch fullWidth/>
+            variant={demoteLead()?'secondary':'primary'} size={demoteLead()?'md':'lg'} centered touch fullWidth/>
         }</Each>
         <Each of={secondaryRows()} key={row=>row.map(item=>item.action).join(',')}>{row=>
           <View class="flex-row items-center gap-2" style={{minWidth:0,width:'100%'}}>

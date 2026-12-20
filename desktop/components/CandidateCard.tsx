@@ -72,6 +72,8 @@ type ConversationNotice={
   pulse?:boolean;
   text:string;
   inspectorLabel?:string;
+  inspectorVariant?:'tonal'|'chip';
+  stopReview?:boolean;
 };
 
 export function CandidateCard(p:CandidateCardProps){
@@ -149,16 +151,16 @@ export function CandidateCard(p:CandidateCardProps){
     const rev=review();
     if(rev?.status==='running'){
       const dur=reviewStartedAt()>0?formatDuration(Math.max(0,p.now()-reviewStartedAt()),true):'';
-      return {tone:'primary',pulse:true,text:candidateReviewLabel(rev)+(dur?' · '+dur:''),inspectorLabel:'在检查器查看'};
+      return {tone:'primary',pulse:true,text:candidateReviewLabel(rev)+(dur?' · '+dur:''),stopReview:true};
     }
     if(rev?.status==='succeeded' && rev.findings.length>0 && !rev.submission){
-      return {tone:'muted',text:`AI 审查给出 ${rev.findings.length} 项建议`,inspectorLabel:'在检查器查看'};
+      return {tone:'muted',text:`AI 审查给出 ${rev.findings.length} 项建议`,inspectorLabel:'查看建议',inspectorVariant:'tonal'};
     }
     if(rev?.status==='failed'){
-      return {tone:'muted',text:rev.error?.trim() || '候选审查失败',inspectorLabel:'在检查器查看'};
+      return {tone:'muted',text:rev.error?.trim() || '候选审查失败',inspectorLabel:'在检查器查看',inspectorVariant:'chip'};
     }
     if(rev?.status==='succeeded' && rev.findings.length===0 && !rev.submission){
-      return {tone:'success',text:candidateReviewLabel(rev),inspectorLabel:'在检查器查看'};
+      return {tone:'success',text:candidateReviewLabel(rev)};
     }
     return null;
   });
@@ -302,12 +304,12 @@ export function CandidateCard(p:CandidateCardProps){
             </If>
           </View>
 
-          <If when={(!p.compact && hasCandidate()) || (skipAnyVerification() && !hasConflict())}>
+          <If when={(!p.compact && hasCandidate()) || (!inConversation() && skipAnyVerification() && !hasConflict())}>
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <If when={!p.compact && hasCandidate()}>
                 <BranchShaPill branch={req()?.branch} sha={req()?.candidate}/>
               </If>
-              <If when={skipAnyVerification() && !hasConflict()}>
+              <If when={!inConversation() && skipAnyVerification() && !hasConflict()}>
                 <SkipVerificationBadge module={skipModuleVerification()} full={skipFullVerification()}/>
               </If>
             </View>
@@ -441,12 +443,19 @@ export function CandidateCard(p:CandidateCardProps){
                       {notice().text}
                     </Text>
                   </View>
-                  <If when={notice().inspectorLabel}>{label=>
+                  <If when={notice().stopReview} else={
+                    <If when={notice().inspectorLabel}>{label=>
+                      <View style={{flexShrink:0}}>
+                        <Action variant={notice().inspectorVariant??(notice().tone==='muted'?'chip':'tonal')} size="sm" compact centered touch={p.compact}
+                          label={label()} onPress={openTasksInspector}/>
+                      </View>
+                    }</If>
+                  }>
                     <View style={{flexShrink:0}}>
-                      <Action variant={notice().tone==='muted'?'chip':'tonal'} size="sm" compact centered touch={p.compact}
-                        label={label()} onPress={openTasksInspector}/>
+                      <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={p.compact}
+                        disabled={r.sessionReadOnly()} label="停止"/>
                     </View>
-                  }</If>
+                  </If>
                 </View>
               }</If>
 
@@ -497,12 +506,12 @@ export function CandidateCard(p:CandidateCardProps){
             </Text>
           </If>
 
-          <If when={(!p.compact && hasCandidate()) || skipAnyVerification()}>
+          <If when={(!p.compact && hasCandidate()) || (!inConversation() && skipAnyVerification())}>
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <If when={!p.compact && hasCandidate()}>
                 <BranchShaPill branch={req()?.branch} sha={req()?.candidate}/>
               </If>
-              <If when={skipAnyVerification()}>
+              <If when={!inConversation() && skipAnyVerification()}>
                 <SkipVerificationBadge module={skipModuleVerification()} full={skipFullVerification()}/>
               </If>
             </View>

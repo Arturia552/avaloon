@@ -13,7 +13,7 @@ function findingLocation(item:{path:string;startLine:number;endLine:number}):str
   return item.path+':'+item.startLine+(item.endLine>item.startLine?'-'+item.endLine:'');
 }
 
-function CandidateReviewHeading(p:{review:CandidateReviewRecord;now:()=>number;canMerge:boolean}){
+function CandidateReviewHeading(p:{repo:RepoStore;review:CandidateReviewRecord;now:()=>number;canMerge:boolean;compact:boolean;canReview:boolean}){
   const tone=():SemanticTone=>p.review.status==='failed'?'danger':p.review.findings.length?'primary':'success';
   const duration=()=>p.review.startedAt
     ? formatDuration(Math.max(0,(p.review.finishedAt??p.now())-p.review.startedAt),false)
@@ -24,8 +24,15 @@ function CandidateReviewHeading(p:{review:CandidateReviewRecord;now:()=>number;c
         <View style={{flexShrink:0}}><StatusDot tone={tone()}/></View>
         <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>{candidateReviewLabel(p.review)}</Text>
       </View>
-      <If when={!!duration()}>
-        <Text class={captionClass} style={{...tabular,flexShrink:0}}>{'用时 '+duration()}</Text>
+      <If when={!!duration() || p.canReview}>
+        <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+          <If when={!!duration()}>
+            <Text class={captionClass} style={{...tabular,flexShrink:0}}>{'用时 '+duration()}</Text>
+          </If>
+          <If when={p.canReview}>
+            <CoordinatorAction repo={p.repo} action="review" variant="chip" size="sm" compact centered touch={p.compact} label="重审"/>
+          </If>
+        </View>
       </If>
     </View>
     <If when={p.review.status==='failed' && p.canMerge}>
@@ -139,13 +146,17 @@ function CandidateReview(p:ReviewCardProps & {
         <View testID="unified-candidate-review"
           class={`gap-2 ${isMobileCard()?'':`rounded-[10px]${desktopNeutralInset()?' bg-sidebar/55 border border-border/70':''} `}${layoutSpace.cardPadDesktop}`}
           style={{minWidth:0,...reviewInsetStyle()}}>
-          <CandidateReviewHeading review={p.review} now={p.now} canMerge={p.canMerge}/>
+          <CandidateReviewHeading repo={r} review={p.review} now={p.now} canMerge={p.canMerge} compact={p.compact} canReview={canReview()}/>
           <If when={detail()}>
             {message=><Text class={captionClass} style={{userSelect:'text'}}>{message()}</Text>}
           </If>
 
           <If when={submittedTotal()>0}>
             <Text accessibilityLiveRegion="polite" class={captionClass}>{'已向协调员提交 '+submittedTotal()+' 个问题'}</Text>
+          </If>
+          <If when={submission()?.status==='failed'}>
+            <Action size="sm" variant="secondary" touch={p.compact} label="重新提交" disabled={unavailable()}
+              busy={r.actionBusy('submit-findings')} busyLabel="正在重新提交" onPress={()=>void submit()}/>
           </If>
           <If when={showIssues()}>
             <View class="gap-1">
@@ -169,36 +180,18 @@ function CandidateReview(p:ReviewCardProps & {
               }}</Each>
             </View>
           </If>
-          <If when={showSubmit()} else={
-            <If when={submission()?.status==='failed' || canReview()}>
-              <View class={cardActionRow} style={{minWidth:0}}>
-                <If when={submission()?.status==='failed'}>
-                  <Action size="sm" variant="secondary" touch={p.compact} label="重新提交" disabled={unavailable()}
-                    busy={r.actionBusy('submit-findings')} busyLabel="正在重新提交" onPress={()=>void submit()}/>
-                </If>
-                <If when={canReview()}>
-                  <CoordinatorAction repo={r} action="review" variant="secondary" size="sm" centered touch={p.compact} label="重新审查"/>
-                </If>
-              </View>
-            </If>
-          }>
+          <If when={showSubmit()}>
             <If when={p.compact} else={
               <View class={cardActionRow} style={{minWidth:0}}>
                 <Action size="md" shape="card" variant="primary" centered touch={false} label={'提交所选问题 ('+totalSelected()+')'}
                   hint="提交给协调员"
                   disabled={unavailable() || totalSelected()===0} busy={r.actionBusy('submit-findings')} busyLabel="正在提交问题" onPress={()=>void submit()}/>
-                <If when={canReview()}>
-                  <CoordinatorAction repo={r} action="review" variant="secondary" size="md" centered touch={false} label="重新审查"/>
-                </If>
               </View>
             }>
               <View class="gap-2 pt-1" style={{minWidth:0,width:'100%'}}>
                 <Action size="lg" shape="card" variant="primary" centered touch fullWidth label={'提交所选问题 ('+totalSelected()+')'}
                   hint="提交给协调员"
                   disabled={unavailable() || totalSelected()===0} busy={r.actionBusy('submit-findings')} busyLabel="正在提交问题" onPress={()=>void submit()}/>
-                <If when={canReview()}>
-                  <CoordinatorAction repo={r} action="review" variant="secondary" size="md" centered touch fullWidth label="重新审查"/>
-                </If>
               </View>
             </If>
           </If>
@@ -219,7 +212,7 @@ function CandidateReview(p:ReviewCardProps & {
                 <Text class={captionClass} style={{...tabular,flexShrink:0}}>{cleanDuration(p.review)}</Text>
               </If>
               <If when={canReview()}>
-                <CoordinatorAction repo={r} action="review" variant="chip" size="sm" compact centered touch={p.compact} label="重新审查"/>
+                <CoordinatorAction repo={r} action="review" variant="chip" size="sm" compact centered touch={p.compact} label="重审"/>
               </If>
             </View>
           </If>
@@ -240,7 +233,7 @@ function CandidateReview(p:ReviewCardProps & {
             <Text class={captionClass} style={{...tabular,flexShrink:0}}>{cleanDuration(p.review)}</Text>
           </If>
           <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={p.compact}
-            disabled={r.sessionReadOnly()} label="停止审查"/>
+            disabled={r.sessionReadOnly()} label="停止"/>
         </View>
       </View>
     </If>

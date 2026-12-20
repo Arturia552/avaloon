@@ -312,6 +312,13 @@ export function canReviewCandidate(req:Requirement|undefined){
     && req.candidateReview?.submission?.status!=='pending';
 }
 
+export function shouldDemoteCandidateDelivery(req:Requirement|undefined,inInspector:boolean):boolean{
+  const review=req?.candidateReview;
+  if(!review)return false;
+  if(review.status==='running')return true;
+  return inInspector && review.status==='succeeded' && review.findings.length>0 && !review.submission;
+}
+
 export function candidateReviewLabel(review:NonNullable<Requirement['candidateReview']>){
   if(review.status==='running')return '候选审查中';
   if(review.status==='failed')return '候选审查失败';
