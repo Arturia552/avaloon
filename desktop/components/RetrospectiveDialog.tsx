@@ -1,14 +1,11 @@
-import {batch,cleanup,Clipboard,computed,effect,linkedSignal,reduceMotion,resource,signal,Text,View,type ViewStyle} from 'nsh';
-import {
-  Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,
-  Table,TableBody,TableCell,TableHead,TableHeader,TableRow
-} from 'nsh/base';
+import {Clipboard,computed,linkedSignal,reduceMotion,resource,signal,Text,View,type ViewStyle} from 'nsh';
+import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type ColorScale,type PlotMotion} from 'nsh/base/plot';
 import {formatAccessError,type RequestFn} from '../../shared/request';
 import {TokenAnalysis,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenRole} from './TokenAnalysis';
 import {
-  Action,AppDialog,AppProgress,AppScroll,AppSheet,AppTab,AppTabs,Glyph,IconButton,StatusDot,StatusHint,Toolbar,
-  captionClass,chatType,codeFont,color,dialogStyles,easeOutCurve,elevatedShadow,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,withAlpha,type SemanticTone
+  Action,AppDialog,AppProgress,AppScroll,AppSheet,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
+  captionClass,chatType,codeFont,color,dialogStyles,elevatedShadow,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,withAlpha,type SemanticTone
 } from '../../shared/ui';
 
 export type RetroTarget={kind:'repo';id:string;root:string};
@@ -41,13 +38,6 @@ export type RetroCommandStat={
   exit?:number|null;
   rawExitCode?:number|null;
   error?:string|null;
-};
-
-export type AiRetroReport={
-  summary:string;
-  bottlenecks:{title:string;impact:string;evidence:string;detail:string}[];
-  suggestions:{category:string;title:string;action:string}[];
-  feedbackPrompt:string;
 };
 
 export type RetroData={
@@ -83,20 +73,7 @@ export type RetroData={
   spans:RetroSpan[];
   slowCommands:RetroCommandStat[];
   failedCommands:RetroCommandStat[];
-  ai:{updatedAt:number;report:AiRetroReport}|null;
 };
-
-function impactTone(impact:string):SemanticTone{
-  if(impact==='high')return 'danger';
-  if(impact==='medium')return 'warning';
-  return 'muted';
-}
-
-function impactLabel(impact:string){
-  if(impact==='high')return '高影响';
-  if(impact==='medium')return '中影响';
-  return '低影响';
-}
 
 function sharePercent(part:number,total:number){
   if(total<=0 || part<=0)return 0;
@@ -168,38 +145,7 @@ export function buildRetroMarkdown(d:RetroData):string{
       lines.push(`- [${formatDuration(c.durationMs)}] (${c.owner}) \`${c.command}\` ${commandStatus(c).label}`);
     }
   }
-  if(d.ai?.report){
-    const r=d.ai.report;
-    lines.push('','## AI 深度诊断',r.summary);
-    if(r.bottlenecks.length){
-      lines.push('','### 主要瓶颈');
-      for(const b of r.bottlenecks){
-        lines.push(`- [${impactLabel(b.impact)}] **${b.title}**：${b.detail}（证据：${b.evidence}）`);
-      }
-    }
-    if(r.suggestions.length){
-      lines.push('','### 改进建议');
-      for(const s of r.suggestions){
-        lines.push(`- [${s.category}] **${s.title}**：${s.action}`);
-      }
-    }
-  }
   return lines.join('\n');
-}
-
-export function buildFeedbackPrompt(d:RetroData):string{
-  if(d.ai?.report?.feedbackPrompt?.trim())return d.ai.report.feedbackPrompt.trim();
-  const m=d.metrics;
-  const critical=d.spans.filter(s=>s.critical).map(s=>`${s.label} (${formatDuration(s.durationMs)})`).join(' -> ');
-  const topSlow=d.slowCommands.slice(0,3).map(c=>`${c.command} (${formatDuration(c.durationMs)}，${commandStatus(c).label})`).join('，');
-  const parts=[
-    `基于上次会话「${d.title}」的复盘数据（总耗时 ${formatDuration(m.wallMs)}，并行提速 ${m.speedup.toFixed(2)}x，${commandSummary(m)}，重试 ${m.retryCount} 次），请帮我优化以下效能瓶颈。`
-  ];
-  if(critical)parts.push(`- 关键路径：${critical}`);
-  if(topSlow)parts.push(`- 慢命令热点：${topSlow}`);
-  if(d.error)parts.push(`- 异常记录：${d.error}`);
-  parts.push('请结合当前仓库代码或工作流配置，给出可直接落地的提速与防错改动方案。');
-  return parts.join('\n');
 }
 
 const cardClass=(compact:boolean,extra='')=>compact
@@ -639,133 +585,15 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
   </View>;
 }
 
-function AiTab(p:{
-  data:()=>RetroData;
-  compact:()=>boolean;
-  analyzing:()=>boolean;
-  analyzeError:()=>string;
-  openBottlenecks:()=>string[];
-  onBottlenecksChange:(value:string[])=>void;
-  onAnalyze:()=>void;
-  onFeedback:()=>void;
-}){
-  return <View class={p.compact()?layoutSpace.sectionGapMobile:layoutSpace.sectionGapDesktop}>
-    <If when={!!p.analyzeError()}>
-      <View class={p.compact()?layoutSpace.cardPadMobile:`${layoutSpace.cardPadDesktop} rounded-[10px] bg-destructive/10`}
-        style={p.compact()?mobileMinimalCardSurface({tone:'danger'}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
-        <Text class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{p.analyzeError()}</Text>
-      </View>
-    </If>
-    <If when={p.analyzing()}>
-      <View class={p.compact()?'py-8 px-4 items-center gap-3':'py-8 px-4 items-center gap-3 rounded-[10px] border border-border bg-card'}
-        style={cardStyle(p.compact())}>
-        <AppProgress class="w-48" indeterminate accessibilityLabel="AI 正在生成复盘诊断"/>
-        <Text class={`${typeClass.label} text-foreground`}>分析耗时、关键路径和命令</Text>
-        <Text class={captionClass}>诊断结果将自动保存到本会话</Text>
-      </View>
-    </If>
-    <If when={!p.analyzing() && !p.data().ai?.report}>
-      <View class={p.compact()?'py-10 px-4 items-center gap-3':'py-10 px-4 items-center gap-3 rounded-[10px] border border-border bg-card'}
-        style={cardStyle(p.compact())}>
-        <Glyph name="skill" size={24} tone="muted"/>
-        <Text class={captionClass} style={{textAlign:'center',maxWidth:460}}>
-          协调员会分析耗时、关键路径、慢命令和失败记录，找出瓶颈并提出建议。
-        </Text>
-        <Action variant="primary" size={p.compact()?'lg':'md'} centered touch={p.compact()} fullWidth={p.compact()} label="开始诊断" onPress={p.onAnalyze}/>
-      </View>
-    </If>
-    <If when={!p.analyzing()?p.data().ai?.report:undefined}>
-      {rep=><View class={p.compact()?layoutSpace.sectionGapMobile:layoutSpace.sectionGapDesktop}>
-        <View class={cardClass(p.compact(),'gap-2')} style={cardStyle(p.compact())}>
-          <Text class="text-foreground" style={chatType.role}>核心结论</Text>
-          <Text class="text-foreground" style={{...typeScale.label,fontWeight:400,userSelect:'text'}}>{rep().summary}</Text>
-        </View>
-
-        <If when={rep().bottlenecks.length>0}>
-          <View class="gap-2">
-            <Text class={p.compact()?'px-1 text-foreground':'text-foreground'} style={chatType.role}>主要瓶颈</Text>
-            <Accordion multiple value={p.openBottlenecks()} onChange={e=>p.onBottlenecksChange(e.value)} class="gap-2">
-              <Each of={rep().bottlenecks} key="index">
-                {(b,idx)=>{
-                  const key=()=>'b-'+idx();
-                  const isOpen=()=>p.openBottlenecks().includes(key());
-                  return <AccordionItem value={key()}>
-                    <View class={containerCardClass(p.compact())} style={cardStyle(p.compact())}>
-                      <AccordionHeader>
-                        <AccordionTrigger class={`w-full flex-row items-center gap-2 ${p.compact()?'px-4 py-3':layoutSpace.rowPad} hover:bg-muted/45 `+focusRingClass}>
-                          <StatusDot tone={impactTone(b().impact)}/>
-                          <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{textAlign:'left'}}>{b().title}</Text>
-                          <Text class={captionClass}>{impactLabel(b().impact)}</Text>
-                          <View style={{flexShrink:0,transform:[{rotate:isOpen()?'90deg':'0deg'}],transitionProperty:'transform',
-                            transitionDuration:reduceMotion()?0:motion.reveal,transitionTimingFunction:easeOutCurve}}>
-                            <Glyph name="chevronRight" size={14} tone="muted"/>
-                          </View>
-                        </AccordionTrigger>
-                      </AccordionHeader>
-                      <AccordionPanel reveal revealSpring={spring.fluid}>
-                        <View class={`${p.compact()?'px-4 pb-4 pt-3':'px-3 pb-3 pt-2'} border-t border-border/60 gap-2`}>
-                          <Text class="text-foreground" style={{...typeScale.label,fontWeight:400,userSelect:'text'}}>{b().detail}</Text>
-                          <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
-                            <Text class={captionClass} style={codeFont}>{'证据：'+b().evidence}</Text>
-                          </View>
-                        </View>
-                      </AccordionPanel>
-                    </View>
-                  </AccordionItem>;
-                }}
-              </Each>
-            </Accordion>
-          </View>
-        </If>
-
-        <If when={rep().suggestions.length>0}>
-          <View class="gap-2">
-            <Text class={p.compact()?'px-1 text-foreground':'text-foreground'} style={chatType.role}>改进建议</Text>
-            <View class="gap-2">
-              <Each of={rep().suggestions} key="index">
-                {s=><View class={cardClass(p.compact(),'gap-1')} style={cardStyle(p.compact())}>
-                  <View class="flex-row items-center gap-2">
-                    <View class="px-2 rounded bg-lead-avatar">
-                      <Text class={`${typeClass.micro} text-lead-ink font-medium`}>{s().category}</Text>
-                    </View>
-                    <Text class={`${typeClass.label} text-foreground`}>{s().title}</Text>
-                  </View>
-                  <Text class={captionClass} style={{userSelect:'text'}}>{s().action}</Text>
-                </View>}
-              </Each>
-            </View>
-          </View>
-        </If>
-
-        <If when={!!rep().feedbackPrompt}>
-          <View class={cardClass(p.compact(),'gap-2')} style={cardStyle(p.compact())}>
-            <View class="flex-row items-center justify-between gap-2">
-              <Text class="text-foreground" style={chatType.role}>新会话草稿预览</Text>
-              <Action variant="primary" size="sm" centered touch={p.compact()} icon="reuse" label="填入新会话" onPress={p.onFeedback}/>
-            </View>
-            <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
-              <Text class={`${typeClass.caption} text-foreground`} style={codeFont}>{rep().feedbackPrompt}</Text>
-            </View>
-          </View>
-        </If>
-      </View>}
-    </If>
-  </View>;
-}
-
-/** Modal dialog/sheet presenting session retrospective timelines, command hotspots, and AI diagnostics. */
+/** Modal dialog/sheet presenting session retrospective metrics, timelines, and command hotspots. */
 export function RetrospectiveDialog(p:{
   target:()=>RetroTarget|null;
   request:RequestFn;
   compact:()=>boolean;
   viewportWidth:()=>number;
   onClose:()=>void;
-  onFeedback:(prompt:string,root:string)=>void;
 }){
-  const tab=linkedSignal<'overview'|'commands'|'ai'>(()=>{void p.target();return 'overview';});
-  const aiOverride=linkedSignal<RetroData|null>(()=>{void p.target();return null;});
-  const analyzing=linkedSignal(()=>{void p.target();return false;});
-  const analyzeError=linkedSignal(()=>{void p.target();return '';});
+  const tab=linkedSignal<'overview'|'commands'>(()=>{void p.target();return 'overview';});
 
   const fetched=resource(
     ()=>{
@@ -778,44 +606,7 @@ export function RetrospectiveDialog(p:{
     }
   );
 
-  let closed=false;
-  let aiAbort:AbortController|undefined;
-  cleanup(()=>{closed=true;aiAbort?.abort();});
-
-  effect(()=>{
-    void p.target();
-    aiAbort?.abort();
-    aiAbort=undefined;
-  });
-
-  const data=computed(()=>aiOverride()??fetched()??null);
-  const openBottlenecks=linkedSignal<string[]>(()=>(data()?.ai?.report?.bottlenecks??[]).map((_,i)=>'b-'+i));
-
-  async function runAiDiagnosis(){
-    const t=p.target();
-    if(closed || !t || analyzing())return;
-    aiAbort?.abort();
-    const controller=new AbortController();
-    aiAbort=controller;
-    batch(()=>{
-      analyzing.set(true);
-      analyzeError.set('');
-      tab.set('ai');
-    });
-    try{
-      const next=await p.request<RetroData>('/retrospective/analyze',{kind:t.kind,id:t.id,root:t.root},{signal:controller.signal});
-      if(closed || controller.signal.aborted)return;
-      if(p.target()?.id===t.id && p.target()?.kind===t.kind){
-        aiOverride.set(next);
-        pushToast('AI 诊断已保存','success');
-      }
-    }catch(e){
-      if(!closed && !controller.signal.aborted)analyzeError.set(formatAccessError(e));
-    }finally{
-      if(aiAbort===controller)aiAbort=undefined;
-      if(!closed && !controller.signal.aborted)analyzing.set(false);
-    }
-  }
+  const data=()=>fetched()??null;
 
   const copying=signal(false);
   async function copyMarkdown(){
@@ -827,13 +618,6 @@ export function RetrospectiveDialog(p:{
       pushToast('已复制 Markdown 报告','success');
     }catch(e){pushToast('复制复盘报告失败：'+formatAccessError(e),'danger');}
     finally{copying.set(false);}
-  }
-
-  function sendFeedback(){
-    const d=data();
-    const root=d?.root || p.target()?.root;
-    if(!d || !root)return;
-    p.onFeedback(buildFeedbackPrompt(d),root);
   }
 
   const cardWidth=()=>Math.min(960,Math.max(320,p.viewportWidth()-40));
@@ -859,19 +643,13 @@ export function RetrospectiveDialog(p:{
             </If>
           </View>
           <Toolbar axis="horizontal" accessibilityLabel="复盘操作" style={{...dialogStyles.actions,paddingTop:0}}>
-            <Action variant={data()?.ai?'secondary':tab()==='ai'?'tonal':'primary'} size="sm" centered busy={analyzing()}
-              disabled={analyzing() || !data()}
-              label={analyzing()?'正在诊断':data()?.ai?'重新诊断':'开始 AI 诊断'}
-              onPress={()=>void runAiDiagnosis()}/>
             <IconButton size="sm" icon="copy" disabled={!data()} busy={copying()}
               label="复制 Markdown" hint="复制 Markdown 报告" onPress={copyMarkdown}/>
-            <Action variant="ghost" size="sm" centered disabled={!data()}
-              label="填入新会话" hint="将优化建议填入新会话草稿" onPress={sendFeedback}/>
             <IconButton size="sm" icon="close" label="关闭复盘" onPress={p.onClose}/>
           </Toolbar>
         </View>
       }>
-        <View class="px-4 pt-3 pb-2 gap-2">
+        <View class="px-4 pt-3 pb-2">
           <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
             <View class={`flex-1 ${layoutSpace.tightGap}`} style={{minWidth:0}}>
               <Text role="header" accessibilityLevel={2} class={`${typeClass.title} text-foreground`}
@@ -884,18 +662,12 @@ export function RetrospectiveDialog(p:{
                 </Text>
               </If>
             </View>
-            <IconButton size="md" touch icon="close" label="关闭复盘" onPress={p.onClose}/>
+            <Toolbar axis="horizontal" accessibilityLabel="复盘操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
+              <IconButton size="md" touch icon="copy" disabled={!data()} busy={copying()}
+                label="复制 Markdown" hint="复制 Markdown 报告" onPress={copyMarkdown}/>
+              <IconButton size="md" touch icon="close" label="关闭复盘" onPress={p.onClose}/>
+            </Toolbar>
           </View>
-          <Toolbar axis="horizontal" accessibilityLabel="复盘操作" class="flex-row flex-wrap items-center gap-2">
-            <Action variant={data()?.ai?'secondary':tab()==='ai'?'tonal':'primary'} size="sm" centered touch busy={analyzing()}
-              disabled={analyzing() || !data()}
-              label={analyzing()?'正在诊断':data()?.ai?'重新诊断':'开始 AI 诊断'}
-              onPress={()=>void runAiDiagnosis()}/>
-            <Action variant="secondary" size="sm" centered touch disabled={!data()}
-              label="填入新会话" hint="将优化建议填入新会话草稿" onPress={sendFeedback}/>
-            <IconButton size="sm" touch compact icon="copy" disabled={!data()} busy={copying()}
-              label="复制 Markdown" hint="复制 Markdown 报告" onPress={copyMarkdown}/>
-          </Toolbar>
         </View>
       </If>
 
@@ -903,11 +675,7 @@ export function RetrospectiveDialog(p:{
         <AppTabs variant="segmented" equal={p.compact()} align={p.compact()?'stretch':undefined}
           orientation="horizontal" accessibilityLabel="复盘视图切换">
           <AppTab label="概览" selected={tab()==='overview'} onPress={()=>tab.set('overview')}/>
-          <AppTab label="命令热点"
-            selected={tab()==='commands'} onPress={()=>tab.set('commands')}/>
-          <AppTab label="AI 诊断"
-            dot={data()?.ai?'success':undefined}
-            selected={tab()==='ai'} onPress={()=>tab.set('ai')}/>
+          <AppTab label="命令热点" selected={tab()==='commands'} onPress={()=>tab.set('commands')}/>
         </AppTabs>
       </View>
 
@@ -931,11 +699,6 @@ export function RetrospectiveDialog(p:{
             {d=><>
               <If when={tab()==='overview'}><OverviewTab data={d} compact={p.compact}/></If>
               <If when={tab()==='commands'}><CommandsTab data={d} compact={p.compact}/></If>
-              <If when={tab()==='ai'}>
-                <AiTab data={d} compact={p.compact} analyzing={analyzing} analyzeError={analyzeError}
-                  openBottlenecks={openBottlenecks} onBottlenecksChange={v=>openBottlenecks.set(v)}
-                  onAnalyze={()=>void runAiDiagnosis()} onFeedback={sendFeedback}/>
-              </If>
             </>}
           </If>
         </View>

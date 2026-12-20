@@ -815,11 +815,6 @@ export function WorkbenchApp(p:{
     }
   };
 
-  async function handleRetroFeedback(prompt:string,root:string){
-    retroTarget.set(null);
-    await activeStore().startNewRequirement(root,prompt);
-  }
-
   const navigation:WorkbenchNavigation={
     openSessions:()=>{if(compact())setDrawer(true);else if(wideReview())reviewRailOpen.set(true);else folded.set(false);},
     back(){
@@ -1273,7 +1268,7 @@ export function WorkbenchApp(p:{
       {store=><RepoDialogs repo={store()} peerStore={peerStore} width={width} compact={compact}/>}
     </Each>
     <RetrospectiveDialog target={retroTarget} request={activeStore().request} compact={compact} viewportWidth={width}
-      onClose={()=>retroTarget.set(null)} onFeedback={(prompt,root)=>void handleRetroFeedback(prompt,root)}/>
+      onClose={()=>retroTarget.set(null)}/>
     <If when={!mobile}>
       <CommandPaletteDialog open={searchOpen} onClose={()=>searchOpen.set(false)}
         repo={activeStore} peerStore={peerStore} actions={paletteActions} width={width}/>

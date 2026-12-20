@@ -1244,7 +1244,7 @@ const request:RequestFn=async <T,>(route:string,rawBody:object):Promise<T>=>{
     if(saved)return {mime:saved.mime,dataUrl:'data:'+saved.mime+';base64,'+saved.data} as T;
     return {mime:'image/png',dataUrl:''} as T;
   }
-  if(route==='/retrospective' || route==='/retrospective/analyze'){
+  if(route==='/retrospective'){
     const root=body.root||sampleRepoRoot;
     const snap=repoSnapshots.get(root)??repoSnapshots.get(sampleRepoRoot)!;
     const target=snap.requirements.find(r=>r.id===body.id);
@@ -1289,22 +1289,7 @@ const request:RequestFn=async <T,>(route:string,rawBody:object):Promise<T>=>{
       ],
       failedCommands:[
         {owner:'1. 对齐右侧检查器与标题栏玻璃质感',command:'bunx tsc --noEmit',durationMs:3400,exit:2,error:'TS2345: Type mismatch on RepoInspector.tsx'}
-      ],
-      ai:route==='/retrospective/analyze'?{
-        updatedAt:Date.now(),
-        report:{
-          summary:'本次会话整体并行加速比达到 1.65x，但任务 1 因类型检查失败返工拉长了关键路径 48 秒。',
-          bottlenecks:[
-            {title:'关键路径集中在任务 1 的类型检查返工',impact:'high',evidence:'任务 1 耗时 2m 18s，其中 bunx tsc --noEmit 退出码 2 后重新编译 nsh check 耗时 14.2s',detail:'任务 1 同时改动了检查器容器与 DiffView 属性，首次类型检查未覆盖跨文件 props 变更导致二次编译。'},
-            {title:'任务 2 存在 12s 启动等待',impact:'medium',evidence:'任务 2 在 +40s 才开始执行，比任务 1 晚 12s',detail:'worktree 创建和依赖同步存在串行初始化开销。'}
-          ],
-          suggestions:[
-            {category:'任务拆解与并行',title:'按类型边界拆分并发子任务',action:'派工前在计划里明确共享 props 接口，避免单个任务跨多个组件边界反复返工。'},
-            {category:'命令与环境',title:'优先运行单文件快速类型检查',action:'在执行完整 nsh check 之前先做定向检查，缩短反馈回路。'}
-          ],
-          feedbackPrompt:'基于上次复盘结论，请优化本仓库的任务拆解与校验流程：\n1. 在改动跨组件 props 前先统一接口定义，减少 tsc 返工；\n2. 缩短本地类型检查与构建反馈时间。'
-        }
-      }:null
+      ]
     };
     return baseData as T;
   }

@@ -80,7 +80,6 @@ const operations:Record<string,Operation>={
   '/attachments/paste-clipboard':'clipboardImage',
   '/attachments/preview':'imagePreview',
   '/retrospective':'retrospective',
-  '/retrospective/analyze':'retrospectiveAnalyze',
   '/remote/status':'remoteStatus',
   '/remote/configure':'remoteConfigure',
   '/remote/background':'remoteBackground',

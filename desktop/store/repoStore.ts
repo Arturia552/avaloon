@@ -956,11 +956,8 @@ export function createRepoStore(options:{
     else await selectRequirement(root,rid);
   }
 
-  async function startNewRequirement(root:string,initialDraft?:string){
+  async function startNewRequirement(root:string){
     await selectRequirement(root,'');
-    if(initialDraft && !closed && activeRepo()===root && requirement()===''){
-      void fillDraft(initialDraft);
-    }
   }
 
   function openWorkspaces(root:string){
