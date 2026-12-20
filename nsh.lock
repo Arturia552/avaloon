@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "workbench-native",
+      "version": "0.2.1",
+      "path": "ext/workbench-native",
+      "module": "workbench-native"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "repository": "Arturia552/avaloon",
+  "androidBaselineBuild": 60,
+  "platforms": {
+    "windows": {
+      "versionFile": "nsh.json",
+      "notesDir": "release-notes/windows",
+      "tagPrefix": "windows-v",
+      "latestTag": "windows-latest",
+      "installer": "Avalonz-setup.exe",
+      "sigstoreBundle": "Avalonz-setup.exe.sigstore.json",
+      "manifestAsset": "update.json"
+    },
+    "android": {
+      "versionFile": "mobile/nsh.json",
+      "notesDir": "release-notes/android",
+      "tagPrefix": "android-v",
+      "latestTag": "android-latest",
+      "installer": "Avalonz.apk",
+      "sigstoreBundle": "Avalonz.apk.sigstore.json",
+      "manifestAsset": "update.json"
+    }
+  }
+}

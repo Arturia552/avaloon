@@ -1,0 +1,1568 @@
+use crate::process::{Cancellation, TaskControl, TaskControlSender, TaskInstruction, TaskReceipt};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, Params, TransactionBehavior, params, types::ValueRef};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, Weak},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+pub const SCHEMA: i64 = 127;
+
+/// Default process-wide worker concurrency limit.
+/// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
+/// throttled while capping total cross-session worker load.
+pub(crate) const DEFAULT_MAX_GLOBAL_WORKERS: usize = 8;
+
+const MAX_GLOBAL_WORKERS_ENV: &str = "WORKBENCH_MAX_GLOBAL_WORKERS";
+
+const _: () = assert!(DEFAULT_MAX_GLOBAL_WORKERS >= crate::repo::MAX_CONCURRENCY);
+
+fn parse_max_global_workers(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&limit| limit > 0)
+        .unwrap_or(DEFAULT_MAX_GLOBAL_WORKERS)
+}
+
+struct WorkerPool {
+    max_workers: usize,
+    active_workers: usize,
+    waiting_sessions: VecDeque<(String, String)>,
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            max_workers,
+            active_workers: 0,
+            waiting_sessions: VecDeque::new(),
+        }
+    }
+
+    fn enqueue_waiting(&mut self, root: &str, session_id: &str) {
+        if !self
+            .waiting_sessions
+            .iter()
+            .any(|(r, s)| r == root && s == session_id)
+        {
+            self.waiting_sessions
+                .push_back((root.to_owned(), session_id.to_owned()));
+        }
+    }
+}
+
+/// RAII permit representing one occupied process-wide worker concurrency slot.
+pub(crate) struct WorkerSlot {
+    state: Option<Arc<State>>,
+}
+
+impl WorkerSlot {
+    /// Releases the slot immediately and returns whether any sessions are waiting.
+    pub(crate) fn release(mut self) -> bool {
+        self.state
+            .take()
+            .is_some_and(|state| state.release_worker_slot())
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            let _ = state.release_worker_slot();
+        }
+    }
+}
+
+/// A role's CLI configuration. Absent model and effort use that CLI's defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AgentConfig {
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            provider: "codex".into(),
+            model: None,
+            effort: None,
+        }
+    }
+}
+
+/// Both effective roles as stored, with inheritance already resolved.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SessionAgents {
+    pub lead: AgentConfig,
+    pub worker: AgentConfig,
+}
+
+/// Identifies an existing repository session in the workbench database.
+#[derive(Clone, Copy, Debug)]
+pub enum SessionRef<'a> {
+    Repository(&'a str),
+}
+
+impl SessionRef<'_> {
+    /// Reads both configurations from the same session row.
+    pub fn read_agents(self, db: &Connection) -> Result<SessionAgents> {
+        let Self::Repository(id) = self;
+        let (lead, worker): (String, String) = db.query_row(
+            "SELECT lead_config,worker_config FROM sessions WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(SessionAgents {
+            lead: serde_json::from_str(&lead)?,
+            worker: serde_json::from_str(&worker)?,
+        })
+    }
+
+    /// A missing worker selection saves a copy of the lead's effective configuration.
+    pub fn write_agents(
+        self,
+        db: &Connection,
+        lead: &AgentConfig,
+        worker: Option<&AgentConfig>,
+    ) -> Result<()> {
+        let Self::Repository(id) = self;
+        let changed = db.execute(
+            "UPDATE sessions SET lead_config=?,worker_config=? WHERE id=?",
+            params![
+                serde_json::to_string(lead)?,
+                serde_json::to_string(worker.unwrap_or(lead))?,
+                id
+            ],
+        )?;
+        ensure!(changed == 1, "会话不存在");
+        Ok(())
+    }
+
+    /// Reads the explicit reviewer configuration, or `None` when inheriting the lead configuration.
+    pub fn read_reviewer_config(self, db: &Connection) -> Result<Option<AgentConfig>> {
+        let Self::Repository(id) = self;
+        let raw: Option<String> = db.query_row(
+            "SELECT reviewer_config FROM sessions WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )?;
+        raw.as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// Returns the effective reviewer configuration, falling back to `lead_config` when unset.
+    pub fn effective_reviewer(self, db: &Connection) -> Result<AgentConfig> {
+        let Self::Repository(id) = self;
+        let (lead, reviewer): (String, Option<String>) = db.query_row(
+            "SELECT lead_config,reviewer_config FROM sessions WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        match reviewer {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(serde_json::from_str(&lead)?),
+        }
+    }
+
+    /// Writes the explicit reviewer configuration, or clears it (`None`) to inherit the lead configuration.
+    pub fn write_reviewer_config(
+        self,
+        db: &Connection,
+        reviewer: Option<&AgentConfig>,
+    ) -> Result<()> {
+        let Self::Repository(id) = self;
+        let raw = reviewer.map(serde_json::to_string).transpose()?;
+        let changed = db.execute(
+            "UPDATE sessions SET reviewer_config=? WHERE id=?",
+            params![raw, id],
+        )?;
+        ensure!(changed == 1, "会话不存在");
+        Ok(())
+    }
+}
+
+pub fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+pub fn now() -> i64 {
+    jiff::Timestamp::now().as_millisecond().max(0)
+}
+pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str().with_context(|| format!("缺少字段 {k}"))
+}
+pub fn json_hash(value: &impl Serialize) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(serde_json::to_vec(value)?);
+    Ok(hex::encode(&digest[..16]))
+}
+
+pub fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare_cached(sql)?;
+    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let mut query = stmt.query(args)?;
+    let mut result = Vec::new();
+    while let Some(row) = query.next()? {
+        let mut item = Map::new();
+        for (i, name) in names.iter().enumerate() {
+            let value = match row.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => json!(n),
+                ValueRef::Real(n) => json!(n),
+                ValueRef::Text(s) if name.ends_with(":json") => serde_json::from_slice(s)?,
+                ValueRef::Text(s) => json!(std::str::from_utf8(s)?),
+                ValueRef::Blob(_) => anyhow::bail!("二进制数据不能用于快照"),
+            };
+            item.insert(name.trim_end_matches(":json").into(), value);
+        }
+        result.push(Value::Object(item));
+    }
+    Ok(result)
+}
+pub fn one(db: &Connection, sql: &str, args: impl Params) -> Result<Value> {
+    rows(db, sql, args)?
+        .into_iter()
+        .next()
+        .context("记录不存在或已删除")
+}
+
+struct CandidateRun {
+    queue: Option<String>,
+    root: String,
+    token: String,
+    stopping: bool,
+    finishing: bool,
+}
+
+struct Job {
+    candidate: Option<CandidateRun>,
+    task: Option<(String, TaskControlSender)>,
+    owner: String,
+    key: String,
+    cancel: Cancellation,
+}
+
+impl Job {
+    fn new(owner: &str, key: &str) -> Self {
+        Self {
+            candidate: None,
+            task: None,
+            owner: owner.to_owned(),
+            key: key.to_owned(),
+            cancel: Cancellation::default(),
+        }
+    }
+
+    fn task_id(&self) -> Option<&str> {
+        self.task.as_ref().map(|(id, _)| id.as_str())
+    }
+}
+
+pub struct RegisteredJob {
+    state: Arc<State>,
+    cancel: Cancellation,
+}
+impl RegisteredJob {
+    pub(crate) fn cancellation(&self) -> Cancellation {
+        self.cancel.clone()
+    }
+
+    pub(crate) fn start_async<F>(
+        self,
+        runtime: &tokio::runtime::Handle,
+        work: impl FnOnce(Arc<State>, Cancellation) -> F + Send + 'static,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        runtime.spawn(async move {
+            let cancel = self.cancellation();
+            work(self.state.clone(), cancel).await;
+            drop(self);
+        });
+    }
+
+    pub fn start(self, work: impl FnOnce(Arc<State>, Cancellation) + Send + 'static) {
+        std::thread::spawn(move || {
+            let cancel = self.cancellation();
+            work(self.state.clone(), cancel);
+            drop(self);
+        });
+    }
+}
+impl Drop for RegisteredJob {
+    fn drop(&mut self) {
+        let mut jobs = self.state.jobs.lock().expect("job lock poisoned");
+        jobs.retain(|job| !job.cancel.same_channel(&self.cancel));
+        self.state.finished.notify_all();
+        drop(jobs);
+        self.state.notify("activity");
+    }
+}
+
+type GateRegistry<T> = Mutex<HashMap<(&'static str, String), Weak<T>>>;
+
+fn shared_gate<T: Default>(registry: &GateRegistry<T>, scope: &'static str, key: &str) -> Arc<T> {
+    let mut gates = registry.lock().expect("gate registry poisoned");
+    let key = (scope, key.to_owned());
+    if let Some(lock) = gates.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    gates.retain(|_, lock| lock.strong_count() != 0);
+    let lock = Arc::default();
+    gates.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+pub struct State {
+    pub(crate) apk: Mutex<crate::apk::Builds>,
+    pub(crate) auth: crate::auth::Auth,
+    pub(crate) repos: Mutex<std::collections::HashMap<String, Value>>,
+    pub(crate) app_servers: Arc<crate::app_server::Manager>,
+    pub(crate) acp_servers: Arc<crate::process::antigravity::Manager>,
+    pub(crate) agent: crate::process::Agent,
+    pub(crate) antigravity_quota: Arc<crate::quota::AntigravityCache>,
+    pub(crate) dir: PathBuf,
+    pub(crate) db: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+    pub(crate) snapshot_views: crate::repo::viewmodel::SnapshotCache,
+    pub(crate) events: broadcast::Sender<String>,
+    pub(crate) terminal_events: broadcast::Sender<crate::terminal::TerminalEvent>,
+    pub(crate) terminals: crate::terminal::TerminalManager,
+    pub(crate) auth_cache: crate::remote_storage::RemoteAuthCache,
+    jobs: Mutex<Vec<Job>>,
+    worker_pool: Mutex<WorkerPool>,
+    finished: Condvar,
+    gates: GateRegistry<Mutex<()>>,
+    worktrees: GateRegistry<tokio::sync::Mutex<()>>,
+    peer_transport: Mutex<Arc<dyn crate::handoff::PeerTransport>>,
+}
+impl State {
+    /// Accepts grouped account quota from ACP /usage.
+    pub fn update_antigravity_usage(&self, data: &Value) -> Result<()> {
+        self.antigravity_quota.update(data)
+    }
+
+    pub fn open(dir: &Path) -> Result<Arc<Self>> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("workbench.sqlite");
+        let mut db = Connection::open(&path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let pre_version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let disable_fk_for_migration = pre_version != 0 && pre_version != SCHEMA;
+        db.pragma_update(None, "foreign_keys", !disable_fk_for_migration)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != SCHEMA {
+            if version == 0 && !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])? {
+                tx.execute_batch(include_str!("schema.sql"))?;
+                tx.execute_batch(include_str!("remote_schema.sql"))?;
+                tx.execute_batch(include_str!("candidate_review.sql"))?;
+                tx.execute_batch(include_str!("coordinator_schema.sql"))?;
+            } else {
+                ensure!(
+                    matches!(version, 120..=126)
+                        && tx.column_exists(None, "sessions", "analysis_started_at")?
+                        && tx.column_exists(None, "messages", "analysis_duration_ms")?,
+                    "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
+                );
+                if !tx.column_exists(None, "messages", "analysis_steps")? {
+                    tx.execute_batch("ALTER TABLE messages ADD COLUMN analysis_steps TEXT")?;
+                }
+                if !tx.column_exists(None, "sessions", "read_only")? {
+                    tx.execute_batch(
+                        "ALTER TABLE sessions ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
+                    )?;
+                }
+                if !tx.column_exists(None, "messages", "correction")? {
+                    tx.execute_batch("ALTER TABLE messages ADD COLUMN correction TEXT")?;
+                }
+                if !tx.column_exists(None, "remote_config", "tunnel_domain")? {
+                    tx.execute_batch(
+                        "ALTER TABLE remote_config ADD COLUMN tunnel_domain TEXT NOT NULL DEFAULT ''",
+                    )?;
+                }
+                if !tx.column_exists(None, "remote_config", "tunnel_token")? {
+                    tx.execute_batch(
+                        "ALTER TABLE remote_config ADD COLUMN tunnel_token TEXT NOT NULL DEFAULT ''",
+                    )?;
+                }
+                if !tx.column_exists(None, "remote_config", "tunnel_port")? {
+                    tx.execute_batch(
+                        "ALTER TABLE remote_config ADD COLUMN tunnel_port INTEGER NOT NULL DEFAULT 8787",
+                    )?;
+                }
+                if !tx.column_exists(None, "remote_config", "cloudflared_path")? {
+                    tx.execute_batch(
+                        "ALTER TABLE remote_config ADD COLUMN cloudflared_path TEXT NOT NULL DEFAULT ''",
+                    )?;
+                }
+                if version < 121 {
+                    tx.execute_batch(include_str!("coordinator_schema.sql"))?;
+                }
+
+                if version < 126 {
+                    tx.execute_batch(
+                        "DROP TABLE IF EXISTS peer_reviews;
+                         UPDATE sessions SET state='artifact_ready' WHERE state='awaiting_review_findings';",
+                    )?;
+                    if tx.column_exists(None, "sessions", "execution_state")? {
+                        tx.execute(
+                            "UPDATE sessions SET execution_state='artifact_ready' WHERE execution_state='awaiting_review_findings'",
+                            [],
+                        )?;
+                    }
+                    for col in ["compute_policy", "verify_policy", "require_peer_approval"] {
+                        if tx.column_exists(None, "sessions", col)? {
+                            tx.execute_batch(&format!("ALTER TABLE sessions DROP COLUMN {col};"))?;
+                        }
+                    }
+                    if tx.column_exists(None, "tasks", "executed_on_pc")? {
+                        tx.execute_batch("ALTER TABLE tasks DROP COLUMN executed_on_pc;")?;
+                    }
+                    if tx.column_exists(None, "remote_config", "relay_secret")? {
+                        tx.execute_batch("ALTER TABLE remote_config DROP COLUMN relay_secret;")?;
+                    }
+
+                    tx.execute_batch(
+                        "DELETE FROM uploads WHERE device IN (
+                           SELECT id FROM remote_devices WHERE kind NOT IN ('mobile','owner_pc')
+                         );
+                         DELETE FROM remote_devices WHERE kind NOT IN ('mobile','owner_pc');
+                         CREATE TABLE remote_devices_new(
+                           id TEXT PRIMARY KEY, name TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE,
+                           created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
+                           kind TEXT NOT NULL DEFAULT 'mobile' CHECK(kind IN ('mobile','owner_pc'))
+                         ) STRICT;
+                         INSERT INTO remote_devices_new(id, name, public_key, created_at, last_seen_at, kind)
+                           SELECT id, name, public_key, created_at, last_seen_at, kind FROM remote_devices;
+                         DROP TABLE remote_devices;
+                         ALTER TABLE remote_devices_new RENAME TO remote_devices;
+
+                         DELETE FROM peer_repo_overrides WHERE peer_pc_id IN (
+                           SELECT pc_id FROM remote_peers WHERE role != 'owner'
+                         );
+                         DELETE FROM remote_peer_cache WHERE peer_pc_id IN (
+                           SELECT pc_id FROM remote_peers WHERE role != 'owner'
+                         );
+                         DELETE FROM remote_peers WHERE role != 'owner';
+                         CREATE TABLE remote_peers_new(
+                           pc_id TEXT PRIMARY KEY,
+                           name TEXT NOT NULL,
+                           host_public_key TEXT NOT NULL UNIQUE,
+                           relay_url TEXT NOT NULL DEFAULT '',
+                           client_ticket TEXT NOT NULL DEFAULT '',
+                           direct_endpoints TEXT NOT NULL DEFAULT '[]',
+                           role TEXT NOT NULL DEFAULT 'owner' CHECK(role IN ('owner')),
+                           created_at INTEGER NOT NULL,
+                           last_seen_at INTEGER NOT NULL
+                         ) STRICT;
+                         INSERT INTO remote_peers_new(
+                           pc_id, name, host_public_key, relay_url, client_ticket,
+                           direct_endpoints, role, created_at, last_seen_at
+                         ) SELECT pc_id, name, host_public_key, relay_url, client_ticket,
+                                  direct_endpoints, 'owner', created_at, last_seen_at
+                           FROM remote_peers;
+                         DROP TABLE remote_peers;
+                         ALTER TABLE remote_peers_new RENAME TO remote_peers;",
+                    )?;
+                }
+                if !tx.column_exists(None, "sessions", "reviewer_config")? {
+                    tx.execute_batch("ALTER TABLE sessions ADD COLUMN reviewer_config TEXT")?;
+                }
+                if !tx.column_exists(None, "sessions", "skip_module_verification")? {
+                    tx.execute_batch(
+                        "ALTER TABLE sessions ADD COLUMN skip_module_verification INTEGER NOT NULL DEFAULT 0",
+                    )?;
+                }
+                if !tx.column_exists(None, "sessions", "skip_full_verification")? {
+                    tx.execute_batch(
+                        "ALTER TABLE sessions ADD COLUMN skip_full_verification INTEGER NOT NULL DEFAULT 0",
+                    )?;
+                }
+                if tx.column_exists(None, "sessions", "skip_verification")? {
+                    tx.execute_batch(
+                        "UPDATE sessions
+                         SET skip_module_verification=1, skip_full_verification=1
+                         WHERE skip_verification=1;
+                         ALTER TABLE sessions DROP COLUMN skip_verification;",
+                    )?;
+                }
+                ensure!(
+                    !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+                    "数据库迁移外键完整性校验失败"
+                );
+            }
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+        }
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects;",
+        )?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS timeline_session_attempt
+               ON timeline(requirement,attempt,id) WHERE task IS NULL;
+          CREATE INDEX IF NOT EXISTS timeline_conflict_resolved
+               ON timeline(requirement,id DESC)
+               WHERE task IS NULL AND json_extract(event,'$.kind')='conflict_resolved';
+          CREATE INDEX IF NOT EXISTS timeline_stream_op
+               ON timeline(requirement,task,attempt,json_extract(event,'$.op'),id)
+               WHERE json_extract(event,'$.kind') IN ('reasoning','commentary','partial_answer','plan');
+          DROP INDEX IF EXISTS timeline_reasoning_op;
+          DELETE FROM integration_results WHERE worktree IS NULL;
+          UPDATE coordinator_threads SET valid=0 WHERE session_id IN (SELECT id FROM sessions WHERE analyzing=1);
+          UPDATE messages SET analysis_state='queued' WHERE analysis_state='running';
+          UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed') WHERE json_extract(submission,'$.status')='pending';
+          UPDATE candidate_reviews SET status='failed',finished_at=unixepoch('subsec')*1000,error='应用退出，候选审查中断' WHERE status='running';
+          UPDATE tasks SET state='stopped',stage='已停止' WHERE state='running' OR
+            (state='waiting' AND requirement NOT IN (SELECT requirement FROM tasks WHERE state='resume_failed' AND enabled=1));
+          UPDATE sessions SET state='delivery_interrupted',error='交付期间应用已退出，请核对目标分支和工作区后再处理' WHERE state='delivering';
+          UPDATE sessions SET state=CASE WHEN handoff_to_pc IS NOT NULL THEN 'handed_off' WHEN candidate IS NOT NULL THEN 'artifact_ready' ELSE 'stopped' END WHERE state='handing_off';
+          UPDATE sessions SET state='artifact_ready' WHERE state='awaiting_review_findings';
+          UPDATE sessions SET state='artifact_ready' WHERE state='building' AND EXISTS(
+            SELECT 1 FROM candidate_reviews cr WHERE cr.requirement=sessions.id AND cr.rev=sessions.rev
+            AND cr.base=sessions.base AND cr.candidate=sessions.candidate AND cr.handoff_source IS NOT NULL);
+          UPDATE candidate_reviews SET handoff_source=NULL WHERE handoff_source IS NOT NULL;
+          UPDATE sessions SET state='integration_conflict' WHERE state IN ('building','stopped','paused') AND EXISTS(
+            SELECT 1 FROM timeline e WHERE e.requirement=sessions.id AND json_extract(e.event,'$.kind')='integration_conflict'
+            AND json_extract(e.event,'$.candidate')=sessions.candidate AND json_extract(e.event,'$.dir')=sessions.dir);
+          UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL,state=CASE WHEN state='handed_off' THEN 'handed_off' WHEN state IN ('running','building') THEN 'stopped' ELSE state END;")
+            .context("数据库结构不兼容或启动恢复失败")?;
+        tx.commit()?;
+        if disable_fk_for_migration {
+            db.pragma_update(None, "foreign_keys", true)?;
+        }
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        crate::uploads::sweep(&db, dir)?;
+        let (terminal_events, _) = broadcast::channel(512);
+        let terminals = crate::terminal::TerminalManager::new(terminal_events.clone());
+        let dir = std::path::absolute(dir)?;
+        let app_servers = Arc::new(crate::app_server::Manager::default());
+        let acp_servers = Arc::new(crate::process::antigravity::Manager::default());
+        let events = broadcast::channel(128).0;
+        let antigravity_quota = Arc::new(crate::quota::AntigravityCache::new(events.clone()));
+        let max_global_workers =
+            parse_max_global_workers(std::env::var(MAX_GLOBAL_WORKERS_ENV).ok().as_deref());
+        Ok(Arc::new(Self {
+            apk: Mutex::default(),
+            auth: crate::auth::Auth::default(),
+            repos: Mutex::default(),
+            agent: crate::process::Agent::new(
+                app_servers.clone(),
+                acp_servers.clone(),
+                dir.clone(),
+                antigravity_quota.clone(),
+            ),
+            app_servers,
+            acp_servers,
+            antigravity_quota,
+            dir,
+            db: Mutex::new(db),
+            readers: Mutex::default(),
+            snapshot_views: Default::default(),
+            events,
+            terminal_events,
+            terminals,
+            auth_cache: crate::remote_storage::RemoteAuthCache::new(),
+            jobs: Mutex::default(),
+            worker_pool: Mutex::new(WorkerPool::new(max_global_workers)),
+            finished: Condvar::new(),
+            gates: Mutex::default(),
+            worktrees: Mutex::default(),
+            peer_transport: Mutex::new(Arc::new(crate::handoff::OfflinePeerTransport)),
+        }))
+    }
+    pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        f(&self.db.lock().expect("database lock poisoned"))
+    }
+    pub fn read_snapshot<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        struct PooledReader<'a>(&'a State, Option<Connection>);
+        impl Drop for PooledReader<'_> {
+            fn drop(&mut self) {
+                if let Some(db) = self.1.take() {
+                    let mut pool = self.0.readers.lock().expect("reader pool poisoned");
+                    if pool.len() < 4 {
+                        pool.push(db);
+                    }
+                }
+            }
+        }
+        let db = match self.readers.lock().expect("reader pool poisoned").pop() {
+            Some(db) => db,
+            None => {
+                let db = Connection::open_with_flags(
+                    self.dir.join("workbench.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                db.busy_timeout(Duration::from_secs(5))?;
+                db
+            }
+        };
+        let mut reader = PooledReader(self, Some(db));
+        let tx = reader.1.as_mut().expect("pooled reader").transaction()?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+    pub fn write<T>(&self, topic: &str, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut db = self.db.lock().expect("database lock poisoned");
+        let tx = db.transaction()?;
+        let value = f(&tx)?;
+        tx.prepare_cached("UPDATE sequence SET n=n+1")?
+            .execute([])?;
+        tx.commit()?;
+        drop(db);
+        self.notify(topic);
+        Ok(value)
+    }
+    pub fn write_silent<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut db = self.db.lock().expect("database lock poisoned");
+        let tx = db.transaction()?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+    pub fn notify(&self, topic: &str) {
+        let _ = self.events.send(topic.to_owned());
+    }
+    /// Returns the active peer-to-peer RPC transport configured on this state.
+    pub fn peer_transport(&self) -> Arc<dyn crate::handoff::PeerTransport> {
+        self.peer_transport
+            .lock()
+            .expect("peer transport lock poisoned")
+            .clone()
+    }
+    /// Replaces the peer-to-peer RPC transport (used by gateway wiring and multi-state tests).
+    pub fn set_peer_transport(&self, transport: Arc<dyn crate::handoff::PeerTransport>) {
+        *self
+            .peer_transport
+            .lock()
+            .expect("peer transport lock poisoned") = transport;
+    }
+    pub(crate) fn ensure_local_identity_in(
+        db: &Connection,
+    ) -> Result<(String, String, workbench_protocol::SigningKey)> {
+        let initialized = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_config WHERE id=1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !initialized {
+            let key =
+                workbench_protocol::SigningKey::from_bytes(&workbench_protocol::random_bytes()?);
+            let name = std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "PC".into());
+            db.execute(
+                "INSERT OR IGNORE INTO remote_config(id,pc_id,pc_name,secret_key,public_key) VALUES(1,?,?,?,?)",
+                params![
+                    id(),
+                    name,
+                    hex::encode(key.to_bytes()),
+                    hex::encode(key.verifying_key().as_bytes())
+                ],
+            )?;
+        }
+        let (pc, name, secret_hex, public_hex): (String, String, String, String) = db.query_row(
+            "SELECT pc_id, pc_name, secret_key, public_key FROM remote_config WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let identity = workbench_protocol::SigningKey::from_bytes(
+            &workbench_protocol::decode_lower_hex::<32>(&secret_hex)?,
+        );
+        let public = workbench_protocol::decode_lower_hex::<32>(&public_hex)?;
+        ensure!(
+            workbench_protocol::valid_id(&pc) && identity.verifying_key().as_bytes() == &public,
+            "PC 身份无效"
+        );
+        Ok((pc, name, identity))
+    }
+    pub(crate) fn ensure_local_identity(
+        &self,
+    ) -> Result<(String, String, workbench_protocol::SigningKey)> {
+        self.write_silent(Self::ensure_local_identity_in)
+    }
+    pub fn gate(&self, scope: &'static str, key: &str) -> Arc<Mutex<()>> {
+        shared_gate(&self.gates, scope, key)
+    }
+    pub(crate) fn worktree_gate(&self, dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        shared_gate(&self.worktrees, "task-worktree", &dir.to_string_lossy())
+    }
+    pub fn candidate_stopping(&self, owner: &str, token: &str) -> bool {
+        self.jobs
+            .lock()
+            .expect("job lock poisoned")
+            .iter()
+            .any(|j| {
+                j.owner == owner
+                    && j.candidate
+                        .as_ref()
+                        .is_some_and(|run| run.token == token && run.stopping)
+            })
+    }
+    pub fn stop_candidate(&self, root: &str, owner: &str, token: &str) -> Result<Value> {
+        let mut jobs = self.jobs.lock().expect("job lock poisoned");
+        let job = jobs
+            .iter_mut()
+            .rev()
+            .find(|j| j.owner == owner && j.candidate.is_some())
+            .context("候选运行已结束")?;
+        let run = job.candidate.as_mut().expect("candidate run");
+        ensure!(run.root == root && run.token == token, "候选运行已更新");
+        ensure!(!run.finishing || run.stopping, "候选正在提交结果");
+        run.stopping = true;
+        job.cancel.cancel();
+        self.finished.notify_all();
+        self.notify(root);
+        Ok(json!({"accepted":true,"run":token}))
+    }
+    pub fn finish_candidate(&self, owner: &str, flag: &Cancellation) -> Option<bool> {
+        let mut jobs = self.jobs.lock().expect("job lock poisoned");
+        let job = jobs
+            .iter_mut()
+            .rev()
+            .find(|j| j.owner == owner && j.candidate.is_some())?;
+        if !job.cancel.same_channel(flag) {
+            return None;
+        }
+        let run = job.candidate.as_mut()?;
+        if run.finishing {
+            return None;
+        }
+        run.finishing = true;
+        Some(run.stopping)
+    }
+    pub fn active(&self) -> usize {
+        self.jobs.lock().expect("job lock poisoned").len()
+    }
+    /// Returns the configured process-wide worker concurrency limit.
+    pub fn max_global_workers(&self) -> usize {
+        self.worker_pool
+            .lock()
+            .expect("worker pool lock poisoned")
+            .max_workers
+    }
+    /// Overrides the process-wide worker concurrency limit in tests, falling back to default on `0`.
+    #[cfg(test)]
+    pub(crate) fn set_max_global_workers(&self, limit: usize) {
+        let mut pool = self.worker_pool.lock().expect("worker pool lock poisoned");
+        pool.max_workers = if limit == 0 {
+            DEFAULT_MAX_GLOBAL_WORKERS
+        } else {
+            limit
+        };
+    }
+    /// Returns the number of currently occupied process-wide worker slots.
+    pub fn active_worker_slots(&self) -> usize {
+        self.worker_pool
+            .lock()
+            .expect("worker pool lock poisoned")
+            .active_workers
+    }
+    /// Atomically reserves a global worker slot, or enqueues `(root, session_id)` once in FIFO
+    /// order if all global slots are currently occupied.
+    pub(crate) fn try_acquire_worker_slot_or_enqueue(
+        self: &Arc<Self>,
+        root: &str,
+        session_id: &str,
+    ) -> Option<WorkerSlot> {
+        let mut pool = self.worker_pool.lock().expect("worker pool lock poisoned");
+        if pool.active_workers < pool.max_workers {
+            pool.active_workers += 1;
+            return Some(WorkerSlot {
+                state: Some(Arc::clone(self)),
+            });
+        }
+        pool.enqueue_waiting(root, session_id);
+        None
+    }
+    /// Removes `(root, session_id)` from the waiting queue if present.
+    pub(crate) fn remove_waiting_session(&self, root: &str, session_id: &str) {
+        self.worker_pool
+            .lock()
+            .expect("worker pool lock poisoned")
+            .waiting_sessions
+            .retain(|(r, s)| !(r == root && s == session_id));
+    }
+    /// Pops the oldest waiting session `(root, session_id)` if at least one global slot is free.
+    pub(crate) fn take_waiting_session_if_available(&self) -> Option<(String, String)> {
+        let mut pool = self.worker_pool.lock().expect("worker pool lock poisoned");
+        if pool.active_workers >= pool.max_workers {
+            return None;
+        }
+        pool.waiting_sessions.pop_front()
+    }
+    fn release_worker_slot(&self) -> bool {
+        let mut pool = self.worker_pool.lock().expect("worker pool lock poisoned");
+        pool.active_workers = pool.active_workers.saturating_sub(1);
+        !pool.waiting_sessions.is_empty()
+    }
+    pub fn active_terminals(&self) -> usize {
+        self.terminals.active_count()
+    }
+    pub fn interacted_active_terminals(&self) -> usize {
+        self.terminals.interacted_active_count()
+    }
+    pub fn has_other_candidate(&self, owner: &str, finished: Option<&str>) -> bool {
+        self.jobs
+            .lock()
+            .expect("job lock poisoned")
+            .iter()
+            .any(|j| {
+                j.owner == owner
+                    && j.candidate
+                        .as_ref()
+                        .is_some_and(|run| Some(run.token.as_str()) != finished)
+            })
+    }
+    pub fn is_busy(&self, owner: &str, key: &str) -> bool {
+        self.jobs
+            .lock()
+            .expect("job lock poisoned")
+            .iter()
+            .any(|job| job.owner == owner && job.key == key)
+    }
+    pub fn cancel(&self, owner: &str, key: Option<&str>) {
+        for job in self.jobs.lock().expect("job lock poisoned").iter() {
+            if job.owner == owner && key.is_none_or(|wanted| wanted == job.key) {
+                job.cancel.cancel()
+            }
+        }
+        self.finished.notify_all();
+    }
+    pub fn drain(&self, owner: &str) {
+        let jobs = self.jobs.lock().expect("job lock poisoned");
+        drop(
+            self.finished
+                .wait_while(jobs, |j| j.iter().any(|job| job.owner == owner))
+                .expect("job lock poisoned"),
+        );
+    }
+    pub(crate) fn drain_key(&self, owner: &str, key: &str) {
+        let jobs = self.jobs.lock().expect("job lock poisoned");
+        drop(
+            self.finished
+                .wait_while(jobs, |j| {
+                    j.iter().any(|job| job.owner == owner && job.key == key)
+                })
+                .expect("job lock poisoned"),
+        );
+    }
+    #[cfg(test)]
+    pub(crate) fn drain_timeout(&self, owner: &str, timeout: std::time::Duration) -> bool {
+        let jobs = self.jobs.lock().expect("job lock poisoned");
+        let (_jobs, result) = self
+            .finished
+            .wait_timeout_while(jobs, timeout, |jobs| jobs.iter().any(|j| j.owner == owner))
+            .expect("job lock poisoned");
+        !result.timed_out()
+    }
+    pub fn launch(
+        self: &Arc<Self>,
+        owner: &str,
+        key: &str,
+        work: impl FnOnce(Arc<Self>, Cancellation) + Send + 'static,
+    ) {
+        self.register_job(owner, key).start(work)
+    }
+    pub(crate) fn register_job(self: &Arc<Self>, owner: &str, key: &str) -> RegisteredJob {
+        self.register(Job::new(owner, key))
+    }
+    pub(crate) fn register_task(
+        self: &Arc<Self>,
+        owner: &str,
+        task: &str,
+        attempt: &str,
+    ) -> (RegisteredJob, TaskControl) {
+        let mut job = Job::new(owner, attempt);
+        let (sender, control) = TaskControl::channel(&job.cancel);
+        job.task = Some((task.to_owned(), sender));
+        (self.register(job), control)
+    }
+    pub(crate) fn notify_task(
+        &self,
+        owner: &str,
+        task: &str,
+        attempt: &str,
+        instruction: TaskInstruction,
+    ) -> Option<TaskReceipt> {
+        let jobs = self.jobs.lock().expect("job lock poisoned");
+        let job = jobs
+            .iter()
+            .rev()
+            .find(|job| job.owner == owner && job.task_id() == Some(task))?;
+        if job.key != attempt {
+            return None;
+        }
+        let (_, sender) = job.task.as_ref()?;
+        sender.notify(instruction, &job.cancel)
+    }
+    pub fn register_candidate(
+        self: &Arc<Self>,
+        root: &str,
+        owner: &str,
+        token: &str,
+    ) -> RegisteredJob {
+        self.register_delivery(root, owner, token, None)
+    }
+
+    pub fn register_delivery(
+        self: &Arc<Self>,
+        root: &str,
+        owner: &str,
+        token: &str,
+        queue: Option<String>,
+    ) -> RegisteredJob {
+        let run = CandidateRun {
+            queue,
+            root: root.to_owned(),
+            token: token.to_owned(),
+            stopping: false,
+            finishing: false,
+        };
+        let mut job = Job::new(owner, "candidate");
+        job.candidate = Some(run);
+        self.register(job)
+    }
+    pub fn wait_delivery_turn(
+        &self,
+        queue: &str,
+        token: &str,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        let jobs = self.jobs.lock().expect("job lock poisoned");
+        drop(
+            self.finished
+                .wait_while(jobs, |jobs| {
+                    !cancel.is_cancelled()
+                        && jobs
+                            .iter()
+                            .filter_map(|job| job.candidate.as_ref())
+                            .find(|run| run.queue.as_deref() == Some(queue))
+                            .is_some_and(|first| first.token != token)
+                })
+                .expect("job lock poisoned"),
+        );
+        ensure!(!cancel.is_cancelled(), "候选已停止");
+        Ok(())
+    }
+
+    fn register(self: &Arc<Self>, next: Job) -> RegisteredJob {
+        let flag = next.cancel.clone();
+        let mut jobs = self.jobs.lock().expect("job lock poisoned");
+        for job in jobs.iter().filter(|job| {
+            job.owner == next.owner
+                && match next.task_id() {
+                    Some(task) => job.task_id() == Some(task),
+                    None => job.task.is_none() && job.key == next.key,
+                }
+        }) {
+            job.cancel.cancel();
+        }
+        self.finished.notify_all();
+        jobs.push(next);
+        drop(jobs);
+        self.notify("activity");
+        RegisteredJob {
+            state: self.clone(),
+            cancel: flag,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.acp_servers.close_all();
+        self.app_servers.close_all();
+        self.terminals.close_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_upgrades_124_and_125_to_126_preserving_personal_data_and_cleaning_legacy_columns() -> Result<()> {
+        for initial_version in [124_i64, 125_i64] {
+            let dir = tempfile::tempdir()?;
+            let db_path = dir.path().join("workbench.sqlite");
+            let db = Connection::open(&db_path)?;
+            db.execute_batch(
+                "CREATE TABLE sequence(n INTEGER NOT NULL) STRICT;
+                 INSERT INTO sequence VALUES(0);
+                 CREATE TABLE projects(root TEXT PRIMARY KEY) STRICT;
+                 CREATE TABLE sessions(
+                   id TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES projects(root), goal TEXT NOT NULL,
+                   state TEXT NOT NULL DEFAULT 'draft', rev INTEGER NOT NULL DEFAULT 0,
+                   analyzing INTEGER NOT NULL DEFAULT 0, analysis TEXT, plan TEXT, question TEXT, error TEXT,
+                   branch TEXT NOT NULL, base TEXT NOT NULL, candidate TEXT, dir TEXT,
+                   skip_verification INTEGER NOT NULL DEFAULT 0,
+                   lead_config TEXT NOT NULL DEFAULT '{\"provider\":\"codex\",\"model\":null,\"effort\":null}',
+                   worker_config TEXT NOT NULL DEFAULT '{\"provider\":\"codex\",\"model\":null,\"effort\":null}',
+                   candidate_run TEXT, reviewer_enabled INTEGER NOT NULL DEFAULT 0,
+                   handoff_to_pc TEXT, handoff_from_pc TEXT,
+                   compute_policy TEXT NOT NULL DEFAULT 'auto', verify_policy TEXT NOT NULL DEFAULT 'auto',
+                   require_peer_approval INTEGER NOT NULL DEFAULT 0, analysis_started_at INTEGER,
+                   read_only INTEGER NOT NULL DEFAULT 0
+                 ) STRICT;
+                 CREATE INDEX sessions_root ON sessions(root);
+                 CREATE TABLE messages(
+                   id INTEGER PRIMARY KEY, requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                   role TEXT NOT NULL, content TEXT NOT NULL, attachments TEXT NOT NULL DEFAULT '[]',
+                   discussion TEXT, author_device TEXT, author_name TEXT, target_task_id TEXT, delivery_status TEXT,
+                   delivery_attempt TEXT, task_instruction TEXT, delivery_seq INTEGER, analysis_state TEXT,
+                   created_at INTEGER, analysis_duration_ms INTEGER, analysis_steps TEXT, correction TEXT
+                 ) STRICT;
+                 CREATE TABLE tasks(
+                   id TEXT PRIMARY KEY, requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                   source INTEGER REFERENCES messages(id), plan_key TEXT NOT NULL, definition TEXT NOT NULL,
+                   ordinal INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'waiting', enabled INTEGER NOT NULL DEFAULT 1,
+                   stage TEXT NOT NULL DEFAULT '等待依赖', current_attempt TEXT, artifact TEXT, dir TEXT, error TEXT,
+                   created_at INTEGER NOT NULL DEFAULT 0, fresh_session INTEGER NOT NULL DEFAULT 0, executed_on_pc TEXT
+                 ) STRICT;
+                 CREATE TABLE task_runs(
+                   attempt TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                   thread TEXT NOT NULL, untracked TEXT NOT NULL, inputs TEXT NOT NULL, expected_head TEXT,
+                   usage TEXT, provider TEXT NOT NULL DEFAULT 'codex', model_override INTEGER NOT NULL DEFAULT 0,
+                   effort_override INTEGER NOT NULL DEFAULT 0, session_model TEXT
+                 ) STRICT;
+                 CREATE TABLE worktrees(id TEXT PRIMARY KEY,requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,dir TEXT NOT NULL,base TEXT NOT NULL,task TEXT,artifact TEXT) STRICT;
+                 CREATE TABLE integration_results(
+                   fingerprint TEXT NOT NULL, resolution TEXT NOT NULL, head TEXT NOT NULL, checksum TEXT NOT NULL,
+                   worktree TEXT REFERENCES worktrees(id) ON UPDATE CASCADE ON DELETE CASCADE,
+                   expires_at INTEGER, PRIMARY KEY(fingerprint,resolution)
+                 ) STRICT;
+                 CREATE TABLE timeline(id INTEGER PRIMARY KEY,requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,task TEXT,attempt TEXT,at INTEGER NOT NULL,event TEXT NOT NULL) STRICT;
+                 CREATE TABLE receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,owner TEXT NOT NULL) STRICT;
+                 CREATE TABLE retrospectives(kind TEXT NOT NULL,session_id TEXT NOT NULL,updated_at INTEGER NOT NULL,report TEXT NOT NULL,PRIMARY KEY(kind,session_id)) STRICT;",
+            )?;
+            db.execute_batch(include_str!("candidate_review.sql"))?;
+            db.execute_batch(include_str!("coordinator_schema.sql"))?;
+            if initial_version == 124 {
+                db.execute_batch(
+                    "CREATE TABLE remote_config(
+                       id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+                       pc_id TEXT NOT NULL, pc_name TEXT NOT NULL, secret_key TEXT NOT NULL, public_key TEXT NOT NULL,
+                       relay_url TEXT NOT NULL DEFAULT '', relay_secret TEXT NOT NULL DEFAULT '',
+                       prevent_sleep INTEGER NOT NULL DEFAULT 0
+                     ) STRICT;",
+                )?;
+            } else {
+                db.execute_batch(
+                    "CREATE TABLE remote_config(
+                       id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+                       pc_id TEXT NOT NULL, pc_name TEXT NOT NULL, secret_key TEXT NOT NULL, public_key TEXT NOT NULL,
+                       relay_url TEXT NOT NULL DEFAULT '', relay_secret TEXT NOT NULL DEFAULT '',
+                       prevent_sleep INTEGER NOT NULL DEFAULT 0,
+                       tunnel_domain TEXT NOT NULL DEFAULT '', tunnel_token TEXT NOT NULL DEFAULT '',
+                       tunnel_port INTEGER NOT NULL DEFAULT 8787, cloudflared_path TEXT NOT NULL DEFAULT ''
+                     ) STRICT;",
+                )?;
+            }
+            db.execute_batch(
+                "CREATE TABLE remote_devices(
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL, public_key TEXT NOT NULL UNIQUE,
+                   created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
+                   kind TEXT NOT NULL DEFAULT 'mobile', allowed_roots TEXT NOT NULL DEFAULT '*',
+                   allowed_session TEXT, expires_at INTEGER
+                 ) STRICT;
+                 CREATE TABLE listed_projects(root TEXT PRIMARY KEY REFERENCES projects(root) ON DELETE CASCADE) STRICT;
+                 CREATE TABLE project_list_import(id INTEGER PRIMARY KEY CHECK(id=1)) STRICT;
+                 CREATE TABLE uploads(
+                   handle TEXT PRIMARY KEY, device TEXT NOT NULL REFERENCES remote_devices(id) ON DELETE CASCADE,
+                   name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, created_at INTEGER NOT NULL
+                 ) STRICT;
+                 CREATE TABLE message_files(
+                   id TEXT PRIMARY KEY, message INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                   name TEXT NOT NULL, mime TEXT NOT NULL, content TEXT NOT NULL
+                 ) STRICT;
+                 CREATE TABLE remote_peers(
+                   pc_id TEXT PRIMARY KEY,
+                   name TEXT NOT NULL,
+                   host_public_key TEXT NOT NULL UNIQUE,
+                   relay_url TEXT NOT NULL DEFAULT '',
+                   client_ticket TEXT NOT NULL DEFAULT '',
+                   direct_endpoints TEXT NOT NULL DEFAULT '[]',
+                   role TEXT NOT NULL CHECK(role IN ('owner','collaborator','reviewer')),
+                   share_compute INTEGER NOT NULL DEFAULT 1,
+                   preferred_verifier INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL,
+                   last_seen_at INTEGER NOT NULL
+                 ) STRICT;
+                 CREATE TABLE repo_identities(
+                   root TEXT PRIMARY KEY REFERENCES projects(root) ON DELETE CASCADE,
+                   fingerprint TEXT NOT NULL,
+                   origin_url TEXT NOT NULL DEFAULT '',
+                   root_commit TEXT NOT NULL DEFAULT ''
+                 ) STRICT;
+                 CREATE TABLE peer_repo_overrides(
+                   peer_pc_id TEXT NOT NULL REFERENCES remote_peers(pc_id) ON DELETE CASCADE,
+                   local_root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+                   remote_root TEXT NOT NULL,
+                   PRIMARY KEY(peer_pc_id, local_root)
+                 ) STRICT;
+                 CREATE TABLE peer_reviews(
+                   id TEXT PRIMARY KEY,
+                   requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                   rev INTEGER NOT NULL,
+                   base TEXT NOT NULL,
+                   candidate TEXT NOT NULL,
+                   device_id TEXT NOT NULL,
+                   author_name TEXT NOT NULL,
+                   verdict TEXT NOT NULL CHECK(verdict IN ('approve','request_changes','comment')),
+                   summary TEXT NOT NULL DEFAULT '',
+                   comments TEXT NOT NULL DEFAULT '[]',
+                   created_at INTEGER NOT NULL
+                 ) STRICT;
+                 CREATE TABLE remote_peer_cache(
+                   peer_pc_id TEXT NOT NULL REFERENCES remote_peers(pc_id) ON DELETE CASCADE,
+                   cache_key TEXT NOT NULL,
+                   payload BLOB NOT NULL,
+                   updated_at INTEGER NOT NULL,
+                   PRIMARY KEY(peer_pc_id, cache_key)
+                 ) STRICT;",
+            )?;
+
+            let key = workbench_protocol::SigningKey::from_bytes(&[0x42u8; 32]);
+            let sk_hex = hex::encode(key.to_bytes());
+            let pk_hex = hex::encode(key.verifying_key().as_bytes());
+            db.execute(
+                "INSERT INTO remote_config(id, enabled, pc_id, pc_name, secret_key, public_key, relay_url, relay_secret, prevent_sleep)
+                 VALUES(1, 1, 'pc-legacy', 'LegacyDesk', ?, ?, 'wss://old.example/ws', 'old-secret', 1)",
+                params![sk_hex, pk_hex],
+            )?;
+            db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, branch, base, candidate, compute_policy, verify_policy, require_peer_approval)
+                 VALUES('s-await', '/repo', 'awaiting goal', 'awaiting_review_findings', 'main', 'base1', 'cand1', 'pin:peer', 'local', 1)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement, role, content) VALUES('s-await', 'user', 'hello')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, executed_on_pc)
+                 VALUES('t-1', 's-await', 'k1', '{}', 0, 'artifact_ready', 'pc-worker')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO peer_reviews(id, requirement, rev, base, candidate, device_id, author_name, verdict, summary, comments, created_at)
+                 VALUES('pr-1', 's-await', 0, 'base1', 'cand1', 'dev-rev', 'Alice', 'request_changes', 'fix', '[]', 1)",
+                [],
+            )?;
+            db.execute_batch(
+                "INSERT INTO remote_devices(id, name, public_key, created_at, last_seen_at, kind, allowed_roots, allowed_session, expires_at) VALUES
+                   ('dev-mobile', 'MyPhone', 'pk-m', 10, 20, 'mobile', '*', NULL, NULL),
+                   ('dev-owner', 'MyLaptop', 'pk-o', 11, 21, 'owner_pc', '*', NULL, NULL),
+                   ('dev-collab', 'BobCollab', 'pk-c', 12, 22, 'collaborator', '[\"/repo\"]', 's-await', 99999),
+                   ('dev-rev', 'AliceRev', 'pk-r', 13, 23, 'reviewer', '*', NULL, NULL);
+                 INSERT INTO uploads(handle, device, name, mime, bytes, created_at) VALUES
+                   ('up-keep', 'dev-mobile', 'a.png', 'image/png', 10, 1),
+                   ('up-drop', 'dev-collab', 'b.png', 'image/png', 10, 1);
+                 INSERT INTO remote_peers(pc_id, name, host_public_key, relay_url, client_ticket, direct_endpoints, role, share_compute, preferred_verifier, created_at, last_seen_at) VALUES
+                   ('peer-owner', 'HomePC', 'hpk-o', 'wss://home.example/ws', 'tk', '[]', 'owner', 1, 1, 100, 200),
+                   ('peer-collab', 'TeamPC', 'hpk-c', '', '', '[]', 'collaborator', 0, 0, 101, 201),
+                   ('peer-rev', 'RevPC', 'hpk-r', '', '', '[]', 'reviewer', 0, 0, 102, 202);
+                 INSERT INTO peer_repo_overrides(peer_pc_id, local_root, remote_root) VALUES
+                   ('peer-owner', '/repo', 'D:/repo'),
+                   ('peer-collab', '/repo', 'D:/collab');",
+            )?;
+            db.pragma_update(None, "user_version", initial_version)?;
+            drop(db);
+
+            let fresh_dir = tempfile::tempdir()?;
+            let fresh_st = State::open(fresh_dir.path())?;
+            let st = State::open(dir.path())?;
+
+            let table_columns = |conn: &Connection, table: &str| -> Result<Vec<String>> {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(cols)
+            };
+
+            st.read(|db| {
+                let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                assert_eq!(ver, SCHEMA);
+                assert_eq!(SCHEMA, 127);
+
+                let pr_exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(!pr_exists);
+
+                let sess_state: String = db.query_row(
+                    "SELECT state FROM sessions WHERE id='s-await'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(sess_state, "artifact_ready");
+
+                let devices: Vec<(String, String)> = db
+                    .prepare("SELECT id, kind FROM remote_devices ORDER BY id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(
+                    devices,
+                    vec![
+                        ("dev-mobile".into(), "mobile".into()),
+                        ("dev-owner".into(), "owner_pc".into()),
+                    ]
+                );
+
+                let peers: Vec<(String, String, String)> = db
+                    .prepare("SELECT pc_id, role, relay_url FROM remote_peers ORDER BY pc_id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(
+                    peers,
+                    vec![(
+                        "peer-owner".into(),
+                        "owner".into(),
+                        "wss://home.example/ws".into(),
+                    )]
+                );
+
+                let override_peers: Vec<String> = db
+                    .prepare("SELECT peer_pc_id FROM peer_repo_overrides")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(override_peers, vec!["peer-owner".to_owned()]);
+
+                fresh_st.read(|fresh_db| {
+                    for table in [
+                        "sessions",
+                        "tasks",
+                        "remote_config",
+                        "remote_devices",
+                        "remote_peers",
+                    ] {
+                        assert_eq!(
+                            table_columns(db, table)?,
+                            table_columns(fresh_db, table)?,
+                            "column mismatch on {table} after upgrading from {initial_version}"
+                        );
+                    }
+                    Ok(())
+                })
+            })?;
+            drop(st);
+            drop(fresh_st);
+
+            // Reopening an already-migrated schema-127 database is idempotent.
+            let reopened = State::open(dir.path())?;
+            reopened.read(|db| {
+                let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                assert_eq!(ver, SCHEMA);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    const LEGACY_BUILD_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS build_settings(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    concurrency INTEGER NOT NULL CHECK(concurrency>0)
+) STRICT;
+INSERT INTO build_settings(id,concurrency) VALUES(1,2) ON CONFLICT(id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS build_repo_configs(
+    root TEXT PRIMARY KEY,
+    revision TEXT NOT NULL,
+    config TEXT NOT NULL CHECK(json_valid(config) AND json_type(config,'$.projects') IS 'array'),
+    selected_project_ids TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(selected_project_ids) AND json_type(selected_project_ids)='array')
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS build_items(
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    batch_id TEXT NOT NULL,
+    root TEXT NOT NULL,
+    project_key TEXT NOT NULL,
+    target TEXT NOT NULL,
+    retry_of TEXT UNIQUE REFERENCES build_items(id),
+    status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN
+        ('queued','running','cancelling','succeeded','failed','cancelled','interrupted')),
+    queued_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    exit_code INTEGER,
+    error TEXT,
+    artifacts TEXT NOT NULL DEFAULT '[]'
+) STRICT;
+CREATE INDEX IF NOT EXISTS build_queue ON build_items(status,seq);
+CREATE UNIQUE INDEX IF NOT EXISTS build_active_project ON build_items(project_key)
+    WHERE status IN ('running','cancelling');
+
+CREATE TABLE IF NOT EXISTS build_item_versions(
+    item_id TEXT PRIMARY KEY REFERENCES build_items(id) ON DELETE CASCADE,
+    config TEXT NOT NULL CHECK(json_valid(config)),
+    current_values TEXT NOT NULL CHECK(json_valid(current_values)),
+    next_values TEXT NOT NULL CHECK(json_valid(next_values)),
+    retry_blocked_reason TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS build_version_fields(
+    item_id TEXT NOT NULL REFERENCES build_item_versions(item_id) ON DELETE CASCADE,
+    file_key TEXT NOT NULL,
+    field TEXT NOT NULL,
+    is_number INTEGER NOT NULL,
+    expected TEXT NOT NULL,
+    reserved TEXT NOT NULL,
+    written INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(item_id,file_key,field)
+) STRICT;
+CREATE INDEX IF NOT EXISTS build_field_queue ON build_version_fields(file_key,field);
+
+CREATE VIEW IF NOT EXISTS build_reservation_origins AS
+SELECT i.id, CASE WHEN i.retry_of IS NULL THEN i.batch_id ELSE (
+    WITH RECURSIVE lineage(batch_id,retry_of) AS (
+        SELECT i.batch_id,i.retry_of
+        UNION ALL
+        SELECT p.batch_id,p.retry_of FROM build_items p JOIN lineage l ON p.id=l.retry_of
+    )
+    SELECT batch_id FROM lineage WHERE retry_of IS NULL
+) END AS batch_id FROM build_items i;
+
+CREATE TRIGGER IF NOT EXISTS build_retry_blocked
+BEFORE INSERT ON build_items
+WHEN NEW.retry_of IS NOT NULL AND EXISTS(
+    SELECT 1 FROM build_item_versions
+    WHERE item_id=NEW.retry_of AND retry_blocked_reason IS NOT NULL
+)
+BEGIN
+    SELECT RAISE(ABORT,'版本文件需要手动修复，请重新发起构建');
+END;
+
+CREATE TABLE IF NOT EXISTS build_logs(
+    seq INTEGER PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES build_items(id) ON DELETE CASCADE,
+    content TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
+"#;
+
+    const LEGACY_BUILD_TABLES: [&str; 6] = [
+        "build_settings",
+        "build_repo_configs",
+        "build_items",
+        "build_item_versions",
+        "build_version_fields",
+        "build_logs",
+    ];
+
+    fn seed_legacy_build_tables(db: &Connection) -> Result<()> {
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.execute_batch(LEGACY_BUILD_SCHEMA)?;
+        db.execute_batch(
+            r#"INSERT INTO build_repo_configs(root, revision, config, selected_project_ids)
+               VALUES('/repo', 'rev-1', '{"projects":[]}', '[]');
+               INSERT INTO build_items(id, batch_id, root, project_key, target, retry_of, status, queued_at)
+               VALUES
+                 ('item-failed', 'batch-1', '/repo', '/repo', '{}', NULL, 'failed', 1000),
+                 ('item-running', 'batch-2', '/repo', '/repo', '{}', 'item-failed', 'running', 1001);
+               INSERT INTO build_item_versions(item_id, config, current_values, next_values)
+               VALUES('item-running', '{}', '{}', '{}');
+               INSERT INTO build_version_fields(item_id, file_key, field, is_number, expected, reserved, written)
+               VALUES('item-running', 'package.json', 'version', 0, '1.0.0', '1.0.1', 0);
+               INSERT INTO build_logs(item_id, content)
+               VALUES('item-running', 'legacy build log');"#,
+        )?;
+        Ok(())
+    }
+
+    fn assert_fk_clean(db: &Connection) -> Result<()> {
+        let fk_enabled: i64 = db.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+        assert_eq!(fk_enabled, 1, "foreign_keys pragma should be enabled");
+        assert!(
+            !db.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "foreign_key_check reported violations"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_database_opens_at_schema_127_without_build_tables_and_passes_fk_check() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        st.read(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_eq!(SCHEMA, 127);
+            assert_fk_clean(db)?;
+
+            let build_objects: i64 = db.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'build_%'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                build_objects, 0,
+                "fresh db should not create build_* objects"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn legacy_database_with_build_tables_opens_and_preserves_history_with_valid_fks() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        drop(State::open(dir.path())?);
+
+        let db_path = dir.path().join("workbench.sqlite");
+        let db = Connection::open(&db_path)?;
+        seed_legacy_build_tables(&db)?;
+        assert_fk_clean(&db)?;
+        drop(db);
+
+        let st = State::open(dir.path())?;
+        st.read(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_fk_clean(db)?;
+            for table in LEGACY_BUILD_TABLES {
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+                    [table],
+                    |r| r.get(0),
+                )?;
+                assert!(exists, "historical table {table} should remain intact");
+            }
+            let status: String = db.query_row(
+                "SELECT status FROM build_items WHERE id='item-running'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                status, "running",
+                "startup must not mutate legacy build_items"
+            );
+            let log_count: i64 =
+                db.query_row("SELECT count(*) FROM build_logs", [], |r| r.get(0))?;
+            assert_eq!(log_count, 1);
+            Ok(())
+        })?;
+        drop(st);
+
+        // Also verify migrating a schema-126 database with historical build_* tables to 127.
+        let db = Connection::open(&db_path)?;
+        db.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN reviewer_config;
+             ALTER TABLE sessions DROP COLUMN skip_module_verification;
+             ALTER TABLE sessions DROP COLUMN skip_full_verification;
+             ALTER TABLE sessions ADD COLUMN skip_verification INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        db.pragma_update(None, "user_version", 126)?;
+        drop(db);
+
+        let migrated = State::open(dir.path())?;
+        migrated.read(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_fk_clean(db)?;
+            for table in LEGACY_BUILD_TABLES {
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+                    [table],
+                    |r| r.get(0),
+                )?;
+                assert!(
+                    exists,
+                    "historical table {table} should survive 126->127 migration"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn parse_max_global_workers_handles_valid_and_invalid_values() {
+        assert_eq!(parse_max_global_workers(None), DEFAULT_MAX_GLOBAL_WORKERS);
+        assert_eq!(
+            parse_max_global_workers(Some("")),
+            DEFAULT_MAX_GLOBAL_WORKERS
+        );
+        assert_eq!(
+            parse_max_global_workers(Some("   ")),
+            DEFAULT_MAX_GLOBAL_WORKERS
+        );
+        assert_eq!(
+            parse_max_global_workers(Some("0")),
+            DEFAULT_MAX_GLOBAL_WORKERS
+        );
+        assert_eq!(
+            parse_max_global_workers(Some("-4")),
+            DEFAULT_MAX_GLOBAL_WORKERS
+        );
+        assert_eq!(
+            parse_max_global_workers(Some("abc")),
+            DEFAULT_MAX_GLOBAL_WORKERS
+        );
+        assert_eq!(parse_max_global_workers(Some("3")), 3);
+        assert_eq!(parse_max_global_workers(Some(" 12 ")), 12);
+    }
+
+    #[test]
+    fn worker_pool_tracks_slots_and_deduplicates_waiting_sessions_fifo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        st.set_max_global_workers(0);
+        assert_eq!(st.max_global_workers(), DEFAULT_MAX_GLOBAL_WORKERS);
+        st.set_max_global_workers(2);
+        assert_eq!(st.max_global_workers(), 2);
+        assert_eq!(st.active_worker_slots(), 0);
+
+        let slot1 = st
+            .try_acquire_worker_slot_or_enqueue("r1", "s1")
+            .expect("first slot");
+        let slot2 = st
+            .try_acquire_worker_slot_or_enqueue("r1", "s2")
+            .expect("second slot");
+        assert_eq!(st.active_worker_slots(), 2);
+
+        assert!(st.try_acquire_worker_slot_or_enqueue("r1", "s3").is_none());
+        assert!(st.try_acquire_worker_slot_or_enqueue("r2", "s4").is_none());
+        // Re-enqueuing an existing session keeps its original FIFO position without duplicates.
+        assert!(st.try_acquire_worker_slot_or_enqueue("r1", "s3").is_none());
+        assert_eq!(st.take_waiting_session_if_available(), None);
+
+        assert!(slot1.release());
+        assert_eq!(st.active_worker_slots(), 1);
+        assert_eq!(
+            st.take_waiting_session_if_available(),
+            Some(("r1".into(), "s3".into()))
+        );
+        st.remove_waiting_session("r2", "s4");
+        assert_eq!(st.take_waiting_session_if_available(), None);
+
+        let slot3 = st
+            .try_acquire_worker_slot_or_enqueue("r1", "s3")
+            .expect("reacquired slot");
+        assert!(st.try_acquire_worker_slot_or_enqueue("r3", "s5").is_none());
+        drop(slot2);
+        assert_eq!(st.active_worker_slots(), 1);
+        assert_eq!(
+            st.take_waiting_session_if_available(),
+            Some(("r3".into(), "s5".into()))
+        );
+        drop(slot3);
+        assert_eq!(st.active_worker_slots(), 0);
+        Ok(())
+    }
+}

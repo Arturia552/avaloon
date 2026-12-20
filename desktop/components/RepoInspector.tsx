@@ -1,0 +1,292 @@
+import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
+import {
+  Action,AppTab,AppTabs,isMotionActive,Toolbar,
+  chatLayout,chatType,fontScalePercent,hapticSelection,
+  mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,
+  mobileGlassEdgeMask,mobileGlassIslandSurface,mobileGlassTopFadeTail,mobileGlassTopOffset,mobileTouchSize,space,spring,typeClass
+} from '../../shared/ui';
+import type {RepoStore} from '../store/repoStore';
+import {RepoInspectorDiff} from './RepoInspectorDiff';
+import {RepoInspectorTasks,selectedInspectorTask} from './RepoInspectorTasks';
+import {SourceReader} from './SourceReader';
+
+const cachedInspectorHeaderHeights=new Map<string,number>();
+function rememberInspectorHeaderHeight(key:string,height:number){
+  if(cachedInspectorHeaderHeights.size>=16 && !cachedInspectorHeaderHeights.has(key)){
+    const oldest=cachedInspectorHeaderHeights.keys().next().value;
+    if(oldest!==undefined)cachedInspectorHeaderHeights.delete(oldest);
+  }
+  cachedInspectorHeaderHeights.set(key,height);
+}
+
+export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean;defaultTab:()=>'tasks'|'diff'|'source';canRetro?:()=>boolean;onOpenRetro?:()=>void}){
+  const r=p.repo;
+  const showSourceTab=()=>!r.mobile;
+  const tab=():'tasks'|'diff'|'source'|null=>{
+    if(r.sessionReadOnly())return showSourceTab()?'source':null;
+    const cur=r.activeInspector()?.kind ?? p.defaultTab();
+    if(cur==='source')return showSourceTab()?'source':'tasks';
+    if(cur==='diff')return 'diff';
+    return 'tasks';
+  };
+  const req=r.selectedRequirement;
+  const hasRunning=computed(()=>(r.snapshot()?.tasks??[]).some(t=>t.requirement===r.requirement() && !!t.enabled && t.state==='running'));
+  const detailTask=computed(()=>selectedInspectorTask(r));
+  const inMobileTaskDetail=()=>!p.docked && tab()==='tasks' && !!detailTask();
+  const prevItem=r.previousInspector;
+  const hasPrev=()=>!!prevItem();
+  const detailBackLabel=()=>prevItem()?.kind==='tasks' && !prevItem()?.task?'返回任务列表':'返回对话';
+  const rootBackLabel=()=>{
+    const prev=prevItem();
+    if(!prev)return '关闭检查器';
+    if(prev.kind==='tasks')return prev.task?'返回任务详情':'返回任务列表';
+    return '返回上一步';
+  };
+  const showMobileTasksRetro=()=>r.mobile && tab()==='tasks' && !!p.canRetro?.() && !!p.onOpenRetro;
+  const touchSlot=()=>mobileTouchSize()??44;
+  const tabOpacity=createAnimatedValue(1);
+  const tabShift=createAnimatedValue(0);
+  let lastTab=untracked(tab);
+  let lastSession=untracked(()=>r.activeRepo()+'\0'+r.requirement());
+  let tabAnimDirty=false;
+  let inspectorDisposed=false;
+  cleanup(()=>{inspectorDisposed=true;});
+  effect(()=>{
+    const session=r.activeRepo()+'\0'+r.requirement();
+    const current=tab();
+    const prev=lastTab;
+    lastTab=current;
+    if(session!==lastSession){
+      lastSession=session;
+      if(tabAnimDirty){
+        let active=true;
+        queueMicrotask(()=>{
+          if(!active || inspectorDisposed)return;
+          tabAnimDirty=false;
+          tabOpacity.set(1);tabShift.set(0);
+        });
+        return ()=>{active=false;};
+      }
+      return;
+    }
+    if(!current || !prev || current===prev || reduceMotion())return;
+    const rank=(k:'tasks'|'diff'|'source')=>k==='tasks'?0:k==='diff'?1:2;
+    const initialShift=rank(current)>rank(prev)?10:-10;
+    let active=true;
+    let anim:CompositeAnimation|null=null;
+    queueMicrotask(()=>{
+      if(!active || inspectorDisposed)return;
+      tabAnimDirty=true;
+      tabOpacity.set(0.6);
+      tabShift.set(initialShift);
+      anim=Animated.parallel([
+        Animated.timing(tabOpacity,{toValue:1,duration:150,easing:'easeOut'}),
+        Animated.spring(tabShift,{toValue:0,...spring.snappy})
+      ]);
+      void anim.start();
+    });
+    return ()=>{active=false;anim?.stop();};
+  });
+
+  const execution=computed(()=>req()?.executionState??req()?.state);
+  const tickerActive=computed(()=>(hasRunning() || execution()==='building' || req()?.candidateReview?.status==='running') && lifecycle()==='active' && isMotionActive() && tab()==='tasks');
+  let lastNow=Date.now();
+  const now=linkedSignal(()=>{
+    if(tickerActive())lastNow=Date.now();
+    return lastNow;
+  });
+  effect(()=>{
+    if(!tickerActive())return;
+    const timer=setInterval(()=>{lastNow=Date.now();now.set(lastNow);},1000);
+    return ()=>clearInterval(timer);
+  });
+
+  const sidebar=()=>p.docked && !p.expanded;
+  const mobileGlass=()=>r.mobile && !p.docked;
+  const keyboardOpen=computed(()=>keyboardFrame().height>0);
+  const headerLayoutKey=computed(()=>`${Math.round(safeArea().top)}:${touchSlot()}:${fontScalePercent()}:${inMobileTaskDetail()?1:0}`);
+  const estimatedHeaderHeight=computed(()=>mobileGlassTopOffset(safeArea().top,2));
+  const measuredHeader=signal<{key:string;height:number}|null>(null);
+  const bottomMaskHeight=()=>safeArea().bottom+mobileGlassBottomFadeTail;
+  const floatingTopInset=computed(()=>{
+    if(!mobileGlass())return 0;
+    const key=headerLayoutKey();
+    const measured=measuredHeader();
+    if(measured && measured.key===key)return measured.height;
+    return cachedInspectorHeaderHeights.get(key)??estimatedHeaderHeight();
+  });
+  const floatingBottomInset=computed(()=>mobileGlass() && !keyboardOpen()?bottomMaskHeight():0);
+
+  function InspectorTabs(opt:{align?:'center';glass?:boolean}){
+    return <AppTabs variant="segmented" compact={!opt.glass} glass={opt.glass} align={opt.align} orientation="horizontal" accessibilityLabel="仓库检查器">
+      <If when={!r.sessionReadOnly()}>
+        <AppTab label="任务记录" accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{hapticSelection();r.openInspector({kind:'tasks'});}}/>
+      </If>
+      <If when={!r.sessionReadOnly()}>
+        <AppTab label="代码改动" accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{hapticSelection();r.openInspector({kind:'diff',task:r.activeInspector()?.task});}}/>
+      </If>
+      <If when={showSourceTab()}>
+        <AppTab label="源码" accessibilityLabel="源码" selected={tab()==='source'} onPress={()=>{hapticSelection();r.openInspector({kind:'source',file:r.activeInspector()?.file});}}/>
+      </If>
+    </AppTabs>;
+  }
+
+  function UndockedHeaderContent(opt:{glass:boolean}){
+    const wrap=(testID:string,node:JSX.Element)=>opt.glass
+      ? <View testID={testID} class="items-center justify-center rounded-full overflow-hidden"
+          style={{minWidth:touchSlot(),minHeight:touchSlot(),flexShrink:0,...mobileGlassIslandSurface()}}>
+          {node}
+        </View>
+      : node;
+    return <>
+      {wrap('mobile-inspector-back-island',
+        <Action icon="back" centered touch variant="ghost" label={inMobileTaskDetail()?detailBackLabel():rootBackLabel()} onPress={r.stepBackInspector}/>)}
+      <If when={inMobileTaskDetail()} else={
+        <View class="flex-1 items-center justify-center" style={{minWidth:0,...(opt.glass?{pointerEvents:'box-none'}:{})}}>
+          <InspectorTabs align="center" glass={opt.glass}/>
+        </View>
+      }>
+        <View class="flex-1 items-center justify-center" style={{minWidth:0,...(opt.glass?{pointerEvents:'none'}:{})}}>
+          <If when={opt.glass} else={
+            <Text role="header" accessibilityLevel={2} class="text-foreground"
+              style={{...chatType.title,textAlign:'center',numberOfLines:1,textOverflow:'ellipsis'}}>
+              任务详情
+            </Text>
+          }>
+            <View testID="mobile-inspector-title-island" class="items-center justify-center rounded-full overflow-hidden px-4"
+              style={{minHeight:touchSlot(),maxWidth:'100%',...mobileGlassIslandSurface()}}>
+              <Text role="header" accessibilityLevel={2} class={`${typeClass.heading} text-foreground`}
+                style={{textAlign:'center',numberOfLines:1,textOverflow:'ellipsis'}}>
+                任务详情
+              </Text>
+            </View>
+          </If>
+        </View>
+      </If>
+      <If when={!inMobileTaskDetail() && showMobileTasksRetro()} else={
+        <If when={hasPrev()} else={
+          <View accessible={false} style={{width:touchSlot(),height:touchSlot(),flexShrink:0,...(opt.glass?{pointerEvents:'none'}:{})}}/>
+        }>
+          {wrap('mobile-inspector-action-island',
+            <Action icon="close" centered touch variant="ghost" label="关闭检查器" onPress={()=>r.closeInspector()}/>)}
+        </If>
+      }>
+        {wrap('mobile-inspector-action-island',
+          <Action variant="ghost" centered touch icon="retro" label="复盘"
+            hint="查看耗时和改进建议" onPress={p.onOpenRetro!}/>)}
+      </If>
+    </>;
+  }
+
+  return <View testID={mobileGlass()?'mobile-inspector-glass-root':'repo-inspector'}
+    onAuxClick={r.mobile || p.docked?undefined:e=>{if(e.button==='back')r.stepBackInspector();}}
+    class={'flex-1 overflow-hidden '+(mobileGlass()
+      ? 'bg-transparent'
+      : sidebar()
+        ? 'bg-background border-l border-border'
+        : p.expanded
+          ? 'bg-card border border-border rounded-[14px]'
+          : 'bg-card')}
+    style={{
+      minHeight:0,flexDirection:'column',
+      position:mobileGlass()?'relative':undefined
+    }}>
+    <If when={mobileGlass()} else={
+      <If when={p.docked} else={
+        <View class="flex-row items-center gap-2 px-2 py-1 border-b border-border/70 bg-card" style={{minHeight:chatLayout.toolbar}}
+          onAuxClick={e=>{if(e.button==='middle')r.closeInspector();}}>
+          <UndockedHeaderContent glass={false}/>
+        </View>
+      }>
+        <View class={'flex-row items-center gap-2 px-3 py-1 border-b border-border/70 '+(sidebar()?'bg-sidebar':'bg-card')}
+          onAuxClick={e=>{if(e.button==='middle')r.closeInspector();}}
+          style={{minHeight:sidebar()?chatLayout.toolbar:chatLayout.inspectorHeader}}>
+          <View style={{flexGrow:1}}>
+            <InspectorTabs/>
+          </View>
+          <Toolbar axis="horizontal" accessibilityLabel="检查器操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
+            <If when={tab()==='diff'}>
+              <Action icon={p.expanded?'contract':'expand'} centered variant="ghost"
+                label={p.expanded?'退出宽屏审查':'展开宽屏审查'}
+                hint={p.expanded?'退出宽屏审查 (Esc)':'宽屏审查，显示文件列表'}
+                onPress={()=>p.expanded?r.closeWideDiff():r.openWideDiff(r.activeInspector()?.file,r.activeInspector()?.task)}/>
+            </If>
+            <Action icon="close" centered variant="ghost" label="关闭检查器" onPress={()=>r.closeInspector()}/>
+          </Toolbar>
+        </View>
+      </If>
+    }>
+      <View testID="mobile-inspector-floating-header"
+        onLayout={e=>{
+          const h=e.bounds.size.height;
+          if(h<=0)return;
+          const key=untracked(headerLayoutKey);
+          rememberInspectorHeaderHeight(key,h);
+          const cur=untracked(measuredHeader);
+          if(!cur || cur.key!==key || Math.abs(h-cur.height)>0.5){
+            measuredHeader.set({key,height:h});
+          }
+        }}
+        style={{
+          position:'absolute',
+          top:0,
+          left:0,
+          right:0,
+          zIndex:20,
+          pointerEvents:'box-none'
+        }}>
+        <View testID="mobile-inspector-top-mask" accessible={false}
+          style={{
+            position:'absolute',
+            top:0,
+            left:0,
+            right:0,
+            bottom:-mobileGlassTopFadeTail,
+            pointerEvents:'none',
+            ...mobileGlassEdgeMask('top',{variant:'card'})
+          }}/>
+        <View class="flex-row items-center"
+          style={{
+            paddingTop:safeArea().top+mobileFloatingHeaderPadTop,
+            paddingBottom:mobileFloatingHeaderPadBottom,
+            paddingLeft:space.md,
+            paddingRight:space.md,
+            gap:space.sm,
+            pointerEvents:'box-none'
+          }}>
+          <UndockedHeaderContent glass/>
+        </View>
+      </View>
+    </If>
+    <View class="flex-1" style={{
+      minHeight:0,flexDirection:'column',
+      ...(mobileGlass()?{paddingBottom:keyboardFrame().height}:{}),
+      ...(reduceMotion()?{}:{opacity:tabOpacity,transform:[{translateX:tabShift}]})
+    }}>
+      <If when={tab()==='diff'}>
+        <RepoInspectorDiff repo={r} compact={!p.docked} expanded={p.expanded}
+          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}/>
+      </If>
+      <If when={tab()==='tasks'}>
+        <RepoInspectorTasks repo={r} docked={p.docked} now={now}
+          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}/>
+      </If>
+      <If when={tab()==='source' && !!r.activeRepo()}>
+        <SourceReader repo={r} root={r.activeRepo()} compact={!p.docked}/>
+      </If>
+    </View>
+    <If when={mobileGlass() && !keyboardOpen()}>
+      <View testID="mobile-inspector-bottom-mask" accessible={false}
+        style={{
+          position:'absolute',
+          left:0,
+          right:0,
+          bottom:0,
+          height:bottomMaskHeight(),
+          pointerEvents:'none',
+          zIndex:18,
+          ...mobileGlassEdgeMask('bottom',{variant:'card'})
+        }}/>
+    </If>
+  </View>;
+}

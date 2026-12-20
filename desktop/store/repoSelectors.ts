@@ -1,0 +1,379 @@
+import {errorCode,formatAccessError} from '../../shared/request';
+import type {TaskSpec} from '../../shared/tasks';
+import type {
+  DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,RepoMessageAttachment,
+  RepoSnapshot,Requirement,TaskRow
+} from './repoTypes';
+
+export const reqStateLabels:Record<string,string>={
+  draft:'讨论中',planning:'分析中',ready:'待确认计划',running:'执行中',building:'正在处理候选',
+  delivering:'正在交付',delivery_interrupted:'交付中断，需核对工作区',integration_conflict:'整合冲突待处理',artifact_ready:'待审查合并',failed:'需处理',paused:'已暂停',stopped:'已停止',deleting:'清理中',merged:'已合并',applied:'已应用到工作区',
+  handing_off:'迁移中',handed_off:'已迁移'
+};
+
+export const repoGroups=['待你决定','进行中','排队','最近'] as const;
+
+export function repoBasename(root:string){
+  return root.split(/[\\/]/).filter(Boolean).at(-1) || '本地仓库';
+}
+
+export function parsePlanTasks(plan:string|null|undefined):TaskSpec[]{
+  if(!plan)return [];
+  try{return (JSON.parse(plan) as {tasks?:TaskSpec[]}).tasks??[];}
+  catch{return [];}
+}
+
+export function getTaskSpec(task:TaskRow):TaskSpec{
+  if(task.spec)return task.spec;
+  try{
+    const parsed=JSON.parse(task.definition) as Partial<TaskSpec>;
+    return {
+      key:parsed.key||task.plan_key,
+      title:parsed.title||'未命名任务',
+      delivery:parsed.delivery??'',
+      dependsOn:Array.isArray(parsed.dependsOn)?parsed.dependsOn:[],
+      paths:Array.isArray(parsed.paths)?parsed.paths:[],
+      reusePaths:Array.isArray(parsed.reusePaths)?parsed.reusePaths:[],
+      ...(parsed.reuseAttempt!==undefined?{reuseAttempt:parsed.reuseAttempt}:{}),
+      handoff:parsed.handoff??'',
+      ...(Array.isArray(parsed.skills)?{skills:parsed.skills}:{})
+    };
+  }catch{
+    return {key:task.plan_key,title:'未命名任务',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:''};
+  }
+}
+
+export function getPlanTasks(req:Pick<Requirement,'plan'|'planTasks'>|null|undefined):TaskSpec[]{
+  if(!req)return [];
+  if(Array.isArray(req.planTasks))return req.planTasks;
+  return parsePlanTasks(req.plan);
+}
+
+export function hasDiscussionPlan(req:Pick<Requirement,'plan'|'discussionPlan'>|null|undefined):boolean{
+  if(!req)return false;
+  if(typeof req.discussionPlan==='boolean')return req.discussionPlan;
+  if(!req.plan)return false;
+  try{return !!JSON.parse(req.plan)?.discussion;}
+  catch{return false;}
+}
+
+const emptyAttachments:RepoMessageAttachment[]=[];
+const parsedAttachmentCache=new WeakMap<Pick<RepoMessage,'attachments'|'parsedAttachments'>,{raw:string;value:RepoMessageAttachment[]}>();
+
+export function getMessageAttachments(msg:Pick<RepoMessage,'attachments'|'parsedAttachments'>|null|undefined):RepoMessageAttachment[]{
+  if(!msg)return emptyAttachments;
+  if(Array.isArray(msg.parsedAttachments))return msg.parsedAttachments.length?msg.parsedAttachments:emptyAttachments;
+  const raw=msg.attachments;
+  if(!raw || raw==='[]')return emptyAttachments;
+  const cached=parsedAttachmentCache.get(msg);
+  if(cached && cached.raw===raw)return cached.value;
+  let value:RepoMessageAttachment[]=emptyAttachments;
+  try{
+    const parsed=JSON.parse(raw);
+    if(Array.isArray(parsed)){
+      const filtered=parsed.filter((x):x is RepoMessageAttachment=>typeof x?.path==='string' && typeof x?.name==='string');
+      if(filtered.length)value=filtered;
+    }
+  }catch{
+    value=emptyAttachments;
+  }
+  parsedAttachmentCache.set(msg,{raw,value});
+  return value;
+}
+
+export function requirementGroup(state:string):(typeof repoGroups)[number]{
+  if(['ready','artifact_ready','failed','inspect','paused','integration_conflict','delivery_interrupted'].includes(state))return '待你决定';
+  if(isRequirementActive(state))return '进行中';
+  if(['waiting','queued'].includes(state))return '排队';
+  return '最近';
+}
+
+export function isRequirementActive(state:string|undefined):boolean{
+  return ['planning','running','building'].includes(state??'');
+}
+
+export function requirementStateLabel(req:Pick<Requirement,'state'>|null|undefined){
+  if(!req)return '';
+  return reqStateLabels[req.state] || req.state;
+}
+
+export function isTaskComplete(state:string){
+  return state==='artifact_ready';
+}
+
+function allEnabledTasksComplete(req:Requirement,tasks:TaskRow[]){
+  const enabled=tasks.filter(t=>t.requirement===req.id && t.enabled);
+  return enabled.length>0 && enabled.every(t=>isTaskComplete(t.state));
+}
+
+export function canResumeRequirement(req:Requirement|undefined,tasks:TaskRow[]){
+  if(!req || req.readOnly || req.question?.mergeCandidate || req.canResume===false)return false;
+  if(req.state!=='paused' && req.state!=='stopped')return false;
+  return req.canResume??!tasks.some(t=>t.requirement===req.id && t.enabled && t.state==='resume_failed');
+}
+
+export function taskSummary(task:TaskRow,timeline:()=>RepoSnapshot['timeline']|undefined){
+  return task.view?.summary??timeline()?.findLast(row=>row.task===task.id && row.requirement===task.requirement
+    && (!task.current_attempt || row.attempt===task.current_attempt)
+    && row.event.kind==='summary' && !!row.event.text)?.event.text?.trim()??'';
+}
+
+export const DELIVERY_CONFLICT_CODE='ERR_DELIVERY_CONFLICT';
+export const DELIVERY_CONFLICT_MARKER='[ERR_DELIVERY_CONFLICT] ';
+
+type StructuredDeliveryPayload={
+  code?:string;
+  conflicts?:string[];
+  detail?:string;
+};
+
+const deliveryConflictHint='主仓库工作区未改动。请先提交、搁置 (git stash) 或还原冲突文件的本地改动，再重试。';
+
+function dedupeConflictPaths(list:readonly unknown[]):string[]{
+  const seen=new Set<string>();
+  const out:string[]=[];
+  for(const item of list){
+    if(typeof item!=='string')continue;
+    const path=item.trim();
+    if(path && !seen.has(path)){
+      seen.add(path);
+      out.push(path);
+    }
+  }
+  return out;
+}
+
+function parseStructuredConflictJson(text:string):StructuredDeliveryPayload|null{
+  try{
+    const parsed=JSON.parse(text) as {code?:unknown;conflicts?:unknown;detail?:unknown};
+    if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))return null;
+    const hasCode=parsed.code===DELIVERY_CONFLICT_CODE;
+    const hasConflicts=Array.isArray(parsed.conflicts);
+    if(!hasCode && !hasConflicts)return null;
+    return {
+      code:DELIVERY_CONFLICT_CODE,
+      ...(hasConflicts?{conflicts:dedupeConflictPaths(parsed.conflicts as unknown[])}:{}),
+      ...(typeof parsed.detail==='string'?{detail:parsed.detail.trim()}:{})
+    };
+  }catch{
+    return null;
+  }
+}
+
+function parseStructuredConflictFromText(raw:string):StructuredDeliveryPayload|null{
+  const clean=raw.replace(/^Error:\s*/,'').trim();
+  if(!clean)return null;
+  if(clean.startsWith('{'))return parseStructuredConflictJson(clean);
+  for(const line of clean.split(/\r?\n/)){
+    const trimmed=line.trim();
+    if(trimmed.startsWith(DELIVERY_CONFLICT_MARKER)){
+      const parsed=parseStructuredConflictJson(trimmed.slice(DELIVERY_CONFLICT_MARKER.length).trim());
+      if(parsed)return parsed;
+    }
+  }
+  return null;
+}
+
+function stripStructuredConflictMarker(clean:string):string{
+  return clean
+    .split(/\r?\n/)
+    .filter(line=>!line.trim().startsWith(DELIVERY_CONFLICT_MARKER))
+    .join('\n')
+    .trim();
+}
+
+export function extractStructuredDeliveryConflict(
+  error:unknown,
+  raw?:string
+):StructuredDeliveryPayload|null{
+  const obj=error && typeof error==='object'?error as {code?:unknown;conflicts?:unknown;detail?:unknown}:null;
+  const code=errorCode(error);
+  const directConflicts=obj && Array.isArray(obj.conflicts)?dedupeConflictPaths(obj.conflicts):undefined;
+  const directDetail=obj && typeof obj.detail==='string'?obj.detail.trim():undefined;
+  const text=raw??(error!==undefined?formatAccessError(error):'');
+  const embedded=text?parseStructuredConflictFromText(text):null;
+
+  const resolvedCode=code || embedded?.code;
+  const isConflict=resolvedCode===DELIVERY_CONFLICT_CODE || embedded!==null
+    || (resolvedCode===undefined && directConflicts!==undefined);
+  if(!isConflict)return null;
+  return {
+    code:DELIVERY_CONFLICT_CODE,
+    ...(directConflicts!==undefined
+      ? {conflicts:directConflicts}
+      : embedded?.conflicts!==undefined
+        ? {conflicts:embedded.conflicts}
+        : {}),
+    ...(directDetail!==undefined
+      ? {detail:directDetail}
+      : embedded?.detail!==undefined
+        ? {detail:embedded.detail}
+        : {})
+  };
+}
+
+export function createDeliveryError(
+  requirement:string,
+  action:string,
+  error:unknown,
+  raw?:string
+):DeliveryError{
+  const text=raw??formatAccessError(error);
+  const code=errorCode(error);
+  const structured=extractStructuredDeliveryConflict(error,text);
+  const resolvedCode=structured?.code??code;
+  return {
+    requirement,
+    action,
+    raw:text,
+    ...(resolvedCode?{code:resolvedCode}:{}),
+    ...(structured?.conflicts!==undefined?{conflicts:structured.conflicts}:{}),
+    ...(structured?.detail!==undefined?{detail:structured.detail}:{})
+  };
+}
+
+export function parseDeliveryError(
+  action:string,
+  raw:string,
+  structured?:Pick<DeliveryError,'code'|'conflicts'|'detail'>
+):ParsedDeliveryError{
+  const clean=raw.replace(/^Error:\s*/,'').trim();
+  const actionLabel=action==='simplify'?'简化候选':action==='apply'?'应用到工作区':action==='test-and-merge'?'验证并合并':action==='skip-test-and-merge'?'跳过验证并合并':action==='merge'?'合并到分支':action==='rebase'?'基于最新提交重建':'处理冲突';
+  const info=extractStructuredDeliveryConflict(structured,clean);
+  if(info){
+    const conflicts=info.conflicts??[];
+    const title=action==='apply'
+      ? (conflicts.length>0
+          ? `无法应用到工作区：${conflicts.length} 个文件与本地改动冲突`
+          : '无法应用到工作区：补丁与当前本地改动冲突')
+      : (conflicts.length>0
+          ? `${actionLabel}失败：${conflicts.length} 个文件与本地改动冲突`
+          : `${actionLabel}失败：补丁与当前本地改动冲突`);
+    return {
+      title,
+      conflicts,
+      hint:deliveryConflictHint,
+      detail:info.detail!==undefined?info.detail:stripStructuredConflictMarker(clean)
+    };
+  }
+  const conflicts:string[]=[];
+  const seen=new Set<string>();
+  const add=(p:string)=>{
+    const path=p.trim().replace(/^['"]|['"]$/g,'');
+    if(path && !seen.has(path)){seen.add(path);conflicts.push(path);}
+  };
+  for(const line of clean.split(/\r?\n/)){
+    const m1=line.match(/Applied patch to ['"](.+?)['"] with conflicts/i);
+    if(m1){add(m1[1]);continue;}
+    const m2=line.match(/^U\s+(.+)$/);
+    if(m2){add(m2[1]);continue;}
+    const m3=line.match(/^error:\s+patch failed:\s+(.+?):\d+/i);
+    if(m3){add(m3[1]);continue;}
+    const m4=line.match(/^error:\s+(.+?):\s+(?:patch does not apply|already exists in working directory|does not exist in index)/i);
+    if(m4){add(m4[1]);continue;}
+  }
+  const hasApplyConflict=conflicts.length>0 || /with conflicts|patch does not apply|patch failed|already exists in working directory/i.test(clean);
+  if(action==='apply' && hasApplyConflict){
+    return {
+      title:conflicts.length>0
+        ? `无法应用到工作区：${conflicts.length} 个文件与本地改动冲突`
+        : '无法应用到工作区：补丁与当前本地改动冲突',
+      conflicts,
+      hint:deliveryConflictHint,
+      detail:clean
+    };
+  }
+  const lines=clean.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  const first=lines[0]||clean;
+  const isShort=lines.length===1 && first.length<=96;
+  return {
+    title:isShort?`${actionLabel}失败：${first}`:`${actionLabel}失败`,
+    conflicts,
+    hint:action==='merge'?'请确认主仓库位于目标分支最新提交，且无未提交改动，再重试。':'',
+    detail:isShort?'':clean
+  };
+}
+
+export function isRequirementHandedOff(req:Pick<Requirement,'state'|'handoffToPc'>|null|undefined):boolean{
+  return !!req && (req.state==='handed_off' || req.state==='handing_off' || !!req.handoffToPc);
+}
+
+export function canSimplifyCandidate(req:Requirement|undefined){
+  return !req?.readOnly && !!req?.candidate && req.state==='artifact_ready' && !req.question;
+}
+
+export function candidateReviewLabel(review:NonNullable<Requirement['candidateReview']>){
+  if(review.status==='running')return '候选审查中';
+  if(review.status==='failed')return '候选审查失败';
+  return review.findings.length?'AI 审查给出 '+review.findings.length+' 项建议':'审查完成，未发现问题';
+}
+
+export function skipModuleVerificationOf(
+  req:Pick<Requirement,'skipModuleVerification'|'skipVerification'>|null|undefined
+):boolean{
+  return Boolean(req?.skipModuleVerification??req?.skipVerification);
+}
+
+export function skipFullVerificationOf(
+  req:Pick<Requirement,'skipFullVerification'|'skipVerification'>|null|undefined
+):boolean{
+  return Boolean(req?.skipFullVerification??req?.skipVerification);
+}
+
+export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{primary:'merge'|'apply'|null;reason:string}{
+  if(req?.readOnly || !req?.candidate || req.state!=='artifact_ready' || !repo)return {primary:null,reason:''};
+  if(!req.branch)return {primary:null,reason:'未关联目标分支，无法合并或应用到工作区'};
+  if(repo.branch!==req.branch)return {primary:null,reason:'请切换到目标分支 '+req.branch};
+  if(repo.changes.length)return {primary:'apply',reason:'有 '+repo.changes.length+' 项未提交改动，可将候选应用到工作区'};
+  if(repo.head===req.base)return {primary:'merge',reason:''};
+  const skipFull=skipFullVerificationOf(req);
+  const skipModule=skipModuleVerificationOf(req);
+  const reason=skipFull && skipModule
+    ? '目标分支已更新。合并时基于最新提交整合，跳过验证。'
+    : skipFull
+      ? '目标分支已更新。合并时基于最新提交整合，跳过完整验证。'
+      : skipModule
+        ? '目标分支已更新。合并时基于最新提交整合，仍会执行完整验证。'
+        : '目标分支已更新。合并时基于最新提交整合并重新验证。';
+  return {primary:'merge',reason};
+}
+
+const candidateConflictError=/^(?:候选合并(?:失败|冲突)|解决合并冲突失败|已达冲突解决上限|冲突(?:文件|解决)|请显式暂存已解决的冲突文件)|CONFLICT/i;
+
+export function hasCandidateConflict(req:Requirement|undefined,tasks?:TaskRow[]):boolean{
+  if(req?.readOnly)return false;
+  if(req?.state==='integration_conflict')return true;
+  if(req?.state!=='failed' || req.candidate)return false;
+  if(req.error)return candidateConflictError.test(req.error);
+  return !!tasks && tasks.length>0 && tasks.every(t=>isTaskComplete(t.state));
+}
+
+export function canResumeCandidate(req:Requirement|undefined,tasks:TaskRow[]){
+  return req?.state==='stopped' && !req.readOnly && canResumeRequirement(req,tasks)
+    && (!!req.candidate || allEnabledTasksComplete(req,tasks));
+}
+
+export function shouldShowCandidate(req:Requirement|undefined,tasks:TaskRow[]){
+  return !!req && !req.readOnly && ((req.executionState??req.state)==='building' || !!req.candidate
+    || hasCandidateConflict(req,tasks) || canResumeCandidate(req,tasks));
+}
+
+const inspectorAutoOpenStates=new Set([
+  'running','pausing','building','delivering','delivery_interrupted','integration_conflict','artifact_ready','merged','applied'
+]);
+
+export function shouldAutoOpenInspector(snap:RepoSnapshot|null|undefined,rid:string):boolean{
+  if(!snap || !rid)return false;
+  const req=snap.requirements.find(r=>r.id===rid);
+  if(!req)return false;
+  if(req.candidate || hasCandidateConflict(req))return true;
+  if(snap.tasks.some(t=>t.requirement===rid))return true;
+  const exec=req.executionState??req.state;
+  return inspectorAutoOpenStates.has(req.state) || inspectorAutoOpenStates.has(exec);
+}
+
+export const CONTROL_ACTIONS=[
+  'stop','pause','stop-task','stop-analysis','set-skip-verification','set-reviewer-enabled','set-reviewer-config'
+] as const;
+
+export const isControlAction=(action:string)=>(CONTROL_ACTIONS as readonly string[]).includes(action);

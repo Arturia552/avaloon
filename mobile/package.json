@@ -1,0 +1,6 @@
+{
+  "name": "agent-workbench-mobile",
+  "private": true,
+  "type": "module",
+  "dependencies": {}
+}

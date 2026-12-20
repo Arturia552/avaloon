@@ -1,0 +1,1311 @@
+use super::*;
+use std::collections::BTreeMap;
+
+pub(super) enum CandidateAction {
+    Merge,
+    Resolve,
+    Rebase { head: String },
+    Verify,
+    Resume,
+}
+
+impl CandidateAction {
+    fn replays_verification(&self) -> bool {
+        matches!(self, Self::Verify | Self::Resume)
+    }
+}
+
+enum CandidateSource {
+    Saved(String),
+    Restore(String),
+    Rebase,
+    Tasks(Vec<(String, String)>),
+}
+
+/// 候选验证失败后的处理动作：retry 原样重试、repair 派发代码返修、blocked 停止并报告阻塞。
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum FailureAction {
+    Retry,
+    Repair,
+    Blocked,
+}
+
+/// 协调员对候选验证失败的归因与处理决策。
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FailureDecision {
+    /// 针对本次验证失败选择的后续处理动作。
+    pub(super) action: FailureAction,
+    /// 选择该动作的具体判断理由、返修要求或阻塞说明。
+    pub(super) reason: String,
+}
+
+pub(super) enum VerificationOutcome {
+    Ready(CandidateTests),
+    Repair { failure: Value, reason: String },
+}
+
+pub(super) fn assess_verification_failure(
+    st: &State,
+    s: &str,
+    dir: &Path,
+    failure: &Value,
+    prior: &[Value],
+    cancel: &Cancellation,
+    report: impl FnMut(Value) + Send,
+) -> Result<FailureDecision> {
+    let agents = st.read_snapshot(|db| crate::SessionRef::Repository(s).read_agents(db))?;
+    let prompt =
+        crate::prompts::verification_failure_prompt(&crate::prompts::VerificationFailurePrompt {
+            failure,
+            prior,
+        });
+    let answer = st.agent.call(
+        agents.lead,
+        process::Invocation {
+            dir,
+            system_prompt: None,
+            prompt: &prompt,
+            schema: Some(&schema::<FailureDecision>()?),
+            images: &[],
+        },
+        cancel,
+        report,
+    )?;
+    let decision: FailureDecision = serde_json::from_str(&answer)?;
+    ensure!(
+        !decision.reason.trim().is_empty(),
+        "协调员未说明验证失败原因"
+    );
+    Ok(decision)
+}
+
+fn repair_error(failure: &Value) -> Option<&str> {
+    const ERROR_PREFIXES: &[&str] = &[
+        "error:",
+        "error[",
+        "error TS",
+        "Error:",
+        "TypeError:",
+        "fatal:",
+        "assertion ",
+        "AssertionError",
+    ];
+    let error = failure["error"].as_str()?;
+    let cause = if let Some(context) = error.strip_prefix("候选验证失败：") {
+        let command = failure["failedCommand"]
+            .as_str()
+            .or_else(|| failure["command"].as_str())?;
+        context.strip_prefix(command)?.strip_prefix(": ")?
+    } else {
+        error
+    };
+    let exit = cause.split_once(": ").filter(|(status, _)| {
+        status
+            .strip_prefix("退出码 ")
+            .is_some_and(|n| n.parse::<i32>().is_ok())
+    });
+    let output = exit.map_or(cause, |(_, output)| output);
+    let mut lines = output.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        if line.starts_with("thread '") && line.contains("' panicked at ") {
+            return Some(lines.next().filter(|s| !s.is_empty()).unwrap_or(line));
+        }
+        if !line.starts_with("error: test failed, to rerun")
+            && (ERROR_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+                || line.contains(": error TS"))
+        {
+            return Some(line);
+        }
+    }
+    exit.map(|(status, _)| status)
+        .or_else(|| (cause.lines().count() == 1).then_some(cause))
+}
+
+fn verification_repair_notice(failure: &Value) -> String {
+    fn brief(text: &str) -> Option<String> {
+        let line = text.lines().next()?.trim();
+        if line.is_empty() {
+            return None;
+        }
+        let mut chars = line.chars();
+        let mut text: String = chars.by_ref().take(160).collect();
+        if chars.next().is_some() {
+            text.push_str("...");
+        }
+        Some(text)
+    }
+
+    let case = failure["firstFailedCase"]
+        .as_str()
+        .and_then(brief)
+        .or_else(|| {
+            failure["failedCases"]
+                .as_array()?
+                .iter()
+                .find_map(|v| brief(v.as_str()?))
+        });
+    let summary = if let Some(case) = case {
+        format!("失败用例: {case}")
+    } else if let Some(phase) = failure["failedPhase"].as_str().and_then(brief) {
+        format!("失败阶段: {phase}")
+    } else {
+        "候选验证失败。".into()
+    };
+    let mut notice = format!("## 已安排自动返修\n\n{summary}");
+    if let Some(error) = repair_error(failure).and_then(brief) {
+        notice.push_str(&format!("\n\n错误: {error}"));
+    }
+    notice
+}
+
+pub(super) fn dispatch_verification_repair(
+    db: &Connection,
+    s: &str,
+    failure: &Value,
+    reason: String,
+) -> Result<()> {
+    let scope = field(failure, "scope")?;
+    ensure!(!scope.trim().is_empty(), "缺少验证 scope");
+    ensure!(
+        verification::scope_repair_count(db, s, scope)? < verification::MAX_VERIFY_REPAIRS,
+        "同 scope 自动返修已达上限（{} 次），已停止继续派发返修",
+        verification::MAX_VERIFY_REPAIRS
+    );
+    let tasks = rows(
+        db,
+        "SELECT plan_key FROM tasks WHERE requirement=? AND enabled=1 ORDER BY ordinal,rowid",
+        [s],
+    )?;
+    let key = format!("repair-{}", id());
+    let spec = TaskSpec {
+        key: key.clone(),
+        title: "修复候选验证失败".into(),
+        delivery: reason,
+        depends_on: tasks
+            .iter()
+            .map(|t| Ok(field(t, "plan_key")?.into()))
+            .collect::<Result<_>>()?,
+        paths: vec![],
+        reuse_paths: vec![],
+        reuse_attempt: None,
+        handoff: "修复失败原因并保留原验证要求，工作台会重新执行原命令。".into(),
+        skills: vec![],
+    };
+    db.execute(
+        "INSERT INTO messages(requirement,role,content,created_at) VALUES(?,'lead',?,?)",
+        params![s, verification_repair_notice(failure), now()],
+    )?;
+    let rev = append_task_revision(db, s, &[spec], &[], db.last_insert_rowid())?;
+    let task = one(
+        db,
+        "SELECT id FROM tasks WHERE requirement=? AND plan_key=? AND enabled=1",
+        params![s, key],
+    )?;
+    log(
+        db,
+        s,
+        Some(field(&task, "id")?),
+        None,
+        &json!({
+            "kind":"verification_repair", "rev":rev, "candidate":failure["candidate"],
+            "command":failure["command"], "scope":scope,
+            "complete":failure["complete"], "full":failure["full"],"failedCases":failure["failedCases"],
+            "failedPhase":failure["failedPhase"], "failedCommand":failure["failedCommand"],
+            "diagnostics":failure["diagnostics"],
+            "error":failure["error"].as_str().map(|error| crate::prompts::truncate_verification_log(
+                error, crate::prompts::VERIFICATION_LOG_MAX_CHARS)),
+            "firstFailedCase":failure["firstFailedCase"], "lastObservedState":failure["lastObservedState"],
+            "retryCases":failure["retryCases"],
+        }),
+    )?;
+    if let Some(previous) = failure["rev"].as_i64()
+        && full_test_requested(db, s, previous)?
+    {
+        log(
+            db,
+            s,
+            None,
+            None,
+            &json!({"kind":"full_test_requested","rev":rev}),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) const MISSING_MERGE_TEST: &str =
+    "当前候选缺少完整验证。可在卡片中填写测试命令，通过后合并，或选择跳过本次测试。";
+
+pub(super) fn full_test_requested(db: &Connection, s: &str, rev: i64) -> Result<bool> {
+    verification_requested(db, s, rev, "full_test_requested")
+}
+
+fn verification_requested(db: &Connection, s: &str, rev: i64, kind: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM timeline WHERE requirement=? AND json_extract(event,'$.kind')=? AND json_extract(event,'$.rev')=?)",
+        params![s, kind, rev], |row| row.get(0),
+    )?)
+}
+
+pub(super) fn safe_test_path(path: &str) -> bool {
+    // Only interpolate paths that are literal inside double quotes in both cmd.exe and sh.
+    path.chars()
+        .all(|c| c.is_alphanumeric() || "/._- ".contains(c))
+}
+
+pub(super) fn pending_repair_tests(
+    db: &Connection,
+    s: &str,
+    rev: i64,
+) -> Result<Option<CandidateTests>> {
+    db.query_row(
+        "SELECT e.event FROM timeline e JOIN tasks t ON t.id=e.task WHERE e.requirement=? AND t.enabled=1 AND json_extract(e.event,'$.kind')='verification_repair' AND json_extract(e.event,'$.command') IS NOT NULL AND json_extract(e.event,'$.rev')<=? AND coalesce(json_extract(e.event,'$.complete'),1)=1 ORDER BY e.id DESC LIMIT 1",
+        params![s, rev], |row| row.get::<_, Value>(0),
+    ).optional()?.as_ref().map(CandidateTests::replay).transpose()
+}
+
+pub(super) fn candidate_tests(
+    dir: &Path,
+    base: &str,
+    sha: &str,
+    full: bool,
+    cancel: &Cancellation,
+) -> Result<CandidateTests> {
+    if full {
+        return Ok(CandidateTests::new(
+            project::verification_command(dir, cancel)?,
+            true,
+            full,
+        ));
+    }
+    affected_tests(dir, base, sha, false, cancel)
+}
+
+pub(super) fn preview_tests(
+    dir: &Path,
+    base: &str,
+    sha: &str,
+    full: bool,
+    cancel: &Cancellation,
+) -> Result<CandidateTests> {
+    if full {
+        return candidate_tests(dir, base, sha, true, cancel);
+    }
+    affected_tests(dir, base, sha, true, cancel)
+}
+
+fn affected_tests(
+    dir: &Path,
+    base: &str,
+    sha: &str,
+    quick: bool,
+    cancel: &Cancellation,
+) -> Result<CandidateTests> {
+    let git = |dir: &Path, args: &[&str]| project::git_cancellable(dir, args, cancel);
+    let changed = git(
+        dir,
+        &["diff", "--no-renames", "--name-only", "-z", base, sha, "--"],
+    )?;
+    let mut commands = BTreeSet::new();
+    let mut complete = !quick;
+    let suites = if dir.join("nsh.json").is_file() {
+        git(dir, &["ls-files", "-z", "--", "*.test.ts", "*.test.tsx"])?
+    } else {
+        String::new()
+    };
+    let mut suite_files = HashSet::new();
+    let mut suite_dirs = HashSet::new();
+    for suite in suites.split_terminator('\0') {
+        suite_files.insert(suite);
+        for ancestor in Path::new(suite)
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty())
+        {
+            suite_dirs.insert(ancestor);
+        }
+    }
+    let has_root_cargo = dir.join("Cargo.toml").is_file();
+    let has_root_lib = has_root_cargo && dir.join("src/lib.rs").is_file();
+    let mut dir_cache: HashMap<&Path, Option<String>> = HashMap::new();
+    for file in changed.split_terminator('\0') {
+        let path = Path::new(file);
+        if quick {
+            let extension = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default();
+            if !matches!(
+                extension,
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "lock"
+            ) {
+                continue;
+            }
+            if safe_test_path(file) && suite_files.contains(file) && dir.join(path).is_file() {
+                commands.insert(format!("nsh test \"./{file}\""));
+                continue;
+            }
+        }
+        let mut matched = None;
+        let mut unsafe_parent = false;
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| !p.as_os_str().is_empty())
+        {
+            let module = parent.to_str().context("模块路径无效")?;
+            if !safe_test_path(module) {
+                unsafe_parent = true;
+                break;
+            }
+            let cmd = if let Some(cached) = dir_cache.get(parent) {
+                cached
+            } else {
+                let package = dir.join(parent);
+                let resolved = if quick && package.join("Cargo.toml").is_file() {
+                    Some(format!(
+                        "cargo check --tests --manifest-path \"./{module}/Cargo.toml\""
+                    ))
+                } else if quick && package.join("nsh.json").is_file() {
+                    Some(typecheck::check_label(module))
+                } else if package.join("Cargo.toml").is_file() {
+                    Some(format!(
+                        "cargo test --manifest-path \"./{module}/Cargo.toml\""
+                    ))
+                } else if package.join("package.json").is_file()
+                    && serde_json::from_slice::<Value>(&fs::read(package.join("package.json"))?)
+                        .is_ok_and(|p| {
+                            p["scripts"][if quick { "typecheck" } else { "test" }].is_string()
+                        })
+                {
+                    let script = if quick { "run typecheck" } else { "test" };
+                    Some(format!("npm --prefix \"./{module}\" {script}"))
+                } else if !quick && suite_dirs.contains(parent) {
+                    Some(format!("nsh test \"./{module}\""))
+                } else {
+                    None
+                };
+                dir_cache.entry(parent).or_insert(resolved)
+            };
+            if let Some(command) = cmd {
+                matched = Some(command.clone());
+                break;
+            }
+        }
+        if !unsafe_parent && matched.is_none() {
+            if quick && has_root_cargo {
+                matched = Some("cargo check --tests".into());
+            } else if quick && dir.join("nsh.json").is_file() {
+                matched = Some(typecheck::check_label(""));
+            } else if quick
+                && dir.join("package.json").is_file()
+                && serde_json::from_slice::<Value>(&fs::read(dir.join("package.json"))?)
+                    .is_ok_and(|p| p["scripts"]["typecheck"].is_string())
+            {
+                matched = Some("npm run typecheck".into());
+            } else if safe_test_path(file) && suite_files.contains(file) {
+                matched = Some(format!("nsh test \"./{file}\""));
+            } else if has_root_cargo {
+                if file.starts_with("src/")
+                    && !file.starts_with("src/bin/")
+                    && file != "src/main.rs"
+                    && has_root_lib
+                {
+                    matched = Some("cargo test --lib".into());
+                } else if path.parent() == Some(Path::new("tests"))
+                    && path.extension().is_some_and(|ext| ext == "rs")
+                    && dir.join(path).is_file()
+                    && let Some(name) = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .filter(|name| safe_test_path(name))
+                {
+                    matched = Some(format!("cargo test --test \"{name}\""));
+                }
+            }
+        }
+        if let Some(command) = matched {
+            commands.insert(command);
+        } else {
+            complete = false;
+        }
+    }
+    Ok(CandidateTests::new(
+        (!commands.is_empty()).then(|| commands.into_iter().collect::<Vec<_>>().join(" && ")),
+        complete,
+        false,
+    ))
+}
+
+pub(super) fn deliver(st: &State, root: &str, s: &str, r: &Value, apply: bool) -> Result<()> {
+    let lock = st.gate("delivery", root);
+    let _guard = lock.lock().expect("delivery lock poisoned");
+    deliver_locked(st, root, s, r, apply)
+}
+
+pub(super) fn deliver_locked(
+    st: &State,
+    root: &str,
+    s: &str,
+    r: &Value,
+    apply: bool,
+) -> Result<()> {
+    st.cancel(s, Some("candidate-review"));
+    st.write(root, |db| {
+        review::require_finished(db, r)?;
+        ensure!(db.execute("UPDATE sessions SET state='delivering' WHERE id=? AND state=? AND rev=? AND base=? AND candidate=?",
+            params![s,r["state"].as_str(),r["rev"].as_i64(),field(r,"base")?,field(r,"candidate")?])? == 1, "候选已更新");
+        Ok(())
+    })?;
+    let result = if apply {
+        (|| {
+            let meta = refresh_meta(st, root)?;
+            ensure!(
+                r["branch"] == meta["branch"] && !field(r, "branch")?.is_empty(),
+                "当前不是目标分支"
+            );
+            project::apply(Path::new(root), field(r, "base")?, field(r, "candidate")?)
+        })()
+    } else {
+        merge_target(st, root, r)
+    };
+    if result.is_err() {
+        st.write(root, |db| {
+            db.execute(
+                "UPDATE sessions SET state=? WHERE id=? AND state='delivering'",
+                params![r["state"].as_str(), s],
+            )?;
+            Ok(())
+        })?;
+    }
+    result
+}
+
+pub(crate) fn validate_merge_request(input: &str, seen: &Value, current: &Value) -> Result<()> {
+    ensure!(
+        seen["state"] == "artifact_ready"
+            && seen["plan"].is_null()
+            && current["state"] == "artifact_ready"
+            && current["plan"].is_null()
+            && current["candidate"]
+                .as_str()
+                .is_some_and(|sha| !sha.is_empty())
+            && current["rev"].is_i64()
+            && ["candidate", "rev", "base", "branch"]
+                .iter()
+                .all(|&key| seen[key] == current[key]),
+        "当前没有可合并的候选"
+    );
+    // Only a standalone instruction can authorize delivery.
+    static COMMAND: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)\A
+            (?:
+                (?:我?(?:确认|同意|授权)[，,]?\s*)?(?:请|麻烦)?\s*(?:帮我)?\s*(?:现在|立即|直接)?\s*
+                (?:
+                    (?:合并|merge)\s*(?:当前|现有|这个|本次|该)的?候选(?:版本|提交)?
+                  | (?:把|将)\s*(?:当前|现有|这个|本次|该)的?候选(?:版本|提交)?\s*(?:直接)?合并
+                )
+              | (?:please\s+)?merge\s+(?:the\s+)?(?:current|existing|this)\s+candidate
+            )
+            (?:(?:\s*(?:到|至|进)\s*|\s+(?:into|to)\s+)
+                (?:目标分支|(?:the\s+)?target\s+branch|(?P<branch>\S+?)(?:\s+分支)?)
+            )?
+            (?:吧|\s+now)?\z",
+        )
+        .expect("valid candidate merge command")
+    });
+    let request = input
+        .trim()
+        .trim_end_matches(['。', '！', '!', '.'])
+        .trim_end();
+    let branch = field(current, "branch")?;
+    ensure!(
+        COMMAND.captures(request).is_some_and(|captures| {
+            captures.name("branch").is_none_or(|name| {
+                let target = name.as_str();
+                target == branch
+                    || target.strip_suffix("分支") == Some(branch)
+                    || (target == "主分支" && matches!(branch, "main" | "master"))
+            })
+        }),
+        "请明确指定要合并当前候选"
+    );
+    Ok(())
+}
+
+pub(super) fn awaiting_merge_command(r: &Value) -> bool {
+    r["state"] == "paused"
+        && r["plan"].is_null()
+        && r["candidate"].is_string()
+        && r["question"]["mergeCandidate"] == r["candidate"]
+        && (r["question"]["rev"].is_null() || r["question"]["rev"] == r["rev"])
+}
+
+pub(super) fn task_analysis_paused(r: &Value) -> bool {
+    !session_read_only(r) && r["state"] == "paused" && !awaiting_merge_command(r)
+}
+
+fn merge_target(st: &State, root: &str, r: &Value) -> Result<()> {
+    let meta = refresh_meta(st, root)?;
+    st.notify(root);
+    ensure!(
+        r["branch"] == meta["branch"] && !field(r, "branch")?.is_empty(),
+        "当前不是目标分支"
+    );
+    let head = field(&meta, "head")?;
+    let sha = field(r, "candidate")?;
+    match delivery::relation(Path::new(root), head, sha)? {
+        delivery::Relation::Included => return Ok(()),
+        delivery::Relation::Diverged => {
+            let commits = git(
+                Path::new(root),
+                &[
+                    "log",
+                    "-6",
+                    "--oneline",
+                    &format!("{}..{head}", field(r, "base")?),
+                ],
+            )?;
+            bail!(
+                "验证期间目标分支再次分叉，候选与验证记录已保留。再次交付时将整合这些提交：\n{commits}"
+            );
+        }
+        delivery::Relation::FastForward => {}
+    }
+    ensure!(
+        meta["changes"].as_array().is_some_and(Vec::is_empty),
+        "工作区有未提交改动"
+    );
+    git(
+        Path::new(root),
+        &["--no-replace-objects", "merge", "--ff-only", sha],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn cleanup_delivery(
+    st: &State,
+    root: &str,
+    s: &str,
+    finished: Option<&str>,
+) -> Result<()> {
+    st.cancel(s, Some("candidate-review"));
+    st.drain_key(s, "candidate-review");
+    let trees = st.read_snapshot(|db| {
+        rows(
+            db,
+            "SELECT id,dir,task FROM worktrees WHERE requirement=?",
+            [s],
+        )
+    })?;
+    let mut removed = Vec::new();
+    for t in trees {
+        let wid = field(&t, "id")?;
+        let dir = field(&t, "dir")?;
+        let path = Path::new(dir);
+        let busy = if t["task"].is_string() {
+            st.is_busy(s, wid)
+        } else {
+            st.has_other_candidate(s, finished)
+        };
+        if busy {
+            continue;
+        }
+        if remove_worktree_dir(st, Path::new(root), path).is_ok() {
+            removed.push((wid.to_owned(), dir.to_owned()));
+        }
+    }
+    if !removed.is_empty() {
+        let _ = git(Path::new(root), &["worktree", "prune"]);
+        delete_worktree_rows(st, root, &removed)?;
+    }
+    Ok(())
+}
+
+/// 候选测试用例审查结果。
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TestReview {
+    /// 确应删除的过时、重复或临时测试用例列表；全部保留时为空数组。
+    remove: Vec<TestCaseRange>,
+}
+
+/// 待删除测试用例的 1-based 闭区间行号与首尾行文本锚点。
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TestCaseRange {
+    /// 相对仓库根目录的 Git 文件路径。
+    path: String,
+    /// 待删除用例的起始行号（1-based，包含该行）。
+    start_line: usize,
+    /// 待删除用例的结束行号（1-based，包含该行，且不小于 startLine）。
+    end_line: usize,
+    /// 起始行去除首尾空白后的精确文本锚点，用于防止行号偏移误删。
+    first_line: String,
+    /// 结束行去除首尾空白后的精确文本锚点，用于防止行号偏移误删。
+    last_line: String,
+}
+
+struct LineSpan<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+fn line_spans(source: &str) -> Vec<LineSpan<'_>> {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for raw in source.split_inclusive('\n') {
+        let start = offset;
+        let end = offset + raw.len();
+        let text = raw.strip_suffix('\n').unwrap_or(raw);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        spans.push(LineSpan { start, end, text });
+        offset = end;
+    }
+    spans
+}
+
+fn remove_test_case_ranges(
+    source: &str,
+    path: &str,
+    ranges: &mut [TestCaseRange],
+) -> Result<String> {
+    let spans = line_spans(source);
+    ranges.sort_unstable_by_key(|r| (r.start_line, r.end_line));
+    let mut kept = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    let mut prev_end_line = 0usize;
+    for range in ranges.iter() {
+        ensure!(
+            range.start_line >= 1
+                && range.start_line <= range.end_line
+                && range.end_line <= spans.len(),
+            "测试用例行号范围无效: {path} L{}-L{} (总行数 {})",
+            range.start_line,
+            range.end_line,
+            spans.len()
+        );
+        ensure!(
+            range.start_line > prev_end_line,
+            "测试用例行号范围重叠: {path} L{}-L{} 与前序结束行 L{prev_end_line}",
+            range.start_line,
+            range.end_line
+        );
+        let expected_first = range.first_line.trim();
+        let expected_last = range.last_line.trim();
+        ensure!(
+            !expected_first.is_empty() && !expected_last.is_empty(),
+            "测试用例锚点不能为空: {path} L{}-L{}",
+            range.start_line,
+            range.end_line
+        );
+        let first_span = &spans[range.start_line - 1];
+        let last_span = &spans[range.end_line - 1];
+        ensure!(
+            first_span.text.trim() == expected_first && last_span.text.trim() == expected_last,
+            "测试用例锚点不匹配: {path} L{}-L{}",
+            range.start_line,
+            range.end_line
+        );
+        kept.push_str(&source[cursor..first_span.start]);
+        cursor = last_span.end;
+        prev_end_line = range.end_line;
+    }
+    kept.push_str(&source[cursor..]);
+    Ok(kept)
+}
+
+fn apply_test_review(
+    dir: &Path,
+    head: String,
+    review: TestReview,
+    cancel: &Cancellation,
+) -> Result<String> {
+    let git = |dir: &Path, args: &[&str]| project::git_cancellable(dir, args, cancel);
+    ensure!(
+        git(dir, &["rev-parse", "HEAD"])? == head
+            && git(dir, &["status", "--porcelain", "-z"])?.is_empty(),
+        "协调员判断期间候选工作区已改变"
+    );
+    if review.remove.is_empty() {
+        return Ok(head);
+    }
+    let mut files: BTreeMap<String, Vec<TestCaseRange>> = BTreeMap::new();
+    for case in review.remove {
+        files.entry(case.path.clone()).or_default().push(case);
+    }
+    let mut ls_args = vec!["--literal-pathspecs", "ls-tree", "-z", &head, "--"];
+    ls_args.extend(files.keys().map(String::as_str));
+    let listed = git(dir, &ls_args)?;
+    let blobs: HashSet<&str> = listed
+        .split_terminator('\0')
+        .filter(|entry| entry.starts_with("100644 blob ") || entry.starts_with("100755 blob "))
+        .filter_map(|entry| entry.split_once('\t').map(|(_, name)| name))
+        .collect();
+    let mut edits = Vec::with_capacity(files.len());
+    for (path, mut ranges) in files {
+        ensure!(
+            blobs.contains(path.as_str()),
+            "测试用例路径不是候选中的普通文件: {path}"
+        );
+        let source = fs::read_to_string(dir.join(&path))
+            .with_context(|| format!("读取测试用例 UTF-8 文本失败: {path}"))?;
+        let kept = remove_test_case_ranges(&source, &path, &mut ranges)?;
+        edits.push((path, kept));
+    }
+    for (path, kept) in &edits {
+        fs::write(dir.join(path), kept)?;
+    }
+    let mut add_args = vec!["--literal-pathspecs", "add", "--"];
+    add_args.extend(edits.iter().map(|(path, _)| path.as_str()));
+    git(dir, &add_args)?;
+    git(
+        dir,
+        &["commit", "-m", commit::validate(commit::TEST_SELECTION)?],
+    )?;
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ConflictSource {
+    Synthesis,
+    Delivery,
+    Rebase,
+}
+
+impl ConflictSource {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Synthesis => "synthesis",
+            Self::Delivery => "delivery",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
+pub(super) fn record_conflict_resolved(
+    db: &Connection,
+    session: &str,
+    attempt: &str,
+    rev: i64,
+    candidate: &str,
+    source: ConflictSource,
+    paths: &[String],
+) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    log(
+        db,
+        session,
+        None,
+        Some(attempt),
+        &json!({
+            "kind": "conflict_resolved",
+            "rev": rev,
+            "candidate": candidate,
+            "source": source.as_str(),
+            "paths": paths,
+        }),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CandidateRun<'a> {
+    pub(super) st: &'a State,
+    pub(super) root: &'a str,
+    pub(super) session: &'a str,
+    pub(super) token: &'a str,
+    pub(super) attempt: &'a str,
+    pub(super) cancel: &'a Cancellation,
+}
+
+pub(super) fn with_candidate_resolver<T>(
+    run: CandidateRun<'_>,
+    resolve: impl FnOnce(&merge::Resolver<'_>) -> Result<T>,
+) -> Result<T> {
+    let CandidateRun {
+        st,
+        root,
+        session,
+        token,
+        attempt,
+        ..
+    } = run;
+    let agents = st.read_snapshot(|db| crate::SessionRef::Repository(session).read_agents(db))?;
+    let contracts = merge::contracts(st, session, &[], None)?;
+    resolve(&merge::Resolver {
+        st,
+        worker: &agents.worker,
+        contracts: &contracts,
+        candidate: Some(merge::CandidateContext {
+            session,
+            run: token,
+        }),
+        stage: &|text| {
+            st.write(root, |db| {
+                log(
+                    db,
+                    session,
+                    None,
+                    Some(attempt),
+                    &json!({"kind":"stage","text":text}),
+                )
+            })
+        },
+        event: &|event| {
+            let _ = log_agent_event(st, root, session, attempt, &event);
+        },
+    })
+}
+
+fn task_inputs(db: &Connection, s: &str) -> Result<Vec<(String, String)>> {
+    // Downstream artifacts already contain their dependencies, possibly with rewritten IDs.
+    rows(
+        db,
+        "SELECT artifact, definition AS 'definition:json' FROM tasks
+         WHERE requirement=?1 AND enabled=1 AND plan_key NOT IN (
+             SELECT d.value FROM tasks t, json_each(t.definition,'$.dependsOn') d
+             WHERE t.requirement=?1 AND t.enabled=1
+         ) ORDER BY ordinal,rowid",
+        [s],
+    )?
+    .into_iter()
+    .enumerate()
+    .map(|(i, t)| {
+        let title = t["definition"]["title"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("任务 {}", i + 1));
+        Ok((title, field(&t, "artifact")?.to_owned()))
+    })
+    .collect()
+}
+
+pub(super) fn candidate(
+    st: &Arc<State>,
+    root: &str,
+    s: &str,
+    action: CandidateAction,
+) -> Result<()> {
+    let wid = id();
+    let build_attempt = format!("build:{wid}");
+    let (job, dir, base, rev, full, source, saved_tests, scope, retained) = st.write(root, |db| {
+        let r = session(db, s)?;
+        ensure!(!session_read_only(&r), "原生对话会话不生成或验证候选");
+        let base = field(&r, "base")?.to_owned();
+        let rev = r["rev"].as_i64().context("缺少会话版本")?;
+        let full = full_test_requested(db, s, rev)?;
+        let retained = delivery::simplification_checkpoint(db, s, rev)?;
+        let repair = if action.replays_verification() {
+            None
+        } else {
+            rows(db,
+                "SELECT t.artifact,e.event AS 'event:json' FROM timeline e JOIN tasks t ON t.id=e.task
+                 WHERE e.requirement=? AND t.enabled=1 AND json_extract(e.event,'$.kind')='verification_repair' AND json_extract(e.event,'$.rev')=? ORDER BY e.id", params![s, rev])?.pop()
+        };
+        if action.replays_verification() {
+            let sha = field(&r, "candidate")?.to_owned();
+            let missing_dir = r["dir"]
+                .as_str()
+                .is_none_or(|p| p.trim().is_empty() || !Path::new(p).is_dir());
+            let dir = if missing_dir {
+                ensure!(
+                    !sha.trim().is_empty()
+                        && !sha.starts_with('-')
+                        && git(
+                            Path::new(root),
+                            &[
+                                "--no-replace-objects",
+                                "cat-file",
+                                "-e",
+                                &format!("{sha}^{{commit}}"),
+                            ],
+                        )
+                        .is_ok(),
+                    "候选提交不存在，无法恢复工作区"
+                );
+                worktree_dir(st, Path::new(root), "verify", "verify", &wid)
+            } else {
+                PathBuf::from(field(&r, "dir")?)
+            };
+            let scope = build_attempt.clone();
+            let event = db.query_row(
+                "SELECT event FROM timeline WHERE requirement=? AND json_extract(event,'$.kind') IN ('verification','stage') AND json_extract(event,'$.command') IS NOT NULL AND json_extract(event,'$.candidate')=? AND json_extract(event,'$.rev')=? ORDER BY id DESC LIMIT 1",
+                params![s, sha, rev], |row| row.get::<_, Value>(0),
+            ).optional()?;
+            let tests = event.as_ref().map(CandidateTests::replay).transpose()?;
+            let (reason, stage) = if matches!(action, CandidateAction::Resume) {
+                ("恢复候选", "恢复候选处理")
+            } else {
+                ("手动重验", "重新验证候选")
+            };
+            log(db,s,None,Some(&build_attempt),&json!({"kind":"delivery_reason","text":reason}))?;
+            if missing_dir {
+                let path = dir.to_str().context("候选工作区路径无效")?;
+                db.execute(
+                    "INSERT INTO worktrees(id,requirement,dir,base,artifact) VALUES(?,?,?,?,?)",
+                    params![wid, s, path, base, sha],
+                )?;
+                db.execute(
+                    "UPDATE sessions SET dir=?,state='building',candidate_run=?,error=NULL,question=NULL WHERE id=?",
+                    params![path, wid, s],
+                )?;
+                log(
+                    db,
+                    s,
+                    None,
+                    Some(&build_attempt),
+                    &json!({"kind":"stage","text":"从保存的候选提交恢复工作区"}),
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE sessions SET state='building',candidate_run=?,error=NULL,question=NULL WHERE id=?",
+                    params![wid, s],
+                )?;
+            }
+            log(db, s, None, Some(&build_attempt), &json!({"kind":"stage","text":stage}))?;
+            let source = if missing_dir {
+                CandidateSource::Restore(sha)
+            } else {
+                CandidateSource::Saved(sha)
+            };
+            return Ok((st.register_candidate(root, s, &wid), dir, base, rev, full, source, tests, scope, retained));
+        }
+        let tests = repair.as_ref().map(|row| CandidateTests::replay(&row["event"])).transpose()?;
+        let scope = match repair.as_ref() {
+            Some(row) => field(&row["event"], "scope")?.to_owned(),
+            None => build_attempt.clone(),
+        };
+        let reason = match &action {
+            CandidateAction::Rebase { .. } => "重建候选",
+            CandidateAction::Resolve => "解决冲突",
+            CandidateAction::Merge if repair.is_some() => "代码返修",
+            _ => "合成候选",
+        };
+        log(db,s,None,Some(&build_attempt),&json!({"kind":"delivery_reason","text":reason}))?;
+        if let CandidateAction::Rebase { head } = &action {
+            let dir = worktree_dir(st, Path::new(root), "rebase", "candidate", &wid);
+            db.execute("UPDATE sessions SET state='building',candidate_run=?,error=NULL WHERE id=?", params![wid,s])?;
+            return Ok((st.register_candidate(root, s, &wid), dir, head.clone(), rev, full, CandidateSource::Rebase, tests, scope, retained));
+        }
+        let mut shas = if let Some(repair) = repair {
+            vec![("修复候选验证失败".into(), field(&repair,"artifact")?.to_owned())]
+        } else {
+            task_inputs(db, s)?
+        };
+        ensure!(!shas.is_empty(), "没有可合成的提交");
+        if let Some(sha) = &retained {
+            shas.insert(0, ("先前简化候选".into(), sha.clone()));
+        }
+        let dir = if matches!(action, CandidateAction::Resolve) {
+            let dir = PathBuf::from(field(&r, "dir")?);
+            ensure!(r["candidate"].is_null() && is_managed_worktree_dir(st, Path::new(root), &dir), "冲突工作区已改变");
+            dir
+        } else {
+            let dir = worktree_dir(st, Path::new(root), "candidate", "candidate", &wid);
+            db.execute(
+                "INSERT INTO worktrees(id,requirement,dir,base) VALUES(?,?,?,?)",
+                params![wid, s, dir.to_str(), base],
+            )?;
+            log(db, s, None, Some(&build_attempt), &json!({"kind":"stage","text":"创建候选工作区"}))?;
+            dir
+        };
+        db.execute(
+            "UPDATE sessions SET dir=?,candidate=NULL,state='building',candidate_run=?,error=NULL WHERE id=?",
+            params![dir.to_str(), wid, s],
+        )?;
+        Ok((st.register_candidate(root, s, &wid), dir, base, rev, full, CandidateSource::Tasks(shas), tests, scope, retained))
+    })?;
+    let (s, root) = (s.to_owned(), root.to_owned());
+    job.start(move |st, cancel| {
+        let step = |text: String| {
+            let _ = st.write(&root, |db| {
+                log(db, &s, None, Some(&build_attempt), &json!({"kind":"stage","text":text}))
+            });
+        };
+        let run = CandidateRun { st: &st, root: &root, session: &s, token: &wid, attempt: &build_attempt, cancel: &cancel };
+        let merge_tasks = |shas: Vec<(String, String)>| -> Result<merge::MergeOutcome> {
+            let (titles, inputs): (Vec<_>, Vec<_>) = shas.into_iter().unzip();
+            if matches!(action, CandidateAction::Resolve) {
+                return with_candidate_resolver(run, |resolver| {
+                    merge::resume(&dir, &base, &inputs, resolver, &cancel)
+                });
+            }
+            let git = |dir: &Path, args: &[&str]| project::git_cancellable(dir, args, &cancel);
+            fs::create_dir_all(dir.parent().expect("worktrees parent"))?;
+            git(Path::new(&root), &["worktree", "add", "--detach", dir.to_str().context("工作区路径无效")?, &base])?;
+            let progress = |i: usize| {
+                step(format!("正在变基子任务 {}/{}: {}", i + 1, titles.len(), titles[i]));
+                Ok(())
+            };
+            let integration = merge::Integration {
+                st: &st,
+                worktree: Some(&wid),
+                stage: &|text| { step(text.to_owned()); Ok(()) },
+            };
+            with_candidate_resolver(run, |resolver| {
+                merge::ordered(integration, &dir, &inputs, &cancel, progress, Some(resolver))
+            })
+            .map_err(|e| match &retained {
+                Some(sha) => anyhow::anyhow!("{e:#}\n先前简化候选 {sha} 已保留"),
+                None => e,
+            })
+        };
+        let review_tests = |head: String| {
+            let requested = st.read_snapshot(|db| {
+                verification_requested(db, &s, rev, "test_review_requested")
+            })?;
+            if !requested { return Ok(head); }
+            step("协调员正在判断候选测试用例".into());
+            let (agents, goal, requests, tasks) = st.read_snapshot(|db| {
+                let goal = session(db, &s)?["goal"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let task_rows = rows(
+                    db,
+                    "SELECT t.definition AS 'definition:json',m.content AS request
+                     FROM tasks t LEFT JOIN messages m ON m.id=t.source
+                     WHERE t.requirement=? AND t.enabled=1 ORDER BY t.ordinal,t.rowid",
+                    [&s],
+                )?;
+                let mut requests = Vec::with_capacity(task_rows.len());
+                let mut tasks = Vec::with_capacity(task_rows.len());
+                for mut row in task_rows {
+                    if let Some(req) = row["request"].as_str().filter(|s| !s.trim().is_empty()) {
+                        requests.push(req.to_owned());
+                    }
+                    tasks.push(row["definition"].take());
+                }
+                Ok((
+                    crate::SessionRef::Repository(&s).read_agents(db)?,
+                    goal,
+                    requests,
+                    tasks,
+                ))
+            })?;
+            let prompt = crate::prompts::test_review_prompt(&crate::prompts::TestReviewPrompt {
+                head: &head,
+                base: &base,
+                goal: &goal,
+                requests: &requests,
+                tasks: &tasks,
+            });
+            let answer = st.agent.call(agents.lead, process::Invocation {
+                dir: &dir, system_prompt: None, prompt: &prompt, schema: Some(&schema::<TestReview>()?), images: &[],
+            }, &cancel, |event| {
+                let _ = log_agent_event(&st, &root, &s, &build_attempt, &event);
+            })?;
+            ensure!(!cancel.is_cancelled(), "候选已替换");
+            apply_test_review(&dir, head, serde_json::from_str(&answer)?, &cancel)
+        };
+        let repair_preview = !action.replays_verification() && saved_tests.is_some() && !full;
+        let replaying_full = matches!(action, CandidateAction::Resume)
+            && saved_tests.as_ref().is_some_and(|tests| tests.full);
+        let restore_worktree = matches!(source, CandidateSource::Restore(_));
+        let merged = match source {
+            CandidateSource::Saved(sha) | CandidateSource::Restore(sha) => Ok(merge::MergeOutcome {
+                head: sha,
+                resolved_paths: Vec::new(),
+            }),
+            CandidateSource::Tasks(shas) => merge_tasks(shas).and_then(|outcome| {
+                let resolved_paths = outcome.resolved_paths;
+                review_tests(outcome.head).map(|head| merge::MergeOutcome {
+                    head,
+                    resolved_paths,
+                })
+            }),
+            CandidateSource::Rebase => {
+                let delivery = delivery::Delivery::new(&root, &s, wid.clone(), rev);
+                let Some(sha) = delivery.rebuild(&st, &dir, &base, &cancel) else { return };
+                Ok(merge::MergeOutcome {
+                    head: sha,
+                    resolved_paths: Vec::new(),
+                })
+            }
+        };
+        let sha = merged.as_ref().ok().map(|outcome| outcome.head.clone());
+        let current_build = |r: &Value| {
+            !cancel.is_cancelled()
+                && r["state"] == "building"
+                && r["candidate_run"] == wid
+                && r["rev"] == rev
+                && r["dir"].as_str() == dir.to_str()
+        };
+        let result = merged.and_then(|outcome| {
+            let merge::MergeOutcome {
+                head: sha,
+                resolved_paths,
+            } = outcome;
+            if restore_worktree {
+                let path = dir.to_str().context("候选工作区路径无效")?;
+                fs::create_dir_all(dir.parent().context("缺少工作区父目录")?)?;
+                project::git_cancellable(
+                    Path::new(&root),
+                    &["worktree", "add", "--detach", path, &sha],
+                    &cancel,
+                )?;
+                project::check_candidate(&dir, &sha, &cancel)?;
+            }
+            st.write(&root, |db| {
+                ensure!(!cancel.is_cancelled() && db.execute("UPDATE sessions SET candidate=? WHERE id=? AND rev=? AND state='building' AND dir=? AND candidate_run=? AND (candidate IS NULL OR candidate=?)", params![sha, s, rev, dir.to_str(), wid, sha])? == 1, "候选已替换");
+                record_conflict_resolved(
+                    db,
+                    &s,
+                    &build_attempt,
+                    rev,
+                    &sha,
+                    ConflictSource::Synthesis,
+                    &resolved_paths,
+                )
+            })?;
+            let skip_module_verification = st.read_snapshot(|db| {
+                let r = session(db, &s)?;
+                ensure!(current_build(&r), "候选已替换");
+                Ok(r["skip_module_verification"] == 1)
+            })?;
+            if !matches!(action, CandidateAction::Verify)
+                && !full
+                && !replaying_full
+                && skip_module_verification
+            {
+                step("已跳过模块检查".to_owned());
+                return Ok(VerificationOutcome::Ready(CandidateTests::new(None, false, false)));
+            }
+            let tests = if repair_preview { saved_tests.and_then(CandidateTests::focused) } else { saved_tests };
+            let tests = if full && action.replays_verification() {
+                match project::verification_command(&dir,&cancel)? {
+                    Some(command) if !tests.as_ref().is_some_and(|known| known.full && known.command.as_ref() == Some(&command)) =>
+                        Some(CandidateTests::new(Some(command), true, true)),
+                    _ => tests,
+                }
+            } else { tests };
+            let tests = match tests {
+                Some(tests) => tests,
+                None => preview_tests(&dir, &base, &sha, full, &cancel)?,
+            };
+            let result = run_verification(run, &scope, &dir, &sha, rev, tests)?;
+            if let VerificationOutcome::Ready(tests) = &result {
+                step(if tests.passed() { "候选合成完成" } else { "候选合成完成，尚未验证" }.to_owned());
+            }
+            Ok(result)
+        });
+        let gate = st.gate("session", &s);
+        let _guard = gate.lock().expect("session lock poisoned");
+        let Ok(r) = st.read_snapshot(|db| session(db, &s)) else { return };
+        if r["state"] != "building" || r["candidate_run"] != wid ||
+            r["rev"] != rev || r["dir"].as_str() != dir.to_str() ||
+            (r["candidate"].is_string() && r["candidate"].as_str() != sha.as_deref()) {
+            return;
+        }
+        let Some(stopping) = st.finish_candidate(&s, &cancel) else { return };
+        if !stopping && cancel.is_cancelled() { return; }
+        let mut verified = None;
+        let outcome = match result {
+            _ if stopping => Ok("stopped"),
+            Ok(VerificationOutcome::Repair { failure, reason }) => {
+                st.cancel(&s, Some("candidate-review"));
+                let dispatched = st.write(&root, |db| {
+                    let r = session(db, &s)?;
+                    ensure!(current_build(&r) && r["candidate"] == failure["candidate"] && r["plan"].is_null() && r["analyzing"] == 0, "会话已更新，自动返修已停止");
+                    dispatch_verification_repair(db, &s, &failure, reason)
+                });
+                match dispatched {
+                    Ok(()) => {
+                        drop(_guard);
+                        let _ = schedule(&st, &root, &s);
+                        return;
+                    }
+                    Err(e) => Err(e.context(format!("返修派发失败。\n{}", field(&failure, "error").unwrap_or_default()))),
+                }
+            }
+            Ok(VerificationOutcome::Ready(tests)) => {
+                verified = Some(tests);
+                Ok("artifact_ready")
+            }
+            Err(e) => Err(e),
+        };
+        let outcome = st.write(&root, |db| {
+            if let Some(tests) = verified {
+                let passed = tests.passed();
+                let mut ev = json!({
+                    "kind":"verification","candidate":sha,"rev":rev,"passed":passed,
+                    "status":if passed { "passed" } else { "unverified" },
+                    "command":tests.command,"complete":tests.complete,"full":tests.full,"environment":tests.environment,"configuration":tests.configuration,
+                });
+                tests.attach_verification_metadata(&mut ev);
+                log(db, &s, None, Some(&build_attempt), &ev)?;
+                if let (Some(previous), Some(candidate)) = (&retained, &sha)
+                    && candidate != previous
+                {
+                    db.execute("UPDATE worktrees SET artifact=? WHERE requirement=? AND dir=?", params![candidate, s, dir.to_str()])?;
+                    delivery::save_simplification_checkpoint(db, &s, rev, candidate)?;
+                }
+            } else if outcome.is_err() && sha.is_some() && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM timeline WHERE requirement=? AND attempt=? AND json_extract(event,'$.kind')='verification' AND json_extract(event,'$.status')='failed')",
+                params![s,build_attempt], |r| r.get::<_,bool>(0),
+            )? {
+                log(db, &s, None, Some(&build_attempt), &json!({"kind":"verification","candidate":sha,"rev":rev,"passed":false,"status":"failed","full":full || replaying_full}))?;
+            }
+            let (state, error) = match outcome {
+                Ok(state) => (state, None),
+                Err(e) => ("failed", Some(format!("{e:#}"))),
+            };
+            if let Some(message) = &error {
+                log(db, &s, None, Some(&build_attempt), &json!({"kind":"error","error":message}))?;
+            }
+            let changed = db.execute("UPDATE sessions SET state=?,candidate=?,error=? WHERE id=? AND rev=? AND state IN ('building','delivering') AND dir=?", params![state, sha, error, s, rev, dir.to_str()])?;
+            let review_version = if changed == 1
+                && state == "artifact_ready"
+                && sha.is_some()
+                && matches!(
+                    action,
+                    CandidateAction::Merge
+                        | CandidateAction::Resolve
+                        | CandidateAction::Verify
+                        | CandidateAction::Resume
+                ) {
+                review::claim(db, &s, &build_attempt)?
+            } else {
+                None
+            };
+            Ok((changed == 1).then_some((state, review_version)))
+        });
+        drop(_guard);
+        if let Ok(Some((state, review_version))) = outcome {
+            if let (Some(version), Some(sha)) = (review_version, sha) {
+                review::spawn_advisory(&st, &root, &s, version, dir, base, sha);
+            }
+            st.notify("attention");
+            crate::gateway::repo_notice(
+                &root,
+                &s,
+                match state {
+                    "artifact_ready" => "候选已就绪，请审查",
+                    "stopped" => "候选已停止",
+                    _ => "候选合成或验证失败",
+                },
+                None,
+            );
+        }
+    });
+    Ok(())
+}
+
+pub(crate) fn trigger_verify(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
+    candidate(st, root, s, CandidateAction::Verify)
+}
+
+pub(crate) fn stop_candidate(st: &State, b: &Value) -> Result<Value> {
+    st.stop_candidate(
+        field(b, "root")?,
+        field(b, "requirement")?,
+        field(b, "run")?,
+    )
+}
+
+#[cfg(test)]
+mod tests;

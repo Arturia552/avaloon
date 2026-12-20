@@ -1,0 +1,222 @@
+import {batch,computed,signal,Text,View,type ViewStyle} from 'nsh';
+import type {CandidateReviewTarget} from '../../shared/request';
+import {
+  Action,AppCheckbox,Glyph,StatusDot,captionClass,chatType,codeFont,color,
+  formatDuration,layoutSpace,mobileMinimalCardSurface,tabular,typeClass,typeScale,type SemanticTone
+} from '../../shared/ui';
+import {cardActionRow} from './CoordinatorAction';
+import {candidateReviewLabel,type RepoStore,type Requirement} from '../store/repoStore';
+
+export type CandidateReviewRecord=NonNullable<Requirement['candidateReview']>;
+
+function findingLocation(item:{path:string;startLine:number;endLine:number}):string{
+  return item.path+':'+item.startLine+(item.endLine>item.startLine?'-'+item.endLine:'');
+}
+
+function CandidateReviewHeading(p:{review:CandidateReviewRecord;now:()=>number;canMerge:boolean}){
+  const tone=():SemanticTone=>p.review.status==='failed'?'danger':p.review.findings.length?'primary':'success';
+  const duration=()=>p.review.startedAt
+    ? formatDuration(Math.max(0,(p.review.finishedAt??p.now())-p.review.startedAt),false)
+    : '';
+  return <View class="gap-1">
+    <View class="flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1" style={{minWidth:0}}>
+      <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+        <View style={{flexShrink:0}}><StatusDot tone={tone()}/></View>
+        <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0}}>{candidateReviewLabel(p.review)}</Text>
+      </View>
+      <If when={!!duration()}>
+        <Text class={captionClass} style={{...tabular,flexShrink:0}}>{'用时 '+duration()}</Text>
+      </If>
+    </View>
+    <If when={p.review.status==='failed' && p.canMerge}>
+      <Text class="text-foreground" style={chatType.body}>核对改动后仍可手动合并到目标分支</Text>
+    </If>
+  </View>;
+}
+
+export type ReviewCardProps={
+  now:()=>number;
+  compact:boolean;
+  canMerge:boolean;
+  mobileGlass?:boolean;
+};
+
+/** Creates a reactive advisory AI candidate code-review card with selective finding submission. */
+export function createCandidateReviewCard(repo:RepoStore){
+  const entries=computed(()=>{
+    const req=repo.selectedRequirement();
+    if(!req?.candidateReview)return [];
+    const target:CandidateReviewTarget={
+      root:repo.activeRepo(),
+      requirement:req.id,
+      candidate:req.candidate,
+      expectedRev:req.rev,
+      candidateVersion:req.candidateReview.version
+    };
+    const key=JSON.stringify({
+      root:target.root,
+      requirement:target.requirement,
+      candidate:target.candidate,
+      candidateVersion:target.candidateVersion
+    });
+    return [{key,target,review:req.candidateReview}];
+  });
+  return (p:ReviewCardProps)=><Each of={entries()} key={entry=>entry.key}>{entry=><CandidateReview
+    repo={repo} target={entry().target} review={entry().review}
+    now={p.now} compact={p.compact} canMerge={p.canMerge} mobileGlass={p.mobileGlass}/>}</Each>;
+}
+
+function CandidateReview(p:ReviewCardProps & {
+  target:CandidateReviewTarget;
+  review:CandidateReviewRecord;
+  repo:RepoStore;
+}){
+  const r=p.repo;
+  const submission=()=>p.review.submission??null;
+  const editedFindings=signal<string[]>([]);
+  const selectedFindings=computed(()=>submission()?.findingIds??editedFindings());
+  const selectedFindingSet=computed(()=>new Set(selectedFindings()));
+  const findings=computed(()=>p.review.status==='succeeded'?p.review.findings:[]);
+  const status=()=>p.review.status;
+  const detail=()=>status()==='failed'?p.review.error:p.review.summary;
+  const isBuilding=()=>(r.selectedRequirement()?.executionState??r.selectedRequirement()?.state)==='building';
+  const canSelect=()=>r.selectedRequirement()?.state==='artifact_ready' && !r.sessionReadOnly() && findings().length>0;
+  const unavailable=()=>r.busy() || !canSelect() || !!r.selectedRequirement()?.plan;
+  const totalSelected=computed(()=>selectedFindings().length);
+  const lastSubmittedCount=signal(0);
+  const submittedTotal=computed(()=>{
+    const result=submission();
+    if(!result)return lastSubmittedCount();
+    return result.status==='failed'?0:result.findingIds.length;
+  });
+  const showIssues=()=>!submission() && findings().length>0;
+  const showSubmit=()=>showIssues() && canSelect();
+
+  const isRunningHidden=()=>status()==='running' && isBuilding();
+  const isRunningVisible=()=>status()==='running' && !isBuilding();
+  const isCleanPass=()=>
+    status()==='succeeded'
+    && findings().length===0
+    && !submission();
+  const cleanDuration=(rev:CandidateReviewRecord)=>rev.startedAt
+    ? formatDuration(Math.max(0,(rev.finishedAt??p.now())-rev.startedAt),status()==='running')
+    : '';
+  const isMobileCard=()=>!!p.mobileGlass || r.mobile;
+  const isErrorState=()=>status()==='failed' || submission()?.status==='failed';
+  const reviewInsetStyle=():ViewStyle=>{
+    if(isMobileCard()){
+      return mobileMinimalCardSurface({tone:isErrorState()?'danger':'muted',radius:14,shadow:false});
+    }
+    if(isErrorState()){
+      return {
+        backgroundColor:color.tintDanger,
+        borderWidth:1,
+        borderColor:color.tintDangerBorder
+      };
+    }
+    return {};
+  };
+  const desktopNeutralInset=()=>!isMobileCard() && !isErrorState();
+  const compactInsetStyle=():ViewStyle=>isMobileCard()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):{};
+
+  async function submit(){
+    const count=totalSelected();
+    if(unavailable() || count===0)return;
+    lastSubmittedCount.set(0);
+    const ok=await r.submitFindings(p.target,selectedFindings());
+    if(ok){
+      batch(()=>{
+        lastSubmittedCount.set(count);
+        editedFindings.set([]);
+      });
+    }
+  }
+
+  return <If when={!isRunningHidden()}>
+    <If when={isRunningVisible()} else={
+      <If when={isCleanPass()} else={
+        <View testID="unified-candidate-review"
+          class={`gap-2 ${isMobileCard()?'':`rounded-[10px]${desktopNeutralInset()?' bg-sidebar/55 border border-border/70':''} `}${layoutSpace.cardPadDesktop}`}
+          style={{minWidth:0,...reviewInsetStyle()}}>
+          <CandidateReviewHeading review={p.review} now={p.now} canMerge={p.canMerge}/>
+          <If when={detail()}>
+            {message=><Text class={captionClass} style={{userSelect:'text'}}>{message()}</Text>}
+          </If>
+
+          <If when={submittedTotal()>0}>
+            <Text accessibilityLiveRegion="polite" class={captionClass}>{'已向协调员提交 '+submittedTotal()+' 个问题'}</Text>
+          </If>
+          <If when={submission()?.status==='failed'}>
+            <Action size="sm" variant="secondary" touch={p.compact} label="重新提交" disabled={unavailable()}
+              busy={r.actionBusy('submit-findings')} busyLabel="正在重新提交" onPress={()=>void submit()}/>
+          </If>
+          <If when={showIssues()}>
+            <View class="gap-1">
+              <Each of={findings()} key={f=>f.id}>{item=>{
+                const checked=computed(()=>selectedFindingSet().has(item().id));
+                const location=computed(()=>findingLocation(item()));
+                return <AppCheckbox align="start" touch={p.compact} accessibilityLabel={item().title} accessibilityHint={location()+' '+item().body} checked={checked()} disabled={unavailable()}
+                  onChange={e=>{
+                    const id=item().id;
+                    const current=selectedFindings();
+                    editedFindings.set(e.checked?(selectedFindingSet().has(id)?current:[...current,id]):current.filter(v=>v!==id));
+                  }}
+                  class="py-2"
+                  style={p.compact?undefined:{minHeight:38}}>
+                  <View class="flex-1 gap-1" style={{minWidth:0}}>
+                    <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0}}>{item().title}</Text>
+                    <Text class={captionClass} style={codeFont}>{location()}</Text>
+                    <Text class="text-foreground" style={{...typeScale.label,fontWeight:400}}>{item().body}</Text>
+                  </View>
+                </AppCheckbox>;
+              }}</Each>
+            </View>
+          </If>
+          <If when={showSubmit()}>
+            <If when={p.compact} else={
+              <View class={cardActionRow} style={{minWidth:0}}>
+                <Action size="md" shape="card" variant="primary" centered touch={false} label={'提交所选问题 ('+totalSelected()+')'}
+                  hint="提交给协调员"
+                  disabled={unavailable() || totalSelected()===0} busy={r.actionBusy('submit-findings')} busyLabel="正在提交问题" onPress={()=>void submit()}/>
+              </View>
+            }>
+              <View class="gap-2 pt-1" style={{minWidth:0,width:'100%'}}>
+                <Action size="lg" shape="card" variant="primary" centered touch fullWidth label={'提交所选问题 ('+totalSelected()+')'}
+                  hint="提交给协调员"
+                  disabled={unavailable() || totalSelected()===0} busy={r.actionBusy('submit-findings')} busyLabel="正在提交问题" onPress={()=>void submit()}/>
+              </View>
+            </If>
+          </If>
+        </View>
+      }>
+        <View testID="unified-candidate-review"
+          class={`flex-row items-center justify-between gap-2 ${isMobileCard()?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
+          style={{minWidth:0,...compactInsetStyle()}}>
+          <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+            <View style={{flexShrink:0}}><Glyph name="check" size={13} tone="success"/></View>
+            <Text class={`${typeClass.caption} font-medium text-success`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {candidateReviewLabel(p.review)}
+            </Text>
+          </View>
+          <If when={!!cleanDuration(p.review)}>
+            <Text class={captionClass} style={{...tabular,flexShrink:0}}>{cleanDuration(p.review)}</Text>
+          </If>
+        </View>
+      </If>
+    }>
+      <View testID="unified-candidate-review"
+        class={`flex-row items-center justify-between gap-2 ${isMobileCard()?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
+        style={{minWidth:0,...compactInsetStyle()}}>
+        <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+          <View style={{flexShrink:0}}><StatusDot tone="primary" pulse/></View>
+          <Text class={`${typeClass.caption} text-muted-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {p.review.step?.trim()?candidateReviewLabel(p.review)+' · '+p.review.step.trim():candidateReviewLabel(p.review)}
+          </Text>
+        </View>
+        <If when={!!cleanDuration(p.review)}>
+          <Text class={captionClass} style={{...tabular,flexShrink:0}}>{cleanDuration(p.review)}</Text>
+        </If>
+      </View>
+    </If>
+  </If>;
+}

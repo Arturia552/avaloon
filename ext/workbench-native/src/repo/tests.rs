@@ -1,0 +1,978 @@
+use super::*;
+
+#[test]
+fn rejected_decisions_preserve_the_candidate_tasks_and_question() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut st = State::open(tmp.path())?;
+    Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(|_, invocation, _| {
+        let ctx: Value =
+            serde_json::from_str(invocation.prompt.lines().last().context("context")?)?;
+        let mut decision = json!({
+            "intent":"clarify","title":"","message":"确认范围","tasks":[],"cancelTasks":[],
+            "fullTest":false,"reviewTests":false,
+            "question":{"mode":"single","prompt":"范围","options":["全部","部分"],"recommendation":null}
+        });
+        match field(&ctx["session"], "id")? {
+            "add" => {
+                decision["tasks"] = json!([{
+                    "key":"new","title":"新增","delivery":"新增功能",
+                    "dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":""
+                }])
+            }
+            "cancel" => decision["cancelTasks"] = json!(["cancel"]),
+            "target" => {
+                decision["intent"] = json!("execute");
+                decision["question"] = Value::Null;
+                decision["cancelTasks"] = json!(["target"]);
+            }
+            "merge" => {
+                decision["intent"] = json!("merge");
+                decision["question"] = Value::Null;
+            }
+            other => bail!("unexpected session {other}"),
+        }
+        Ok(decision.to_string())
+    }));
+    st.repos
+        .lock()
+        .unwrap()
+        .insert("root".into(), json!({"root":"root"}));
+    st.write("root", |db| {
+        db.execute("INSERT INTO projects VALUES('root')", [])?;
+        Ok(())
+    })?;
+    let question = json!({"mode":"single","prompt":"原问题","options":["A","B"]});
+    for sid in ["add", "cancel", "target", "merge"] {
+        let mid = st.write("root", |db| {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,question)
+                     VALUES(?,'root','','main','base','artifact_ready',3,'sha','dir',?)",
+                params![sid, question],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,artifact)
+                     VALUES(?1,?1,'old',?2,0,'artifact_ready','old-sha')",
+                params![sid, json!({"key":"old","title":"原任务","delivery":"保留",
+                    "dependsOn":[],"paths":[],"reusePaths":[],"handoff":""})],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,discussion) VALUES(?,'lead','共识',?)",
+                params![sid, json!({"status":"confirmed","confirmedItems":[],"summary":"共识"})],
+            )?;
+            Ok(db.last_insert_rowid())
+        })?;
+        let mut body = json!({"action":"discuss","root":"root","requirement":sid});
+        let expected = match sid {
+            "target" => {
+                body["targetTaskId"] = json!(sid);
+                body["text"] = json!("补充要求");
+                "Decision JSON Schema"
+            }
+            "merge" => {
+                body["text"] = json!("先不要合并当前候选");
+                "请明确指定"
+            }
+            _ => {
+                body["action"] = json!("plan-discussion");
+                body["discussionMessage"] = json!(mid);
+                "本轮澄清不能"
+            }
+        };
+        request(&st, "/coordinator", &body)?;
+        st.drain(sid);
+        st.read(|db| {
+            let r = session(db, sid)?;
+            assert!(field(&r, "error")?.contains(expected), "{sid}: {}", r["error"]);
+            assert_eq!(r["analyzing"], 0);
+            assert_eq!(r["state"], "artifact_ready");
+            assert_eq!(r["rev"], 3);
+            assert_eq!(r["candidate"], "sha");
+            assert_eq!(r["dir"], "dir");
+            assert_eq!(r["question"], question);
+            assert!(r["plan"].is_null() && r["candidate_run"].is_null());
+            assert_eq!(
+                rows(db, "SELECT plan_key,state,enabled,artifact FROM tasks WHERE requirement=?", [sid])?,
+                [json!({"plan_key":"old","state":"artifact_ready","enabled":1,"artifact":"old-sha"})]
+            );
+            assert!(!db.prepare("SELECT 1 FROM messages WHERE requirement=? AND
+                    (delivery_status='queuedForNextRun' OR (role='lead' AND id>?))")?
+                .exists(params![sid, mid])?);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn init_candidate_test_repo() -> Result<(tempfile::TempDir, PathBuf, String, String, String, Arc<State>)> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    git(&repo, &["commit", "--allow-empty", "-m", "base"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    fs::write(repo.join("change.txt"), "candidate")?;
+    git(&repo, &["add", "change.txt"])?;
+    git(&repo, &["commit", "-m", "candidate"])?;
+    let candidate = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["tag", "candidate", &candidate])?;
+    git(&repo, &["reset", "--hard", &base])?;
+    let root = git(&repo, &["rev-parse", "--show-toplevel"])?;
+    let st = State::open(&tmp.path().join("db"))?;
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        Ok(())
+    })?;
+    Ok((tmp, repo, root, base, candidate, st))
+}
+
+fn insert_candidate_worktree(
+    st: &State,
+    repo: &Path,
+    root: &str,
+    sid: &str,
+    token: &str,
+    base: &str,
+    candidate: &str,
+) -> Result<PathBuf> {
+    let wt_dir = worktree_dir(st, Path::new(root), "candidate", "candidate", token);
+    fs::create_dir_all(wt_dir.parent().context("missing worktrees parent")?)?;
+    let wt_str = wt_dir.to_str().context("worktree path")?;
+    git(repo, &["worktree", "add", "--detach", wt_str, candidate])?;
+    st.write(root, |db| {
+        db.execute(
+            "INSERT INTO worktrees(id,requirement,dir,base,artifact) VALUES(?,?,?,?,?)",
+            params![token, sid, wt_str, base, candidate],
+        )?;
+        Ok(())
+    })?;
+    Ok(wt_dir)
+}
+
+#[test]
+fn delivery_interrupted_resume_reaches_recovery_and_verifies() -> Result<()> {
+    let (_tmp, repo, root, base, candidate, st) = init_candidate_test_repo()?;
+    let wt_dir = worktree_dir(&st, Path::new(&root), "candidate", "candidate", "wt-init");
+    fs::create_dir_all(wt_dir.parent().context("missing worktrees parent")?)?;
+    let wt_str = wt_dir.to_str().context("worktree path")?.to_owned();
+    git(&repo, &["worktree", "add", "--detach", &wt_str, &candidate])?;
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,error)
+             VALUES('s',?,'','main',?,'delivery_interrupted',1,?,?,?)",
+            params![
+                root,
+                base,
+                candidate,
+                wt_str,
+                "交付期间应用已退出，请核对目标分支和工作区后再处理"
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO worktrees(id,requirement,dir,base,artifact) VALUES('wt-init','s',?,?,?)",
+            params![wt_str, base, candidate],
+        )?;
+        log(
+            db,
+            "s",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":candidate,"rev":1,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        Ok(())
+    })?;
+
+    let blocked = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s","action":"merge"}),
+    )
+    .unwrap_err();
+    assert!(blocked.to_string().contains("请先核对工作区的交付结果"));
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s","action":"resume"}),
+    )?;
+    st.drain("s");
+    st.read(|db| {
+        let r = session(db, "s")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert!(r["error"].is_null());
+        assert_eq!(r["candidate"], candidate);
+        let passed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline WHERE requirement='s'
+                AND json_extract(event,'$.kind')='verification'
+                AND json_extract(event,'$.status')='passed'
+                AND json_extract(event,'$.candidate')=?
+                AND json_extract(event,'$.command')='git rev-parse HEAD')",
+            [&candidate],
+            |row| row.get(0),
+        )?;
+        assert!(passed, "expected passed verification after resume");
+        Ok(())
+    })?;
+
+    // Branch mismatch must not converge to merged even when HEAD contains candidate.
+    git(&repo, &["checkout", "-b", "other", &candidate])?;
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,error)
+             VALUES('s_other',?,'','main',?,'delivery_interrupted',1,?,?,?)",
+            params![
+                root,
+                base,
+                candidate,
+                wt_str,
+                "交付期间应用已退出，请核对目标分支和工作区后再处理"
+            ],
+        )?;
+        log(
+            db,
+            "s_other",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":candidate,"rev":1,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        Ok(())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_other","action":"resume"}),
+    )?;
+    st.drain("s_other");
+    st.read(|db| {
+        let r = session(db, "s_other")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert!(r["error"].is_null());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn delivery_interrupted_resume_converges_to_merged_when_included_on_target_branch() -> Result<()> {
+    let (_tmp, repo, root, base, candidate, st) = init_candidate_test_repo()?;
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,error)
+             VALUES('s',?,'','main',?,'delivery_interrupted',1,?,?)",
+            params![
+                root,
+                base,
+                candidate,
+                "交付期间应用已退出，请核对目标分支和工作区后再处理"
+            ],
+        )?;
+        Ok(())
+    })?;
+    let wt_dir = insert_candidate_worktree(&st, &repo, &root, "s", "wt-clean", &base, &candidate)?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s'",
+            [wt_dir.to_str().context("worktree path")?],
+        )?;
+        Ok(())
+    })?;
+
+    // Merge candidate into target branch while cached repo metadata still points at base.
+    git(&repo, &["merge", "--ff-only", &candidate])?;
+    assert_eq!(st.repos.lock().unwrap().get(&root).unwrap()["head"], base);
+
+    let resp = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s","action":"resume"}),
+    )?;
+    st.drain("s");
+
+    st.read(|db| {
+        let r = session(db, "s")?;
+        assert_eq!(r["state"], "merged", "{}", r["error"]);
+        assert!(r["error"].is_null());
+        assert!(r["question"].is_null());
+        assert!(r["dir"].is_null());
+        assert!(
+            rows(db, "SELECT id FROM worktrees WHERE requirement='s'", [])?.is_empty(),
+            "expected worktrees rows to be cleaned up"
+        );
+        Ok(())
+    })?;
+    assert!(!wt_dir.exists(), "expected worktree directory to be removed");
+    assert_eq!(resp["repo"]["head"], candidate);
+    assert_eq!(
+        st.repos.lock().unwrap().get(&root).unwrap()["head"],
+        candidate
+    );
+    Ok(())
+}
+
+#[test]
+fn verify_and_resume_restore_missing_or_cleaned_worktree_from_candidate() -> Result<()> {
+    let (tmp, _repo, root, base, candidate, st) = init_candidate_test_repo()?;
+    let cleaned_dir = tmp.path().join("cleaned-worktree");
+    let cleaned_str = cleaned_dir.to_str().context("cleaned path")?.to_owned();
+    assert!(!cleaned_dir.exists());
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,error)
+             VALUES('s_resume_null',?,'','main',?,'delivery_interrupted',2,?,NULL,?)",
+            params![
+                root,
+                base,
+                candidate,
+                "交付期间应用已退出，请核对目标分支和工作区后再处理"
+            ],
+        )?;
+        log(
+            db,
+            "s_resume_null",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":candidate,"rev":2,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,error)
+             VALUES('s_verify_cleaned',?,'','main',?,'failed',2,?,?,'previous failure')",
+            params![root, base, candidate, cleaned_str],
+        )?;
+        log(
+            db,
+            "s_verify_cleaned",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":candidate,"rev":2,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir)
+             VALUES('s_missing_commit',?,'','main',?,'failed',2,'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',NULL)",
+            params![root, base],
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_resume_null","action":"resume"}),
+    )?;
+    st.drain("s_resume_null");
+    st.read(|db| {
+        let r = session(db, "s_resume_null")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert!(r["error"].is_null());
+        let restored = field(&r, "dir")?;
+        let restored_path = Path::new(restored);
+        assert!(restored_path.is_dir(), "restored worktree must exist");
+        assert_eq!(git(restored_path, &["rev-parse", "HEAD"])?, candidate);
+        let wt_rows = rows(
+            db,
+            "SELECT dir,base,artifact FROM worktrees WHERE requirement='s_resume_null'",
+            [],
+        )?;
+        assert_eq!(
+            wt_rows,
+            [json!({"dir":restored,"base":base,"artifact":candidate})]
+        );
+        let restored_stage: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline WHERE requirement='s_resume_null'
+                AND json_extract(event,'$.kind')='stage'
+                AND json_extract(event,'$.text')='从保存的候选提交恢复工作区')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(restored_stage);
+        let passed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline WHERE requirement='s_resume_null'
+                AND json_extract(event,'$.kind')='verification'
+                AND json_extract(event,'$.status')='passed'
+                AND json_extract(event,'$.candidate')=?)",
+            [&candidate],
+            |row| row.get(0),
+        )?;
+        assert!(passed);
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_verify_cleaned","action":"verify"}),
+    )?;
+    st.drain("s_verify_cleaned");
+    st.read(|db| {
+        let r = session(db, "s_verify_cleaned")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert!(r["error"].is_null());
+        let restored = field(&r, "dir")?;
+        assert_ne!(restored, cleaned_str);
+        let restored_path = Path::new(restored);
+        assert!(restored_path.is_dir(), "rebuilt worktree must exist");
+        assert_eq!(git(restored_path, &["rev-parse", "HEAD"])?, candidate);
+        let wt_rows = rows(
+            db,
+            "SELECT dir,base,artifact FROM worktrees WHERE requirement='s_verify_cleaned'",
+            [],
+        )?;
+        assert_eq!(
+            wt_rows,
+            [json!({"dir":restored,"base":base,"artifact":candidate})]
+        );
+        let passed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline WHERE requirement='s_verify_cleaned'
+                AND json_extract(event,'$.kind')='verification'
+                AND json_extract(event,'$.status')='passed'
+                AND json_extract(event,'$.candidate')=?)",
+            [&candidate],
+            |row| row.get(0),
+        )?;
+        assert!(passed);
+        Ok(())
+    })?;
+
+    let err = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_missing_commit","action":"verify"}),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("候选提交不存在"),
+        "unexpected error: {err:#}"
+    );
+    st.read(|db| {
+        let r = session(db, "s_missing_commit")?;
+        assert_eq!(r["state"], "failed");
+        assert!(r["dir"].is_null());
+        assert!(rows(db, "SELECT id FROM worktrees WHERE requirement='s_missing_commit'", [])?.is_empty());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn install_review_mock(st: &mut Arc<State>) -> Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    Arc::get_mut(st)
+        .expect("fresh state is unique")
+        .agent
+        .review_mock = Some(Box::new(move |_, _, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({
+            "verdict": "correct",
+            "justification": "审查完成",
+            "findings": []
+        })
+        .to_string())
+    }));
+    calls
+}
+
+fn seed_merge_review_session(
+    st: &State,
+    root: &str,
+    sid: &str,
+    base: &str,
+    artifact: &str,
+    skip_module: bool,
+    full_test: bool,
+) -> Result<()> {
+    let task_def = json!({
+        "key": "t1",
+        "title": "任务1",
+        "delivery": "交付改动",
+        "dependsOn": [],
+        "paths": ["change.txt"],
+        "reusePaths": [],
+        "reuseAttempt": null,
+        "handoff": ""
+    });
+    st.write(root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,reviewer_enabled,skip_module_verification)
+             VALUES(?,?,'','main',?,'running',1,1,?)",
+            params![sid, root, base, i64::from(skip_module)],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,artifact)
+             VALUES(?,?,'t1',?,0,'artifact_ready',?)",
+            params![format!("task-{sid}"), sid, task_def, artifact],
+        )?;
+        if full_test {
+            log(
+                db,
+                sid,
+                None,
+                None,
+                &json!({"kind":"full_test_requested","rev":1}),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn candidate_review_defers_until_verification_passes_and_retries_via_verify_without_duplicates()
+-> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_review_mock(&mut st);
+    Arc::get_mut(&mut st)
+        .expect("fresh state is unique")
+        .agent
+        .mock = Some(Box::new(|_, invocation, _| {
+        if invocation.schema.is_some() {
+            return Ok(json!({"action":"blocked","reason":"验证前置条件失败"}).to_string());
+        }
+        bail!("unexpected worker call")
+    }));
+
+    git(
+        &repo,
+        &[
+            "config",
+            "workbench.verify",
+            "git rev-parse --verify missing-ref",
+        ],
+    )?;
+    seed_merge_review_session(&st, &root, "s_fail", &base, &candidate_sha, false, true)?;
+    candidate(&st, &root, "s_fail", CandidateAction::Merge)?;
+    st.drain("s_fail");
+
+    let failed_sha = st.read(|db| {
+        let r = session(db, "s_fail")?;
+        assert_eq!(r["state"], "failed");
+        let built = field(&r, "candidate")?.to_owned();
+        assert!(!built.is_empty());
+        assert!(
+            rows(
+                db,
+                "SELECT version FROM candidate_reviews WHERE requirement='s_fail'",
+                []
+            )?
+            .is_empty(),
+            "failed verification must not create candidate_reviews row"
+        );
+        assert!(
+            rows(
+                db,
+                "SELECT id FROM timeline WHERE requirement='s_fail' AND json_extract(event,'$.phase')='candidate_ready'",
+                []
+            )?
+            .is_empty()
+        );
+        Ok(built)
+    })?;
+    assert_eq!(review_calls.load(Ordering::SeqCst), 0);
+
+    git(&repo, &["config", "workbench.verify", "git rev-parse HEAD"])?;
+    seed_merge_review_session(&st, &root, "s_pass", &base, &candidate_sha, false, true)?;
+    candidate(&st, &root, "s_pass", CandidateAction::Merge)?;
+    st.drain("s_pass");
+
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let r = session(db, "s_pass")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        let pass_sha = field(&r, "candidate")?;
+        assert_eq!(
+            rows(
+                db,
+                "SELECT status,rev,base,candidate FROM candidate_reviews WHERE requirement='s_pass'",
+                []
+            )?,
+            [json!({"status":"succeeded","rev":1,"base":base,"candidate":pass_sha})]
+        );
+        let verify_id: i64 = db.query_row(
+            "SELECT id FROM timeline WHERE requirement='s_pass'
+                AND json_extract(event,'$.kind')='verification'
+                AND json_extract(event,'$.status')='passed'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let ready_id: i64 = db.query_row(
+            "SELECT id FROM timeline WHERE requirement='s_pass'
+                AND json_extract(event,'$.kind')='stage'
+                AND json_extract(event,'$.phase')='candidate_ready'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(
+            verify_id < ready_id,
+            "review claim must occur after verification passes"
+        );
+        Ok(())
+    })?;
+
+    // Re-verifying the previously failed candidate should claim and run review once.
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_fail","action":"verify"}),
+    )?;
+    st.drain("s_fail");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 2);
+    st.read(|db| {
+        let r = session(db, "s_fail")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(
+            rows(
+                db,
+                "SELECT status,rev,base,candidate FROM candidate_reviews WHERE requirement='s_fail'",
+                []
+            )?,
+            [json!({"status":"succeeded","rev":1,"base":base,"candidate":failed_sha})]
+        );
+        Ok(())
+    })?;
+
+    // Re-verifying the same already-reviewed candidate must not trigger a duplicate review.
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_fail","action":"verify"}),
+    )?;
+    st.drain("s_fail");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 2);
+    st.read(|db| {
+        let r = session(db, "s_fail")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(
+            rows(
+                db,
+                "SELECT version FROM candidate_reviews WHERE requirement='s_fail'",
+                []
+            )?
+            .len(),
+            1
+        );
+        assert_eq!(
+            rows(
+                db,
+                "SELECT id FROM timeline WHERE requirement='s_fail' AND json_extract(event,'$.phase')='candidate_ready'",
+                []
+            )?
+            .len(),
+            1
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn candidate_review_is_not_triggered_on_verification_repair() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_review_mock(&mut st);
+    Arc::get_mut(&mut st)
+        .expect("fresh state is unique")
+        .agent
+        .mock = Some(Box::new(|_, invocation, _| {
+        if invocation.schema.is_some() {
+            return Ok(json!({"action":"repair","reason":"修复验证失败"}).to_string());
+        }
+        bail!("halt repair worker after dispatch")
+    }));
+
+    git(
+        &repo,
+        &[
+            "config",
+            "workbench.verify",
+            "git rev-parse --verify missing-ref",
+        ],
+    )?;
+    seed_merge_review_session(&st, &root, "s_repair", &base, &candidate_sha, false, true)?;
+    candidate(&st, &root, "s_repair", CandidateAction::Merge)?;
+    st.drain("s_repair");
+
+    assert_eq!(review_calls.load(Ordering::SeqCst), 0);
+    st.read(|db| {
+        let r = session(db, "s_repair")?;
+        assert_eq!(r["rev"], 2);
+        let repair_logged: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline WHERE requirement='s_repair'
+                AND json_extract(event,'$.kind')='verification_repair')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(
+            repair_logged,
+            "expected automatic verification repair dispatch"
+        );
+        assert!(
+            rows(
+                db,
+                "SELECT version FROM candidate_reviews WHERE requirement='s_repair'",
+                []
+            )?
+            .is_empty(),
+            "repair dispatch must not create candidate_reviews row"
+        );
+        assert!(
+            rows(
+                db,
+                "SELECT id FROM timeline WHERE requirement='s_repair' AND json_extract(event,'$.phase')='candidate_ready'",
+                []
+            )?
+            .is_empty()
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn candidate_review_triggers_directly_when_skip_module_verification_is_enabled() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, _repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_review_mock(&mut st);
+
+    seed_merge_review_session(&st, &root, "s_skip", &base, &candidate_sha, true, false)?;
+    candidate(&st, &root, "s_skip", CandidateAction::Merge)?;
+    st.drain("s_skip");
+
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let r = session(db, "s_skip")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert!(r["error"].is_null());
+        let built = field(&r, "candidate")?;
+        assert_eq!(
+            rows(
+                db,
+                "SELECT status,rev,base,candidate FROM candidate_reviews WHERE requirement='s_skip'",
+                []
+            )?,
+            [json!({"status":"succeeded","rev":1,"base":base,"candidate":built})]
+        );
+        let skip_id: i64 = db.query_row(
+            "SELECT id FROM timeline WHERE requirement='s_skip'
+                AND json_extract(event,'$.kind')='stage'
+                AND json_extract(event,'$.text')='已跳过模块检查'",
+            [],
+            |row| row.get(0),
+        )?;
+        let ready_id: i64 = db.query_row(
+            "SELECT id FROM timeline WHERE requirement='s_skip'
+                AND json_extract(event,'$.kind')='stage'
+                AND json_extract(event,'$.phase')='candidate_ready'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(skip_id < ready_id);
+        let unverified: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timeline WHERE requirement='s_skip'
+                AND json_extract(event,'$.kind')='verification'
+                AND json_extract(event,'$.status')='unverified')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(unverified);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn candidate_review_triggers_on_resume_without_duplicates_and_keeps_rebase_semantics() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_review_mock(&mut st);
+
+    // Defensive check: review::claim ignores sessions whose candidate is NULL.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,reviewer_enabled,candidate)
+             VALUES('s_null',?,'','main',?,'building',1,1,NULL)",
+            params![root, base],
+        )?;
+        assert_eq!(review::claim(db, "s_null", "build:null")?, None);
+        assert!(
+            rows(
+                db,
+                "SELECT version FROM candidate_reviews WHERE requirement='s_null'",
+                []
+            )?
+            .is_empty()
+        );
+        Ok(())
+    })?;
+
+    // Resume after a failed verification should trigger review once verification passes.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled,error)
+             VALUES('s_resume',?,'','main',?,'failed',1,?,1,'previous failure')",
+            params![root, base, candidate_sha],
+        )?;
+        Ok(())
+    })?;
+    let wt_resume = insert_candidate_worktree(
+        &st,
+        &repo,
+        &root,
+        "s_resume",
+        "wt-resume",
+        &base,
+        &candidate_sha,
+    )?;
+    let wt_resume_str = wt_resume.to_str().context("worktree path")?.to_owned();
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_resume'",
+            [wt_resume_str],
+        )?;
+        log(
+            db,
+            "s_resume",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":candidate_sha,"rev":1,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_resume","action":"resume"}),
+    )?;
+    st.drain("s_resume");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let r = session(db, "s_resume")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(
+            rows(
+                db,
+                "SELECT status,rev,base,candidate FROM candidate_reviews WHERE requirement='s_resume'",
+                []
+            )?,
+            [json!({"status":"succeeded","rev":1,"base":base,"candidate":candidate_sha})]
+        );
+        Ok(())
+    })?;
+
+    // Resuming the same already-reviewed candidate again must not create a duplicate review.
+    st.write(&root, |db| {
+        db.execute("UPDATE sessions SET state='stopped' WHERE id='s_resume'", [])?;
+        Ok(())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_resume","action":"resume"}),
+    )?;
+    st.drain("s_resume");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let r = session(db, "s_resume")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(
+            rows(
+                db,
+                "SELECT version FROM candidate_reviews WHERE requirement='s_resume'",
+                []
+            )?
+            .len(),
+            1
+        );
+        assert_eq!(
+            rows(
+                db,
+                "SELECT id FROM timeline WHERE requirement='s_resume' AND json_extract(event,'$.phase')='candidate_ready'",
+                []
+            )?
+            .len(),
+            1
+        );
+        Ok(())
+    })?;
+
+    // Rebase preserves original semantics and does not trigger candidate review.
+    fs::write(repo.join("other.txt"), "upstream")?;
+    git(&repo, &["add", "other.txt"])?;
+    git(&repo, &["commit", "-m", "upstream"])?;
+    let head = git(&repo, &["rev-parse", "HEAD"])?;
+    refresh_meta(&st, &root)?;
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled)
+             VALUES('s_rebase',?,'','main',?,'artifact_ready',1,?,1)",
+            params![root, base, candidate_sha],
+        )?;
+        Ok(())
+    })?;
+    let wt_rebase = insert_candidate_worktree(
+        &st,
+        &repo,
+        &root,
+        "s_rebase",
+        "wt-rebase",
+        &base,
+        &candidate_sha,
+    )?;
+    let wt_rebase_str = wt_rebase.to_str().context("worktree path")?.to_owned();
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_rebase'",
+            [wt_rebase_str],
+        )?;
+        Ok(())
+    })?;
+
+    candidate(
+        &st,
+        &root,
+        "s_rebase",
+        CandidateAction::Rebase { head: head.clone() },
+    )?;
+    st.drain("s_rebase");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let r = session(db, "s_rebase")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(r["base"], head);
+        assert!(
+            rows(
+                db,
+                "SELECT version FROM candidate_reviews WHERE requirement='s_rebase'",
+                []
+            )?
+            .is_empty(),
+            "rebase must keep original semantics and not trigger review"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}

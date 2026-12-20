@@ -1,0 +1,15 @@
+{
+  "name": "agent-workbench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "nsh dev",
+    "desktop": "nsh dev",
+    "web": "nsh dev web --target web",
+    "typecheck": "nsh check",
+    "test": "nsh test",
+    "build": "nsh build --release",
+    "package:windows": "nsh package --target windows --out dist",
+    "icons:sync": "node scripts/sync-icons.mjs"
+  }
+}

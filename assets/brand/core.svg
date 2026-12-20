@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-100 -100 200 200">
+  <title>Avalonz AI</title>
+  <style>
+    @media (prefers-reduced-motion:no-preference) {
+      .weave {animation:turn 5.2s linear infinite;transform-origin:50% 50%}
+    }
+    @keyframes turn {to{transform:rotate(360deg)}}
+  </style>
+  <circle r="66" fill="#0d1019"/>
+  <g class="weave" fill="none" stroke-width="3">
+    <ellipse rx="92" ry="38" stroke="#32b69c" transform="rotate(0)"/>
+    <ellipse rx="92" ry="41" stroke="#4ce9c4" transform="rotate(22.5)"/>
+    <ellipse rx="92" ry="44" stroke="#32b69c" transform="rotate(45)"/>
+    <ellipse rx="92" ry="47" stroke="#4ce9c4" transform="rotate(67.5)"/>
+    <ellipse rx="92" ry="50" stroke="#32b69c" transform="rotate(90)"/>
+    <ellipse rx="92" ry="53" stroke="#4ce9c4" transform="rotate(112.5)"/>
+    <ellipse rx="92" ry="56" stroke="#32b69c" transform="rotate(135)"/>
+    <ellipse rx="92" ry="59" stroke="#4ce9c4" transform="rotate(157.5)"/>
+  </g>
+  <path fill="#87ffe0" transform="scale(2.1) translate(-11.5 -12.5)" d="M11.5 4.5C12.6 10.2 13.8 11.4 19.5 12.5C13.8 13.6 12.6 14.8 11.5 20.5C10.4 14.8 9.2 13.6 3.5 12.5C9.2 11.4 10.4 10.2 11.5 4.5Z"/>
+</svg>

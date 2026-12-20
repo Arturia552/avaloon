@@ -1,0 +1,29 @@
+# JavaScript dependencies and TypeScript build cache
+node_modules/
+*.tsbuildinfo
+
+# Local workbench state, toolchains and release packages
+/.local/
+.env
+.env.*
+!.env.example
+!.env.release.example
+
+# Local editor and design tooling state
+.impeccable/
+.vscode/
+
+# Local secrets and signing keys
+*.pem
+*.jks
+*.keystore
+*.p12
+
+# NSH build output
+.nsh/
+/desktop/dist/
+/desktop/.build/
+
+/target/
+/ext/*/target/
+/dist/

@@ -1,0 +1,680 @@
+use crate::process::{self, Cancellation};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fmt, fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+/// Stable bridge error code emitted when `git apply` fails due to working-tree or index conflicts.
+pub const DELIVERY_CONFLICT_CODE: &str = "ERR_DELIVERY_CONFLICT";
+/// Single-line canonical marker prefix carrying serialized [`DeliveryConflictError`] JSON.
+pub const DELIVERY_CONFLICT_MARKER: &str = "[ERR_DELIVERY_CONFLICT] ";
+
+/// Structured conflict error returned by [`apply_patch`] and [`apply`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryConflictError {
+    pub code: &'static str,
+    pub conflicts: Vec<String>,
+    pub detail: String,
+}
+
+impl DeliveryConflictError {
+    pub fn new(conflicts: Vec<String>, detail: impl Into<String>) -> Self {
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::new();
+        for raw in conflicts {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+        Self {
+            code: DELIVERY_CONFLICT_CODE,
+            conflicts: deduped,
+            detail: detail.into().trim().to_owned(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        if self.conflicts.is_empty() {
+            "无法应用到工作区：补丁与当前本地改动冲突".to_owned()
+        } else {
+            format!(
+                "无法应用到工作区：{} 个文件与本地改动冲突",
+                self.conflicts.len()
+            )
+        }
+    }
+}
+
+impl fmt::Display for DeliveryConflictError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let summary = self.summary();
+        match serde_json::to_string(self) {
+            Ok(payload) => write!(f, "{summary}\n{DELIVERY_CONFLICT_MARKER}{payload}"),
+            Err(_) => f.write_str(&summary),
+        }
+    }
+}
+
+impl std::error::Error for DeliveryConflictError {}
+
+fn git_process(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=Avalonz",
+            "-c",
+            "user.email=workbench@localhost",
+        ])
+        .args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+pub async fn git_cancellable_async(
+    root: &Path,
+    args: &[&str],
+    cancel: &Cancellation,
+) -> Result<String> {
+    let bytes = git_bytes_cancellable_async(root, args, cancel).await?;
+    Ok(String::from_utf8(bytes)?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+pub(crate) async fn git_bytes_cancellable_async(
+    root: &Path,
+    args: &[&str],
+    cancel: &Cancellation,
+) -> Result<Vec<u8>> {
+    process::cancellable_output_async(git_process(root, args), cancel).await
+}
+
+pub fn git_cancellable(root: &Path, args: &[&str], cancel: &Cancellation) -> Result<String> {
+    let bytes = git_bytes_cancellable(root, args, cancel)?;
+    Ok(String::from_utf8(bytes)?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+pub(crate) fn git_bytes_cancellable(
+    root: &Path,
+    args: &[&str],
+    cancel: &Cancellation,
+) -> Result<Vec<u8>> {
+    process::cancellable_output(git_process(root, args), cancel)
+}
+
+fn git_command(
+    root: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    index: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let mut cmd = git_process(root, args);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    let mut p = cmd
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let out = std::thread::scope(|scope| -> Result<_> {
+        let writer = input.map(|bytes| {
+            let mut w = p.stdin.take().expect("git stdin piped");
+            scope.spawn(move || w.write_all(bytes))
+        });
+        let output = p.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            process::command_failure(output.status, &output.stdout, &output.stderr)
+        );
+        if let Some(w) = writer {
+            w.join().expect("git input writer panicked")?
+        }
+        Ok(output)
+    })?;
+    Ok(out.stdout)
+}
+
+fn git_bytes(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    git_command(root, args, input, None)
+}
+
+pub fn export_binary_patch(root: &Path, base: &str, sha: &str) -> Result<(Vec<u8>, Vec<String>)> {
+    let patch = git_bytes(
+        root,
+        &["diff", "--binary", "--full-index", base, sha, "--"],
+        None,
+    )?;
+    let changed = git_bytes(
+        root,
+        &["diff", "--no-renames", "--name-only", "-z", base, sha, "--"],
+        None,
+    )?;
+    let files = changed
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    Ok((patch, files))
+}
+
+fn parse_patch_paths(patch: &[u8]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    for line in String::from_utf8_lossy(patch).lines() {
+        let candidate = line
+            .strip_prefix("+++ b/")
+            .or_else(|| line.strip_prefix("--- a/"))
+            .or_else(|| {
+                line.strip_prefix("diff --git a/")?
+                    .split_once(" b/")
+                    .map(|(_, b)| b)
+            });
+        if let Some(path) = candidate
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "/dev/null")
+            && seen.insert(path.to_owned())
+        {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
+}
+
+fn strip_outer_quotes(s: &str) -> &str {
+    let s = s.trim();
+    s.strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .or_else(|| s.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')))
+        .unwrap_or(s)
+}
+
+fn parse_unmerged_ls_files(raw: &[u8]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&entry[tab + 1..]).into_owned();
+        if !path.is_empty() && seen.insert(path.clone()) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn unmerged_index_paths(root: &Path, index: &Path) -> Vec<String> {
+    if !index.exists() {
+        return Vec::new();
+    }
+    let Ok(raw) = git_command(root, &["ls-files", "--unmerged", "-z"], None, Some(index)) else {
+        return Vec::new();
+    };
+    parse_unmerged_ls_files(&raw)
+}
+
+fn extract_apply_conflicts(detail: &str) -> (Vec<String>, bool) {
+    let mut seen = HashSet::new();
+    let mut conflicts = Vec::new();
+    let mut push_path = |raw: &str| {
+        let path = raw.trim();
+        if !path.is_empty() && seen.insert(path.to_owned()) {
+            conflicts.push(path.to_owned());
+        }
+    };
+    let mut has_signal = false;
+
+    for line in detail.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("U ") {
+            has_signal = true;
+            push_path(rest);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Applied patch to ")
+            && let Some((inner, _)) = rest.split_once(" with conflicts")
+        {
+            has_signal = true;
+            push_path(strip_outer_quotes(inner));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("error: ") {
+            if let Some(target) = rest.strip_prefix("patch failed: ") {
+                has_signal = true;
+                if let Some((path, line_no)) = target.rsplit_once(':')
+                    && !line_no.is_empty()
+                    && line_no.bytes().all(|b| b.is_ascii_digit())
+                {
+                    push_path(strip_outer_quotes(path));
+                } else {
+                    push_path(strip_outer_quotes(target));
+                }
+                continue;
+            }
+            if let Some(path) = rest.strip_prefix("binary patch does not apply to ") {
+                has_signal = true;
+                push_path(strip_outer_quotes(path));
+                continue;
+            }
+            if let Some(path) = rest.strip_prefix("cannot apply binary patch to ") {
+                has_signal = true;
+                let path = path.split(" without ").next().unwrap_or(path);
+                push_path(strip_outer_quotes(path));
+                continue;
+            }
+            if let Some(path) = rest.strip_prefix("cannot merge binary files: ") {
+                has_signal = true;
+                let path = path.split(" (").next().unwrap_or(path);
+                push_path(strip_outer_quotes(path));
+                continue;
+            }
+            if let Some((path, reason)) = rest.split_once(": ") {
+                let reason_lower = reason.to_ascii_lowercase();
+                if reason_lower.starts_with("patch does not apply")
+                    || reason_lower.starts_with("already exists in working directory")
+                    || reason_lower.starts_with("already exists in index")
+                    || reason_lower.starts_with("does not exist in index")
+                    || reason_lower.starts_with("does not exist in working tree")
+                    || reason_lower.starts_with("does not match index")
+                    || reason_lower.starts_with("cannot apply binary patch")
+                {
+                    has_signal = true;
+                    push_path(strip_outer_quotes(path));
+                    continue;
+                }
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("with conflicts")
+            || lower.contains("patch does not apply")
+            || lower.contains("patch failed")
+            || lower.contains("already exists in working directory")
+            || lower.contains("already exists in index")
+            || lower.contains("does not exist in index")
+            || lower.contains("does not exist in working tree")
+            || lower.contains("does not match index")
+        {
+            has_signal = true;
+        }
+    }
+
+    (conflicts, has_signal)
+}
+
+fn run_git_apply(root: &Path, args: &[&str], patch: &[u8], index: &Path) -> Result<()> {
+    let mut cmd = git_process(root, args);
+    cmd.env("GIT_INDEX_FILE", index)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("LANGUAGE", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let output = std::thread::scope(|scope| -> Result<_> {
+        let mut stdin = child.stdin.take().expect("git apply stdin piped");
+        let writer = scope.spawn(move || stdin.write_all(patch));
+        let output = child.wait_with_output()?;
+        if output.status.success() {
+            writer.join().expect("git apply input writer panicked")?;
+        }
+        Ok(output)
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = process::command_failure(output.status, &output.stdout, &output.stderr);
+    let mut conflicts = unmerged_index_paths(root, index);
+    let (parsed_conflicts, has_conflict_signal) = extract_apply_conflicts(&detail);
+    let mut seen: HashSet<String> = conflicts.iter().cloned().collect();
+    for path in parsed_conflicts {
+        if seen.insert(path.clone()) {
+            conflicts.push(path);
+        }
+    }
+    if !conflicts.is_empty() || has_conflict_signal {
+        return Err(DeliveryConflictError::new(conflicts, detail).into());
+    }
+    bail!("{detail}");
+}
+
+pub fn apply_patch(
+    root: &Path,
+    patch: &[u8],
+    affected_paths: Option<&[String]>,
+) -> Result<Vec<String>> {
+    if patch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let extracted;
+    let affected_list: &[String] = match affected_paths {
+        Some(paths) if !paths.is_empty() => paths,
+        _ => {
+            extracted = parse_patch_paths(patch);
+            &extracted
+        }
+    };
+    let temp = tempfile::tempdir()?;
+    let current = temp.path().join("current");
+    let check = temp.path().join("check");
+    let index = git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?;
+    if Path::new(&index).exists() {
+        fs::copy(index, &current)?;
+    }
+    // Snapshot only tracked files whose unstaged content would participate in the merge.
+    let dirty = git_bytes(
+        root,
+        &["diff", "--no-renames", "--name-only", "-z", "--"],
+        None,
+    )?;
+    let affected: HashSet<&[u8]> = affected_list.iter().map(String::as_bytes).collect();
+    let mut paths = Vec::new();
+    for path in dirty
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty() && affected.contains(p))
+    {
+        paths.extend_from_slice(path);
+        paths.push(0);
+    }
+    if !paths.is_empty() {
+        git_command(
+            root,
+            &[
+                "--literal-pathspecs",
+                "add",
+                "-u",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            Some(&paths),
+            Some(&current),
+        )?;
+    }
+    if current.exists() {
+        fs::copy(&current, &check)?;
+    }
+    // Detect conflicts without writing markers to the user's tree or changing their index.
+    run_git_apply(root, &["apply", "--cached", "--3way", "-"], patch, &check)?;
+    run_git_apply(root, &["apply", "--3way", "-"], patch, &current)?;
+    Ok(affected_list.to_vec())
+}
+
+pub fn apply(root: &Path, base: &str, sha: &str) -> Result<()> {
+    let (patch, files) = export_binary_patch(root, base, sha)?;
+    apply_patch(root, &patch, Some(&files))?;
+    Ok(())
+}
+
+pub fn git(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(git_bytes(root, args, None)?)?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+pub fn verification_command(dir: &Path, cancel: &Cancellation) -> Result<Option<String>> {
+    let configured = git_cancellable(
+        dir,
+        &[
+            "config",
+            "--local",
+            "--default",
+            "",
+            "--get",
+            "workbench.verify",
+        ],
+        cancel,
+    )?;
+    let command = if !configured.trim().is_empty() {
+        configured
+    } else if dir.join("nsh.json").is_file() {
+        "nsh test".into()
+    } else if dir.join("Cargo.toml").is_file() {
+        "cargo test".into()
+    } else if dir.join("package.json").is_file()
+        && serde_json::from_slice::<Value>(&fs::read(dir.join("package.json"))?)?["scripts"]["test"]
+            .is_string()
+    {
+        "npm test".into()
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(command))
+}
+
+pub fn check_candidate(dir: &Path, sha: &str, cancel: &Cancellation) -> Result<()> {
+    ensure!(
+        git_cancellable(dir, &["rev-parse", "HEAD"], cancel)? == sha,
+        "候选工作区 HEAD 已改变"
+    );
+    git_cancellable(dir, &["diff", "--quiet", sha, "--"], cancel)
+        .context("候选工作区有未提交的修改")?;
+    Ok(())
+}
+
+pub fn verification_environment(dir: &Path, cancel: &Cancellation) -> Result<String> {
+    git_cancellable(
+        dir,
+        &[
+            "config",
+            "--local",
+            "--default",
+            "",
+            "--get",
+            "workbench.verifyEnvironment",
+        ],
+        cancel,
+    )
+}
+
+pub fn verification_shell(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{command}\""));
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
+fn run_worktree_diff(
+    dir: &Path,
+    base: &str,
+    diff_args: &[&str],
+    file: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut ls_args: Vec<&str> = Vec::with_capacity(7);
+    if file.is_some() {
+        ls_args.push("--literal-pathspecs");
+    }
+    ls_args.extend(["ls-files", "--others", "--exclude-standard", "-z"]);
+    if let Some(path) = file {
+        ls_args.push("--");
+        ls_args.push(path);
+    }
+    let untracked = git_bytes(dir, &ls_args, None)?;
+
+    let mut args: Vec<&str> = Vec::with_capacity(diff_args.len() + 5);
+    if file.is_some() {
+        args.push("--literal-pathspecs");
+    }
+    args.push("diff");
+    args.extend_from_slice(diff_args);
+    args.push(base);
+    args.push("--");
+    if let Some(path) = file {
+        args.push(path);
+    }
+
+    if untracked.is_empty() {
+        return git_bytes(dir, &args, None);
+    }
+    let temp = tempfile::tempdir()?;
+    let tmp_index = temp.path().join("index");
+    let index = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?;
+    if Path::new(&index).exists() {
+        fs::copy(&index, &tmp_index)?;
+    }
+    git_command(
+        dir,
+        &[
+            "--literal-pathspecs",
+            "add",
+            "-N",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        Some(&untracked),
+        Some(&tmp_index),
+    )?;
+    git_command(dir, &args, None, Some(&tmp_index))
+}
+
+pub fn diff_worktree(dir: &Path, base: &str, file: Option<&str>) -> Result<String> {
+    let out = run_worktree_diff(dir, base, &["--no-ext-diff", "--no-color"], file)?;
+    Ok(String::from_utf8_lossy(&out)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+pub fn diff_worktree_numstat(dir: &Path, base: &str, file: Option<&str>) -> Result<Vec<u8>> {
+    run_worktree_diff(dir, base, &["--no-ext-diff", "--numstat", "-z"], file)
+}
+
+pub fn diff_commit(dir: &Path, base: &str, sha: &str, file: Option<&str>) -> Result<String> {
+    let mut args: Vec<&str> = Vec::with_capacity(9);
+    if file.is_some() {
+        args.push("--literal-pathspecs");
+    }
+    args.extend(["diff", "--no-ext-diff", "--no-color", base, sha, "--"]);
+    if let Some(path) = file {
+        args.push(path);
+    }
+    let out = git_bytes(dir, &args, None)?;
+    Ok(String::from_utf8_lossy(&out)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+pub fn diff_commit_numstat(
+    dir: &Path,
+    base: &str,
+    sha: &str,
+    file: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut args: Vec<&str> = Vec::with_capacity(9);
+    if file.is_some() {
+        args.push("--literal-pathspecs");
+    }
+    args.extend(["diff", "--no-ext-diff", "--numstat", "-z", base, sha, "--"]);
+    if let Some(path) = file {
+        args.push(path);
+    }
+    git_bytes(dir, &args, None)
+}
+
+pub fn inspect(root: &Path) -> Result<Value> {
+    ensure!(root.is_absolute(), "请选择绝对路径");
+    let root = git(root, &["rev-parse", "--show-toplevel"])?;
+    let path = Path::new(&root);
+    let head = git(path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
+    Ok(
+        json!({"root":root,"commonDir":git(path,&["rev-parse","--path-format=absolute","--git-common-dir"])?,"branch":git(path,&["branch","--show-current"])?,"head":head,"changes":git(path,&["status","--porcelain=v1","-z"])?.split('\0').filter(|s|!s.is_empty()).collect::<Vec<_>>()}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_repo() -> Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        git(dir.path(), &["init", "-b", "main"])?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn apply_reports_structured_deduplicated_conflicts_without_touching_tree() -> Result<()> {
+        let dir = init_repo()?;
+        let root = dir.path();
+        let seed = "one\n2\n3\n4\n5\n";
+        fs::write(root.join("a.txt"), seed)?;
+        fs::write(root.join("b.txt"), seed)?;
+        git(root, &["add", "a.txt", "b.txt"])?;
+        git(root, &["commit", "-m", "seed"])?;
+        let base = git(root, &["rev-parse", "HEAD"])?;
+
+        git(root, &["checkout", "-b", "candidate"])?;
+        fs::write(root.join("a.txt"), seed.replace("one", "cand-a"))?;
+        fs::write(root.join("b.txt"), seed.replace("one", "cand-b"))?;
+        git(root, &["commit", "-am", "candidate edit"])?;
+        let sha = git(root, &["rev-parse", "HEAD"])?;
+
+        git(root, &["checkout", "main"])?;
+        let local_a = seed.replace("one", "local-a");
+        let local_b = seed.replace("one", "local-b");
+        fs::write(root.join("a.txt"), &local_a)?;
+        fs::write(root.join("b.txt"), &local_b)?;
+        let tree_before = git(root, &["write-tree"])?;
+
+        let err = apply(root, &base, &sha).expect_err("conflicting apply should fail");
+        let conflict = err
+            .downcast_ref::<DeliveryConflictError>()
+            .expect("error should downcast to DeliveryConflictError");
+        assert_eq!(conflict.code, DELIVERY_CONFLICT_CODE);
+        assert_eq!(conflict.conflicts, vec!["a.txt", "b.txt"]);
+        assert!(!conflict.detail.is_empty());
+
+        let formatted = err.to_string();
+        let payload_line = formatted
+            .lines()
+            .find_map(|line| line.strip_prefix(DELIVERY_CONFLICT_MARKER))
+            .expect("formatted error must include canonical structured marker");
+        let parsed: Value = serde_json::from_str(payload_line)?;
+        assert_eq!(parsed["code"], json!(DELIVERY_CONFLICT_CODE));
+        assert_eq!(parsed["conflicts"], json!(["a.txt", "b.txt"]));
+        assert_eq!(parsed["detail"], json!(conflict.detail));
+
+        assert_eq!(fs::read_to_string(root.join("a.txt"))?, local_a);
+        assert_eq!(fs::read_to_string(root.join("b.txt"))?, local_b);
+        assert_eq!(git(root, &["write-tree"])?, tree_before);
+        Ok(())
+    }
+}

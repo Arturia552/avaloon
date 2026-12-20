@@ -1,0 +1,34 @@
+{
+  "id": "dev.workbench.mobile",
+  "name": "Avalonz",
+  "version": "0.0.1",
+  "build": 60,
+  "entry": "App.tsx",
+  "icon": "../desktop/icon.png",
+  "theme": "../shared/theme.json",
+  "schemes": ["workbench"],
+  "fileTypes": [{"name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"]}],
+  "ios": {
+    "infoPlist": {"NSCameraUsageDescription": "扫描 PC 工作台上的配对二维码以连接设备。"}
+  },
+  "android": {
+    "usesCleartextTraffic": true,
+    "permissions": ["REQUEST_INSTALL_PACKAGES", "CAMERA", "POST_NOTIFICATIONS"]
+  },
+  "capabilities": {
+    "application": true,
+    "fs": {"read": ["${homeDir}/Documents/Inbox", "${homeDir}/tmp/dev.workbench.mobile-Inbox", "${homeDir}/tmp/dev.workbench.mobile-inbox"]},
+    "notifications": true,
+    "clipboard": true,
+    "picker": true,
+    "openUrl": {"schemes": ["http", "https"]},
+    "statusBar": true,
+    "webview": {"hosts": ["scanner.invalid"], "media": ["camera"]},
+    "network": {"hosts": ["*"]}
+  },
+  "dependencies": {
+    "workbench-mobile-native": {
+      "path": "../ext/workbench-mobile-native"
+    }
+  }
+}

@@ -1,0 +1,3166 @@
+use super::{
+    AgentSession, COMMAND_ERROR_TAIL_CHARS, Cancellation, CodexPolicy, ExecutionTimeouts,
+    FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, TaskControl, TaskControlEvent,
+    TaskInstruction, TimeoutKind, command_error_tail,
+    command_event::{CommandEvent, CommandOutcome},
+    encode_image,
+};
+use crate::prompts;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    path::Path,
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::time::timeout;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileChangeKind {
+    Add,
+    Update,
+    Delete,
+}
+
+impl FileChangeKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Update => "update",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+fn to_posix_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    if let Some(unc) = normalized.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else {
+        normalized
+            .strip_prefix("//?/")
+            .unwrap_or(&normalized)
+            .to_owned()
+    }
+}
+
+fn has_windows_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_dir_prefix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    if dir == "/" {
+        return path.strip_prefix('/');
+    }
+    if dir.is_empty() || path.len() < dir.len() || !path.is_char_boundary(dir.len()) {
+        return None;
+    }
+    let head = &path[..dir.len()];
+    let matched = if cfg!(windows) || has_windows_drive(dir) {
+        head.eq_ignore_ascii_case(dir)
+    } else {
+        head == dir
+    };
+    if !matched {
+        return None;
+    }
+    let rest = &path[dir.len()..];
+    if rest.is_empty() {
+        Some("")
+    } else {
+        rest.strip_prefix('/').map(|s| s.trim_start_matches('/'))
+    }
+}
+
+fn normalize_file_path(raw: &str, cwd: &Path) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let raw_posix = to_posix_path(raw);
+    let mut raw_clean = raw_posix.as_str();
+    if raw_clean != "." {
+        while let Some(rest) = raw_clean.strip_prefix("./") {
+            raw_clean = rest;
+        }
+    }
+
+    let cwd_posix = to_posix_path(&cwd.to_string_lossy());
+    let cwd_clean = if cwd_posix == "/" {
+        "/"
+    } else {
+        let mut s = cwd_posix.trim_end_matches('/');
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        }
+        s
+    };
+
+    let mut rel = strip_dir_prefix(raw_clean, cwd_clean).unwrap_or(raw_clean);
+    while let Some(rest) = rel.strip_prefix("./") {
+        rel = rest;
+    }
+    let rel = rel.trim_end_matches('/');
+    if rel.is_empty() || rel == "." {
+        None
+    } else {
+        Some(rel.to_owned())
+    }
+}
+
+fn push_unique(paths: &mut Vec<String>, path: String) {
+    if !paths.iter().any(|existing| existing == &path) {
+        paths.push(path);
+    }
+}
+
+fn upsert_file(files: &mut Vec<(String, FileChangeKind)>, path: String, kind: FileChangeKind) {
+    if let Some((_, existing)) = files.iter_mut().find(|(p, _)| p == &path) {
+        *existing = kind;
+    } else {
+        files.push((path, kind));
+    }
+}
+
+fn insert_file_if_missing(
+    files: &mut Vec<(String, FileChangeKind)>,
+    path: String,
+    kind: FileChangeKind,
+) {
+    if !files.iter().any(|(p, _)| p == &path) {
+        files.push((path, kind));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutoReviewInfo {
+    escalated: bool,
+    trigger: Option<String>,
+    reason: Option<String>,
+}
+
+impl AutoReviewInfo {
+    fn merge(&mut self, incoming: Self) -> bool {
+        let mut changed = false;
+        if incoming.escalated && !self.escalated {
+            self.escalated = true;
+            changed = true;
+        }
+        if incoming.trigger.is_some() && self.trigger != incoming.trigger {
+            self.trigger = incoming.trigger;
+            changed = true;
+        }
+        if incoming.reason.is_some() && self.reason != incoming.reason {
+            self.reason = incoming.reason;
+            changed = true;
+        }
+        changed
+    }
+
+    fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::with_capacity(4);
+        map.insert(
+            "status".into(),
+            json!(if self.escalated {
+                "escalated"
+            } else {
+                "approved"
+            }),
+        );
+        map.insert("escalated".into(), json!(self.escalated));
+        if let Some(trigger) = &self.trigger {
+            map.insert("trigger".into(), json!(trigger));
+        }
+        if let Some(reason) = &self.reason {
+            map.insert("reason".into(), json!(reason));
+        }
+        Value::Object(map)
+    }
+}
+
+fn non_empty_str(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn first_non_empty<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| obj.get(key).and_then(non_empty_str))
+}
+
+fn first_distinct<'a>(obj: &'a Value, keys: &[&str], exclude: Option<&str>) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        obj.get(key)
+            .and_then(non_empty_str)
+            .filter(|text| exclude != Some(*text))
+    })
+}
+
+fn extract_auto_review_meta(container: &Value) -> Option<&Value> {
+    container
+        .pointer("/_meta/antigravity/autoReview")
+        .filter(|value| value.is_object())
+}
+
+const ESCALATED_DECISIONS: &[&str] = &[
+    "escalated",
+    "escalate",
+    "ask",
+    "prompt",
+    "blocked",
+    "denied",
+    "deny",
+    "rejected",
+    "reject",
+    "require_approval",
+    "needs_review",
+    "review",
+];
+const APPROVED_DECISIONS: &[&str] = &[
+    "approved",
+    "auto_approved",
+    "auto-approved",
+    "allow",
+    "allowed",
+    "auto_allowed",
+    "auto-allowed",
+    "pass",
+    "passed",
+];
+
+fn parse_auto_review(raw: &Value, from_permission: bool) -> Option<AutoReviewInfo> {
+    let obj = raw.as_object()?;
+    let trigger_val = obj.get("trigger");
+    let trigger = trigger_val
+        .and_then(|value| {
+            non_empty_str(value).or_else(|| {
+                first_non_empty(
+                    value,
+                    &[
+                        "type", "name", "kind", "code", "category", "rule", "pattern",
+                    ],
+                )
+            })
+        })
+        .or_else(|| first_non_empty(raw, &["triggerType", "trigger_type", "category", "rule"]))
+        .map(str::to_owned);
+
+    let exclude = trigger.as_deref();
+    let reason = first_distinct(
+        raw,
+        &[
+            "reason",
+            "message",
+            "explanation",
+            "description",
+            "detail",
+            "summary",
+        ],
+        exclude,
+    )
+    .or_else(|| {
+        obj.get("classifier")
+            .and_then(|c| first_distinct(c, &["reason", "message"], exclude))
+    })
+    .or_else(|| {
+        trigger_val.and_then(|t| {
+            first_distinct(
+                t,
+                &["reason", "message", "description", "detail", "explanation"],
+                exclude,
+            )
+        })
+    })
+    .or_else(|| first_distinct(raw, &["rule"], exclude))
+    .or_else(|| trigger_val.and_then(|t| first_distinct(t, &["rule", "pattern"], exclude)))
+    .map(str::to_owned);
+
+    let parsed_escalated = obj.get("escalated").and_then(Value::as_bool).or_else(|| {
+        let decision =
+            first_non_empty(raw, &["decision", "status", "verdict", "outcome", "action"])?;
+        if ESCALATED_DECISIONS
+            .iter()
+            .any(|candidate| decision.eq_ignore_ascii_case(candidate))
+        {
+            Some(true)
+        } else if APPROVED_DECISIONS
+            .iter()
+            .any(|candidate| decision.eq_ignore_ascii_case(candidate))
+        {
+            Some(false)
+        } else {
+            None
+        }
+    });
+
+    let escalated = match parsed_escalated {
+        Some(value) => value,
+        None if from_permission => true,
+        None if trigger.is_some() => true,
+        None if reason.is_some() => false,
+        None => return None,
+    };
+
+    Some(AutoReviewInfo {
+        escalated,
+        trigger,
+        reason,
+    })
+}
+
+fn parse_permission_auto_review(params: &Value, meta: Option<&Value>) -> AutoReviewInfo {
+    let mut info = meta
+        .and_then(|raw| parse_auto_review(raw, true))
+        .unwrap_or_else(|| AutoReviewInfo {
+            escalated: true,
+            trigger: non_empty_str(&params["trigger"]).map(str::to_owned),
+            reason: None,
+        });
+    if info.reason.is_none() {
+        info.reason = first_distinct(
+            params,
+            &["reason", "message", "description"],
+            info.trigger.as_deref(),
+        )
+        .map(str::to_owned);
+    }
+    info.escalated = true;
+    info
+}
+
+struct ToolCall {
+    kind: Option<String>,
+    label: String,
+    command: Option<String>,
+    start: Instant,
+    status: Option<String>,
+    exit_code: Option<i64>,
+    detail: Option<String>,
+    stderr: Option<String>,
+    output: Option<String>,
+    auto_review: Option<AutoReviewInfo>,
+    permission_cancelled: bool,
+    diff_files: Vec<(String, FileChangeKind)>,
+    move_sources: Vec<String>,
+    move_dests: Vec<String>,
+    touched_paths: Vec<String>,
+}
+
+impl ToolCall {
+    fn is_command(&self) -> bool {
+        self.kind.as_deref() == Some("execute")
+    }
+
+    fn record_files(&mut self, update: &Value, cwd: &Path) {
+        for item in update["content"].as_array().into_iter().flatten() {
+            if item["type"] == "diff"
+                && let Some(path) = item["path"]
+                    .as_str()
+                    .and_then(|p| normalize_file_path(p, cwd))
+            {
+                let kind = if item["oldText"].is_null() {
+                    FileChangeKind::Add
+                } else {
+                    FileChangeKind::Update
+                };
+                upsert_file(&mut self.diff_files, path, kind);
+            }
+        }
+        for location in update["locations"].as_array().into_iter().flatten() {
+            if let Some(path) = location["path"]
+                .as_str()
+                .or_else(|| location.as_str())
+                .and_then(|p| normalize_file_path(p, cwd))
+            {
+                push_unique(&mut self.touched_paths, path);
+            }
+        }
+        let Some(input) = update["rawInput"].as_object() else {
+            return;
+        };
+        const PATH_KEYS: &[&str] = &[
+            "Path",
+            "TargetFile",
+            "file_path",
+            "path",
+            "FilePath",
+            "filePath",
+            "target_file",
+            "TargetPath",
+            "target_path",
+            "AbsolutePath",
+            "notebook_path",
+        ];
+        const PATH_LIST_KEYS: &[&str] = &["paths", "Paths", "files", "Files"];
+        const SOURCE_KEYS: &[&str] = &[
+            "from",
+            "From",
+            "source",
+            "Source",
+            "source_path",
+            "SourcePath",
+            "old_path",
+            "oldPath",
+            "OldPath",
+        ];
+        const DEST_KEYS: &[&str] = &[
+            "to",
+            "To",
+            "destination",
+            "Destination",
+            "dest",
+            "destination_path",
+            "DestinationPath",
+            "new_path",
+            "newPath",
+            "NewPath",
+        ];
+        for key in PATH_KEYS {
+            if let Some(path) = input
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(|p| normalize_file_path(p, cwd))
+            {
+                push_unique(&mut self.touched_paths, path);
+            }
+        }
+        for key in PATH_LIST_KEYS {
+            for item in input
+                .get(*key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(path) = item
+                    .as_str()
+                    .or_else(|| item["path"].as_str())
+                    .and_then(|p| normalize_file_path(p, cwd))
+                {
+                    push_unique(&mut self.touched_paths, path);
+                }
+            }
+        }
+        for key in SOURCE_KEYS {
+            if let Some(path) = input
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(|p| normalize_file_path(p, cwd))
+            {
+                push_unique(&mut self.move_sources, path);
+            }
+        }
+        for key in DEST_KEYS {
+            if let Some(path) = input
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(|p| normalize_file_path(p, cwd))
+            {
+                push_unique(&mut self.move_dests, path);
+            }
+        }
+    }
+
+    fn record_auto_review(&mut self, incoming: AutoReviewInfo) -> bool {
+        if let Some(existing) = &mut self.auto_review {
+            existing.merge(incoming)
+        } else {
+            self.auto_review = Some(incoming);
+            true
+        }
+    }
+
+    fn escalated(&self) -> bool {
+        self.permission_cancelled || self.auto_review.as_ref().is_some_and(|ar| ar.escalated)
+    }
+
+    fn escalation_error(&self) -> Option<String> {
+        if !self.escalated() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(ar) = &self.auto_review {
+            if let Some(trigger) = ar.trigger.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(format!("触发: {trigger}"));
+            }
+            if let Some(reason) = ar.reason.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(reason.to_owned());
+            }
+        }
+        let prefix = if self.auto_review.is_some() {
+            "自动审查已升级拦截，无头模式已取消权限请求"
+        } else {
+            "权限请求在无头模式下已取消"
+        };
+        if parts.is_empty() {
+            Some(prefix.to_owned())
+        } else {
+            Some(format!("{prefix} ({})", parts.join("；")))
+        }
+    }
+
+    fn failure_error(&self) -> Option<String> {
+        let detail = self
+            .detail
+            .as_deref()
+            .or(self.stderr.as_deref())
+            .or_else(|| self.output.as_deref().filter(|_| !self.is_command()));
+        Some(match (self.escalation_error(), detail) {
+            (Some(esc), None) => esc,
+            (Some(esc), Some(detail)) if self.permission_cancelled => {
+                let detail_has_context = self
+                    .auto_review
+                    .as_ref()
+                    .and_then(|ar| ar.reason.as_deref().or(ar.trigger.as_deref()))
+                    .is_some_and(|needle| detail.contains(needle));
+                if detail_has_context {
+                    detail.to_owned()
+                } else {
+                    const SEP: &str = " | ";
+                    let remaining = COMMAND_ERROR_TAIL_CHARS
+                        .saturating_sub(esc.chars().count().saturating_add(SEP.chars().count()));
+                    if remaining == 0 || detail.is_empty() {
+                        esc
+                    } else {
+                        let tail = prompts::take_suffix_chars(detail, remaining);
+                        format!("{esc}{SEP}{tail}")
+                    }
+                }
+            }
+            (Some(_), Some(detail)) | (None, Some(detail)) => detail.to_owned(),
+            (None, None) => return None,
+        })
+    }
+
+    fn event(&self, id: &str, outcome: Option<CommandOutcome>, fallback: Option<&str>) -> Value {
+        let outcome = if self.is_command() && self.escalated() {
+            outcome.map(|_| CommandOutcome::Declined)
+        } else {
+            outcome
+        };
+        let duration = outcome.map(|_| self.start.elapsed().as_millis() as u64);
+        let exit = outcome.map(|result| result.exit(self.exit_code));
+        let failure = exit
+            .filter(|&code| code != 0)
+            .and_then(|_| self.failure_error());
+        let error = failure.as_deref().or(fallback);
+        let mut progress = if self.is_command() {
+            CommandEvent {
+                command: self.command.as_deref().unwrap_or(&self.label),
+                status: self.status.as_deref(),
+                code: self.exit_code,
+                error: error.or(self.detail.as_deref()),
+                output: self
+                    .output
+                    .as_deref()
+                    .or_else(|| self.stderr.as_deref().filter(|_| exit == Some(0))),
+            }
+            .progress(id, duration, outcome)
+        } else {
+            let error = exit
+                .filter(|&code| code != 0)
+                .map(|_| error.unwrap_or("ACP 未提供失败详情"));
+            json!({"kind":"tool","op":id,"text":self.label,"exit":exit,"duration":duration,"error":error})
+        };
+        if let Some(auto_review) = &self.auto_review {
+            progress["autoReview"] = auto_review.to_json();
+        }
+        progress
+    }
+
+    fn into_files_event(self) -> Option<Value> {
+        let mut files = Vec::new();
+        let acp_kind = self.kind.as_deref();
+        if acp_kind == Some("delete") {
+            for (path, _) in self.diff_files {
+                upsert_file(&mut files, path, FileChangeKind::Delete);
+            }
+            for path in self.touched_paths {
+                upsert_file(&mut files, path, FileChangeKind::Delete);
+            }
+        } else {
+            for (path, kind) in self.diff_files {
+                upsert_file(&mut files, path, kind);
+            }
+            match acp_kind {
+                Some("edit") => {
+                    for path in self.touched_paths {
+                        insert_file_if_missing(&mut files, path, FileChangeKind::Update);
+                    }
+                }
+                Some("move") => {
+                    let has_sources = !self.move_sources.is_empty();
+                    let has_dests = !self.move_dests.is_empty();
+                    for path in self.move_sources {
+                        insert_file_if_missing(&mut files, path, FileChangeKind::Delete);
+                    }
+                    for path in self.move_dests {
+                        insert_file_if_missing(&mut files, path, FileChangeKind::Add);
+                    }
+                    let fallback = if has_dests && !has_sources {
+                        FileChangeKind::Delete
+                    } else if has_sources && !has_dests {
+                        FileChangeKind::Add
+                    } else {
+                        FileChangeKind::Update
+                    };
+                    for path in self.touched_paths {
+                        insert_file_if_missing(&mut files, path, fallback);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if files.is_empty() {
+            return None;
+        }
+        let items: Vec<Value> = files
+            .into_iter()
+            .map(|(path, kind)| json!({"path": path, "kind": kind.as_str()}))
+            .collect();
+        Some(json!({"kind": "files", "files": items}))
+    }
+}
+
+fn update_tool_call_fields(call: &mut ToolCall, payload: &Value, cwd: &Path) {
+    if let Some(kind) = payload["kind"].as_str().filter(|s| !s.is_empty()) {
+        call.kind = Some(kind.to_owned());
+    }
+    call.record_files(payload, cwd);
+    if let Some(command) = first_non_empty(&payload["rawInput"], &["CommandLine", "command"]) {
+        call.command = Some(command.to_owned());
+    }
+    if let Some(label) = first_non_empty(payload, &["title", "name"]) {
+        call.label = label.to_owned();
+    }
+    if let Some(status) = payload["status"].as_str() {
+        call.status = Some(status.to_owned());
+    }
+}
+
+fn new_tool_call(id: &str) -> ToolCall {
+    ToolCall {
+        kind: None,
+        label: id.to_owned(),
+        command: None,
+        start: Instant::now(),
+        status: None,
+        exit_code: None,
+        detail: None,
+        stderr: None,
+        output: None,
+        auto_review: None,
+        permission_cancelled: false,
+        diff_files: Vec::new(),
+        move_sources: Vec::new(),
+        move_dests: Vec::new(),
+        touched_paths: Vec::new(),
+    }
+}
+
+fn record_permission_cancelled(
+    calls: &mut HashMap<String, ToolCall>,
+    params: &Value,
+    cwd: &Path,
+    auto_review_supported: bool,
+) -> Option<Value> {
+    let tool_call = &params["toolCall"];
+    let id = tool_call["toolCallId"]
+        .as_str()
+        .or_else(|| params["toolCallId"].as_str())?;
+    let new = !calls.contains_key(id);
+    let call = calls
+        .entry(id.to_owned())
+        .or_insert_with(|| new_tool_call(id));
+    if tool_call.is_object() {
+        update_tool_call_fields(call, tool_call, cwd);
+    }
+    call.permission_cancelled = true;
+    let meta = extract_auto_review_meta(params).or_else(|| extract_auto_review_meta(tool_call));
+    let review_changed = if meta.is_some() || auto_review_supported || call.auto_review.is_some() {
+        call.record_auto_review(parse_permission_auto_review(params, meta))
+    } else {
+        if call.detail.is_none()
+            && let Some(reason) = first_non_empty(params, &["reason", "message", "description"])
+        {
+            call.detail = Some(command_error_tail(reason).to_owned());
+        }
+        false
+    };
+    (new || review_changed).then(|| call.event(id, None, None))
+}
+
+fn tool_progress(calls: &mut HashMap<String, ToolCall>, update: &Value, cwd: &Path) -> Vec<Value> {
+    let Some(id) = update["toolCallId"].as_str() else {
+        return Vec::new();
+    };
+    let new = !calls.contains_key(id);
+    let call = calls
+        .entry(id.to_owned())
+        .or_insert_with(|| new_tool_call(id));
+    update_tool_call_fields(call, update, cwd);
+    let review_changed = extract_auto_review_meta(update)
+        .and_then(|raw| parse_auto_review(raw, false))
+        .is_some_and(|info| call.record_auto_review(info));
+    let output = &update["rawOutput"];
+    if let Some(code) = output["exit_code"]
+        .as_i64()
+        .or_else(|| output["exitCode"].as_i64())
+    {
+        call.exit_code = Some(code);
+    }
+    let error = non_empty_str(&output["error"]["message"])
+        .or_else(|| non_empty_str(&output["error"]))
+        .or_else(|| non_empty_str(&update["error"]["message"]))
+        .or_else(|| non_empty_str(&update["error"]));
+    if let Some(stderr) = non_empty_str(&output["stderr"]) {
+        call.stderr = Some(command_error_tail(stderr).to_owned());
+    }
+    let text = first_non_empty(output, &["stdout", "output", "message"])
+        .or_else(|| non_empty_str(output))
+        .or_else(|| {
+            update["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .find_map(|item| non_empty_str(&item["content"]["text"]))
+        });
+    if let Some(detail) = error {
+        call.detail = Some(command_error_tail(detail).to_owned());
+    }
+    if let Some(text) = text {
+        call.output = Some(command_error_tail(text).to_owned());
+    }
+    let outcome = call.status.as_deref().and_then(CommandOutcome::from_status);
+    if outcome.is_none() && !new && !review_changed {
+        return Vec::new();
+    }
+    let mut events = vec![call.event(id, outcome, None)];
+    if outcome.is_some()
+        && let Some(finished) = calls.remove(id)
+        && events[0]["exit"] == 0
+        && let Some(files) = finished.into_files_event()
+    {
+        events.push(files);
+    }
+    events
+}
+
+const GRACE: Duration = Duration::from_millis(500);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+const REASONING_COALESCE_INTERVAL: Duration = Duration::from_millis(120);
+const OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
+const CLEAN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug)]
+struct PromptWatchdog {
+    timeouts: ExecutionTimeouts,
+    stop_confirm: Duration,
+}
+
+impl PromptWatchdog {
+    fn default_agent() -> Self {
+        Self {
+            timeouts: ExecutionTimeouts::agent(),
+            stop_confirm: STOP_CONFIRM_TIMEOUT,
+        }
+    }
+
+    const fn disabled() -> Self {
+        Self {
+            timeouts: ExecutionTimeouts::none(),
+            stop_confirm: STOP_CONFIRM_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReasoningAccumulator {
+    buf: String,
+    op: String,
+    dirty: bool,
+    last_emit: Option<std::time::Instant>,
+}
+
+impl ReasoningAccumulator {
+    fn emit_current(&mut self, event: &mut impl FnMut(Value)) {
+        if !self.buf.is_empty() {
+            event(json!({
+                "kind": "reasoning",
+                "op": &self.op,
+                "text": &self.buf,
+            }));
+        }
+        self.dirty = false;
+    }
+
+    fn flush(&mut self, event: &mut impl FnMut(Value)) {
+        if self.dirty {
+            self.emit_current(event);
+        }
+    }
+
+    fn reset(&mut self, event: &mut impl FnMut(Value)) {
+        self.flush(event);
+        self.buf.clear();
+        self.op.clear();
+        self.last_emit = None;
+    }
+
+    fn push(&mut self, chunk: &str, event: &mut impl FnMut(Value)) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.op.is_empty() {
+            self.op = format!("acp-reasoning-{}", uuid::Uuid::new_v4());
+            self.last_emit = None;
+        }
+        self.buf.push_str(chunk);
+        self.dirty = true;
+        let now = std::time::Instant::now();
+        if self
+            .last_emit
+            .is_none_or(|t| now.duration_since(t) >= REASONING_COALESCE_INTERVAL)
+        {
+            self.emit_current(event);
+            self.last_emit = Some(now);
+        }
+    }
+}
+
+/// Maximum JSON Schema validation errors forwarded in one ACP correction turn.
+const MAX_SCHEMA_ERRORS: usize = 4;
+const MAX_SCHEMA_ERROR_CHARS: usize = 200;
+
+#[derive(Debug)]
+enum StructuredReplyError {
+    Json(serde_json::Error),
+    NotObject(&'static str),
+    Schema(Vec<String>),
+}
+
+impl StructuredReplyError {
+    fn correction_detail(&self) -> String {
+        match self {
+            Self::Json(error) => format!("JSON 语法错误: {error}。检查字符串转义和括号。"),
+            Self::NotObject(actual) => format!("根节点必须是 JSON 对象，实际为 {actual}"),
+            Self::Schema(errors) => format!("JSON Schema 校验失败: {}", errors.join("; ")),
+        }
+    }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Json(error) => anyhow!("Antigravity 结构化答复不是有效 JSON: {error}"),
+            Self::NotObject(_) => anyhow!("Antigravity 没有返回结构化对象"),
+            Self::Schema(errors) => anyhow!(
+                "Antigravity 结构化答复不符合 JSON Schema: {}",
+                errors.join("; ")
+            ),
+        }
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn strip_single_outer_fence(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let (open_line, rest) = trimmed.split_once('\n')?;
+    let open_line = open_line.strip_suffix('\r').unwrap_or(open_line);
+    let lang = open_line.strip_prefix("```")?.trim_matches([' ', '\t']);
+    if !lang
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'))
+    {
+        return None;
+    }
+    let (body, close_line) = rest.rsplit_once('\n')?;
+    if close_line.trim_start_matches([' ', '\t']) != "```" {
+        return None;
+    }
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    if body
+        .lines()
+        .any(|line| line.trim_start().starts_with("```"))
+    {
+        return None;
+    }
+    Some(body)
+}
+
+fn parse_structured_reply(
+    reply: &str,
+    validator: &jsonschema::Validator,
+) -> std::result::Result<Value, StructuredReplyError> {
+    let candidate = strip_single_outer_fence(reply).unwrap_or(reply);
+    let object: Value = serde_json::from_str(candidate).map_err(StructuredReplyError::Json)?;
+    if !object.is_object() {
+        return Err(StructuredReplyError::NotObject(json_type_name(&object)));
+    }
+    let schema_errors: Vec<String> = validator
+        .iter_errors(&object)
+        .take(MAX_SCHEMA_ERRORS)
+        .map(|error| {
+            let path = error.instance_path().as_str();
+            let path = if path.is_empty() { "/" } else { path };
+            let detail = format!("{path}: {}", error.masked());
+            prompts::truncate_chars_counted(&detail, MAX_SCHEMA_ERROR_CHARS)
+                .0
+                .into_owned()
+        })
+        .collect();
+    if !schema_errors.is_empty() {
+        return Err(StructuredReplyError::Schema(schema_errors));
+    }
+    Ok(object)
+}
+
+struct Prompt {
+    session_prefix: Option<&'static str>,
+    system_prompt: Option<String>,
+    schema_instruction: Option<String>,
+    user_blocks: Vec<Value>,
+    validator: Option<jsonschema::Validator>,
+}
+
+impl Prompt {
+    fn session_new_system_prompt(&self) -> Option<Cow<'_, str>> {
+        if let Some(prefix) = self.session_prefix {
+            return Some(Cow::Borrowed(prefix));
+        }
+        match (
+            self.system_prompt.as_deref(),
+            self.schema_instruction.as_deref(),
+        ) {
+            (Some(sys), Some(schema)) => Some(Cow::Owned(format!("{sys}\n\n{schema}"))),
+            (Some(sys), None) => Some(Cow::Borrowed(sys)),
+            (None, Some(schema)) => Some(Cow::Borrowed(schema)),
+            (None, None) => None,
+        }
+    }
+
+    fn into_parts(
+        self,
+        injected_in_session_new: bool,
+    ) -> (Vec<Value>, Option<jsonschema::Validator>) {
+        if (injected_in_session_new && self.session_prefix.is_none())
+            || (self.system_prompt.is_none() && self.schema_instruction.is_none())
+        {
+            return (self.user_blocks, self.validator);
+        }
+        let mut blocks = Vec::with_capacity(
+            self.user_blocks.len()
+                + usize::from(self.system_prompt.is_some())
+                + usize::from(self.schema_instruction.is_some()),
+        );
+        if let Some(sys) = self.system_prompt {
+            let sys = self
+                .session_prefix
+                .filter(|_| injected_in_session_new)
+                .and_then(|prefix| sys.strip_prefix(prefix))
+                .unwrap_or(&sys);
+            blocks.push(json!({"type": "text", "text": sys}));
+        }
+        blocks.extend(self.user_blocks);
+        if let Some(schema) = self.schema_instruction {
+            blocks.push(json!({"type": "text", "text": schema}));
+        }
+        (blocks, self.validator)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AntigravityCapabilities {
+    pub system_prompt_append: bool,
+    pub steer: bool,
+    pub image: bool,
+    pub auto_review: bool,
+}
+
+impl AntigravityCapabilities {
+    pub fn from_initialize(hello: &Value) -> Self {
+        let meta = antigravity_meta(hello);
+        let system_prompt_append = meta
+            .and_then(|ag| ag.get("systemPrompt"))
+            .and_then(|sp| sp.get("append"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let auto_review = meta
+            .and_then(|ag| ag.get("autoReview"))
+            .is_some_and(|v| v.as_bool() == Some(true) || v.is_object());
+        // agy 1.5.0 introduced steering via a second session/prompt without a capability flag.
+        let info = &hello["agentInfo"];
+        let steer = info["name"] == "Antigravity ACP Server"
+            && info["version"].as_str().is_some_and(|version| {
+                let mut parts = version.split('.').map(|part| part.parse::<u32>());
+                matches!(
+                    (parts.next(), parts.next(), parts.next(), parts.next()),
+                    (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) if (major, minor) >= (1, 5)
+                )
+            });
+        let image = agent_capabilities(hello)
+            .and_then(|caps| {
+                caps.get("promptCapabilities")
+                    .or_else(|| caps.get("prompt_capabilities"))
+            })
+            .and_then(|caps| caps.get("image"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        Self {
+            system_prompt_append,
+            steer,
+            image,
+            auto_review,
+        }
+    }
+}
+
+use server::{Client, InFlight, SessionEvent, SessionLease, Subscription};
+
+pub(crate) use server::{Config, Error, Manager};
+pub(crate) type EphemeralCleanup = Arc<dyn Fn(String) + Send + Sync>;
+
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn parse_context_usage(update: &Value) -> Option<(u64, u64)> {
+    let used = update["used"].as_u64()?;
+    let size = update["size"].as_u64().filter(|&size| size > 0)?;
+    Some((used, size))
+}
+
+fn quota_reset_time(raw: &str) -> Option<jiff::Timestamp> {
+    let (local, zone) = raw.strip_suffix(')')?.rsplit_once(' ')?;
+    let time = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", local).ok()?;
+    // agy formats reset times on this PC. Abbreviations such as CST are ambiguous.
+    let zone = if zone == "UTC" {
+        jiff::tz::TimeZone::UTC
+    } else {
+        jiff::tz::TimeZone::try_system().ok()?
+    };
+    Some(time.to_zoned_datetime(zone).ok()?.timestamp())
+}
+
+fn parse_usage_report(text: &str) -> Result<Value> {
+    let (session, quota) = text
+        .trim()
+        .strip_prefix("### Session")
+        .and_then(|report| report.split_once("### Quota"))
+        .context("Antigravity /usage 响应无效")?;
+    let mut data = json!({});
+    for line in session.lines().map(str::trim) {
+        if let Some(context) = line.strip_prefix("- Context: ")
+            && let Some((used, size)) = context.split_once(" / ")
+            && let Ok(used) = used.parse::<u64>()
+            && let Some(size) = size
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+        {
+            data["context"] = json!({"used":used,"size":size});
+        }
+        if let Some(tokens) = line.strip_prefix("- Total tokens: ")
+            && let Some(total) = tokens
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+        {
+            data["threadTotal"] = json!({"total":total});
+        }
+    }
+    let mut groups = Vec::new();
+    for line in quota.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix("- **").and_then(|s| s.strip_suffix("**")) {
+            groups.push(json!({"name":name,"buckets":[]}));
+            continue;
+        }
+        let Some((name, value)) = line.strip_prefix("- ").and_then(|s| s.split_once(": ")) else {
+            continue;
+        };
+        let Some(group) = groups.last_mut() else {
+            continue;
+        };
+        let (amount, reset) = value
+            .split_once(" (resets ")
+            .map_or((value, None), |(amount, time)| {
+                (amount, quota_reset_time(time))
+            });
+        let Some(percent) = amount.strip_suffix('%') else {
+            continue;
+        };
+        let percent = percent
+            .parse::<f64>()
+            .context("Antigravity 额度百分比无效")?;
+        ensure!(
+            (0.0..=100.0).contains(&percent),
+            "Antigravity 额度百分比无效"
+        );
+        let window = match name {
+            "Five Hour Limit Remaining" => "5h",
+            "Weekly Limit Remaining" => "weekly",
+            _ => name,
+        };
+        group["buckets"]
+            .as_array_mut()
+            .expect("quota buckets")
+            .push(json!({
+                "name":name, "window":window, "remaining_fraction":percent / 100.0,
+                "reset_time":reset.map(|ts| ts.to_string())
+            }));
+    }
+    ensure!(!groups.is_empty(), "Antigravity 账号额度不可用");
+    data["groups"] = Value::Array(groups);
+    Ok(data)
+}
+
+fn emit_prompt_usage(result: &Value, emit: &mut impl FnMut(Value)) {
+    let usage = &result["usage"];
+    if usage.is_object() {
+        emit(json!({
+            "kind":"usage",
+            "input":usage["inputTokens"].as_u64(),
+            "cached":usage["cachedReadTokens"].as_u64(),
+            "output":usage["outputTokens"].as_u64()
+        }));
+    }
+}
+
+#[derive(Default)]
+struct EarlySessionUpdates {
+    usage_command: Option<bool>,
+    usages: Vec<(u64, u64)>,
+}
+
+struct OpenedSession {
+    id: String,
+    options: SessionOptions,
+    sub: Subscription,
+    system_prompt_injected: bool,
+    early: EarlySessionUpdates,
+}
+
+impl OpenedSession {
+    fn finish(
+        id: String,
+        mut sub: Subscription,
+        mut result: Value,
+        mut early: EarlySessionUpdates,
+        mut updated_config: Value,
+    ) -> Self {
+        for event in sub.drain_buffered() {
+            apply_open_event(&mut early, &mut updated_config, event);
+        }
+        if !result["configOptions"].is_array() && updated_config.is_array() {
+            result["configOptions"] = updated_config;
+        }
+        let mut options = SessionOptions::default();
+        options.update(&result);
+        Self {
+            id,
+            options,
+            sub,
+            system_prompt_injected: false,
+            early,
+        }
+    }
+
+    fn into_runner<'a, E>(
+        self,
+        lease: &'a SessionLease,
+        cancel: &'a Cancellation,
+        control: Option<&'a mut TurnControl>,
+        emit: E,
+    ) -> (SessionRunner<'a, E>, SessionOptions, Vec<(u64, u64)>, bool) {
+        let runner = SessionRunner {
+            lease,
+            id: self.id,
+            sub: self.sub,
+            cancel,
+            control,
+            watchdog: PromptWatchdog::disabled(),
+            emit,
+            usage_command: self.early.usage_command,
+            last_usage: None,
+        };
+        (
+            runner,
+            self.options,
+            self.early.usages,
+            self.system_prompt_injected,
+        )
+    }
+
+    async fn close(self, lease: &SessionLease) -> String {
+        drop(self.sub);
+        let _ = lease.client().close_session(&self.id, CLOSE_TIMEOUT).await;
+        self.id
+    }
+}
+
+struct TurnControl {
+    channel: TaskControl,
+    dir: std::path::PathBuf,
+    state: ControlState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlState {
+    Idle,
+    Appending,
+    WaitingForStop,
+    Stopped,
+}
+
+impl TurnControl {
+    fn waiting_for_stop(&mut self) {
+        self.channel.report(TaskControlEvent::WaitingForStop);
+        self.state = ControlState::WaitingForStop;
+    }
+
+    fn finish(mut self, closed: bool) {
+        match self.state {
+            ControlState::Idle => return,
+            ControlState::Appending => self.waiting_for_stop(),
+            ControlState::Stopped if closed => {
+                return self.channel.report(TaskControlEvent::StopConfirmed);
+            }
+            ControlState::WaitingForStop | ControlState::Stopped => {}
+        }
+        self.channel.report(TaskControlEvent::StopUnconfirmed);
+    }
+}
+
+fn map_request_error(method: &str, err: Error) -> anyhow::Error {
+    match err {
+        Error::Rpc(rpc) => {
+            let detail = serde_json::to_value(&rpc)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|_| format!("{}: {}", rpc.code, rpc.message));
+            anyhow::Error::new(Error::Rpc(rpc))
+                .context(format!("Antigravity {method} 失败: {detail}"))
+        }
+        Error::Timeout => {
+            anyhow::Error::new(Error::Timeout).context(format!("Antigravity {method} 请求超时"))
+        }
+        other => anyhow::Error::new(other),
+    }
+}
+
+fn is_rpc_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| matches!(cause.downcast_ref::<Error>(), Some(Error::Rpc(_))))
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Choice {
+    id: String,
+    label: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct SessionOptions {
+    models: Vec<Choice>,
+    efforts: Vec<Choice>,
+    #[serde(skip)]
+    model_config: Option<String>,
+    #[serde(skip)]
+    effort_config: Option<String>,
+    #[serde(skip)]
+    current_model: Option<String>,
+    #[serde(skip)]
+    current_effort: Option<String>,
+    #[serde(skip)]
+    has_models: bool,
+    #[serde(skip)]
+    has_efforts: bool,
+}
+
+fn choices(items: &Value, key: &str) -> Vec<Choice> {
+    let mut choices = Vec::new();
+    for item in items.as_array().into_iter().flatten() {
+        let group = item["options"].as_array();
+        for option in group.map_or_else(|| std::slice::from_ref(item), Vec::as_slice) {
+            if let Some(id) = option[key].as_str() {
+                choices.push(Choice {
+                    id: id.to_owned(),
+                    label: option["name"].as_str().unwrap_or(id).to_owned(),
+                });
+            }
+        }
+    }
+    choices
+}
+
+impl SessionOptions {
+    fn update(&mut self, response: &Value) {
+        let legacy = &response["models"];
+        if legacy["availableModels"].is_array() {
+            self.models = choices(&legacy["availableModels"], "modelId");
+            self.model_config = None;
+            self.has_models = true;
+        }
+        if let Some(model) = legacy["currentModelId"].as_str() {
+            self.current_model = Some(model.to_owned());
+        }
+        let Some(configs) = response["configOptions"].as_array() else {
+            return;
+        };
+        if configs.is_empty() && self.model_config.take().is_some() {
+            self.models.clear();
+            self.current_model = None;
+        }
+        self.has_models |= configs.is_empty();
+        self.has_efforts = true;
+        self.efforts.clear();
+        self.effort_config = None;
+        self.current_effort = None;
+        for option in configs {
+            let Some(id) = option["id"].as_str() else {
+                continue;
+            };
+            match option["category"].as_str().unwrap_or(id) {
+                "model" => {
+                    self.has_models = true;
+                    self.models = choices(&option["options"], "value");
+                    self.model_config = Some(id.to_owned());
+                    if let Some(model) = option["currentValue"].as_str() {
+                        self.current_model = Some(model.to_owned());
+                    }
+                }
+                "thought_level" => {
+                    self.efforts = choices(&option["options"], "value");
+                    self.effort_config = Some(id.to_owned());
+                    self.current_effort = option["currentValue"].as_str().map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn validate(&self, config: &RoleConfig) -> Result<()> {
+        self.validate_model(config.model())?;
+        self.validate_effort(config.effort())
+    }
+
+    fn validate_model(&self, model: Option<&str>) -> Result<()> {
+        if let Some(model) = model {
+            ensure!(
+                self.models.iter().any(|item| item.id == model),
+                "Antigravity 模型 {model} 已不可用，请重新选择模型"
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_effort(&self, effort: Option<&str>) -> Result<()> {
+        if let Some(effort) = effort {
+            ensure!(
+                self.efforts.iter().any(|item| item.id == effort),
+                "Antigravity 当前模型不支持推理强度 {effort}，请重新选择推理强度"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn agent_capabilities(hello: &Value) -> Option<&Value> {
+    hello
+        .get("agentCapabilities")
+        .or_else(|| hello.get("agent_capabilities"))
+}
+
+fn session_capability<'a>(hello: &'a Value, name: &str) -> Option<&'a Value> {
+    let agent = agent_capabilities(hello)?;
+    agent
+        .get("sessionCapabilities")
+        .and_then(|session| session.get(name))
+        .or_else(|| {
+            agent
+                .get("session_capabilities")
+                .and_then(|session| session.get(name))
+        })
+}
+
+fn antigravity_meta(hello: &Value) -> Option<&Value> {
+    agent_capabilities(hello)?
+        .get("_meta")
+        .and_then(|meta| meta.get("antigravity"))
+}
+
+fn supports_session_capability(hello: &Value, name: &str) -> bool {
+    session_capability(hello, name)
+        .is_some_and(|cap| cap.is_object() || cap.as_bool() == Some(true))
+}
+
+fn parse_usage_command_available(update: &Value) -> bool {
+    update["availableCommands"]
+        .as_array()
+        .is_some_and(|commands| commands.iter().any(|cmd| cmd["name"] == "usage"))
+}
+
+fn emit_context_usage(
+    emit: &mut impl FnMut(Value),
+    last_usage: &mut Option<(u64, u64)>,
+    used: u64,
+    size: u64,
+) {
+    if size == 0 || *last_usage == Some((used, size)) {
+        return;
+    }
+    *last_usage = Some((used, size));
+    emit(json!({
+        "kind": "context_usage",
+        "used": used,
+        "size": size,
+    }));
+}
+
+fn apply_session_meta_event(
+    usage_command: &mut Option<bool>,
+    config_options: &mut Value,
+    event: SessionEvent,
+    on_usage: impl FnOnce(u64, u64),
+) {
+    let SessionEvent::Update(mut update) = event else {
+        return;
+    };
+    match update["sessionUpdate"].as_str() {
+        Some("available_commands_update") => {
+            *usage_command = Some(parse_usage_command_available(&update));
+        }
+        Some("usage_update") => {
+            if let Some((used, size)) = parse_context_usage(&update) {
+                on_usage(used, size);
+            }
+        }
+        Some("config_option_update") if update["configOptions"].is_array() => {
+            *config_options = update["configOptions"].take();
+        }
+        _ => {}
+    }
+}
+
+fn apply_open_event(
+    early: &mut EarlySessionUpdates,
+    config_options: &mut Value,
+    event: SessionEvent,
+) {
+    apply_session_meta_event(
+        &mut early.usage_command,
+        config_options,
+        event,
+        |used, size| early.usages.push((used, size)),
+    );
+}
+
+enum CancelOpenMode {
+    New {
+        on_ephemeral: Option<EphemeralCleanup>,
+    },
+    Fork {
+        source: uuid::Uuid,
+        on_ephemeral: Option<EphemeralCleanup>,
+    },
+    Restore {
+        session_id: String,
+    },
+}
+
+fn cancel_open(lease: &SessionLease, mut pending: InFlight, mode: CancelOpenMode) {
+    if pending.try_cancel() {
+        return;
+    }
+    let handle = super::runtime()
+        .ok()
+        .or_else(|| tokio::runtime::Handle::try_current().ok());
+    let Some(handle) = handle else {
+        return;
+    };
+    let lease = lease.retain();
+    handle.spawn(async move {
+        let Ok(result) = pending.wait(OPTIONS_TIMEOUT).await else {
+            return;
+        };
+        if !result.is_object() {
+            return;
+        }
+        let (sid, cleanup) = match mode {
+            CancelOpenMode::New { on_ephemeral } => {
+                let Some(id) = result["sessionId"]
+                    .as_str()
+                    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                else {
+                    return;
+                };
+                (id.to_owned(), on_ephemeral)
+            }
+            CancelOpenMode::Fork {
+                source,
+                on_ephemeral,
+            } => {
+                let Some(id) = result["sessionId"]
+                    .as_str()
+                    .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed != source))
+                else {
+                    return;
+                };
+                (id.to_owned(), on_ephemeral)
+            }
+            CancelOpenMode::Restore { session_id } => {
+                if !result
+                    .get("sessionId")
+                    .is_none_or(|returned| returned == session_id.as_str())
+                {
+                    return;
+                }
+                (session_id, None)
+            }
+        };
+        let _ = lease.client().close_session(&sid, CLOSE_TIMEOUT).await;
+        drop(lease);
+        if let Some(cleanup) = cleanup {
+            cleanup(sid);
+        }
+    });
+}
+
+async fn connect_session_cancellable(
+    manager: &Manager,
+    server: Config,
+    cancel: &Cancellation,
+) -> Result<SessionLease> {
+    ensure!(!cancel.is_cancelled(), "已停止");
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("已停止"),
+        lease = manager.connect_session(server) => Ok(lease?),
+    }
+}
+
+async fn send_cancellable_open(
+    lease: &SessionLease,
+    method: &'static str,
+    params: Value,
+    cancel: &Cancellation,
+    cancel_mode: CancelOpenMode,
+) -> Result<Value> {
+    ensure!(!cancel.is_cancelled(), "已停止");
+    let (mut pending, frame) = lease
+        .client()
+        .prepare(method, params)
+        .map_err(|err| map_request_error(method, err))?;
+    let outcome = {
+        let call = pending.call(frame, OPTIONS_TIMEOUT);
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = &mut call => Some(result),
+        }
+    };
+    let result = match outcome {
+        Some(Ok(result)) => result,
+        Some(Err(err)) => return Err(map_request_error(method, err)),
+        None => {
+            cancel_open(lease, pending, cancel_mode);
+            bail!("已停止");
+        }
+    };
+    ensure!(result.is_object(), "ACP 响应缺少有效 result");
+    Ok(result)
+}
+
+async fn open_new_session(
+    lease: &SessionLease,
+    cwd: &Path,
+    system_prompt_append: Option<&str>,
+    cancel: &Cancellation,
+    on_ephemeral: &Option<EphemeralCleanup>,
+) -> Result<OpenedSession> {
+    let mut params = json!({"cwd": cwd, "mcpServers": []});
+    if let Some(append) = system_prompt_append.filter(|s| !s.is_empty()) {
+        params["_meta"] = json!({
+            "antigravity": {
+                "systemPrompt": {
+                    "append": append
+                }
+            }
+        });
+    }
+    let mut sub = lease.client().subscribe_opening();
+    let result = send_cancellable_open(
+        lease,
+        "session/new",
+        params,
+        cancel,
+        CancelOpenMode::New {
+            on_ephemeral: on_ephemeral.clone(),
+        },
+    )
+    .await?;
+    let id = result["sessionId"]
+        .as_str()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .context("Antigravity 未返回预期的任务会话")?
+        .to_owned();
+    sub.bind_session(&id);
+    Ok(OpenedSession::finish(
+        id,
+        sub,
+        result,
+        EarlySessionUpdates::default(),
+        Value::Null,
+    ))
+}
+
+async fn open_fork_session(
+    lease: &SessionLease,
+    cwd: &Path,
+    source_id: &str,
+    message_id: &str,
+    cancel: &Cancellation,
+    on_ephemeral: &Option<EphemeralCleanup>,
+) -> Result<OpenedSession> {
+    let source =
+        uuid::Uuid::parse_str(source_id).map_err(|_| anyhow!("Antigravity 任务会话 ID 无效"))?;
+    let mut sub = lease.client().subscribe_opening();
+    let result = send_cancellable_open(
+        lease,
+        "session/fork",
+        json!({
+            "cwd": cwd,
+            "mcpServers": [],
+            "sessionId": source_id,
+            "_meta": {"jetbrains": {"air": {"fork": {"version": 1, "messageId": message_id}}}}
+        }),
+        cancel,
+        CancelOpenMode::Fork {
+            source,
+            on_ephemeral: on_ephemeral.clone(),
+        },
+    )
+    .await?;
+    let forked = result["sessionId"]
+        .as_str()
+        .context("Antigravity 未返回分叉后的任务会话")?
+        .to_owned();
+    let forked_uuid = uuid::Uuid::parse_str(&forked)
+        .map_err(|_| anyhow!("Antigravity 分叉返回的任务会话 ID 无效"))?;
+    ensure!(
+        forked_uuid != source,
+        "Antigravity session/fork 未返回新的任务会话"
+    );
+    sub.bind_session(&forked);
+    Ok(OpenedSession::finish(
+        forked,
+        sub,
+        result,
+        EarlySessionUpdates::default(),
+        Value::Null,
+    ))
+}
+
+async fn open_restore_session(
+    lease: &SessionLease,
+    method: &'static str,
+    cwd: &Path,
+    id: &str,
+    cancel: &Cancellation,
+) -> Result<OpenedSession> {
+    ensure!(!cancel.is_cancelled(), "已停止");
+    let mut sub = lease.client().subscribe_session(id);
+    let (mut pending, frame) = lease
+        .client()
+        .prepare(
+            method,
+            json!({"cwd": cwd, "mcpServers": [], "sessionId": id}),
+        )
+        .map_err(|err| map_request_error(method, err))?;
+    let mut early = EarlySessionUpdates::default();
+    let mut updated_config = Value::Null;
+    let outcome = {
+        let cancelled = cancel.cancelled();
+        tokio::pin!(cancelled);
+        let call = pending.call(frame, OPTIONS_TIMEOUT);
+        tokio::pin!(call);
+        let mut sub_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => break None,
+                event = sub.recv(), if sub_open => match event {
+                    Some(event) => apply_open_event(&mut early, &mut updated_config, event),
+                    None => sub_open = false,
+                },
+                result = &mut call => break Some(result),
+            }
+        }
+    };
+    let result = match outcome {
+        Some(Ok(result)) => result,
+        Some(Err(err)) => return Err(map_request_error(method, err)),
+        None => {
+            cancel_open(
+                lease,
+                pending,
+                CancelOpenMode::Restore {
+                    session_id: id.to_owned(),
+                },
+            );
+            bail!("已停止");
+        }
+    };
+    ensure!(result.is_object(), "ACP 响应缺少有效 result");
+    ensure!(
+        result
+            .get("sessionId")
+            .is_none_or(|returned| returned == id),
+        "Antigravity 未确认原任务会话"
+    );
+    Ok(OpenedSession::finish(
+        id.to_owned(),
+        sub,
+        result,
+        early,
+        updated_config,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "session open takes distinct call parameters"
+)]
+async fn open_session(
+    lease: &SessionLease,
+    cwd: &Path,
+    session: AgentSession<'_>,
+    fork_turn: Option<&str>,
+    needs_image: bool,
+    prompt: &Prompt,
+    cancel: &Cancellation,
+    on_ephemeral: &Option<EphemeralCleanup>,
+) -> Result<OpenedSession> {
+    let caps = lease.client().capabilities();
+    ensure!(
+        !needs_image || caps.antigravity.image,
+        "Antigravity ACP 不支持图片"
+    );
+    match session {
+        AgentSession::Resume { thread: id, .. } => {
+            ensure!(
+                uuid::Uuid::parse_str(id).is_ok(),
+                "Antigravity 任务会话 ID 无效"
+            );
+            open_restore_session(lease, caps.restore_method(), cwd, id, cancel).await
+        }
+        AgentSession::Fork { thread: id, .. } => {
+            ensure!(caps.fork, "Antigravity ACP 不支持 session/fork");
+            let message_id = fork_turn
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .context("Antigravity 缺少回复 messageId，无法精确派生任务会话")?;
+            open_fork_session(lease, cwd, id, message_id, cancel, on_ephemeral).await
+        }
+        AgentSession::New | AgentSession::Ephemeral => {
+            let injected = caps.antigravity.system_prompt_append;
+            let append = injected
+                .then(|| prompt.session_new_system_prompt())
+                .flatten();
+            let mut opened =
+                open_new_session(lease, cwd, append.as_deref(), cancel, on_ephemeral).await?;
+            opened.system_prompt_injected = injected;
+            Ok(opened)
+        }
+    }
+}
+
+enum AppendOutcome {
+    Sent(InFlight),
+    FallbackToInterrupt,
+    Cancelled,
+}
+
+struct PromptEventState<'a> {
+    cwd: &'a Path,
+    structured: bool,
+    auto_review_supported: bool,
+    reply: String,
+    message_id: Option<String>,
+    received: bool,
+    calls: HashMap<String, ToolCall>,
+    reasoning: ReasoningAccumulator,
+}
+
+impl PromptEventState<'_> {
+    fn flush_commentary(&mut self, emit: &mut impl FnMut(Value)) {
+        let text = std::mem::take(&mut self.reply);
+        self.message_id = None;
+        if !self.structured {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                emit(json!({
+                    "kind": "commentary",
+                    "op": format!("acp-commentary-{}", uuid::Uuid::new_v4()),
+                    "text": trimmed,
+                }));
+            }
+        }
+    }
+
+    fn handle(
+        &mut self,
+        emit: &mut impl FnMut(Value),
+        usage_command: &mut Option<bool>,
+        last_usage: &mut Option<(u64, u64)>,
+        event: SessionEvent,
+    ) {
+        match event {
+            SessionEvent::PermissionCancelled(perm_params) => {
+                if let Some(progress) = record_permission_cancelled(
+                    &mut self.calls,
+                    &perm_params,
+                    self.cwd,
+                    self.auto_review_supported,
+                ) {
+                    emit(progress);
+                }
+            }
+            SessionEvent::Update(update) => {
+                let kind = update["sessionUpdate"].as_str();
+                if kind == Some("available_commands_update") {
+                    *usage_command = Some(parse_usage_command_available(&update));
+                    return;
+                }
+                if kind == Some("usage_update") {
+                    if let Some((used, size)) = parse_context_usage(&update) {
+                        emit_context_usage(emit, last_usage, used, size);
+                    }
+                    return;
+                }
+                if !self.received
+                    && matches!(
+                        kind,
+                        Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
+                    )
+                {
+                    self.received = true;
+                    emit(json!({"kind": "turn_received"}));
+                }
+                if matches!(kind, Some("tool_call" | "tool_call_update")) {
+                    if kind == Some("tool_call") {
+                        self.reasoning.reset(emit);
+                        self.flush_commentary(emit);
+                    }
+                    for progress in tool_progress(&mut self.calls, &update, self.cwd) {
+                        emit(progress);
+                    }
+                    return;
+                }
+                if update["content"]["type"] == "text"
+                    && let Some(text) = update["content"]["text"].as_str()
+                {
+                    if kind == Some("agent_message_chunk") {
+                        self.reasoning.reset(emit);
+                        if let Some(value) = update.get("messageId")
+                            && self.message_id.as_deref() != non_empty_str(value)
+                        {
+                            self.flush_commentary(emit);
+                            self.message_id = non_empty_str(value).map(str::to_owned);
+                        }
+                        self.reply.push_str(text);
+                        if !self.structured {
+                            return;
+                        }
+                    } else if kind == Some("agent_thought_chunk") {
+                        self.reasoning.push(text, emit);
+                        return;
+                    }
+                }
+                emit(json!({ "kind": "acp", "update": update }));
+            }
+        }
+    }
+}
+
+struct SessionRunner<'a, E> {
+    lease: &'a SessionLease,
+    id: String,
+    sub: Subscription,
+    cancel: &'a Cancellation,
+    control: Option<&'a mut TurnControl>,
+    watchdog: PromptWatchdog,
+    emit: E,
+    usage_command: Option<bool>,
+    last_usage: Option<(u64, u64)>,
+}
+
+impl<E> SessionRunner<'_, E> {
+    fn client(&self) -> &Client {
+        self.lease.client()
+    }
+
+    async fn close(self) -> bool {
+        let client = self.lease.client();
+        drop(self.sub);
+        client.close_session(&self.id, CLOSE_TIMEOUT).await.is_ok() && !client.is_closed()
+    }
+}
+
+impl<E: FnMut(Value)> SessionRunner<'_, E> {
+    fn emit_usage(&mut self, used: u64, size: u64) {
+        emit_context_usage(&mut self.emit, &mut self.last_usage, used, size);
+    }
+
+    async fn wait_for_usage_command(&mut self) -> Result<()> {
+        let cancel = self.cancel;
+        let cancelled = cancel.cancelled();
+        tokio::pin!(cancelled);
+        let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + OPTIONS_TIMEOUT);
+        tokio::pin!(deadline);
+        while self.usage_command.is_none() {
+            let event = tokio::select! {
+                biased;
+                _ = &mut cancelled => bail!("已停止"),
+                _ = &mut deadline => {
+                    return Err(anyhow::Error::new(Error::Timeout)
+                        .context("等待 Antigravity /usage 命令超时"));
+                }
+                event = self.sub.recv() => event.context("Antigravity ACP 输出提前结束")?,
+            };
+            if let SessionEvent::Update(update) = event
+                && update["sessionUpdate"] == "available_commands_update"
+            {
+                self.usage_command = Some(parse_usage_command_available(&update));
+            }
+        }
+        ensure!(
+            self.usage_command == Some(true),
+            "Antigravity ACP 未提供 /usage"
+        );
+        Ok(())
+    }
+
+    async fn cancel_prompt_silent(&self, pending: &mut InFlight) {
+        if pending.try_cancel() {
+            return;
+        }
+        let _ = self
+            .client()
+            .notify("session/cancel", json!({"sessionId": self.id}))
+            .await;
+        let _ = pending.wait(GRACE).await;
+    }
+
+    async fn query_usage(&mut self, limit: Duration) -> Result<Value> {
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        let params = json!({"sessionId": self.id, "prompt": [{"type": "text", "text": "/usage"}]});
+        let (mut pending, frame) = self
+            .client()
+            .prepare("session/prompt", params)
+            .map_err(|err| map_request_error("session/prompt", err))?;
+        let send_res = {
+            let send = pending.send(frame);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => None,
+                res = timeout(limit, &mut send) => Some(res),
+            }
+        };
+        match send_res {
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(err))) => return Err(map_request_error("session/prompt", err)),
+            Some(Err(_)) => {
+                self.cancel_prompt_silent(&mut pending).await;
+                return Err(anyhow::Error::new(Error::Timeout)
+                    .context("Antigravity session/prompt 请求超时"));
+            }
+            None => {
+                self.cancel_prompt_silent(&mut pending).await;
+                bail!("已停止");
+            }
+        }
+        let mut text = String::new();
+        let mut context = None;
+        let cancel = self.cancel;
+        let cancelled = cancel.cancelled();
+        tokio::pin!(cancelled);
+        let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + limit);
+        tokio::pin!(deadline);
+        let mut sub_open = true;
+        let mut handle = |usage_command: &mut Option<bool>, event: SessionEvent| {
+            let SessionEvent::Update(update) = event else {
+                return;
+            };
+            if update["sessionUpdate"] == "available_commands_update" {
+                *usage_command = Some(parse_usage_command_available(&update));
+            } else if update["sessionUpdate"] == "usage_update" {
+                context = parse_context_usage(&update);
+            } else if update["sessionUpdate"] == "agent_message_chunk"
+                && update["content"]["type"] == "text"
+                && let Some(chunk) = update["content"]["text"].as_str()
+                && text.len() < FRAME_LIMIT
+            {
+                text.push_str(chunk);
+            }
+        };
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => {
+                    self.cancel_prompt_silent(&mut pending).await;
+                    bail!("已停止");
+                }
+                _ = &mut deadline => {
+                    self.cancel_prompt_silent(&mut pending).await;
+                    return Err(anyhow::Error::new(Error::Timeout)
+                        .context("Antigravity session/prompt 请求超时"));
+                }
+                event = self.sub.recv(), if sub_open => match event {
+                    Some(event) => handle(&mut self.usage_command, event),
+                    None => sub_open = false,
+                },
+                res = pending.recv() => {
+                    break res.map_err(|err| map_request_error("session/prompt", err))?;
+                }
+            }
+        };
+        for event in self.sub.drain_buffered() {
+            handle(&mut self.usage_command, event);
+        }
+        ensure!(result.is_object(), "ACP 响应缺少有效 result");
+        ensure!(
+            result["stopReason"] == "end_turn" && text.len() <= FRAME_LIMIT,
+            "Antigravity /usage 未完成"
+        );
+        let data = parse_usage_report(&text)?;
+        if let Some((used, size)) = parse_context_usage(&data["context"]).or(context) {
+            (self.emit)(json!({
+                "kind": "context_usage",
+                "used": used,
+                "size": size,
+                "threadTotal": data["threadTotal"],
+            }));
+        }
+        Ok(data)
+    }
+
+    async fn request_options(&mut self, method: &str, params: Value) -> Result<Value> {
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        let (mut pending, frame) = self
+            .client()
+            .prepare(method, params)
+            .map_err(|err| map_request_error(method, err))?;
+        let mut updated = Value::Null;
+        let outcome = {
+            let cancel = self.cancel;
+            let cancelled = cancel.cancelled();
+            tokio::pin!(cancelled);
+            let call = pending.call(frame, OPTIONS_TIMEOUT);
+            tokio::pin!(call);
+            let mut sub_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break None,
+                    event = self.sub.recv(), if sub_open => match event {
+                        Some(event) => apply_session_meta_event(
+                            &mut self.usage_command,
+                            &mut updated,
+                            event,
+                            |used, size| emit_context_usage(&mut self.emit, &mut self.last_usage, used, size),
+                        ),
+                        None => sub_open = false,
+                    },
+                    result = &mut call => break Some(result),
+                }
+            }
+        };
+        let mut result = match outcome {
+            Some(Ok(result)) => result,
+            Some(Err(err)) => return Err(map_request_error(method, err)),
+            None => bail!("已停止"),
+        };
+        for event in self.sub.drain_buffered() {
+            apply_session_meta_event(
+                &mut self.usage_command,
+                &mut updated,
+                event,
+                |used, size| emit_context_usage(&mut self.emit, &mut self.last_usage, used, size),
+            );
+        }
+        ensure!(result.is_object(), "ACP 响应缺少有效 result");
+        if !result["configOptions"].is_array() && updated.is_array() {
+            result["configOptions"] = updated;
+        }
+        Ok(result)
+    }
+
+    async fn restore_active(&mut self, method: &str, cwd: &Path) -> Result<Value> {
+        let result = self
+            .request_options(
+                method,
+                json!({"cwd": cwd, "mcpServers": [], "sessionId": self.id}),
+            )
+            .await?;
+        ensure!(
+            result
+                .get("sessionId")
+                .is_none_or(|returned| returned == self.id.as_str()),
+            "Antigravity 未确认原任务会话"
+        );
+        Ok(result)
+    }
+
+    async fn refresh_options(&mut self, cwd: &Path, options: &mut SessionOptions) -> Result<()> {
+        if let Some(method) = self.client().capabilities().refresh_method() {
+            match self.restore_active(method, cwd).await {
+                Ok(result) => options.update(&result),
+                // Some CLIs only allow restoring an inactive session; never swallow disconnects/timeouts.
+                Err(error) if is_rpc_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    async fn select_model(
+        &mut self,
+        cwd: &Path,
+        options: &mut SessionOptions,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let Some(model) = model else { return Ok(()) };
+        if options.has_models && !options.models.iter().any(|item| item.id == model) {
+            options.efforts.clear();
+            return Ok(());
+        }
+        if options.current_model.as_deref() == Some(model) {
+            return Ok(());
+        }
+        let (method, params) = match &options.model_config {
+            Some(key) => (
+                "session/set_config_option",
+                json!({"sessionId": self.id, "configId": key, "value": model}),
+            ),
+            None => (
+                "session/set_model",
+                json!({"sessionId": self.id, "modelId": model}),
+            ),
+        };
+        let result = self.request_options(method, params).await?;
+        options.current_effort = None;
+        options.update(&result);
+        if !result["configOptions"].is_array() {
+            self.refresh_options(cwd, options).await?;
+        }
+        options.current_model = Some(model.to_owned());
+        Ok(())
+    }
+
+    async fn configure(
+        &mut self,
+        cwd: &Path,
+        options: &mut SessionOptions,
+        config: &RoleConfig,
+        session: AgentSession<'_>,
+        ephemeral: &mut Vec<String>,
+        on_ephemeral: &Option<EphemeralCleanup>,
+    ) -> Result<()> {
+        let resumed = matches!(
+            session,
+            AgentSession::Resume { .. } | AgentSession::Fork { .. }
+        );
+        let (reset_model, reset_effort, previous_model) = match session {
+            AgentSession::Resume {
+                model_override,
+                effort_override,
+                session_model,
+                ..
+            }
+            | AgentSession::Fork {
+                model_override,
+                effort_override,
+                session_model,
+                ..
+            } => (
+                model_override && config.model().is_none(),
+                effort_override && config.effort().is_none(),
+                session_model,
+            ),
+            AgentSession::Ephemeral | AgentSession::New => (false, false, None),
+        };
+        let missing_model = config.model().is_some() && !options.has_models;
+        let missing_effort = config.effort().is_some() && !options.has_efforts;
+        if options.has_models {
+            options.validate_model(config.model())?;
+        }
+        let mut probe = if resumed
+            && (reset_model || reset_effort || missing_model || missing_effort)
+        {
+            match open_new_session(self.lease, cwd, None, self.cancel, on_ephemeral).await {
+                Ok(opened) => {
+                    push_unique(ephemeral, opened.id.clone());
+                    let (runner, options, _, _) =
+                        opened.into_runner(self.lease, self.cancel, None, |_| {});
+                    Some((runner, options))
+                }
+                Err(error) if is_rpc_error(&error) && !reset_model && !reset_effort => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let result = async {
+            let mut model = config.model().map(str::to_owned);
+            let mut effort = config.effort().map(str::to_owned);
+            if let Some((_, defaults)) = &probe {
+                if reset_model {
+                    model = Some(
+                        defaults
+                            .current_model
+                            .as_deref()
+                            .context("Antigravity 未返回 CLI 默认模型")?
+                            .to_owned(),
+                    );
+                }
+                if !options.has_models {
+                    options.models.clone_from(&defaults.models);
+                    options.model_config.clone_from(&defaults.model_config);
+                    options.has_models = defaults.has_models;
+                }
+            }
+            self.select_model(cwd, options, model.as_deref()).await?;
+            if options.has_models || !resumed {
+                options.validate_model(model.as_deref())?;
+            }
+            if options.current_model.is_none() {
+                options.current_model = previous_model.map(str::to_owned);
+            }
+            if reset_effort && options.current_model.is_none() {
+                self.refresh_options(cwd, options).await?;
+            }
+            let need_default_effort =
+                reset_effort && (!options.has_efforts || !options.efforts.is_empty());
+            if let Some((probe_runner, defaults)) = &mut probe
+                && (need_default_effort || (effort.is_some() && !options.has_efforts))
+            {
+                let single_model = match defaults.models.as_slice() {
+                    [only] => Some(only.id.clone()),
+                    _ => None,
+                };
+                let target = options.current_model.as_deref().or(single_model.as_deref());
+                if defaults.has_models {
+                    defaults.validate_model(target)?;
+                }
+                probe_runner.select_model(cwd, defaults, target).await?;
+                if reset_effort {
+                    ensure!(
+                        target.is_some() || defaults.models.is_empty(),
+                        "Antigravity 未确认原会话的模型，无法确定默认推理强度"
+                    );
+                    effort = defaults.current_effort.clone();
+                    ensure!(
+                        effort.is_some()
+                            || (defaults.has_efforts
+                                && defaults.efforts.is_empty()
+                                && options.efforts.is_empty()),
+                        "Antigravity 未返回所选模型的默认推理强度"
+                    );
+                }
+                if !options.has_efforts {
+                    options.efforts = std::mem::take(&mut defaults.efforts);
+                    options.effort_config = defaults.effort_config.take();
+                    options.has_efforts =
+                        defaults.has_efforts && (target.is_some() || defaults.models.is_empty());
+                }
+            }
+            if options.has_efforts || !resumed {
+                options.validate_effort(effort.as_deref())?;
+            }
+            if let Some(effort) = effort.as_deref() {
+                let key = options.effort_config.as_deref().unwrap_or("thought_level");
+                let result = self
+                    .request_options(
+                        "session/set_config_option",
+                        json!({"sessionId": self.id, "configId": key, "value": effort}),
+                    )
+                    .await?;
+                options.update(&result);
+                if options.has_efforts {
+                    options.validate_effort(Some(effort))?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Some((probe_runner, _)) = probe {
+            let _ = probe_runner.close().await;
+        }
+        result
+    }
+
+    async fn cancel_prompt(&mut self, pending: &mut InFlight, limit: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + limit;
+        timeout(
+            limit,
+            self.client()
+                .notify("session/cancel", json!({"sessionId": self.id})),
+        )
+        .await
+        .map_err(|_| map_request_error("session/cancel", Error::Timeout))?
+        .map_err(|err| map_request_error("session/cancel", err))?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let result = pending
+            .wait(remaining)
+            .await
+            .map_err(|err| map_request_error("session/prompt", err))?;
+        ensure!(
+            result.is_object()
+                && matches!(
+                    result["stopReason"].as_str(),
+                    Some("cancelled" | "end_turn")
+                ),
+            "Antigravity 未确认停止"
+        );
+        emit_prompt_usage(&result, &mut self.emit);
+        Ok(())
+    }
+
+    async fn abort_prompt_on_timeout(
+        &mut self,
+        prompt_pending: &mut InFlight,
+        prompt_completed: Option<Value>,
+        kind: TimeoutKind,
+    ) -> anyhow::Error {
+        let detail = kind.describe("Antigravity 轮次");
+        let stop_confirmed = if let Some(completed) = prompt_completed {
+            let _ = timeout(
+                self.watchdog.stop_confirm,
+                self.client()
+                    .notify("session/cancel", json!({"sessionId": self.id})),
+            )
+            .await;
+            matches!(
+                completed["stopReason"].as_str(),
+                Some("cancelled" | "end_turn")
+            )
+        } else if prompt_pending.try_cancel() {
+            true
+        } else {
+            self.cancel_prompt(prompt_pending, self.watchdog.stop_confirm)
+                .await
+                .is_ok()
+        };
+        if stop_confirmed {
+            anyhow!("{detail}，已取消当前轮次")
+        } else {
+            anyhow!("{detail}，且未能确认 Antigravity 轮次已停止")
+        }
+    }
+
+    async fn append_prompt(&mut self, instruction: TaskInstruction) -> AppendOutcome {
+        let TaskInstruction::Append { prompt, images } = instruction else {
+            return AppendOutcome::FallbackToInterrupt;
+        };
+        let caps = self.client().capabilities().antigravity;
+        if !caps.steer || (!images.is_empty() && !caps.image) {
+            return AppendOutcome::FallbackToInterrupt;
+        }
+        let dir = self.control.as_ref().expect("active task").dir.clone();
+        let blocks = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return AppendOutcome::Cancelled,
+            res = tokio::task::spawn_blocking(move || user_blocks(&dir, &prompt, &images)) => {
+                match res {
+                    Ok(Ok(blocks)) => blocks,
+                    _ => return AppendOutcome::FallbackToInterrupt,
+                }
+            }
+        };
+        if self.cancel.is_cancelled() {
+            return AppendOutcome::Cancelled;
+        }
+        let mut params = json!({"sessionId": self.id});
+        params["prompt"] = Value::Array(blocks);
+        let Ok((mut pending, frame)) = self.client().prepare("session/prompt", params) else {
+            return AppendOutcome::FallbackToInterrupt;
+        };
+        self.control.as_mut().expect("active task").state = ControlState::Appending;
+        let outcome = {
+            let send = pending.send(frame);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return AppendOutcome::Cancelled,
+                res = timeout(CONTROL_TIMEOUT, &mut send) => res,
+            }
+        };
+        match outcome {
+            Ok(Ok(())) => AppendOutcome::Sent(pending),
+            _ => AppendOutcome::FallbackToInterrupt,
+        }
+    }
+
+    async fn interrupt_prompt(
+        &mut self,
+        prompt_pending: &mut InFlight,
+        completed: Option<Value>,
+        append_timed_out: bool,
+    ) -> Result<Value> {
+        self.control
+            .as_mut()
+            .expect("active task")
+            .waiting_for_stop();
+        if let Some(completed) = completed {
+            if append_timed_out {
+                let _ = timeout(
+                    self.watchdog.stop_confirm,
+                    self.client()
+                        .notify("session/cancel", json!({"sessionId": self.id})),
+                )
+                .await;
+                bail!("未能确认 Antigravity 轮次已停止");
+            }
+            if matches!(
+                completed["stopReason"].as_str(),
+                Some("cancelled" | "end_turn")
+            ) {
+                emit_prompt_usage(&completed, &mut self.emit);
+                self.control.as_mut().expect("active task").state = ControlState::Stopped;
+                bail!("已停止");
+            }
+            bail!("未能确认 Antigravity 轮次已停止");
+        }
+        if prompt_pending.try_cancel()
+            || self
+                .cancel_prompt(prompt_pending, self.watchdog.stop_confirm)
+                .await
+                .is_ok()
+        {
+            self.control.as_mut().expect("active task").state = ControlState::Stopped;
+            bail!("已停止");
+        }
+        bail!("未能确认 Antigravity 轮次已停止")
+    }
+
+    async fn prompt(
+        &mut self,
+        prompt: Vec<Value>,
+        cwd: &Path,
+        structured: bool,
+    ) -> Result<(String, Option<String>)> {
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        let mut params = json!({"sessionId": self.id});
+        params["prompt"] = Value::Array(prompt);
+        let (mut prompt_pending, prompt_frame) = self
+            .client()
+            .prepare("session/prompt", params)
+            .map_err(|err| map_request_error("session/prompt", err))?;
+        let send_res = {
+            let send = prompt_pending.send(prompt_frame);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => None,
+                res = &mut send => Some(res),
+            }
+        };
+        match send_res {
+            Some(Ok(())) => {}
+            Some(Err(err)) => return Err(map_request_error("session/prompt", err)),
+            None => {
+                if !prompt_pending.try_cancel() {
+                    let _ = self
+                        .cancel_prompt(&mut prompt_pending, self.watchdog.stop_confirm)
+                        .await;
+                }
+                bail!("已停止");
+            }
+        }
+        let mut events = PromptEventState {
+            cwd,
+            structured,
+            auto_review_supported: self.client().capabilities().antigravity.auto_review,
+            reply: String::new(),
+            message_id: None,
+            received: false,
+            calls: HashMap::new(),
+            reasoning: ReasoningAccumulator::default(),
+        };
+        let cancel = self.cancel;
+        let cancelled = cancel.cancelled();
+        tokio::pin!(cancelled);
+        let turn_start = tokio::time::Instant::now();
+        let total_deadline = self
+            .watchdog
+            .timeouts
+            .total
+            .and_then(|limit| turn_start.checked_add(limit).map(|at| (at, limit)));
+        let total_sleep = async {
+            match total_deadline {
+                Some((deadline, limit)) => {
+                    tokio::time::sleep_until(deadline).await;
+                    limit
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(total_sleep);
+        let silence_sleep = tokio::time::sleep_until(
+            self.watchdog
+                .timeouts
+                .silence
+                .and_then(|limit| turn_start.checked_add(limit))
+                .unwrap_or(turn_start),
+        );
+        tokio::pin!(silence_sleep);
+        let mut silence_armed = self
+            .watchdog
+            .timeouts
+            .silence
+            .and_then(|limit| turn_start.checked_add(limit))
+            .is_some();
+        let append_timer = tokio::time::sleep_until(tokio::time::Instant::now());
+        tokio::pin!(append_timer);
+        let mut append_pending: Option<InFlight> = None;
+        let mut prompt_completed: Option<Value> = None;
+        let mut sub_open = true;
+        let mut timed_out = false;
+        let result: Result<Value> = loop {
+            let state = self.control.as_ref().map(|control| control.state);
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => {
+                    drop(append_pending.take());
+                    if prompt_completed.is_none() && !prompt_pending.try_cancel() {
+                        let _ = self
+                            .cancel_prompt(&mut prompt_pending, self.watchdog.stop_confirm)
+                            .await;
+                    }
+                    break Err(anyhow!("已停止"));
+                }
+                limit = &mut total_sleep => {
+                    timed_out = true;
+                    drop(append_pending.take());
+                    break Err(self
+                        .abort_prompt_on_timeout(
+                            &mut prompt_pending,
+                            prompt_completed.take(),
+                            TimeoutKind::Total(limit),
+                        )
+                        .await);
+                }
+                _ = &mut silence_sleep, if silence_armed => {
+                    timed_out = true;
+                    let limit = self
+                        .watchdog
+                        .timeouts
+                        .silence
+                        .expect("silence timeout enabled");
+                    drop(append_pending.take());
+                    break Err(self
+                        .abort_prompt_on_timeout(
+                            &mut prompt_pending,
+                            prompt_completed.take(),
+                            TimeoutKind::Silence(limit),
+                        )
+                        .await);
+                }
+                _ = &mut append_timer, if append_pending.is_some() => {
+                    drop(append_pending.take());
+                    break self
+                        .interrupt_prompt(&mut prompt_pending, prompt_completed.take(), true)
+                        .await;
+                }
+                event = self.sub.recv(), if sub_open => match event {
+                    Some(event) => {
+                        if let Some(limit) = self.watchdog.timeouts.silence {
+                            if let Some(deadline) = tokio::time::Instant::now().checked_add(limit) {
+                                silence_sleep.as_mut().reset(deadline);
+                                silence_armed = true;
+                            } else {
+                                silence_armed = false;
+                            }
+                        }
+                        events.handle(
+                            &mut self.emit,
+                            &mut self.usage_command,
+                            &mut self.last_usage,
+                            event,
+                        );
+                    }
+                    None => sub_open = false,
+                },
+                Some(instruction) = async { self.control.as_mut()?.channel.recv().await },
+                    if state == Some(ControlState::Idle) && prompt_completed.is_none() =>
+                {
+                    match self.append_prompt(instruction).await {
+                        AppendOutcome::Sent(inflight) => {
+                            append_pending = Some(inflight);
+                            append_timer
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + CONTROL_TIMEOUT);
+                        }
+                        AppendOutcome::FallbackToInterrupt => {
+                            break self
+                                .interrupt_prompt(&mut prompt_pending, None, false)
+                                .await;
+                        }
+                        AppendOutcome::Cancelled => {
+                            if !prompt_pending.try_cancel() {
+                                let _ = self
+                                    .cancel_prompt(&mut prompt_pending, self.watchdog.stop_confirm)
+                                    .await;
+                            }
+                            break Err(anyhow!("已停止"));
+                        }
+                    }
+                }
+                append_res = async {
+                    append_pending.as_mut().expect("active append").recv().await
+                }, if append_pending.is_some() => {
+                    append_pending = None;
+                    match append_res {
+                        Ok(result) if result["stopReason"] == "end_turn" => {
+                            let control = self.control.as_mut().expect("active task");
+                            control.state = ControlState::Idle;
+                            control.channel.report(TaskControlEvent::Appended);
+                            if let Some(limit) = self.watchdog.timeouts.silence
+                                && let Some(deadline) =
+                                    tokio::time::Instant::now().checked_add(limit)
+                            {
+                                silence_sleep.as_mut().reset(deadline);
+                                silence_armed = true;
+                            }
+                            if let Some(completed) = prompt_completed.take() {
+                                break Ok(completed);
+                            }
+                        }
+                        _ => {
+                            break self
+                                .interrupt_prompt(
+                                    &mut prompt_pending,
+                                    prompt_completed.take(),
+                                    false,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                res = prompt_pending.recv(), if prompt_completed.is_none() => {
+                    match res {
+                        Ok(result) => {
+                            if !result.is_object() {
+                                break Err(anyhow!("ACP 响应缺少有效 result"));
+                            }
+                            if append_pending.is_none() {
+                                break Ok(result);
+                            }
+                            prompt_completed = Some(result);
+                        }
+                        Err(err) => {
+                            drop(append_pending.take());
+                            break Err(map_request_error("session/prompt", err));
+                        }
+                    }
+                }
+            }
+        };
+        if result.is_ok() {
+            for event in self.sub.drain_buffered() {
+                events.handle(
+                    &mut self.emit,
+                    &mut self.usage_command,
+                    &mut self.last_usage,
+                    event,
+                );
+            }
+        }
+        let result = result.inspect(|result| emit_prompt_usage(result, &mut self.emit));
+        let cancelled = !timed_out
+            && (self.cancel.is_cancelled()
+                || self
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.state != ControlState::Idle)
+                || result
+                    .as_ref()
+                    .is_ok_and(|r| r["stopReason"] == "cancelled"));
+        let result = result.and_then(|result| match result["stopReason"].as_str() {
+            Some("end_turn") => Ok(result),
+            Some("cancelled") => Err(anyhow!("已停止")),
+            reason => Err(anyhow!(
+                "Antigravity 未返回完整的轮次: {}",
+                reason.unwrap_or("缺少 stopReason")
+            )),
+        });
+        events.reasoning.flush(&mut self.emit);
+        if !events.calls.is_empty() {
+            let fallback_error = result
+                .as_ref()
+                .err()
+                .map_or_else(|| "ACP 未报告工具结束状态".to_owned(), ToString::to_string);
+            let outcome = if cancelled {
+                CommandOutcome::Cancelled
+            } else {
+                CommandOutcome::Failed
+            };
+            for (id, call) in events.calls {
+                (self.emit)(call.event(
+                    &id,
+                    Some(outcome),
+                    Some(command_error_tail(&fallback_error)),
+                ));
+            }
+        }
+        result?;
+        ensure!(!events.reply.trim().is_empty(), "Antigravity 没有返回答复");
+        if !structured {
+            (self.emit)(json!({
+                "kind": "final_answer",
+                "op": format!("acp-final-{}", uuid::Uuid::new_v4()),
+                "text": &events.reply,
+            }));
+        }
+        Ok((events.reply, events.message_id))
+    }
+}
+
+impl Manager {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors process::Agent::run_session_async parameters for acp-runtime-wiring"
+    )]
+    pub(crate) async fn execute(
+        &self,
+        server: Config,
+        args: Invocation<'_>,
+        config: &RoleConfig,
+        session: AgentSession<'_>,
+        policy: CodexPolicy,
+        fork_turn: Option<&str>,
+        control: Option<TaskControl>,
+        cancel: &Cancellation,
+        quota: Option<&crate::quota::AntigravityCache>,
+        on_ephemeral: Option<EphemeralCleanup>,
+        event: impl FnMut(Value) + Send,
+    ) -> (Result<String>, Vec<String>) {
+        self.execute_with_watchdog(
+            server,
+            args,
+            config,
+            session,
+            policy,
+            fork_turn,
+            control,
+            cancel,
+            quota,
+            on_ephemeral,
+            PromptWatchdog::default_agent(),
+            event,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal execution entry point injects watchdog thresholds for tests"
+    )]
+    async fn execute_with_watchdog(
+        &self,
+        server: Config,
+        args: Invocation<'_>,
+        config: &RoleConfig,
+        session: AgentSession<'_>,
+        policy: CodexPolicy,
+        fork_turn: Option<&str>,
+        control: Option<TaskControl>,
+        cancel: &Cancellation,
+        quota: Option<&crate::quota::AntigravityCache>,
+        on_ephemeral: Option<EphemeralCleanup>,
+        watchdog: PromptWatchdog,
+        event: impl FnMut(Value) + Send,
+    ) -> (Result<String>, Vec<String>) {
+        let mut ephemeral = Vec::new();
+        let mut control = control.map(|channel| TurnControl {
+            channel,
+            dir: args.dir.to_owned(),
+            state: ControlState::Idle,
+        });
+        let result = async {
+            ensure!(!cancel.is_cancelled(), "已停止");
+            let dir = args.dir.to_owned();
+            let system_prompt = args.system_prompt.map(str::to_owned);
+            let prompt_text = args.prompt.to_owned();
+            let schema = args.schema.map(str::to_owned);
+            let images = args.images.to_vec();
+            let mut prompt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("已停止"),
+                prepared = tokio::task::spawn_blocking(move || {
+                    prepare_prompt(&Invocation {
+                        dir: &dir,
+                        system_prompt: system_prompt.as_deref(),
+                        prompt: &prompt_text,
+                        schema: schema.as_deref(),
+                        images: &images,
+                    })
+                }) => prepared.context("准备 Antigravity 提示词任务异常退出")??,
+            };
+            if matches!(session, AgentSession::New) && policy == CodexPolicy::Coordinator {
+                // The scene and schema can change on the next turn.
+                prompt.session_prefix = Some(prompts::COORDINATOR_STATIC_PREFIX);
+            }
+            let cwd = std::path::absolute(args.dir)?;
+            let lease = connect_session_cancellable(self, server, cancel).await?;
+            let opened = open_session(
+                &lease,
+                &cwd,
+                session,
+                fork_turn,
+                !args.images.is_empty(),
+                &prompt,
+                cancel,
+                &on_ephemeral,
+            )
+            .await?;
+            if matches!(session, AgentSession::Ephemeral) {
+                push_unique(&mut ephemeral, opened.id.clone());
+            }
+            if cancel.is_cancelled() {
+                let id = opened.close(&lease).await;
+                drop(lease);
+                if matches!(session, AgentSession::New | AgentSession::Fork { .. }) {
+                    push_unique(&mut ephemeral, id);
+                }
+                bail!("已停止");
+            }
+            let (mut runner, mut options, early_usages, system_prompt_injected) =
+                opened.into_runner(&lease, cancel, control.as_mut(), event);
+            runner.watchdog = watchdog;
+            let turn_result: Result<String> = async {
+                if !matches!(session, AgentSession::Ephemeral) {
+                    (runner.emit)(json!({"kind": "thread", "thread": runner.id}));
+                }
+                for (used, size) in early_usages {
+                    runner.emit_usage(used, size);
+                }
+                runner
+                    .configure(
+                        &cwd,
+                        &mut options,
+                        config,
+                        session,
+                        &mut ephemeral,
+                        &on_ephemeral,
+                    )
+                    .await?;
+                if !matches!(session, AgentSession::Ephemeral) {
+                    (runner.emit)(
+                        json!({"kind": "session_config", "model": options.current_model}),
+                    );
+                }
+                if let Some(schema) = &prompt.schema_instruction {
+                    (runner.emit)(json!({
+                        "kind": "usage_request",
+                        "model": options.current_model,
+                        "schemaBytes": schema.len(),
+                    }));
+                }
+                let (prompt_blocks, validator) = prompt.into_parts(system_prompt_injected);
+                let (reply, message_id) = runner
+                    .prompt(prompt_blocks, &cwd, validator.is_some())
+                    .await?;
+                let reply = if let Some(validator) = validator {
+                    let object = match parse_structured_reply(&reply, &validator) {
+                        Ok(object) => object,
+                        Err(error) => {
+                            let correction = prompts::acp_correction_prompt(
+                                &error.correction_detail(),
+                                policy,
+                            );
+                            (runner.emit)(json!({
+                                "kind": "usage_request",
+                                "correctionBytes": correction.len(),
+                            }));
+                            runner.last_usage = None;
+                            let (fixed, _) = runner
+                                .prompt(
+                                    vec![json!({"type": "text", "text": correction})],
+                                    &cwd,
+                                    true,
+                                )
+                                .await?;
+                            parse_structured_reply(&fixed, &validator)
+                                .map_err(StructuredReplyError::into_error)?
+                        }
+                    };
+                    object.to_string()
+                } else {
+                    if !matches!(session, AgentSession::Ephemeral)
+                        && let Some(message_id) = message_id
+                    {
+                        (runner.emit)(json!({
+                            "kind": "turn_status",
+                            "thread": runner.id,
+                            "messageId": message_id,
+                            "status": "completed",
+                        }));
+                    }
+                    reply
+                };
+                if let Some(cache) = quota
+                    && !cancel.is_cancelled()
+                    && runner.usage_command == Some(true)
+                    && let Some(_refresh) = cache.begin_acp_refresh()
+                    && let Ok(data) = runner.query_usage(CONTROL_TIMEOUT).await
+                {
+                    let _ = cache.update(&data);
+                }
+                Ok(reply)
+            }
+            .await;
+            let close_ok = runner.close().await;
+            drop(lease);
+            if let Some(control) = control.take() {
+                control.finish(close_ok);
+            }
+            ensure!(!cancel.is_cancelled(), "已停止");
+            turn_result
+        }
+        .await;
+        if let Some(control) = control {
+            control.finish(false);
+        }
+        (result, ephemeral)
+    }
+
+    async fn open_ephemeral_session(
+        &self,
+        server: Config,
+        dir: &Path,
+        cancel: &Cancellation,
+        on_ephemeral: &Option<EphemeralCleanup>,
+        ephemeral: &mut Vec<String>,
+    ) -> Result<(std::path::PathBuf, SessionLease, OpenedSession)> {
+        let cwd = std::path::absolute(dir)?;
+        let lease = connect_session_cancellable(self, server, cancel).await?;
+        let opened = open_new_session(&lease, &cwd, None, cancel, on_ephemeral).await?;
+        push_unique(ephemeral, opened.id.clone());
+        Ok((cwd, lease, opened))
+    }
+
+    pub(crate) async fn options(
+        &self,
+        server: Config,
+        dir: &Path,
+        model: Option<&str>,
+        on_ephemeral: Option<EphemeralCleanup>,
+    ) -> (Result<SessionOptions>, Vec<String>) {
+        self.options_with_timeout(server, dir, model, OPTIONS_TIMEOUT, on_ephemeral)
+            .await
+    }
+
+    pub(crate) async fn options_with_timeout(
+        &self,
+        server: Config,
+        dir: &Path,
+        model: Option<&str>,
+        limit: Duration,
+        on_ephemeral: Option<EphemeralCleanup>,
+    ) -> (Result<SessionOptions>, Vec<String>) {
+        let mut ephemeral = Vec::new();
+        let cancel = Cancellation::default();
+        let result = run_with_timeout(limit, "读取 Antigravity 会话选项超时", &cancel, async {
+            let (cwd, lease, opened) = self
+                .open_ephemeral_session(server, dir, &cancel, &on_ephemeral, &mut ephemeral)
+                .await?;
+            let (mut runner, mut options, _, _) =
+                opened.into_runner(&lease, &cancel, None, |_| {});
+            let outcome = runner
+                .select_model(&cwd, &mut options, model)
+                .await
+                .map(|()| options);
+            let _ = runner.close().await;
+            drop(lease);
+            outcome
+        })
+        .await;
+        (result, ephemeral)
+    }
+
+    pub(crate) async fn usage(
+        &self,
+        server: Config,
+        dir: &Path,
+        limit: Duration,
+        on_ephemeral: Option<EphemeralCleanup>,
+    ) -> (Result<Value>, Vec<String>) {
+        let mut ephemeral = Vec::new();
+        let cancel = Cancellation::default();
+        let result = run_with_timeout(limit, "Antigravity 额度查询超时", &cancel, async {
+            let (_cwd, lease, opened) = self
+                .open_ephemeral_session(server, dir, &cancel, &on_ephemeral, &mut ephemeral)
+                .await?;
+            let (mut runner, _, _, _) = opened.into_runner(&lease, &cancel, None, |_| {});
+            let outcome = async {
+                runner.wait_for_usage_command().await?;
+                runner.query_usage(OPTIONS_TIMEOUT).await
+            }
+            .await;
+            let _ = runner.close().await;
+            drop(lease);
+            outcome
+        })
+        .await;
+        (result, ephemeral)
+    }
+}
+
+async fn run_with_timeout<T>(
+    limit: Duration,
+    timeout_context: &'static str,
+    cancel: &Cancellation,
+    run: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(run);
+    match timeout(limit, &mut run).await {
+        Ok(result) => result,
+        Err(elapsed) => {
+            cancel.cancel();
+            let _ = timeout(GRACE, &mut run).await;
+            Err(anyhow::Error::new(elapsed).context(timeout_context))
+        }
+    }
+}
+
+pub(crate) fn valid_conversation_ids(ids: &[String]) -> Vec<String> {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if let Ok(parsed) = uuid::Uuid::parse_str(id.trim())
+            && seen.insert(parsed)
+        {
+            unique.push(parsed.hyphenated().to_string());
+        }
+    }
+    unique
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanOutcome {
+    Succeeded,
+    Failed,
+    SpawnFailed,
+}
+
+async fn run_clean_command(
+    make_cmd: &impl Fn() -> Command,
+    ids: &[&str],
+    limit: Duration,
+) -> CleanOutcome {
+    if ids.is_empty() {
+        return CleanOutcome::Succeeded;
+    }
+    let mut cmd = make_cmd();
+    cmd.args(["conversations", "clean", "--yes"]).args(ids);
+    let cancel = Cancellation::default();
+    let Ok(mut child) = ProcessTree::spawn_null(cmd, &cancel).await else {
+        return CleanOutcome::SpawnFailed;
+    };
+    tokio::select! {
+        result = child.wait() => match result {
+            Ok(status) if status.success() => CleanOutcome::Succeeded,
+            _ => CleanOutcome::Failed,
+        },
+        _ = tokio::time::sleep(limit) => {
+            let _ = timeout(GRACE, child.terminate()).await;
+            CleanOutcome::Failed
+        }
+    }
+}
+
+pub(crate) async fn clean_validated_conversations(
+    make_cmd: impl Fn() -> Command,
+    unique: &[String],
+) {
+    clean_validated_conversations_with_timeout(make_cmd, unique, CLEAN_TIMEOUT).await;
+}
+
+async fn clean_validated_conversations_with_timeout(
+    make_cmd: impl Fn() -> Command,
+    unique: &[String],
+    limit: Duration,
+) {
+    if unique.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = unique.iter().map(String::as_str).collect();
+    match run_clean_command(&make_cmd, &refs, limit).await {
+        CleanOutcome::Succeeded | CleanOutcome::SpawnFailed => return,
+        CleanOutcome::Failed if unique.len() == 1 => return,
+        CleanOutcome::Failed => {}
+    }
+    for id in unique {
+        if run_clean_command(&make_cmd, &[id.as_str()], limit).await == CleanOutcome::SpawnFailed {
+            break;
+        }
+    }
+}
+
+fn user_blocks(dir: &Path, text: &str, images: &[String]) -> Result<Vec<Value>> {
+    let mut user_blocks = vec![json!({"type":"text","text":text})];
+    for image in images {
+        let (mime, data) = encode_image(&dir.join(image), "Antigravity")?;
+        let mut image = json!({"type":"image","mimeType":mime});
+        image["data"] = data.into();
+        user_blocks.push(image);
+    }
+    Ok(user_blocks)
+}
+
+fn prepare_prompt(args: &Invocation<'_>) -> Result<Prompt> {
+    let user_blocks = user_blocks(args.dir, args.prompt, args.images)?;
+    let system_prompt = args
+        .system_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (schema_instruction, validator) = if let Some(schema) = args.schema {
+        let document: Value =
+            serde_json::from_str(schema).context("Antigravity JSON Schema 无效")?;
+        let validator =
+            jsonschema::validator_for(&document).context("Antigravity JSON Schema 无效")?;
+        (
+            Some(prompts::acp_schema_instruction(schema)),
+            Some(validator),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(Prompt {
+        session_prefix: None,
+        system_prompt,
+        schema_instruction,
+        user_blocks,
+        validator,
+    })
+}
+
+mod server;
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,2584 @@
+import {batch,cleanup,computed,effect,linkedSignal,resource,signal,Storage,untracked,type InputRef,type PasteEvent} from 'nsh';
+import {defaultAgents,normalizeAgentConfig,storedSelection,type AgentConfig,type AgentSelection,type SessionAgents} from '../../shared/agents';
+import {createAgentOptionsCache} from './agentOptions';
+import type {ChatSkill} from '../../shared/skills';
+import {errorCode,formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../shared/request';
+
+import type {
+  DeliveryError,DiffOptions,DiffResponse,FederationBindings,
+  PeerRole,RepoInspectorItem,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,Requirement,
+  SessionSearchHit,SessionSearchQuery,StoreConfirmFn,StoreNotifyFn,TaskRow
+} from './repoTypes';
+import {
+  getNativeFederationSnapshotStore,
+  type NativeFederationSnapshotStore
+} from '../../shared/nativeEngines';
+import {
+  createDeliveryError,getMessageAttachments,getTaskSpec,
+  isControlAction,isRequirementHandedOff,parseDeliveryError
+} from './repoSelectors';
+import {
+  applyIngestedSnapshotDelta,applyRepoSnapshotResponse,messageCursor,messageDelta,recordMessageCursor
+} from './repoSnapshot';
+import {
+  canonicalRepoFilePath,draftAttachmentBytes,draftAttachmentName,formatRepoFileDraftPath,isDraftImageAttachment,
+  isImageFilename,isReusableRepoFile,mobileUploadPrefix,newId,releasePreviewUrl,repoFilePrefix
+} from '../../shared/chat';
+import {createAttachmentPaste} from './pasteImage';
+import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
+
+export * from './repoTypes';
+export * from './repoSelectors';
+export {applyRepoSnapshotResponse} from './repoSnapshot';
+
+export type AddCodeRefResult={status:'added'|'duplicate'|'limit_reached';id:string};
+export const MAX_CODE_REFS=12;
+
+type SourceEntry={name:string;path:string;kind:'directory'|'file'};
+
+function awaitingTaskDelivery(m:RepoMessage){
+  if(m.correction)return !m.correction.result;
+  return !!m.targetTaskId && m.deliveryStatus!=='agentReceived';
+}
+
+const optimisticConflictPattern=/会话状态已由其他设备更新|会话(?:只读|原生对话)模式已变化|角色配置已由其他设备更新|会话版本已更新|expectedRev|乐观锁/i;
+
+const disconnectErrorCodes=new Set(['ERR_SESSION_CLOSED','ERR_OFFLINE_UNCACHED']);
+const disconnectErrorPattern=/连接已断开|连接已切换|离线只读|网络已断开|连接已结束|未缓存，联网后可查看/;
+export function isDisconnectErrorMessage(message:string):boolean{
+  return disconnectErrorPattern.test(message);
+}
+/** Checks structured `error.code` first, falling back to legacy disconnect message matching. */
+export function isDisconnectError(error:unknown,message?:string):boolean{
+  const code=errorCode(error);
+  if(code)return disconnectErrorCodes.has(code);
+  return isDisconnectErrorMessage(message??formatAccessError(error));
+}
+
+type WorkItem={action:string;root:string;id:string;task?:string};
+const sameWork=(a:WorkItem,b:WorkItem)=>a.action===b.action && a.root===b.root && a.id===b.id && a.task===b.task;
+
+const pushRefreshDelayMs=60;
+
+function formatSkippedAttachmentsToast(skipped:Array<{name:string;reason:string}>,crossDevice:boolean):string{
+  if(skipped.length===1){
+    const item=skipped[0];
+    return crossDevice
+      ? '已跳过不可跨端回填的附件：'+item.name
+      : '已跳过不可用附件：'+item.name+(item.reason?'（'+item.reason+'）':'');
+  }
+  const names=skipped.slice(0,2).map(item=>item.name).join('、')+(skipped.length>2?' 等 '+skipped.length+' 个':'');
+  return crossDevice
+    ? '已跳过 '+skipped.length+' 个不可跨端回填的附件：'+names
+    : '已跳过 '+skipped.length+' 个不可用附件：'+names;
+}
+
+export type RepoFederationBindings=FederationBindings & {
+  snapshotStore?:NativeFederationSnapshotStore;
+  onSnapshotChange?:()=>void;
+  isStoreDisposed?:()=>boolean;
+};
+
+export function createRepoStore(options:{
+  request:RequestFn;
+  onActivate?:()=>void;
+  readOnly?:()=>boolean;
+  offline?:()=>boolean;
+  mobile?:boolean;
+  peerId?:string;
+  peerRole?:()=>PeerRole;
+  federation?:RepoFederationBindings;
+  storage?:Pick<typeof Storage,'getItem'|'setItem'|'removeItem'>;
+  notify?:StoreNotifyFn;
+  confirm?:StoreConfirmFn;
+}){
+  const request=options.request;
+  const notify:StoreNotifyFn=(message,tone,timeout)=>options.notify?.(message,tone,timeout);
+  async function searchSessions(query:SessionSearchQuery,abort:AbortSignal){
+    const hits=await request<SessionSearchHit[]>('/sessions/search',query,{signal:abort});
+    if(!Array.isArray(hits))throw new Error('会话搜索响应无效');
+    return hits;
+  }
+  const storage=options.storage??Storage;
+  const peerId=options.peerId??'';
+  const machineId=peerId || 'local';
+  const isRemotePeer=!!peerId;
+  const peerRole=():PeerRole=>'owner';
+  let federation:RepoFederationBindings|undefined=options.federation;
+  const mobile=options.mobile??(!isRemotePeer && !!options.readOnly);
+  const optionsLifetime=new AbortController();
+  const agentCatalog=createAgentOptionsCache(request,mobile?undefined:storage,optionsLifetime.signal);
+  let closed=false;
+  const repos=signal<string[]>([]);
+  const expandedRepos=signal<Record<string,boolean>>({});
+  const activeRepo=signal('');
+  const snapshots=signal<Record<string,RepoSnapshot>>({});
+  const requirement=signal('');
+  const messageSearch=signal<string[]>([]);
+  let ownedSnapshotStore:NativeFederationSnapshotStore|null=null;
+  let boundSnapshotStore:NativeFederationSnapshotStore|undefined=options.federation?.snapshotStore;
+  const fullProjectedRoots=new Set<string>();
+  function isSnapshotStoreUsable():boolean{
+    return !closed && !(federation?.isStoreDisposed?.()??false);
+  }
+  function currentSnapshotStore():NativeFederationSnapshotStore{
+    if(boundSnapshotStore)return boundSnapshotStore;
+    if(!ownedSnapshotStore){
+      const Ctor=getNativeFederationSnapshotStore();
+      if(!Ctor)throw new Error('FederationSnapshotStore 原生模块未注册');
+      ownedSnapshotStore=new Ctor();
+    }
+    return ownedSnapshotStore;
+  }
+  function needsFullProjection(root:string):boolean{
+    if(mobile)return true;
+    if(!untracked(()=>federation?.isActiveMachine?.()??true))return false;
+    return root===untracked(activeRepo) || root===untracked(workspacesRepo);
+  }
+  function applyStopFlags(snap:RepoSnapshot){
+    for(const r of snap.requirements){
+      if(r.candidateRun && acceptedStops.has(r.candidateRun))r.stopping=true;
+    }
+  }
+  function bindFederation(next:RepoFederationBindings|undefined){
+    const prevShared=boundSnapshotStore;
+    const nextShared=next?.snapshotStore;
+    let migrated=false;
+    if(nextShared && nextShared!==prevShared){
+      const source=ownedSnapshotStore??prevShared;
+      if(source && isSnapshotStoreUsable() && !(next?.isStoreDisposed?.()??false)){
+        for(const root of untracked(repos)){
+          const full=source.snapshot(machineId,root);
+          if(full && nextShared.ingestResponse(machineId,root,full).kind==='updated'){
+            migrated=true;
+          }
+        }
+      }
+      if(ownedSnapshotStore){
+        ownedSnapshotStore.dispose();
+        ownedSnapshotStore=null;
+      }
+      boundSnapshotStore=nextShared;
+    }
+    federation=next;
+    if(migrated && next?.onSnapshotChange){
+      const onSnapshotChange=next.onSnapshotChange;
+      queueMicrotask(()=>{
+        if(!closed && federation===next && isSnapshotStoreUsable()){
+          onSnapshotChange();
+        }
+      });
+    }
+  }
+
+  const status=signal('');
+  let statusFromDisconnect=false;
+  const setStatus=(v:string)=>{
+    statusFromDisconnect=false;
+    status.set(v);
+  };
+  const deliveryError=signal<DeliveryError|null>(null);
+  const disconnected=signal(false);
+  const networkOffline=computed(()=>options.offline?!!options.offline():(mobile && !!options.readOnly?.()));
+  const projectsReady=linkedSignal<boolean>(()=>{
+    if(!mobile)return true;
+    void networkOffline();
+    return false;
+  });
+  let connectionGen=0;
+  function clearConnectionStatus(){
+    batch(()=>{
+      disconnected.set(false);
+      if(statusFromDisconnect || isDisconnectErrorMessage(status())){
+        statusFromDisconnect=false;
+        status.set('');
+      }
+    });
+  }
+  const sessionHandedOff=computed(()=>{
+    const root=activeRepo(),rid=requirement();
+    if(!root || !rid)return false;
+    const req=snapshots()[root]?.requirements.find(r=>r.id===rid);
+    return isRequirementHandedOff(req);
+  });
+  const readOnly=computed(()=>!!options.readOnly?.() || networkOffline() || sessionHandedOff());
+  const isDisconnected=computed(()=>networkOffline() || disconnected());
+  const isStaleMobileDisconnect=(gen:number,error:unknown,message:string)=>
+    mobile && (gen!==connectionGen || (!options.readOnly?.() && isDisconnectError(error,message)));
+  const currentDraftKey=computed(()=>JSON.stringify([activeRepo(),requirement()]));
+  if(options.readOnly || options.offline){
+    let wasOffline=false;
+    effect(()=>{
+      if(closed)return;
+      const off=networkOffline();
+      if(wasOffline && !off){
+        connectionGen++;
+        const gen=connectionGen;
+        queueMicrotask(()=>{
+          if(!closed && gen===connectionGen && !untracked(networkOffline)){
+            untracked(clearConnectionStatus);
+          }
+        });
+      }
+      wasOffline=off;
+    });
+  }
+  const working=signal<WorkItem[]>([]);
+  const acceptedStops=new Set<string>();
+  const actionBusy=(action:string,root=activeRepo(),id=requirement(),task?:string)=>working().some(item=>sameWork(item,{action,root,id,task}));
+  const currentBusy=computed(()=>readOnly() || working().some(item=>item.root===activeRepo() && item.id===requirement()));
+  const busy=(root?:string,id?:string)=>root===undefined && id===undefined
+    ? currentBusy()
+    : readOnly() || working().some(item=>item.root===(root??activeRepo()) && item.id===(id??requirement()));
+  const pending=signal<Record<string,RepoSnapshot['messages']>>({});
+  const answeredQuestions=signal<Record<string,string>>({});
+  const discussing=computed(()=>!!pending()[currentDraftKey()]);
+  function clearPending(key:string,prune=true){
+    const next={...pending()};
+    delete next[key];
+    pending.set(next);
+    if(prune)pruneDraftPreviews();
+  }
+
+  // Dialogs & overlays
+  const addRepoOpen=signal(false);
+  const addRepoPath=signal('');
+  const addRepoError=signal('');
+  const adding=signal<'pick'|'open'|null>(null);
+  const addRepoLoading=()=>!!adding();
+
+  const workspacesRepo=signal('');
+  const workspacesError=signal('');
+  const inspectorStack=signal<RepoInspectorItem[]>([]);
+  const activeInspector=computed(()=>inspectorStack().at(-1)??null);
+  const previousInspector=computed(()=>inspectorStack().length>1?inspectorStack().at(-2)!:null);
+  const inspectorAnimatedSeq=signal(0);
+  let canDockInspector=()=>!mobile;
+  const diffExpanded=signal(false);
+  const diffFilePickerOpen=signal(false);
+
+  // Composer drafts keyed by repo + requirement
+  const agentDrafts=signal<Record<string,{selection:AgentSelection;expectedAgents?:SessionAgents}>>({});
+  const draftReviewers=signal<Record<string,boolean>>({});
+  const draftReviewerConfigs=signal<Record<string,AgentConfig|null>>({});
+  const draftReadOnly=signal<Record<string,boolean>>({});
+  const reviewerEnabled=()=>selectedRequirement()?.reviewerEnabled??(!requirement() && !!draftReviewers()[activeRepo()]);
+  const setAgents=(selection:AgentSelection)=>{
+    const key=currentDraftKey(),draft=agentDrafts()[key];
+    const expectedAgents=draft?draft.expectedAgents:selectedRequirement()?.agents;
+    agentDrafts.set({...agentDrafts(),[key]:{selection,expectedAgents}});
+  };
+  const editAgentOptions=()=>!requirement() || !!selectedRequirement()?.agents;
+  const drafts=signal<Record<string,string>>({});
+  const draftFiles=signal<Record<string,string[]>>({});
+  const draftCodeRefs=signal<Record<string,CodeReference[]>>({});
+  const highlightedCodeRefId=signal('');
+  let codeRefHighlightTimer:ReturnType<typeof setTimeout>|undefined;
+  function highlightCodeRef(id:string){
+    if(codeRefHighlightTimer!==undefined){
+      clearTimeout(codeRefHighlightTimer);
+      codeRefHighlightTimer=undefined;
+    }
+    highlightedCodeRefId.set(id);
+    if(!id)return;
+    codeRefHighlightTimer=setTimeout(()=>{
+      codeRefHighlightTimer=undefined;
+      if(!closed && highlightedCodeRefId()===id)highlightedCodeRefId.set('');
+    },1200);
+  }
+  type DraftTask={id:string;title:string};
+  const draftTasks=signal<Record<string,DraftTask>>({});
+  type CoordinatorRetry={body:string;id:string;messageCount:number;cursor:ReturnType<typeof snapshotCursor>;rev?:number};
+  type SavedDrafts={
+    text:Record<string,string>;files:Record<string,string[]>;refs:Record<string,CodeReference[]>;
+    tasks:Record<string,DraftTask>;retries:Record<string,CoordinatorRetry>;
+  };
+  const discussionRetries=new Map<string,CoordinatorRetry>();
+  const composerEditing=signal(false);
+  const composerComposing=signal(false);
+  const newRequirementSeq=signal(0);
+  let composerInput:InputRef|undefined;
+  const draftsReady=signal(false);
+  let draftRetryTimer:ReturnType<typeof setTimeout>|undefined;
+  let draftSavePending=false;
+  let draftBackup:string|undefined;
+  let draftSave=Promise.resolve();
+  let draftSaveTimer:ReturnType<typeof setTimeout>|undefined;
+  function writeDraftsNow(){
+    if(draftSaveTimer){clearTimeout(draftSaveTimer);draftSaveTimer=undefined;}
+    draftSavePending=false;
+    const payload:SavedDrafts={text:{},files:{},refs:{},tasks:draftTasks(),retries:{}};
+    for(const [k,v] of Object.entries(drafts()))if(v)payload.text[k]=v;
+    for(const [k,v] of Object.entries(draftFiles()))if(v.length)payload.files[k]=v;
+    for(const [k,v] of Object.entries(draftCodeRefs()))if(v.length)payload.refs[k]=v;
+    for(const [key,retry] of discussionRetries){
+      if(payload.text[key] || payload.files[key] || payload.refs[key])payload.retries[key]=retry;
+    }
+    const hasAny=Object.keys(payload.text).length || Object.keys(payload.files).length || Object.keys(payload.refs).length || Object.keys(payload.tasks).length;
+    draftSave=draftSave.then(async()=>{
+      if(draftBackup!==undefined){
+        await storage.setItem('repo-drafts-backup-'+newId(),draftBackup);
+        draftBackup=undefined;
+      }
+      if(hasAny)await storage.setItem('repo-drafts',JSON.stringify(payload));
+      else await storage.removeItem('repo-drafts');
+    }).catch(()=>{
+      if(!closed)notify('草稿保存失败，请勿关闭工作区','warning');
+    });
+  }
+  function persistDrafts(immediate=false){
+    if(!untracked(draftsReady)){draftSavePending=true;return;}
+    if(immediate){writeDraftsNow();return;}
+    if(draftSaveTimer)clearTimeout(draftSaveTimer);
+    draftSaveTimer=setTimeout(writeDraftsNow,250);
+  }
+  function parseDrafts(raw:string):Partial<SavedDrafts>{
+    const parsed=JSON.parse(raw) as Partial<SavedDrafts>;
+    if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))throw Error('草稿格式有误');
+    for(const group of [parsed.text,parsed.files,parsed.refs,parsed.tasks,parsed.retries]){
+      if(group===undefined)continue;
+      if(!group || typeof group!=='object' || Array.isArray(group))throw Error('草稿格式有误');
+      for(const key of Object.keys(group)){
+        const pair=JSON.parse(key);
+        if(!Array.isArray(pair) || pair.length!==2 || !pair.every(v=>typeof v==='string'))throw Error('草稿标识有误');
+      }
+    }
+    if(Object.values(parsed.text??{}).some(v=>typeof v!=='string')
+      || Object.values(parsed.files??{}).some(v=>!Array.isArray(v) || v.some(path=>typeof path!=='string'))
+      || Object.values(parsed.refs??{}).some(v=>!Array.isArray(v) || v.some(ref=>
+        !ref || [ref.id,ref.path,ref.label,ref.text].some(value=>typeof value!=='string')))
+      || Object.values(parsed.tasks??{}).some(v=>!v || typeof v.id!=='string' || typeof v.title!=='string')
+      || Object.values(parsed.retries??{}).some(v=>!v || typeof v.id!=='string'))throw Error('草稿内容有误');
+    return parsed;
+  }
+  async function restoreDrafts(delay=250){
+    let raw:string|null;
+    try{
+      raw=await storage.getItem('repo-drafts');
+    }catch{
+      if(closed)return;
+      draftRetryTimer=setTimeout(()=>void restoreDrafts(Math.min(delay*2,30000)),delay);
+      if(delay===250)notify('草稿读取失败，正在重试，暂未保存新编辑','warning');
+      return;
+    }
+    if(closed)return;
+    let parsed:Partial<SavedDrafts>={};
+    if(raw!==null){
+      try{
+        parsed=parseDrafts(raw);
+        if(draftSavePending)draftBackup=raw;
+      }catch{
+        draftBackup=raw;
+        notify('草稿数据损坏，保存新草稿前将备份原数据','warning');
+      }
+    }
+    batch(()=>{
+      for(const [key,retry] of Object.entries(parsed.retries??{})){
+        if(!(key in drafts()) && !(key in draftFiles()) && !(key in draftCodeRefs()))discussionRetries.set(key,retry);
+      }
+      if(parsed.text)drafts.set({...parsed.text,...drafts()});
+      if(parsed.files)draftFiles.set({...parsed.files,...draftFiles()});
+      if(parsed.refs)draftCodeRefs.set({...parsed.refs,...draftCodeRefs()});
+      if(parsed.tasks)draftTasks.set({...parsed.tasks,...draftTasks()});
+      draftsReady.set(true);
+    });
+    if(mobile && projectsReady())pruneDrafts(repos());
+    if(draftSavePending)writeDraftsNow();
+  }
+  const pickers=signal<Record<string,{controller:AbortController;status:string}>>({});
+  const picking=computed(()=>!!pickers()[currentDraftKey()]);
+  const pickStatus=computed(()=>pickers()[currentDraftKey()]?.status??'');
+  const composerErrors=signal<Record<string,string>>({});
+  const composerError=()=>composerErrors()[draftKey()]??'';
+  function setComposerError(message:string,key=draftKey()){
+    if((composerErrors()[key]??'')===message)return;
+    const next={...composerErrors()};
+    if(message)next[key]=message;else delete next[key];
+    composerErrors.set(next);
+  }
+  const previewReads=signal<string[]>([]);
+  const previewSeq=new Map<string,number>();
+  const pickedOriginals=new Set<string>();
+  function releaseDraftPreview(uri:string){
+    pickedOriginals.delete(uri);
+    releasePreviewUrl(uri);
+  }
+  const messagePreviews=signal<Record<string,string>>({});
+  const messagePreviewReads=signal<string[]>([]);
+  const messagePreviewSeq=new Map<string,number>();
+  const messagePathsByRoot=new Map<string,Map<string,number>>();
+  const messagePathRootCounts=new Map<string,number>();
+  let skillsLoadedAt=0;
+  let skillsLoadedRoot='';
+  const skillsTrigger=signal<{root:string;refresh:boolean}|false>(false);
+  const skillsRes=resource(
+    skillsTrigger,
+    async({root,refresh},{signal:abort})=>{
+      const reqSignal=AbortSignal.any([abort,optionsLifetime.signal]);
+      reqSignal.throwIfAborted();
+      const body:{root?:string;refresh?:boolean}={};
+      if(root)body.root=root;
+      if(refresh)body.refresh=true;
+      const list=await request<ChatSkill[]>('/skills',body,{signal:reqSignal});
+      reqSignal.throwIfAborted();
+      skillsLoadedAt=Date.now();
+      skillsLoadedRoot=root;
+      return list;
+    }
+  );
+  function loadSkills(refresh=false){
+    if(closed)return;
+    const root=activeRepo();
+    if(skillsRes.loading() && skillsTrigger() && (skillsTrigger() as {root:string}).root===root)return;
+    skillsTrigger.set({root,refresh});
+  }
+  const skills=()=>skillsRes()??null;
+  const skillsLoading=()=>skillsRes.loading();
+  const skillsError=()=>skillsRes.error() && !skills()?formatAccessError(skillsRes.error()):'';
+  const skillsStale=(ttlMs:number)=>!skills() || skillsLoadedRoot!==activeRepo() || Date.now()-skillsLoadedAt>=ttlMs;
+
+  const refreshing=new Map<string,Promise<void>>();
+  const restoredDrafts=restoreDrafts();
+  const inFlightWrites=new Map<string,number>();
+  const skippedInFlightPush=new Set<string>();
+  const suppressNextPush=new Map<string,{seq:number;at:number}>();
+  const pushTimers=new Map<string,ReturnType<typeof setTimeout>>();
+  function clearPushTimer(topic:string):boolean{
+    const timer=pushTimers.get(topic);
+    if(timer===undefined)return false;
+    clearTimeout(timer);
+    pushTimers.delete(topic);
+    return true;
+  }
+  function schedulePushRefresh(topic:string){
+    if(closed || !repos().includes(topic) || pushTimers.has(topic))return;
+    const timer=setTimeout(()=>{
+      if(pushTimers.get(topic)!==timer)return;
+      pushTimers.delete(topic);
+      if(closed)return;
+      if((inFlightWrites.get(topic)??0)>0){
+        skippedInFlightPush.add(topic);
+        return;
+      }
+      void refresh(topic);
+    },pushRefreshDelayMs);
+    pushTimers.set(topic,timer);
+  }
+  function snapshotCursor(snap:RepoSnapshot|undefined,root?:string){
+    const targetRoot=root || snap?.project?.root || '';
+    if(targetRoot && isSnapshotStoreUsable()){
+      const cur=currentSnapshotStore().cursor(machineId,targetRoot);
+      if(cur){
+        return {
+          sinceSeq:cur.seq,
+          afterTimeline:cur.afterTimeline,
+          ...(cur.afterMessage!==null && cur.afterMessage!==undefined?{afterMessage:cur.afterMessage}:{}),
+          ...(!mobile?{messageUpdates:true}:{}),
+          ...(cur.stateHash?{stateHash:cur.stateHash}:{}),
+          compact:mobile,
+          includeTimeline:false
+        };
+      }
+    }
+    if(!snap)return {compact:mobile,includeTimeline:false};
+    const afterTimeline=snap.timeline.reduce((max,item)=>item.id>max?item.id:max,0);
+    const afterMessage=messageCursor(snap.messages);
+    return {
+      sinceSeq:snap.seq,
+      afterTimeline,
+      ...(afterMessage!==null?{afterMessage}:{}),
+      ...(!mobile?{messageUpdates:true}:{}),
+      ...(snap.stateHash?{stateHash:snap.stateHash}:{}),
+      compact:mobile,
+      includeTimeline:false
+    };
+  }
+  function ingestRepoSnapshot(
+    root:string,
+    response:RepoSnapshotResponse,
+    base?:RepoSnapshot,
+    forceFull=false
+  ):RepoSnapshot|undefined{
+    if(!isSnapshotStoreUsable())return undefined;
+    const store=currentSnapshotStore();
+    const prev=snapshots()[root]??base;
+    const prevFull=fullProjectedRoots.has(root);
+    const projectFull=forceFull || needsFullProjection(root);
+    if(typeof response.seq==='number' && (prev?.seq??-1)>response.seq){
+      if(!projectFull || prevFull)return prev;
+      const full=store.snapshot(machineId,root) as RepoSnapshot|null;
+      if(!full)return prev;
+      const cur=store.cursor(machineId,root);
+      recordMessageCursor(full.messages,cur?.afterMessage??null);
+      fullProjectedRoots.add(root);
+      return full;
+    }
+    const ingest=store.ingestResponse(machineId,root,response);
+    if(ingest.kind==='updated'){
+      federation?.onSnapshotChange?.();
+    }
+    if(ingest.kind==='ignored')return undefined;
+    if(!projectFull){
+      if(ingest.kind==='unchanged' && prev)return prev;
+      const light=store.lightweightSnapshot(machineId,root) as RepoSnapshot|null;
+      fullProjectedRoots.delete(root);
+      return light??undefined;
+    }
+    const next=applyIngestedSnapshotDelta(
+      prev,
+      prevFull,
+      response,
+      ingest,
+      ()=>store.snapshot(machineId,root) as RepoSnapshot|null
+    );
+    if(next)fullProjectedRoots.add(root);
+    return next;
+  }
+  const retries=new Map<string,CoordinatorRetry>();
+  let navigation=0;
+  let saving=Promise.resolve();
+
+  async function requestCoordinatorSnapshot<R extends RepoSnapshotResponse>(
+    root:string,
+    body:object,
+    base?:RepoSnapshot,
+    route='/coordinator'
+  ):Promise<{response:R;snapshot:RepoSnapshot}>{
+    const beforeSeq=snapshots()[root]?.seq??-1;
+    inFlightWrites.set(root,(inFlightWrites.get(root)??0)+1);
+    skippedInFlightPush.delete(root);
+    const hadPendingPush=clearPushTimer(root);
+    let ok=false;
+    try{
+      const response=await request<R>(route,body);
+      const merged=ingestRepoSnapshot(root,response,snapshots()[root]??base,true);
+      if(!merged)throw new Error('仓库状态不完整，请刷新重试');
+      ok=true;
+      const missedPush=skippedInFlightPush.delete(root);
+      if(merged.messages.some(awaitingTaskDelivery)){
+        suppressNextPush.delete(root);
+        if(missedPush)void refresh(root);
+      }else if(!missedPush && merged.seq>=beforeSeq){
+        suppressNextPush.set(root,{seq:merged.seq,at:Date.now()});
+      }
+      return {response,snapshot:merged};
+    }finally{
+      const remaining=(inFlightWrites.get(root)??1)-1;
+      if(remaining<=0)inFlightWrites.delete(root);else inFlightWrites.set(root,remaining);
+      if(!ok && (skippedInFlightPush.delete(root) || hadPendingPush))void refresh(root);
+    }
+  }
+
+  let savedLastRepo:string|null|undefined;
+  const pickPrimaryRepo=(list:string[],last:string|null)=>last && list.includes(last)?last:list[0];
+
+  async function persistLastRepo(current:string){
+    savedLastRepo=current||null;
+    saving=saving.then(async()=>{
+      if(current)await storage.setItem('lastRepository',current);
+      else await storage.removeItem('lastRepository');
+    }).catch(()=>{});
+    await saving;
+  }
+
+  async function runAction(item:WorkItem,fn:()=>Promise<void>,onError=(message:string)=>setStatus(message)){
+    const control=isControlAction(item.action);
+    if(options.readOnly?.() || working().some(w=>sameWork(w,item)) || (!control && busy(item.root,item.id)))return false;
+    working.set([...working(),item]);
+    try{
+      await fn();
+      return true;
+    }catch(e){
+      onError(formatAccessError(e));
+      return false;
+    }finally{
+      working.set(working().filter(w=>w!==item));
+    }
+  }
+
+  function storeSnapshot(root:string,next:RepoSnapshot,syncNative=false){
+    if(closed || ((mobile || isRemotePeer) && !repos().includes(root)))return;
+    const prev=snapshots()[root];
+    if(prev===next)return;
+    if((prev?.seq??-1)>next.seq)return;
+    if(syncNative && fullProjectedRoots.has(root) && isSnapshotStoreUsable()){
+      if(currentSnapshotStore().ingestResponse(machineId,root,next).kind==='updated'){
+        federation?.onSnapshotChange?.();
+      }
+    }
+    applyStopFlags(next);
+    let remainingAnswers:Record<string,string>|undefined;
+    for(const r of prev?.requirements??[]){
+      if(r.candidateRun && !next.requirements.some(row=>row.candidateRun===r.candidateRun))acceptedStops.delete(r.candidateRun);
+      if(!r.question || prev?.requirements===next.requirements)continue;
+      const key=JSON.stringify([root,r.id]);
+      if(answeredQuestions()[key] && !next.requirements.some(row=>row.id===r.id && row.question)){
+        remainingAnswers??={...answeredQuestions()};
+        delete remainingAnswers[key];
+      }
+    }
+    const closeHiddenInspector=root===activeRepo() && !!requirement()
+      && !!next.requirements.find(r=>r.id===requirement())?.readOnly
+      && !!activeInspector() && activeInspector()?.kind!=='source';
+    batch(()=>{
+      snapshots.set({...snapshots(),[root]:next});
+      if(closeHiddenInspector)closeInspector();
+      if(remainingAnswers)answeredQuestions.set(remainingAnswers);
+      if(mobile && prev?.messages!==next.messages)updateMessagePreviewPaths(root,prev?.messages,next.messages);
+    });
+  }
+
+  function patchStoredSnapshot(root:string,patch:(snap:RepoSnapshot)=>RepoSnapshot){
+    if(closed || ((mobile || isRemotePeer) && !repos().includes(root)))return;
+    const cur=snapshots()[root];
+    if(!cur)return;
+    if(fullProjectedRoots.has(root)){
+      storeSnapshot(root,patch(cur),true);
+      return;
+    }
+    if(isSnapshotStoreUsable()){
+      const store=currentSnapshotStore();
+      const full=store.snapshot(machineId,root) as RepoSnapshot|null;
+      if(full && full.seq>=cur.seq){
+        const patchedFull=patch(full);
+        if(store.ingestResponse(machineId,root,patchedFull).kind==='updated'){
+          federation?.onSnapshotChange?.();
+        }
+        const light=store.lightweightSnapshot(machineId,root) as RepoSnapshot|null;
+        storeSnapshot(root,light??patch(cur));
+        return;
+      }
+    }
+    storeSnapshot(root,patch(cur));
+  }
+
+  const repoReads=new Map<string,{gen:number;read:Promise<RepoSnapshot>}>();
+  let mobileSynced=new Set<string>();
+  const loadingRoots=signal<string[]>([]);
+  function loadRepoMeta(dir:string,listedOnly=true){
+    if(!listedOnly)return readRepoMeta(dir,false);
+    const pending=repoReads.get(dir);
+    if(pending && (!mobile || pending.gen===connectionGen))return pending.read;
+    const read:Promise<RepoSnapshot>=readRepoMeta(dir,true).finally(()=>{
+      if(repoReads.get(dir)?.read!==read)return;
+      repoReads.delete(dir);
+      loadingRoots.set([...repoReads.keys()]);
+    });
+    repoReads.set(dir,{gen:connectionGen,read});
+    loadingRoots.set([...repoReads.keys()]);
+    return read;
+  }
+  async function readRepoMeta(dir:string,listedOnly:boolean){
+    const gen=connectionGen;
+    const synced=mobile && !networkOffline()?mobileSynced:null;
+    const prev=snapshots()[dir];
+    const response=await request<RepoSnapshotResponse>('/open',{path:dir,listedOnly,...snapshotCursor(prev,dir)});
+    const responseRoot=!('unchanged' in response && response.unchanged)
+      ? (response as Partial<RepoSnapshot>).project?.root
+      : undefined;
+    const targetRoot=responseRoot || prev?.project?.root || dir;
+    if(closed || (listedOnly && !repos().includes(targetRoot))){
+      const fallback=applyRepoSnapshotResponse(snapshots()[dir]??prev,response);
+      if(!fallback)throw new Error('仓库状态不完整，请刷新重试');
+      return fallback;
+    }
+    const existingTarget=snapshots()[targetRoot];
+    if(mobile && gen!==connectionGen && existingTarget)return existingTarget;
+    const next=ingestRepoSnapshot(targetRoot,response,existingTarget??prev,!listedOnly);
+    if(!next)throw new Error('仓库状态不完整，请刷新重试');
+    const root=next.project.root;
+    if(closed || (listedOnly && !repos().includes(root)))return next;
+    if(mobile && gen!==connectionGen && snapshots()[root])return snapshots()[root];
+    synced?.add(root);
+    batch(()=>{
+      storeSnapshot(root,next);
+      if(!networkOffline())clearConnectionStatus();
+    });
+    return snapshots()[root]??next;
+  }
+
+  function refreshWorkspace(){
+    const root=activeRepo();
+    return runAction({action:'refresh-workspace',root,id:requirement()},async()=>{
+      await loadRepoMeta(root);
+    });
+  }
+
+  async function openRepo(dir:string){
+    const trimmed=dir.trim();
+    if(!trimmed)throw new Error('请输入仓库绝对路径');
+    await restoreRepos;
+    const visit=++navigation;
+    const next=await loadRepoMeta(trimmed,false);
+    if(closed || navigation!==visit)return;
+    const root=next.project.root;
+    const list=await request<string[]>('/projects',{});
+    if(closed || navigation!==visit || !list.includes(root))return;
+    const targetReq=next.requirements.at(-1)?.id || '';
+    batch(()=>{
+      repos.set(list);
+      expandedRepos.set({...expandedRepos(),[root]:true});
+      activeRepo.set(root);
+      requirement.set(targetReq);
+      if(!targetReq)newRequirementSeq.update(n=>n+1);
+      diffExpanded.set(false);
+      diffFilePickerOpen.set(false);
+      inspectorStack.set([]);
+      setStatus('');
+      deliveryError.set(null);
+      addRepoOpen.set(false);
+      addRepoError.set('');
+      options.onActivate?.();
+    });
+    await persistLastRepo(root);
+  }
+
+  async function submitAddRepo(){
+    if(adding())return false;
+    const pathValue=addRepoPath().trim();
+    if(!pathValue){addRepoError.set('请输入仓库绝对路径或选择目录');return false;}
+    adding.set('open');
+    addRepoError.set('');
+    try{
+      await openRepo(pathValue);
+      addRepoPath.set('');
+      return true;
+    }catch(e){
+      addRepoError.set(formatAccessError(e));
+      return false;
+    }finally{
+      adding.set(null);
+    }
+  }
+
+  async function pickAndOpenRepo(){
+    if(mobile || isRemotePeer || adding())return;
+    adding.set('pick');
+    addRepoError.set('');
+    try{
+      const result=await request<{path:string}>('/pick',{});
+      if(result.path){
+        adding.set('open');
+        addRepoPath.set(result.path);
+        await openRepo(result.path);
+        addRepoPath.set('');
+      }
+    }catch(e){
+      addRepoError.set(formatAccessError(e));
+    }finally{
+      adding.set(null);
+    }
+  }
+
+  function openAddRepoDialog(){
+    batch(()=>{
+      addRepoError.set('');
+      addRepoOpen.set(true);
+    });
+  }
+
+  function pruneDrafts(roots:string[]){
+    if(options.readOnly?.())return;
+    const keys=Object.keys({...drafts(),...draftFiles(),...draftCodeRefs(),...draftTasks()});
+    if(!keys.length)return;
+    const listed=new Set(roots);
+    const obsolete=keys.filter(key=>!listed.has(JSON.parse(key)[0]));
+    if(!obsolete.length)return;
+    const text={...drafts()},files={...draftFiles()},refs={...draftCodeRefs()},tasks={...draftTasks()};
+    for(const key of obsolete){delete text[key];delete files[key];delete refs[key];delete tasks[key];discussionRetries.delete(key);}
+    batch(()=>{drafts.set(text);draftFiles.set(files);draftCodeRefs.set(refs);draftTasks.set(tasks);pruneDraftPreviews();});
+    persistDrafts(true);
+  }
+  function updateRepoList(nextList:string[],initializePrimary=false){
+    const prevRepos=repos();
+    const prevSnapshots=snapshots();
+    const prevExpanded=expandedRepos();
+    const reposChanged=prevRepos.length!==nextList.length || prevRepos.some((root,i)=>root!==nextList[i]);
+    if(mobile && reposChanged)pruneDrafts(nextList);
+    let nextSnapshots:Record<string,RepoSnapshot>|undefined;
+    let nextExpanded:Record<string,boolean>|undefined;
+    const removedRoots=reposChanged?prevRepos.filter(root=>!nextList.includes(root)):[];
+    for(const root of removedRoots){
+      if(root in prevSnapshots){
+        nextSnapshots??={...prevSnapshots};
+        delete nextSnapshots[root];
+      }
+      if(root in prevExpanded){
+        nextExpanded??={...prevExpanded};
+        delete nextExpanded[root];
+      }
+      fullProjectedRoots.delete(root);
+      if(isSnapshotStoreUsable())currentSnapshotStore().removeRepo(machineId,root);
+      clearPushTimer(root);
+      dirty.delete(root);
+      suppressNextPush.delete(root);
+      skippedInFlightPush.delete(root);
+    }
+    if(removedRoots.length && isSnapshotStoreUsable()){
+      federation?.onSnapshotChange?.();
+    }
+    const currentSnapshots=nextSnapshots??prevSnapshots;
+    const currentExpanded=nextExpanded??prevExpanded;
+    const wasActive=!!activeRepo() && !nextList.includes(activeRepo());
+    if(wasActive)navigation++;
+    const hasExpanded=Object.entries(currentExpanded).some(([root,open])=>open && nextList.includes(root));
+    const initPrimary=initializePrimary && !wasActive && !activeRepo() && !hasExpanded && nextList.length>0
+      ? pickPrimaryRepo(nextList,savedLastRepo??null)
+      : '';
+    if(initPrimary && !currentExpanded[initPrimary]){
+      nextExpanded??={...prevExpanded};
+      nextExpanded[initPrimary]=true;
+    }
+    const fallback=wasActive?(nextList[0]||''):activeRepo();
+    if(wasActive && fallback && !currentExpanded[fallback]){
+      nextExpanded??={...prevExpanded};
+      nextExpanded[fallback]=true;
+    }
+    const clearWorkspaces=!!workspacesRepo() && !nextList.includes(workspacesRepo());
+    if(reposChanged || nextSnapshots || nextExpanded || clearWorkspaces || wasActive || initPrimary){
+      batch(()=>{
+        if(reposChanged)repos.set(nextList);
+        if(nextSnapshots)snapshots.set(nextSnapshots);
+        if(nextExpanded)expandedRepos.set(nextExpanded);
+        if(removedRoots.length){
+          if(mobile){
+            for(const root of removedRoots)updateMessagePreviewPaths(root);
+          }else pruneMessagePreviews();
+        }
+        if(clearWorkspaces)workspacesRepo.set('');
+        if(wasActive){
+          activeRepo.set(fallback);
+          const fallbackSnap=fallback?currentSnapshots[fallback]:undefined;
+          requirement.set(fallbackSnap?.requirements.at(-1)?.id || '');
+          diffExpanded.set(false);
+          diffFilePickerOpen.set(false);
+          inspectorStack.set([]);
+        }else if(initPrimary){
+          activeRepo.set(initPrimary);
+        }
+      });
+    }
+    if(wasActive){
+      if(fallback && !currentSnapshots[fallback])void loadRepoMeta(fallback).catch(()=>{});
+      void persistLastRepo(fallback);
+    }
+  }
+
+  async function removeRepo(root:string){
+    await runAction({action:'remove-repo',root,id:''},async()=>{
+      if(options.confirm){
+        const answer=await options.confirm({
+          title:'从列表移除仓库？',
+          description:root+'\n保留文件和会话。将关闭该仓库的终端，并停止对该仓库的远程访问。',
+          actions:[{id:'cancel',label:'取消',role:'cancel'},{id:'ok',label:'移除',role:'destructive'}]
+        });
+        if(closed || answer.action!=='ok' || readOnly())return;
+      }
+      const list=await request<string[]>('/projects/remove',{root});
+      if(!closed)updateRepoList(list);
+    });
+  }
+
+  function toggleRepoExpanded(root:string){
+    const nextOpen=!expandedRepos()[root];
+    expandedRepos.set({...expandedRepos(),[root]:nextOpen});
+    if(nextOpen && !snapshots()[root]){
+      void loadRepoMeta(root).catch(e=>setStatus(formatAccessError(e)));
+    }
+  }
+
+  async function selectRequirement(root:string,rid:string,tokens?:string[]){
+    if(mobile || isRemotePeer){
+      await restoreRepos;
+      if(!repos().includes(root)){setStatus('当前 PC 找不到仓库，可能已移除');return;}
+    }
+    const cached=mobile && networkOffline() && snapshots()[root];
+    const needsLoad=!cached && (repoReads.has(root) || !snapshots()[root] || activeRepo()!==root);
+    return activateRequirement(root,rid,needsLoad,tokens);
+  }
+
+  async function activateRequirement(root:string,rid:string,needsLoad:boolean,tokens:string[]=[]){
+    const visit=++navigation;
+    batch(()=>{
+      activeRepo.set(root);
+      expandedRepos.set({...expandedRepos(),[root]:true});
+      requirement.set(rid);
+      messageSearch.set(tokens);
+      if(!rid)newRequirementSeq.update(n=>n+1);
+      diffExpanded.set(false);
+      diffFilePickerOpen.set(false);
+      inspectorStack.set([]);
+      setStatus('');
+      deliveryError.set(null);
+      options.onActivate?.();
+    });
+    if(needsLoad){
+      try{await loadRepoMeta(root);}
+      catch(e){if(visit===navigation)setStatus(formatAccessError(e));return;}
+    }
+    if(closed || visit!==navigation || activeRepo()!==root || requirement()!==rid)return;
+    void persistLastRepo(root);
+  }
+
+  async function openNotification(root:string,rid:string,current:()=>boolean){
+    await restoreRepos;
+    if(closed || !current())return;
+    const offline=mobile && networkOffline();
+    const sync=mobile && !offline && refreshing.get('*');
+    const preview=sync && snapshots()[root]?.requirements.some(item=>item.id===rid)
+      ?activateRequirement(root,rid,false):undefined;
+    const visit=navigation;
+    if(sync)await Promise.all([sync,preview]);
+    else if(!offline){
+      const list=await request<string[]>('/projects',{});
+      if(closed || !current())return;
+      updateRepoList(list);
+    }
+    if(closed || !current())return;
+    if(!repos().includes(root))throw Error('当前 PC 找不到仓库，可能已移除');
+    const cached=offline || (sync && mobileSynced.has(root));
+    const next=(cached && snapshots()[root]) || await loadRepoMeta(root);
+    if(closed || !current())return;
+    if(mobile && !repos().includes(root))throw Error('当前 PC 找不到仓库，可能已移除');
+    if(!next.requirements.some(item=>item.id===rid)){
+      if(preview && visit===navigation && activeRepo()===root && requirement()===rid){
+        navigation++;
+        batch(()=>{
+          requirement.set('');
+          closeInspector();
+          deliveryError.set(null);
+        });
+      }
+      throw Error('会话不存在或已删除');
+    }
+    if(preview)return;
+    if(mobile)await activateRequirement(root,rid,false);
+    else await selectRequirement(root,rid);
+  }
+
+  async function startNewRequirement(root:string,initialDraft?:string){
+    await selectRequirement(root,'');
+    if(initialDraft && !closed && activeRepo()===root && requirement()===''){
+      void fillDraft(initialDraft);
+    }
+  }
+
+  function openWorkspaces(root:string){
+    workspacesError.set('');
+    workspacesRepo.set(root);
+    if(!snapshots()[root]){
+      void loadRepoMeta(root).catch(e=>{if(workspacesRepo()===root)workspacesError.set(formatAccessError(e));});
+    }
+  }
+
+  function closeWorkspaces(){
+    workspacesError.set('');
+    workspacesRepo.set('');
+  }
+
+  function openInspector(item:RepoInspectorItem,options?:{push?:boolean;replace?:boolean}){
+    if(sessionReadOnly() && item.kind!=='source')return;
+    batch(()=>{
+      diffFilePickerOpen.set(false);
+      inspectorAnimatedSeq.update(n=>n+1);
+      inspectorStack.update(stack=>{
+        if(options?.push && stack.length){
+          const top=stack.at(-1)!;
+          if(top.kind===item.kind && top.task===item.task && top.file===item.file)return stack;
+          return [...stack,item];
+        }
+        if(options?.replace && stack.length){
+          return [...stack.slice(0,-1),item];
+        }
+        return [item];
+      });
+      if(item.kind!=='diff')diffExpanded.set(false);
+    });
+    if(item.kind==='diff'){
+      const root=activeRepo();
+      if(root && !(mobile && networkOffline() && snapshots()[root])){
+        const gen=connectionGen;
+        void loadRepoMeta(root).catch(e=>{
+          if(closed || activeRepo()!==root)return;
+          const message=formatAccessError(e);
+          if(isStaleMobileDisconnect(gen,e,message))return;
+          if((mobile || isRemotePeer) && (networkOffline() || isDisconnectError(e,message))){
+            disconnected.set(true);
+            return;
+          }
+          setStatus(message);
+        });
+      }
+    }
+  }
+
+  function closeInspector(){
+    batch(()=>{
+      diffFilePickerOpen.set(false);
+      diffExpanded.set(false);
+      inspectorAnimatedSeq.update(n=>n+1);
+      inspectorStack.set([]);
+    });
+  }
+
+  function closeNonSourceInspector(){
+    const current=activeInspector();
+    if(current && current.kind!=='source')closeInspector();
+  }
+
+  function openWideDiff(file?:string,task?:string){
+    if(sessionReadOnly())return;
+    diffExpanded.set(true);
+    openInspector({kind:'diff',file,task});
+  }
+
+  function closeWideDiff(){
+    batch(()=>{
+      diffFilePickerOpen.set(false);
+      diffExpanded.set(false);
+    });
+  }
+
+  function stepBackInspector():boolean{
+    if(diffFilePickerOpen()){
+      diffFilePickerOpen.set(false);
+      return true;
+    }
+    const stack=inspectorStack();
+    const item=stack.at(-1);
+    if(!item)return false;
+    if(canDockInspector() && diffExpanded() && item.kind==='diff'){
+      closeWideDiff();
+      return true;
+    }
+    if(stack.length>1){
+      const next=stack.slice(0,-1);
+      const top=next.at(-1)!;
+      batch(()=>{
+        diffFilePickerOpen.set(false);
+        inspectorAnimatedSeq.update(n=>n+1);
+        inspectorStack.set(next);
+        if(top.kind!=='diff')diffExpanded.set(false);
+      });
+      return true;
+    }
+    closeInspector();
+    return true;
+  }
+
+  function toggleTasksInspector(){
+    if(sessionReadOnly())return;
+    if(activeInspector())closeInspector();
+    else openInspector({kind:'tasks'});
+  }
+
+  function toggleSourceInspector(file?:string){
+    if(file){
+      openInspector({kind:'source',file});
+      return;
+    }
+    if(activeInspector()?.kind==='source')closeInspector();
+    else openInspector({kind:'source'});
+  }
+
+  const dirty=new Set<string>();
+  const yieldTimers=new Set<ReturnType<typeof setTimeout>>();
+  function yieldMacrotask():Promise<void>{
+    return new Promise(resolve=>{
+      const timer=setTimeout(()=>{
+        yieldTimers.delete(timer);
+        resolve();
+      },0);
+      yieldTimers.add(timer);
+    });
+  }
+  async function refreshMobileRoot(root:string,gen:number,synced:Set<string>){
+    if(synced.has(root))return;
+    const pending=repoReads.get(root);
+    if(pending?.gen===gen)await pending.read.catch(()=>{});
+    const running=refreshing.get(root);
+    if(running)await running;
+    if(!closed && synced===mobileSynced && gen===connectionGen && !networkOffline() && !synced.has(root)){
+      await refresh(root);
+    }
+  }
+  async function refreshMobileSecondary(roots:string[],gen:number,synced:Set<string>){
+    for(const root of roots){
+      await yieldMacrotask();
+      if(closed || synced!==mobileSynced || gen!==connectionGen || networkOffline())return;
+      if(!repos().includes(root) || !expandedRepos()[root])continue;
+      await refreshMobileRoot(root,gen,synced);
+    }
+  }
+  let restoreSettled=false;
+  let restoreProjectsGen:number|null=null;
+  function refresh(topic='*'):Promise<void>{
+    clearPushTimer(topic);
+    if(closed || (topic!=='*' && !repos().includes(topic)))return Promise.resolve();
+    dirty.add(topic);
+    const activeRun=refreshing.get(topic);
+    if(activeRun)return activeRun;
+    let settled=false;
+    const run=(async()=>{
+      let gen=connectionGen;
+      try{
+        while(!closed && dirty.delete(topic)){
+          clearPushTimer(topic);
+          if(topic==='*'){
+            // Include reads started by navigation or a push while /projects is pending.
+            if(mobile)mobileSynced=new Set();
+            const synced=mobileSynced;
+            const waitedForRestore=!restoreSettled;
+            await restoreRepos;
+            if(closed)return;
+            gen=connectionGen;
+            let list:string[];
+            if(mobile && waitedForRestore && restoreProjectsGen===gen && !networkOffline()){
+              restoreProjectsGen=null;
+              list=repos();
+            }else{
+              if(mobile)dirty.delete('*');
+              list=await request<string[]>('/projects',{});
+              if(closed)return;
+              if(mobile && gen!==connectionGen)continue;
+              updateRepoList(list,true);
+            }
+            if(!networkOffline())clearConnectionStatus();
+            if(mobile){
+              const active=activeRepo();
+              if(active)await refreshMobileRoot(active,gen,synced);
+              if(!closed && gen===connectionGen && !networkOffline() && !dirty.has('*')){
+                projectsReady.set(true);
+                const secondary=repos().filter(root=>root!==active && expandedRepos()[root] && !synced.has(root));
+                if(secondary.length)void refreshMobileSecondary(secondary,gen,synced);
+              }
+            }else{
+              for(const root of list)void refresh(root);
+            }
+          }else{
+            gen=connectionGen;
+            const prev=snapshots()[topic];
+            if(prev){
+              const synced=mobile && !networkOffline()?mobileSynced:null;
+              const response=await request<RepoSnapshotResponse>('/snapshot',{root:topic,...snapshotCursor(prev,topic)});
+              if(!closed && repos().includes(topic) && (!mobile || gen===connectionGen)){
+                const next=ingestRepoSnapshot(topic,response,snapshots()[topic]??prev);
+                if(next)synced?.add(topic);
+                batch(()=>{
+                  if(next)storeSnapshot(topic,next);
+                  if(topic===activeRepo() && !networkOffline())clearConnectionStatus();
+                });
+              }
+            }else{
+              const next=await loadRepoMeta(topic);
+              if(!closed && repos().includes(topic) && (!mobile || gen===connectionGen)){
+                batch(()=>{
+                  storeSnapshot(topic,next);
+                  if(topic===activeRepo() && !networkOffline())clearConnectionStatus();
+                });
+              }
+            }
+          }
+        }
+      }catch(e){
+        if(!closed && (topic==='*' || topic===activeRepo())){
+          const message=formatAccessError(e);
+          if(isStaleMobileDisconnect(gen,e,message))return;
+          batch(()=>{
+            disconnected.set(true);
+            if(!mobile || (!networkOffline() && !isDisconnectError(e,message))){
+              statusFromDisconnect=true;
+              status.set(message);
+            }
+          });
+        }
+      }finally{
+        settled=true;
+        refreshing.delete(topic);
+        if(dirty.has(topic) && !closed)void refresh(topic);
+      }
+    })();
+    if(!settled)refreshing.set(topic,run);
+    return run;
+  }
+  let restoreGen=connectionGen;
+  // Restore saved repositories on boot and enter the primary available repository automatically
+  const restoreRepos=Promise.all([
+    mobile || isRemotePeer?null:storage.getItem('repositories'),
+    storage.getItem('lastRepository').catch(()=>null).then(last=>{
+      if(savedLastRepo===undefined)savedLastRepo=last;
+      return last;
+    })
+  ]).then(async([rawList,last])=>{
+    const projectsGen=connectionGen;
+    const projectsOnline=!networkOffline();
+    restoreGen=projectsGen;
+    const previous:unknown=rawList?JSON.parse(rawList):[];
+    if(!Array.isArray(previous))throw new Error('本地仓库列表格式有误，请重新添加仓库');
+    const list=mobile || isRemotePeer?await request<string[]>('/projects',{}):await request<string[]>('/projects/migrate',{repositories:previous.filter(x=>typeof x==='string')});
+    if(rawList!=null)await storage.removeItem('repositories').catch(()=>{});
+    if(closed || navigation)return;
+    if(mobile){await restoredDrafts;if(closed)return;pruneDrafts(list);}
+    if(mobile && projectsOnline && !networkOffline() && projectsGen===connectionGen){
+      restoreProjectsGen=projectsGen;
+      projectsReady.set(true);
+    }
+    if(!list.length)return;
+    const primary=pickPrimaryRepo(list,last);
+    batch(()=>{
+      repos.set(list);
+      activeRepo.set(primary);
+      expandedRepos.set({[primary]:true});
+    });
+    for(const dir of mobile?[primary]:list){
+      void loadRepoMeta(dir).catch(()=>{});
+    }
+  }).catch(e=>{
+    if(closed)return;
+    const message=formatAccessError(e);
+    if(isStaleMobileDisconnect(restoreGen,e,message))return;
+    if((mobile || isRemotePeer) && (networkOffline() || isDisconnectError(e,message))){
+      disconnected.set(true);
+      return;
+    }
+    if(isDisconnectError(e,message)){
+      batch(()=>{
+        disconnected.set(true);
+        statusFromDisconnect=true;
+        status.set(message);
+      });
+      return;
+    }
+    setStatus(message);
+  }).finally(()=>{
+    restoreSettled=true;
+  });
+
+  const unsubscribe=request.subscribe?.(topic=>{
+    if(topic==='*'){
+      void refresh('*');
+      return;
+    }
+    if((inFlightWrites.get(topic)??0)>0){
+      skippedInFlightPush.add(topic);
+      return;
+    }
+    const suppressed=suppressNextPush.get(topic);
+    if(suppressed){
+      suppressNextPush.delete(topic);
+      if(snapshots()[topic]?.seq===suppressed.seq && Date.now()-suppressed.at<1000)return;
+    }
+    schedulePushRefresh(topic);
+  });
+  let projectionSeq=0;
+  function dispose(){
+    if(closed)return;
+    closed=true;
+    projectionSeq++;
+    for(const timer of pushTimers.values())clearTimeout(timer);
+    pushTimers.clear();
+    if(draftRetryTimer!==undefined)clearTimeout(draftRetryTimer);
+    optionsLifetime.abort();
+    paste.dispose();
+    if(codeRefHighlightTimer!==undefined){
+      clearTimeout(codeRefHighlightTimer);
+      codeRefHighlightTimer=undefined;
+    }
+    if(draftSaveTimer)writeDraftsNow();
+    for(const timer of yieldTimers)clearTimeout(timer);
+    yieldTimers.clear();
+    for(const picker of Object.values(untracked(pickers)))picker.controller.abort();
+    Object.values(untracked(imagePreviews)).forEach(releaseDraftPreview);
+    Object.values(untracked(messagePreviews)).forEach(releasePreviewUrl);
+    unsubscribe?.();
+    fullProjectedRoots.clear();
+    if(ownedSnapshotStore){
+      ownedSnapshotStore.dispose();
+      ownedSnapshotStore=null;
+    }
+  }
+  cleanup(dispose);
+
+  if(!mobile){
+    effect(()=>{
+      if(closed)return;
+      void (federation?.isActiveMachine?.()??true);
+      void activeRepo();
+      void workspacesRepo();
+      if(!isSnapshotStoreUsable())return;
+      const seq=++projectionSeq;
+      queueMicrotask(()=>{
+        if(seq!==projectionSeq || closed || !isSnapshotStoreUsable())return;
+        untracked(()=>{
+          const activeMachine=federation?.isActiveMachine?.()??true;
+          const active=activeRepo();
+          const ws=workspacesRepo();
+          const currentSnaps=snapshots();
+          let nextSnaps:Record<string,RepoSnapshot>|undefined;
+          const wantFull=new Set<string>();
+          if(activeMachine){
+            if(active)wantFull.add(active);
+            if(ws)wantFull.add(ws);
+          }
+          for(const root of wantFull){
+            if(fullProjectedRoots.has(root) || !(root in currentSnaps))continue;
+            const store=currentSnapshotStore();
+            const full=store.snapshot(machineId,root) as RepoSnapshot|null;
+            if(!full)continue;
+            const cur=store.cursor(machineId,root);
+            recordMessageCursor(full.messages,cur?.afterMessage??null);
+            applyStopFlags(full);
+            fullProjectedRoots.add(root);
+            nextSnaps??={...currentSnaps};
+            nextSnaps[root]=full;
+          }
+          for(const root of Array.from(fullProjectedRoots)){
+            if(wantFull.has(root))continue;
+            fullProjectedRoots.delete(root);
+            if(!(root in currentSnaps))continue;
+            const light=currentSnapshotStore().lightweightSnapshot(machineId,root) as RepoSnapshot|null;
+            if(!light)continue;
+            applyStopFlags(light);
+            nextSnaps??={...currentSnaps};
+            nextSnaps[root]=light;
+          }
+          if(nextSnaps)snapshots.set(nextSnaps);
+        });
+      });
+      return ()=>{projectionSeq++;};
+    });
+  }
+
+  // Derived values for current active repo & requirement
+  const snapshot=computed<RepoSnapshot|null>(()=>{
+    const root=activeRepo();
+    return root?snapshots()[root]??null:null;
+  });
+  const repoFor=(root:string)=>snapshots()[root]?.repo??null;
+  const repo=computed(()=>repoFor(activeRepo()));
+  const selectedRequirement=computed<Requirement|undefined>(()=>{
+    const rid=requirement();
+    return rid?snapshot()?.requirements.find(r=>r.id===rid):undefined;
+  });
+  const sessionReadOnly=computed(()=>requirement()?!!selectedRequirement()?.readOnly:!!draftReadOnly()[activeRepo()]);
+  const agents=computed(()=>{
+    const draft=agentDrafts()[currentDraftKey()];
+    if(draft)return draft.selection;
+    const stored=selectedRequirement()?.agents;
+    return stored?storedSelection(stored):defaultAgents;
+  });
+  const reviewerConfig=computed<AgentConfig|null>(()=>{
+    const raw=requirement()?selectedRequirement()?.reviewerConfig:draftReviewerConfigs()[activeRepo()];
+    return normalizeAgentConfig(raw);
+  });
+  const snapshotMessages=computed(()=>snapshot()?.messages);
+  type SelectedMessages={rid:string;all:RepoMessage[]|undefined;rows:RepoMessage[]};
+  const selectedMessages=computed<SelectedMessages>((previous:SelectedMessages|undefined)=>{
+    const all=snapshotMessages(),rid=requirement();
+    const delta=all && previous && previous.rid===rid && previous.all?messageDelta(all,previous.all):undefined;
+    if(all && previous && previous.all && delta){
+      let rows=previous.rows;
+      if(delta.updated.length){
+        let byMsg:Map<RepoMessage,number>|undefined;
+        for(const idx of delta.updated){
+          const prevMsg=previous.all[idx];
+          const nextMsg=all[idx];
+          if(prevMsg.requirement!==rid && nextMsg.requirement!==rid)continue;
+          if(prevMsg.requirement!==nextMsg.requirement){
+            return {rid,all,rows:all.filter(m=>m.requirement===rid)};
+          }
+          if(rows===previous.rows)rows=previous.rows.slice();
+          let rowIdx:number|undefined;
+          if(rows.at(-1)===prevMsg)rowIdx=rows.length-1;
+          else if(rows.length>1 && rows[rows.length-2]===prevMsg)rowIdx=rows.length-2;
+          else{
+            byMsg??=new Map(rows.map((m,i)=>[m,i]));
+            rowIdx=byMsg.get(prevMsg);
+          }
+          if(rowIdx===undefined){
+            return {rid,all,rows:all.filter(m=>m.requirement===rid)};
+          }
+          rows[rowIdx]=nextMsg;
+        }
+      }
+      for(let i=previous.all.length;i<all.length;i++){
+        const msg=all[i];
+        if(msg.requirement!==rid)continue;
+        if(rows===previous.rows)rows=previous.rows.slice();
+        rows.push(msg);
+      }
+      return {rid,all,rows};
+    }
+    return {rid,all,rows:all?.filter(m=>m.requirement===rid)??[]};
+  });
+  const savedMessages=computed(()=>selectedMessages().rows);
+  const messages=computed(()=>pending()[draftKey()]??savedMessages());
+  const modeLocked=computed(()=>{
+    if(!requirement())return false;
+    const req=selectedRequirement();
+    return !req || req.state==='planning' || !['draft','paused','stopped'].includes(req.executionState??req.state)
+      || req.plan!=null || !!req.candidate || !!req.candidateRun
+      || messages().some(m=>!!m.analysisState) || !!snapshot()?.tasks.some(t=>t.requirement===req.id);
+  });
+  function sessionModeError(_enabled?:boolean){
+    if(modeLocked())return '仅空闲且没有计划或任务时可切换';
+    return '';
+  }
+  const questionKey=computed(()=>{
+    const q=selectedRequirement()?.question;
+    if(!q)return '';
+    if(q.mergeCandidate)return JSON.stringify([draftKey(),q.mergeCandidate,q.rev]);
+    // User messages and delivery updates don't start a new question round.
+    const rows=savedMessages();
+    const index=rows.findLastIndex(m=>(m.role==='lead' || m.role==='assistant') && (m.targetTaskId??null)===(q.targetTaskId??null));
+    const source=q.sourceMessages??rows[index]?.id??index;
+    return JSON.stringify([draftKey(),source,q.targetTaskId,q.rev,q.prompt,q.mode,q.options,q.recommendation]);
+  });
+  const activeQuestion=computed(()=>{
+    const q=selectedRequirement()?.question??null;
+    if(q?.mergeCandidate && sessionReadOnly())return null;
+    if(!q || q.mergeCandidate)return q;
+    return discussing() || answeredQuestions()[draftKey()]===questionKey()?null:q;
+  });
+
+  const isDeliveryAction=(name:string)=>['merge','apply','rebase','resolve','simplify','test-and-merge','skip-test-and-merge'].includes(name);
+
+  // Actions
+  function submitFindings(target:CandidateReviewTarget,findingIds:readonly string[]){
+    if(sessionReadOnly())return Promise.resolve(false);
+    const sortedIds=[...findingIds].sort();
+    if(!sortedIds.length)return Promise.resolve(false);
+    const key=draftKey();
+    return runAction({action:'submit-findings',root:activeRepo(),id:requirement()},async()=>{
+      const current=repo();
+      if(!current)throw new Error('请先打开仓库');
+      const rid=requirement(),visit=navigation;
+      if(current.root!==target.root || rid!==target.requirement)throw new Error('候选已切换，请在当前卡片上操作');
+      const snap=snapshot();
+      const snapReq=rid?snap?.requirements.find(r=>r.id===rid):undefined;
+      const payload={...target,findingIds:sortedIds};
+      const fingerprint=JSON.stringify(payload);
+      const submission=snapReq?.candidateReview?.submission??null;
+      const retryKey=JSON.stringify([key,'submit-findings',submission?.status==='failed'?submission.sourceMessage:null]);
+      let retry=retries.get(retryKey);
+      if(retry?.body!==fingerprint){
+        retry={body:fingerprint,id:newId(),rev:target.expectedRev,messageCount:0,cursor:snapshotCursor(snap??undefined,current.root)};
+        retries.set(retryKey,retry);
+      }
+      let next:RepoSnapshot;
+      let nextReq=rid;
+      try{
+        const result=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string;submission?:'submitted'|'alreadySubmitted'}>(
+          current.root,{...payload,...retry.cursor,id:retry.id},snap??undefined,'/review/submit'
+        );
+        next=result.snapshot;
+        nextReq=result.response.requirement??rid;
+        if(!result.response.submission)throw new Error('未收到协调员响应，请重试提交');
+        const message=result.response.submission==='alreadySubmitted'
+          ? '这些问题已提交给协调员'
+          : `已将 ${sortedIds.length} 个问题提交给协调员`;
+        notify(message,'success');
+      }catch(e){
+        const errText=formatAccessError(e);
+        if(optimisticConflictPattern.test(errText)){
+          retries.delete(retryKey);
+        }
+        await refresh(current.root);
+        throw e;
+      }
+      retries.delete(retryKey);
+      batch(()=>{
+        storeSnapshot(current.root,next);
+        if(visit!==navigation || activeRepo()!==current.root || requirement()!==rid)return;
+        if(nextReq!==rid)diffFilePickerOpen.set(false);
+        requirement.set(nextReq);
+        setStatus('');
+        deliveryError.set(null);
+      });
+    },message=>{
+      if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  function sendCoordinator(actionName:string,text:string,task?:string,attachments?:string[],candidate?:string){
+    return coordinatorAction(actionName,text,{task,attachments,candidate});
+  }
+  function sendDiscussion(text:string,attachments:string[],questionTaskId?:string|null){
+    if(!sessionReadOnly() && questionTaskId && draftTasks()[draftKey()]?.id!==questionTaskId){
+      const task=snapshot()?.tasks.find(t=>t.requirement===requirement() && t.id===questionTaskId);
+      setDraftTask(questionTaskId,task?getTaskSpec(task).title:questionTaskId);
+    }
+    return coordinatorAction('discuss',text,{attachments});
+  }
+  function confirmDiscussion(discussionMessage:number,start:boolean){
+    return coordinatorAction(start?'start':'confirm-discussion','',{discussionMessage});
+  }
+  function planDiscussion(discussionMessage:number){
+    return coordinatorAction('plan-discussion','',{discussionMessage});
+  }
+  const readOnlyBlockedActions=new Set([
+    'verify','continue-verification','new-task-session','retry','start','resume','pause','stop','stop-task','confirm-discussion','plan-discussion'
+  ]);
+  function coordinatorAction(actionName:string,text:string,{task,attachments,candidate,discussionMessage}:{
+    task?:string;attachments?:string[];candidate?:string;discussionMessage?:number
+  }){
+    const isDelivery=isDeliveryAction(actionName);
+    if(sessionReadOnly() && (isDelivery || readOnlyBlockedActions.has(actionName)))return Promise.resolve(false);
+    const isDiscuss=actionName==='discuss';
+    const key=draftKey();
+    const sentTask=isDiscuss && !sessionReadOnly()?draftTasks()[key]:undefined;
+    return runAction({action:actionName,root:activeRepo(),id:requirement(),task},async()=>{
+      if(isDelivery)deliveryError.set(null);
+      const current=repo();
+      if(!current)throw new Error('请先打开仓库');
+      const rid=requirement(),visit=navigation;
+      const snap=snapshot();
+      const snapReq=rid?snap?.requirements.find(r=>r.id===rid):undefined;
+      const selected=snapReq;
+      if(actionName==='stop' && selected?.candidateRun){
+        await request('/coordinator',{root:current.root,requirement:rid,action:'stop-candidate',run:selected.candidateRun});
+        const latest=snapshots()[current.root];
+        if(latest?.requirements.some(r=>r.candidateRun===selected.candidateRun)){
+          acceptedStops.add(selected.candidateRun);
+          patchStoredSnapshot(current.root,snap=>({
+            ...snap,
+            requirements:snap.requirements.map(r=>r.candidateRun===selected.candidateRun?{...r,stopping:true}:r)
+          }));
+        }
+        void refresh(current.root);
+        return;
+      }
+      const useExpectedRev=!!rid && snapReq?.rev!==undefined && !['stop','stop-analysis','stop-task','pause'].includes(actionName);
+      const newDiscussion=isDiscuss && !rid;
+      const readOnlyMode=isDiscuss && sessionReadOnly();
+      const wireAttachments=attachments?.length
+        ? attachments.map(p=>isReusableRepoFile(p)?canonicalRepoFilePath(p):p)
+        : undefined;
+      const agentDraft=isDiscuss?agentDrafts()[key]:undefined;
+      const wireAgents=newDiscussion
+        ? (readOnlyMode?{lead:(agentDraft?.selection??defaultAgents).lead,worker:null}:(agentDraft?.selection??defaultAgents))
+        : agentDraft?.selection;
+      const draftReviewerConfig=newDiscussion && !readOnlyMode
+        ? normalizeAgentConfig(draftReviewerConfigs()[current.root])
+        : null;
+      const body={
+        root:current.root,
+        requirement:rid||undefined,
+        rev:selected?.rev,
+        ...(useExpectedRev?{expectedRev:snapReq!.rev}:{}),
+        ...(['merge','apply','simplify','test-and-merge','skip-test-and-merge'].includes(actionName) && selected?.candidateReview
+          ?{candidateVersion:selected.candidateReview.version}:{}),
+        ...(actionName==='stop-analysis'?{analysis:selected?.analysis}:{}),
+        ...(actionName==='skip-test-and-merge'?{candidate}:{}),
+        ...(actionName==='test-and-merge'?{candidate:selected?.question?.mergeCandidate,command:text}:{}),
+        ...(actionName==='simplify'?{candidate:selected?.candidate}:{}),
+        ...(['merge','apply'].includes(actionName) && (selected?.candidate || selected?.question?.mergeCandidate)?{candidate:selected?.candidate || selected?.question?.mergeCandidate}:{}),
+        ...(['stop-task','retry','new-task-session'].includes(actionName)?{attempt:snap?.tasks.find(row=>row.id===task)?.current_attempt}:{}),
+        ...(wireAgents?{agents:wireAgents}:{}),
+        ...(rid && agentDraft?{expectedAgents:agentDraft.expectedAgents}:{}),
+        ...(isDiscuss && (readOnlyMode || snapReq?.readOnly!==undefined)?{readOnly:readOnlyMode}:{}),
+        ...(newDiscussion?{
+          ...(!readOnlyMode && reviewerEnabled()?{reviewerEnabled:true}:{}),
+          ...(draftReviewerConfig?{reviewerConfig:draftReviewerConfig}:{})
+        }:{}),
+        action:actionName,
+        ...(sentTask?{targetTaskId:sentTask.id}:{}),
+        discussionMessage,
+        text:actionName==='test-and-merge'?undefined:text,
+        attachments:wireAttachments,
+        task
+      };
+      // A lost receipt can be retried after analysis advances the session revision.
+      const fingerprint=JSON.stringify(isDiscuss?{...body,rev:undefined,expectedRev:undefined}:body);
+      const attempts=isDiscuss?discussionRetries:retries;
+      const retryKey=isDiscuss?key:JSON.stringify([key,actionName,task]);
+      const priorMessages=isDiscuss?savedMessages():[];
+      const question=isDiscuss?activeQuestion():null;
+      const answering=question && !question.mergeCandidate && (!sentTask || sentTask.id===question.targetTaskId)?questionKey():'';
+      let retry=attempts.get(retryKey);
+      if(retry?.body!==fingerprint){
+        retry={body:fingerprint,id:newId(),rev:body.rev,messageCount:priorMessages.length,cursor:snapshotCursor(snap??undefined,current.root)};
+        attempts.set(retryKey,retry);
+      }
+      if(isDiscuss){
+        const parsedAttachments:RepoMessageAttachment[]=(attachments??[]).map(path=>{
+          const name=draftAttachmentName(path);
+          const bytes=draftAttachmentBytes(path);
+          const mime=isDraftImageAttachment(path) && !isImageFilename(name)?'image/*':undefined;
+          return {
+            path,
+            name,
+            ...(mime?{mime}:{}),
+            ...(Number.isFinite(bytes) && bytes>=0?{bytes}:{})
+          };
+        });
+        const message:RepoMessage={clientId:retry.id,requirement:rid,role:'user',content:text,createdAt:Date.now(),analysisState:'queued',
+          ...(sentTask?{targetTaskId:sentTask.id}:{}),
+          attachments:JSON.stringify(parsedAttachments),parsedAttachments};
+        // A pushed snapshot can already contain this send before its receipt arrives.
+        const messages=priorMessages.slice(0,retry.messageCount);
+        messages.push(message);
+        pending.set({...pending(),[key]:messages});
+        setComposerError('',key);
+      }
+      let next:RepoSnapshot;
+      let nextReq=rid;
+      try{
+        const result=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string}>(
+          current.root,{...body,rev:retry.rev,...(useExpectedRev && retry.rev!==undefined?{expectedRev:retry.rev}:{}),...retry.cursor,id:retry.id},snap??undefined
+        );
+        next=result.snapshot;
+        nextReq=result.response.requirement??rid;
+      }catch(e){
+        const errText=formatAccessError(e);
+        const conflict=optimisticConflictPattern.test(errText);
+        if(conflict){
+          discussionRetries.delete(key);
+          retries.delete(retryKey);
+        }else if(isDiscuss && !drafts()[key]){
+          discussionRetries.set(key,retry);
+        }
+        if(conflict)await refresh(current.root);
+        if(isDelivery){
+          const err=createDeliveryError(rid,actionName,e,errText);
+          if(key===draftKey())deliveryError.set(err);
+          else notify(parseDeliveryError(actionName,err.raw,err).title,'danger');
+          return;
+        }
+        throw e;
+      }
+      attempts.delete(retryKey);
+      batch(()=>{
+        if(answering)answeredQuestions.set({...answeredQuestions(),[key]:answering});
+        if(isDiscuss)clearPending(key);
+        if(sentTask && draftTasks()[key]===sentTask)removeDraftTask(key);
+        if(newDiscussion && draftReadOnly()[current.root]!==undefined){
+          const remaining={...draftReadOnly()};
+          delete remaining[current.root];
+          draftReadOnly.set(remaining);
+        }
+        if(newDiscussion && draftReviewers()[current.root]){
+          const remaining={...draftReviewers()};
+          delete remaining[current.root];
+          draftReviewers.set(remaining);
+        }
+        if(newDiscussion && draftReviewerConfigs()[current.root]!==undefined){
+          const remaining={...draftReviewerConfigs()};
+          delete remaining[current.root];
+          draftReviewerConfigs.set(remaining);
+        }
+        if(agentDraft && agentDraft===agentDrafts()[key]){
+          const remaining={...agentDrafts()};
+          delete remaining[key];
+          agentDrafts.set(remaining);
+        }
+        storeSnapshot(current.root,next);
+        if(visit!==navigation || activeRepo()!==current.root || requirement()!==rid)return;
+        if(nextReq!==rid)diffFilePickerOpen.set(false);
+        requirement.set(nextReq);
+        if(next.requirements.find(r=>r.id===nextReq)?.readOnly)closeNonSourceInspector();
+        setStatus('');
+        deliveryError.set(null);
+      });
+      if(actionName==='merge' && next.requirements.some(r=>r.id===nextReq && r.state==='merged'))notify('已合并候选提交到目标分支','success');
+      else if(actionName==='apply')notify('已应用候选改动到工作区','success');
+      else if(actionName==='rebase')notify('已开始基于目标分支最新提交重建候选');
+      else if(actionName==='resolve')notify('已派发冲突解决任务');
+    },message=>{
+      if(isDiscuss)batch(()=>{clearPending(key,false);setComposerError(message,key);});
+      else if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  function setSessionReadOnly(enabled:boolean){
+    if(!activeRepo() || busy() || isDisconnected() || sessionModeError(enabled))return Promise.resolve(false);
+    if(!requirement()){
+      batch(()=>{
+        draftReadOnly.set({...draftReadOnly(),[activeRepo()]:enabled});
+        if(enabled)closeNonSourceInspector();
+      });
+      return Promise.resolve(true);
+    }
+    return setSessionOption('set-read-only',{readOnly:enabled});
+  }
+  function setReviewerEnabled(enabled:boolean){
+    if(sessionReadOnly())return Promise.resolve(false);
+    if(!requirement()){
+      draftReviewers.set({...draftReviewers(),[activeRepo()]:enabled});
+      return;
+    }
+    return setSessionOption('set-reviewer-enabled',{enabled});
+  }
+  function setReviewerConfig(config:AgentConfig|null){
+    if(sessionReadOnly())return Promise.resolve(false);
+    const normalized=normalizeAgentConfig(config);
+    if(!requirement()){
+      const root=activeRepo();
+      if(!root)return Promise.resolve(false);
+      const next={...draftReviewerConfigs()};
+      if(normalized)next[root]=normalized;
+      else delete next[root];
+      draftReviewerConfigs.set(next);
+      return Promise.resolve(true);
+    }
+    return setSessionOption('set-reviewer-config',{reviewerConfig:normalized});
+  }
+  function setSkipVerification(skip:boolean|{module?:boolean;full?:boolean}){
+    if(sessionReadOnly())return Promise.resolve(false);
+    const setting:{module?:boolean;full?:boolean}=typeof skip==='boolean'
+      ? {module:skip,full:skip}
+      : {
+          ...(typeof skip.module==='boolean'?{module:skip.module}:{}),
+          ...(typeof skip.full==='boolean'?{full:skip.full}:{})
+        };
+    if(setting.module===undefined && setting.full===undefined)return Promise.resolve(false);
+    return setSessionOption('set-skip-verification',setting);
+  }
+  function setSessionOption(
+    action:'set-read-only'|'set-skip-verification'|'set-reviewer-enabled'|'set-reviewer-config',
+    setting:{readOnly:boolean}|{module?:boolean;full?:boolean}|{enabled:boolean}|{reviewerConfig:AgentConfig|null}
+  ){
+    const root=activeRepo(),rid=requirement();
+    const selected=selectedRequirement();
+    if(!root || !rid || !selected)return Promise.resolve(false);
+    const exec=selected.executionState??selected.state;
+    if(exec==='merged' || exec==='applied')return Promise.resolve(false);
+    const key=draftKey(),visit=navigation;
+    const sendExpectedRev=action==='set-read-only' || !!federation?.optimisticLock?.();
+    return runAction({action,root,id:rid},async()=>{
+      const prev=snapshots()[root];
+      try{
+        const {snapshot:next}=await requestCoordinatorSnapshot(root,{
+          root,requirement:rid,action,...setting,
+          ...(sendExpectedRev?{expectedRev:selected.rev}:{}),
+          ...snapshotCursor(prev,root)
+        },prev);
+        batch(()=>{
+          storeSnapshot(root,next);
+          if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
+        });
+      }catch(e){
+        if(optimisticConflictPattern.test(formatAccessError(e)))void refresh(root);
+        throw e;
+      }
+    },message=>{
+      if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  const confirmingManage=new Set<string>();
+  async function manage(root:string,id:string,action:'rename'|'delete'){
+    const confirmKey=root+'\0'+id;
+    if(closed || busy(root,id) || confirmingManage.has(confirmKey))return;
+    const title=snapshots()[root]?.requirements.find(r=>r.id===id)?.goal || '';
+    const rename=action==='rename';
+    let description:string|undefined;
+    if(!rename){
+      const trimmed=title.trim();
+      const chars=Array.from(trimmed);
+      const shortTitle=chars.length>24?chars.slice(0,24).join('')+'…':trimmed;
+      description=(shortTitle?'「'+shortTitle+'」\n':'')+'将停止任务并清理隔离工作区。删除后，会话记录和工作区内未提交的改动无法恢复。';
+    }
+    if(!options.confirm)return;
+    confirmingManage.add(confirmKey);
+    let answer:Awaited<ReturnType<StoreConfirmFn>>;
+    try{
+      answer=await options.confirm({
+        title:rename?'重命名会话':'删除会话？',
+        description,
+        input:rename?{defaultValue:title}:undefined,
+        actions:[{id:'cancel',label:'取消',role:'cancel'},{id:'ok',label:rename?'保存':'删除',role:rename?'default':'destructive'}]
+      });
+    }finally{
+      confirmingManage.delete(confirmKey);
+    }
+    if(closed || answer.action!=='ok')return;
+    await runAction({action,root,id},async()=>{
+      const prev=snapshots()[root];
+      const expectedRev=prev?.requirements.find(r=>r.id===id)?.rev;
+      try{
+        const {snapshot:next}=await requestCoordinatorSnapshot(root,{
+          root,requirement:id,action,text:answer.value,id:newId(),
+          ...(expectedRev!==undefined?{expectedRev}:{}),
+          ...snapshotCursor(prev,root)
+        },prev);
+        if(closed)return;
+        storeSnapshot(root,next);
+        if(!rename && root===activeRepo() && requirement()===id)await selectRequirement(root,next.requirements.at(-1)?.id || '');
+      }catch(e){
+        if(optimisticConflictPattern.test(formatAccessError(e)))void refresh(root);
+        throw e;
+      }
+    });
+  }
+  function diff(task?:string,options?:DiffOptions){
+    const body:{root:string;requirement:string;action:'diff';task?:string;file?:string;indexOnly?:boolean}={
+      root:activeRepo(),requirement:requirement(),action:'diff',task
+    };
+    if(options?.file!==undefined)body.file=options.file;
+    if(options?.indexOnly!==undefined)body.indexOnly=options.indexOnly;
+    return request<DiffResponse>('/coordinator',body);
+  }
+  function reveal(worktree?:string){
+    const root=workspacesRepo();
+    if(mobile || isRemotePeer || !root)return;
+    workspacesError.set('');
+    return runAction({action:'reveal',root,id:worktree??''},async()=>{
+      await request('/reveal',{root,worktree});
+    },message=>{if(workspacesRepo()===root)workspacesError.set(message);});
+  }
+  function removeWorktree(root:string,worktree:string){
+    workspacesError.set('');
+    return runAction({action:'remove-worktree',root,id:worktree},async()=>{
+      try{
+        const prev=snapshots()[root];
+        const {snapshot:next}=await requestCoordinatorSnapshot(root,{root,action:'remove-worktree',worktree,...snapshotCursor(prev,root)},prev);
+        storeSnapshot(root,next);
+        notify('已删除工作区','success');
+      }catch(e){
+        workspacesError.set(formatAccessError(e));
+        throw e;
+      }
+    });
+  }
+  function pruneWorktrees(root:string){
+    workspacesError.set('');
+    return runAction({action:'prune-worktrees',root,id:''},async()=>{
+      try{
+        const prev=snapshots()[root];
+        const {snapshot:next}=await requestCoordinatorSnapshot(root,{root,action:'prune-worktrees',...snapshotCursor(prev,root)},prev);
+        storeSnapshot(root,next);
+        notify('已清理闲置工作区','success');
+      }catch(e){
+        workspacesError.set(formatAccessError(e));
+        void refresh(root);
+        throw e;
+      }
+    });
+  }
+
+  let fillDraftSeq=0;
+  function draftKey(){return currentDraftKey();}
+  function draftValue(){return drafts()[draftKey()]??'';}
+  function setDraftTask(id:string,title:string){
+    draftTasks.set({...draftTasks(),[draftKey()]:{id,title}});
+    persistDrafts();
+  }
+  function selectDraftTask(task:TaskRow){
+    if(readOnly() || sessionReadOnly() || task.requirement!==requirement() || !task.enabled)return;
+    setDraftTask(task.id,getTaskSpec(task).title);
+  }
+  function removeDraftTask(key=draftKey()){
+    const next={...draftTasks()};
+    delete next[key];
+    draftTasks.set(next);
+    persistDrafts(true);
+  }
+  function setDraftValue(v:string,immediate=false){
+    const key=draftKey();
+    fillDraftSeq++;
+    if(v!==draftValue())discussionRetries.delete(key);
+    drafts.set({...drafts(),[key]:v});
+    persistDrafts(immediate);
+  }
+  function canAppendDraftText(){
+    const root=activeRepo();
+    return !closed && draftsReady() && projectsReady() && !isDisconnected() && !busy() && !!root && repos().includes(root)
+      && repo()?.root===root && !loadingRoots().includes(root) && (!requirement() || !!selectedRequirement());
+  }
+  function appendDraftText(key:string,text:string){
+    if(!text.trim() || draftKey()!==key || !canAppendDraftText())return false;
+    const previous=draftValue();
+    setDraftValue(previous?previous+'\n\n'+text:text,true);
+    return true;
+  }
+  let focusComposerAt:((pos:number)=>void)|undefined;
+  async function fillDraft(text:string,attachments:readonly RepoMessageAttachment[]=[]){
+    if(closed)return;
+    const key=draftKey(),root=activeRepo(),rid=requirement(),seq=++fillDraftSeq;
+    const items:RepoMessageAttachment[]=[];
+    const seen=new Set<string>();
+    for(const item of attachments){
+      if(!item?.path)continue;
+      const canonical=canonicalRepoFilePath(item.path);
+      if(seen.has(canonical))continue;
+      seen.add(canonical);
+      items.push(item);
+    }
+    const nextFiles:string[]=[];
+    const skipped:Array<{name:string;reason:string}>=[];
+    const crossDevice=mobile || isRemotePeer;
+    if(items.length){
+      if(crossDevice){
+        for(const item of items){
+          if(isReusableRepoFile(item.path)){
+            if(nextFiles.length<16){
+              nextFiles.push(formatRepoFileDraftPath(item.path,item.name,item.bytes,item.mime));
+            }
+          }else{
+            skipped.push({name:item.name || draftAttachmentName(item.path),reason:'不可跨端回填'});
+          }
+        }
+      }else{
+        try{
+          const res=await request<{results?:Array<{path:string;available:boolean;reason?:string}>}>(
+            '/attachments/check',
+            {root,requirement:rid||undefined,paths:items.map(item=>canonicalRepoFilePath(item.path))}
+          );
+          if(closed || seq!==fillDraftSeq || draftKey()!==key)return;
+          const results=Array.isArray(res?.results)?res.results:[];
+          for(let i=0;i<items.length;i++){
+            const item=items[i];
+            const result=results[i];
+            if(result?.available){
+              if(nextFiles.length<16){
+                nextFiles.push(isReusableRepoFile(item.path)
+                  ? formatRepoFileDraftPath(item.path,item.name,item.bytes,item.mime)
+                  : item.path);
+              }
+            }else{
+              skipped.push({name:item.name || draftAttachmentName(item.path),reason:result?.reason || '文件不可用'});
+            }
+          }
+        }catch{
+          if(closed || seq!==fillDraftSeq || draftKey()!==key)return;
+          for(const item of items){
+            skipped.push({name:item.name || draftAttachmentName(item.path),reason:'校验失败'});
+          }
+        }
+      }
+    }
+    if(closed || seq!==fillDraftSeq || draftKey()!==key)return;
+    const prevFiles=untracked(draftFiles)[key]??[];
+    const staleUploads=crossDevice && !networkOffline()
+      ? prevFiles.filter(p=>p.startsWith(mobileUploadPrefix) && !nextFiles.includes(p))
+      : [];
+    const seedPreviews:Record<string,string>={};
+    const previewToLoad:string[]=[];
+    const msgPrevs=untracked(messagePreviews);
+    const imgPrevs=untracked(imagePreviews);
+    for(const filePath of nextFiles){
+      if(!isDraftImageAttachment(filePath))continue;
+      const canonical=canonicalRepoFilePath(filePath);
+      const existing=msgPrevs[canonical] ?? msgPrevs[filePath] ?? imgPrevs[filePath];
+      if(existing && !existing.startsWith('blob:')){
+        seedPreviews[filePath]=existing;
+      }else{
+        previewToLoad.push(filePath);
+      }
+    }
+    batch(()=>{
+      discussionRetries.delete(key);
+      drafts.set({...drafts(),[key]:text});
+      const nextDraftFiles={...draftFiles()};
+      if(nextFiles.length)nextDraftFiles[key]=nextFiles;
+      else delete nextDraftFiles[key];
+      draftFiles.set(nextDraftFiles);
+      if(draftCodeRefs()[key]?.length){
+        const nextRefs={...draftCodeRefs()};
+        delete nextRefs[key];
+        draftCodeRefs.set(nextRefs);
+      }
+      setComposerError('',key);
+      if(Object.keys(seedPreviews).length){
+        imagePreviews.set({...untracked(imagePreviews),...seedPreviews});
+      }
+      pruneDraftPreviews();
+      for(const filePath of previewToLoad){
+        loadAttachmentPreview(filePath,false);
+      }
+    });
+    for(const filePath of staleUploads){
+      void request('/attachments/cancel',{path:filePath}).catch(()=>{});
+    }
+    persistDrafts(true);
+    focusComposerAt?.(text.length);
+    if(skipped.length){
+      notify(formatSkippedAttachmentsToast(skipped,crossDevice),'warning');
+    }
+  }
+  function focusComposer(){
+    composerInput?.focus();
+  }
+  function blurComposer(){
+    composerInput?.blur();
+  }
+  function insertComposerNewline(){
+    if(!composerComposing())composerInput?.insertText('\n');
+  }
+  function bindComposer(ref:InputRef,focusAt:(pos:number)=>void){
+    const replaced=Boolean(composerInput && composerInput!==ref);
+    composerInput=ref;
+    focusComposerAt=focusAt;
+    if(replaced && (untracked(composerEditing) || untracked(composerComposing))){
+      queueMicrotask(()=>{
+        if(closed || composerInput!==ref)return;
+        batch(()=>{
+          if(untracked(composerEditing))composerEditing.set(false);
+          if(untracked(composerComposing))composerComposing.set(false);
+        });
+      });
+    }
+  }
+  function unbindComposer(ref:InputRef){
+    if(composerInput!==ref)return;
+    composerInput=undefined;
+    focusComposerAt=undefined;
+    if(untracked(composerEditing) || untracked(composerComposing)){
+      queueMicrotask(()=>{
+        if(closed || composerInput)return;
+        batch(()=>{
+          if(untracked(composerEditing))composerEditing.set(false);
+          if(untracked(composerComposing))composerComposing.set(false);
+        });
+      });
+    }
+  }
+  function draftAttachments(){return draftFiles()[draftKey()]??[];}
+  function draftRefs(){return draftCodeRefs()[draftKey()]??[];}
+  const codeRefDrags=new Map<string,()=>void>();
+  function registerCodeRefDrag(reference:()=>void){
+    const id='diff-ref:'+newId();
+    codeRefDrags.set(id,reference);
+    cleanup(()=>{codeRefDrags.delete(id);});
+    return id;
+  }
+  function codeRefDrop(value:unknown){
+    if(mobile || readOnly() || sessionReadOnly() || typeof value!=='string')return;
+    return codeRefDrags.get(value);
+  }
+  function addCodeRef(ref:CodeReference):AddCodeRefResult{
+    const key=draftKey();
+    const list=draftCodeRefs()[key]??[];
+    if(list.some(item=>item.id===ref.id)){
+      highlightCodeRef(ref.id);
+      notify('已引用 '+ref.label+'，已在输入框中定位');
+      return {status:'duplicate',id:ref.id};
+    }
+    if(list.length>=MAX_CODE_REFS){
+      notify('已达 12 条，请移除一条再引用','warning');
+      return {status:'limit_reached',id:ref.id};
+    }
+    draftCodeRefs.set({...draftCodeRefs(),[key]:[...list,ref]});
+    persistDrafts(true);
+    notify('已引用 '+ref.label,'success');
+    return {status:'added',id:ref.id};
+  }
+  function removeCodeRef(id:string){
+    const key=draftKey();
+    if(highlightedCodeRefId()===id)highlightCodeRef('');
+    draftCodeRefs.set({...draftCodeRefs(),[key]:(draftCodeRefs()[key]??[]).filter(item=>item.id!==id)});
+    persistDrafts(true);
+  }
+  function referencedDraftPaths(){
+    const live=new Set<string>();
+    for(const list of Object.values(untracked(draftFiles))){
+      for(const path of list)live.add(path);
+    }
+    for(const list of Object.values(untracked(pending))){
+      for(const msg of list){
+        for(const item of getMessageAttachments(msg))if(item.path)live.add(item.path);
+      }
+    }
+    return live;
+  }
+  function pruneDraftPreviews(){
+    const current=untracked(imagePreviews);
+    const reading=untracked(previewReads);
+    const currentKeys=Object.keys(current);
+    if(!currentKeys.length && !reading.length)return;
+    const live=referencedDraftPaths();
+    const evicted=new Set<string>();
+    let changed=false;
+    const next:Record<string,string>={};
+    for(const key of currentKeys){
+      if(live.has(key))next[key]=current[key];
+      else{
+        releaseDraftPreview(current[key]);
+        changed=true;
+        evicted.add(key);
+      }
+    }
+    for(const key of reading){
+      if(!live.has(key))evicted.add(key);
+    }
+    if(evicted.size){
+      for(const key of evicted)previewSeq.set(key,(previewSeq.get(key)??0)+1);
+      if(reading.some(key=>evicted.has(key))){
+        previewReads.set(reading.filter(key=>!evicted.has(key)));
+      }
+    }
+    if(changed)imagePreviews.set(next);
+  }
+  function updateMessagePreviewPaths(root:string,previous?:RepoMessage[],messages?:RepoMessage[]){
+    const oldPaths=messagePathsByRoot.get(root);
+    const delta=oldPaths && previous && messages?messageDelta(messages,previous):undefined;
+    if(oldPaths && previous && messages && delta){
+      const addPath=(path:string)=>{
+        const prevCount=oldPaths.get(path)??0;
+        oldPaths.set(path,prevCount+1);
+        if(prevCount===0)messagePathRootCounts.set(path,(messagePathRootCounts.get(path)??0)+1);
+      };
+      for(let i=previous.length;i<messages.length;i++){
+        for(const {path} of messageAttachments(messages[i])){
+          if(path.startsWith('repo-file:'))addPath(path);
+        }
+      }
+      if(!delta.attachmentsChanged.length)return;
+      for(const idx of delta.attachmentsChanged){
+        for(const {path} of messageAttachments(messages[idx])){
+          if(path.startsWith('repo-file:'))addPath(path);
+        }
+      }
+      const evicted=new Set<string>();
+      for(const idx of delta.attachmentsChanged){
+        for(const {path} of messageAttachments(previous[idx])){
+          if(!path.startsWith('repo-file:'))continue;
+          const remainingInRoot=(oldPaths.get(path)??0)-1;
+          if(remainingInRoot>0){
+            oldPaths.set(path,remainingInRoot);
+          }else if(oldPaths.delete(path)){
+            const remainingRoots=(messagePathRootCounts.get(path)??1)-1;
+            if(remainingRoots>0)messagePathRootCounts.set(path,remainingRoots);
+            else{
+              messagePathRootCounts.delete(path);
+              evicted.add(path);
+            }
+          }
+        }
+      }
+      evictMessagePreviews(evicted);
+      return;
+    }
+    const paths=new Map<string,number>();
+    if(messages){
+      for(let i=0;i<messages.length;i++){
+        for(const {path} of messageAttachments(messages[i])){
+          if(!path.startsWith('repo-file:'))continue;
+          const prevCount=paths.get(path)??0;
+          paths.set(path,prevCount+1);
+          if(prevCount===0 && !oldPaths?.has(path)){
+            messagePathRootCounts.set(path,(messagePathRootCounts.get(path)??0)+1);
+          }
+        }
+      }
+      messagePathsByRoot.set(root,paths);
+    }else messagePathsByRoot.delete(root);
+    if(!oldPaths?.size)return;
+    const evicted=new Set<string>();
+    for(const path of oldPaths.keys()){
+      if(paths.has(path))continue;
+      const remaining=messagePathRootCounts.get(path)!-1;
+      if(remaining)messagePathRootCounts.set(path,remaining);
+      else{
+        messagePathRootCounts.delete(path);
+        evicted.add(path);
+      }
+    }
+    evictMessagePreviews(evicted);
+  }
+  function pruneMessagePreviews(){
+    const current=untracked(messagePreviews);
+    const reading=untracked(messagePreviewReads);
+    const currentKeys=Object.keys(current);
+    if(!currentKeys.length && !reading.length)return;
+    const live=new Set<string>();
+    for(const snap of Object.values(untracked(snapshots))){
+      for(const msg of snap.messages){
+        for(const item of messageAttachments(msg))if(item.path)live.add(item.path);
+      }
+    }
+    evictMessagePreviews(new Set([...currentKeys,...reading].filter(key=>!live.has(key))));
+  }
+  function evictMessagePreviews(evicted:Set<string>){
+    if(!evicted.size)return;
+    const current=untracked(messagePreviews);
+    const reading=untracked(messagePreviewReads);
+    let next:Record<string,string>|undefined;
+    for(const key of evicted){
+      if(messagePreviewSeq.has(key))messagePreviewSeq.set(key,messagePreviewSeq.get(key)!+1);
+      if(current[key]){
+        next??={...current};
+        releasePreviewUrl(current[key]);
+        delete next[key];
+      }
+    }
+    if(next)messagePreviews.set(next);
+    if(reading.some(key=>evicted.has(key)))messagePreviewReads.set(reading.filter(key=>!evicted.has(key)));
+  }
+  function attachReadyPaths(paths:string[],key:string,refresh:boolean,inlinePreviews?:Record<string,string>){
+    if(!paths.length)return;
+    if(key===draftKey())fillDraftSeq++;
+    const next=[...new Set([...(draftFiles()[key]??[]),...paths])].slice(0,16);
+    batch(()=>{
+      if(inlinePreviews && Object.keys(inlinePreviews).length){
+        imagePreviews.set({...imagePreviews(),...inlinePreviews});
+      }
+      draftFiles.set({...draftFiles(),[key]:next});
+      if(!mobile){
+        for(const filePath of paths){
+          if(next.includes(filePath) && isDraftImageAttachment(filePath) && !(inlinePreviews && inlinePreviews[filePath])){
+            loadAttachmentPreview(filePath,refresh);
+          }
+        }
+      }
+    });
+    persistDrafts(true);
+  }
+  function attachPaths(paths:string[],key=draftKey(),refresh=true){
+    if(!paths.length)return;
+    if(!isRemotePeer){
+      attachReadyPaths(paths,key,refresh);
+      return;
+    }
+    const readyPaths:string[]=[];
+    const rawLocalPaths:string[]=[];
+    for(const p of paths){
+      if(p.startsWith(mobileUploadPrefix) || p.startsWith('repo-file:'))readyPaths.push(p);
+      else rawLocalPaths.push(p);
+    }
+    if(readyPaths.length)attachReadyPaths(readyPaths,key,refresh);
+    if(!rawLocalPaths.length)return;
+    const remaining=Math.max(0,16-(draftFiles()[key]??[]).length);
+    if(remaining<=0){
+      setComposerError('最多支持添加 16 个附件，请先移除部分附件',key);
+      return;
+    }
+    setComposerError('',key);
+    void request<{files:Array<{path:string;dataUrl?:string}>}>('/attachments/upload-local-paths',{
+      paths:rawLocalPaths.slice(0,remaining)
+    }).then(res=>{
+      if(closed)return;
+      const uploadedPaths:string[]=[];
+      const inlinePreviews:Record<string,string>={};
+      for(const item of res?.files??[]){
+        if(!item?.path)continue;
+        uploadedPaths.push(item.path);
+        if(item.dataUrl)inlinePreviews[item.path]=item.dataUrl;
+      }
+      if(uploadedPaths.length)attachReadyPaths(uploadedPaths,key,refresh,inlinePreviews);
+    }).catch(e=>{if(!closed)setComposerError(formatAccessError(e),key);});
+  }
+  function removeAttachment(filePath:string){
+    const key=draftKey();
+    fillDraftSeq++;
+    batch(()=>{
+      draftFiles.set({...draftFiles(),[key]:(draftFiles()[key]??[]).filter(p=>p!==filePath)});
+      pruneDraftPreviews();
+    });
+    if((mobile || isRemotePeer) && filePath.startsWith(mobileUploadPrefix) && !networkOffline()){
+      void request('/attachments/cancel',{path:filePath}).catch(e=>setComposerError(formatAccessError(e),key));
+    }
+    persistDrafts(true);
+  }
+  function clearDraftFor(key:string,sent:string,sentFiles:string[]=[],sentRefIds:string[]=[]){
+    if(key===draftKey())fillDraftSeq++;
+    let changed=false;
+    batch(()=>{
+      if(sent && drafts()[key]===sent){
+        drafts.set({...drafts(),[key]:''});
+        changed=true;
+      }
+      if(sentFiles.length){
+        const current=draftFiles()[key]??[];
+        const rest=current.filter(p=>!sentFiles.includes(p));
+        if(rest.length!==current.length){
+          draftFiles.set({...draftFiles(),[key]:rest});
+          pruneDraftPreviews();
+          changed=true;
+        }
+      }
+      if(sentRefIds.length){
+        if(sentRefIds.includes(highlightedCodeRefId()))highlightCodeRef('');
+        const current=draftCodeRefs()[key]??[];
+        const rest=current.filter(r=>!sentRefIds.includes(r.id));
+        if(rest.length!==current.length){
+          draftCodeRefs.set({...draftCodeRefs(),[key]:rest});
+          changed=true;
+        }
+      }
+    });
+    if(changed)persistDrafts(true);
+  }
+  function restoreDraftFor(key:string,sent:string,sentFiles:string[]=[],sentRefs:CodeReference[]=[]){
+    batch(()=>{
+      if(sent && !drafts()[key])drafts.set({...drafts(),[key]:sent});
+      if(sentFiles.length){
+        const current=draftFiles()[key]??[];
+        const merged=[...sentFiles.filter(p=>!current.includes(p)),...current];
+        draftFiles.set({...draftFiles(),[key]:merged});
+        if(!mobile){
+          for(const filePath of sentFiles){
+            if(isDraftImageAttachment(filePath))loadAttachmentPreview(filePath,false);
+          }
+        }
+      }
+      if(sentRefs.length){
+        const current=draftCodeRefs()[key]??[];
+        const ids=new Set(current.map(item=>item.id));
+        const merged=[...sentRefs.filter(item=>!ids.has(item.id)),...current];
+        draftCodeRefs.set({...draftCodeRefs(),[key]:merged});
+      }
+      pruneDraftPreviews();
+    });
+    persistDrafts(true);
+  }
+  const pasteKey=signal('');
+  const paste=createAttachmentPaste(request,busy,paths=>attachPaths(paths,pasteKey(),false),message=>setComposerError(message,pasteKey()));
+  const {imagePreviews}=paste;
+  const pasting=computed(()=>paste.pasting() && pasteKey()===currentDraftKey());
+  function pasteFromEvent(event:PasteEvent){
+    if(paste.pasting())return;
+    pasteKey.set(draftKey());
+    return paste.pasteFromEvent(event);
+  }
+  async function pickFiles(){
+    if(picking() || busy() || isDisconnected())return;
+    const key=draftKey(),root=activeRepo();
+    const picker=new AbortController();
+    const report=(status:string)=>{
+      const current=pickers();
+      if(current[key]?.controller===picker && current[key]?.status===status)return;
+      pickers.set({...current,[key]:{controller:picker,status}});
+    };
+    batch(()=>{report('正在选择附件');setComposerError('',key);});
+    let nextPaths:string[]|undefined;
+    let nextPreviews:Record<string,string>|undefined;
+    let nextError='';
+    try{
+      const res=await request<{paths:string[];previews?:Record<string,string>}>('/attachments/pick',(mobile || isRemotePeer)?{attached:draftAttachments()}:{},
+        {signal:picker.signal,onUploadProgress:(index,total)=>report('正在上传附件 '+index+'/'+total)});
+      if(!closed && !picker.signal.aborted && repos().includes(root)){
+        nextPaths=res.paths;
+        nextPreviews=res.previews;
+      }else if(mobile){
+        Object.values(res.previews??{}).forEach(releasePreviewUrl);
+        for(const path of res.paths)void request('/attachments/cancel',{path}).catch(()=>{});
+      }
+    }catch(err){
+      if(!closed && !picker.signal.aborted)nextError=formatAccessError(err);
+    }finally{
+      batch(()=>{
+        if(nextPaths?.length){
+          const hasInlinePreviews=!!nextPreviews && Object.keys(nextPreviews).length>0;
+          if(hasInlinePreviews){
+            for(const uri of Object.values(nextPreviews!)){
+              if(uri.startsWith('blob:'))pickedOriginals.add(uri);
+            }
+            imagePreviews.set({...untracked(imagePreviews),...nextPreviews});
+          }
+          attachPaths(nextPaths,key,!hasInlinePreviews);
+          if(mobile && hasInlinePreviews)pruneDraftPreviews();
+          if(hasInlinePreviews && !mobile){
+            for(const filePath of nextPaths){
+              if(!nextPreviews![filePath] && isDraftImageAttachment(filePath))loadAttachmentPreview(filePath,true);
+            }
+          }
+        }
+        if(nextError)setComposerError(nextError,key);
+        const current=pickers();
+        if(current[key]?.controller===picker){
+          const remaining={...current};
+          delete remaining[key];
+          pickers.set(remaining);
+        }
+      });
+    }
+  }
+  function loadAttachmentPreview(filePath:string,force=false){
+    const requestPath=canonicalRepoFilePath(filePath);
+    if(mobile && !filePath.startsWith(mobileUploadPrefix) && !isReusableRepoFile(filePath))return;
+    const reading=untracked(previewReads);
+    if(!force && (untracked(imagePreviews)[filePath] || reading.includes(filePath)))return;
+    const seq=(previewSeq.get(filePath)??0)+1;
+    previewSeq.set(filePath,seq);
+    if(!reading.includes(filePath))previewReads.set([...reading,filePath]);
+    void request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath,maxDimension:240}).then(res=>{
+      if(closed || previewSeq.get(filePath)!==seq || !referencedDraftPaths().has(filePath)){
+        releasePreviewUrl(res.dataUrl);
+        return;
+      }
+      const previous=untracked(imagePreviews)[filePath];
+      if(previous && previous!==res.dataUrl && (res.dataUrl || force))releaseDraftPreview(previous);
+      if(res.dataUrl){
+        imagePreviews.set({...untracked(imagePreviews),[filePath]:res.dataUrl});
+      }else if(force && untracked(imagePreviews)[filePath]){
+        const next={...untracked(imagePreviews)};
+        delete next[filePath];
+        imagePreviews.set(next);
+      }
+    }).catch(()=>{
+      if(closed || previewSeq.get(filePath)!==seq || !force)return;
+      if(untracked(imagePreviews)[filePath]){
+        const next={...untracked(imagePreviews)};
+        releaseDraftPreview(next[filePath]);
+        delete next[filePath];
+        imagePreviews.set(next);
+      }
+    }).finally(()=>{
+      if(previewSeq.get(filePath)===seq){
+        previewReads.update(paths=>paths.filter(path=>path!==filePath));
+      }
+    });
+  }
+  function messageAttachments(msg:RepoMessage){
+    const items=getMessageAttachments(msg);
+    if(!items.length || !(mobile || isRemotePeer) || msg.id==null)return items;
+    let rewritten:RepoMessageAttachment[]|undefined;
+    for(let i=0;i<items.length;i++){
+      const item=items[i];
+      if(isImageFilename(item.name) && !item.path.startsWith('repo-file:') && !item.path.startsWith(mobileUploadPrefix)){
+        rewritten??=items.slice();
+        rewritten[i]={...item,path:'repo-file:legacy/'+msg.id+'/'+i};
+      }
+    }
+    return rewritten??items;
+  }
+  function loadMessagePreview(filePath:string){
+    const requestPath=canonicalRepoFilePath(filePath);
+    if(mobile && !requestPath.startsWith(repoFilePrefix))return;
+    const reading=untracked(messagePreviewReads);
+    if(untracked(messagePreviews)[filePath] || reading.includes(filePath))return;
+    const seq=(messagePreviewSeq.get(filePath)??0)+1;
+    messagePreviewSeq.set(filePath,seq);
+    messagePreviewReads.set([...reading,filePath]);
+    void (async()=>{
+      let dataUrl='';
+      try{
+        const res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath,maxDimension:360});
+        dataUrl=res?.dataUrl??'';
+      }catch{}
+      const current=messagePreviewSeq.get(filePath)===seq;
+      if(closed || !current || !dataUrl){
+        releasePreviewUrl(dataUrl);
+        if(current){
+          messagePreviewReads.update(paths=>paths.filter(path=>path!==filePath));
+        }
+        return;
+      }
+      batch(()=>{
+        messagePreviews.set({...untracked(messagePreviews),[filePath]:dataUrl});
+        messagePreviewReads.update(paths=>paths.filter(path=>path!==filePath));
+      });
+    })();
+  }
+  async function loadFullImagePreview(filePath:string,signal?:AbortSignal):Promise<string|null>{
+    if(closed || signal?.aborted)return null;
+    const requestPath=canonicalRepoFilePath(filePath);
+    if(mobile && !requestPath.startsWith(repoFilePrefix) && !filePath.startsWith(mobileUploadPrefix))return null;
+    const local=untracked(imagePreviews)[filePath];
+    if(pickedOriginals.has(local))return local;
+    const res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath},signal?{signal}:undefined);
+    if(closed || signal?.aborted){
+      releasePreviewUrl(res.dataUrl);
+      return null;
+    }
+    if(res.dataUrl?.startsWith('blob:'))signal?.addEventListener('abort',()=>releasePreviewUrl(res.dataUrl),{once:true});
+    return res.dataUrl || null;
+  }
+  effect(()=>{
+    if(closed)return;
+    const files=draftAttachments();
+    if(!files.length || ((mobile || isRemotePeer) && isDisconnected()))return;
+    const targets=files.filter(isDraftImageAttachment);
+    if(!targets.length)return;
+    queueMicrotask(()=>{
+      if(closed)return;
+      untracked(()=>{
+        for(const filePath of targets){
+          loadAttachmentPreview(filePath,false);
+        }
+      });
+    });
+  });
+
+  async function runUnrestrictedAction(item:WorkItem,fn:()=>Promise<void>,onError=(message:string)=>setStatus(message)){
+    if(isDisconnected() || working().some(w=>sameWork(w,item)))return false;
+    working.set([...working(),item]);
+    try{
+      await fn();
+      return true;
+    }catch(e){
+      const msg=formatAccessError(e);
+      if(optimisticConflictPattern.test(msg))void refresh(item.root);
+      onError(msg);
+      return false;
+    }finally{
+      working.set(working().filter(w=>w!==item));
+    }
+  }
+
+  function reclaimSession(root=activeRepo(),rid=requirement()){
+    if(!root || !rid)return Promise.resolve(false);
+    return runUnrestrictedAction({action:'handoff-reclaim',root,id:rid},async()=>{
+      const res=await request<RepoSnapshotResponse|{snapshot?:RepoSnapshotResponse}>('/handoff/reclaim',{root,requirement:rid});
+      const snapPayload=(res && typeof res==='object' && 'snapshot' in res && res.snapshot)?res.snapshot:res;
+      if(snapPayload && typeof snapPayload==='object' && ('seq' in snapPayload || 'delta' in snapPayload || 'unchanged' in snapPayload)){
+        const merged=ingestRepoSnapshot(root,snapPayload as RepoSnapshotResponse,snapshots()[root],true);
+        if(merged)storeSnapshot(root,merged);
+      }else{
+        await refresh(root);
+      }
+      federation?.onSessionTransferred?.();
+      notify(isRemotePeer?'会话已迁回当前 PC':'会话已迁回本机','success');
+    });
+  }
+
+  return {
+    request,peerId,isRemotePeer,peerRole,
+    bindFederation,
+    snapshotStore:()=>isSnapshotStoreUsable()?currentSnapshotStore():null,
+    activeSessionSlice:(root=activeRepo(),rid=requirement())=>
+      isSnapshotStoreUsable() && root?currentSnapshotStore().activeSessionSlice(machineId,root,rid):null,
+    repoSummary:(root=activeRepo())=>
+      isSnapshotStoreUsable() && root?currentSnapshotStore().repoSummary(machineId,root):null,
+    resolvePeerName:(id:string)=>federation?.resolvePeerName?.(id) || id,
+    canHandoff:()=>federation?.canHandoff?.()??false,
+    requestHandoff:(mode:'transfer'|'patch',root=activeRepo(),rid=requirement(),candidate=selectedRequirement()?.candidate)=>
+      federation?.onRequestHandoff?.(mode,root,rid,candidate),
+    jumpToPeer:(targetPcId:string,root=activeRepo(),rid=requirement())=>
+      federation?.onJumpToPeer?.(targetPcId,root,rid),
+    repos,expandedRepos,activeRepo,snapshots,repoFor,searchSessions,messageSearch,agentCatalog,
+    listSourceDirectory:async(root:string,path:string,signal:AbortSignal)=>{
+      const res=await request<SourceEntry[]|{entries:SourceEntry[]}>('/files/list',{root,path},{signal});
+      return Array.isArray(res)?res:(res?.entries??[]);
+    },
+    readSourceFile:async(root:string,path:string,signal:AbortSignal)=>{
+      const res=await request<string|{content:string}>('/files/read',{root,path},{signal});
+      return typeof res==='string'?res:(res?.content??'');
+    },
+    askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
+    snapshot,repo,requirement,selectedRequirement,messages,activeQuestion,questionKey,
+    sessionHandedOff,reclaimSession,
+    sessionReadOnly,setSessionReadOnly,sessionModeError,
+    status,setStatus,
+    deliveryError,clearDeliveryError:()=>deliveryError.set(null),
+    mobile,openNotification,pickStatus,cancelPick:()=>pickers()[draftKey()]?.controller.abort(),readOnly,disconnected:isDisconnected,busy,discussing,agents,setAgents,editAgentOptions,
+    addRepoOpen,setAddRepoOpen:(v:boolean)=>addRepoOpen.set(v),
+    addRepoPath,setAddRepoPath:(v:string)=>addRepoPath.set(v),
+    actionBusy,repoLoading:(root:string)=>loadingRoots().includes(root),adding,addRepoError,addRepoLoading,openAddRepoDialog,submitAddRepo,pickAndOpenRepo,
+    workspacesRepo,workspacesError,openWorkspaces,closeWorkspaces,activeInspector,previousInspector,inspectorAnimatedSeq,diffExpanded,
+    diffFilePickerOpen,setDiffFilePickerOpen:(v:boolean)=>diffFilePickerOpen.set(v),
+    openWideDiff,closeWideDiff,
+    setCanDock:(fn:()=>boolean)=>{canDockInspector=fn;},
+    openInspector,closeInspector,stepBackInspector,toggleTasksInspector,toggleSourceInspector,
+    removeRepo,toggleRepoExpanded,selectRequirement,startNewRequirement,refresh,refreshWorkspace,
+    sendCoordinator,sendDiscussion,confirmDiscussion,planDiscussion,submitFindings,setSkipVerification,reviewerEnabled,setReviewerEnabled,reviewerConfig,setReviewerConfig,manage,diff,reveal,removeWorktree,pruneWorktrees,
+    canAppendDraftText,appendDraftText,
+    draftKey,draftValue,setDraftValue,fillDraft,focusComposer,blurComposer,insertComposerNewline,bindComposer,unbindComposer,
+    composerEditing,composerComposing,newRequirementSeq,clearDraftFor,restoreDraftFor,
+    registerCodeRefDrag,codeRefDrop,
+    draftRefs,addCodeRef,removeCodeRef,highlightedCodeRefId,draftTask:()=>sessionReadOnly()?undefined:draftTasks()[draftKey()],selectDraftTask,removeDraftTask,
+    skills,skillsLoading,skillsError,skillsStale,loadSkills,
+    draftAttachments,attachPaths,removeAttachment,imagePreviews,messagePreviews,messageAttachments,
+    previewLoading:(path:string)=>previewReads().includes(path) || messagePreviewReads().includes(path),
+    messagePreviewLoading:(path:string)=>messagePreviewReads().includes(path),
+    pasting,picking,composerError,setComposerError,pasteFromEvent,pickFiles,loadAttachmentPreview,loadMessagePreview,loadFullImagePreview,
+    dispose
+  };
+}
+
+export type RepoStore=ReturnType<typeof createRepoStore>;

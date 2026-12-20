@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Avalonz | 图标与动效</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="catalog.js"></script>
+  <script defer src="icons.js"></script>
+  <script defer src="stage.js"></script>
+  <script defer src="preview.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <div class="brand">
+        <svg id="logo" viewBox="0 0 1254 1254" aria-hidden="true"></svg>
+        <strong>Avalonz</strong>
+        <h1>图标与动效</h1>
+      </div>
+      <div class="tools">
+        <label class="picker" title="动画速度">
+          <i data-icon="speed"></i>
+          <select id="speed" aria-label="动画速度">
+            <option value="0.25">0.25x</option>
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x</option>
+          </select>
+        </label>
+        <button id="theme" class="square"></button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="theatre" aria-label="黑猫与智能核心动效">
+      <div class="scene">
+        <svg id="art" viewBox="-600 -150 1200 300" aria-hidden="true"></svg>
+        <div class="overlay">
+          <div class="status" role="status"><span id="state"></span><small id="english"></small></div>
+          <div class="controls">
+            <button id="sequence"><i data-icon="play"></i>播放流程</button>
+            <button id="pause" class="square"></button>
+            <button id="replay" class="square" title="重播当前状态" aria-label="重播当前状态"><i data-icon="reuse"></i></button>
+          </div>
+        </div>
+      </div>
+      <div class="states" role="group" aria-label="选择动效"></div>
+    </section>
+    <section aria-labelledby="library">
+      <div class="heading">
+        <h2 id="library">功能图标 <span id="count" aria-live="polite"></span></h2>
+        <div class="filters">
+          <label class="search-field"><i data-icon="search"></i><input type="search" id="query" placeholder="搜索图标" aria-label="搜索图标名称或英文标识"></label>
+          <label class="picker"><i data-icon="size"></i>
+            <select id="size" aria-label="图标尺寸">
+              <option>14 px</option><option>16 px</option><option>18 px</option><option>20 px</option>
+              <option selected>24 px</option><option>32 px</option><option>48 px</option>
+            </select>
+          </label>
+          <label class="picker"><i data-icon="cursor"></i>
+            <select id="mode" aria-label="交互状态">
+              <option value="auto">交互预览</option>
+              <option value="hover">悬停</option>
+              <option value="press">按下</option>
+              <option value="on">选中</option>
+              <option value="off">禁用</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div id="categories" role="group" aria-label="按用途筛选"></div>
+      <div id="grid"></div>
+      <div id="empty" hidden>没有匹配的图标。<button>清除筛选</button></div>
+    </section>
+  </main>
+</body>
+</html>

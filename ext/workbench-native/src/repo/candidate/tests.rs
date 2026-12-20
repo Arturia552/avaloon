@@ -1,0 +1,261 @@
+use super::*;
+
+#[test]
+fn apply_test_review_line_anchor_deletion_mismatch_rejection_and_crlf_preservation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir)?;
+    git(&repo_dir, &["init", "-b", "main"])?;
+    git(&repo_dir, &["config", "core.autocrlf", "false"])?;
+    git(&repo_dir, &["config", "user.name", "Test"])?;
+    git(&repo_dir, &["config", "user.email", "test@example.com"])?;
+
+    let lf_content = concat!(
+        "fn helper() {}\n",
+        "#[test]\n",
+        "fn obsolete_one() {\n",
+        "    assert_eq!(\"中文旧用例\", \"中文旧用例\");\n",
+        "}\n",
+        "#[test]\n",
+        "fn keep_middle() {\n",
+        "    assert!(true);\n",
+        "}\n",
+        "#[test]\n",
+        "fn obsolete_two() {}\n",
+    );
+    let crlf_content = concat!(
+        "fn crlf_helper() {}\r\n",
+        "#[test]\r\n",
+        "fn crlf_obsolete() {\r\n",
+        "    let msg = \"保留换行\";\r\n",
+        "    assert!(!msg.is_empty());\r\n",
+        "}\r\n",
+        "#[test]\r\n",
+        "fn crlf_keep() {\r\n",
+        "    assert_eq!(1 + 1, 2);\r\n",
+        "}\r\n",
+    );
+    fs::write(repo_dir.join("tests_lf.rs"), lf_content.as_bytes())?;
+    fs::write(repo_dir.join("tests_crlf.rs"), crlf_content.as_bytes())?;
+    git(&repo_dir, &["add", "."])?;
+    git(&repo_dir, &["commit", "-m", "seed tests"])?;
+    let head = git(&repo_dir, &["rev-parse", "HEAD"])?;
+    let cancel = Cancellation::default();
+
+    // Empty removal returns the original HEAD without committing.
+    let unchanged = apply_test_review(
+        &repo_dir,
+        head.clone(),
+        TestReview { remove: vec![] },
+        &cancel,
+    )?;
+    assert_eq!(unchanged, head);
+
+    // Reject anchor mismatch without touching files or HEAD.
+    let mismatch = apply_test_review(
+        &repo_dir,
+        head.clone(),
+        TestReview {
+            remove: vec![TestCaseRange {
+                path: "tests_lf.rs".into(),
+                start_line: 2,
+                end_line: 5,
+                first_line: "#[test]".into(),
+                last_line: "wrong_closing_line".into(),
+            }],
+        },
+        &cancel,
+    );
+    assert!(mismatch.unwrap_err().to_string().contains("锚点不匹配"));
+    assert_eq!(git(&repo_dir, &["rev-parse", "HEAD"])?, head);
+    assert!(git(&repo_dir, &["status", "--porcelain", "-z"])?.is_empty());
+
+    // Reject empty anchor.
+    let empty_anchor = apply_test_review(
+        &repo_dir,
+        head.clone(),
+        TestReview {
+            remove: vec![TestCaseRange {
+                path: "tests_lf.rs".into(),
+                start_line: 2,
+                end_line: 5,
+                first_line: "   ".into(),
+                last_line: "}".into(),
+            }],
+        },
+        &cancel,
+    );
+    assert!(
+        empty_anchor
+            .unwrap_err()
+            .to_string()
+            .contains("锚点不能为空")
+    );
+
+    // Reject invalid line bounds (0-based, reversed, out-of-range).
+    for (start_line, end_line) in [(0, 2), (5, 2), (2, 99)] {
+        let bad_bounds = apply_test_review(
+            &repo_dir,
+            head.clone(),
+            TestReview {
+                remove: vec![TestCaseRange {
+                    path: "tests_lf.rs".into(),
+                    start_line,
+                    end_line,
+                    first_line: "#[test]".into(),
+                    last_line: "}".into(),
+                }],
+            },
+            &cancel,
+        );
+        assert!(bad_bounds.unwrap_err().to_string().contains("行号范围无效"));
+    }
+
+    // Reject overlapping closed intervals (boundary line 5 included in both).
+    let overlap = apply_test_review(
+        &repo_dir,
+        head.clone(),
+        TestReview {
+            remove: vec![
+                TestCaseRange {
+                    path: "tests_lf.rs".into(),
+                    start_line: 2,
+                    end_line: 5,
+                    first_line: "#[test]".into(),
+                    last_line: "}".into(),
+                },
+                TestCaseRange {
+                    path: "tests_lf.rs".into(),
+                    start_line: 5,
+                    end_line: 9,
+                    first_line: "}".into(),
+                    last_line: "}".into(),
+                },
+            ],
+        },
+        &cancel,
+    );
+    assert!(overlap.unwrap_err().to_string().contains("行号范围重叠"));
+
+    // Valid multi-file removal with unsorted ranges, trimmed anchors, UTF-8 text, and CRLF preservation.
+    let updated_head = apply_test_review(
+        &repo_dir,
+        head.clone(),
+        TestReview {
+            remove: vec![
+                TestCaseRange {
+                    path: "tests_lf.rs".into(),
+                    start_line: 10,
+                    end_line: 11,
+                    first_line: "  #[test]  ".into(),
+                    last_line: "fn obsolete_two() {}".into(),
+                },
+                TestCaseRange {
+                    path: "tests_lf.rs".into(),
+                    start_line: 2,
+                    end_line: 5,
+                    first_line: "#[test]".into(),
+                    last_line: "  }  ".into(),
+                },
+                TestCaseRange {
+                    path: "tests_crlf.rs".into(),
+                    start_line: 2,
+                    end_line: 6,
+                    first_line: "#[test]".into(),
+                    last_line: "}".into(),
+                },
+            ],
+        },
+        &cancel,
+    )?;
+    assert_ne!(updated_head, head);
+    assert_eq!(
+        git(&repo_dir, &["show", "-s", "--format=%B", &updated_head])?,
+        commit::TEST_SELECTION
+    );
+    assert!(git(&repo_dir, &["status", "--porcelain", "-z"])?.is_empty());
+
+    let new_lf = fs::read_to_string(repo_dir.join("tests_lf.rs"))?;
+    assert_eq!(
+        new_lf,
+        concat!(
+            "fn helper() {}\n",
+            "#[test]\n",
+            "fn keep_middle() {\n",
+            "    assert!(true);\n",
+            "}\n",
+        )
+    );
+    let new_crlf = fs::read_to_string(repo_dir.join("tests_crlf.rs"))?;
+    assert_eq!(
+        new_crlf,
+        concat!(
+            "fn crlf_helper() {}\r\n",
+            "#[test]\r\n",
+            "fn crlf_keep() {\r\n",
+            "    assert_eq!(1 + 1, 2);\r\n",
+            "}\r\n",
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn merge_requires_a_direct_request_for_the_same_candidate() -> Result<()> {
+    let ready = json!({
+        "state":"artifact_ready", "candidate":"abc", "rev":3, "branch":"main", "base":"base"
+    });
+    for input in [
+        "合并当前候选",
+        "  请把当前候选合并到目标分支。 ",
+        "确认合并现有候选到 main！",
+        "将这个候选版本合并至主分支",
+        "直接合并当前候选吧",
+        "Please MERGE the current candidate into main.",
+        "merge this candidate",
+    ] {
+        validate_merge_request(input, &ready, &ready).with_context(|| input)?;
+    }
+    for input in [
+        "直接合并！",
+        "不要合并当前候选",
+        "合并当前候选，先等等",
+        "可以合并当前候选吗",
+        "合并当前候选？",
+        "如果通过就合并当前候选",
+        "合并当前候选前需要做什么",
+        "讨论一下如何合并当前候选",
+        "合并当前候选方案",
+        "按照推荐来，直接合并",
+        "合并当前候选到 dev",
+        "\"合并当前候选\"",
+        "> 合并当前候选",
+        "`merge the current candidate`",
+        "never merge the current candidate",
+        "Merge this candidate?",
+        "merge this candidate if all checks pass",
+        "Let's discuss how to merge this candidate",
+        "git merge main",
+    ] {
+        assert!(
+            validate_merge_request(input, &ready, &ready).is_err(),
+            "{input}"
+        );
+    }
+    for (key, value) in [
+        ("state", json!("building")),
+        ("plan", json!("{}")),
+        ("candidate", json!("new")),
+        ("rev", json!(4)),
+        ("base", json!("other")),
+        ("branch", json!("dev")),
+    ] {
+        let mut current = ready.clone();
+        current[key] = value;
+        assert!(
+            validate_merge_request("合并当前候选", &ready, &current).is_err(),
+            "{key}"
+        );
+    }
+    Ok(())
+}

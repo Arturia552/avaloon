@@ -1,0 +1,31 @@
+{
+  "id": "dev.workbench.agent",
+  "name": "Avalonz",
+  "version": "0.0.1",
+  "build": 21,
+  "theme": "shared/theme.json",
+  "capabilities": {
+    "application": true,
+    "windows": true,
+    "openUrl": {
+      "schemes": [
+        "http",
+        "https"
+      ]
+    },
+    "notifications": true,
+    "clipboard": true,
+    "picker": true
+  },
+  "entry": "App.tsx",
+  "singleInstance": true,
+  "application": {
+    "quitMode": "explicit"
+  },
+  "dependencies": {
+    "workbench-native": {
+      "path": "ext/workbench-native"
+    }
+  },
+  "icon": "desktop/icon-transparent.png"
+}

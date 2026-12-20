@@ -1,0 +1,629 @@
+export type NativeDiffSide='old'|'new';
+
+export type NativeDiffFileStat={
+  path:string;
+  added:number;
+  removed:number;
+  binary?:boolean|null;
+};
+
+export type NativeDiffHunk={
+  file:number;
+  oldStart:number;
+  oldLines:number;
+  newStart:number;
+  newLines:number;
+};
+
+export type NativeDiffLineRange={
+  side:NativeDiffSide;
+  start:number;
+  end:number;
+};
+
+export type NativeDiffAnnotationTarget={
+  side:NativeDiffSide;
+  line:number;
+};
+
+export type NativeDiffSourceLineSpan={
+  startLine:number;
+  endLine:number;
+};
+
+export type NativeCodeReference={
+  id:string;
+  path:string;
+  label:string;
+  text:string;
+};
+
+export type NativeSkillWorkflowInput={
+  name:string;
+  description:string;
+  deprecated:boolean;
+};
+
+export type NativeSkillInput={
+  name:string;
+  description:string;
+  workflows?:NativeSkillWorkflowInput[]|null;
+};
+
+export type NativeSkillWorkflow={
+  name:string;
+  description?:string;
+  deprecated?:boolean;
+};
+
+export type NativeSkill={
+  name:string;
+  description?:string;
+  workflows?:NativeSkillWorkflow[]|null;
+};
+
+export type NativeSkillMention={
+  name:string;
+  start:number;
+  end:number;
+};
+
+export type NativeSkillCaretMatch={
+  start:number;
+  end:number;
+  query:string;
+};
+
+export type NativeLeadingSkills={
+  skills:NativeSkill[];
+  prefix:string;
+  body:string;
+};
+
+export type NativeOutgoingSkillHit={
+  token:string;
+  skill:NativeSkill;
+  start:number;
+};
+
+export type NativeMarkdownExtension={
+  name:string;
+  pattern:string;
+};
+
+export type NativePreparedOutgoingSkills={
+  markdown:string;
+  tokens:NativeOutgoingSkillHit[];
+  extensions:NativeMarkdownExtension[];
+};
+
+export type NativeSkillCatalogEntryInput={
+  name:string;
+  description:string;
+};
+
+export type NativeLeadingSkillIndices={
+  indices:number[];
+  prefix:string;
+  body:string;
+};
+
+export type NativeOutgoingSkillIndexHit={
+  token:string;
+  skillIndex:number;
+  start:number;
+};
+
+export type NativePreparedOutgoingSkillIndices={
+  markdown:string;
+  tokens:NativeOutgoingSkillIndexHit[];
+  extensions:NativeMarkdownExtension[];
+};
+
+export type NativeSnapshotCandidateReviewInput={
+  status:string;
+};
+
+export type NativeSnapshotRequirementInput={
+  id:string;
+  goal:string;
+  state:string;
+  candidateReview?:NativeSnapshotCandidateReviewInput|null;
+};
+
+export type NativeSnapshotMessageInput={
+  requirement:string;
+  content:string;
+};
+
+export type NativeSnapshotSessionRepoInput={
+  root:string;
+  branch:string;
+  requirements:NativeSnapshotRequirementInput[];
+  messages:NativeSnapshotMessageInput[];
+};
+
+export type NativeSessionSearchHit={
+  root:string;
+  id:string;
+  state:string;
+  title:string;
+  subtitle:string;
+  score:number;
+  rank:number;
+  order:number;
+};
+
+export type NativeTerminalStatus='running'|'exited';
+
+export type NativeTerminalStreamEventKind='output'|'state'|'closed'|'resync';
+
+export type NativeTerminalOutputAction='ignored'|'buffered'|'reattach'|'reattachReset';
+
+export type NativeTerminalResyncAction='ignore'|'resume'|'resumeReset';
+
+export type NativeTerminalKeyModifiers={
+  ctrl?:boolean;
+  alt?:boolean;
+  shift?:boolean;
+  meta?:boolean;
+  applicationCursor?:boolean;
+};
+
+export type NativeTrimmedUtf8Tail={
+  text:string;
+  bytes:number;
+};
+
+export type NativeTerminalRepoCacheEntry={
+  generation:number;
+  cursor:number;
+  replayBuffer:string;
+  replayBytes:number;
+  replayComplete:boolean;
+  interacted?:boolean|null;
+  title?:string|null;
+};
+
+export type NativeTerminalAttachCursor={
+  generation:number;
+  cursor:number;
+};
+
+export type NativeTerminalAttachInput={
+  root:string;
+  inputStream?:string|null;
+  generation:number;
+  status:NativeTerminalStatus;
+  interacted?:boolean|null;
+  reset:boolean;
+  startOffset:number;
+  cursor:number;
+  data?:string;
+  isRestart?:boolean;
+  useCachedCursor?:boolean;
+};
+
+export type NativeTerminalAttachPlan={
+  reset:boolean;
+  write:string;
+  title?:string|null;
+  interacted:boolean;
+  resetInput:boolean;
+};
+
+export type NativeTerminalOutputBatch={
+  root:string;
+  generation:number;
+  cursor:number;
+  data:string;
+};
+
+export type NativeTerminalOutputIngestResult={
+  action:NativeTerminalOutputAction;
+  flushed?:NativeTerminalOutputBatch|null;
+};
+
+export type NativeTerminalStreamEvent={
+  kind:NativeTerminalStreamEventKind;
+  root:string;
+  generation:number;
+  startOffset?:number|null;
+  cursor?:number|null;
+  data?:string|null;
+  status?:NativeTerminalStatus|null;
+  exitCode?:number|null;
+  shell?:string|null;
+  cols?:number|null;
+  rows?:number|null;
+  activeClientId?:string|null;
+  interacted?:boolean|null;
+  peerId?:string|null;
+};
+
+export type NativeTerminalInputChunk={
+  ticket:number;
+  data:string;
+  stream?:string|null;
+  seq?:number|null;
+};
+
+export type NativeKeepAliveAttachUpdate={
+  root:string;
+  generation?:number|null;
+  status?:NativeTerminalStatus|null;
+  interacted?:boolean|null;
+  restart?:boolean;
+  inputStream?:string|null;
+};
+
+export type NativeKeepAliveInputAck={
+  root:string;
+  ok?:boolean;
+  buffered?:boolean;
+  orderStream?:string|null;
+};
+
+export interface NativeDiffIndex{
+  stats():NativeDiffFileStat[];
+  readonly fileCount:number;
+  fileDiff(targetPath:string):string|null;
+  hunkCodeReference(hunk:NativeDiffHunk):NativeCodeReference|null;
+  lineCodeReference(range:NativeDiffLineRange):NativeCodeReference|null;
+  annotationTarget(
+    startLine:number,
+    endLine?:number|null,
+    side?:NativeDiffSide|null
+  ):NativeDiffAnnotationTarget|null;
+  sourceRange(side:NativeDiffSide,start:number,end:number):NativeDiffSourceLineSpan|null;
+  dispose():void;
+}
+
+export type NativeDiffIndexConstructor=new(
+  patch:string,
+  paths?:string[]|null
+)=>NativeDiffIndex;
+
+export interface NativeSkillCatalog{
+  readonly size:number;
+  splitLeadingSkills(text:string):NativeLeadingSkillIndices;
+  filterSkills(query:string):number[];
+  prepareOutgoingSkills(body:string):NativePreparedOutgoingSkillIndices|null;
+  dispose():void;
+}
+
+export type NativeSkillCatalogConstructor=new(
+  skills:NativeSkillCatalogEntryInput[]
+)=>NativeSkillCatalog;
+
+export interface NativeTextEngine{
+  parsePatchStats(patch:string):NativeDiffFileStat[];
+  extractFileDiff(patch:string,targetPath:string):string|null;
+  skillMentions(text:string):NativeSkillMention[];
+  skillAtCaret(text:string,start:number,end:number):NativeSkillCaretMatch|null;
+  splitLeadingSkills(text:string,catalog:NativeSkillInput[]):NativeLeadingSkills;
+  filterSkills(catalog:NativeSkillInput[],query:string):NativeSkill[];
+  prepareOutgoingSkills(body:string,skills:NativeSkillInput[]):NativePreparedOutgoingSkills|null;
+  searchSnapshotSessions(
+    repos:NativeSnapshotSessionRepoInput[],
+    pcName:string,
+    tokens:string[],
+    limit:number
+  ):NativeSessionSearchHit[];
+  compareVersions(a:string,b:string):number|null;
+}
+
+export interface NativeTerminalClientEngine{
+  prepareAttach(root:string,resetCursor?:boolean|null):NativeTerminalAttachCursor|null;
+  applyAttachResponse(input:NativeTerminalAttachInput):NativeTerminalAttachPlan;
+  ingestOutput(
+    root:string,
+    generation:number,
+    startOffset:number,
+    cursor:number,
+    data:string
+  ):NativeTerminalOutputIngestResult;
+  flushOutputBatch():NativeTerminalOutputBatch|null;
+  evaluateResync(
+    activeRoot:string,
+    eventRoot:string,
+    eventGeneration:number
+  ):NativeTerminalResyncAction;
+  noteStateGeneration(generation:number):void;
+  resetActiveSession():void;
+  detachView():void;
+  removeRepo(root:string):void;
+  setTitle(root:string,title:string):void;
+  setInteracted(root:string,interacted:boolean):void;
+  isInteracted(root:string):boolean;
+  cachedState(root:string):NativeTerminalRepoCacheEntry|null;
+  pushPendingEvent(activeRoot:string,event:NativeTerminalStreamEvent):void;
+  takePendingEvents():NativeTerminalStreamEvent[];
+  clearPendingEvents():void;
+  enqueueInput(data:string):boolean;
+  drainInputChunks():NativeTerminalInputChunk[];
+  ackInputChunk(ticket:number):boolean;
+  clearPendingInput():void;
+  readonly inputStream:string|null;
+  readonly pendingInputBytes:number;
+  readonly inFlightInputCount:number;
+  readonly keepAliveActive:boolean;
+  keepAliveInputSession(root:string,orderStream?:string|null):number|null;
+  keepAliveOnEvent(event:NativeTerminalStreamEvent):boolean;
+  keepAliveOnInputSuccess(ack:NativeKeepAliveInputAck):boolean;
+  keepAliveOnCloseSuccess(root:string):boolean;
+  keepAliveOnAttachSuccess(update:NativeKeepAliveAttachUpdate):boolean;
+  keepAliveClear():boolean;
+  dispose():void;
+}
+
+export type NativeTerminalClientEngineConstructor=new()=>NativeTerminalClientEngine;
+
+export interface NativeTerminalKeyEncoder{
+  encodeCtrlKey(ch:string):string|null;
+  encodeTerminalKey(key:string,modifiers?:NativeTerminalKeyModifiers|null):string|null;
+  encodeBracketedPaste(text:string,bracketed?:boolean|null):string;
+  utf8ByteLength(text:string):number;
+  sliceUtf8FromByteOffset(text:string,skipBytes:number):string|null;
+  trimUtf8Tail(text:string,maxBytes:number):NativeTrimmedUtf8Tail;
+}
+
+export type NativeSnapshotApplyKind='ignored'|'unchanged'|'updated';
+
+export type NativeSnapshotApplyResult={
+  kind:NativeSnapshotApplyKind;
+  snapshot?:unknown;
+  messagesChanged:boolean;
+  canTrackDelta:boolean;
+  updated:number[];
+  attachmentsChanged:number[];
+  cursor?:number|null;
+  timelineChanged:boolean;
+  afterTimeline:number;
+};
+
+export type NativeSnapshotIngestResult={
+  kind:NativeSnapshotApplyKind;
+  seq?:number|null;
+  stateHash?:string|null;
+  messagesChanged:boolean;
+  canTrackDelta:boolean;
+  updated:number[];
+  attachmentsChanged:number[];
+  cursor?:number|null;
+  timelineChanged:boolean;
+  afterTimeline:number;
+  updatedMessages:unknown[];
+  appendedMessages:unknown[];
+};
+
+export type NativeSnapshotCursor={
+  seq:number;
+  stateHash?:string|null;
+  afterMessage?:number|null;
+  afterTimeline:number;
+};
+
+export type NativeFederationMachineScope={
+  pcId:string;
+  pcName?:string;
+  isLocal?:boolean;
+  roots:string[];
+};
+
+export type NativeFederationSearchRoot={
+  root:string;
+  branch?:string;
+};
+
+export type NativeFederationSearchMachine={
+  pcId:string;
+  pcName?:string;
+  roots:NativeFederationSearchRoot[];
+};
+
+export type NativeCrossPcAttentionItem={
+  key:string;
+  pcId:string;
+  pcName:string;
+  isLocal:boolean;
+  root:string;
+  repoName:string;
+  requirementId:string;
+  title:string;
+  badge:string;
+  tone:string;
+};
+
+export type NativeFederatedSessionSearchHit=NativeSessionSearchHit & {
+  pcId:string;
+  pcName:string;
+};
+
+export type NativeRequirementSummary={
+  id:string;
+  goal:string;
+  state:string;
+  executionState?:string|null;
+  readOnly:boolean;
+  handedOff:boolean;
+  hasQuestion:boolean;
+  candidate?:string|null;
+  reviewStatus?:string|null;
+};
+
+export type NativeRepoSnapshotSummary={
+  pcId:string;
+  root:string;
+  repoName:string;
+  branch:string;
+  seq:number;
+  stateHash?:string|null;
+  requirementCount:number;
+  activeCount:number;
+  runningCount:number;
+  latestRequirementId?:string|null;
+  requirements:NativeRequirementSummary[];
+};
+
+export type NativeActiveSessionSlice={
+  seq:number;
+  stateHash?:string|null;
+  repo:unknown;
+  project:unknown;
+  spaces:unknown;
+  requirement?:unknown;
+  tasks:unknown[];
+  messages:unknown[];
+  timeline:unknown[];
+  cursor?:number|null;
+  afterTimeline:number;
+};
+
+export interface NativeSnapshotEngine{
+  applyRepoSnapshotResponse(prev:unknown|null,response:unknown):NativeSnapshotApplyResult;
+  messageCursor(messages:unknown[]):number|null;
+  timelineCursor(timeline:unknown[]):number;
+}
+
+export interface NativeFederationSnapshotStore{
+  readonly machineCount:number;
+  readonly repoCount:number;
+  ingestResponse(pcId:string,root:string,response:unknown):NativeSnapshotIngestResult;
+  removeMachine(pcId:string):boolean;
+  removeRepo(pcId:string,root:string):boolean;
+  clear():void;
+  snapshot(pcId:string,root:string):unknown|null;
+  lightweightSnapshot(pcId:string,root:string):unknown|null;
+  activeSessionSlice(pcId:string,root:string,requirementId:string):NativeActiveSessionSlice|null;
+  cursor(pcId:string,root:string):NativeSnapshotCursor|null;
+  repoSummary(pcId:string,root:string):NativeRepoSnapshotSummary|null;
+  repoSummaries(machines:NativeFederationMachineScope[]):NativeRepoSnapshotSummary[];
+  machineRunningCount(pcId:string,roots:string[]):number;
+  attentionInbox(machines:NativeFederationMachineScope[]):NativeCrossPcAttentionItem[];
+  searchMachine(
+    pcId:string,
+    roots:NativeFederationSearchRoot[],
+    pcName:string,
+    tokens:string[],
+    limit:number
+  ):NativeSessionSearchHit[];
+  searchSessions(
+    machines:NativeFederationSearchMachine[],
+    tokens:string[],
+    limit:number
+  ):NativeFederatedSessionSearchHit[];
+  dispose():void;
+}
+
+export type NativeFederationSnapshotStoreConstructor=new()=>NativeFederationSnapshotStore;
+
+export type NativeEngines={
+  DiffIndex?:NativeDiffIndexConstructor|null;
+  SkillCatalog?:NativeSkillCatalogConstructor|null;
+  TextEngine?:NativeTextEngine|null;
+  SnapshotEngine?:NativeSnapshotEngine|null;
+  FederationSnapshotStore?:NativeFederationSnapshotStoreConstructor|null;
+  TerminalClientEngine?:NativeTerminalClientEngineConstructor|null;
+  TerminalKeyEncoder?:NativeTerminalKeyEncoder|null;
+};
+
+let registered:{
+  DiffIndex:NativeDiffIndexConstructor|null;
+  SkillCatalog:NativeSkillCatalogConstructor|null;
+  TextEngine:NativeTextEngine|null;
+  SnapshotEngine:NativeSnapshotEngine|null;
+  FederationSnapshotStore:NativeFederationSnapshotStoreConstructor|null;
+  TerminalClientEngine:NativeTerminalClientEngineConstructor|null;
+  TerminalKeyEncoder:NativeTerminalKeyEncoder|null;
+}={
+  DiffIndex:null,
+  SkillCatalog:null,
+  TextEngine:null,
+  SnapshotEngine:null,
+  FederationSnapshotStore:null,
+  TerminalClientEngine:null,
+  TerminalKeyEncoder:null
+};
+
+function isTextEngine(value:NativeTextEngine|null|undefined):value is NativeTextEngine{
+  return !!value
+    && typeof value.parsePatchStats==='function'
+    && typeof value.extractFileDiff==='function'
+    && typeof value.skillMentions==='function'
+    && typeof value.skillAtCaret==='function'
+    && typeof value.splitLeadingSkills==='function'
+    && typeof value.filterSkills==='function'
+    && typeof value.prepareOutgoingSkills==='function'
+    && typeof value.searchSnapshotSessions==='function'
+    && typeof value.compareVersions==='function';
+}
+
+function isTerminalKeyEncoder(value:NativeTerminalKeyEncoder|null|undefined):value is NativeTerminalKeyEncoder{
+  return !!value
+    && typeof value.encodeCtrlKey==='function'
+    && typeof value.encodeTerminalKey==='function'
+    && typeof value.encodeBracketedPaste==='function'
+    && typeof value.utf8ByteLength==='function'
+    && typeof value.sliceUtf8FromByteOffset==='function'
+    && typeof value.trimUtf8Tail==='function';
+}
+
+function isSnapshotEngine(value:NativeSnapshotEngine|null|undefined):value is NativeSnapshotEngine{
+  return !!value
+    && typeof value.applyRepoSnapshotResponse==='function'
+    && typeof value.messageCursor==='function'
+    && typeof value.timelineCursor==='function';
+}
+
+export function registerNativeEngines(engines:NativeEngines|null):void{
+  if(!engines){
+    registered={
+      DiffIndex:null,
+      SkillCatalog:null,
+      TextEngine:null,
+      SnapshotEngine:null,
+      FederationSnapshotStore:null,
+      TerminalClientEngine:null,
+      TerminalKeyEncoder:null
+    };
+    return;
+  }
+  registered={
+    DiffIndex:typeof engines.DiffIndex==='function'?engines.DiffIndex:null,
+    SkillCatalog:typeof engines.SkillCatalog==='function'?engines.SkillCatalog:null,
+    TextEngine:isTextEngine(engines.TextEngine)?engines.TextEngine:null,
+    SnapshotEngine:isSnapshotEngine(engines.SnapshotEngine)?engines.SnapshotEngine:null,
+    FederationSnapshotStore:typeof engines.FederationSnapshotStore==='function'?engines.FederationSnapshotStore:null,
+    TerminalClientEngine:typeof engines.TerminalClientEngine==='function'?engines.TerminalClientEngine:null,
+    TerminalKeyEncoder:isTerminalKeyEncoder(engines.TerminalKeyEncoder)?engines.TerminalKeyEncoder:null
+  };
+}
+
+export function getNativeDiffIndex():NativeDiffIndexConstructor|null{
+  return registered.DiffIndex;
+}
+
+export function getNativeSkillCatalog():NativeSkillCatalogConstructor|null{
+  return registered.SkillCatalog;
+}
+
+export function getNativeTextEngine():NativeTextEngine|null{
+  return registered.TextEngine;
+}
+
+export function getNativeSnapshotEngine():NativeSnapshotEngine|null{
+  return registered.SnapshotEngine;
+}
+
+export function getNativeFederationSnapshotStore():NativeFederationSnapshotStoreConstructor|null{
+  return registered.FederationSnapshotStore;
+}
+
+export function getNativeTerminalClientEngine():NativeTerminalClientEngineConstructor|null{
+  return registered.TerminalClientEngine;
+}
+
+export function getNativeTerminalKeyEncoder():NativeTerminalKeyEncoder|null{
+  return registered.TerminalKeyEncoder;
+}

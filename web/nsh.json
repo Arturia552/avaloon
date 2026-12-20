@@ -1,0 +1,16 @@
+{
+  "id": "dev.workbench.webpreview",
+  "name": "Avalonz",
+  "version": "0.0.1",
+  "icon": "../desktop/icon.png",
+  "theme": "../shared/theme.json",
+  "capabilities": {
+    "clipboard": true,
+    "openUrl": {
+      "schemes": [
+        "http",
+        "https"
+      ]
+    }
+  }
+}

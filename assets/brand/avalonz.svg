@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254" fill="#0d1019">
+  <title>Avalonz</title>
+  <style>
+    @media (prefers-reduced-motion:no-preference) {
+      .eyes {transform-origin:426px 375px;animation:blink 5.2s infinite}
+      .tail {transform-origin:690px 1080px;stroke-dasharray:1;animation:wake .54s ease-out,sway 5.2s ease-in-out infinite}
+    }
+    @keyframes blink {0%,47%,51%,100%{transform:scaleY(1)}49%{transform:scaleY(.04)}}
+    @keyframes wake {from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+    @keyframes sway {25%{transform:rotate(3deg)}75%{transform:rotate(-3deg)}}
+  </style>
+  <path d="M250 467C30 684 259 770 205 1044Q136 1044 139 1110Q139 1124 155 1124H252Q241 1097 264 1067L285 909C302 777 402 711 463 714C350 771 274 950 376 1051C311 1028 266 1065 274 1112Q276 1124 289 1124H701L699 1045C783 861 722 671 515 577Q463 553 456 500Z"/>
+  <path class="tail" pathLength="1" d="M644 1083C803 1098 830 1024 1052 812Q1062 802 1051 793L843 599" fill="none" stroke="#0d1019" stroke-width="89" stroke-linecap="round"/>
+  <path d="M240 271C272 174 362 79 397 85C417 86 433 161 438 215C465 218 493 231 509 238C567 199 650 167 663 177C676 188 634 279 607 319C649 399 612 494 511 523C428 548 281 525 230 487C171 431 178 343 240 271Z M389 424Q330 369 249 376Q327 390 389 424M385 437Q315 402 248 425Q307 420 385 437M382 451Q319 435 270 473Q329 453 382 451M577 464Q631 467 670 499Q633 480 570 475M567 481Q626 498 650 538Q608 502 556 490"/>
+  <path fill="#4ce9c4" d="M498 434Q542 436 530 449L513 463Q509 467 506 462L494 441Q491 434 498 434"/>
+  <g class="eyes">
+    <path fill="#4ce9c4" d="M359 306C334 373 408 422 460 404C468 359 411 311 359 306M541 424C541 394 578 370 607 376C612 415 578 448 541 424"/>
+    <g transform="rotate(13 426 355)">
+      <ellipse cx="426" cy="354" rx="13" ry="35"/>
+      <ellipse cx="583" cy="355" rx="9" ry="28"/>
+    </g>
+  </g>
+</svg>

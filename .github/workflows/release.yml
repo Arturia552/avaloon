@@ -1,0 +1,1135 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode: release (build & publish) or rebuild-manifest (recover *-latest update.json)'
+        type: choice
+        required: true
+        default: release
+        options:
+          - release
+          - rebuild-manifest
+      platform:
+        description: 'Target platform (auto detects unreleased platforms in release mode)'
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - windows
+          - android
+          - all
+      tag:
+        description: 'Formal release tag for rebuild-manifest (optional; defaults to latest formal release)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  NSH_VERSION: v0.10.0
+  RUST_VERSION: '1.97'
+  NODE_VERSION: '24'
+  INNO_SETUP_VERSION: '6.4.3'
+  JAVA_VERSION: '17'
+  ANDROID_PLATFORM_VERSION: '35'
+  ANDROID_BUILD_TOOLS_VERSION: '35.0.1'
+  ANDROID_NDK_VERSION: '27.2.12479018'
+  COSIGN_VERSION: v3.1.5
+
+jobs:
+  detect:
+    name: Detect release changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.decision.outputs.mode }}
+      repository: ${{ steps.decision.outputs.repository }}
+      commit: ${{ steps.decision.outputs.commit }}
+      windows_release: ${{ steps.decision.outputs.windows_release }}
+      windows_version: ${{ steps.decision.outputs.windows_version }}
+      windows_tag: ${{ steps.decision.outputs.windows_tag }}
+      windows_notes_path: ${{ steps.decision.outputs.windows_notes_path }}
+      windows_status: ${{ steps.decision.outputs.windows_status }}
+      android_release: ${{ steps.decision.outputs.android_release }}
+      android_version: ${{ steps.decision.outputs.android_version }}
+      android_build: ${{ steps.decision.outputs.android_build }}
+      android_tag: ${{ steps.decision.outputs.android_tag }}
+      android_notes_path: ${{ steps.decision.outputs.android_notes_path }}
+      android_status: ${{ steps.decision.outputs.android_status }}
+      rebuild_windows: ${{ steps.decision.outputs.rebuild_windows }}
+      rebuild_windows_tag: ${{ steps.decision.outputs.rebuild_windows_tag }}
+      rebuild_android: ${{ steps.decision.outputs.rebuild_android }}
+      rebuild_android_tag: ${{ steps.decision.outputs.rebuild_android_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Evaluate release or manifest rebuild plan
+        id: decision
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Release workflow may only run on refs/heads/main (got ${GITHUB_REF})."
+            exit 1
+          fi
+
+          config_repo="$(node --input-type=module -e '
+            import { loadReleaseConfig } from "./scripts/release/release.mjs";
+            process.stdout.write(loadReleaseConfig().repository);
+          ')"
+
+          if [ "${GITHUB_REPOSITORY}" != "${config_repo}" ]; then
+            if [ "${EVENT_NAME}" = "push" ]; then
+              echo "::notice::Skipping release detection on ${GITHUB_REPOSITORY} (configured repository is ${config_repo})."
+              {
+                echo "mode=release"
+                echo "repository=${config_repo}"
+                echo "commit=${GITHUB_SHA}"
+                echo "windows_release=false"
+                echo "windows_version="
+                echo "windows_tag="
+                echo "windows_notes_path="
+                echo "windows_status=skipped"
+                echo "android_release=false"
+                echo "android_version="
+                echo "android_build="
+                echo "android_tag="
+                echo "android_notes_path="
+                echo "android_status=skipped"
+                echo "rebuild_windows=false"
+                echo "rebuild_windows_tag="
+                echo "rebuild_android=false"
+                echo "rebuild_android_tag="
+              } >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "::error::Workflow repository (${GITHUB_REPOSITORY}) does not match scripts/release/config.json (${config_repo})."
+            exit 1
+          fi
+
+          mode="release"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            mode="${INPUT_MODE:-release}"
+          fi
+
+          if [ "${mode}" = "rebuild-manifest" ]; then
+            CONFIG_REPO="${config_repo}" node --input-type=module -e '
+              import { appendFileSync } from "node:fs";
+              import { parseReleaseTag } from "./scripts/release/release.mjs";
+
+              const platform = (process.env.INPUT_PLATFORM || "auto").trim();
+              const rawTag = (process.env.INPUT_TAG || "").trim();
+              let rebuildWindows = false;
+              let rebuildAndroid = false;
+              let rebuildWindowsTag = "";
+              let rebuildAndroidTag = "";
+
+              if (rawTag) {
+                const parsed = parseReleaseTag(rawTag);
+                if (platform !== "auto" && platform !== parsed.platform) {
+                  throw new Error(`Input tag ${rawTag} belongs to ${parsed.platform}, which conflicts with platform=${platform}`);
+                }
+                if (parsed.platform === "windows") {
+                  rebuildWindows = true;
+                  rebuildWindowsTag = rawTag;
+                } else {
+                  rebuildAndroid = true;
+                  rebuildAndroidTag = rawTag;
+                }
+              } else if (platform === "windows") {
+                rebuildWindows = true;
+              } else if (platform === "android") {
+                rebuildAndroid = true;
+              } else if (platform === "all") {
+                rebuildWindows = true;
+                rebuildAndroid = true;
+              } else {
+                throw new Error("For rebuild-manifest without a tag, select platform windows, android, or all.");
+              }
+
+              const outputs = [
+                "mode=rebuild-manifest",
+                `repository=${process.env.CONFIG_REPO}`,
+                `commit=${process.env.GITHUB_SHA}`,
+                "windows_release=false",
+                "windows_version=",
+                "windows_tag=",
+                "windows_notes_path=",
+                "windows_status=skipped",
+                "android_release=false",
+                "android_version=",
+                "android_build=",
+                "android_tag=",
+                "android_notes_path=",
+                "android_status=skipped",
+                `rebuild_windows=${rebuildWindows}`,
+                `rebuild_windows_tag=${rebuildWindowsTag}`,
+                `rebuild_android=${rebuildAndroid}`,
+                `rebuild_android_tag=${rebuildAndroidTag}`,
+              ];
+              appendFileSync(process.env.GITHUB_OUTPUT, `${outputs.join("\n")}\n`, "utf8");
+
+              const summary = [
+                "### Fixed Manifest Rebuild Plan",
+                "",
+                "| Platform | Rebuild | Source Tag |",
+                "| --- | --- | --- |",
+                `| Windows | ${rebuildWindows ? "Yes" : "No"} | \`${rebuildWindowsTag || "latest formal release"}\` |`,
+                `| Android | ${rebuildAndroid ? "Yes" : "No"} | \`${rebuildAndroidTag || "latest formal release"}\` |`,
+                "",
+              ];
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join("\n")}\n`, "utf8");
+            '
+            exit 0
+          fi
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            echo "::error::Input 'tag' is only valid when mode is 'rebuild-manifest'."
+            exit 1
+          fi
+
+          basic_auth="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+          detect_args=(scripts/release/release.mjs detect --after "${GITHUB_SHA}")
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if [ -n "${EVENT_BEFORE}" ] && [ "${EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+              if ! git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+                GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
+                  git fetch --no-tags origin "${EVENT_BEFORE}"
+              fi
+            fi
+            detect_args+=(--before "${EVENT_BEFORE}" --platform auto)
+          else
+            detect_args+=(--platform "${INPUT_PLATFORM:-auto}")
+          fi
+
+          detect_json="${RUNNER_TEMP}/detect.json"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
+            node "${detect_args[@]}" > "${detect_json}"
+          cat "${detect_json}"
+
+          DETECT_JSON="${detect_json}" node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+
+            const data = JSON.parse(readFileSync(process.env.DETECT_JSON, "utf8"));
+            const w = data.windows;
+            const a = data.android;
+
+            for (const [label, item] of [["Windows", w], ["Android", a]]) {
+              if (item.status === "paused") {
+                const detail = item.pauseReason || "Missing release notes";
+                const msg = `${detail}. Add ${item.notesPath} and push to main (or trigger workflow_dispatch in release mode) to resume without bumping version.`;
+                console.log(`::warning title=${label} release paused::${msg}`);
+              }
+            }
+
+            const outputs = [
+              "mode=release",
+              `repository=${data.repository}`,
+              `commit=${data.commit}`,
+              `windows_release=${Boolean(w.shouldRelease)}`,
+              `windows_version=${w.version ?? ""}`,
+              `windows_tag=${w.tag ?? ""}`,
+              `windows_notes_path=${w.notesPath ?? ""}`,
+              `windows_status=${w.status ?? "skipped"}`,
+              `android_release=${Boolean(a.shouldRelease)}`,
+              `android_version=${a.version ?? ""}`,
+              `android_build=${a.build ?? ""}`,
+              `android_tag=${a.tag ?? ""}`,
+              `android_notes_path=${a.notesPath ?? ""}`,
+              `android_status=${a.status ?? "skipped"}`,
+              "rebuild_windows=false",
+              "rebuild_windows_tag=",
+              "rebuild_android=false",
+              "rebuild_android_tag=",
+            ];
+            appendFileSync(process.env.GITHUB_OUTPUT, `${outputs.join("\n")}\n`, "utf8");
+
+            const row = (label, item) => {
+              const version = item.platform === "android" && item.build
+                ? `${item.version ?? "-"} (build ${item.build})`
+                : (item.version ?? "-");
+              const detail = item.pauseReason || item.reason || item.trigger || "-";
+              return `| ${label} | ${item.status} | \`${version}\` | \`${item.tag ?? "-"}\` | ${detail} |`;
+            };
+            const summary = [
+              "### Release Detection Summary",
+              "",
+              `- Commit: \`${data.commit}\``,
+              `- Platform filter: \`${data.platformFilter}\``,
+              "",
+              "| Platform | Status | Version | Tag | Detail |",
+              "| --- | --- | --- | --- | --- |",
+              row("Windows", w),
+              row("Android", a),
+              "",
+            ];
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join("\n")}\n`, "utf8");
+          '
+          rm -f "${detect_json}"
+
+  build-windows:
+    name: Build Windows (pre-approval)
+    needs: [detect]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      needs.detect.outputs.mode == 'release' &&
+      needs.detect.outputs.windows_release == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      installer_sha256: ${{ steps.package.outputs.installer_sha256 }}
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default $env:RUST_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rustc = rustup which rustc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTC=$rustc" >> $env:GITHUB_ENV
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install NSH ${{ env.NSH_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $env:NSH_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'nsh-release'
+          $installer = Join-Path $env:RUNNER_TEMP 'install-nsh.ps1'
+          Invoke-WebRequest "https://github.com/longbridge/nsh/releases/download/$env:NSH_VERSION/install.ps1" -OutFile $installer
+          $global:LASTEXITCODE = 0
+          & $installer
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+          $nshBin = Join-Path $env:NSH_INSTALL_DIR 'bin'
+          $nshExe = Join-Path $nshBin 'nsh.exe'
+          if (!(Test-Path -LiteralPath $nshExe -PathType Leaf)) {
+            throw "nsh.exe not found at $nshExe"
+          }
+          $nshBin >> $env:GITHUB_PATH
+          $versionOutput = & $nshExe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host $versionOutput
+          $expectedVersion = $env:NSH_VERSION.TrimStart('v')
+          if ($versionOutput -notmatch ([regex]::Escape($expectedVersion))) {
+            throw "Installed NSH version '$versionOutput' does not match expected $expectedVersion"
+          }
+
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $innoCandidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6')
+          )
+          $innoDir = $innoCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'ISCC.exe')) } | Select-Object -First 1
+          if (-not $innoDir) {
+            choco install innosetup --version=$env:INNO_SETUP_VERSION --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $innoDir = $innoCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'ISCC.exe')) } | Select-Object -First 1
+          }
+          if (-not $innoDir) {
+            throw 'ISCC.exe not found in standard Inno Setup 6 directories'
+          }
+          $innoDir >> $env:GITHUB_PATH
+          $isccVersion = (Get-Item (Join-Path $innoDir 'ISCC.exe')).VersionInfo.FileVersion
+          Write-Host "Using Inno Setup at $innoDir (ISCC $isccVersion)"
+
+      - name: Package Windows installer
+        id: package
+        shell: pwsh
+        env:
+          WINDOWS_UPDATE_PUBLIC_KEY: ${{ vars.WINDOWS_UPDATE_PUBLIC_KEY }}
+          WINDOWS_VERSION: ${{ needs.detect.outputs.windows_version }}
+          WINDOWS_NOTES_PATH: ${{ needs.detect.outputs.windows_notes_path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WINDOWS_UPDATE_PUBLIC_KEY) {
+            $trimmed = $env:WINDOWS_UPDATE_PUBLIC_KEY.Trim()
+            if ($trimmed -cnotmatch '\A[0-9a-f]{64}\z') {
+              throw 'WINDOWS_UPDATE_PUBLIC_KEY must be a 64-character lowercase hex Ed25519 public key'
+            }
+            $env:WINDOWS_UPDATE_PUBLIC_KEY = $trimmed
+            Write-Host 'Using WINDOWS_UPDATE_PUBLIC_KEY repository variable for packaging.'
+          } else {
+            Remove-Item Env:WINDOWS_UPDATE_PUBLIC_KEY -ErrorAction SilentlyContinue
+            Write-Host 'WINDOWS_UPDATE_PUBLIC_KEY variable is unset; using built-in source public key.'
+          }
+
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { readReleaseNotesFile } from "./scripts/release/release.mjs";
+            const cfg = JSON.parse(readFileSync("nsh.json", "utf8"));
+            if (cfg.version !== process.env.WINDOWS_VERSION) {
+              throw new Error(`nsh.json version ${cfg.version} differs from detected ${process.env.WINDOWS_VERSION}`);
+            }
+            await readReleaseNotesFile(process.env.WINDOWS_NOTES_PATH);
+          '
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-Command ISCC.exe -ErrorAction Stop | Out-Null
+          nsh package --target windows --out dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupPath = 'dist/Avalonz-setup.exe'
+          if (!(Test-Path -LiteralPath $setupPath -PathType Leaf) -or (Get-Item -LiteralPath $setupPath).Length -le 0) {
+            throw "Windows installer missing or empty: $setupPath"
+          }
+
+          $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $setupPath).Hash.ToLowerInvariant()
+          if ($sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'Failed to compute SHA-256 for dist/Avalonz-setup.exe'
+          }
+          $artifactName = "windows-installer-$($env:WINDOWS_VERSION)-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          "artifact_name=$artifactName" >> $env:GITHUB_OUTPUT
+          "installer_sha256=$sha256" >> $env:GITHUB_OUTPUT
+          Write-Host "Built $setupPath (SHA-256: $sha256)"
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: dist/Avalonz-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    name: Build Android (pre-approval)
+    needs: [detect]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      needs.detect.outputs.mode == 'release' &&
+      needs.detect.outputs.android_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Android SDK, build-tools, and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "${sdk_root}" ]; then
+            echo "::error::Android SDK directory not found: ${sdk_root}"
+            exit 1
+          fi
+          export ANDROID_HOME="${sdk_root}"
+          echo "ANDROID_HOME=${ANDROID_HOME}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "${GITHUB_ENV}"
+
+          sdkmanager="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "${sdkmanager}" ]; then
+            sdkmanager="$(command -v sdkmanager || find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "${sdkmanager}" ] || [ ! -x "${sdkmanager}" ]; then
+            echo "::error::Android sdkmanager not found under ${ANDROID_HOME}"
+            exit 1
+          fi
+
+          set +o pipefail
+          yes | "${sdkmanager}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
+          set -o pipefail
+
+          "${sdkmanager}" --sdk_root="${ANDROID_HOME}" \
+            "platforms;android-${ANDROID_PLATFORM_VERSION}" \
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+
+          ndk_home="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          build_tools="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          test -d "${ndk_home}"
+          test -x "${build_tools}/aapt2"
+          test -x "${build_tools}/apksigner"
+          echo "ANDROID_NDK_HOME=${ndk_home}" >> "${GITHUB_ENV}"
+          echo "${build_tools}" >> "${GITHUB_PATH}"
+
+      - name: Install Rust ${{ env.RUST_VERSION }} and Android target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --target aarch64-linux-android --no-self-update
+          rustup default "${RUST_VERSION}"
+          echo "RUSTC=$(rustup which rustc)" >> "${GITHUB_ENV}"
+          rustc --version
+
+      - name: Install NSH ${{ env.NSH_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NSH_INSTALL_DIR="${RUNNER_TEMP}/nsh-release"
+          installer="${RUNNER_TEMP}/install-nsh.sh"
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/install.sh" -o "${installer}"
+          sh "${installer}"
+          rm -f "${installer}"
+          test -x "${NSH_INSTALL_DIR}/bin/nsh"
+          echo "${NSH_INSTALL_DIR}/bin" >> "${GITHUB_PATH}"
+          version_output="$("${NSH_INSTALL_DIR}/bin/nsh" --version)"
+          echo "${version_output}"
+          expected_version="${NSH_VERSION#v}"
+          case "${version_output}" in
+            *"${expected_version}"*) ;;
+            *)
+              echo "::error::Installed NSH version '${version_output}' does not match expected ${expected_version}"
+              exit 1
+              ;;
+          esac
+
+      - name: Prebuild Android APK without release keystore and verify manifest
+        shell: bash
+        env:
+          ANDROID_VERSION: ${{ needs.detect.outputs.android_version }}
+          ANDROID_BUILD: ${{ needs.detect.outputs.android_build }}
+          ANDROID_TAG: ${{ needs.detect.outputs.android_tag }}
+          ANDROID_NOTES_PATH: ${{ needs.detect.outputs.android_notes_path }}
+          RELEASE_COMMIT: ${{ needs.detect.outputs.commit }}
+        run: |
+          set -euo pipefail
+
+          # Patch mobile/nsh.json only in the runner working copy; never commit or push back to Git.
+          node scripts/release/release.mjs patch-android-build "${ANDROID_BUILD}"
+
+          nsh package \
+            --target android \
+            --abi arm64-v8a \
+            --format apk \
+            --out dist/mobile \
+            mobile
+
+          test -s dist/mobile/Avalonz.apk
+          "${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/apksigner" verify --verbose dist/mobile/Avalonz.apk
+          badging="$("${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/aapt2" dump badging dist/mobile/Avalonz.apk)"
+
+          APK_BADGING="${badging}" node --input-type=module -e '
+            import { parseApkBadging } from "./scripts/release/publish.mjs";
+            import { buildManifest, readReleaseNotesFile, validateManifest } from "./scripts/release/release.mjs";
+
+            const { versionCode, versionName } = parseApkBadging(process.env.APK_BADGING);
+            console.log(JSON.stringify({ versionName, versionCode }));
+            if (versionCode !== process.env.ANDROID_BUILD) {
+              throw new Error(`Prebuilt APK versionCode ${versionCode} differs from expected build ${process.env.ANDROID_BUILD}`);
+            }
+            if (versionName !== process.env.ANDROID_VERSION) {
+              throw new Error(`Prebuilt APK versionName ${versionName} differs from expected version ${process.env.ANDROID_VERSION}`);
+            }
+
+            const notes = await readReleaseNotesFile(process.env.ANDROID_NOTES_PATH);
+            const manifest = buildManifest({
+              platform: "android",
+              version: process.env.ANDROID_VERSION,
+              build: process.env.ANDROID_BUILD,
+              tag: process.env.ANDROID_TAG,
+              commit: process.env.RELEASE_COMMIT,
+              notes,
+            });
+            validateManifest(manifest, "android");
+          '
+
+  publish-windows:
+    name: Sign and publish Windows
+    needs: [detect, build-windows]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      needs.detect.outputs.mode == 'release' &&
+      needs.detect.outputs.windows_release == 'true'
+    runs-on: ubuntu-latest
+    environment: release-windows
+    concurrency:
+      group: release-windows
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Recheck Windows release state
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WINDOWS_VERSION: ${{ needs.detect.outputs.windows_version }}
+        run: |
+          set -euo pipefail
+          basic_auth="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
+            node scripts/release/release.mjs recheck \
+              --platform windows \
+              --version "${WINDOWS_VERSION}"
+
+      - name: Download prebuilt Windows installer
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build-windows.outputs.artifact_name }}
+          path: dist
+
+      - name: Verify downloaded Windows installer integrity
+        shell: bash
+        env:
+          EXPECTED_INSTALLER_SHA256: ${{ needs.build-windows.outputs.installer_sha256 }}
+        run: |
+          set -euo pipefail
+          test -s dist/Avalonz-setup.exe
+          actual_sha256="$(sha256sum dist/Avalonz-setup.exe | awk '{print $1}')"
+          if [ "${actual_sha256}" != "${EXPECTED_INSTALLER_SHA256}" ]; then
+            echo "::error::Downloaded Windows installer SHA-256 (${actual_sha256}) differs from build-windows (${EXPECTED_INSTALLER_SHA256})."
+            exit 1
+          fi
+
+      - name: Sign Windows installer and verify Ed25519 signature
+        id: sign_windows
+        shell: bash
+        env:
+          WINDOWS_UPDATE_PRIVATE_KEY_INPUT: ${{ secrets.WINDOWS_UPDATE_PRIVATE_KEY }}
+          WINDOWS_UPDATE_PUBLIC_KEY: ${{ vars.WINDOWS_UPDATE_PUBLIC_KEY }}
+          WINDOWS_VERSION: ${{ needs.detect.outputs.windows_version }}
+          WINDOWS_NOTES_PATH: ${{ needs.detect.outputs.windows_notes_path }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WINDOWS_UPDATE_PRIVATE_KEY_INPUT}" ]; then
+            echo "::error::Missing WINDOWS_UPDATE_PRIVATE_KEY secret in release-windows environment."
+            exit 1
+          fi
+
+          umask 077
+          key_file="${RUNNER_TEMP}/windows-update-private.pem"
+          printf '%s\n' "${WINDOWS_UPDATE_PRIVATE_KEY_INPUT}" > "${key_file}"
+          chmod 600 "${key_file}"
+          unset WINDOWS_UPDATE_PRIVATE_KEY_INPUT
+
+          sign_json="${RUNNER_TEMP}/windows-sign.json"
+          WINDOWS_UPDATE_PRIVATE_KEY_FILE="${key_file}" \
+            node scripts/release/windows-signing.mjs sign \
+              --installer dist/Avalonz-setup.exe \
+              --version "${WINDOWS_VERSION}" \
+              --notes-file "${WINDOWS_NOTES_PATH}" > "${sign_json}"
+          rm -f "${key_file}"
+
+          cat "${sign_json}"
+          public_key="$(SIGN_JSON="${sign_json}" node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const data = JSON.parse(readFileSync(process.env.SIGN_JSON, "utf8"));
+            if (typeof data.publicKey !== "string" || !/^[0-9a-f]{64}$/.test(data.publicKey)) {
+              throw new Error("Invalid derived Ed25519 public key");
+            }
+            process.stdout.write(data.publicKey);
+          ')"
+          rm -f "${sign_json}"
+
+          node scripts/release/windows-signing.mjs verify \
+            --installer dist/Avalonz-setup.exe \
+            --version "${WINDOWS_VERSION}" \
+            --notes-file "${WINDOWS_NOTES_PATH}" \
+            --public-key "${public_key}"
+
+          echo "public_key=${public_key}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Sign and verify Windows installer with Cosign
+        shell: bash
+        env:
+          RELEASE_REPOSITORY: ${{ needs.detect.outputs.repository }}
+        run: |
+          set -euo pipefail
+          cosign version
+          cosign sign-blob --yes \
+            --bundle dist/Avalonz-setup.exe.sigstore.json \
+            dist/Avalonz-setup.exe
+          cosign verify-blob \
+            --bundle dist/Avalonz-setup.exe.sigstore.json \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-identity "https://github.com/${RELEASE_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
+            dist/Avalonz-setup.exe
+
+      - name: Publish Windows release and update windows-latest manifest
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WINDOWS_UPDATE_PUBLIC_KEY: ${{ steps.sign_windows.outputs.public_key }}
+          WINDOWS_VERSION: ${{ needs.detect.outputs.windows_version }}
+          WINDOWS_TAG: ${{ needs.detect.outputs.windows_tag }}
+          WINDOWS_NOTES_PATH: ${{ needs.detect.outputs.windows_notes_path }}
+          RELEASE_COMMIT: ${{ needs.detect.outputs.commit }}
+        run: |
+          set -euo pipefail
+          publish_json="${RUNNER_TEMP}/windows-publish.json"
+          node scripts/release/publish.mjs publish \
+            --platform windows \
+            --version "${WINDOWS_VERSION}" \
+            --tag "${WINDOWS_TAG}" \
+            --commit "${RELEASE_COMMIT}" \
+            --notes-file "${WINDOWS_NOTES_PATH}" \
+            --dir dist > "${publish_json}"
+          cat "${publish_json}"
+
+          PUBLISH_JSON="${publish_json}" node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            const out = JSON.parse(readFileSync(process.env.PUBLISH_JSON, "utf8"));
+            const summary = [
+              "### Windows Release Published",
+              "",
+              `- Version: \`${out.version}\``,
+              `- Formal tag: \`${out.tag}\``,
+              `- Commit: \`${out.commit}\``,
+              `- Fixed manifest: ${out.manifestUrl}`,
+              `- Installer URL: ${out.manifest.url}`,
+              `- SHA-256: \`${out.manifest.sha256}\``,
+              "",
+            ];
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join("\n")}\n`, "utf8");
+          '
+          rm -f "${publish_json}"
+
+      - name: Clean up temporary Windows signing credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/windows-update-private.pem" \
+            "${RUNNER_TEMP}/windows-sign.json" \
+            "${RUNNER_TEMP}/windows-publish.json"
+
+  publish-android:
+    name: Sign and publish Android
+    needs: [detect, build-android]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      needs.detect.outputs.mode == 'release' &&
+      needs.detect.outputs.android_release == 'true'
+    runs-on: ubuntu-latest
+    environment: release-android
+    concurrency:
+      group: release-android
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Recheck Android release and build freshness
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ANDROID_VERSION: ${{ needs.detect.outputs.android_version }}
+          ANDROID_BUILD: ${{ needs.detect.outputs.android_build }}
+        run: |
+          set -euo pipefail
+          basic_auth="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
+            node scripts/release/release.mjs recheck \
+              --platform android \
+              --version "${ANDROID_VERSION}" \
+              --build "${ANDROID_BUILD}"
+
+      - name: Validate Android signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD}" ]; then
+            echo "::error::Missing Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASSWORD) in release-android environment."
+            exit 1
+          fi
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Android SDK, build-tools, and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "${sdk_root}" ]; then
+            echo "::error::Android SDK directory not found: ${sdk_root}"
+            exit 1
+          fi
+          export ANDROID_HOME="${sdk_root}"
+          echo "ANDROID_HOME=${ANDROID_HOME}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "${GITHUB_ENV}"
+
+          sdkmanager="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "${sdkmanager}" ]; then
+            sdkmanager="$(command -v sdkmanager || find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "${sdkmanager}" ] || [ ! -x "${sdkmanager}" ]; then
+            echo "::error::Android sdkmanager not found under ${ANDROID_HOME}"
+            exit 1
+          fi
+
+          set +o pipefail
+          yes | "${sdkmanager}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
+          set -o pipefail
+
+          "${sdkmanager}" --sdk_root="${ANDROID_HOME}" \
+            "platforms;android-${ANDROID_PLATFORM_VERSION}" \
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+
+          ndk_home="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          build_tools="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          test -d "${ndk_home}"
+          test -x "${build_tools}/aapt2"
+          test -x "${build_tools}/apksigner"
+          echo "ANDROID_NDK_HOME=${ndk_home}" >> "${GITHUB_ENV}"
+          echo "${build_tools}" >> "${GITHUB_PATH}"
+
+      - name: Install Rust ${{ env.RUST_VERSION }} and Android target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --target aarch64-linux-android --no-self-update
+          rustup default "${RUST_VERSION}"
+          echo "RUSTC=$(rustup which rustc)" >> "${GITHUB_ENV}"
+          rustc --version
+
+      - name: Install NSH ${{ env.NSH_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NSH_INSTALL_DIR="${RUNNER_TEMP}/nsh-release"
+          installer="${RUNNER_TEMP}/install-nsh.sh"
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/install.sh" -o "${installer}"
+          sh "${installer}"
+          rm -f "${installer}"
+          test -x "${NSH_INSTALL_DIR}/bin/nsh"
+          echo "${NSH_INSTALL_DIR}/bin" >> "${GITHUB_PATH}"
+          version_output="$("${NSH_INSTALL_DIR}/bin/nsh" --version)"
+          echo "${version_output}"
+          expected_version="${NSH_VERSION#v}"
+          case "${version_output}" in
+            *"${expected_version}"*) ;;
+            *)
+              echo "::error::Installed NSH version '${version_output}' does not match expected ${expected_version}"
+              exit 1
+              ;;
+          esac
+
+      - name: Patch Android build in temporary working copy
+        shell: bash
+        env:
+          ANDROID_BUILD: ${{ needs.detect.outputs.android_build }}
+          ANDROID_NOTES_PATH: ${{ needs.detect.outputs.android_notes_path }}
+        run: |
+          set -euo pipefail
+          test -s "${ANDROID_NOTES_PATH}"
+          node scripts/release/release.mjs patch-android-build "${ANDROID_BUILD}"
+
+      - name: Package formally signed Android APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keystore_path="${RUNNER_TEMP}/android-release.keystore"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${keystore_path}"
+          chmod 600 "${keystore_path}"
+          unset ANDROID_KEYSTORE_BASE64
+          test -s "${keystore_path}"
+
+          nsh package \
+            --target android \
+            --abi arm64-v8a \
+            --format apk \
+            --keystore "${keystore_path}" \
+            --key-alias "${ANDROID_KEY_ALIAS}" \
+            --out dist/mobile \
+            mobile
+
+          rm -f "${keystore_path}"
+
+      - name: Verify signed Android APK with apksigner and aapt2
+        shell: bash
+        env:
+          ANDROID_VERSION: ${{ needs.detect.outputs.android_version }}
+          ANDROID_BUILD: ${{ needs.detect.outputs.android_build }}
+        run: |
+          set -euo pipefail
+          test -s dist/mobile/Avalonz.apk
+          "${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/apksigner" verify --verbose dist/mobile/Avalonz.apk
+          badging="$("${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/aapt2" dump badging dist/mobile/Avalonz.apk)"
+          APK_BADGING="${badging}" node --input-type=module -e '
+            import { parseApkBadging } from "./scripts/release/publish.mjs";
+            const { versionCode, versionName } = parseApkBadging(process.env.APK_BADGING);
+            console.log(JSON.stringify({ versionName, versionCode }));
+            if (versionCode !== process.env.ANDROID_BUILD) {
+              throw new Error(`Signed APK versionCode ${versionCode} differs from expected build ${process.env.ANDROID_BUILD}`);
+            }
+            if (versionName !== process.env.ANDROID_VERSION) {
+              throw new Error(`Signed APK versionName ${versionName} differs from expected version ${process.env.ANDROID_VERSION}`);
+            }
+          '
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Sign and verify Android APK with Cosign
+        shell: bash
+        env:
+          RELEASE_REPOSITORY: ${{ needs.detect.outputs.repository }}
+        run: |
+          set -euo pipefail
+          cosign version
+          cosign sign-blob --yes \
+            --bundle dist/mobile/Avalonz.apk.sigstore.json \
+            dist/mobile/Avalonz.apk
+          cosign verify-blob \
+            --bundle dist/mobile/Avalonz.apk.sigstore.json \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-identity "https://github.com/${RELEASE_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
+            dist/mobile/Avalonz.apk
+
+      - name: Publish Android release and update android-latest manifest
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ANDROID_VERSION: ${{ needs.detect.outputs.android_version }}
+          ANDROID_BUILD: ${{ needs.detect.outputs.android_build }}
+          ANDROID_TAG: ${{ needs.detect.outputs.android_tag }}
+          ANDROID_NOTES_PATH: ${{ needs.detect.outputs.android_notes_path }}
+          RELEASE_COMMIT: ${{ needs.detect.outputs.commit }}
+        run: |
+          set -euo pipefail
+          publish_json="${RUNNER_TEMP}/android-publish.json"
+          node scripts/release/publish.mjs publish \
+            --platform android \
+            --version "${ANDROID_VERSION}" \
+            --build "${ANDROID_BUILD}" \
+            --tag "${ANDROID_TAG}" \
+            --commit "${RELEASE_COMMIT}" \
+            --notes-file "${ANDROID_NOTES_PATH}" \
+            --dir dist/mobile > "${publish_json}"
+          cat "${publish_json}"
+
+          PUBLISH_JSON="${publish_json}" node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            const out = JSON.parse(readFileSync(process.env.PUBLISH_JSON, "utf8"));
+            const summary = [
+              "### Android Release Published",
+              "",
+              `- Version: \`${out.version}\` (build \`${out.build}\`)`,
+              `- Formal tag: \`${out.tag}\``,
+              `- Commit: \`${out.commit}\``,
+              `- Fixed manifest: ${out.manifestUrl}`,
+              `- APK URL: ${out.manifest.url}`,
+              "",
+            ];
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join("\n")}\n`, "utf8");
+          '
+          rm -f "${publish_json}"
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/android-release.keystore" \
+            "${RUNNER_TEMP}/android-publish.json"
+
+  rebuild-manifest-windows:
+    name: Rebuild Windows fixed manifest
+    needs: [detect]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      needs.detect.outputs.mode == 'rebuild-manifest' &&
+      needs.detect.outputs.rebuild_windows == 'true'
+    runs-on: ubuntu-latest
+    environment: release-windows
+    concurrency:
+      group: release-windows
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Rebuild windows-latest update.json
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REBUILD_TAG: ${{ needs.detect.outputs.rebuild_windows_tag }}
+        run: |
+          set -euo pipefail
+          rebuild_json="${RUNNER_TEMP}/windows-rebuild.json"
+          args=(scripts/release/publish.mjs rebuild-manifest --platform windows)
+          if [ -n "${REBUILD_TAG}" ]; then
+            args+=(--tag "${REBUILD_TAG}")
+          fi
+          node "${args[@]}" > "${rebuild_json}"
+          cat "${rebuild_json}"
+
+          REBUILD_JSON="${rebuild_json}" node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            const out = JSON.parse(readFileSync(process.env.REBUILD_JSON, "utf8"));
+            const summary = [
+              "### Windows Fixed Manifest Rebuilt",
+              "",
+              `- Source formal tag: \`${out.sourceTag}\``,
+              `- Fixed manifest: ${out.manifestUrl}`,
+              "",
+            ];
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join("\n")}\n`, "utf8");
+          '
+          rm -f "${rebuild_json}"
+
+  rebuild-manifest-android:
+    name: Rebuild Android fixed manifest
+    needs: [detect]
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      needs.detect.outputs.mode == 'rebuild-manifest' &&
+      needs.detect.outputs.rebuild_android == 'true'
+    runs-on: ubuntu-latest
+    environment: release-android
+    concurrency:
+      group: release-android
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Rebuild android-latest update.json
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REBUILD_TAG: ${{ needs.detect.outputs.rebuild_android_tag }}
+        run: |
+          set -euo pipefail
+          rebuild_json="${RUNNER_TEMP}/android-rebuild.json"
+          args=(scripts/release/publish.mjs rebuild-manifest --platform android)
+          if [ -n "${REBUILD_TAG}" ]; then
+            args+=(--tag "${REBUILD_TAG}")
+          fi
+          node "${args[@]}" > "${rebuild_json}"
+          cat "${rebuild_json}"
+
+          REBUILD_JSON="${rebuild_json}" node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            const out = JSON.parse(readFileSync(process.env.REBUILD_JSON, "utf8"));
+            const summary = [
+              "### Android Fixed Manifest Rebuilt",
+              "",
+              `- Source formal tag: \`${out.sourceTag}\``,
+              `- Fixed manifest: ${out.manifestUrl}`,
+              "",
+            ];
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join("\n")}\n`, "utf8");
+          '
+          rm -f "${rebuild_json}"

@@ -1,0 +1,1047 @@
+import {Animated,batch,cleanup,computed,createAnimatedValue,effect,ErrorBoundary,keyboardFrame,keymap,linkedSignal,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX,type Signal} from 'nsh';
+import {Button} from 'nsh/base';
+import {
+  Action,AppMenu,AppMenuItem,AppMenuSeparator,AppPopover,AppScroll,AppSheet,Glyph,IconButton,MobileEdgeDrawer,MobileStageDepth,MotionScope,RemoteStatusPill,ResizablePanel,Spinner,SplitGroup,StatusDot,StatusHint,Toolbar,TopProgressBar,
+  captionClass,chatLayout,chatType,codeFont,color,createMobileEdgeOpenResponder,createMobileStageDepth,focusRingClass,headingClass,layoutSpace,
+  mobileFloatingHeaderFadeTail,mobileFloatingHeaderOffset,mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileHeaderBackdropSurface,mobileHeaderIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
+  pressScale,pressTransition,radius,softShadow,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type MobileStageDepthController,type SemanticTone,type SymbolName
+} from '../shared/ui';
+import {CoordinatorPanel,createComposerDrop,requirementStateTone,requirementStatusLabel} from './CoordinatorPanel';
+import {RepoComposer} from './components/RepoComposer';
+import {AttachmentPreviewDialog,type PreviewImage,type PreviewRequest} from './components/AttachmentPreviewDialog';
+import {RepoInspector} from './components/RepoInspector';
+import {requirementActivity} from './components/inspectorShared';
+import {RepoTerminal} from './components/RepoTerminal';
+import {formatAgentModelShort,SessionAgentFields} from './components/SessionAgentFields';
+import {ToolbarTitle} from './components/ToolbarTitle';
+import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
+import {isRequirementActive,repoBasename,type RepoStore} from './store/repoStore';
+
+export const TERMINAL_HEIGHT_STORAGE_KEY='terminal-height';
+export const TERMINAL_HEIGHT_MIN=160;
+export const TERMINAL_HEIGHT_MAX=800;
+export const TERMINAL_WORKSPACE_MIN_HEIGHT=180;
+const TERMINAL_COMPACT_MIN=120;
+
+export function parseStoredTerminalHeight(raw:string|null):number|null{
+  if(raw===null || !raw.trim())return null;
+  const value=Number(raw);
+  if(!Number.isFinite(value) || value<TERMINAL_COMPACT_MIN || value>TERMINAL_HEIGHT_MAX)return null;
+  return Math.round(value);
+}
+
+export function clampTerminalHeight(size:number,containerHeight:number):number{
+  const minH=Math.min(TERMINAL_HEIGHT_MIN,Math.max(TERMINAL_COMPACT_MIN,Math.round(containerHeight*0.3)));
+  const maxH=Math.max(
+    minH,
+    Math.min(TERMINAL_HEIGHT_MAX,Math.round(containerHeight*0.75),Math.round(containerHeight-TERMINAL_WORKSPACE_MIN_HEIGHT))
+  );
+  if(!Number.isFinite(size))return minH;
+  return Math.min(maxH,Math.max(minH,Math.round(size)));
+}
+
+export function resolveTerminalHeight(pref:number|null,containerHeight:number,scale=1):number{
+  const fallback=Math.min(
+    Math.round(320*scale),
+    Math.max(TERMINAL_HEIGHT_MIN,Math.round(containerHeight*0.36))
+  );
+  return clampTerminalHeight(pref??fallback,containerHeight);
+}
+
+export function bindWorkbenchNavigationReset(
+  repo:Pick<RepoStore,'mobile'|'activeRepo'|'requirement'|'newRequirementSeq'>,
+  actions:{closeReader:()=>void;closeTerminal:()=>void}
+){
+  let disposed=false;
+  cleanup(()=>{disposed=true;});
+  effect(()=>{
+    void repo.activeRepo();void repo.requirement();void repo.newRequirementSeq();
+    let active=true;
+    queueMicrotask(()=>{
+      if(!active || disposed)return;
+      actions.closeReader();
+      if(repo.mobile)actions.closeTerminal();
+    });
+    return ()=>{active=false;};
+  });
+}
+
+export function createLastInspectorTab(repo:Pick<RepoStore,'activeRepo'|'requirement'|'activeInspector'>){
+  let lastKey='';
+  let lastTab:'tasks'|'diff'|'source'='tasks';
+  return linkedSignal<'tasks'|'diff'|'source'>(()=>{
+    const key=repo.activeRepo()+'\0'+repo.requirement();
+    if(key!==lastKey){
+      lastKey=key;
+      lastTab='tasks';
+    }
+    const kind=repo.activeInspector()?.kind;
+    if(kind)lastTab=kind;
+    return lastTab;
+  });
+}
+
+export type MobileSessionActions={
+  canHandoff:()=>boolean;
+  openHandoff:()=>void;
+  isHandedOff:()=>boolean;
+};
+
+export function RepositoryWorkbench(p:{
+  repo:RepoStore;
+  compact:()=>boolean;
+  canDock:()=>boolean;
+  showRail:()=>boolean;
+  mobileDrawerOpen?:()=>boolean;
+  leftDrawerProgress?:()=>number;
+  mobileStageDepth?:MobileStageDepthController;
+  mobileModalOpen?:()=>boolean;
+  mobileMoreOpen?:Signal<boolean>;
+  mobileAgentSheetOpen?:Signal<boolean>;
+  mobileSessionActions?:MobileSessionActions;
+  onMobilePreviewChange?:(open:boolean)=>void;
+  reading?:Signal<boolean>;
+  terminalOpen?:()=>boolean;
+  onTerminalOpenChange?:(open:boolean)=>void;
+  terminalHeight:()=>number|null;
+  onTerminalHeightChange:(height:number|null)=>void;
+  inspectorWidth:()=>number;
+  onInspectorWidthChange:(width:number|null)=>void;
+  middleMin:()=>number;
+  autoFocusBlocked?:()=>boolean;
+  onToggleRail:()=>void;
+  onOpenRetro?:()=>void;
+  remoteStatus?:()=>{name:string;status:string;tone:SemanticTone};
+  onRemoteSettings?:()=>void;
+  sessionToolbarAction?:()=>JSX.Element;
+  gutter?:()=>number;
+}){
+  const r=p.repo;
+  const repo=()=>r.repo();
+  const req=()=>r.selectedRequirement();
+  const rid=()=>r.requirement();
+  const canTerminal=computed(()=>platform.os!=='web' && !!repo() && r.peerRole()==='owner');
+  const terminalSupported=computed(()=>platform.os!=='web' && r.peerRole()==='owner' && (!!repo() || (!!r.activeRepo() && r.repoLoading(r.activeRepo()))));
+  const localTerminalOpen=linkedSignal(()=>{
+    if(!terminalSupported())return false;
+    if(r.mobile){
+      void r.activeRepo();void rid();void r.newRequirementSeq();
+    }
+    return false;
+  });
+  const terminalOpen=()=>p.terminalOpen?p.terminalOpen():localTerminalOpen();
+  function setTerminalOpen(open:boolean){
+    if(p.onTerminalOpenChange)p.onTerminalOpenChange(open);
+    else localTerminalOpen.set(open);
+  }
+  const terminalActive=computed(()=>canTerminal() && terminalOpen());
+  const desktopTerminalOpen=computed(()=>!r.mobile && terminalActive());
+  const visibleInspector=computed(()=>{
+    const item=r.activeInspector();
+    if(!item)return null;
+    if(r.sessionReadOnly())return !r.mobile && item.kind==='source'?item:null;
+    return item;
+  });
+  let prevHasInspector=untracked(()=>!!visibleInspector());
+  let prevDiffExpanded=untracked(()=>!r.sessionReadOnly() && r.diffExpanded());
+  const inspectorOpenSeq=computed<number>((prev:number|undefined)=>{
+    const current=prev??0;
+    const hasInspector=!!visibleInspector();
+    const diffExpanded=!r.sessionReadOnly() && r.diffExpanded();
+    const opened=(!prevHasInspector && hasInspector) || (!prevDiffExpanded && diffExpanded);
+    prevHasInspector=hasInspector;
+    prevDiffExpanded=diffExpanded;
+    return !r.mobile && opened?current+1:current;
+  });
+  const terminalMaximized=linkedSignal(()=>{
+    void desktopTerminalOpen();
+    void inspectorOpenSeq();
+    return false;
+  });
+  const desktopTerminalMaximized=computed(()=>desktopTerminalOpen() && terminalMaximized());
+  const desktopTerminalDrawer=computed(()=>desktopTerminalOpen() && !terminalMaximized());
+  const mobileTerminalOpen=computed(()=>r.mobile && terminalActive());
+  const terminalMounted=computed<boolean>((prev:boolean|undefined)=>Boolean(prev || terminalActive()));
+  const workspaceHeight=signal(0);
+  const containerHeight=()=>workspaceHeight() || Math.max(360,windowSize().height);
+  const terminalMinHeight=()=>clampTerminalHeight(0,containerHeight());
+  const terminalMaxHeight=()=>clampTerminalHeight(TERMINAL_HEIGHT_MAX,containerHeight());
+  const resolvedTerminalHeight=()=>resolveTerminalHeight(p.terminalHeight(),containerHeight(),textScale());
+  function openTerminal(){
+    if(!canTerminal())return;
+    batch(()=>{
+      if(r.mobile)r.closeInspector();
+      setTerminalOpen(true);
+    });
+  }
+  function closeTerminalView(){
+    batch(()=>{
+      terminalMaximized.set(false);
+      setTerminalOpen(false);
+    });
+  }
+  const canRetro=()=>!!req() && !isRequirementActive(req()!.state) && !isRequirementActive(req()!.executionState)
+    && ((r.snapshot()?.tasks??[]).some(t=>t.requirement===rid()) || (r.snapshot()?.messages??[]).some(m=>m.requirement===rid()));
+  const canDock=p.canDock;
+  const isWideDiff=()=>!mobileTerminalOpen() && canDock() && r.diffExpanded() && visibleInspector()?.kind==='diff';
+  const inspectorSheetOpen=computed(()=>!!repo() && !mobileTerminalOpen() && !desktopTerminalMaximized() && !isWideDiff() && !canDock() && !!visibleInspector());
+  const lastInspectorTab=createLastInspectorTab(r);
+  const baseMotionActive=()=>(canDock() || !visibleInspector()) && !(r.mobile && !!p.mobileDrawerOpen?.()) && !mobileTerminalOpen() && !desktopTerminalMaximized();
+  const dockEligible=computed(()=>!!repo() && !mobileTerminalOpen() && canDock() && !isWideDiff());
+  const showDock=computed(()=>dockEligible() && !!visibleInspector());
+  const inspectorWidth=p.inspectorWidth;
+  const dockPanelVisible=signal(untracked(showDock));
+  const dockExpanded=signal(untracked(showDock));
+  const dockContentMounted=signal(untracked(showDock));
+  const dockOpacity=createAnimatedValue(untracked(showDock)?1:0);
+  const dockShift=createAnimatedValue(0);
+  let dockOpenTimer:ReturnType<typeof setTimeout>|undefined;
+  let dockCloseTimer:ReturnType<typeof setTimeout>|undefined;
+  let dockAnim:CompositeAnimation|undefined;
+  let lastDockOpen=untracked(showDock);
+  let lastDockSession=untracked(()=>r.activeRepo()+'\0'+rid());
+  let lastDockAnimSeq=untracked(()=>r.inspectorAnimatedSeq());
+  function clearDockTimers(){
+    if(dockOpenTimer!==undefined){clearTimeout(dockOpenTimer);dockOpenTimer=undefined;}
+    if(dockCloseTimer!==undefined){clearTimeout(dockCloseTimer);dockCloseTimer=undefined;}
+    dockAnim?.stop();
+    dockAnim=undefined;
+  }
+  let dockDisposed=false;
+  let dockSyncSeq=0;
+  cleanup(()=>{dockDisposed=true;dockSyncSeq++;clearDockTimers();});
+  effect(()=>{
+    const open=showDock();
+    const eligible=dockEligible();
+    const session=r.activeRepo()+'\0'+rid();
+    const animSeq=r.inspectorAnimatedSeq();
+    const reduced=reduceMotion();
+    const seq=++dockSyncSeq;
+    queueMicrotask(()=>{
+      if(dockDisposed || seq!==dockSyncSeq)return;
+      const sessionSwitched=session!==lastDockSession;
+      const explicitToggle=animSeq!==lastDockAnimSeq;
+      lastDockSession=session;
+      lastDockAnimSeq=animSeq;
+      if(open===lastDockOpen && (open || !untracked(dockPanelVisible)))return;
+      lastDockOpen=open;
+      clearDockTimers();
+      if(reduced || !eligible || sessionSwitched || !explicitToggle){
+        batch(()=>{
+          dockExpanded.set(open);
+          dockPanelVisible.set(open);
+          dockContentMounted.set(open);
+        });
+        dockOpacity.set(open?1:0);
+        dockShift.set(0);
+        return;
+      }
+      if(open){
+        if(untracked(dockPanelVisible)){
+          springLayout('fluid');
+          batch(()=>{dockContentMounted.set(true);dockExpanded.set(true);});
+          dockAnim=Animated.parallel([
+            Animated.timing(dockOpacity,{toValue:1,duration:160,easing:'easeOut'}),
+            Animated.spring(dockShift,{toValue:0,...spring.fluid})
+          ]);
+          void dockAnim.start();
+        }else{
+          dockOpacity.set(0);
+          dockShift.set(20);
+          batch(()=>{
+            dockPanelVisible.set(true);
+            dockContentMounted.set(true);
+            dockExpanded.set(false);
+          });
+          dockOpenTimer=setTimeout(()=>{
+            dockOpenTimer=undefined;
+            if(dockDisposed || !untracked(showDock))return;
+            springLayout('fluid');
+            dockExpanded.set(true);
+            dockAnim=Animated.parallel([
+              Animated.timing(dockOpacity,{toValue:1,duration:160,easing:'easeOut'}),
+              Animated.spring(dockShift,{toValue:0,...spring.fluid})
+            ]);
+            void dockAnim.start();
+          },16);
+        }
+      }else{
+        springLayout('fluid');
+        dockExpanded.set(false);
+        dockAnim=Animated.parallel([
+          Animated.timing(dockOpacity,{toValue:0,duration:160,easing:'easeOut'}),
+          Animated.spring(dockShift,{toValue:20,...spring.fluid})
+        ]);
+        void dockAnim.start();
+        dockCloseTimer=setTimeout(()=>{
+          dockCloseTimer=undefined;
+          if(dockDisposed || untracked(showDock))return;
+          batch(()=>{
+            dockPanelVisible.set(false);
+            dockContentMounted.set(false);
+          });
+        },260);
+      }
+    });
+  });
+  const inConversation=()=>!!rid() && !mobileTerminalOpen() && !isWideDiff();
+  const columnWidth=signal(0);
+  const gutter=()=>{
+    if(isWideDiff())return space.md;
+    if(!inConversation())return p.compact()?space.lg:(p.gutter?.()??chatLayout.gutter);
+    if(r.mobile || p.compact())return space.md;
+    return Math.max(space.xl,Math.floor((columnWidth()-936)/2));
+  };
+  const titleGutter=()=>p.compact() && !inConversation()?space.sm:gutter();
+  const previewRequest=linkedSignal<PreviewRequest|null>(()=>{
+    void r.activeRepo();
+    void rid();
+    return null;
+  });
+  function openPreview(images:PreviewImage[],initialIndex:number){
+    if(!images.length)return;
+    const clamped=Math.max(0,Math.min(images.length-1,Math.trunc(initialIndex || 0)));
+    batch(()=>{
+      previewRequest.set({images:images.slice(),initialIndex:clamped});
+      p.onMobilePreviewChange?.(true);
+    });
+  }
+  function closePreview(){
+    batch(()=>{
+      previewRequest.set(null);
+      p.onMobilePreviewChange?.(false);
+    });
+  }
+  const stageDepth=r.mobile?(p.mobileStageDepth??createMobileStageDepth()):undefined;
+  const rightDrawerProgress=signal(0);
+  const rightEdgePan=r.mobile && stageDepth?createMobileEdgeOpenResponder({
+    side:'right',
+    stageDepth,
+    enabled:()=>!canDock()
+      && !p.mobileModalOpen?.()
+      && !p.mobileDrawerOpen?.()
+      && !previewRequest()
+      && !visibleInspector()
+      && !r.sessionReadOnly()
+      && !!repo()
+      && !!rid()
+      && !terminalOpen()
+  }):undefined;
+  const statusDetailOpen=linkedSignal(()=>{void r.status();return false;});
+  const statusSummary=computed(()=>{
+    const raw=r.status().trim();
+    if(!raw)return {first:'',hasDetail:false,raw:''};
+    const lines=raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    return {first:lines[0]||raw,hasDetail:lines.length>1 || raw.length>140,raw};
+  });
+  const currentDiscussion=computed(()=>r.messages().at(-1)?.discussion);
+  const mobileIslandSize=()=>mobileTouchSize()??44;
+  const mobileHeaderOffset=()=>mobileFloatingHeaderOffset(safeArea().top);
+  const mobileHeaderTitle=()=>req()?.goal || (repo()?'新会话':r.activeRepo()?repoBasename(r.activeRepo()):'仓库开发');
+  const sessionStatus=computed(()=>requirementStatusLabel(req(),currentDiscussion()));
+  const waitingOnUserPrompt=computed(()=>{
+    const state=req()?.state;
+    const discussion=currentDiscussion();
+    return (state==='draft' && !!discussion && discussion.status!=='confirmed') || !!r.activeQuestion();
+  });
+  const sessionActivity=computed(()=>{
+    if(waitingOnUserPrompt())return 'waiting';
+    return requirementActivity(req()?.state);
+  });
+  const sessionTone=computed<SemanticTone>(()=>{
+    const base=requirementStateTone(req()?.state);
+    if(base==='danger')return 'danger';
+    if(waitingOnUserPrompt())return 'warning';
+    return base;
+  });
+  const hasMobileSessionMeta=()=>!!repo() && !!rid() && !!req();
+  const mobileRemoteInfo=()=>p.remoteStatus?.();
+  const mobileRemoteVisible=()=>!!mobileRemoteInfo() && mobileRemoteInfo()!.status!=='已加密连接';
+  const mobileRemoteConnecting=()=>!!mobileRemoteInfo()?.status.startsWith('正在');
+  const mobileActions=p.mobileSessionActions;
+  const showAgentSettings=()=>!terminalOpen() && !!repo() && r.editAgentOptions();
+  const isDelivered=computed(()=>{
+    const exec=req()?.executionState??req()?.state;
+    return exec==='merged' || exec==='applied';
+  });
+  const reviewerBusy=computed(()=>r.actionBusy('set-reviewer-config',r.activeRepo(),rid()));
+  const reviewerDisabled=computed(()=>isDelivered() || r.readOnly() || r.disconnected() || reviewerBusy());
+  const showInspector=()=>!!rid() && !r.sessionReadOnly() && !terminalOpen();
+  const showHandoff=()=>!terminalOpen() && !!mobileActions?.canHandoff();
+  const hasHeavyMobileMenuItems=()=>canTerminal() || showHandoff();
+  const showMore=computed(()=>showAgentSettings() || showInspector() || hasHeavyMobileMenuItems());
+  const moreOpen=p.mobileMoreOpen??linkedSignal(()=>{
+    void r.activeRepo();void rid();void r.newRequirementSeq();void showMore();
+    return false;
+  });
+  const agentSheetOpen=p.mobileAgentSheetOpen??linkedSignal(()=>{
+    void r.activeRepo();void rid();void r.newRequirementSeq();void showAgentSettings();
+    return false;
+  });
+  const desktopMoreOpen=linkedSignal(()=>{
+    void r.activeRepo();void rid();void p.compact();
+    return false;
+  });
+  const handoffWarning=()=>showHandoff() && !!mobileActions?.isHandedOff();
+  const showCompactDesktopSource=()=>!r.mobile && !!repo();
+  const showCompactDesktopRetro=()=>canRetro() && !!p.onOpenRetro;
+  const hasCompactDesktopMenuItems=()=>showCompactDesktopSource() || canTerminal() || showCompactDesktopRetro();
+  const showCompactDesktopMore=computed(()=>
+    p.compact() && (
+      hasCompactDesktopMenuItems()
+      || !!p.sessionToolbarAction
+    )
+  );
+  const threadScrollY=createAnimatedValue(0);
+  const headerClamp=threadScrollY.diffClamp(0,28,{snap:true});
+  const headerTranslateY=headerClamp.interpolate({inputRange:[0,28],outputRange:[0,-6],extrapolate:'clamp'});
+  const headerScale=headerClamp.interpolate({inputRange:[0,28],outputRange:[1,0.97],extrapolate:'clamp'});
+  const headerOpacity=headerClamp.interpolate({inputRange:[0,28],outputRange:[1,0.92],extrapolate:'clamp'});
+  if(r.mobile){
+    let lastScrollKey=untracked(()=>`${r.activeRepo()}\0${rid()}\0${terminalOpen()?1:0}\0${isWideDiff()?1:0}`);
+    effect(()=>{
+      const nextKey=`${r.activeRepo()}\0${rid()}\0${terminalOpen()?1:0}\0${isWideDiff()?1:0}`;
+      if(nextKey===lastScrollKey)return;
+      lastScrollKey=nextKey;
+      let active=true;
+      queueMicrotask(()=>{
+        if(active && !dockDisposed)threadScrollY.set(0);
+      });
+      return ()=>{active=false;};
+    });
+  }
+  const measuredHeaderHeight=signal(0);
+  const headerHeight=computed(()=>measuredHeaderHeight() || (r.mobile?mobileHeaderOffset():chatLayout.toolbar));
+
+  function MobileMenuItem(item:{icon:SymbolName;label:string;detail?:string;hint:string;disabled?:boolean;warning?:boolean;onPress:()=>void}){
+    return <Button disabled={item.disabled} accessibilityLabel={item.label} accessibilityHint={item.hint}
+      class={`flex-row items-center ${layoutSpace.cardGap} ${layoutSpace.rowPad} rounded-full hover:bg-muted active:bg-muted/80 disabled:opacity-45 ${focusRingClass}`}
+      style={{minHeight:mobileIslandSize(),...pressTransition()}} activeStyle={pressScale()}
+      onPress={()=>batch(()=>{moreOpen.set(false);item.onPress();})}>
+      <View style={{flexShrink:0}}><Glyph name={item.icon} size={18}/></View>
+      <Text class="text-foreground" style={{...typeScale.heading,fontWeight:500,minWidth:0,flexShrink:item.detail?0:1}}>{item.label}</Text>
+      <If when={item.detail}>
+        {detail=><Text class={captionClass} style={{marginLeft:'auto',flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{detail()}</Text>}
+      </If>
+      <If when={item.warning}>
+        <View testID="mobile-more-handoff-dot" accessible={false}><StatusDot tone="warning"/></View>
+      </If>
+    </Button>;
+  }
+
+  function MobileMoreMenu(){
+    const margin=space.md;
+    const width=()=>Math.min(248*textScale(),Math.max(0,windowSize().width-safeArea().left-safeArea().right-2*margin));
+    const maxHeight=()=>Math.max(0,windowSize().height-headerHeight()-Math.max(safeArea().bottom,keyboardFrame().height)-margin);
+    return <AppPopover open={showMore() && moreOpen()} onOpenChange={e=>{
+      if(e.open && keyboardFrame().height>0)r.blurComposer();
+      moreOpen.set(e.open && showMore());
+    }}
+      placement="bottom" align="end" offset={space.xs} margin={margin} surface="glass" width={width()} padding={0}
+      popupStyle={{borderRadius:mobileIslandSize()/2,transformOrigin:'100% 0%'}}
+      trigger={<Action variant="ghost" centered touch icon="more" label="更多" expanded={showMore() && moreOpen()}
+        dot={handoffWarning()?'warning':undefined} dotTestID="mobile-header-more-dot"/>}>
+      <AppScroll style={{minHeight:0,maxHeight:maxHeight(),flexShrink:1}}>
+        <View testID="mobile-more-menu" class="p-2">
+          <If when={showInspector()}>
+            <MobileMenuItem icon="panelRight" label="检查器" hint={r.activeInspector()?'收起检查器':'打开检查器'} onPress={r.toggleTasksInspector}/>
+          </If>
+          <If when={showAgentSettings()}>
+            <MobileMenuItem icon="settings" label="模型与代理"
+              detail={formatAgentModelShort(r.agents().lead)}
+              hint={r.sessionReadOnly()?'切换对话代理与模型':'切换主代理、子代理、审查员与模型'}
+              disabled={r.busy() || r.disconnected()}
+              onPress={()=>agentSheetOpen.set(true)}/>
+          </If>
+          <If when={(showInspector() || showAgentSettings()) && hasHeavyMobileMenuItems()}>
+            <View accessible={false} class="my-1 mx-3 border-t border-border"/>
+          </If>
+          <If when={canTerminal()}>
+            <MobileMenuItem icon="terminal" label="终端" hint="打开仓库终端" onPress={openTerminal}/>
+          </If>
+          <If when={showHandoff()}>
+            <MobileMenuItem icon="remote" label="跨机迁移 / 投递" hint="向其他 PC 迁移会话或投递补丁"
+              warning={handoffWarning()} onPress={mobileActions!.openHandoff}/>
+          </If>
+        </View>
+      </AppScroll>
+    </AppPopover>;
+  }
+
+  function RepositoryWelcome(){
+    const addFeedback=signal(0);
+    function addRepository(){
+      addFeedback.update(n=>n+1);
+      r.openAddRepoDialog();
+    }
+    return <AppScroll class="flex-1" style={{minHeight:0,marginTop:headerHeight()}}
+      contentStyle={{
+        flexGrow:1,justifyContent:'center',alignItems:'center',
+        paddingHorizontal:p.compact()?space.lg:space.gutter,paddingTop:space.xxl,paddingBottom:space.xxl+(r.mobile?safeArea().bottom:0)
+      }}>
+      <View class="items-center" style={{width:'100%',maxWidth:420,flexShrink:0,gap:p.compact()?space.lg:space.xl}}>
+        <View accessible={false} style={{pointerEvents:'none'}}>
+          <RepositoryWelcomeFolder mobile={r.mobile} addFeedback={addFeedback}/>
+        </View>
+        <View class="items-center gap-2" style={{width:'100%'}}>
+          <Text role="header" accessibilityLevel={2} class={`text-center ${typeClass.display} text-foreground`}>
+            {r.mobile?'尚未添加仓库':'从 Git 仓库开始'}
+          </Text>
+          <Text class="text-center text-muted-foreground" style={chatType.body}>
+            {r.mobile?'在 PC 侧栏添加本地 Git 仓库。':'添加本地仓库，与协调员对话、协作与审查改动。'}
+          </Text>
+        </View>
+        <If when={!r.mobile}>
+          <View style={{width:'100%',maxWidth:280}}>
+            <Action variant="primary" size="lg" centered touch={p.compact()} fullWidth={p.compact()}
+              leadingIcon="plus" label="添加本地仓库" onPress={addRepository}/>
+          </View>
+        </If>
+      </View>
+    </AppScroll>;
+  }
+
+  function WorkspaceContent(){
+    const renderStatusNotice=()=><View accessibilityLiveRegion="polite"
+      class={`${layoutSpace.rowPad} ${layoutSpace.inlineGap}`}
+      style={r.mobile
+        ? mobileMinimalCardSurface({tone:'danger',radius:16})
+        : {borderRadius:radius.sheet,backgroundColor:color.tintDanger,borderWidth:1,borderColor:color.tintDangerBorder,boxShadow:softShadow()}}>
+      <View class="flex-row items-center justify-between gap-2">
+        <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+          <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
+          <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+            {statusSummary().first}
+          </Text>
+        </View>
+        <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+          <If when={statusSummary().hasDetail}>
+            <Button accessibilityLabel={statusDetailOpen()?'收起详情':'查看详情'} hitSlop={8}
+              onPress={()=>statusDetailOpen.set(!statusDetailOpen())}
+              class={'items-center justify-center px-2 rounded-md hover:bg-muted/60 active:bg-muted/80 '+focusRingClass}
+              activeStyle={pressScale()}
+              style={{minHeight:24,...pressTransition()}}>
+              <Text class={`${typeClass.caption} font-medium text-muted-foreground`}>{statusDetailOpen()?'收起详情':'查看详情'}</Text>
+            </Button>
+          </If>
+          <Button accessibilityLabel="关闭提示" tooltip={tooltip('关闭提示')}
+            hitSlop={mobileTouchSize()?Math.max(8,Math.ceil((mobileTouchSize()!-24)/2)):8} onPress={()=>r.setStatus('')}
+            class={'items-center justify-center rounded-full hover:bg-muted/60 active:bg-muted/80 '+focusRingClass}
+            activeStyle={pressScale(true)}
+            style={{width:24,height:24,...pressTransition(true)}}>
+            <Glyph name="close" size={14} tone="muted"/>
+          </Button>
+        </View>
+      </View>
+      <If when={statusDetailOpen() && statusSummary().hasDetail}>
+        <AppScroll class="rounded-md bg-card/90 border border-border/60" style={{maxHeight:140}}>
+          <View class="p-2">
+            <Text class="text-muted-foreground" style={{...codeFont,...typeScale.caption,userSelect:'text'}}>{statusSummary().raw}</Text>
+          </View>
+        </AppScroll>
+      </If>
+    </View>;
+
+    const renderSessionStatus=()=><StatusHint label={sessionStatus()} description={req()?.goal} placement="bottom"
+      style={{minWidth:0,maxWidth:'100%',flexShrink:0}}
+      trigger={<View class="flex-row items-center gap-1" style={{minWidth:0}}>
+        <View style={{flexShrink:0}}>
+          <StatusDot tone={sessionTone()} activity={sessionActivity()}/>
+        </View>
+        <Text class={`${typeClass.caption} font-medium text-muted-foreground`}
+          style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+          {sessionStatus()}
+        </Text>
+      </View>}/>;
+
+    const renderMobileRemoteStatus=()=><View testID="mobile-header-remote-status" accessibilityLiveRegion="polite"
+      class="flex-row items-center gap-1" style={{flexShrink:1,minWidth:0}}>
+      <Text class={captionClass} style={{flexShrink:0}}>·</Text>
+      <View style={{flexShrink:0}}>
+        <If when={mobileRemoteConnecting()} else={<StatusDot tone={mobileRemoteInfo()?.tone??'muted'}/>}>
+          <Spinner size={11} tone="warning"/>
+        </If>
+      </View>
+      <Text class={`${typeClass.caption} font-medium ${mobileRemoteConnecting()?'text-foreground':'text-muted-foreground'}`}
+        style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+        {mobileRemoteInfo()?.status??''}
+      </Text>
+    </View>;
+
+    return <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
+      <If when={!r.mobile} else={
+        <If when={!mobileTerminalOpen()}>
+          <MotionScope active={baseMotionActive}>
+            <View testID="mobile-floating-header"
+            onLayout={e=>{
+              const h=e.bounds.size.height;
+              if(h>0 && Math.abs(h-measuredHeaderHeight())>0.5)measuredHeaderHeight.set(h);
+            }}
+            style={{
+              position:'absolute',
+              top:0,
+              left:0,
+              right:0,
+              zIndex:20,
+              pointerEvents:'box-none'
+            }}>
+          <View accessible={false}
+            style={{
+              position:'absolute',
+              top:0,
+              left:0,
+              right:0,
+              bottom:-mobileFloatingHeaderFadeTail,
+              pointerEvents:'none',
+              ...mobileHeaderBackdropSurface()
+            }}/>
+          <View class="flex-row items-center"
+            style={{
+              paddingTop:safeArea().top+mobileFloatingHeaderPadTop,
+              paddingBottom:mobileFloatingHeaderPadBottom,
+              paddingLeft:space.md,
+              paddingRight:space.md,
+              gap:space.sm,
+              pointerEvents:'box-none',
+              ...(reduceMotion()?{}:{opacity:headerOpacity,transform:[{translateY:headerTranslateY},{scale:headerScale}]})
+            }}>
+            <If when={!p.showRail()}>
+              <View testID="mobile-header-nav-island" class="items-center justify-center rounded-full overflow-hidden"
+                style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
+                <Action variant="ghost" centered touch icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
+              </View>
+            </If>
+
+            <View class="flex-1 justify-center" style={{minWidth:0,paddingLeft:space.xs,pointerEvents:'box-none'}}>
+              <Text testID="mobile-header-title" role="header" accessibilityLevel={1} class={`${typeClass.heading} text-foreground`}
+                style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                {mobileHeaderTitle()}
+              </Text>
+              <If when={hasMobileSessionMeta()}>
+                <View testID="mobile-header-session-meta" class="justify-center" style={{minWidth:0,pointerEvents:'box-none'}}>
+                  <View testID="mobile-header-status" class="flex-row items-center gap-1" style={{minWidth:0}}>
+                    {renderSessionStatus()}
+                    <If when={req()?.handoffFromPc}>
+                      {fromPc=><View testID="mobile-header-handoff" class="flex-row items-center px-2 rounded-full bg-muted/80 border border-border/60 overflow-hidden" style={{flexShrink:2,minWidth:0}}>
+                        <Text class={`${typeClass.micro} font-medium text-muted-foreground`}
+                          style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                          {'迁移自 '+r.resolvePeerName(fromPc())}
+                        </Text>
+                      </View>}
+                    </If>
+                    <If when={mobileRemoteVisible()}>
+                      <If when={!!p.onRemoteSettings} else={renderMobileRemoteStatus()}>
+                        <Button
+                          accessibilityLabel={(mobileRemoteInfo()?.name?mobileRemoteInfo()!.name+' · ':'')+(mobileRemoteInfo()?.status??'')}
+                          accessibilityHint="打开远程访问设置"
+                          hitSlop={{top:10,bottom:10,left:4,right:8}}
+                          onPress={p.onRemoteSettings}
+                          class={'flex-row items-center rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
+                          activeStyle={pressScale()}
+                          style={{flexShrink:1,minWidth:0,...pressTransition()}}>
+                          {renderMobileRemoteStatus()}
+                        </Button>
+                      </If>
+                    </If>
+                  </View>
+                </View>
+              </If>
+            </View>
+
+            <If when={isWideDiff()} else={
+              <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-2" style={{flexShrink:0,pointerEvents:'box-none'}}>
+                <If when={!hasMobileSessionMeta()}>
+                  <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
+                </If>
+                <If when={showMore()}>
+                  <View testID="mobile-header-actions-island" class="flex-row items-center rounded-full overflow-hidden"
+                    style={{minHeight:mobileIslandSize(),minWidth:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
+                    <MobileMoreMenu/>
+                  </View>
+                </If>
+              </Toolbar>
+            }>
+              <View class="items-center justify-center rounded-full overflow-hidden"
+                style={{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
+                <Action variant="ghost" size="sm" centered touch icon="back" label="返回对话" hint="退出宽屏代码审查" onPress={r.closeWideDiff}/>
+              </View>
+            </If>
+          </View>
+          </View>
+          </MotionScope>
+        </If>
+      }>
+        <View testID="desktop-floating-header"
+          onAuxClick={e=>{
+            if(e.button!=='middle')return;
+            if(isWideDiff())r.closeWideDiff();
+          }}
+          onLayout={e=>{
+            const h=e.bounds.size.height;
+            columnWidth.set(e.bounds.size.width);
+            if(h>0 && Math.abs(h-measuredHeaderHeight())>0.5)measuredHeaderHeight.set(h);
+          }}
+          style={{position:'absolute',top:0,left:0,right:0,flexDirection:'column',zIndex:20,pointerEvents:'box-none'}}>
+          <View accessible={false} class="bg-background border-b border-border/60"
+            style={{position:'absolute',top:0,left:0,right:0,bottom:0,pointerEvents:'none'}}/>
+          <View class="flex-row items-center"
+            style={{
+              minHeight:chatLayout.toolbar,
+              gap:p.compact()?space.sm:space.md,
+              paddingLeft:titleGutter(),
+              paddingRight:titleGutter()
+            }}>
+            <If when={!p.showRail()}>
+              <Action variant="ghost" centered touch={p.compact()} icon="sidebar" label="展开导航" onPress={p.onToggleRail}/>
+            </If>
+
+          <View class="flex-1 justify-center" style={{minWidth:0,paddingVertical:space.xs}}>
+            <ToolbarTitle title={repo()?(req()?.goal || '新会话'):r.activeRepo()?repoBasename(r.activeRepo()):'仓库开发'}/>
+            <If when={repo()}>
+              <View class="flex-row items-center gap-2" style={{minWidth:0,overflow:'hidden'}}>
+                <If when={r.isRemotePeer}>
+                  <View testID="remote-peer-header-badge" class="px-2 rounded bg-muted/80 border border-border/60" style={{flexShrink:0,maxWidth:160}}>
+                    <Text class={`${typeClass.micro} font-medium text-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+                      {r.resolvePeerName(r.peerId)+(r.snapshot()?.cached?'（离线缓存）':'')}
+                    </Text>
+                  </View>
+                </If>
+                <View class="flex-row items-center gap-1" style={{flexShrink:1,minWidth:0}}>
+                  <Glyph name="branch" size={12} tone="muted"/>
+                  <Text class={captionClass} style={{...chatType.meta,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                    {repoBasename(repo()!.root)+' / '+(repo()!.branch || '游离 HEAD')}
+                  </Text>
+                </View>
+                <If when={req()?.handoffFromPc}>
+                  {fromPc=><View class="px-2 rounded bg-muted/80 border border-border/60" style={{flexShrink:1,minWidth:0,maxWidth:160}}>
+                    <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+                      {'迁移自 '+r.resolvePeerName(fromPc())}
+                    </Text>
+                  </View>}
+                </If>
+                <If when={repo()!.changes.length>0}>
+                  <Text class={captionClass} style={{...chatType.meta,...tabular,flexShrink:0}}>
+                    {'· '+repo()!.changes.length+(p.compact()?' 项改动':' 项本地改动')}
+                  </Text>
+                </If>
+                <If when={!p.compact()}>
+                  <If when={sessionActivity()!=='static' || req()?.state==='paused'}>
+                    <MotionScope active={baseMotionActive}>{renderSessionStatus()}</MotionScope>
+                  </If>
+                  <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+                    <Text class={captionClass} style={chatType.meta}>·</Text>
+                    <If when={r.disconnected()}>
+                      <StatusDot tone="danger"/>
+                    </If>
+                    <Text class={captionClass} style={chatType.meta}>{r.disconnected()?'连接中断':'已同步'}</Text>
+                  </View>
+                </If>
+              </View>
+            </If>
+          </View>
+
+            <If when={isWideDiff()} else={
+              <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
+                <If when={p.compact()} else={<>
+                  <If when={!r.mobile && !!repo()}>
+                    <IconButton size="md" icon="fileCode"
+                      label="浏览源码"
+                      hint={r.activeInspector()?.kind==='source'?'收起源码':'在检查器浏览源码'}
+                      selected={r.activeInspector()?.kind==='source'}
+                      onPress={()=>r.toggleSourceInspector()}/>
+                  </If>
+                  <If when={canTerminal()}>
+                    <IconButton size="md" icon="terminal"
+                      label="终端" hint={(desktopTerminalOpen()?'收起终端，后台继续运行':'展开终端')+' ('+keymap.label('ctrl+`')+')'}
+                      selected={desktopTerminalOpen()} onPress={()=>desktopTerminalOpen()?closeTerminalView():openTerminal()}/>
+                  </If>
+                  {p.sessionToolbarAction?.()}
+                  <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
+                  <If when={canRetro() && !!p.onOpenRetro}>
+                    <IconButton size="md" icon="retro" label="复盘"
+                      hint="查看耗时和改进建议" onPress={p.onOpenRetro}/>
+                  </If>
+                  <If when={!!rid() && !r.sessionReadOnly()}>
+                    <IconButton size="md" icon="panelRight" label="检查器"
+                      hint={visibleInspector()?'收起检查器':'查看任务和改动'}
+                      selected={!!visibleInspector()} onPress={r.toggleTasksInspector}/>
+                  </If>
+                </>}>
+                  <>
+                    <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
+                    {p.sessionToolbarAction?.()}
+                    <If when={showCompactDesktopMore() && hasCompactDesktopMenuItems()}>
+                      <AppMenu open={desktopMoreOpen()} onOpenChange={e=>desktopMoreOpen.set(e.open)}
+                        placement="bottom" align="end" minWidth={204}
+                        trigger={<IconButton size="md" touch icon="more" label="更多操作"
+                          expanded={desktopMoreOpen()} selected={desktopTerminalOpen() || r.activeInspector()?.kind==='source'}/>}>
+                        <>
+                          <If when={showCompactDesktopSource()}>
+                            <AppMenuItem size="sm" icon="fileCode" label="浏览源码"
+                              onSelect={()=>{desktopMoreOpen.set(false);r.toggleSourceInspector();}}/>
+                          </If>
+                          <If when={canTerminal()}>
+                            <AppMenuItem size="sm" icon="terminal" label={desktopTerminalOpen()?'收起终端':'终端'}
+                              onSelect={()=>{desktopMoreOpen.set(false);desktopTerminalOpen()?closeTerminalView():openTerminal();}}/>
+                          </If>
+                          <If when={showCompactDesktopRetro()}>
+                            <AppMenuItem size="sm" icon="retro" label="复盘"
+                              onSelect={()=>{desktopMoreOpen.set(false);p.onOpenRetro?.();}}/>
+                          </If>
+                        </>
+                      </AppMenu>
+                    </If>
+                    <If when={!!rid() && !r.sessionReadOnly()}>
+                      <IconButton size="md" touch icon="panelRight" label="检查器"
+                        hint={visibleInspector()?'收起检查器':'查看任务和改动'}
+                        selected={!!visibleInspector()} onPress={r.toggleTasksInspector}/>
+                    </If>
+                  </>
+                </If>
+              </Toolbar>
+            }>
+              <IconButton size="md" touch={p.compact()} icon="arrowLeft" label="返回对话" hint="退出宽屏审查 (Esc)" onPress={r.closeWideDiff}/>
+            </If>
+          </View>
+          <If when={!!r.status()}>
+            <View style={{marginTop:space.sm,marginHorizontal:gutter()}}>
+              {renderStatusNotice()}
+            </View>
+          </If>
+        </View>
+      </If>
+
+      <View class="flex-1" style={{minWidth:0,minHeight:0,flexDirection:'column',position:'relative'}}>
+        <If when={repo()} else={
+          <MotionScope active={baseMotionActive}>
+            <View class="flex-1" style={{position:'relative',minHeight:0}}>
+              <If when={!!r.activeRepo()} else={<RepositoryWelcome/>}>
+                <View class="flex-1 items-center justify-center p-6" style={{minHeight:0,paddingTop:headerHeight()+space.xxl}}>
+                  <View class="items-center gap-3" style={{maxWidth:chatLayout.column,width:'100%'}}>
+                    <Text role="header" accessibilityLevel={2} class={`${typeClass.display} text-foreground`} style={{textAlign:'center'}}>
+                      {r.repoLoading(r.activeRepo())?'正在读取仓库':'无法打开仓库'}
+                    </Text>
+                    <Text class={captionClass} style={{textAlign:'center',maxWidth:460}}>
+                      {r.activeRepo()+(r.repoLoading(r.activeRepo())?'':'\n请确认目录存在且是有效的 Git 仓库，或稍后重试。')}
+                    </Text>
+                    <View class={p.compact()?'w-full items-stretch gap-2 pt-1':'flex-row items-center justify-center gap-2 pt-1'}
+                      style={p.compact()?{maxWidth:320}:undefined}>
+                      <Action variant="primary" size={p.compact()?'lg':'md'} centered touch={p.compact()} fullWidth={p.compact()} label="重新连接仓库" busy={r.repoLoading(r.activeRepo())} busyLabel="正在连接仓库" onPress={()=>void r.selectRequirement(r.activeRepo(),r.requirement())}/>
+                      <If when={!r.mobile}>
+                        <Action variant="ghost" size="md" centered touch={p.compact()} fullWidth={p.compact()} label="添加本地仓库" onPress={r.openAddRepoDialog}/>
+                      </If>
+                    </View>
+                  </View>
+                </View>
+              </If>
+            </View>
+          </MotionScope>
+        }>
+
+          <View class="flex-1" style={{minHeight:0,flexDirection:'column',position:'relative'}}>
+            <If when={!mobileTerminalOpen()}>
+              <View style={{position:'absolute',top:headerHeight(),left:0,right:0,zIndex:22,pointerEvents:'none'}}>
+                <MotionScope active={baseMotionActive}>
+                  <TopProgressBar active={r.repoLoading(r.activeRepo())} accessibilityLabel="正在读取仓库内容"/>
+                </MotionScope>
+              </View>
+            </If>
+            <If when={r.mobile && terminalSupported() && terminalMounted() && !!r.activeRepo()}>
+              <MotionScope active={()=>mobileTerminalOpen() && !p.mobileDrawerOpen?.()}>
+                <View testID="repo-terminal-panel" class="flex-1"
+                  importantForAccessibility={mobileTerminalOpen()?'auto':'no-hide-descendants'}
+                  accessibilityElementsHidden={!mobileTerminalOpen()}
+                  style={{minHeight:0,display:mobileTerminalOpen()?'flex':'none'}}>
+                  <RepoTerminal
+                    repo={r}
+                    root={r.activeRepo()}
+                    active={mobileTerminalOpen}
+                    layout="fullscreen"
+                    onCollapse={closeTerminalView}
+                    onCloseView={closeTerminalView}/>
+                </View>
+              </MotionScope>
+            </If>
+            <If when={!mobileTerminalOpen() && !isWideDiff()}>
+              <View class="flex-1 flex-row" style={{minHeight:0}}>
+                <MotionScope active={baseMotionActive}>
+                  <CoordinatorPanel repo={r} compact={p.compact} gutter={gutter}
+                    topOverlayOffset={headerHeight}
+                    scrollValue={r.mobile?threadScrollY:undefined}
+                    dockedInspectorOpen={showDock}
+                    onPreview={openPreview}
+                    autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
+                </MotionScope>
+              </View>
+            </If>
+            <If when={!mobileTerminalOpen() && isWideDiff()}>
+              <View class="flex-1" style={{minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}>
+                <View class="flex-1" style={{minHeight:0,paddingHorizontal:gutter(),paddingTop:space.sm,paddingBottom:space.xs}}>
+                  <RepoInspector repo={r} docked expanded defaultTab={lastInspectorTab}/>
+                </View>
+                <WideDiffComposer/>
+              </View>
+            </If>
+          </View>
+        </If>
+
+        <If when={r.mobile && !!r.status() && !mobileTerminalOpen()}>
+          <View style={{position:'absolute',top:headerHeight()+space.sm,left:gutter(),right:gutter(),zIndex:25,pointerEvents:'box-none'}}>
+            {renderStatusNotice()}
+          </View>
+        </If>
+      </View>
+    </View>;
+  }
+
+  function WideDiffComposer(){
+    const drop=createComposerDrop(r);
+    return <View {...drop.files} {...drop.refs}>
+      <RepoComposer review repo={r} compact={p.compact} gutter={gutter} onPreview={openPreview} dragOver={drop.dragOver}/>
+    </View>;
+  }
+
+  const horizontalWorkspace=()=><SplitGroup axis="horizontal" subtleHandle class="flex-1" disabled={!dockExpanded()} showThumb={dockExpanded()}
+    onReset={()=>p.onInspectorWidthChange(null)} handleAccessibilityLabel="调整检查器宽度">
+    <ResizablePanel class="flex-1" minSize={dockExpanded()?p.middleMin():0} style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
+      {r.mobile && stageDepth
+        ? <View class="flex-1" {...(rightEdgePan?.panHandlers??{})} style={{minWidth:0,minHeight:0,flexDirection:'column'}}>
+            <MobileStageDepth
+              drawerProgress={()=>Math.max(p.leftDrawerProgress?.()??0,rightDrawerProgress())}
+              depth={stageDepth.depth}
+              active={stageDepth.active}
+              covered={stageDepth.covered}
+              receded={()=>!!p.mobileDrawerOpen?.() || inspectorSheetOpen()}>
+              <WorkspaceContent/>
+            </MobileStageDepth>
+          </View>
+        : <WorkspaceContent/>}
+    </ResizablePanel>
+    <ResizablePanel fixed visible={dockPanelVisible()} size={dockExpanded()?inspectorWidth():0}
+      minSize={dockExpanded()?Math.round(320*textScale()):0} maxSize={dockExpanded()?Math.round(620*textScale()):0}
+      onResize={e=>{if(dockExpanded())p.onInspectorWidthChange(e.size);}} style={{minWidth:0,minHeight:0,overflow:'hidden'}}>
+      <If when={dockContentMounted()}>
+        <View class="flex-1" style={{minHeight:0,overflow:'hidden',...(reduceMotion()?{}:{opacity:dockOpacity,transform:[{translateX:dockShift}]})}}>
+          <View class="flex-1" style={{minHeight:0,minWidth:dockExpanded()?undefined:inspectorWidth()}}>
+            <RepoInspector repo={r} docked defaultTab={lastInspectorTab}/>
+          </View>
+        </View>
+      </If>
+    </ResizablePanel>
+  </SplitGroup>;
+
+  return <View class="flex-1 bg-background" style={{minWidth:0,minHeight:0,flexDirection:'column'}}
+    onLayout={r.mobile?undefined:e=>{
+      const h=e.bounds.size.height;
+      if(h>0 && Math.abs(h-workspaceHeight())>0.5)workspaceHeight.set(h);
+    }}>
+    <ErrorBoundary fallback={(err,reset)=><View class="flex-1 items-center justify-center p-6 gap-3 bg-background">
+      <Text class={headingClass}>工作区界面出错</Text>
+      <Text class={captionClass}>重新加载不会丢失会话数据。</Text>
+      <Text class={captionClass} style={{maxWidth:520,textAlign:'center'}}>{err instanceof Error && err.message ? err.message : String(err)}</Text>
+      <Action variant="primary" centered label="重新加载" onPress={reset}/>
+    </View>}>
+      {r.mobile
+        ? horizontalWorkspace()
+        : <SplitGroup
+            axis="vertical"
+            subtleHandle={false}
+            class="flex-1"
+            disabled={!desktopTerminalDrawer()}
+            showThumb={false}
+            onReset={()=>p.onTerminalHeightChange(null)}
+            handleAccessibilityLabel="调整终端高度">
+            <ResizablePanel
+              class="flex-1"
+              visible={!desktopTerminalMaximized()}
+              minSize={desktopTerminalDrawer()?TERMINAL_WORKSPACE_MIN_HEIGHT:0}
+              style={{minWidth:0,minHeight:0,flexDirection:'column',overflow:'hidden'}}>
+              <MotionScope active={()=>!desktopTerminalMaximized()}>
+                <View class="flex-1"
+                  importantForAccessibility={desktopTerminalMaximized()?'no-hide-descendants':'auto'}
+                  accessibilityElementsHidden={desktopTerminalMaximized()}
+                  style={{minWidth:0,minHeight:0,flexDirection:'column',display:desktopTerminalMaximized()?'none':'flex'}}>
+                  {horizontalWorkspace()}
+                </View>
+              </MotionScope>
+            </ResizablePanel>
+            <ResizablePanel
+              fixed
+              visible={desktopTerminalOpen()}
+              size={desktopTerminalOpen()?(desktopTerminalMaximized()?containerHeight():resolvedTerminalHeight()):0}
+              minSize={desktopTerminalOpen()?(desktopTerminalMaximized()?0:terminalMinHeight()):0}
+              maxSize={desktopTerminalOpen()?(desktopTerminalMaximized()?containerHeight():terminalMaxHeight()):0}
+              onResize={e=>{if(desktopTerminalDrawer())p.onTerminalHeightChange(clampTerminalHeight(e.size,containerHeight()));}}
+              style={{minWidth:0,minHeight:0,overflow:'hidden',flexDirection:'column'}}>
+              <If when={terminalSupported() && terminalMounted() && !!r.activeRepo()}>
+                <MotionScope active={desktopTerminalOpen}>
+                  <View testID="repo-terminal-panel" class="flex-1"
+                    importantForAccessibility={desktopTerminalOpen()?'auto':'no-hide-descendants'}
+                    accessibilityElementsHidden={!desktopTerminalOpen()}
+                    style={{minWidth:0,minHeight:0,display:desktopTerminalOpen()?'flex':'none',flexDirection:'column'}}>
+                    <RepoTerminal
+                      repo={r}
+                      root={r.activeRepo()}
+                      active={desktopTerminalOpen}
+                      layout="drawer"
+                      maximized={terminalMaximized}
+                      onToggleMaximize={()=>terminalMaximized.set(!terminalMaximized())}
+                      onCollapse={closeTerminalView}
+                      onCloseView={closeTerminalView}/>
+                  </View>
+                </MotionScope>
+              </If>
+            </ResizablePanel>
+          </SplitGroup>}
+      <If when={r.mobile} else={
+        <AppSheet side="right" fullScreen={false} surface="card" open={inspectorSheetOpen()}
+          popupStyle={{maxWidth:480}}
+          onOpenChange={e=>{
+            if(e.open)return;
+            r.closeInspector();
+          }} accessibilityLabel="检查器">
+          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro}/>
+        </AppSheet>
+      }>
+        <MobileEdgeDrawer side="right"
+          progress={rightDrawerProgress}
+          open={inspectorSheetOpen()}
+          onOpenChange={e=>{
+            if(e.open){
+              if(!!repo() && !!rid() && !r.sessionReadOnly() && !terminalOpen())r.openInspector({kind:lastInspectorTab()});
+              return;
+            }
+            if(e.reason==='cancel')r.stepBackInspector();
+            else r.closeInspector();
+          }}
+          accessibilityLabel="检查器"
+          stageDepth={stageDepth}
+          closeEdgeOnly
+          closeEdgeWidth={36}
+          canStepBack={()=>!!r.previousInspector()}
+          onStepBack={()=>{r.stepBackInspector();}}
+          escapeBlocked={()=>!!p.mobileModalOpen?.() || r.diffFilePickerOpen() || !!previewRequest()}>
+          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro}/>
+        </MobileEdgeDrawer>
+      </If>
+      <If when={r.mobile && showAgentSettings()}>
+        <SessionAgentFields
+          hideTrigger
+          open={agentSheetOpen()}
+          onOpenChange={next=>agentSheetOpen.set(next)}
+          existing={!!rid()}
+          sessionReadOnly={r.sessionReadOnly()}
+          root={r.activeRepo()}
+          agentCatalog={r.agentCatalog}
+          value={r.agents()}
+          reviewer={r.reviewerConfig()}
+          onReviewerChange={r.setReviewerConfig}
+          reviewerBusy={reviewerBusy()}
+          reviewerDisabled={reviewerDisabled()}
+          change={r.setAgents}
+          disabled={r.busy() || r.disconnected()}/>
+      </If>
+      <AttachmentPreviewDialog repo={r} request={previewRequest} onClose={closePreview}/>
+    </ErrorBoundary>
+  </View>;
+}

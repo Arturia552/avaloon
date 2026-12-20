@@ -1,0 +1,2057 @@
+use super::*;
+
+pub(super) fn can_resume_tasks(db: &Connection, s: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "WITH active AS (SELECT state,plan_key,definition FROM tasks WHERE requirement=? AND enabled=1)
+         SELECT NOT EXISTS(SELECT 1 FROM active WHERE state='resume_failed')
+             OR EXISTS(SELECT 1 FROM active t WHERE t.state IN ('waiting','stopped')
+                       AND NOT EXISTS(SELECT 1 FROM json_each(t.definition,'$.dependsOn') d
+                                      WHERE NOT EXISTS(SELECT 1 FROM active a WHERE a.plan_key=d.value AND a.state='artifact_ready')))",
+        [s], |row| row.get(0),
+    )?)
+}
+
+fn pause_resume(db: &Connection, task: &str, error: &str) -> Result<()> {
+    db.execute(
+        "UPDATE tasks SET state='resume_failed',stage='会话恢复暂停',error=? WHERE id=?",
+        params![error, task],
+    )?;
+    Ok(())
+}
+
+fn check_resume_dir(st: &State, root: &Path, dir: &Path, artifact: Option<&str>) -> Result<()> {
+    ensure!(
+        is_managed_worktree_dir(st, root, dir) && dir.join(".git").is_file(),
+        "原任务工作区已清理或移动"
+    );
+    let root_common = git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let info = git(
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "HEAD",
+            "--abbrev-ref",
+            "HEAD",
+        ],
+    )?;
+    let mut lines = info.lines();
+    let (Some(dir_common), Some(toplevel), Some(admin), Some(head)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        bail!("原任务工作区归属已改变");
+    };
+    let branch = lines.next();
+    ensure!(
+        fs::canonicalize(root_common)? == fs::canonicalize(dir_common)?
+            && fs::canonicalize(dir)? == fs::canonicalize(toplevel)?
+            && branch == Some("HEAD"),
+        "原任务工作区归属已改变"
+    );
+    if let Some(sha) = artifact {
+        ensure!(head == sha, "原任务工作区提交已改变");
+    }
+    merge::check_admin(Path::new(admin), head, None)
+}
+
+fn check_codex_worktree(
+    st: &State,
+    root: &Path,
+    dir: &Path,
+    run: &Value,
+    inputs: &[String],
+) -> Result<()> {
+    let gate = st.worktree_gate(dir);
+    let _guard = gate
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("原任务工作区正在使用"))?;
+    let checkpoint = run["checkpoint"].as_str();
+    check_resume_dir(st, root, dir, checkpoint)?;
+    if checkpoint.is_some() {
+        ensure!(
+            git(
+                dir,
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=normal"
+                ]
+            )?
+            .is_empty(),
+            "原任务工作区已修改"
+        );
+    } else {
+        // Interrupted turns may still have uncommitted work.
+        let head = git(dir, &["rev-parse", "HEAD"])?;
+        let mut sources = inputs.to_vec();
+        if let Some(sha) = run["source_artifact"].as_str() {
+            sources.push(sha.to_owned());
+        }
+        merge::check_history(
+            dir,
+            field(run, "base")?,
+            &sources,
+            &head,
+            &Cancellation::default(),
+        )?;
+    }
+    Ok(())
+}
+
+fn task_usage(db: &Connection, attempt: &str, event: &mut Value, fresh: bool) -> Result<()> {
+    let previous: Option<Value> = db.query_row(
+        "SELECT coalesce(c.usage,(SELECT usage FROM task_runs WHERE provider='codex' AND thread=c.thread
+            AND rowid<c.rowid ORDER BY rowid DESC LIMIT 1))
+         FROM task_runs c WHERE attempt=? AND provider='codex'", [attempt], |r| r.get(0)
+    )?;
+    db.execute(
+        "UPDATE task_runs SET usage=? WHERE attempt=?",
+        params![event.to_string(), attempt],
+    )?;
+    // Only a new thread starts at zero. Preserve the snapshot even when a delta is unknown.
+    for key in ["input", "cached", "output"] {
+        let base = match &previous {
+            Some(snapshot) => snapshot[key].as_u64(),
+            None => fresh.then_some(0),
+        };
+        event[key] = json!(
+            event[key]
+                .as_u64()
+                .zip(base)
+                .and_then(|(n, b)| n.checked_sub(b))
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_name_status(output: &str) -> Vec<Value> {
+    let mut parts = output.split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            continue;
+        }
+        let Some(path) = parts.next() else {
+            break;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let kind = match status {
+            "A" => "add",
+            "D" => "delete",
+            _ => "update",
+        };
+        files.push(json!({"path": path.replace('\\', "/"), "kind": kind}));
+    }
+    files
+}
+
+fn claim_task_inputs(db: &Connection, s: &str, task: &str, attempt: &str) -> Result<Vec<Value>> {
+    ensure!(db.prepare("SELECT 1 FROM tasks WHERE requirement=? AND id=? AND current_attempt=? AND enabled=1 AND state='running'")?
+        .exists(params![s, task, attempt])?, "任务运行已更新");
+    let mut messages = rows(
+        db,
+        "UPDATE messages SET delivery_attempt=?1,delivery_status='queuedForNextRun'
+        WHERE requirement=?2 AND target_task_id=?3 AND delivery_attempt IS NOT ?1
+          AND (delivery_status='queuedForNextRun' OR (delivery_status='agentReceived'
+               AND correction IS NOT NULL AND correction->'$.result' IS NULL))
+        RETURNING id,content,task_instruction AS instruction,attachments AS 'attachments:json',
+                  correction AS 'correction:json'",
+        params![attempt, s, task],
+    )?;
+    messages.sort_by_key(|m| m["id"].as_i64());
+    Ok(messages)
+}
+
+pub(crate) fn acknowledge_task_inputs(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+) -> Result<()> {
+    db.execute("UPDATE messages SET delivery_status='agentReceived',delivery_seq=(SELECT n+1 FROM sequence)
+        WHERE requirement=?1 AND target_task_id=?2 AND delivery_attempt=?3 AND delivery_status='queuedForNextRun'
+        AND EXISTS(SELECT 1 FROM tasks WHERE requirement=?1 AND id=?2 AND current_attempt=?3 AND enabled=1 AND state='running')",
+        params![s, task, attempt])?;
+    Ok(())
+}
+
+fn effective_task_skills(
+    assigned: &[String],
+    mentioned: &[String],
+    allowed: &HashSet<String>,
+) -> Vec<String> {
+    let mut effective = Vec::new();
+    for name in assigned.iter().chain(mentioned) {
+        if crate::skills::is_task_skill(name) && allowed.contains(name) && !effective.contains(name)
+        {
+            effective.push(name.clone());
+        }
+    }
+    effective
+}
+
+fn append_task_inputs(
+    st: &State,
+    message: &mut Value,
+    key: &str,
+    mut inputs: Vec<Value>,
+    dir: &Path,
+    skills: &mut Vec<String>,
+) -> Result<()> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let attachments = message["attachments"]
+        .as_array_mut()
+        .context("缺少附件列表")?;
+    for input in &mut inputs {
+        if input["correction"].is_null() {
+            input
+                .as_object_mut()
+                .expect("message row")
+                .remove("correction");
+        }
+        skills.extend(crate::skills::mentioned_names(field(input, "content")?));
+        let mid = input["id"].as_i64().context("缺少补充消息 ID")?;
+        if input["attachments"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            let dir = dir.join(mid.to_string());
+            fs::create_dir(&dir)?;
+            prepare_attachments(st, input, &dir, false)?;
+        }
+        if let Some(Value::Array(files)) = input
+            .as_object_mut()
+            .expect("message row")
+            .remove("attachments")
+        {
+            for mut file in files {
+                file["sourceMessageId"] = json!(mid);
+                attachments.push(file);
+            }
+        }
+    }
+    message[key] = Value::Array(inputs);
+    Ok(())
+}
+
+fn received_task_inputs(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    resuming: bool,
+) -> Result<Vec<Value>> {
+    rows(
+        db,
+        "SELECT id,content,task_instruction AS instruction,attachments AS 'attachments:json',
+            correction AS 'correction:json' FROM messages
+        WHERE requirement=?1 AND target_task_id=?2 AND delivery_status='agentReceived'
+        AND (NOT ?3 OR json_array_length(attachments)>0 OR correction IS NOT NULL OR id IN (
+            SELECT value FROM messages m,json_each(m.correction,'$.sourceMessages')
+            WHERE m.requirement=?1 AND m.target_task_id=?2 AND m.correction IS NOT NULL))
+        ORDER BY id",
+        params![s, task, resuming],
+    )
+}
+
+enum AttemptEnd {
+    Completed(String),
+    Retry,
+    Pause(String),
+}
+
+fn correction_instruction(
+    st: &State,
+    id: i64,
+    mut row: Value,
+    dir: &Path,
+) -> Result<process::TaskInstruction> {
+    let dir = dir.join(format!("correction-{id}"));
+    fs::create_dir(&dir)?;
+    let Value::Array(mut inputs) = row["sources"].take() else {
+        bail!("缺少修正来源消息");
+    };
+    row.as_object_mut().expect("message row").retain(|key, _| {
+        matches!(key.as_str(), "id" | "content" | "instruction" | "attachments")
+    });
+    inputs.push(row);
+    let mut message = json!({"id":id,"attachments":[],"correctionIds":[id]});
+    let mut skills = Vec::new();
+    append_task_inputs(st, &mut message, "taskInputs", inputs, &dir, &mut skills)?;
+    if skills.iter().any(|name| crate::skills::is_task_skill(name)) {
+        return Ok(process::TaskInstruction::Interrupt);
+    }
+    let images = prepare_attachments(st, &mut message, &dir, true)?;
+    Ok(process::TaskInstruction::Append {
+        prompt: crate::prompts::worker_correction_prompt(&message),
+        images,
+    })
+}
+
+async fn watch_corrections(
+    st: &Arc<State>,
+    root: &str,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    dir: &Path,
+    mut topics: tokio::sync::broadcast::Receiver<String>,
+    mut done: tokio::sync::oneshot::Receiver<()>,
+) -> Result<Option<AttemptEnd>> {
+    use process::TaskControlEvent::*;
+    use tokio::sync::broadcast::error::RecvError;
+
+    let prefix = format!("intervention:{task}:");
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut done => return Ok(None),
+            topic = topics.recv() => match topic {
+                Ok(topic) if !topic.starts_with(&prefix) => continue,
+                Err(RecvError::Closed) => return Ok(None),
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+            }
+        }
+        let rows = {
+            let st = Arc::clone(st);
+            let s = s.to_owned();
+            let task = task.to_owned();
+            tokio::task::spawn_blocking(move || st.read(|db| corrections::for_task(db, &s, &task)))
+                .await
+                .context("读取任务修正任务异常退出")??
+        };
+        for row in rows {
+            if row["deliveryStatus"] != "queuedForNextRun"
+                || row["deliveryAttempt"] == attempt
+                || !row["correction"]["result"].is_null()
+            {
+                continue;
+            }
+            let id = row["id"].as_i64().context("缺少修正编号")?;
+            let instruction = {
+                let st = Arc::clone(st);
+                let dir = dir.to_path_buf();
+                tokio::task::spawn_blocking(move || correction_instruction(&st, id, row, &dir))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(process::TaskInstruction::Interrupt)
+            };
+            let Some(mut receipt) = st.notify_task(s, task, attempt, instruction) else {
+                return Ok(None);
+            };
+            match receipt.recv().await {
+                Some(Appended) => {
+                    let st = Arc::clone(st);
+                    let root = root.to_owned();
+                    let s = s.to_owned();
+                    let task = task.to_owned();
+                    let attempt = attempt.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        st.write(&root, |db| {
+                            corrections::acknowledge(db, &s, &task, &attempt, id)
+                        })
+                    })
+                    .await
+                    .context("确认任务修正任务异常退出")??;
+                }
+                Some(WaitingForStop) => {
+                    let st = Arc::clone(st);
+                    let root = root.to_owned();
+                    let s = s.to_owned();
+                    let task = task.to_owned();
+                    let attempt = attempt.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        st.write(&root, |db| {
+                            db.execute(
+                                "UPDATE tasks SET stage='等待执行者停止' WHERE requirement=? AND id=?
+                                 AND current_attempt=? AND enabled=1 AND state='running'",
+                                params![s, task, attempt],
+                            )?;
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .context("更新任务等待停止阶段任务异常退出")??;
+                    return Ok(match receipt.recv().await {
+                        Some(StopConfirmed) => Some(AttemptEnd::Retry),
+                        _ if receipt.is_cancelled() => None,
+                        _ => Some(AttemptEnd::Pause(format!(
+                            "修正 {id} 中断后未确认执行者已停止，任务已暂停。请确认原执行者停止后重试。"
+                        ))),
+                    });
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+}
+
+fn check_reports(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    reply: &mut String,
+) -> Result<Option<AttemptEnd>> {
+    let mut pending = corrections::for_task(db, s, task)?;
+    pending.retain(|m| m["correction"]["result"].is_null());
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let reports = commit::take_reports(reply);
+    let mut retry = false;
+    let mut missing = Vec::new();
+    let mut reasons = Vec::new();
+    for message in pending {
+        if message["deliveryStatus"] != "agentReceived" || message["deliveryAttempt"] != attempt {
+            retry = true;
+            continue;
+        }
+        let id = message["id"].as_i64().context("缺少修正编号")?;
+        let report = reports.get(&id);
+        if let Some(blocked) = report.filter(|r| r["status"] == "blocked") {
+            reasons.push(format!("修正 {id} 未落实：{}", field(blocked, "summary")?));
+            continue;
+        }
+        match corrections::record_result(db, s, task, attempt, id, report)? {
+            corrections::Outcome::Recorded => {}
+            corrections::Outcome::Retry => retry = true,
+            corrections::Outcome::Pause => missing.push(id),
+            corrections::Outcome::Ignored => bail!("修正投递状态已更新"),
+        }
+    }
+    if !missing.is_empty() {
+        reasons.push(format!("自动续跑后仍缺少修正 {missing:?} 的有效处理回报。"));
+    }
+    if !reasons.is_empty() {
+        reasons.push("任务已暂停，请核对工作区后重试。".to_owned());
+        return Ok(Some(AttemptEnd::Pause(reasons.join("\n"))));
+    }
+    Ok(retry.then_some(AttemptEnd::Retry))
+}
+
+fn finish_task_attempt(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    resuming: bool,
+    result: Result<AttemptEnd>,
+) -> Result<Option<String>> {
+    if !db
+        .prepare(
+            "SELECT 1 FROM tasks WHERE requirement=? AND id=? AND current_attempt=? AND enabled=1 AND state='running'",
+        )?
+        .exists(params![s, task, attempt])?
+    {
+        return Ok(None);
+    }
+    let mut notice = None;
+    let (state, stage, sha, error) = match result {
+        Ok(AttemptEnd::Retry) => ("waiting", "等待修正续跑", None, None),
+        Ok(AttemptEnd::Pause(reason)) => {
+            notice = Some(reason.clone());
+            ("resume_failed", "修正待确认", None, Some(reason))
+        }
+        Ok(AttemptEnd::Completed(output)) => {
+            let sha = Some(output);
+            let pending = db.prepare("SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
+                AND (delivery_status='queuedForNextRun' OR (correction IS NOT NULL AND correction->'$.result' IS NULL))")?
+                .exists(params![s, task])?;
+            if pending {
+                ("waiting", "等待依赖", sha, None)
+            } else {
+                ("artifact_ready", "已完成", sha, None)
+            }
+        }
+        Err(ref e) if let Some(pause) = e.downcast_ref::<commit::Pause>() => {
+            log(
+                db,
+                s,
+                Some(task),
+                Some(attempt),
+                &json!({"kind":"summary","text":pause.summary}),
+            )?;
+            ("resume_failed", "提交文本待修正", None, Some(e.to_string()))
+        }
+        Err(e) if resuming => {
+            pause_resume(db, task, &format!("恢复任务会话失败: {e}"))?;
+            return Ok(None);
+        }
+        Err(e) => ("failed", "失败", None, Some(e.to_string())),
+    };
+    db.execute(
+        "UPDATE tasks SET state=?,stage=?,artifact=coalesce(?,artifact),error=? WHERE id=?",
+        params![state, stage, sha, error, task],
+    )?;
+    db.execute(
+        "UPDATE worktrees SET artifact=? WHERE id=?",
+        params![sha, attempt],
+    )?;
+    if let Some(sha) = sha {
+        db.execute(
+            "UPDATE task_runs SET expected_head=? WHERE attempt=? AND provider='codex'",
+            params![sha, attempt],
+        )?;
+    }
+    Ok(notice)
+}
+
+enum TaskSessionPlan {
+    New,
+    Resume(Value),
+    Fork {
+        run: Value,
+        source_artifact: Option<String>,
+    },
+}
+
+fn resolve_attempt_artifact(
+    db: &Connection,
+    requirement: &str,
+    attempt: &str,
+) -> Result<Option<String>> {
+    db.query_row(
+        "SELECT artifact FROM worktrees WHERE requirement=?2 AND id=?1 AND task IS NOT NULL AND artifact IS NOT NULL
+         UNION ALL
+         SELECT artifact FROM tasks WHERE requirement=?2 AND current_attempt=?1 AND artifact IS NOT NULL
+         UNION ALL
+         SELECT c.expected_head FROM task_runs c JOIN tasks t ON t.id=c.task WHERE c.attempt=?1 AND t.requirement=?2 AND c.expected_head IS NOT NULL
+         LIMIT 1",
+        params![attempt, requirement],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn load_previous_run(db: &Connection, requirement: &str, attempt: &str) -> Result<Option<Value>> {
+    Ok(rows(
+        db,
+        "SELECT c.*,w.dir,w.base,w.task worktree_task,w.artifact,
+                coalesce(w.artifact,c.expected_head) checkpoint,
+                coalesce(
+                    w.artifact,
+                    CASE WHEN t.current_attempt=c.attempt THEN t.artifact END,
+                    c.expected_head
+                ) source_artifact,
+                EXISTS(
+                    SELECT 1 FROM task_runs c2
+                    WHERE c2.provider=c.provider AND c2.thread=c.thread AND c2.rowid>c.rowid
+                ) already_resumed,
+                (SELECT CASE c.provider WHEN 'antigravity' THEN e.event->>'$.messageId'
+                                        ELSE e.event->>'$.turnId' END FROM timeline e
+                 WHERE e.requirement=t.requirement AND e.task=c.task AND e.attempt=c.attempt
+                   AND e.event->>'$.kind'='turn_status' AND e.event->>'$.thread'=c.thread
+                   AND (e.event->>'$.status'='completed'
+                        OR (c.provider='codex' AND e.event->>'$.status' IN ('failed','interrupted')))
+                 ORDER BY e.id DESC LIMIT 1) last_turn,
+                t.enabled,t.current_attempt
+         FROM task_runs c
+         JOIN tasks t ON t.id=c.task
+         LEFT JOIN worktrees w ON w.id=c.attempt AND w.requirement=t.requirement AND w.task IS NOT NULL
+         WHERE c.attempt=? AND t.requirement=?",
+        params![attempt, requirement],
+    )?
+    .pop())
+}
+
+const WORKER_BATCH_LIMIT: usize = 32;
+const WORKER_EVENT_CHANNEL_CAPACITY: usize = 256;
+const WORKER_BATCH_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+enum WorkerEventMessage {
+    Event(Value),
+}
+
+fn is_immediate_worker_event(event: &Value) -> bool {
+    matches!(
+        event["kind"].as_str(),
+        Some("thread" | "session_config" | "usage" | "turn_received")
+    )
+}
+
+fn is_silent_worker_event(event: &Value) -> bool {
+    matches!(
+        event["kind"].as_str(),
+        Some("thread" | "session_config" | "usage")
+    )
+}
+
+struct WorkerEvents;
+
+#[derive(Default)]
+struct WorkerEventSendState {
+    overflow: std::collections::VecDeque<WorkerEventMessage>,
+    draining: bool,
+}
+
+struct WorkerEventSender {
+    state: Arc<std::sync::Mutex<WorkerEventSendState>>,
+    tx: tokio::sync::mpsc::Sender<WorkerEventMessage>,
+    runtime: tokio::runtime::Handle,
+}
+
+struct WorkerEventWriter {
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl WorkerEvents {
+    fn spawn<F>(
+        state: Arc<State>,
+        root: String,
+        cancel_on_error: Option<Cancellation>,
+        save: F,
+    ) -> (WorkerEventSender, WorkerEventWriter)
+    where
+        F: FnMut(&Connection, &mut Value) -> Result<()> + Send + 'static,
+    {
+        Self::spawn_with(
+            state,
+            root,
+            cancel_on_error,
+            save,
+            WORKER_EVENT_CHANNEL_CAPACITY,
+            WORKER_BATCH_FLUSH_DELAY,
+        )
+    }
+
+    fn spawn_with<F>(
+        state: Arc<State>,
+        root: String,
+        cancel_on_error: Option<Cancellation>,
+        save: F,
+        capacity: usize,
+        flush_delay: std::time::Duration,
+    ) -> (WorkerEventSender, WorkerEventWriter)
+    where
+        F: FnMut(&Connection, &mut Value) -> Result<()> + Send + 'static,
+    {
+        let runtime = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+        let handle = tokio::spawn(run_worker_event_writer(
+            state,
+            root,
+            cancel_on_error,
+            save,
+            rx,
+            flush_delay,
+        ));
+        (
+            WorkerEventSender {
+                state: Arc::default(),
+                tx,
+                runtime,
+            },
+            WorkerEventWriter { handle },
+        )
+    }
+}
+
+async fn drain_worker_event_overflow(
+    state: Arc<std::sync::Mutex<WorkerEventSendState>>,
+    tx: tokio::sync::mpsc::Sender<WorkerEventMessage>,
+) {
+    loop {
+        let Ok(permit) = tx.reserve().await else {
+            let mut st = state.lock().expect("worker event queue poisoned");
+            st.overflow.clear();
+            st.draining = false;
+            return;
+        };
+        let mut st = state.lock().expect("worker event queue poisoned");
+        let Some(next) = st.overflow.pop_front() else {
+            st.draining = false;
+            return;
+        };
+        permit.send(next);
+        if st.overflow.is_empty() {
+            st.draining = false;
+            return;
+        }
+    }
+}
+
+impl WorkerEventSender {
+    fn enqueue(&self, msg: WorkerEventMessage) {
+        let mut st = self.state.lock().expect("worker event queue poisoned");
+        if !st.draining && st.overflow.is_empty() {
+            match self.tx.try_send(msg) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                    st.overflow.push_back(msg);
+                }
+            }
+        } else {
+            st.overflow.push_back(msg);
+        }
+        if !st.draining {
+            st.draining = true;
+            let state = Arc::clone(&self.state);
+            let tx = self.tx.clone();
+            self.runtime.spawn(drain_worker_event_overflow(state, tx));
+        }
+    }
+
+    fn push(&self, event: Value) {
+        if skip_agent_event(&event) {
+            return;
+        }
+        self.enqueue(WorkerEventMessage::Event(event));
+    }
+}
+
+impl WorkerEventWriter {
+    async fn finish(self) -> Result<()> {
+        self.handle
+            .await
+            .map_err(|err| anyhow::anyhow!("worker 事件写入任务异常终止: {err}"))?
+    }
+}
+
+async fn run_with_worker_events<T, Fut>(
+    sender: WorkerEventSender,
+    writer: WorkerEventWriter,
+    run: impl FnOnce(WorkerEventSender) -> Fut,
+) -> (T, Result<()>)
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let reply = run(sender).await;
+    let write_result = writer.finish().await;
+    (reply, write_result)
+}
+
+async fn flush_worker_batch<F>(
+    state: &Arc<State>,
+    root: &str,
+    cancel_on_error: Option<&Cancellation>,
+    save: &mut Option<F>,
+    batch: &mut Vec<Value>,
+) -> Result<()>
+where
+    F: FnMut(&Connection, &mut Value) -> Result<()> + Send + 'static,
+{
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let silent = is_silent_worker_event(&batch[0]);
+    let mut events = std::mem::take(batch);
+    let mut save_fn = save.take().expect("worker event save callback");
+    let state = Arc::clone(state);
+    let root = root.to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let write = |db: &Connection| {
+            for event in &mut events {
+                save_fn(db, event)?;
+            }
+            Ok(())
+        };
+        let result = if silent {
+            state.write_silent(write)
+        } else {
+            state.write(&root, write)
+        };
+        (save_fn, result)
+    })
+    .await;
+    match outcome {
+        Ok((save_fn, Ok(()))) => {
+            *save = Some(save_fn);
+            Ok(())
+        }
+        Ok((_, Err(err))) => {
+            if let Some(cancel) = cancel_on_error {
+                cancel.cancel();
+            }
+            Err(err)
+        }
+        Err(join_err) => {
+            if let Some(cancel) = cancel_on_error {
+                cancel.cancel();
+            }
+            Err(anyhow::anyhow!("worker 事件写入任务异常终止: {join_err}"))
+        }
+    }
+}
+
+async fn run_worker_event_writer<F>(
+    state: Arc<State>,
+    root: String,
+    cancel_on_error: Option<Cancellation>,
+    save: F,
+    mut rx: tokio::sync::mpsc::Receiver<WorkerEventMessage>,
+    flush_delay: std::time::Duration,
+) -> Result<()>
+where
+    F: FnMut(&Connection, &mut Value) -> Result<()> + Send + 'static,
+{
+    let mut save = Some(save);
+    let mut pending = Vec::with_capacity(WORKER_BATCH_LIMIT);
+    let flush_timer = tokio::time::sleep(std::time::Duration::ZERO);
+    tokio::pin!(flush_timer);
+    let mut timer_armed = false;
+
+    let result: Result<()> = async {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                msg = rx.recv() => msg,
+                _ = &mut flush_timer, if timer_armed => {
+                    timer_armed = false;
+                    flush_worker_batch(
+                        &state,
+                        &root,
+                        cancel_on_error.as_ref(),
+                        &mut save,
+                        &mut pending,
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            let Some(msg) = msg else {
+                flush_worker_batch(
+                    &state,
+                    &root,
+                    cancel_on_error.as_ref(),
+                    &mut save,
+                    &mut pending,
+                )
+                .await?;
+                return Ok(());
+            };
+            match msg {
+                WorkerEventMessage::Event(mut event) => {
+                    if is_immediate_worker_event(&event) {
+                        timer_armed = false;
+                        flush_worker_batch(
+                            &state,
+                            &root,
+                            cancel_on_error.as_ref(),
+                            &mut save,
+                            &mut pending,
+                        )
+                        .await?;
+                        pending.push(event);
+                        flush_worker_batch(
+                            &state,
+                            &root,
+                            cancel_on_error.as_ref(),
+                            &mut save,
+                            &mut pending,
+                        )
+                        .await?;
+                    } else {
+                        if let Some(obj) = event.as_object_mut() {
+                            obj.remove("update");
+                        }
+                        if pending.is_empty() {
+                            flush_timer
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + flush_delay);
+                            timer_armed = true;
+                        }
+                        pending.push(event);
+                        if pending.len() == WORKER_BATCH_LIMIT {
+                            timer_armed = false;
+                            flush_worker_batch(
+                                &state,
+                                &root,
+                                cancel_on_error.as_ref(),
+                                &mut save,
+                                &mut pending,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .await;
+
+    if result.is_err() {
+        rx.close();
+    }
+    result
+}
+
+struct WorkerWorkspace {
+    commands: crate::validation::WorkerCommands,
+    before: String,
+    start_head: String,
+}
+
+fn set_task_stage(
+    db: &Connection,
+    s: &str,
+    tid: &str,
+    attempt: &str,
+    label: &str,
+) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE tasks SET stage=? WHERE id=? AND current_attempt=? AND enabled=1 AND state='running'",
+            params![label, tid, attempt],
+        )? == 1,
+        "任务已停止"
+    );
+    log(
+        db,
+        s,
+        Some(tid),
+        Some(attempt),
+        &json!({"kind":"stage","text":label}),
+    )
+}
+
+async fn set_task_stage_async(
+    st: &Arc<State>,
+    root: &str,
+    s: &str,
+    tid: &str,
+    attempt: &str,
+    label: &str,
+) -> Result<()> {
+    let st = Arc::clone(st);
+    let root = root.to_owned();
+    let s = s.to_owned();
+    let tid = tid.to_owned();
+    let attempt = attempt.to_owned();
+    let label = label.to_owned();
+    tokio::task::spawn_blocking(move || {
+        st.write(&root, |db| set_task_stage(db, &s, &tid, &attempt, &label))
+    })
+    .await
+    .context("更新任务阶段任务异常退出")?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskDeps {
+    #[serde(default)]
+    depends_on: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TaskPriority {
+    max_depth: usize,
+    descendants: usize,
+    order: usize,
+}
+
+impl TaskPriority {
+    fn sort_key(self) -> (std::cmp::Reverse<usize>, std::cmp::Reverse<usize>, usize) {
+        (
+            std::cmp::Reverse(self.max_depth),
+            std::cmp::Reverse(self.descendants),
+            self.order,
+        )
+    }
+}
+
+fn task_priorities(tasks: &[Value]) -> Vec<TaskPriority> {
+    let n = tasks.len();
+    let mut key_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (idx, task) in tasks.iter().enumerate() {
+        if let Some(key) = task["plan_key"].as_str() {
+            key_to_idx.entry(key).or_insert(idx);
+        }
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, task) in tasks.iter().enumerate() {
+        let Some(raw) = task["definition"].as_str() else {
+            continue;
+        };
+        let Ok(deps) = serde_json::from_str::<TaskDeps>(raw) else {
+            continue;
+        };
+        let mut seen_deps = HashSet::new();
+        for dep in deps.depends_on {
+            if let Some(&parent_idx) = key_to_idx.get(dep.as_str())
+                && seen_deps.insert(parent_idx)
+            {
+                children[parent_idx].push(idx);
+            }
+        }
+    }
+
+    let mut depth_memo = vec![None; n];
+    let mut visiting = vec![false; n];
+    let mut priorities = Vec::with_capacity(n);
+    for idx in 0..n {
+        let max_depth = downstream_max_depth(idx, &children, &mut depth_memo, &mut visiting);
+        let descendants = downstream_descendant_count(idx, &children);
+        priorities.push(TaskPriority {
+            max_depth,
+            descendants,
+            order: idx,
+        });
+    }
+    priorities
+}
+
+fn downstream_max_depth(
+    node: usize,
+    children: &[Vec<usize>],
+    memo: &mut [Option<usize>],
+    visiting: &mut [bool],
+) -> usize {
+    if let Some(depth) = memo[node] {
+        return depth;
+    }
+    visiting[node] = true;
+    let mut best = 0;
+    for &child in &children[node] {
+        if visiting[child] {
+            continue;
+        }
+        best = best.max(1 + downstream_max_depth(child, children, memo, visiting));
+    }
+    visiting[node] = false;
+    memo[node] = Some(best);
+    best
+}
+
+fn downstream_descendant_count(start: usize, children: &[Vec<usize>]) -> usize {
+    let mut visited = vec![false; children.len()];
+    visited[start] = true;
+    let mut stack = children[start].clone();
+    let mut count = 0;
+    while let Some(node) = stack.pop() {
+        if !visited[node] {
+            visited[node] = true;
+            count += 1;
+            stack.extend_from_slice(&children[node]);
+        }
+    }
+    count
+}
+
+struct ActiveWorkerSlot {
+    state: Arc<State>,
+    slot: Option<crate::state::WorkerSlot>,
+}
+
+impl ActiveWorkerSlot {
+    fn new(state: Arc<State>, slot: crate::state::WorkerSlot) -> Self {
+        Self {
+            state,
+            slot: Some(slot),
+        }
+    }
+
+    fn release_quietly(mut self) -> bool {
+        self.slot
+            .take()
+            .is_some_and(crate::state::WorkerSlot::release)
+    }
+}
+
+impl Drop for ActiveWorkerSlot {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take()
+            && slot.release()
+        {
+            spawn_wake_waiting_sessions(Arc::clone(&self.state));
+        }
+    }
+}
+
+fn wake_waiting_sessions(st: &Arc<State>) {
+    while let Some((root, session_id)) = st.take_waiting_session_if_available() {
+        let _ = schedule(st, &root, &session_id);
+    }
+}
+
+fn spawn_wake_waiting_sessions(st: Arc<State>) {
+    if let Ok(runtime) = process::runtime() {
+        runtime.spawn_blocking(move || wake_waiting_sessions(&st));
+    }
+}
+
+struct ScheduledTask {
+    tid: String,
+    attempt: String,
+    dir: PathBuf,
+    spec: TaskSpec,
+    inputs: Vec<String>,
+    base: String,
+    repair: Option<Value>,
+    session_plan: TaskSessionPlan,
+    checkpoint: Option<String>,
+    worker: crate::AgentConfig,
+    slot: ActiveWorkerSlot,
+}
+
+struct SchedulePlan {
+    selected: Vec<ScheduledTask>,
+    build: bool,
+    failed: bool,
+    wake_others: bool,
+}
+
+pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
+    let runtime = process::runtime()?;
+    let gate = st.gate("session", s);
+    let _guard = gate.lock().expect("session lock poisoned");
+    let SchedulePlan {
+        selected,
+        build,
+        failed,
+        wake_others,
+    } = st.write(root, |db| {
+        let r = session(db, s)?;
+        ensure!(!session_read_only(&r), "原生对话会话不支持任务调度");
+        if r["state"] != "running" {
+            st.remove_waiting_session(root, s);
+            return Ok(SchedulePlan {
+                selected: Vec::new(),
+                build: false,
+                failed: false,
+                wake_others: false,
+            });
+        }
+        let tasks = rows(db, "SELECT * FROM tasks WHERE requirement=? AND enabled=1 ORDER BY ordinal,rowid", [s])?;
+        let worker = crate::SessionRef::Repository(s).read_agents(db)?.worker;
+        let cli = process::Cli::try_from(worker.provider.as_str())?;
+        let running_count = tasks.iter().filter(|t| t["state"] == "running").count();
+        let session_slots = MAX_CONCURRENCY.saturating_sub(running_count);
+        let mut picked = Vec::new();
+        let mut throttled_by_global = false;
+        let mut released_unused_slot = false;
+        if session_slots > 0 {
+            let priorities = task_priorities(&tasks);
+            let mut ready = Vec::new();
+            for (idx, task) in tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t["state"] == "waiting")
+            {
+                let def: TaskSpec = serde_json::from_str(field(task, "definition")?)?;
+                let mut inputs = Vec::new();
+                for k in &def.depends_on {
+                    if let Some(sha) = tasks
+                        .iter()
+                        .find(|t| t["plan_key"] == *k && t["state"] == "artifact_ready")
+                        .and_then(|t| t["artifact"].as_str())
+                    {
+                        inputs.push(sha.to_owned());
+                    }
+                }
+                if inputs.len() == def.depends_on.len() {
+                    ready.push((idx, task, def, inputs));
+                }
+            }
+            ready.sort_by_key(|(idx, _, _, _)| priorities[*idx].sort_key());
+
+            for (_, task, def, mut inputs) in ready {
+                if picked.len() >= session_slots {
+                    break;
+                }
+                let Some(slot) = st.try_acquire_worker_slot_or_enqueue(root, s) else {
+                    throttled_by_global = true;
+                    break;
+                };
+                let active_slot = ActiveWorkerSlot::new(Arc::clone(st), slot);
+                let tid = field(task, "id")?.to_owned();
+                let attempt = id();
+                let repair: Option<Value> = db.query_row(
+                    "SELECT event FROM timeline WHERE requirement=? AND task=?
+                     AND json_extract(event,'$.kind')='verification_repair' AND json_extract(event,'$.rev')=?",
+                    params![s, tid, r["rev"]], |row| row.get(0),
+                ).optional()?;
+                let base = if let Some(failure) = &repair {
+                    inputs.clear();
+                    field(failure, "candidate")?.to_owned()
+                } else {
+                    field(&r, "base")?.to_owned()
+                };
+                let previous_run = if task["fresh_session"] == 0 {
+                    if let Some(current) = task["current_attempt"].as_str() {
+                        if let Some(run) = load_previous_run(db, s, current)? {
+                            Some((current.to_owned(), run))
+                        } else if let Some(fork_from) = db
+                            .query_row(
+                                "SELECT json_extract(event,'$.forkFrom') FROM timeline
+                                 WHERE requirement=? AND task=? AND attempt=?
+                                   AND json_extract(event,'$.kind') IN ('acp','codex_fork')
+                                   AND json_extract(event,'$.forkFrom') IS NOT NULL
+                                 ORDER BY id DESC LIMIT 1",
+                                params![s, tid, current],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .optional()?
+                            .flatten()
+                        {
+                            load_previous_run(db, s, &fork_from)?.map(|run| (fork_from, run))
+                        } else {
+                            None
+                        }
+                    } else if def.reuse_paths.is_empty()
+                        && let Some(reuse) = def.reuse_attempt.as_deref()
+                    {
+                        load_previous_run(db, s, reuse)?.map(|run| (reuse.to_owned(), run))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let create_worktree = |db: &Connection| -> Result<PathBuf> {
+                    let dir = worktree_dir(st, Path::new(root), &def.key, "task", &attempt);
+                    db.execute("INSERT INTO worktrees(id,requirement,dir,base,task) VALUES(?,?,?,?,?)", params![attempt, s, dir.to_str(), base, tid])?;
+                    Ok(dir)
+                };
+                let (dir, session_plan) = if let Some((previous, run)) = previous_run {
+                    if run["provider"] != worker.provider {
+                        pause_resume(db, &tid, "原会话与当前子代理的 CLI 不一致。可选择新开会话。")?;
+                        released_unused_slot |= active_slot.release_quietly();
+                        continue;
+                    }
+                    let inputs_json = serde_json::to_string(&inputs)?;
+                    let can_resume_in_place = run["base"] == base
+                        && run["inputs"] == inputs_json
+                        && (run["task"] == tid || (cli == process::Cli::Codex
+                            && run["enabled"] == 0 && run["current_attempt"] == previous))
+                        && run["worktree_task"] == run["task"]
+                        && run["already_resumed"] == 0
+                        && run["dir"].as_str().is_some_and(|d| {
+                            let path = Path::new(d);
+                            if cli == process::Cli::Codex {
+                                check_codex_worktree(st, Path::new(root), path, &run, &inputs).is_ok()
+                            } else {
+                                is_managed_worktree_dir(st, Path::new(root), path) && path.join(".git").is_file()
+                            }
+                        });
+                    if can_resume_in_place {
+                        if let Some(sha) = run["checkpoint"].as_str() {
+                            db.execute("UPDATE task_runs SET expected_head=? WHERE attempt=? AND expected_head IS NULL",
+                                params![sha, previous])?;
+                        }
+                        db.execute("UPDATE worktrees SET id=?,task=?,artifact=NULL WHERE id=?", params![attempt, tid, previous])?;
+                        db.execute("INSERT INTO task_runs(attempt,task,thread,untracked,inputs,expected_head,provider,model_override,effort_override,session_model)
+                            SELECT ?,?,thread,untracked,inputs,?,provider,model_override,effort_override,session_model FROM task_runs WHERE attempt=?",
+                            params![attempt, tid, run["checkpoint"].as_str(), previous])?;
+                        (PathBuf::from(field(&run, "dir")?), TaskSessionPlan::Resume(run))
+                    } else {
+                        // Without lastTurnId the server forks the latest turn, including later repairs.
+                        if cli == process::Cli::Codex && run["already_resumed"] == 1 && run["last_turn"].is_null() {
+                            pause_resume(db, &tid, "原 Codex 会话已续跑，缺少指定轮次标识，无法从该次任务派生。可选择新开会话。")?;
+                            released_unused_slot |= active_slot.release_quietly();
+                            continue;
+                        }
+                        if cli == process::Cli::Antigravity && run["last_turn"].as_str().is_none_or(|id| id.trim().is_empty()) {
+                            pause_resume(db, &tid, "原 Antigravity 任务缺少回复 messageId，无法精确派生任务会话。可选择新开会话。")?;
+                            released_unused_slot |= active_slot.release_quietly();
+                            continue;
+                        }
+                        let source_artifact = match run["source_artifact"].as_str() {
+                            Some(sha) => Some(sha.to_owned()),
+                            None if task["artifact"].is_null() && def.reuse_paths.is_empty() => {
+                                match def.reuse_attempt.as_deref() {
+                                    Some(reuse) => resolve_attempt_artifact(db, s, reuse)?,
+                                    None => None,
+                                }
+                            }
+                            None => None,
+                        };
+                        let dir = create_worktree(db)?;
+                        let event = if cli == process::Cli::Codex {
+                            json!({"kind":"codex_fork","forkFrom":previous,"parentThread":run["thread"],"lastTurnId":run["last_turn"]})
+                        } else {
+                            json!({"kind":"acp","forkFrom":previous,"messageId":run["last_turn"]})
+                        };
+                        log(db, s, Some(&tid), Some(&attempt), &event)?;
+                        (dir, TaskSessionPlan::Fork { run, source_artifact })
+                    }
+                } else {
+                    (create_worktree(db)?, TaskSessionPlan::New)
+                };
+                db.execute("UPDATE tasks SET state='running',stage='准备工作区',current_attempt=?,dir=?,fresh_session=0,error=NULL WHERE id=?", params![attempt, dir.to_str(), tid])?;
+                let checkpoint = task["artifact"].as_str().map(str::to_owned);
+                picked.push(ScheduledTask {
+                    tid,
+                    attempt,
+                    dir,
+                    spec: def,
+                    inputs,
+                    base,
+                    repair,
+                    session_plan,
+                    checkpoint,
+                    worker: worker.clone(),
+                    slot: active_slot,
+                });
+            }
+        }
+        if !throttled_by_global {
+            st.remove_waiting_session(root, s);
+        }
+        let build = !tasks.is_empty() && tasks.iter().all(|t| t["state"] == "artifact_ready");
+        if !build && picked.is_empty() && !throttled_by_global && running_count == 0 {
+            let failed = tasks.iter().any(|t| t["state"] == "failed");
+            let resume_error: Option<String> = db.query_row(
+                "SELECT coalesce(error,'原任务会话需要恢复') FROM tasks WHERE requirement=? AND enabled=1 AND state='resume_failed' ORDER BY ordinal,rowid LIMIT 1",
+                [s], |row| row.get(0),
+            ).optional()?;
+            let state = if resume_error.is_some() { "paused" }
+                else if failed { "failed" } else { "stopped" };
+            db.execute("UPDATE sessions SET state=?,error=coalesce(?,error) WHERE id=? AND state='running'", params![state, resume_error, s])?;
+            return Ok(SchedulePlan {
+                selected: picked,
+                build,
+                failed: state == "failed",
+                wake_others: released_unused_slot,
+            });
+        }
+        Ok(SchedulePlan {
+            selected: picked,
+            build,
+            failed: false,
+            wake_others: released_unused_slot,
+        })
+    })?;
+    if failed {
+        crate::gateway::repo_notice(root, s, "仓库任务执行失败", None);
+    }
+    for ScheduledTask {
+        tid,
+        attempt,
+        dir,
+        spec,
+        inputs,
+        base,
+        repair,
+        session_plan,
+        checkpoint,
+        worker,
+        slot: active_slot,
+    } in selected
+    {
+        let (root, s) = (root.to_owned(), s.to_owned());
+        let (job, control) = st.register_task(&s, &tid, &attempt);
+        job.start_async(&runtime, move |st, cancel| async move {
+            let tree_guard = st.worktree_gate(&dir).lock_owned().await;
+            let topics = st.events.subscribe();
+            let is_fresh = matches!(session_plan, TaskSessionPlan::New);
+            let fresh_without_reuse = is_fresh && spec.reuse_attempt.is_none();
+            let mut resuming = !is_fresh;
+            let mut image_dir: Option<tempfile::TempDir> = None;
+            let result = async {
+                let (mut message, created_image_dir, has_inputs, effective_skills, has_handoff_from) = {
+                    let st = Arc::clone(&st);
+                    let s = s.clone();
+                    let tid = tid.clone();
+                    let attempt = attempt.clone();
+                    let spec_skills = spec.skills.clone();
+                    let repair = repair;
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        let (mut message, additions, previous_inputs, allowed_user_skills, has_handoff_from) = st.write_silent(|db| {
+                            let sess = session(db, &s)?;
+                            let has_handoff_from = sess["handoff_from_pc"].is_string();
+                            let message = one(db, "SELECT m.id,m.content,m.attachments AS 'attachments:json' FROM tasks t JOIN messages m ON m.id=t.source WHERE t.id=?", [&tid])?;
+                            let additions = claim_task_inputs(db, &s, &tid, &attempt)?;
+                            let previous_inputs = received_task_inputs(db, &s, &tid, !is_fresh)?;
+                            let texts: Vec<String> = db
+                                .prepare("SELECT content FROM messages WHERE requirement=? AND role='user'
+                                    AND (target_task_id IS NULL OR target_task_id=?) ORDER BY id")?
+                                .query_map(params![s, tid], |row| row.get(0))?
+                                .collect::<rusqlite::Result<_>>()?;
+                            let mut allowed = HashSet::new();
+                            for text in texts {
+                                for name in crate::skills::mentioned_names(&text) {
+                                    if crate::skills::is_task_skill(&name) {
+                                        allowed.insert(name);
+                                    }
+                                }
+                            }
+                            Ok((message, additions, previous_inputs, allowed, has_handoff_from))
+                        })?;
+                        let mut source_mentions = message["content"]
+                            .as_str()
+                            .map(crate::skills::mentioned_names)
+                            .unwrap_or_default();
+                        let image_dir = tempfile::tempdir()?;
+                        let has_inputs = !additions.is_empty();
+                        let correction_ids: Vec<_> = additions
+                            .iter()
+                            .filter(|m| m["correction"].is_object())
+                            .map(|m| m["id"].clone())
+                            .collect();
+                        if !correction_ids.is_empty() {
+                            message["correctionIds"] = Value::Array(correction_ids);
+                        }
+                        append_task_inputs(&st, &mut message, "priorTaskInputs", previous_inputs, image_dir.path(), &mut source_mentions)?;
+                        append_task_inputs(&st, &mut message, "taskInputs", additions, image_dir.path(), &mut source_mentions)?;
+                        let effective_skills =
+                            effective_task_skills(&spec_skills, &source_mentions, &allowed_user_skills);
+                        if let Some(repair) = repair {
+                            message["verificationRepair"] = repair;
+                        }
+                        Ok((message, image_dir, has_inputs, effective_skills, has_handoff_from))
+                    })
+                    .await
+                    .context("准备任务输入任务异常退出")??
+                };
+                image_dir = Some(created_image_dir);
+                let workspace = {
+                    let mut fresh_inputs = inputs.clone();
+                    if let Some(sha) = checkpoint.as_ref()
+                        && !fresh_inputs.iter().any(|existing| existing == sha)
+                    {
+                        fresh_inputs.push(sha.clone());
+                    }
+
+                    set_task_stage_async(&st, &root, &s, &tid, &attempt, "准备工作区").await?;
+                    if let TaskSessionPlan::Resume(run) = &session_plan {
+                        let st = Arc::clone(&st);
+                        let root = PathBuf::from(&root);
+                        let dir = dir.clone();
+                        let checkpoint = run["checkpoint"].as_str().map(str::to_owned);
+                        tokio::task::spawn_blocking(move || {
+                            check_resume_dir(&st, &root, &dir, checkpoint.as_deref())
+                        })
+                        .await
+                        .context("检查恢复工作区任务异常退出")??;
+                    } else {
+                        let parent = dir.parent().expect("worktrees parent").to_path_buf();
+                        tokio::task::spawn_blocking(move || fs::create_dir_all(parent))
+                            .await
+                            .context("创建工作区目录任务异常退出")??;
+                        let path = dir.to_str().context("工作区路径无效")?;
+                        project::git_cancellable_async(
+                            Path::new(&root),
+                            &["worktree", "add", "--detach", path, &base],
+                            &cancel,
+                        )
+                        .await?;
+                        if let TaskSessionPlan::Fork {
+                            source_artifact: Some(sha),
+                            ..
+                        } = &session_plan
+                            && !fresh_inputs.iter().any(|existing| existing == sha)
+                        {
+                            fresh_inputs.push(sha.clone());
+                        }
+                    }
+                    let mut restore = None;
+                    if is_fresh
+                        && (worker.provider != "codex" || checkpoint.is_none())
+                        && let Some(reuse) = &spec.reuse_attempt
+                    {
+                        let (sha, saved_session) = {
+                            let st = Arc::clone(&st);
+                            let s = s.clone();
+                            let reuse = reuse.clone();
+                            tokio::task::spawn_blocking(move || {
+                                st.read(|db| {
+                                    let sha = resolve_attempt_artifact(db, &s, &reuse)?;
+                                    let saved_session: bool = db.query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM task_runs c JOIN tasks t ON t.id=c.task WHERE attempt=?1 AND t.requirement=?2)",
+                                        params![reuse, s],
+                                        |r| r.get(0),
+                                    )?;
+                                    Ok((sha, saved_session))
+                                })
+                            })
+                            .await
+                            .context("解析复用任务产物任务异常退出")??
+                        };
+                        if !spec.reuse_paths.is_empty() {
+                            restore = Some(sha.context("原任务没有可恢复文件的提交")?);
+                        } else {
+                            ensure!(
+                                saved_session || has_handoff_from || sha.is_some(),
+                                "原任务产物不存在"
+                            );
+                            if (saved_session || has_handoff_from || worker.provider == "codex")
+                                && let Some(sha) = sha
+                                && !fresh_inputs.iter().any(|existing| existing == &sha)
+                            {
+                                fresh_inputs.push(sha);
+                            }
+                        }
+                    }
+                    if !matches!(session_plan, TaskSessionPlan::Resume(_))
+                        && !fresh_inputs.is_empty()
+                    {
+                        let st = Arc::clone(&st);
+                        let root = root.clone();
+                        let s = s.clone();
+                        let tid = tid.clone();
+                        let attempt = attempt.clone();
+                        let dir = dir.clone();
+                        let spec = spec.clone();
+                        let worker = worker.clone();
+                        let fresh_inputs = fresh_inputs.clone();
+                        let cancel = cancel.clone();
+                        tokio::task::spawn_blocking(move || -> Result<()> {
+                            let stage = |label: &str| {
+                                st.write(&root, |db| set_task_stage(db, &s, &tid, &attempt, label))
+                            };
+                            let contracts = merge::contracts(&st, &s, &fresh_inputs, Some(&spec))?;
+                            let resolver = merge::Resolver {
+                                st: &st,
+                                worker: &worker,
+                                contracts: &contracts,
+                                candidate: None,
+                                stage: &stage,
+                                event: &|event| {
+                                    if let Some(cleaned) = sanitize_agent_event(&event) {
+                                        let _ = st.write(&root, |db| {
+                                            log(db, &s, Some(&tid), Some(&attempt), &cleaned)
+                                        });
+                                    }
+                                },
+                            };
+                            let integration = merge::Integration {
+                                st: &st,
+                                worktree: Some(&attempt),
+                                stage: &stage,
+                            };
+                            merge::ordered(
+                                integration,
+                                &dir,
+                                &fresh_inputs,
+                                &cancel,
+                                |i| {
+                                    stage(&format!(
+                                        "正在变基工作区输入 {}/{}",
+                                        i + 1,
+                                        fresh_inputs.len()
+                                    ))
+                                },
+                                Some(&resolver),
+                            )?;
+                            Ok(())
+                        })
+                        .await
+                        .context("变基工作区输入任务异常退出")??;
+                    }
+                    if let Some(sha) = restore {
+                        let mut args = vec![
+                            "--literal-pathspecs",
+                            "restore",
+                            "--staged",
+                            "--worktree",
+                            "--source",
+                            &sha,
+                            "--",
+                        ];
+                        args.extend(spec.reuse_paths.iter().map(String::as_str));
+                        project::git_cancellable_async(&dir, &args, &cancel).await?;
+                    }
+                    set_task_stage_async(
+                        &st,
+                        &root,
+                        &s,
+                        &tid,
+                        &attempt,
+                        if resuming {
+                            "恢复原任务会话"
+                        } else {
+                            "子代理编写中"
+                        },
+                    )
+                    .await?;
+                    let start_head =
+                        project::git_cancellable_async(&dir, &["rev-parse", "HEAD"], &cancel)
+                            .await?;
+                    let check_base = if fresh_without_reuse {
+                        start_head.clone()
+                    } else {
+                        base.clone()
+                    };
+                    let commands = {
+                        let dir = dir.clone();
+                        let cancel = cancel.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::validation::WorkerCommands::prepare(&dir, &check_base, &cancel)
+                        })
+                        .await
+                        .context("准备任务验证限制任务异常退出")??
+                    };
+                    let before = match &session_plan {
+                        TaskSessionPlan::Resume(run) if run["checkpoint"].is_null() => {
+                            field(run, "untracked")?.to_owned()
+                        }
+                        _ => {
+                            project::git_cancellable_async(
+                                &dir,
+                                &["ls-files", "--others", "--exclude-standard", "-z"],
+                                &cancel,
+                            )
+                            .await?
+                        }
+                    };
+                    WorkerWorkspace {
+                        commands,
+                        before,
+                        start_head,
+                    }
+                };
+                let (images, system_prompt, prompt) = {
+                    let st = Arc::clone(&st);
+                    let root = root.clone();
+                    let s = s.clone();
+                    let dir = dir.clone();
+                    let image_path = image_dir.as_ref().expect("image dir").path().to_path_buf();
+                    let effective_skills = effective_skills.clone();
+                    let spec = spec.clone();
+                    let provider = worker.provider.clone();
+                    let nsh_restrictions = workspace.commands.nsh_restrictions;
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        let images = prepare_attachments(&st, &mut message, &image_path, true)?;
+                        let mut skill_refs = Vec::new();
+                        for name in &effective_skills {
+                            if let Some(body) = files::resolve_skill_body(
+                                Some(&st),
+                                &[&dir, Path::new(&root)],
+                                &[],
+                                name,
+                            )? {
+                                skill_refs
+                                    .push(crate::prompts::SkillReference::new(name.clone(), body));
+                            }
+                        }
+                        let handoff_section = if has_handoff_from && is_fresh {
+                            crate::handoff::hydration_prompt_section(&st, &s, &root)
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let task_spec_json = serde_json::to_string(&spec)?;
+                        let (system_prompt, prompt) = crate::prompts::worker_invocation_prompt(
+                            &provider,
+                            &crate::prompts::WorkerPrompt {
+                                mode: if resuming {
+                                    crate::prompts::WorkerSessionMode::Resume
+                                } else {
+                                    crate::prompts::WorkerSessionMode::Fresh
+                                },
+                                nsh_restrictions,
+                                skills: &skill_refs,
+                                handoff_section: &handoff_section,
+                                source_message: &message,
+                                task_spec_json: &task_spec_json,
+                            },
+                        );
+                        Ok((images, system_prompt, prompt))
+                    })
+                    .await
+                    .context("构建任务提示词任务异常退出")??
+                };
+                let policy =
+                    process::CodexPolicy::Worker(process::Subagents::for_skills(&effective_skills));
+                let mut received = false;
+                let provider = worker.provider.clone();
+                let explicit = |value: &Option<String>| provider == "antigravity" && value.as_deref().is_some_and(|v| v != "default");
+                let model_override = explicit(&worker.model);
+                let effort_override = explicit(&worker.effort);
+                let (prev_model_override, prev_effort_override, prev_session_model) = match &session_plan {
+                    TaskSessionPlan::Fork { run, .. } => (
+                        run["model_override"] == 1,
+                        run["effort_override"] == 1,
+                        run["session_model"].as_str().map(str::to_owned),
+                    ),
+                    _ => (false, false, None),
+                };
+                let pending_model_override = model_override || prev_model_override;
+                let pending_effort_override = effort_override || prev_effort_override;
+                let fork_parent = match &session_plan {
+                    TaskSessionPlan::Fork { run, .. } => Some(run),
+                    _ => None,
+                };
+                let fork_turn = fork_parent.and_then(|run| run["last_turn"].as_str());
+                let save_s = s.clone();
+                let save_tid = tid.clone();
+                let save_attempt = attempt.clone();
+                let save_before = workspace.before.clone();
+                let save_provider = provider.clone();
+                let save_is_resume = matches!(session_plan, TaskSessionPlan::Resume(_));
+                let save_codex_fork_usage = fork_parent
+                    .filter(|_| provider == "codex")
+                    .map(|parent| parent["usage"].as_str().map(str::to_owned));
+                let save_model = if provider == "codex" {
+                    worker.model.clone()
+                } else {
+                    prev_session_model
+                };
+                let save_inputs = json!(inputs);
+                let mut last_context_usage_id = None;
+                let save = move |db: &Connection, event: &mut Value| -> Result<()> {
+                    if event["kind"] == "turn_received" {
+                        acknowledge_task_inputs(db, &save_s, &save_tid, &save_attempt)
+                    } else if event["kind"] == "thread" {
+                        let thread = field(event, "thread")?;
+                        if save_provider == "codex" && !save_is_resume {
+                            ensure!(
+                                !db.prepare("SELECT 1 FROM task_runs WHERE provider='codex' AND thread=?")?
+                                    .exists([thread])?,
+                                "Codex 返回了已被使用的会话标识"
+                            );
+                        }
+                        let inherited = if let Some(usage) = save_codex_fork_usage.as_ref() {
+                            db.execute(
+                                "UPDATE timeline SET event=json_set(event,'$.thread',?,'$.inheritedUsage',json(?))
+                                 WHERE requirement=? AND attempt=? AND event->>'$.kind'='codex_fork'",
+                                params![thread, usage.as_deref(), save_s, save_attempt],
+                            )?;
+                            usage.as_deref()
+                        } else {
+                            None
+                        };
+                        // Until configuration succeeds either the previous or the requested override may be active.
+                        db.execute(
+                            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider,model_override,effort_override,session_model,usage) VALUES(?,?,?,?,?,?,?,?,?,?)
+                                ON CONFLICT(attempt) DO UPDATE SET untracked=excluded.untracked,expected_head=NULL,
+                                model_override=max(model_override,excluded.model_override),effort_override=max(effort_override,excluded.effort_override),
+                                session_model=CASE WHEN excluded.provider='codex' THEN excluded.session_model ELSE session_model END",
+                            params![
+                                save_attempt,
+                                save_tid,
+                                thread,
+                                save_before,
+                                save_inputs,
+                                save_provider,
+                                pending_model_override,
+                                pending_effort_override,
+                                save_model.as_deref(),
+                                inherited
+                            ],
+                        )?;
+                        Ok(())
+                    } else if event["kind"] == "session_config" && save_provider == "antigravity" {
+                        db.execute(
+                            "UPDATE task_runs SET model_override=?,effort_override=?,session_model=? WHERE attempt=?",
+                            params![
+                                model_override,
+                                effort_override,
+                                event["model"].as_str(),
+                                save_attempt
+                            ],
+                        )?;
+                        Ok(())
+                    } else if event["kind"] == "context_usage" {
+                        log_context_usage(
+                            db,
+                            &save_s,
+                            Some(&save_tid),
+                            Some(&save_attempt),
+                            event,
+                            &mut last_context_usage_id,
+                        )
+                    } else {
+                        if save_provider == "codex" && event["kind"] == "usage" {
+                            task_usage(db, &save_attempt, event, is_fresh)?;
+                        }
+                        log(db, &save_s, Some(&save_tid), Some(&save_attempt), event)
+                    }
+                };
+                let mode = match &session_plan {
+                    TaskSessionPlan::Resume(run) => process::AgentSession::Resume {
+                        thread: field(run, "thread")?,
+                        session_model: run["session_model"].as_str(),
+                        model_override: run["model_override"] == 1,
+                        effort_override: run["effort_override"] == 1,
+                    },
+                    TaskSessionPlan::Fork { run, .. } => process::AgentSession::Fork {
+                        thread: field(run, "thread")?,
+                        session_model: run["session_model"].as_str(),
+                        model_override: run["model_override"] == 1,
+                        effort_override: run["effort_override"] == 1,
+                    },
+                    TaskSessionPlan::New => process::AgentSession::New,
+                };
+                let (event_tx, event_writer) = WorkerEvents::spawn(
+                    Arc::clone(&st),
+                    root.clone(),
+                    (provider == "codex").then(|| cancel.clone()),
+                    save,
+                );
+                let (finished, done) = tokio::sync::oneshot::channel();
+                let run = async {
+                    let (reply, write_result) =
+                        run_with_worker_events(event_tx, event_writer, |event_tx| {
+                            let provider = &provider;
+                            let received = &mut received;
+                            let report = move |mut event: Value| {
+                                if provider == "codex" && event["kind"] == "usage_partial" {
+                                    event["kind"] = json!("usage");
+                                }
+                                if event["kind"] == "turn_received" {
+                                    *received = true;
+                                    if !has_inputs {
+                                        return;
+                                    }
+                                }
+                                event_tx.push(event);
+                            };
+                            st.agent.run_session_async(
+                                worker.clone(),
+                                process::Invocation {
+                                    dir: &dir,
+                                    system_prompt: system_prompt.as_deref(),
+                                    prompt: &prompt,
+                                    schema: None,
+                                    images: &images,
+                                },
+                                mode,
+                                Some(&workspace.commands),
+                                policy,
+                                fork_turn,
+                                Some(control),
+                                &cancel,
+                                report,
+                            )
+                        })
+                        .await;
+                    drop(finished);
+                    (reply, write_result)
+                };
+                let image_path = image_dir.as_ref().expect("image dir").path();
+                let ((reply, write_result), intervention) = tokio::join!(
+                    run,
+                    watch_corrections(&st, &root, &s, &tid, &attempt, image_path, topics, done)
+                );
+                write_result?;
+                ensure!(!cancel.is_cancelled(), "任务已停止");
+                if let Some(end) = intervention? {
+                    return Ok(end);
+                }
+                let reply = match reply {
+                    Ok(reply) => reply,
+                    Err(local_err) => {
+                        let has_queued_correction = {
+                            let st = Arc::clone(&st);
+                            let s = s.clone();
+                            let tid = tid.clone();
+                            let attempt = attempt.clone();
+                            tokio::task::spawn_blocking(move || {
+                                st.read(|db| {
+                                    Ok(db
+                                        .prepare(
+                                            "SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
+                                             AND correction IS NOT NULL AND delivery_status='queuedForNextRun'
+                                             AND delivery_attempt IS NOT ?",
+                                        )?
+                                        .exists(params![s, tid, attempt])?)
+                                })
+                            })
+                            .await
+                            .context("检查排队修正任务异常退出")??
+                        };
+                        if has_queued_correction {
+                            return Ok(AttemptEnd::Retry);
+                        }
+                        return Err(local_err);
+                    }
+                };
+                resuming = false;
+                let (decision, reply) = {
+                    let st = Arc::clone(&st);
+                    let root = root.clone();
+                    let s = s.clone();
+                    let tid = tid.clone();
+                    let attempt = attempt.clone();
+                    let cancel = cancel.clone();
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        let mut reply = reply;
+                        let decision = st.write(&root, |db| {
+                            ensure!(!cancel.is_cancelled(), "任务已停止");
+                            if has_inputs && !received {
+                                acknowledge_task_inputs(db, &s, &tid, &attempt)?;
+                            }
+                            let decision = check_reports(db, &s, &tid, &attempt, &mut reply)?;
+                            if decision.is_none() {
+                                set_task_stage(db, &s, &tid, &attempt, "整理提交")?;
+                            }
+                            Ok(decision)
+                        })?;
+                        Ok((decision, reply))
+                    })
+                    .await
+                    .context("核对任务修正回报任务异常退出")??
+                };
+                if let Some(end) = decision {
+                    return Ok(end);
+                }
+                let WorkerWorkspace {
+                    commands: _commands,
+                    before,
+                    start_head,
+                } = workspace;
+                let check_base = if fresh_without_reuse {
+                    &start_head
+                } else {
+                    &base
+                };
+                let summary = {
+                    let st = Arc::clone(&st);
+                    let worker = worker.clone();
+                    let dir = dir.clone();
+                    let cancel = cancel.clone();
+                    tokio::task::spawn_blocking(move || {
+                        commit::finish_task(&st, &worker, &dir, &before, &reply, &cancel)
+                    })
+                    .await
+                    .context("提交任务改动任务异常退出")??
+                };
+                let sha = project::git_cancellable_async(&dir, &["rev-parse", "HEAD"], &cancel)
+                    .await?;
+                {
+                    let dir = dir.clone();
+                    let base = base.clone();
+                    let start_head = start_head.clone();
+                    let sha = sha.clone();
+                    let cancel = cancel.clone();
+                    tokio::task::spawn_blocking(move || {
+                        merge::check_history(
+                            &dir,
+                            &base,
+                            std::slice::from_ref(&start_head),
+                            &sha,
+                            &cancel,
+                        )
+                        .context("任务提交未包含派工基线或工作区集成结果")
+                    })
+                    .await
+                    .context("校验任务提交历史任务异常退出")??;
+                }
+                let changed_files = if start_head == sha {
+                    Vec::new()
+                } else {
+                    parse_name_status(
+                        &project::git_cancellable_async(
+                            &dir,
+                            &[
+                                "diff",
+                                "--name-status",
+                                "-z",
+                                "--no-renames",
+                                &start_head,
+                                &sha,
+                                "--",
+                            ],
+                            &cancel,
+                        )
+                        .await?,
+                    )
+                };
+                let check_files = if check_base == &start_head {
+                    None
+                } else if check_base == &sha {
+                    Some(Vec::new())
+                } else {
+                    Some(parse_name_status(
+                        &project::git_cancellable_async(
+                            &dir,
+                            &[
+                                "diff",
+                                "--name-status",
+                                "-z",
+                                "--no-renames",
+                                check_base,
+                                &sha,
+                                "--",
+                            ],
+                            &cancel,
+                        )
+                        .await?,
+                    ))
+                };
+                {
+                    let st = Arc::clone(&st);
+                    let root = root.clone();
+                    let s = s.clone();
+                    let tid = tid.clone();
+                    let attempt = attempt.clone();
+                    let dir = dir.clone();
+                    let sha = sha.clone();
+                    let cancel = cancel.clone();
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        let check_slice = check_files.as_deref().unwrap_or(&changed_files);
+                        let mut cache = typecheck::DeclarationCache::new(&dir, &cancel);
+                        for app in typecheck::projects(&dir, check_slice)? {
+                            let passed = cache.check(&app)?;
+                            let text = if passed {
+                                "tsc 类型检查通过"
+                            } else {
+                                "类型检查待候选验证"
+                            };
+                            st.write(&root, |db| {
+                                log(
+                                    db,
+                                    &s,
+                                    Some(&tid),
+                                    Some(&attempt),
+                                    &json!({"kind":"stage","text":text,"typecheck":if passed {"passed"} else {"deferred"},"app":app,"artifact":sha}),
+                                )
+                            })?;
+                        }
+                        st.write(&root, |db| {
+                            if !changed_files.is_empty() {
+                                log(
+                                    db,
+                                    &s,
+                                    Some(&tid),
+                                    Some(&attempt),
+                                    &json!({"kind":"files","files":changed_files}),
+                                )?;
+                            }
+                            log(
+                                db,
+                                &s,
+                                Some(&tid),
+                                Some(&attempt),
+                                &json!({"kind":"summary","text":summary}),
+                            )
+                        })
+                    })
+                    .await
+                    .context("记录任务交付结果任务异常退出")??;
+                }
+                Ok(AttemptEnd::Completed(sha))
+            }
+            .await;
+            drop(tree_guard);
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(image_dir);
+                if let Ok(Some(reason)) = st.write(&root, |db| {
+                    finish_task_attempt(db, &s, &tid, &attempt, resuming, result)
+                }) {
+                    st.notify("attention");
+                    crate::gateway::repo_notice(&root, &s, "仓库任务修正已暂停", Some(reason));
+                }
+                let _ = active_slot.release_quietly();
+                let _ = schedule(&st, &root, &s);
+                wake_waiting_sessions(&st);
+            })
+            .await;
+        });
+    }
+    if build {
+        candidate(st, root, s, CandidateAction::Merge)?;
+    }
+    drop(_guard);
+    if wake_others {
+        wake_waiting_sessions(st);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

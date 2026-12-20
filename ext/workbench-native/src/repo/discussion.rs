@@ -1,0 +1,672 @@
+use super::*;
+
+pub(super) fn confirm_discussion(
+    db: &Connection,
+    s: &str,
+    request: &Value,
+    start: bool,
+) -> Result<()> {
+    let expected = request["discussionMessage"]
+        .as_i64()
+        .context("请重新查看当前摘要")?;
+    let mut round: Value = db.query_row(
+        "SELECT discussion FROM messages WHERE requirement=? AND id=? AND id=(SELECT max(id) FROM messages WHERE requirement=?) AND discussion IS NOT NULL",
+        params![s, expected, s], |row| row.get(0),
+    ).optional()?.context("讨论已更新，请重新查看摘要")?;
+    if start && round["status"] == "confirmed" {
+        db.execute(
+            "UPDATE messages SET discussion=json_set(discussion,'$.started',json('true')),delivery_seq=(SELECT n+1 FROM sequence) WHERE id=?",
+            [expected],
+        )?;
+        return Ok(());
+    }
+    ensure!(
+        round["status"] == "awaitingConfirmation",
+        "当前没有待确认的摘要"
+    );
+    round["status"] = json!("confirmed");
+    if start {
+        round["started"] = json!(true);
+    }
+    let text = if start {
+        "确认摘要并按计划开始开发"
+    } else {
+        "确认讨论摘要"
+    };
+    let (author_device, author_name) = resolve_author(db, request, None)?;
+    db.execute(
+        "INSERT INTO messages(requirement,role,content,discussion,author_device,author_name,created_at) VALUES(?,'user',?,?,?,?,?)",
+        params![s, text, round, author_device, author_name, now()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn prepare_plan_from_discussion(
+    db: &Connection,
+    r: &Value,
+    request: &Value,
+    device: Option<&str>,
+) -> Result<i64> {
+    let s = field(r, "id")?;
+    ensure!(
+        r["analyzing"] == 0 && r["plan"].is_null(),
+        "请查看最新讨论或确认当前计划"
+    );
+    ensure!(
+        !db.prepare("SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL")?
+            .exists([s])?,
+        "当前还有排队中的协调员分析，请等待完成"
+    );
+    ensure!(
+        !matches!(
+            r["state"].as_str(),
+            Some(
+                "running"
+                    | "building"
+                    | "delivering"
+                    | "delivery_interrupted"
+                    | "integration_conflict"
+                    | "deleting"
+                    | "handing_off"
+                    | "handed_off"
+            )
+        ),
+        "当前会话处于活跃或阻塞状态，暂不能生成执行计划"
+    );
+    let expected = request["discussionMessage"]
+        .as_i64()
+        .context("请重新查看当前摘要")?;
+    let row: Option<(String, String, Value)> = db
+        .query_row(
+            "SELECT role,content,discussion FROM messages
+             WHERE requirement=? AND id=? AND target_task_id IS NULL
+               AND id=(SELECT max(id) FROM messages WHERE requirement=?)
+               AND discussion IS NOT NULL",
+            params![s, expected, s],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (role, content, mut round) = row.context("讨论已更新，请重新查看摘要")?;
+    ensure!(
+        round["started"] != true && !(role == "user" && content == "确认摘要并按计划开始开发"),
+        "该讨论方案已开始执行"
+    );
+    let (text, discussion) = match round["status"].as_str() {
+        Some("awaitingConfirmation") => {
+            ensure!(
+                round["summary"]
+                    .as_str()
+                    .is_some_and(|summary| !summary.trim().is_empty()),
+                "讨论摘要不能为空"
+            );
+            round["status"] = json!("confirmed");
+            ("确认讨论摘要并生成执行计划", Some(round))
+        }
+        Some("confirmed") => {
+            ensure!(
+                round["summary"]
+                    .as_str()
+                    .is_some_and(|summary| !summary.trim().is_empty()),
+                "讨论摘要不能为空"
+            );
+            ("根据已确认的讨论摘要生成执行计划", None)
+        }
+        _ => bail!("当前讨论尚未收敛到可生成计划的摘要"),
+    };
+    let (author_device, author_name) = resolve_author(db, request, device)?;
+    db.execute(
+        "INSERT INTO messages(requirement,role,content,discussion,author_device,author_name,created_at) VALUES(?,'user',?,?,?,?,?)",
+        params![s, text, discussion, author_device, author_name, now()],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+/// 派工依赖冲突时，协调员返回的下游任务替换方案。
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewRepair {
+    /// 需要随前置任务一并替换的下游任务定义列表。
+    downstream: Vec<TaskSpec>,
+    /// 向用户说明修正后的计划或派发结果的中文消息。
+    message: String,
+}
+
+impl ReviewRepair {
+    pub(super) fn apply(self, d: &mut Decision, dependencies: &[Value]) -> Result<()> {
+        for task in self.downstream {
+            let old = dependencies
+                .iter()
+                .find(|t| t["plan_key"] == task.key && t["downstream"] == 1)
+                .with_context(|| format!("返修计划包含无关任务 {}", task.key))?;
+            d.cancel_tasks.push(field(old, "id")?.to_owned());
+            if let Some(original) = d.tasks.iter_mut().find(|t| t.key == task.key) {
+                *original = task;
+            } else {
+                d.tasks.push(task);
+            }
+        }
+        d.message = self.message;
+        Ok(())
+    }
+}
+
+pub(super) fn repair_dependencies(
+    db: &Connection,
+    s: &str,
+    roots: &[String],
+) -> Result<Vec<Value>> {
+    rows(
+        db,
+        "WITH RECURSIVE active AS (
+            SELECT id,plan_key,definition,current_attempt FROM tasks WHERE requirement=? AND enabled=1
+        ), affected(plan_key) AS (
+            SELECT plan_key FROM active WHERE id IN (SELECT value FROM json_each(?2))
+            UNION
+            SELECT t.plan_key FROM active t JOIN json_each(t.definition,'$.dependsOn') dep
+            JOIN affected ON affected.plan_key=dep.value
+        )
+        SELECT id,plan_key,definition AS 'definition:json',current_attempt,
+            plan_key IN affected AND id NOT IN (SELECT value FROM json_each(?2)) AS downstream
+        FROM active ORDER BY plan_key",
+        params![s, json!(roots)],
+    )
+}
+
+pub(super) fn submit_findings(
+    db: &Connection,
+    r: &Value,
+    b: &Value,
+    device: Option<&str>,
+) -> Result<Option<(i64, String)>> {
+    let s = field(r, "id")?;
+    let finding_arr = b
+        .get("findingIds")
+        .and_then(Value::as_array)
+        .context("请勾选要提交的问题")?;
+    let mut selected = BTreeSet::new();
+    for id in finding_arr {
+        let id = id
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .context("问题 ID 无效，请重新勾选")?;
+        ensure!(selected.insert(id), "问题 ID 重复，请重新勾选");
+    }
+    ensure!(!selected.is_empty(), "请至少勾选一个问题");
+
+    let review = review::current(db, r)?;
+    review::require_ready_candidate(r, &review, b)?;
+    let version = field(b, "candidateVersion")?.trim().to_owned();
+
+    let (status, findings, previous): (String, Value, Option<Value>) = db
+        .query_row(CURRENT_REVIEW, params![s, &version], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?
+        .context(REVIEW_REPLACED)?;
+    ensure!(status == "succeeded", "当前候选还没有可提交的审查结果");
+
+    let mut issues = Vec::new();
+    let mut remaining = selected.clone();
+    for f in findings.as_array().context("审查结果无效")? {
+        if remaining.remove(field(f, "id")?) {
+            issues.push(review::format_finding(f)?);
+        }
+    }
+    ensure!(remaining.is_empty(), "所选问题不在本次审查中，请重新勾选");
+
+    let ids = json!(selected);
+    if let Some(ref prev) = previous {
+        ensure!(prev["findingIds"] == ids, "本次审查的问题已提交");
+        if prev["status"] != "failed" {
+            return Ok(None);
+        }
+        let source = prev["sourceMessage"]
+            .as_i64()
+            .context("缺少审查问题提交消息")?;
+        db.execute(
+            "UPDATE candidate_reviews SET submission=json_set(submission,'$.status','pending') WHERE version=?",
+            [&version],
+        )?;
+        return Ok(Some((source, version)));
+    }
+
+    let candidate = field(r, "candidate")?;
+    let content = format!(
+        "请安排修复候选 `{candidate}` 中勾选的审查问题。\n\n{}",
+        issues.join("\n\n")
+    );
+    let (author_device, author_name) = resolve_author(db, b, device)?;
+    db.execute(
+        "INSERT INTO messages(requirement,role,content,author_device,author_name,created_at) VALUES(?,'user',?,?,?,?)",
+        params![s, content, author_device, author_name, now()],
+    )?;
+    let source = db.last_insert_rowid();
+    db.execute(
+        "UPDATE candidate_reviews SET submission=? WHERE version=?",
+        params![
+            json!({
+                "sourceMessage": source,
+                "findingIds": ids,
+                "status": "pending",
+            }),
+            &version
+        ],
+    )?;
+    log(
+        db,
+        s,
+        None,
+        None,
+        &json!({
+            "kind": "findings_submitted",
+            "version": version,
+            "candidate": candidate,
+            "findingIds": ids,
+            "sourceMessage": source,
+        }),
+    )?;
+    Ok(Some((source, version)))
+}
+
+fn project_coordinator_session(r: &Value) -> Value {
+    let plan = match &r["plan"] {
+        Value::String(raw) => {
+            serde_json::from_str::<Value>(raw).unwrap_or_else(|_| r["plan"].clone())
+        }
+        other => other.clone(),
+    };
+    json!({
+        "id": r["id"],
+        "goal": r["goal"],
+        "state": r["state"],
+        "rev": r["rev"],
+        "branch": r["branch"],
+        "base": r["base"],
+        "candidate": r["candidate"],
+        "error": r["error"],
+        "plan": plan,
+        "question": r["question"],
+        "skip_module_verification": r["skip_module_verification"],
+        "skip_full_verification": r["skip_full_verification"],
+    })
+}
+
+pub(super) fn build_coordinator_context(
+    db: &Connection,
+    s: &str,
+    r: &Value,
+    source: i64,
+    kind: &AnalysisKind,
+) -> Result<Value> {
+    let previous: Option<Value> = match kind {
+        AnalysisKind::ReviewFindings(_) => None,
+        AnalysisKind::Normal => db
+            .query_row(
+                "SELECT discussion FROM messages WHERE requirement=? AND id<? AND target_task_id IS NULL
+                 AND (role='lead' OR discussion IS NOT NULL) ORDER BY id DESC LIMIT 1",
+                params![s, source],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten(),
+        AnalysisKind::PlanFromDiscussion => db
+            .query_row(
+                "SELECT discussion FROM messages WHERE requirement=? AND id<=? AND target_task_id IS NULL
+                 AND discussion IS NOT NULL ORDER BY id DESC LIMIT 1",
+                params![s, source],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten(),
+    };
+    let message_limit = if matches!(kind, AnalysisKind::ReviewFindings(_)) {
+        1
+    } else {
+        8
+    };
+    let history_sql_cap = (crate::prompts::HISTORY_MESSAGE_MAX_CHARS + 1) as i64;
+    let mut messages = rows(
+        db,
+        "SELECT id,role,content,attachments AS 'attachments:json',target_task_id AS targetTaskId
+         FROM (SELECT id,role,CASE WHEN id=? THEN content ELSE substr(content,1,?) END AS content,attachments,target_task_id
+               FROM messages WHERE requirement=? AND id<=? AND
+                    (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
+               ORDER BY id DESC LIMIT ?)
+         ORDER BY id",
+        params![source, history_sql_cap, s, source, source, message_limit],
+    )?;
+    crate::prompts::truncate_history_messages(
+        &mut messages,
+        Some(source),
+        crate::prompts::HISTORY_MESSAGE_MAX_CHARS,
+        crate::prompts::HISTORY_MESSAGES_TOTAL_CHARS,
+    );
+    let raw_verification = rows(
+        db,
+        "SELECT id,at,json_extract(event,'$.kind') kind,
+                json_extract(event,'$.candidate') candidate,
+                coalesce(json_extract(event,'$.text'),json_extract(event,'$.error')) reason,
+                json_extract(event,'$.command') command,
+                json_extract(event,'$.status') status,
+                json_extract(event,'$.firstFailedCase') firstFailedCase,
+                json_extract(event,'$.lastObservedState') lastObservedState
+         FROM (SELECT id,at,event FROM timeline
+               WHERE requirement=?
+                 AND json_extract(event,'$.kind') IN ('verification','verification_decision','integration_conflict')
+               ORDER BY id DESC LIMIT 6)
+         ORDER BY id",
+        [s],
+    )?;
+    let verification = crate::prompts::truncate_verification_logs(
+        &raw_verification,
+        crate::prompts::COORDINATOR_VERIFICATION_ITEM_MAX_CHARS,
+        crate::prompts::COORDINATOR_VERIFICATION_TOTAL_CHARS,
+    );
+    let mut tasks = rows(
+        db,
+        "WITH latest_summary AS (
+             SELECT task, json_extract(event,'$.text') AS summary,
+                    ROW_NUMBER() OVER (PARTITION BY task ORDER BY id DESC) AS rn
+             FROM timeline
+             WHERE requirement=?1 AND task IS NOT NULL AND json_extract(event,'$.kind')='summary'
+         )
+         SELECT t.id,t.plan_key,t.state,t.stage,t.current_attempt,t.error,
+                EXISTS(SELECT 1 FROM task_runs WHERE attempt=t.current_attempt) AS canResume,
+                ls.summary AS summary,
+                t.definition AS 'definition:json'
+         FROM tasks t
+         LEFT JOIN latest_summary ls ON ls.task=t.id AND ls.rn=1
+         WHERE t.requirement=?1 AND (t.enabled=1 OR t.id=(SELECT target_task_id FROM messages WHERE id=?2))
+         ORDER BY t.ordinal,t.rowid",
+        params![s, source],
+    )?;
+    let target = if let Some(id) = messages.last().and_then(|m| m["targetTaskId"].as_str()) {
+        let index = tasks
+            .iter()
+            .position(|task| task["id"] == id)
+            .context("目标任务不属于当前会话")?;
+        tasks.remove(index)
+    } else {
+        Value::Null
+    };
+    let mut context = json!({});
+    context["session"] = project_coordinator_session(r);
+    context["targetTask"] = target;
+    context["previousDiscussion"] = previous.unwrap_or(Value::Null);
+    context["messages"] = Value::Array(messages);
+    context["verification"] = Value::Array(verification);
+    context["tasks"] = Value::Array(tasks);
+    Ok(context)
+}
+
+pub(super) fn insert_analysis_reply(
+    db: &Connection,
+    r: &Value,
+    message: &str,
+    discussion: Option<Value>,
+    target: Option<&str>,
+) -> Result<()> {
+    let s = field(r, "id")?;
+    let created_at = now();
+    let duration_ms = r["analysis_started_at"]
+        .as_i64()
+        .map(|started_at| created_at.saturating_sub(started_at).max(0));
+    let steps = viewmodel::completed_analysis_steps(db, s, r["analysis"].as_str())?;
+    db.execute(
+        "INSERT INTO messages(requirement,role,content,discussion,target_task_id,created_at,analysis_duration_ms,analysis_steps)
+         VALUES(?,'lead',?,?,?,?,?,?)",
+        params![s, message, discussion, target, created_at, duration_ms, steps],
+    )?;
+    Ok(())
+}
+
+pub(super) fn route_task_message(
+    db: &Connection,
+    s: &str,
+    source: i64,
+    target: &str,
+    decision: &Decision,
+) -> Result<Vec<String>> {
+    ensure!(
+        !decision.changes_tasks() && decision.discussion.is_none(),
+        "指定任务消息不能派发、撤回任务或确认讨论摘要"
+    );
+    decision.validate_payload()?;
+    let mut stop = Vec::new();
+    let r = session(db, s)?;
+    ensure!(!session_read_only(&r), "原生对话会话不支持指定任务");
+    let question = &r["question"];
+    let from_main = decision.target_task_id.is_some();
+    let prior: Option<Value> = if from_main {
+        ensure!(
+            decision.target_task_id.as_deref() == Some(target),
+            "目标任务不匹配"
+        );
+        question
+            .get("sourceMessages")
+            .filter(|_| question["targetTaskId"].is_null())
+            .cloned()
+    } else {
+        db.query_row(
+            "SELECT event->'$.sourceMessages' FROM timeline WHERE requirement=? AND task=?
+         AND event->>'$.kind'='clarification_answer' AND event->>'$.answerMessage'=?",
+            params![s, target, source],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    let answered_question = (from_main && prior.is_some())
+        || question["targetTaskId"] == target
+            && (question["sourceMessages"].is_null()
+                || prior.as_ref() == question.get("sourceMessages"));
+    let mut sources: Vec<i64> = prior
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    sources.push(source);
+    match decision.intent {
+        Intent::Reply => {}
+        Intent::Clarify => {
+            let mut question = json!(decision.question);
+            question["targetTaskId"] = json!(target);
+            question["sourceMessages"] = json!(sources);
+            db.execute(
+                "UPDATE sessions SET question=? WHERE id=?",
+                params![question, s],
+            )?;
+        }
+        Intent::Execute | Intent::Supplement | Intent::Intervene => {
+            let task = one(
+                db,
+                "SELECT state,enabled FROM tasks WHERE requirement=? AND id=?",
+                params![s, target],
+            )?;
+            ensure!(task["enabled"] == 1, "目标任务已被替换");
+            ensure!(
+                !matches!(
+                    r["state"].as_str(),
+                    Some(
+                        "delivering"
+                            | "delivery_interrupted"
+                            | "merged"
+                            | "applied"
+                            | "handed_off"
+                            | "handing_off"
+                            | "deleting"
+                    )
+                ),
+                "当前会话无法继续执行任务"
+            );
+            let source_ids = serde_json::to_string(&sources)?;
+            if from_main {
+                db.execute(
+                    "UPDATE messages SET target_task_id=?1,delivery_status='coordinatorReceived'
+                     WHERE requirement=?2 AND role='user' AND target_task_id IS NULL AND delivery_status IS NULL
+                     AND id<=?3 AND id IN (SELECT value FROM json_each(?4))",
+                    params![target, s, source, source_ids],
+                )?;
+            }
+            let valid: bool = db.query_row("SELECT count(*)=json_array_length(?3) FROM messages WHERE requirement=?1 AND target_task_id=?2
+                AND role='user' AND id IN (SELECT value FROM json_each(?3)) AND (id!=?4 OR delivery_status='coordinatorReceived')",
+                params![s, target, source_ids, source], |row| row.get(0))?;
+            ensure!(valid, "澄清来源消息已更新");
+            let correction = (decision.intent == Intent::Intervene).then(|| {
+                json!({"retryCount":0,"missedAttempts":[],"sourceMessages":&sources[..sources.len()-1]})
+            });
+            db.execute(
+                "UPDATE messages SET delivery_status='queuedForNextRun',task_instruction=CASE WHEN id=?1 THEN ?2 END,
+                    correction=CASE WHEN id=?1 THEN ?3 END,
+                    delivery_seq=(SELECT n+1 FROM sequence) WHERE id IN (SELECT value FROM json_each(?4))
+                    AND requirement=? AND target_task_id=? AND role='user' AND delivery_status='coordinatorReceived'",
+                params![source, decision.message, correction, source_ids, s, target],
+            )?;
+            if answered_question {
+                db.execute("UPDATE sessions SET question=NULL WHERE id=?", [s])?;
+            }
+            let rev = match field(&task, "state")? {
+                "artifact_ready" => {
+                    let (task_state, stage, session_state) = match field(&r, "state")? {
+                        state @ ("paused" | "stopped") => ("stopped", "已停止", state),
+                        _ => ("waiting", "等待依赖", "running"),
+                    };
+                    db.execute(
+                        "UPDATE tasks SET state=?,stage=? WHERE id=?",
+                        params![task_state, stage, target],
+                    )?;
+                    for dep in repair_dependencies(db, s, &[target.to_owned()])? {
+                        if dep["downstream"] != 1 {
+                            continue;
+                        }
+                        let dep_id = field(&dep, "id")?;
+                        let retained = db.execute(
+                            "UPDATE tasks SET state=?,stage=?,error=NULL WHERE id=? AND fresh_session=0
+                             AND EXISTS(SELECT 1 FROM task_runs WHERE attempt=tasks.current_attempt AND provider='codex')",
+                            params![task_state, stage, dep_id],
+                        )? == 1;
+                        let changed = retained || db.execute(
+                            "UPDATE tasks SET state=?,stage=?,current_attempt=NULL,artifact=NULL,dir=NULL,error=NULL,
+                                fresh_session=1,definition=json_set(definition,'$.reuseAttempt',NULL,'$.reusePaths',json('[]'))
+                             WHERE id=? AND (current_attempt IS NOT NULL OR artifact IS NOT NULL
+                                OR definition->>'$.reuseAttempt' IS NOT NULL)",
+                            params![task_state, stage, dep_id],
+                        )? == 1;
+                        if changed && let Some(attempt) = dep["current_attempt"].as_str() {
+                            stop.push(attempt.to_owned());
+                        }
+                    }
+                    let rev = db.query_row("UPDATE sessions SET rev=rev+1,state=?,candidate=NULL,candidate_run=NULL,dir=NULL,error=NULL,
+                        question=CASE WHEN question->>'$.mergeCandidate'=candidate THEN NULL ELSE question END
+                        WHERE id=? RETURNING rev", params![session_state, s], |row| row.get(0))?;
+                    inherit_simplification(db, s, rev)?;
+                    stop.push("candidate".to_owned());
+                    rev
+                }
+                state @ ("failed" | "stopped" | "resume_failed") => {
+                    let session_state = field(&r, "state")?;
+                    if session_state == "paused" && state != "resume_failed" {
+                        db.execute(
+                            "UPDATE tasks SET state='stopped',stage='已停止',error=NULL WHERE id=?",
+                            [target],
+                        )?;
+                    } else {
+                        db.execute(
+                            "UPDATE tasks SET state='waiting',stage='等待依赖',error=NULL WHERE id=?",
+                            [target],
+                        )?;
+                        if session_state != "running" {
+                            db.execute(
+                                "UPDATE sessions SET state='running',error=NULL WHERE id=?",
+                                [s],
+                            )?;
+                        }
+                    }
+                    r["rev"].as_i64().context("缺少会话版本")?
+                }
+                "waiting" => {
+                    if matches!(field(&r, "state")?, "failed" | "stopped") {
+                        db.execute(
+                            "UPDATE sessions SET state='running',error=NULL WHERE id=?",
+                            [s],
+                        )?;
+                    }
+                    r["rev"].as_i64().context("缺少会话版本")?
+                }
+                _ => r["rev"].as_i64().context("缺少会话版本")?,
+            };
+            record_verification_requests(db, s, decision, rev)?;
+        }
+        _ => bail!("指定任务消息需要回复、澄清或补充要求"),
+    }
+    db.execute(
+        "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
+        [s],
+    )?;
+    let answer = match decision.intent {
+        Intent::Intervene => "修正指令已记录，已请求即时干预。",
+        Intent::Execute | Intent::Supplement => "补充要求已加入指定任务的下一轮输入。",
+        _ => &decision.message,
+    };
+    insert_analysis_reply(db, &r, answer, None, Some(target))?;
+    Ok(stop)
+}
+
+pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Result<()> {
+    let gate = st.gate("session", s);
+    let _guard = gate.lock().expect("session lock poisoned");
+    let pending = st.read(|db| {
+        let pending = db.query_row("SELECT m.id FROM messages m JOIN sessions s ON s.id=m.requirement
+            WHERE m.requirement=? AND m.analysis_state='queued' AND s.analyzing=0
+            AND s.state NOT IN ('deleting','handed_off','handing_off','delivering') ORDER BY m.id LIMIT 1",
+            [s], |r| r.get::<_, i64>(0)).optional()?;
+        if let Some(source) = pending {
+            return Ok((!task_analysis_paused(&session(db, s)?)).then_some(source));
+        }
+        Ok(None)
+    })?;
+    if let Some(source) = pending {
+        let runtime = process::runtime()?;
+        let token = id();
+        st.write(root, |db| {
+            db.execute("UPDATE messages SET analysis_state='running',delivery_seq=(SELECT n+1 FROM sequence) WHERE id=?", [source])?;
+            db.execute("UPDATE sessions SET analyzing=1,analysis=?,analysis_started_at=?,error=NULL WHERE id=?", params![token, now(), s])?;
+            Ok(())
+        })?;
+        coordinator::analyze(
+            st,
+            &runtime,
+            s.to_owned(),
+            root.to_owned(),
+            token,
+            source,
+            AnalysisKind::Normal,
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn coordinator_skill_references(
+    st: &State,
+    repo: &Path,
+    current: &[String],
+    grill_active: bool,
+) -> Result<Vec<crate::prompts::SkillReference>> {
+    use crate::{prompts::SkillReference, skills};
+
+    let mut refs = Vec::new();
+    if grill_active && let Some(body) = skills::resolve_body(&[repo], "grill-me")? {
+        refs.push(SkillReference::new("grill-me", body));
+    }
+    if current.iter().any(|name| name == "review")
+        && let Some(body) = skills::resolve_body(&[repo], "review")?
+    {
+        refs.push(SkillReference::new("review", body));
+    }
+    for name in current {
+        if skills::is_task_skill(name)
+            && let Some(summary) = skills::resolve_task_summary(st, repo, name)?
+        {
+            refs.push(SkillReference::task_summary(name, summary));
+        }
+    }
+    Ok(refs)
+}

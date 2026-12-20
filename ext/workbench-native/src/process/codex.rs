@@ -1,0 +1,1963 @@
+use super::{
+    Cancellation, CodexPolicy, ExecutionTimeouts, FRAME_LIMIT, IdleLifecycleDecision,
+    JsonRpcReadError, LifecycleAction, ProcessTree, TaskControl, TaskControlEvent, TaskInstruction,
+    TimeoutKind, codex_command,
+    codex_events::{CodexTurn, consistent_ids, resolve_validator, turn_failure},
+    codex_policy::CodexRequest,
+    parse_jsonrpc_response, read_jsonrpc_frame, watch_lifecycle, write_frame,
+};
+pub use super::{LifecyclePolicy, RpcError};
+use anyhow::{Context, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
+    ffi::OsString,
+    fmt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::{
+    io::BufReader,
+    process::{ChildStdin, ChildStdout},
+    sync::{Notify, mpsc, oneshot, watch},
+    time::{Instant, timeout},
+};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const STEER_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REVERSE_REQUESTS: usize = 128;
+const EVENT_CAPACITY: usize = 512;
+
+#[derive(Clone, Copy, Debug)]
+struct TurnWatchdog {
+    timeouts: ExecutionTimeouts,
+    stop_confirm: Duration,
+}
+
+impl TurnWatchdog {
+    fn default_agent() -> Self {
+        Self {
+            timeouts: ExecutionTimeouts::agent(),
+            stop_confirm: STOP_CONFIRM_TIMEOUT,
+        }
+    }
+}
+
+enum TurnStopReason<'a> {
+    Cancelled,
+    Intervened(&'a mut TaskControl),
+    TimedOut(TimeoutKind),
+}
+
+fn is_turn_activity(params: &Value, thread: &str, turn: &str) -> bool {
+    consistent_ids(params, thread, turn)
+        && params["threadId"] == thread
+        && (params["turnId"] == turn || params["turn"]["id"] == turn)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Config {
+    pub program: OsString,
+    pub cwd: PathBuf,
+    pub args: Vec<OsString>,
+    pub env: BTreeMap<OsString, Option<OsString>>,
+}
+
+impl Config {
+    pub fn new(cwd: &Path) -> Self {
+        Self::from_command(cwd, codex_command())
+    }
+
+    pub(crate) fn from_command(cwd: &Path, cmd: Command) -> Self {
+        let mut env: BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(OsString::from)))
+            .collect();
+        for key in ["CODEX_HOME", "CODEX_API_KEY", "CODEX_CA_CERTIFICATE"] {
+            env.insert(key.into(), std::env::var_os(key));
+        }
+        Self {
+            program: cmd.get_program().to_owned(),
+            cwd: cwd.to_owned(),
+            args: cmd.get_args().map(OsString::from).collect(),
+            env,
+        }
+    }
+
+    fn command(&self, policy: Option<CodexPolicy>) -> Command {
+        let mut cmd = Command::new(&self.program);
+        if !self.cwd.as_os_str().is_empty() {
+            cmd.current_dir(&self.cwd);
+        }
+        cmd.args(&self.args);
+        if let Some(policy) = policy {
+            policy.configure_process(&mut cmd);
+        } else {
+            cmd.arg("app-server");
+        }
+        for (key, value) in &self.env {
+            if let Some(value) = value {
+                cmd.env(key, value);
+            } else {
+                cmd.env_remove(key);
+            }
+        }
+        cmd
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Error {
+    NotInstalled,
+    Startup(String),
+    Protocol(String),
+    Rpc(RpcError),
+    Disconnected(String),
+    Timeout,
+    OutcomeUnknown { method: String, cause: Box<Error> },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInstalled => f.write_str("未安装 Codex CLI"),
+            Self::Startup(reason) => write!(f, "启动 Codex App Server 失败: {reason}"),
+            Self::Protocol(reason) => write!(f, "Codex 协议错误: {reason}"),
+            Self::Rpc(err) => write!(f, "Codex RPC 错误 {}: {}", err.code, err.message),
+            Self::Disconnected(reason) => write!(f, "Codex App Server 断开连接: {reason}"),
+            Self::Timeout => f.write_str("Codex App Server 超时"),
+            Self::OutcomeUnknown { method, cause } => write!(f, "{method} 执行结果未知: {cause}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    All,
+    Notifications(&'static str),
+    Thread(String),
+    Turn { thread: String, turn: String },
+}
+
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Message {
+    pub method: String,
+    pub params: Value,
+}
+
+impl Message {
+    pub fn thread_id(&self) -> Option<&str> {
+        self.params["threadId"]
+            .as_str()
+            .or_else(|| self.params["thread"]["id"].as_str())
+    }
+
+    pub fn turn_id(&self) -> Option<&str> {
+        self.params["turnId"]
+            .as_str()
+            .or_else(|| self.params["turn"]["id"].as_str())
+    }
+
+    fn matches(&self, route: &Route) -> bool {
+        match route {
+            Route::All => true,
+            Route::Notifications(prefix) => self.method.starts_with(*prefix),
+            Route::Thread(thread) => match self.thread_id() {
+                Some(id) => id == thread,
+                None => matches!(
+                    self.method.as_str(),
+                    "warning" | "guardianWarning" | "configWarning" | "deprecationNotice"
+                ),
+            },
+            Route::Turn { thread, turn } => {
+                self.thread_id() == Some(thread) && self.turn_id() == Some(turn)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Notification(Arc<Message>),
+    Request {
+        id: Value,
+        message: Message,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+}
+
+struct Subscriber {
+    queue: Arc<Mutex<VecDeque<Event>>>,
+    wake: mpsc::Sender<()>,
+}
+
+pub struct Subscription {
+    conn: Weak<Connection>,
+    queue: Arc<Mutex<VecDeque<Event>>>,
+    ready: mpsc::Receiver<()>,
+}
+
+impl Subscriber {
+    fn send(&self, event: Event) {
+        let mut queue = self.queue.lock().expect("event queue lock poisoned");
+        if queue.len() >= EVENT_CAPACITY
+            && let Event::Notification(next) = &event
+            && (next.method.ends_with("/delta") || next.method.ends_with("Delta"))
+        {
+            if let Some(Event::Notification(last)) = queue.back_mut()
+                && last.method == next.method
+                && last.thread_id() == next.thread_id()
+                && last.turn_id() == next.turn_id()
+                && next.params["itemId"].is_string()
+                && last.params["itemId"] == next.params["itemId"]
+                && last.params["summaryIndex"] == next.params["summaryIndex"]
+                && let Some(delta) = next.params["delta"].as_str()
+                && let Some(Value::String(text)) = Arc::make_mut(last).params.get_mut("delta")
+                && text.len() + delta.len() <= FRAME_LIMIT
+            {
+                text.push_str(delta);
+            }
+            return;
+        }
+        // Keep critical events in order. A full wake channel already signals the reader.
+        queue.push_back(event);
+        if queue.len() == 1 {
+            let _ = self.wake.try_send(());
+        }
+    }
+}
+
+impl Subscription {
+    pub async fn recv(&mut self) -> Option<Event> {
+        loop {
+            if let Some(event) = self
+                .queue
+                .lock()
+                .expect("event queue lock poisoned")
+                .pop_front()
+            {
+                return Some(event);
+            }
+            self.ready.recv().await?;
+        }
+    }
+
+    fn started_turn(&self, thread: &str) -> Option<String> {
+        let queue = self.queue.lock().expect("event queue lock poisoned");
+        queue.iter().rev().find_map(|event| {
+            let Event::Notification(message) = event else {
+                return None;
+            };
+            if message.method != "turn/started" || message.params["threadId"] != thread {
+                return None;
+            }
+            let turn = &message.params["turn"];
+            let id = turn["id"].as_str()?;
+            (!id.is_empty()
+                && consistent_ids(&message.params, thread, id)
+                && turn
+                    .get("status")
+                    .is_none_or(|status| status == "inProgress")
+                && turn["error"].is_null())
+            .then(|| id.to_owned())
+        })
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.ready.close();
+        let Some(conn) = self.conn.upgrade() else {
+            return;
+        };
+        let notify = {
+            let mut registry = conn.registry.lock().expect("app server lock poisoned");
+            let before = registry.subscribers.len();
+            registry
+                .subscribers
+                .retain(|(_, tx)| !Arc::ptr_eq(&tx.queue, &self.queue) && !tx.wake.is_closed());
+            if registry.subscribers.len() != before {
+                registry.last_active_at = Instant::now();
+                registry.is_idle()
+            } else {
+                false
+            }
+        };
+        if notify {
+            conn.lifecycle_notify.notify_one();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Status {
+    Starting,
+    Ready,
+    Closed(Error),
+}
+
+struct Pending {
+    method: String,
+    writing: bool,
+    reply: oneshot::Sender<Result<Value, Error>>,
+}
+
+impl Pending {
+    fn fail(self, cause: Error) {
+        let error = if self.writing && self.method != "initialize" {
+            Error::OutcomeUnknown {
+                method: self.method,
+                cause: Box::new(cause),
+            }
+        } else {
+            cause
+        };
+        let _ = self.reply.send(Err(error));
+    }
+}
+
+struct Registry {
+    next_id: u64,
+    pending: HashMap<u64, Pending>,
+    subscribers: Vec<(Route, Subscriber)>,
+    last_active_at: Instant,
+    active_sessions: usize,
+    total_sessions: usize,
+    draining: bool,
+}
+
+impl Registry {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_id: 0,
+            pending: HashMap::new(),
+            subscribers: Vec::new(),
+            last_active_at: now,
+            active_sessions: 0,
+            total_sessions: 0,
+            draining: false,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.active_sessions == 0 && self.pending.is_empty() && self.subscribers.is_empty()
+    }
+}
+
+enum Frame {
+    Request(u64, Value),
+    Initialized,
+    Reply(Value),
+}
+
+#[derive(Clone, Copy)]
+enum AcquireMode {
+    Shared,
+    Session,
+}
+
+struct Connection {
+    status: watch::Sender<Status>,
+    registry: Mutex<Registry>,
+    tx: mpsc::Sender<Frame>,
+    stop: Cancellation,
+    lifecycle: LifecyclePolicy,
+    lifecycle_notify: Notify,
+    created_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct Client(Arc<Connection>);
+
+pub(crate) struct SessionLease {
+    client: Client,
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        let notify = {
+            let mut registry = self
+                .client
+                .0
+                .registry
+                .lock()
+                .expect("app server lock poisoned");
+            registry.active_sessions = registry.active_sessions.saturating_sub(1);
+            registry.last_active_at = Instant::now();
+            registry.is_idle()
+        };
+        if notify {
+            self.client.0.lifecycle_notify.notify_one();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    active: HashMap<(Config, Option<CodexPolicy>), Client>,
+    draining: Vec<(Option<CodexPolicy>, Weak<Connection>)>,
+}
+
+#[derive(Default)]
+pub struct Manager {
+    clients: Mutex<Pool>,
+    lifecycle: LifecyclePolicy,
+    pub(crate) quota: Arc<crate::quota::QuotaCache>,
+}
+
+impl Manager {
+    /// Creates a manager using a custom [`LifecyclePolicy`].
+    pub fn with_lifecycle(lifecycle: LifecyclePolicy) -> Self {
+        Self {
+            clients: Mutex::default(),
+            lifecycle,
+            quota: Arc::default(),
+        }
+    }
+
+    pub async fn connect(&self, config: Config) -> Result<Client, Error> {
+        self.connect_with_policy(config, None).await
+    }
+
+    pub(crate) async fn connect_with_policy(
+        &self,
+        config: Config,
+        policy: Option<CodexPolicy>,
+    ) -> Result<Client, Error> {
+        let (client, _) = self.acquire(config, policy, AcquireMode::Shared).await?;
+        Ok(client)
+    }
+
+    pub(crate) async fn connect_session(
+        &self,
+        config: Config,
+        policy: Option<CodexPolicy>,
+    ) -> Result<(Client, SessionLease), Error> {
+        let (client, lease) = self.acquire(config, policy, AcquireMode::Session).await?;
+        Ok((
+            client,
+            lease.expect("session acquisition always creates a lease"),
+        ))
+    }
+
+    fn acquire_client(
+        &self,
+        key: (Config, Option<CodexPolicy>),
+        runtime: &tokio::runtime::Handle,
+        mode: AcquireMode,
+    ) -> (Client, Option<SessionLease>, Option<Client>) {
+        let mut pool = self.clients.lock().expect("app server lock poisoned");
+        pool.active
+            .retain(|_, client| !client.0.stop.is_cancelled());
+        pool.draining
+            .retain(|(_, weak)| weak.upgrade().is_some_and(|conn| !conn.stop.is_cancelled()));
+        let now = Instant::now();
+        let mut drained = None;
+        let key = match pool.active.entry(key) {
+            Entry::Occupied(entry) => {
+                let existing = entry.get();
+                let mut registry = existing
+                    .0
+                    .registry
+                    .lock()
+                    .expect("app server lock poisoned");
+                if existing.0.stop.is_cancelled() {
+                    drop(registry);
+                    entry.remove_entry().0
+                } else if existing.should_retire_locked(&registry, now) {
+                    registry.draining = true;
+                    drop(registry);
+                    let (key, old) = entry.remove_entry();
+                    pool.draining.push((key.1, Arc::downgrade(&old.0)));
+                    drained = Some(old);
+                    key
+                } else {
+                    registry.last_active_at = now;
+                    let lease = match mode {
+                        AcquireMode::Shared => None,
+                        AcquireMode::Session => {
+                            registry.active_sessions += 1;
+                            registry.total_sessions = registry.total_sessions.saturating_add(1);
+                            Some(SessionLease {
+                                client: existing.clone(),
+                            })
+                        }
+                    };
+                    return (existing.clone(), lease, None);
+                }
+            }
+            Entry::Vacant(vacant) => vacant.into_key(),
+        };
+        let (client, rx) = Client::new(self.lifecycle);
+        let lease = match mode {
+            AcquireMode::Shared => None,
+            AcquireMode::Session => {
+                let mut registry = client.0.registry.lock().expect("app server lock poisoned");
+                registry.active_sessions = 1;
+                registry.total_sessions = 1;
+                Some(SessionLease {
+                    client: client.clone(),
+                })
+            }
+        };
+        runtime.spawn(
+            client
+                .clone()
+                .run(key.0.clone(), key.1, self.quota.clone(), rx),
+        );
+        pool.active.insert(key, client.clone());
+        (client, lease, drained)
+    }
+
+    async fn acquire(
+        &self,
+        config: Config,
+        policy: Option<CodexPolicy>,
+        mode: AcquireMode,
+    ) -> Result<(Client, Option<SessionLease>), Error> {
+        let runtime = super::runtime().map_err(|e| Error::Startup(e.to_string()))?;
+        let (client, lease, drained) = self.acquire_client((config, policy), &runtime, mode);
+        if let Some(old) = drained {
+            old.0.lifecycle_notify.notify_one();
+        }
+        client.ready().await?;
+        Ok((client, lease))
+    }
+
+    pub(super) async fn execute(
+        &self,
+        config: Config,
+        policy: CodexPolicy,
+        request: CodexRequest,
+        control: Option<TaskControl>,
+        cancel: &Cancellation,
+        emit: impl FnMut(Value) + Send,
+    ) -> anyhow::Result<String> {
+        self.execute_with_watchdog(
+            config,
+            policy,
+            request,
+            TurnWatchdog::default_agent(),
+            control,
+            cancel,
+            emit,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal execution entry point injects watchdog thresholds for tests"
+    )]
+    async fn execute_with_watchdog(
+        &self,
+        config: Config,
+        policy: CodexPolicy,
+        mut request: CodexRequest,
+        watchdog: TurnWatchdog,
+        control: Option<TaskControl>,
+        cancel: &Cancellation,
+        mut emit: impl FnMut(Value) + Send,
+    ) -> anyhow::Result<String> {
+        let (client, lease) = tokio::select! {
+            _ = cancel.cancelled() => bail!("已停止"),
+            result = self.connect_session(config, Some(policy)) => result?,
+        };
+        if policy.restricts_mcp() {
+            let config = tokio::select! {
+                _ = cancel.cancelled() => bail!("已停止"),
+                result = client.request(
+                    "config/read",
+                    json!({"cwd":request.thread["cwd"]}),
+                    IO_TIMEOUT,
+                ) => result?,
+            };
+            request.disable_inherited_mcp(&config)?;
+        }
+        ensure!(!cancel.is_cancelled(), "已停止");
+        let expected = request.thread["threadId"]
+            .as_str()
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .context("原 Codex 会话标识无效")?;
+        let persistent = request.thread["ephemeral"] != true;
+        let method = request.method;
+        let (mut pending, frame) = client.prepare(method, request.thread)?;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                pending.cancel_thread(method, expected, lease)?;
+                bail!("已停止");
+            }
+            result = pending.call(frame, REPLY_TIMEOUT) => result?,
+        };
+        let thread = confirmed_thread(&result, method, expected)?;
+        let reply = async {
+            if expected.is_some() {
+                let cwd = Path::new(request.turn["cwd"].as_str().context("缺少任务工作目录")?);
+                let paths = [result.get("cwd"), result["thread"].get("cwd")];
+                ensure!(
+                    paths.iter().any(Option::is_some),
+                    "Codex 未确认任务工作目录"
+                );
+                for path in paths.into_iter().flatten() {
+                    let path = Path::new(path.as_str().context("Codex 未确认任务工作目录")?);
+                    ensure!(
+                        path == cwd
+                            || (path.is_absolute()
+                                && path.canonicalize().context("Codex 会话工作目录无效")?
+                                    == cwd.canonicalize()?),
+                        "Codex 会话工作目录与任务工作区不一致"
+                    );
+                }
+                ensure!(
+                    !matches!(
+                        result["thread"]["status"]["type"].as_str(),
+                        Some("active" | "systemError")
+                    ),
+                    "Codex 任务会话正在使用或不可用"
+                );
+            }
+            ensure!(
+                result["thread"]["ephemeral"]
+                    .as_bool()
+                    .is_none_or(|value| value != persistent),
+                "Codex 会话持久化模式不匹配"
+            );
+            policy.check_permissions(&result)?;
+            ensure!(!cancel.is_cancelled(), "已停止");
+            if persistent {
+                emit(json!({"kind":"thread","thread":thread}));
+            }
+            client
+                .run_turn(
+                    thread,
+                    request.turn,
+                    IO_TIMEOUT,
+                    watchdog,
+                    control,
+                    cancel,
+                    &mut emit,
+                )
+                .await
+        }
+        .await;
+        // Release the thread and its per-worktree environment, keeping the server alive.
+        client.unsubscribe(thread).await;
+        drop(lease);
+        reply
+    }
+
+    pub(crate) fn close_policy_clients(&self) {
+        let stale: Vec<Client> = {
+            let mut pool = self.clients.lock().expect("app server lock poisoned");
+            let keys: Vec<_> = pool
+                .active
+                .keys()
+                .filter(|(_, policy)| policy.is_some())
+                .cloned()
+                .collect();
+            let mut stale: Vec<Client> = keys
+                .into_iter()
+                .filter_map(|key| pool.active.remove(&key))
+                .collect();
+            let mut kept_draining = Vec::with_capacity(pool.draining.len());
+            for (policy, weak) in pool.draining.drain(..) {
+                if policy.is_some() {
+                    if let Some(conn) = weak.upgrade() {
+                        stale.push(Client(conn));
+                    }
+                } else if weak.upgrade().is_some_and(|conn| !conn.stop.is_cancelled()) {
+                    kept_draining.push((policy, weak));
+                }
+            }
+            pool.draining = kept_draining;
+            stale
+        };
+        for client in stale {
+            client.close(Error::Disconnected("Codex 账号已变更".into()));
+        }
+    }
+
+    pub fn close_all(&self) {
+        let clients = {
+            let mut pool = self.clients.lock().expect("app server lock poisoned");
+            let mut all: Vec<Client> = pool.active.drain().map(|(_, client)| client).collect();
+            all.extend(
+                pool.draining
+                    .drain(..)
+                    .filter_map(|(_, weak)| weak.upgrade().map(Client)),
+            );
+            all
+        };
+        for client in clients {
+            client.close(Error::Disconnected("工作台已关闭".into()));
+        }
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+fn confirmed_thread<'a>(
+    result: &'a Value,
+    method: &str,
+    expected: Option<uuid::Uuid>,
+) -> anyhow::Result<&'a str> {
+    let thread = result["thread"]["id"].as_str().unwrap_or_default();
+    let id = uuid::Uuid::parse_str(thread).context("Codex 未返回有效的会话标识")?;
+    if let Some(expected) = expected {
+        if method == "thread/resume" {
+            ensure!(id == expected, "Codex 未确认原任务会话");
+        } else {
+            ensure!(
+                id != expected
+                    && result["thread"]["forkedFromId"]
+                        .as_str()
+                        .and_then(|parent| uuid::Uuid::parse_str(parent).ok())
+                        == Some(expected),
+                "Codex 未从预期会话派生新的任务会话"
+            );
+        }
+    }
+    Ok(thread)
+}
+
+struct InFlight {
+    client: Client,
+    id: u64,
+    response: oneshot::Receiver<Result<Value, Error>>,
+}
+
+impl InFlight {
+    fn remove(&self) -> Option<Pending> {
+        let (removed, notify) = {
+            let mut registry = self
+                .client
+                .0
+                .registry
+                .lock()
+                .expect("app server lock poisoned");
+            let removed = registry.pending.remove(&self.id);
+            let notify = if removed.is_some() {
+                registry.last_active_at = Instant::now();
+                registry.is_idle()
+            } else {
+                false
+            };
+            (removed, notify)
+        };
+        if notify {
+            self.client.0.lifecycle_notify.notify_one();
+        }
+        removed
+    }
+
+    async fn call(&mut self, frame: Frame, limit: Duration) -> Result<Value, Error> {
+        let call = async {
+            self.client.send(frame).await?;
+            (&mut self.response)
+                .await
+                .map_err(|_| Error::Disconnected("响应通道已关闭".into()))?
+        };
+        match timeout(limit, call).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(pending) = self.remove() {
+                    pending.fail(Error::Timeout);
+                }
+                (&mut self.response).await.unwrap_or(Err(Error::Timeout))
+            }
+        }
+    }
+
+    fn cancel_thread(
+        mut self,
+        method: &'static str,
+        expected: Option<uuid::Uuid>,
+        lease: SessionLease,
+    ) -> anyhow::Result<()> {
+        let cancelled_before_write = {
+            let mut registry = self
+                .client
+                .0
+                .registry
+                .lock()
+                .expect("app server lock poisoned");
+            if let Entry::Occupied(entry) = registry.pending.entry(self.id)
+                && !entry.get().writing
+            {
+                entry.remove();
+                registry.last_active_at = Instant::now();
+                Some(registry.is_idle())
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = cancelled_before_write {
+            if notify {
+                self.client.0.lifecycle_notify.notify_one();
+            }
+            return Ok(());
+        }
+        // Writing has begun or the reply already raced cancellation.
+        super::runtime()?.spawn(async move {
+            let _lease = lease;
+            if let Ok(Ok(Ok(result))) = timeout(REPLY_TIMEOUT, &mut self.response).await
+                && let Ok(thread) = confirmed_thread(&result, method, expected)
+            {
+                self.client.unsubscribe(thread).await;
+            }
+        });
+        Ok(())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+impl Client {
+    pub(crate) fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn new(lifecycle: LifecyclePolicy) -> (Self, mpsc::Receiver<Frame>) {
+        let (tx, rx) = mpsc::channel(128);
+        let now = Instant::now();
+        let client = Self(Arc::new(Connection {
+            status: watch::channel(Status::Starting).0,
+            registry: Mutex::new(Registry::new(now)),
+            tx,
+            stop: Cancellation::default(),
+            lifecycle,
+            lifecycle_notify: Notify::new(),
+            created_at: now,
+        }));
+        (client, rx)
+    }
+
+    async fn ready(&self) -> Result<(), Error> {
+        let mut rx = self.0.status.subscribe();
+        let status = rx
+            .wait_for(|status| !matches!(status, Status::Starting))
+            .await
+            .expect("client holds status sender");
+        match &*status {
+            Status::Ready => Ok(()),
+            Status::Closed(error) => Err(error.clone()),
+            Status::Starting => unreachable!(),
+        }
+    }
+
+    fn should_retire_locked(&self, registry: &Registry, now: Instant) -> bool {
+        self.0.lifecycle.should_rotate(
+            self.0.created_at,
+            now,
+            registry.total_sessions,
+            registry.draining,
+        )
+    }
+
+    fn is_idle(&self, registry: &mut Registry) -> bool {
+        let before = registry.subscribers.len();
+        registry.subscribers.retain(|(_, tx)| !tx.wake.is_closed());
+        if registry.subscribers.len() != before {
+            registry.last_active_at = Instant::now();
+        }
+        !matches!(*self.0.status.borrow(), Status::Starting) && registry.is_idle()
+    }
+
+    fn close_locked(&self, registry: &mut Registry, error: Error) {
+        if self.0.stop.is_cancelled() {
+            return;
+        }
+        self.0.stop.cancel();
+        self.0.status.send_replace(Status::Closed(error.clone()));
+        registry.subscribers.clear();
+        for (_, pending) in registry.pending.drain() {
+            pending.fail(error.clone());
+        }
+        self.0.lifecycle_notify.notify_one();
+    }
+
+    fn close(&self, error: Error) {
+        let mut registry = self.0.registry.lock().expect("app server lock poisoned");
+        self.close_locked(&mut registry, error);
+    }
+
+    fn next_lifecycle_step(&self) -> LifecycleAction {
+        let mut registry = self.0.registry.lock().expect("app server lock poisoned");
+        if self.0.stop.is_cancelled() {
+            return LifecycleAction::Retired;
+        }
+        if !self.is_idle(&mut registry) {
+            return LifecycleAction::WaitNotify;
+        }
+        let now = Instant::now();
+        match self.0.lifecycle.evaluate_idle(
+            self.0.created_at,
+            registry.last_active_at,
+            now,
+            registry.total_sessions,
+            registry.draining,
+        ) {
+            IdleLifecycleDecision::RetireAged => {
+                self.close_locked(
+                    &mut registry,
+                    Error::Disconnected("Codex App Server 已达到生命周期上限并回收".into()),
+                );
+                LifecycleAction::Retired
+            }
+            IdleLifecycleDecision::RetireIdle => {
+                self.close_locked(
+                    &mut registry,
+                    Error::Disconnected("Codex App Server 已空闲回收".into()),
+                );
+                LifecycleAction::Retired
+            }
+            IdleLifecycleDecision::WaitUntil(deadline) => LifecycleAction::WaitUntil(deadline),
+            IdleLifecycleDecision::WaitNotify => LifecycleAction::WaitNotify,
+        }
+    }
+
+    async fn watch_lifecycle(&self) {
+        watch_lifecycle(&self.0.lifecycle_notify, || self.next_lifecycle_step()).await;
+    }
+
+    pub fn subscribe(&self, route: Route) -> Subscription {
+        let (wake, ready) = mpsc::channel(1);
+        let queue = Arc::default();
+        let mut registry = self.0.registry.lock().expect("app server lock poisoned");
+        if !self.0.stop.is_cancelled() {
+            registry.subscribers.retain(|(_, tx)| !tx.wake.is_closed());
+            registry.subscribers.push((
+                route,
+                Subscriber {
+                    queue: Arc::clone(&queue),
+                    wake,
+                },
+            ));
+            registry.last_active_at = Instant::now();
+        }
+        Subscription {
+            conn: Arc::downgrade(&self.0),
+            queue,
+            ready,
+        }
+    }
+
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value, Error> {
+        let (mut pending, frame) = self.prepare(method, params)?;
+        pending.call(frame, limit).await
+    }
+
+    fn prepare(&self, method: &str, params: Value) -> Result<(InFlight, Frame), Error> {
+        let (reply, response) = oneshot::channel();
+        let id = {
+            let mut registry = self.0.registry.lock().expect("app server lock poisoned");
+            if self.0.stop.is_cancelled() {
+                return Err(Error::Disconnected("连接已关闭".into()));
+            }
+            if matches!(method, "initialize" | "initialized")
+                && matches!(*self.0.status.borrow(), Status::Ready)
+            {
+                return Err(Error::Protocol("连接已初始化".into()));
+            }
+            registry.next_id += 1;
+            let id = registry.next_id;
+            registry.pending.insert(
+                id,
+                Pending {
+                    method: method.into(),
+                    writing: false,
+                    reply,
+                },
+            );
+            registry.last_active_at = Instant::now();
+            id
+        };
+        let guard = InFlight {
+            client: self.clone(),
+            id,
+            response,
+        };
+        let mut value = json!({"id": id, "method": method});
+        value["params"] = params;
+        Ok((guard, Frame::Request(id, value)))
+    }
+
+    async fn unsubscribe(&self, thread: &str) {
+        let _ = self
+            .request(
+                "thread/unsubscribe",
+                json!({"threadId":thread}),
+                Duration::from_secs(2),
+            )
+            .await;
+    }
+
+    async fn run_turn(
+        &self,
+        thread: &str,
+        mut params: Value,
+        start_timeout: Duration,
+        watchdog: TurnWatchdog,
+        mut control: Option<TaskControl>,
+        cancel: &Cancellation,
+        emit: &mut (impl FnMut(Value) + Send),
+    ) -> anyhow::Result<String> {
+        params["threadId"] = json!(thread);
+        let cwd = PathBuf::from(params["cwd"].as_str().context("缺少任务工作目录")?);
+        let validator = match params.get("outputSchema").cloned() {
+            Some(schema) => Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("已停止"),
+                result = resolve_validator(schema) => result?,
+            }),
+            None => None,
+        };
+        ensure!(!cancel.is_cancelled(), "已停止");
+        // Notifications may arrive before the turn/start response.
+        let mut events = self.subscribe(Route::Thread(thread.to_owned()));
+        // Once submitted, obtain the server ID even if cancellation races the response.
+        let id = match self.request("turn/start", params, start_timeout).await {
+            Ok(started) => {
+                let turn = &started["turn"];
+                let id = turn["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("Codex 未确认轮次")?;
+                ensure!(consistent_ids(&started, thread, id), "Codex 轮次标识不匹配");
+                if turn["status"] != "inProgress" || !turn["error"].is_null() {
+                    return Err(turn_failure(&turn["error"]));
+                }
+                id.to_owned()
+            }
+            Err(error @ Error::OutcomeUnknown { .. }) => {
+                events.started_turn(thread).ok_or(error)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let id = id.as_str();
+        let mut turn = CodexTurn::new(thread, id, validator);
+        turn.received(emit);
+        let turn_start = Instant::now();
+        let total_deadline = watchdog
+            .timeouts
+            .total
+            .and_then(|limit| turn_start.checked_add(limit).map(|at| (at, limit)));
+        let total_sleep = async {
+            match total_deadline {
+                Some((deadline, limit)) => {
+                    tokio::time::sleep_until(deadline).await;
+                    limit
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(total_sleep);
+        let silence_sleep = tokio::time::sleep_until(
+            watchdog
+                .timeouts
+                .silence
+                .and_then(|limit| turn_start.checked_add(limit))
+                .unwrap_or(turn_start),
+        );
+        tokio::pin!(silence_sleep);
+        let mut silence_armed = watchdog
+            .timeouts
+            .silence
+            .and_then(|limit| turn_start.checked_add(limit))
+            .is_some();
+
+        let stop_reason = loop {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break TurnStopReason::Cancelled,
+                limit = &mut total_sleep => break TurnStopReason::TimedOut(TimeoutKind::Total(limit)),
+                _ = &mut silence_sleep, if silence_armed => {
+                    let limit = watchdog.timeouts.silence.expect("silence timeout enabled");
+                    break TurnStopReason::TimedOut(TimeoutKind::Silence(limit));
+                }
+                Some((instruction, control)) = async {
+                    let control = control.as_mut()?;
+                    Some((control.recv().await?, control))
+                } => {
+                    if let TaskInstruction::Append { prompt, images } = instruction {
+                        let params = json!({
+                            "threadId":thread, "expectedTurnId":id,
+                            "input":CodexRequest::input(&cwd, &prompt, &images),
+                        });
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break TurnStopReason::Cancelled,
+                            limit = &mut total_sleep => {
+                                break TurnStopReason::TimedOut(TimeoutKind::Total(limit));
+                            }
+                            result = self.request("turn/steer", params, STEER_TIMEOUT) => result,
+                        };
+                        if let Ok(reply) = result
+                            && reply["turnId"] == id
+                            && consistent_ids(&reply, thread, id)
+                        {
+                            control.report(TaskControlEvent::Appended);
+                            if let Some(limit) = watchdog.timeouts.silence
+                                && let Some(deadline) = Instant::now().checked_add(limit)
+                            {
+                                silence_sleep.as_mut().reset(deadline);
+                                silence_armed = true;
+                            }
+                            continue;
+                        }
+                    }
+                    control.report(TaskControlEvent::WaitingForStop);
+                    break TurnStopReason::Intervened(control);
+                }
+                event = events.recv() => match event {
+                    Some(event) => event,
+                    None => {
+                        turn.finish("unknown", emit);
+                        let _ = self.request("turn/interrupt", json!({"threadId":thread,"turnId":id}), IO_TIMEOUT).await;
+                        bail!("Codex 事件流已断开，轮次未完成");
+                    }
+                },
+            };
+            match event {
+                Event::Request { message, reply, .. } => {
+                    if consistent_ids(&message.params, thread, id)
+                        && message.thread_id() == Some(thread)
+                        && let Some(limit) = watchdog.timeouts.silence
+                        && let Some(deadline) = Instant::now().checked_add(limit)
+                    {
+                        silence_sleep.as_mut().reset(deadline);
+                        silence_armed = true;
+                    }
+                    let result = match message.method.as_str() {
+                        "item/commandExecution/requestApproval"
+                        | "item/fileChange/requestApproval" => json!({"decision":"decline"}),
+                        "item/permissions/requestApproval" => {
+                            json!({"permissions":{},"scope":"turn"})
+                        }
+                        _ => continue,
+                    };
+                    let _ = reply.send(Ok(result));
+                }
+                Event::Notification(message) => {
+                    if is_turn_activity(&message.params, thread, id)
+                        && let Some(limit) = watchdog.timeouts.silence
+                        && let Some(deadline) = Instant::now().checked_add(limit)
+                    {
+                        silence_sleep.as_mut().reset(deadline);
+                        silence_armed = true;
+                    }
+                    if let Some(reply) = turn.notify(&message.method, &message.params, emit) {
+                        return reply;
+                    }
+                }
+            }
+        };
+        // Start the stop-confirmation deadline immediately on entering the interrupt phase,
+        // without waiting on `cancel.cancelled()` so user interventions and watchdogs are bounded.
+        let status = tokio::select! {
+            status = self.interrupt(thread, id, &mut events, &mut turn, emit) => status,
+            _ = tokio::time::sleep(watchdog.stop_confirm) => None,
+        };
+        turn.finish(status.unwrap_or("unknown"), emit);
+        match stop_reason {
+            TurnStopReason::Cancelled => {
+                ensure!(status.is_some(), "未能确认 Codex 轮次已停止");
+                bail!("已停止");
+            }
+            TurnStopReason::Intervened(control) => {
+                control.report(if status.is_some() {
+                    TaskControlEvent::StopConfirmed
+                } else {
+                    TaskControlEvent::StopUnconfirmed
+                });
+                ensure!(status.is_some(), "未能确认 Codex 轮次已停止");
+                bail!("已停止");
+            }
+            TurnStopReason::TimedOut(kind) => {
+                let detail = kind.describe("Codex 轮次");
+                if status.is_some() {
+                    bail!("{detail}，已中断当前轮次");
+                }
+                bail!("{detail}，且未能确认 Codex 轮次已停止");
+            }
+        }
+    }
+
+    async fn interrupt(
+        &self,
+        thread: &str,
+        id: &str,
+        events: &mut Subscription,
+        turn: &mut CodexTurn<'_>,
+        emit: &mut impl FnMut(Value),
+    ) -> Option<&'static str> {
+        let interrupt = self.request(
+            "turn/interrupt",
+            json!({"threadId":thread,"turnId":id}),
+            IO_TIMEOUT,
+        );
+        tokio::pin!(interrupt);
+        let mut awaiting_reply = true;
+        loop {
+            // Only the turn's terminal event confirms a stop, even if the RPC fails.
+            let event = tokio::select! {
+                biased;
+                _ = &mut interrupt, if awaiting_reply => {
+                    awaiting_reply = false;
+                    continue;
+                }
+                event = events.recv() => event?,
+            };
+            let Event::Notification(message) = event else {
+                continue;
+            };
+            if message.params["threadId"] != thread || !consistent_ids(&message.params, thread, id)
+            {
+                continue;
+            }
+            if message.method == "thread/closed" {
+                return None;
+            }
+            if message.turn_id() != Some(id) {
+                continue;
+            }
+            match message.method.as_str() {
+                "thread/tokenUsage/updated" | "item/commandExecution/outputDelta" => {
+                    turn.notify(&message.method, &message.params, emit);
+                }
+                "item/completed" if message.params["item"]["type"] == "commandExecution" => {
+                    turn.notify(&message.method, &message.params, emit);
+                }
+                "turn/completed" if message.params["turn"]["id"] == id => {
+                    match message.params["turn"]["status"].as_str() {
+                        Some("interrupted") => return Some("interrupted"),
+                        Some("completed") => return Some("completed"),
+                        Some("failed") => return Some("failed"),
+                        _ => continue,
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn send(&self, frame: Frame) -> Result<(), Error> {
+        self.0
+            .tx
+            .send(frame)
+            .await
+            .map_err(|_| Error::Disconnected("写入通道已关闭".into()))
+    }
+
+    async fn initialize(&self) -> Result<(), Error> {
+        let params = json!({"clientInfo": {"name": "agent-workbench", "version": env!("CARGO_PKG_VERSION")}});
+        let result = self.request("initialize", params, IO_TIMEOUT).await?;
+        if !result.is_object() {
+            return Err(Error::Protocol("initialize 返回值无效".into()));
+        }
+        self.send(Frame::Initialized).await
+    }
+
+    async fn run(
+        self,
+        config: Config,
+        policy: Option<CodexPolicy>,
+        quota: Arc<crate::quota::QuotaCache>,
+        rx: mpsc::Receiver<Frame>,
+    ) {
+        let cmd = config.command(policy);
+        let (mut child, mut pipes) =
+            match ProcessTree::spawn(cmd, Stdio::piped(), &self.0.stop).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    self.close(
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            Error::NotInstalled
+                        } else {
+                            Error::Startup(format!("{error:#}"))
+                        },
+                    );
+                    return;
+                }
+            };
+        let stdin = pipes.stdin.expect("app server input is piped");
+        let mut sink = tokio::io::sink();
+        // Keep reading buffered responses after the root process exits.
+        let drive = async {
+            tokio::try_join!(
+                self.initialize(),
+                self.write(stdin, rx),
+                self.read(pipes.stdout, |message| quota
+                    .notification(&config, &self, message)),
+                async {
+                    tokio::io::copy(&mut pipes.stderr, &mut sink)
+                        .await
+                        .map_err(disconnected)
+                },
+                async { child.wait().await.map_err(disconnected) },
+            )
+        };
+        tokio::select! {
+            _ = self.0.stop.cancelled() => {}
+            _ = self.watch_lifecycle() => {}
+            Err(error) = drive => self.close(error),
+        }
+        let _ = child.terminate().await;
+    }
+
+    async fn write(
+        &self,
+        mut stdin: ChildStdin,
+        mut rx: mpsc::Receiver<Frame>,
+    ) -> Result<(), Error> {
+        while let Some(frame) = rx.recv().await {
+            let initialized = matches!(frame, Frame::Initialized);
+            let value = match frame {
+                Frame::Initialized => json!({"method":"initialized"}),
+                Frame::Reply(value) => value,
+                Frame::Request(id, value) => {
+                    let mut registry = self.0.registry.lock().expect("app server lock poisoned");
+                    let Some(pending) = registry.pending.get_mut(&id) else {
+                        continue;
+                    };
+                    // Once writing starts, cancellation cannot safely retract a partial frame.
+                    pending.writing = true;
+                    value
+                }
+            };
+            timeout(IO_TIMEOUT, write_frame(&mut stdin, value))
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(disconnected)?;
+            if initialized {
+                let became_ready = {
+                    let mut registry = self.0.registry.lock().expect("app server lock poisoned");
+                    let changed = self.0.status.send_if_modified(|status| {
+                        if !matches!(status, Status::Starting) {
+                            return false;
+                        }
+                        *status = Status::Ready;
+                        true
+                    });
+                    if changed {
+                        registry.last_active_at = Instant::now();
+                    }
+                    changed
+                };
+                if became_ready {
+                    self.0.lifecycle_notify.notify_one();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn read(&self, stdout: ChildStdout, on_account: impl Fn(&Message)) -> Result<(), Error> {
+        let mut reader = BufReader::new(stdout);
+        let mut frame = Vec::new();
+        let mut replies = tokio::task::JoinSet::new();
+        loop {
+            let mut value = read_jsonrpc_frame(&mut reader, &mut frame, false)
+                .await
+                .map_err(|err| match err {
+                    JsonRpcReadError::Disconnected(reason) => Error::Disconnected(reason),
+                    JsonRpcReadError::Protocol(reason) => Error::Protocol(reason),
+                })?;
+            if value.get("method").is_none() {
+                self.respond(value)?;
+                continue;
+            }
+            if value.get("result").is_some() || value.get("error").is_some() {
+                return Err(Error::Protocol("请求与响应字段混用".into()));
+            }
+            let method = value["method"]
+                .as_str()
+                .ok_or_else(|| Error::Protocol("method 无效".into()))?;
+            let message = Message {
+                method: method.into(),
+                params: value["params"].take(),
+            };
+            if let Some(id) = value.get("id") {
+                if !id.is_string() && !id.is_i64() && !id.is_u64() {
+                    return Err(Error::Protocol("反向请求 id 无效".into()));
+                }
+                while replies.try_join_next().is_some() {}
+                if replies.len() >= MAX_REVERSE_REQUESTS {
+                    return Err(Error::Protocol("并发反向请求过多".into()));
+                }
+                let response = self.route_request(id.clone(), message);
+                let client = self.clone();
+                let id = id.clone();
+                replies.spawn(async move {
+                    let value = match timeout(REPLY_TIMEOUT, response).await {
+                        Ok(Ok(Ok(result))) => json!({"id":id,"result":result}),
+                        Ok(Ok(Err(error))) => json!({"id":id,"error":error}),
+                        Ok(Err(_)) => {
+                            json!({"id":id,"error":{"code":-32601,"message":"Unsupported request"}})
+                        }
+                        Err(_) => {
+                            json!({"id":id,"error":{"code":-32000,"message":"Request timed out"}})
+                        }
+                    };
+                    let _ = client.send(Frame::Reply(value)).await;
+                });
+            } else {
+                if message.method.starts_with("account/") && !self.0.stop.is_cancelled() {
+                    on_account(&message);
+                }
+                let message = Arc::new(message);
+                let notify = {
+                    let mut registry = self.0.registry.lock().expect("app server lock poisoned");
+                    let before = registry.subscribers.len();
+                    registry.subscribers.retain(|(route, tx)| {
+                        if tx.wake.is_closed() {
+                            return false;
+                        }
+                        if message.matches(route) {
+                            tx.send(Event::Notification(message.clone()));
+                        }
+                        true
+                    });
+                    if registry.subscribers.len() != before {
+                        registry.last_active_at = Instant::now();
+                        registry.is_idle()
+                    } else {
+                        false
+                    }
+                };
+                if notify {
+                    self.0.lifecycle_notify.notify_one();
+                }
+            }
+        }
+    }
+
+    fn route_request(
+        &self,
+        id: Value,
+        message: Message,
+    ) -> oneshot::Receiver<Result<Value, RpcError>> {
+        let (reply, response) = oneshot::channel();
+        let registry = self.0.registry.lock().expect("app server lock poisoned");
+        // Only the most specific live listener may answer a server request.
+        let target = registry
+            .subscribers
+            .iter()
+            .filter(|(route, tx)| {
+                !matches!(route, Route::Notifications(_))
+                    && !tx.wake.is_closed()
+                    && message.matches(route)
+            })
+            .max_by_key(|(route, _)| match route {
+                Route::All | Route::Notifications(_) => 0,
+                Route::Thread(_) => 1,
+                Route::Turn { .. } => 2,
+            });
+        if let Some((_, tx)) = target {
+            tx.send(Event::Request { id, message, reply });
+        }
+        response
+    }
+
+    fn respond(&self, value: Value) -> Result<(), Error> {
+        let (id, result) = parse_jsonrpc_response(value).map_err(Error::Protocol)?;
+        let result = result.map_err(Error::Rpc);
+        let (reply, notify) = {
+            let mut registry = self.0.registry.lock().expect("app server lock poisoned");
+            if let Entry::Occupied(entry) = registry.pending.entry(id)
+                && entry.get().writing
+            {
+                let pending = entry.remove();
+                registry.last_active_at = Instant::now();
+                (Some(pending.reply), registry.is_idle())
+            } else {
+                (None, false)
+            }
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
+        }
+        if notify {
+            self.0.lifecycle_notify.notify_one();
+        }
+        Ok(())
+    }
+}
+
+fn disconnected(error: impl fmt::Display) -> Error {
+    Error::Disconnected(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(body: &str) -> Config {
+        let script = r#"
+            const assert = require('node:assert/strict');
+            const send = frame => console.log(JSON.stringify(frame));
+            assert.equal(process.argv[1], 'app-server');
+            let phase = 0, saved;
+            require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+                const frame = JSON.parse(line);
+                const {id, method, params} = frame;
+                if (phase === 0) {
+                    assert.equal(method, 'initialize');
+                    assert.ok(params.clientInfo.name);
+                    phase++;
+                    return send({id, result: {userAgent: 'mock'}});
+                }
+                if (phase === 1) {
+                    assert.deepEqual(frame, {method:'initialized'});
+                    phase++;
+                    return;
+                }
+                assert.notEqual(method, 'initialize');
+                assert.notEqual(method, 'initialized');
+                BODY
+            });
+        "#
+        .replace("BODY", body);
+        Config {
+            program: "node".into(),
+            args: vec!["-e".into(), script.into()],
+            cwd: std::env::current_dir().unwrap(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_unconfirmed_resume_and_fork_before_turn() -> anyhow::Result<()> {
+        use crate::process::{AgentSession, Invocation, RoleConfig, Subagents};
+        let config = server(
+            r#"
+            if (method === 'thread/unsubscribe') return send({id,result:{}});
+            assert.ok(method === 'thread/resume' || method === 'thread/fork');
+            const parent = params.threadId, child = '57aa4bf8-c7c5-453d-8017-8b504ba87113';
+            const thread = {id:child, forkedFromId:parent, cwd:params.cwd};
+            switch (params.model) {
+                case 'same': thread.id = parent; break;
+                case 'wrong-parent': thread.forkedFromId = child; break;
+                case 'missing-parent': delete thread.forkedFromId; break;
+                case 'wrong-dir': thread.cwd = require('node:path').dirname(params.cwd); break;
+                case 'missing': return send({id,error:{code:-32602,message:'thread not found'}});
+            }
+            send({id,result:{cwd:params.cwd,thread}});
+            "#,
+        );
+        let manager = Manager::default();
+        let policy = CodexPolicy::Worker(Subagents::Disabled);
+        let args = Invocation {
+            dir: &config.cwd,
+            system_prompt: None,
+            prompt: "repair",
+            schema: None,
+            images: &[],
+        };
+        let thread = "283efe9a-38da-4fa6-91df-caf472044b13";
+        let resume = AgentSession::Resume {
+            thread,
+            session_model: None,
+            model_override: false,
+            effort_override: false,
+        };
+        let fork = AgentSession::Fork {
+            thread,
+            session_model: None,
+            model_override: false,
+            effort_override: false,
+        };
+        for (mode, case, expected) in [
+            (resume, "wrong-id", "未确认原任务会话"),
+            (resume, "missing", "thread not found"),
+            (fork, "same", "派生"),
+            (fork, "wrong-parent", "派生"),
+            (fork, "missing-parent", "派生"),
+            (fork, "wrong-dir", "工作目录"),
+        ] {
+            let mut request = policy.request(&RoleConfig::default(), &args, mode, None)?;
+            request.thread["model"] = json!(case);
+            let error = manager
+                .execute(
+                    config.clone(),
+                    policy,
+                    request,
+                    None,
+                    &Cancellation::default(),
+                    |_| panic!("unexpected turn for {case}"),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{case}: {error}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnect_fails_all_calls_without_replay_and_next_connect_rebuilds() {
+        let manager = Manager::default();
+        let config = server(
+            r#"
+            if (method === 'broken') return send({id});
+            if (!saved) { saved = id; return; }
+            process.exit(0);
+        "#,
+        );
+        let client = manager.connect(config.clone()).await.unwrap();
+        let (a, b) = tokio::join!(
+            client.request("one", json!({}), IO_TIMEOUT),
+            client.request("two", json!({}), IO_TIMEOUT)
+        );
+        for result in [a, b] {
+            assert!(
+                matches!(result, Err(Error::OutcomeUnknown { cause, .. }) if matches!(*cause, Error::Disconnected(_)))
+            );
+        }
+        let rebuilt = manager.connect(config).await.unwrap();
+        let error = rebuilt
+            .request("broken", json!({}), IO_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::OutcomeUnknown {cause, ..} if matches!(*cause, Error::Protocol(_)))
+        );
+    }
+
+    fn worker_new_request(dir: &Path) -> anyhow::Result<(CodexPolicy, CodexRequest)> {
+        use crate::process::{AgentSession, Invocation, RoleConfig, Subagents};
+        let policy = CodexPolicy::Worker(Subagents::Disabled);
+        let args = Invocation {
+            dir,
+            system_prompt: None,
+            prompt: "go",
+            schema: None,
+            images: &[],
+        };
+        let request = policy.request(&RoleConfig::default(), &args, AgentSession::New, None)?;
+        Ok((policy, request))
+    }
+
+    #[tokio::test]
+    async fn intervene_without_turn_completed_times_out_and_reports_stop_unconfirmed()
+    -> anyhow::Result<()> {
+        assert_eq!(STOP_CONFIRM_TIMEOUT, Duration::from_secs(5));
+        let config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            if (method === 'thread/start') {
+                return send({id, result: {cwd: params.cwd, thread: {id: threadId, cwd: params.cwd, ephemeral: false}}});
+            }
+            if (method === 'turn/start') {
+                const turn = {id: 'turn-1', status: 'inProgress', error: null};
+                send({id, result: {threadId, turn}});
+                return send({method: 'turn/started', params: {threadId, turn}});
+            }
+            if (method === 'turn/interrupt' || method === 'thread/unsubscribe') {
+                return send({id, result: {}});
+            }
+            "#,
+        );
+        let manager = Manager::default();
+        let (policy, request) = worker_new_request(&config.cwd)?;
+        let cancel = Cancellation::default();
+        let (sender, control) = TaskControl::channel(&cancel);
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let mut started_tx = Some(started_tx);
+        let mut events = Vec::new();
+        let watchdog = TurnWatchdog {
+            timeouts: ExecutionTimeouts::none(),
+            stop_confirm: Duration::from_millis(250),
+        };
+
+        let (exec_res, (first, second)) = tokio::join!(
+            manager.execute_with_watchdog(
+                config,
+                policy,
+                request,
+                watchdog,
+                Some(control),
+                &cancel,
+                |event| {
+                    if event["kind"] == "turn_received"
+                        && let Some(tx) = started_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    events.push(event);
+                },
+            ),
+            async {
+                timeout(Duration::from_secs(5), started_rx)
+                    .await
+                    .expect("turn should start")
+                    .expect("turn_received signal");
+                let mut receipt = sender
+                    .notify(TaskInstruction::Interrupt, &cancel)
+                    .expect("active task control");
+                let first = timeout(Duration::from_secs(5), receipt.recv())
+                    .await
+                    .expect("WaitingForStop timeout");
+                let second = timeout(Duration::from_secs(5), receipt.recv())
+                    .await
+                    .expect("StopUnconfirmed timeout");
+                (first, second)
+            }
+        );
+
+        assert!(!cancel.is_cancelled());
+        assert_eq!(first, Some(TaskControlEvent::WaitingForStop));
+        assert_eq!(second, Some(TaskControlEvent::StopUnconfirmed));
+        let err = exec_res.unwrap_err().to_string();
+        assert!(err.contains("未能确认 Codex 轮次已停止"), "{err}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "turn_status" && e["status"] == "unknown"),
+            "{events:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn intervene_with_turn_completed_reports_stop_confirmed() -> anyhow::Result<()> {
+        let config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            if (method === 'thread/start') {
+                return send({id, result: {cwd: params.cwd, thread: {id: threadId, cwd: params.cwd, ephemeral: false}}});
+            }
+            if (method === 'turn/start') {
+                const turn = {id: 'turn-1', status: 'inProgress', error: null};
+                send({id, result: {threadId, turn}});
+                return send({method: 'turn/started', params: {threadId, turn}});
+            }
+            if (method === 'turn/interrupt') {
+                send({id, result: {}});
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        turn: {id: 'turn-1', status: 'interrupted', error: null, items: []},
+                    },
+                });
+            }
+            if (method === 'thread/unsubscribe') {
+                return send({id, result: {}});
+            }
+            "#,
+        );
+        let manager = Manager::default();
+        let (policy, request) = worker_new_request(&config.cwd)?;
+        let cancel = Cancellation::default();
+        let (sender, control) = TaskControl::channel(&cancel);
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let mut started_tx = Some(started_tx);
+        let mut events = Vec::new();
+        let watchdog = TurnWatchdog {
+            timeouts: ExecutionTimeouts::none(),
+            stop_confirm: Duration::from_secs(1),
+        };
+
+        let (exec_res, (first, second)) = tokio::join!(
+            manager.execute_with_watchdog(
+                config,
+                policy,
+                request,
+                watchdog,
+                Some(control),
+                &cancel,
+                |event| {
+                    if event["kind"] == "turn_received"
+                        && let Some(tx) = started_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    events.push(event);
+                },
+            ),
+            async {
+                timeout(Duration::from_secs(5), started_rx)
+                    .await
+                    .expect("turn should start")
+                    .expect("turn_received signal");
+                let mut receipt = sender
+                    .notify(TaskInstruction::Interrupt, &cancel)
+                    .expect("active task control");
+                let first = timeout(Duration::from_secs(5), receipt.recv())
+                    .await
+                    .expect("WaitingForStop timeout");
+                let second = timeout(Duration::from_secs(5), receipt.recv())
+                    .await
+                    .expect("StopConfirmed timeout");
+                (first, second)
+            }
+        );
+
+        assert_eq!(first, Some(TaskControlEvent::WaitingForStop));
+        assert_eq!(second, Some(TaskControlEvent::StopConfirmed));
+        assert_eq!(exec_res.unwrap_err().to_string(), "已停止");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "turn_status" && e["status"] == "interrupted"),
+            "{events:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_turn_watchdog_silence_and_total_timeout() -> anyhow::Result<()> {
+        let silent_config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            if (method === 'thread/start') {
+                return send({id, result: {cwd: params.cwd, thread: {id: threadId, cwd: params.cwd, ephemeral: false}}});
+            }
+            if (method === 'turn/start') {
+                const turn = {id: 'turn-1', status: 'inProgress', error: null};
+                send({id, result: {threadId, turn}});
+                return send({method: 'turn/started', params: {threadId, turn}});
+            }
+            if (method === 'turn/interrupt') {
+                send({id, result: {}});
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        turn: {id: 'turn-1', status: 'interrupted', error: null, items: []},
+                    },
+                });
+            }
+            if (method === 'thread/unsubscribe') {
+                return send({id, result: {}});
+            }
+            "#,
+        );
+        let manager = Manager::default();
+        let (policy, request) = worker_new_request(&silent_config.cwd)?;
+        let mut events = Vec::new();
+        let err = manager
+            .execute_with_watchdog(
+                silent_config,
+                policy,
+                request,
+                TurnWatchdog {
+                    timeouts: ExecutionTimeouts::new(
+                        Some(Duration::from_millis(350)),
+                        Some(Duration::from_secs(10)),
+                    ),
+                    stop_confirm: Duration::from_secs(1),
+                },
+                None,
+                &Cancellation::default(),
+                |event| events.push(event),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("静默超时"), "expected silence timeout: {err}");
+        assert!(!err.contains("未能确认"), "interrupt should confirm: {err}");
+        assert_ne!(err, "已停止");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "turn_status" && e["status"] == "interrupted"),
+            "{events:?}"
+        );
+
+        let total_config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            if (method === 'thread/start') {
+                return send({id, result: {cwd: params.cwd, thread: {id: threadId, cwd: params.cwd, ephemeral: false}}});
+            }
+            if (method === 'turn/start') {
+                const turn = {id: 'turn-1', status: 'inProgress', error: null};
+                send({id, result: {threadId, turn}});
+                send({method: 'turn/started', params: {threadId, turn}});
+                saved = setInterval(() => {
+                    send({
+                        method: 'item/agentMessage/delta',
+                        params: {threadId, turnId: 'turn-1', itemId: 'msg-1', delta: 'x'},
+                    });
+                }, 80);
+                return;
+            }
+            if (method === 'turn/interrupt') {
+                if (saved) clearInterval(saved);
+                return send({id, result: {}});
+            }
+            if (method === 'thread/unsubscribe') {
+                return send({id, result: {}});
+            }
+            "#,
+        );
+        let manager = Manager::default();
+        let (policy, request) = worker_new_request(&total_config.cwd)?;
+        let mut events = Vec::new();
+        let err = manager
+            .execute_with_watchdog(
+                total_config,
+                policy,
+                request,
+                TurnWatchdog {
+                    timeouts: ExecutionTimeouts::new(
+                        Some(Duration::from_millis(450)),
+                        Some(Duration::from_millis(950)),
+                    ),
+                    stop_confirm: Duration::from_millis(250),
+                },
+                None,
+                &Cancellation::default(),
+                |event| events.push(event),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("总时长超时"), "expected total timeout: {err}");
+        assert!(
+            !err.contains("静默超时"),
+            "unexpected silence timeout: {err}"
+        );
+        assert!(
+            err.contains("未能确认 Codex 轮次已停止"),
+            "expected unconfirmed stop detail: {err}"
+        );
+        assert_ne!(err, "已停止");
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "turn_status" && e["status"] == "unknown"),
+            "{events:?}"
+        );
+        Ok(())
+    }
+}

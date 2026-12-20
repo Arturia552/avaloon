@@ -1,0 +1,567 @@
+import {effect,signal} from 'nsh';
+import {expect,test} from 'nsh/test';
+import {FederationSnapshotStore,SnapshotEngine} from 'workbench-native';
+import {registerNativeEngines} from '../../shared/nativeEngines';
+import type {RequestFn} from '../../shared/request';
+import type {TerminalStreamEvent} from '../../shared/terminal';
+import {createPeerStore,createScopedPeerRequest} from './peerStore';
+import {messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
+import {
+  applyRepoSnapshotResponse,createRepoStore,getMessageAttachments,
+  type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse
+} from './repoStore';
+
+registerNativeEngines({FederationSnapshotStore,SnapshotEngine});
+
+async function waitForState(pred:()=>boolean,timeoutMs=2000){
+  const start=Date.now();
+  while(!pred()){
+    if(Date.now()-start>timeoutMs)throw Error('Timed out waiting for store state');
+    await new Promise(r=>setTimeout(r,5));
+  }
+}
+
+test('createScopedPeerRequest subscribeTerminal forwards global wildcard resync, targeted resync, and state.interacted while filtering other peers and local non-wildcard events',()=>{
+  const listeners=new Set<(event:TerminalStreamEvent)=>void>();
+  const baseReq:RequestFn=async <T,>()=>{throw Error('unused');};
+  baseReq.subscribeTerminal=listener=>{
+    listeners.add(listener);
+    return ()=>{listeners.delete(listener);};
+  };
+  const emit=(event:TerminalStreamEvent)=>{for(const fn of listeners)fn(event);};
+
+  const scoped=createScopedPeerRequest('pc-a',baseReq);
+  const received:TerminalStreamEvent[]=[];
+  const stop=scoped.subscribeTerminal!(event=>{received.push(event);});
+
+  try{
+    // Global bridge-lagged wildcard resync (no peerId) passes through cleanly.
+    emit({kind:'resync',root:'*',generation:0});
+    expect(received).toEqual([{kind:'resync',root:'*',generation:0}]);
+    expect('peerId' in received[0]).toBe(false);
+
+    // Targeted and wildcard resync events for the matching peer pass with peerId stripped.
+    emit({kind:'resync',root:'/repo/a',generation:2,peerId:'pc-a'});
+    emit({kind:'resync',root:'*',generation:0,peerId:'pc-a'});
+    expect(received.slice(1)).toEqual([
+      {kind:'resync',root:'/repo/a',generation:2},
+      {kind:'resync',root:'*',generation:0}
+    ]);
+    expect('peerId' in received[1]).toBe(false);
+    expect('peerId' in received[2]).toBe(false);
+
+    // State events preserve optional interacted (true, false, omitted) while stripping peerId.
+    emit({
+      kind:'state',root:'/repo/a',generation:2,status:'running',exitCode:null,
+      shell:'pwsh',cols:100,rows:30,activeClientId:'c1',interacted:true,peerId:'pc-a'
+    });
+    emit({
+      kind:'state',root:'/repo/a',generation:2,status:'running',exitCode:null,
+      shell:'pwsh',cols:100,rows:30,activeClientId:'c1',interacted:false,peerId:'pc-a'
+    });
+    emit({
+      kind:'state',root:'/repo/a',generation:2,status:'exited',exitCode:0,
+      shell:'pwsh',cols:100,rows:30,activeClientId:null,peerId:'pc-a'
+    });
+    expect(received[3]).toEqual({
+      kind:'state',root:'/repo/a',generation:2,status:'running',exitCode:null,
+      shell:'pwsh',cols:100,rows:30,activeClientId:'c1',interacted:true
+    });
+    expect(received[4]).toEqual({
+      kind:'state',root:'/repo/a',generation:2,status:'running',exitCode:null,
+      shell:'pwsh',cols:100,rows:30,activeClientId:'c1',interacted:false
+    });
+    expect(received[5]).toEqual({
+      kind:'state',root:'/repo/a',generation:2,status:'exited',exitCode:0,
+      shell:'pwsh',cols:100,rows:30,activeClientId:null
+    });
+    expect('interacted' in received[5]).toBe(false);
+    expect('peerId' in received[3]).toBe(false);
+
+    // Matching output and closed events pass with peerId stripped.
+    emit({kind:'output',root:'/repo/a',generation:2,startOffset:0,cursor:3,data:'ok\n',peerId:'pc-a'});
+    emit({kind:'closed',root:'/repo/a',generation:2,peerId:'pc-a'});
+    expect(received.slice(6)).toEqual([
+      {kind:'output',root:'/repo/a',generation:2,startOffset:0,cursor:3,data:'ok\n'},
+      {kind:'closed',root:'/repo/a',generation:2}
+    ]);
+
+    const countBeforeBlocked=received.length;
+    // Other peer events and local (no peerId) non-wildcard events remain filtered out.
+    emit({kind:'resync',root:'*',generation:0,peerId:'pc-b'});
+    emit({kind:'resync',root:'/repo/b',generation:1,peerId:'pc-b'});
+    emit({kind:'resync',root:'/repo/local',generation:1});
+    emit({kind:'output',root:'/repo/local',generation:1,startOffset:0,cursor:4,data:'loc\n'});
+    emit({
+      kind:'state',root:'/repo/local',generation:1,status:'running',exitCode:null,
+      shell:'pwsh',cols:80,rows:24,activeClientId:'c1',interacted:true
+    });
+    emit({kind:'closed',root:'/repo/local',generation:1});
+    emit({kind:'output',root:'/repo/b',generation:1,startOffset:0,cursor:4,data:'oth\n',peerId:'pc-b'});
+    emit({
+      kind:'state',root:'/repo/b',generation:1,status:'running',exitCode:null,
+      shell:'pwsh',cols:80,rows:24,activeClientId:'c2',interacted:true,peerId:'pc-b'
+    });
+    emit({kind:'closed',root:'/repo/b',generation:1,peerId:'pc-b'});
+    expect(received.length).toBe(countBeforeBlocked);
+  }finally{
+    stop();
+  }
+  expect(listeners.size).toBe(0);
+});
+
+test('desktop SnapshotEngine WeakMap deltas and FederationSnapshotStore on-demand projection work end-to-end',async()=>{
+  const localRoot='/repo/fed-local';
+  const localInactive='/repo/fed-local-idle';
+  const peerRoot='/repo/fed-peer';
+  const reqBase=(id:string,goal:string,state:string)=>({
+    id,rev:1,goal,state,plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null
+  });
+
+  // 1) WeakMap messageDelta / messageAppendBase / messageCursor backed by native SnapshotEngine.
+  const base:RepoSnapshot={
+    seq:1,stateHash:'h1',
+    repo:{root:localRoot,branch:'main',head:'aaa',changes:[]},
+    project:{root:localRoot},spaces:[],tasks:[],timeline:[],
+    requirements:[reqBase('r1','增量测试','running')],
+    messages:[
+      {id:1,requirement:'r1',role:'user',content:'第一条',attachments:'[]',parsedAttachments:[]},
+      {id:2,requirement:'r1',role:'lead',content:'第二条',attachments:'[]'}
+    ]
+  };
+  const appended=applyRepoSnapshotResponse(base,{
+    delta:true,seq:2,
+    messages:[{id:3,requirement:'r1',role:'lead',content:'追加消息',attachments:'[]'}]
+  });
+  expect(messageAppendBase(appended.messages)).toBe(base.messages);
+  expect(messageDelta(appended.messages,base.messages)).toEqual({updated:[],attachmentsChanged:[]});
+  expect(messageCursor(appended.messages)).toBe(3);
+  expect(appended.messages[0]).toBe(base.messages[0]);
+
+  const updated=applyRepoSnapshotResponse(appended,{
+    delta:true,seq:3,
+    messages:[{id:1,requirement:'r1',role:'user',content:'第一条',attachments:'[{"name":"a.png","path":"a.png"}]'}]
+  });
+  expect(messageAppendBase(updated.messages)).toBe(undefined);
+  expect(messageDelta(updated.messages,appended.messages)).toEqual({updated:[0],attachmentsChanged:[0]});
+  expect(updated.messages[1]).toBe(appended.messages[1]);
+
+  // 2) Multi-PC FederationSnapshotStore drives lightweight inactive projection, full hydration, and offline search.
+  const localSnap:RepoSnapshot={
+    seq:1,stateHash:'hl1',
+    repo:{root:localRoot,branch:'main',head:'aaa',changes:[]},
+    project:{root:localRoot},spaces:[{id:'sp-local',dir:localRoot,status:'idle'}],tasks:[],timeline:[],
+    requirements:[reqBase('r-local','本地需求','running')],
+    messages:[{id:1,requirement:'r-local',role:'user',content:'本地正文 联邦索引',attachments:'[]'}]
+  };
+  const idleSnap:RepoSnapshot={
+    seq:1,stateHash:'hi1',
+    repo:{root:localInactive,branch:'dev',head:'bbb',changes:[]},
+    project:{root:localInactive},spaces:[{id:'sp-idle',dir:localInactive,status:'idle'}],tasks:[],timeline:[],
+    requirements:[reqBase('r-idle','闲置仓库需求','ready')],
+    messages:[{id:1,requirement:'r-idle',role:'user',content:'闲置仓库深层消息 联邦索引',attachments:'[]'}]
+  };
+  const peerSnap:RepoSnapshot={
+    seq:1,stateHash:'hp1',
+    repo:{root:peerRoot,branch:'feat/peer',head:'ccc',changes:[]},
+    project:{root:peerRoot},spaces:[{id:'sp-peer',dir:peerRoot,status:'idle'}],tasks:[],timeline:[],
+    requirements:[reqBase('r-peer','远端需求','failed')],
+    messages:[{id:1,requirement:'r-peer',role:'lead',content:'远端离线可检索正文 联邦索引',attachments:'[]'}]
+  };
+
+  const mockReq:RequestFn=async <T,>(route:string,body:object)=>{
+    const rec=body as Record<string,unknown>;
+    if(route==='/projects/migrate' || route==='/projects')return [localRoot,localInactive] as T;
+    if(route==='/open' || route==='/snapshot'){
+      const root=String(rec.path??rec.root??'');
+      return (root===localInactive?idleSnap:localSnap) as T;
+    }
+    if(route==='/peers/list'){
+      return [{pcId:'pc-remote',name:'RemoteBox',role:'owner',linkMode:'offline',online:false,activeJobs:0}] as T;
+    }
+    if(route==='/peers/rpc'){
+      const subRoute=String(rec.route??'');
+      if(subRoute==='/projects')return [peerRoot] as T;
+      if(subRoute==='/open' || subRoute==='/snapshot')return peerSnap as T;
+    }
+    throw new Error('unexpected route '+route);
+  };
+  const mem=new Map<string,string>();
+  const kv={
+    getItem:async(k:string)=>mem.get(k)??null,
+    setItem:async(k:string,v:string)=>{mem.set(k,v);},
+    removeItem:async(k:string)=>{mem.delete(k);}
+  };
+
+  const alive=signal(true);
+  let localStore!:ReturnType<typeof createRepoStore>;
+  let peerStore!:ReturnType<typeof createPeerStore>;
+  effect(()=>{
+    if(!alive())return;
+    localStore=createRepoStore({request:mockReq,storage:kv});
+    peerStore=createPeerStore({localRepo:localStore,request:mockReq,storage:kv,pollIntervalMs:0});
+  });
+
+  const waitUntil=async(pred:()=>boolean)=>{
+    const deadline=Date.now()+4000;
+    while(!pred()){
+      if(Date.now()>deadline)throw new Error('timed out waiting for federation projection');
+      await new Promise(r=>setTimeout(r,15));
+    }
+  };
+
+  try{
+    await waitUntil(()=>
+      !!localStore.snapshots()[localRoot]
+      && !!localStore.snapshots()[localInactive]
+      && !!peerStore.peerStoreFor('pc-remote')?.snapshots()[peerRoot]
+    );
+
+    // Active repo on active machine keeps full messages; inactive repo & inactive PC hold lightweight projections.
+    expect(localStore.snapshots()[localRoot].messages.length).toBe(1);
+    expect(localStore.snapshots()[localInactive].messages.length).toBe(0);
+    expect(peerStore.peerStoreFor('pc-remote')!.snapshots()[peerRoot].messages.length).toBe(0);
+
+    // Cross-PC offline search still searches full messages of inactive repo & inactive PC in Rust.
+    const offlineHits=peerStore.searchOfflineSessions([
+      {pcId:'local',pcName:'本机',roots:[{root:localRoot},{root:localInactive}]},
+      {pcId:'pc-remote',pcName:'RemoteBox',roots:[{root:peerRoot}]}
+    ],['联邦索引'],20);
+    expect(offlineHits.map(h=>[h.pcId,h.id])).toEqual([
+      ['local','r-idle'],
+      ['pc-remote','r-peer'],
+      ['local','r-local']
+    ]);
+
+    // Switching to remote machine hydrates full messages synchronously from Rust and demotes local.
+    await peerStore.selectMachineRequirement('pc-remote',peerRoot,'r-peer');
+    await waitUntil(()=>
+      peerStore.peerStoreFor('pc-remote')!.snapshots()[peerRoot].messages.length===1
+      && localStore.snapshots()[localRoot].messages.length===0
+    );
+    expect(peerStore.peerStoreFor('pc-remote')!.activeSessionSlice(peerRoot,'r-peer')?.messages.length).toBe(1);
+  }finally{
+    alive.set(false);
+  }
+});
+
+test('delta message replacement clears omitted analysis keys and stale parsedAttachments',()=>{
+  const root='/repo/delta-replace';
+  const base:RepoSnapshot={
+    seq:1,stateHash:'h1',
+    repo:{root,branch:'main',head:'aaa',changes:[]},
+    project:{root},spaces:[],tasks:[],timeline:[],
+    requirements:[{
+      id:'r1',rev:1,goal:'消息替换测试',state:'planning',
+      plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null
+    }],
+    messages:[{
+      id:1,requirement:'r1',role:'user',content:'排查问题',
+      attachments:'[{"name":"old.png","path":"repo-file:old"}]',
+      parsedAttachments:[{name:'old.png',path:'repo-file:old'}],
+      analysisState:'running',
+      analysisSteps:[{kind:'tool',label:'读取',running:true}],
+      analysisGroups:[{key:'g0',index:0,kind:'tool',summary:'读取',running:true,details:[]}]
+    }]
+  };
+
+  const cleared=applyRepoSnapshotResponse(base,{
+    delta:true,seq:2,
+    messages:[{
+      id:1,requirement:'r1',role:'user',content:'排查问题',
+      attachments:'[{"name":"old.png","path":"repo-file:old"}]',
+      parsedAttachments:[{name:'old.png',path:'repo-file:old'}],
+      analysisState:null
+    }]
+  });
+  expect(cleared.messages[0].analysisSteps).toBe(undefined);
+  expect(cleared.messages[0].analysisGroups).toBe(undefined);
+  expect(cleared.messages[0].parsedAttachments).toBe(base.messages[0].parsedAttachments);
+
+  const repeated=applyRepoSnapshotResponse(cleared,{
+    delta:true,seq:3,
+    messages:[{
+      id:1,requirement:'r1',role:'user',content:'排查问题',
+      attachments:'[{"name":"old.png","path":"repo-file:old"}]',
+      parsedAttachments:[{name:'old.png',path:'repo-file:old'}],
+      analysisState:null
+    }]
+  });
+  expect(repeated.messages).toBe(cleared.messages);
+
+  const attUpdated=applyRepoSnapshotResponse(repeated,{
+    delta:true,seq:4,
+    messages:[{
+      id:1,requirement:'r1',role:'user',content:'排查问题',
+      attachments:'[{"name":"new.png","path":"repo-file:new"}]',
+      analysisState:null
+    }]
+  });
+  expect(attUpdated.messages[0].parsedAttachments).toBe(undefined);
+  expect(getMessageAttachments(attUpdated.messages[0])).toEqual([{name:'new.png',path:'repo-file:new'}]);
+});
+
+test('stop-candidate and submitFindings preserve full FederationSnapshotStore state after switching away from the repo',async()=>{
+  const repoA='/repo/switch-a';
+  const repoB='/repo/switch-b';
+  const snapA:RepoSnapshot={
+    seq:1,stateHash:'ha1',
+    repo:{root:repoA,branch:'main',head:'aaa',changes:[]},
+    project:{root:repoA},
+    spaces:[{id:'sp-a',dir:repoA,status:'候选',requirement:'r1'}],
+    requirements:[{
+      id:'r1',rev:1,goal:'切换仓库保护测试',state:'building',executionState:'building',
+      candidateRun:'run-1',candidate:'cand-1',
+      plan:null,error:null,question:null,base:'aaa',branch:'main',dir:repoA,
+      candidateReview:{
+        version:'rv-1',rev:1,base:'aaa',candidate:'cand-1',status:'succeeded',
+        error:null,summary:null,
+        findings:[{id:'f1',title:'修复边界',body:'处理空输入',path:'a.ts',startLine:1,endLine:1}]
+      }
+    }],
+    tasks:[{
+      id:'t1',requirement:'r1',plan_key:'k1',definition:'{"title":"任务一"}',
+      enabled:1,ordinal:0,state:'artifact_ready',stage:'已完成',current_attempt:'a1',dir:repoA,error:null
+    }],
+    messages:[
+      {id:1,requirement:'r1',role:'user',content:'完整消息一',attachments:'[]'},
+      {id:2,requirement:'r1',role:'lead',content:'完整消息二',attachments:'[]'}
+    ],
+    timeline:[{id:10,requirement:'r1',task:'t1',attempt:'a1',at:1,event:{kind:'step',text:'步骤一'}}]
+  };
+  const snapB:RepoSnapshot={
+    seq:1,stateHash:'hb1',
+    repo:{root:repoB,branch:'main',head:'bbb',changes:[]},
+    project:{root:repoB},spaces:[],tasks:[],messages:[],timeline:[],
+    requirements:[{
+      id:'rb1',rev:1,goal:'另一仓库',state:'draft',
+      plan:null,error:null,question:null,base:'bbb',branch:'main',candidate:null,dir:null
+    }]
+  };
+
+  let releaseStop!:()=>void;
+  let stopRequested=false;
+  let releaseReview!:()=>void;
+  let reviewRequested=false;
+  let snapshotPolls=0;
+
+  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
+    const body=rawBody as Record<string,unknown>;
+    if(route==='/projects' || route==='/projects/migrate')return [repoA,repoB] as T;
+    if(route==='/open'){
+      const target=body.path===repoB?snapB:snapA;
+      if(body.sinceSeq===target.seq && body.stateHash===target.stateHash){
+        return {seq:target.seq,unchanged:true,stateHash:target.stateHash} as T;
+      }
+      return target as T;
+    }
+    if(route==='/snapshot'){
+      snapshotPolls++;
+      if(body.root===repoA)return {seq:1,unchanged:true,stateHash:'ha1'} as T;
+      return {seq:1,unchanged:true,stateHash:'hb1'} as T;
+    }
+    if(route==='/coordinator' && body.action==='stop-candidate'){
+      stopRequested=true;
+      await new Promise<void>(resolve=>{releaseStop=resolve;});
+      return {ok:true} as T;
+    }
+    if(route==='/review/submit'){
+      reviewRequested=true;
+      await new Promise<void>(resolve=>{releaseReview=resolve;});
+      const updatedSnap:RepoSnapshot={
+        ...snapA,
+        seq:2,
+        stateHash:'ha2',
+        requirements:snapA.requirements.map(r=>r.id==='r1'?{
+          ...r,
+          state:'planning',
+          executionState:'planning',
+          candidateReview:r.candidateReview?{
+            ...r.candidateReview,
+            submission:{sourceMessage:2,findingIds:['f1'],status:'submitted'}
+          }:null
+        }:r)
+      };
+      return {...updatedSnap,requirement:'r1',submission:'submitted'} as T;
+    }
+    throw new Error('unexpected '+route);
+  };
+
+  const mem=new Map<string,string>([['lastRepository',repoA]]);
+  const kv={
+    getItem:async(k:string)=>mem.get(k)??null,
+    setItem:async(k:string,v:string)=>{mem.set(k,v);},
+    removeItem:async(k:string)=>{mem.delete(k);}
+  };
+
+  const alive=signal(true);
+  let store!:ReturnType<typeof createRepoStore>;
+  effect(()=>{
+    if(alive())store=createRepoStore({request,storage:kv});
+  });
+
+  try{
+    await waitForState(()=>!!store.snapshots()[repoA] && !!store.snapshots()[repoB]);
+    expect(store.snapshots()[repoA].messages.length).toBe(2);
+    expect(store.snapshots()[repoB].messages.length).toBe(0);
+
+    await store.selectRequirement(repoA,'r1');
+    const stopPromise=store.sendCoordinator('stop','');
+    await waitForState(()=>stopRequested);
+
+    await store.selectRequirement(repoB,'rb1');
+    await waitForState(()=>store.snapshots()[repoA].messages.length===0);
+
+    const pollsBeforeStop=snapshotPolls;
+    releaseStop();
+    await stopPromise;
+    await waitForState(()=>snapshotPolls>pollsBeforeStop);
+
+    expect(store.snapshotStore()!.cursor('local',repoA)).toMatchObject({seq:1,afterMessage:2,afterTimeline:10});
+    const sliceAfterStop=store.activeSessionSlice(repoA,'r1');
+    expect(sliceAfterStop?.messages.length).toBe(2);
+    expect(sliceAfterStop?.timeline.length).toBe(1);
+    expect((sliceAfterStop?.requirement as {stopping?:boolean})?.stopping).toBe(true);
+
+    await store.selectRequirement(repoA,'r1');
+    await waitForState(()=>store.snapshots()[repoA].messages.length===2);
+    expect(store.selectedRequirement()?.stopping).toBe(true);
+
+    const reviewPromise=store.submitFindings({
+      root:repoA,requirement:'r1',candidate:'cand-1',expectedRev:1,candidateVersion:'rv-1'
+    },['f1']);
+    await waitForState(()=>reviewRequested);
+
+    await store.selectRequirement(repoB,'rb1');
+    await waitForState(()=>store.snapshots()[repoA].messages.length===0);
+
+    releaseReview();
+    await reviewPromise;
+
+    expect(store.snapshotStore()!.cursor('local',repoA)).toMatchObject({seq:2,afterMessage:2,afterTimeline:10});
+    const sliceAfterReview=store.activeSessionSlice(repoA,'r1');
+    expect(sliceAfterReview?.messages.length).toBe(2);
+
+    await store.selectRequirement(repoA,'r1');
+    await waitForState(()=>store.snapshots()[repoA].messages.length===2);
+    expect(store.selectedRequirement()?.candidateReview?.submission?.findingIds).toEqual(['f1']);
+  }finally{
+    alive.set(false);
+  }
+});
+
+test('repoStore guards FederationSnapshotStore against out-of-order full snapshots and stale mobile reconnect reads',async()=>{
+  const root='/repo/out-of-order';
+  const makeSnap=(seq:number,messages:RepoMessage[],timelineId=seq*10):RepoSnapshot=>({
+    seq,stateHash:'h'+seq,
+    repo:{root,branch:'main',head:'aaa',changes:[]},
+    project:{root},spaces:[],tasks:[],
+    requirements:[{
+      id:'r1',rev:seq,goal:'乱序保护',state:'running',
+      plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null
+    }],
+    messages,
+    timeline:[{id:timelineId,requirement:'r1',task:null,attempt:null,at:seq,event:{kind:'step',text:'s'+seq}}]
+  });
+
+  // 1) Out-of-order full snapshot (seq 8 after seq 10) must not roll back Rust store or cursor.
+  const seq10=makeSnap(10,[
+    {id:1,requirement:'r1',role:'user',content:'一',attachments:'[]'},
+    {id:2,requirement:'r1',role:'lead',content:'二',attachments:'[]'},
+    {id:3,requirement:'r1',role:'user',content:'三',attachments:'[]'}
+  ],20);
+  const staleSeq8=makeSnap(8,[
+    {id:1,requirement:'r1',role:'user',content:'旧一',attachments:'[]'}
+  ],10);
+  let snapshotResponse:RepoSnapshotResponse=staleSeq8;
+  const desktopReq:RequestFn=async <T,>(route:string)=>{
+    if(route==='/projects' || route==='/projects/migrate')return [root] as T;
+    if(route==='/open')return seq10 as T;
+    if(route==='/snapshot')return snapshotResponse as T;
+    throw new Error('unexpected '+route);
+  };
+  const emptyKv={getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}};
+
+  const aliveDesktop=signal(true);
+  let desktopStore!:ReturnType<typeof createRepoStore>;
+  effect(()=>{
+    if(aliveDesktop())desktopStore=createRepoStore({request:desktopReq,storage:emptyKv});
+  });
+
+  try{
+    await waitForState(()=>desktopStore.snapshots()[root]?.seq===10);
+    await desktopStore.refresh(root);
+    expect(desktopStore.snapshots()[root].seq).toBe(10);
+    expect(desktopStore.snapshots()[root].messages.map(m=>m.id)).toEqual([1,2,3]);
+    expect(desktopStore.snapshotStore()!.cursor('local',root)).toEqual({
+      seq:10,stateHash:'h10',afterMessage:3,afterTimeline:20
+    });
+
+    snapshotResponse={
+      delta:true,seq:11,stateHash:'h11',
+      messages:[
+        {id:2,requirement:'r1',role:'lead',content:'更新二',attachments:'[]'},
+        {id:4,requirement:'r1',role:'lead',content:'四',attachments:'[]'}
+      ]
+    };
+    await desktopStore.refresh(root);
+    expect(desktopStore.snapshots()[root].seq).toBe(11);
+    expect(desktopStore.snapshots()[root].messages.map(m=>[m.id,m.content])).toEqual([
+      [1,'一'],[2,'更新二'],[3,'三'],[4,'四']
+    ]);
+  }finally{
+    aliveDesktop.set(false);
+  }
+
+  // 2) Stale-generation mobile /open returning after reconnect must not overwrite FederationSnapshotStore.
+  const offline=signal(false);
+  let openCalls=0;
+  let releaseOldOpen!:()=>void;
+  const oldGenSnap=makeSnap(5,[
+    {id:1,requirement:'r1',role:'user',content:'旧代次消息',attachments:'[]'}
+  ],10);
+  const newGenSnap=makeSnap(5,[
+    {id:1,requirement:'r1',role:'user',content:'新代次一',attachments:'[]'},
+    {id:2,requirement:'r1',role:'lead',content:'新代次二',attachments:'[]'}
+  ],20);
+
+  const mobileReq:RequestFn=async <T,>(route:string)=>{
+    if(route==='/projects')return [root] as T;
+    if(route==='/open'){
+      openCalls++;
+      if(openCalls===1){
+        await new Promise<void>(resolve=>{releaseOldOpen=resolve;});
+        return oldGenSnap as T;
+      }
+      return newGenSnap as T;
+    }
+    throw new Error('unexpected '+route);
+  };
+
+  const aliveMobile=signal(true);
+  let mobileStore!:ReturnType<typeof createRepoStore>;
+  effect(()=>{
+    if(aliveMobile())mobileStore=createRepoStore({request:mobileReq,readOnly:()=>offline(),storage:emptyKv});
+  });
+
+  try{
+    await waitForState(()=>openCalls===1);
+    offline.set(true);
+    await Promise.resolve();
+    offline.set(false);
+    await Promise.resolve();
+
+    await mobileStore.refresh(root);
+    await waitForState(()=>mobileStore.snapshots()[root]?.messages.length===2);
+
+    releaseOldOpen();
+    await new Promise(resolve=>setTimeout(resolve,0));
+
+    expect(mobileStore.snapshots()[root].messages.map(m=>m.content)).toEqual(['新代次一','新代次二']);
+    const nativeSnap=mobileStore.snapshotStore()!.snapshot('local',root) as RepoSnapshot;
+    expect(nativeSnap.messages.map(m=>m.content)).toEqual(['新代次一','新代次二']);
+    expect(mobileStore.snapshotStore()!.cursor('local',root)).toMatchObject({seq:5,afterMessage:2,afterTimeline:20});
+  }finally{
+    aliveMobile.set(false);
+  }
+});

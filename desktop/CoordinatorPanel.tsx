@@ -1,0 +1,1550 @@
+import {cardActionRow,CoordinatorAction,TaskActions} from './components/CoordinatorAction';
+import {CoordinatorThinking} from './components/CoordinatorThinking';
+import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
+import {TaskStatusHint,diffTaskId,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
+import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
+import {createSessionSettingsState} from './components/SessionSettingsPopover';
+import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef} from 'nsh';
+import {activityTitle,isAgentOperation,type TaskSpec} from '../shared/tasks';
+import {Button} from 'nsh/base';
+import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
+import {
+  Action,AgentStatus,AgentWelcome,AppInput,AppProgress,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,PillButton,
+  StatusDot,StatusHint,Toolbar,type AgentState,
+  captionClass,chatType,codeFont,color,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,
+  scaledLineHeight,softShadow,space,spring,tabular,textScale,typeClass,typeScale,type SemanticTone
+} from '../shared/ui';
+import {Message} from './WorkbenchUI';
+import {DiscussionModal,type DiscussionDetail} from './components/DiscussionModal';
+import {MessageAttachments} from './components/MessageAttachments';
+import {DiscussionSummary,discussionLabels,QuestionOptions} from './components/QuestionOptions';
+import {RepoComposer} from './components/RepoComposer';
+import type {OpenPreviewFn} from './components/AttachmentPreviewDialog';
+import {fileUriToPath} from './store/pasteImage';
+import {sameAnalysisSteps,sameTaskDelivery} from './store/repoSnapshot';
+import {createThreadListSource,type ThreadListSource} from './store/threadListSource';
+import {
+  getMessageAttachments,getPlanTasks,getTaskSpec,hasCandidateConflict,hasDiscussionPlan,
+  isRequirementActive,isTaskComplete,requirementStateLabel,shouldShowCandidate,
+  type AnalysisGroup,type AnalysisStep,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
+} from './store/repoStore';
+
+export {reqStateLabels as labels} from './store/repoStore';
+
+type MessagePart='message'|'confirm';
+export type ThreadRow=
+  | {kind:MessagePart;key:string;message:RepoMessage;current:boolean;latestAssistant:boolean}
+  | {kind:'planItem'|'planDetail';key:string;plan:TaskSpec;index:number;open:boolean}
+  | {kind:'task';key:string;task:TaskRow}
+  | {kind:'empty'|'live'|'question'|'plan'|'planActions'|'board'|'error'|'candidate';key:string};
+type MessageRow=Extract<ThreadRow,{message:RepoMessage}>;
+type PlanRow=Extract<ThreadRow,{plan:TaskSpec}>;
+
+function sameAttachments(a:RepoMessageAttachment[]|undefined,b:RepoMessageAttachment[]|undefined):boolean{
+  if(a===b)return true;
+  if(!a || !b || a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++){
+    const x=a[i],y=b[i];
+    if(x!==y && (x.name!==y.name || x.path!==y.path || x.mime!==y.mime || x.bytes!==y.bytes))return false;
+  }
+  return true;
+}
+
+function sameDiscussion(a:DiscussionRound|null|undefined,b:DiscussionRound|null|undefined):boolean{
+  if(a===b)return true;
+  if(!a || !b)return false;
+  if(a.status!==b.status || a.summary!==b.summary || a.question!==b.question || Boolean(a.started)!==Boolean(b.started))return false;
+  const x=a.confirmedItems,y=b.confirmedItems;
+  if(x===y)return true;
+  if(!x || !y || x.length!==y.length)return false;
+  for(let i=0;i<x.length;i++){
+    if(x[i]!==y[i])return false;
+  }
+  return true;
+}
+
+function sameTaskRow(a:TaskRow,b:TaskRow):boolean{
+  if(a===b)return true;
+  if(a.id!==b.id || a.requirement!==b.requirement || a.plan_key!==b.plan_key || a.definition!==b.definition
+    || a.enabled!==b.enabled || a.ordinal!==b.ordinal || a.state!==b.state || a.stage!==b.stage
+    || a.current_attempt!==b.current_attempt || a.artifact!==b.artifact || a.dir!==b.dir || a.error!==b.error)return false;
+  const sx=a.spec,sy=b.spec;
+  if(sx!==sy && (!sx || !sy || sx.key!==sy.key || sx.title!==sy.title || sx.delivery!==sy.delivery))return false;
+  const vx=a.view,vy=b.view;
+  if(vx!==vy && (!vx || !vy || vx.summary!==vy.summary || vx.durationSum!==vy.durationSum || vx.startedAt!==vy.startedAt || vx.endedAt!==vy.endedAt))return false;
+  return true;
+}
+
+export function sameThreadRow(a:ThreadRow,b:ThreadRow):boolean{
+  if(a===b)return true;
+  if(!a || !b || a.key!==b.key || a.kind!==b.kind)return false;
+  if('message' in a && 'message' in b){
+    if(a.latestAssistant!==b.latestAssistant || a.current!==b.current)return false;
+    const x=a.message,y=b.message;
+    return x===y || (x.id===y.id && x.content===y.content && x.role===y.role && x.authorName===y.authorName && x.attachments===y.attachments &&
+      x.createdAt===y.createdAt && x.analysisState===y.analysisState && x.analysisDurationMs===y.analysisDurationMs &&
+      sameAnalysisSteps(x.analysisSteps,y.analysisSteps) &&
+      sameAnalysisGroups(x.analysisGroups,y.analysisGroups) &&
+      sameTaskDelivery(x,y) &&
+      sameAttachments(x.parsedAttachments,y.parsedAttachments) && sameDiscussion(x.discussion,y.discussion));
+  }
+  if('task' in a && 'task' in b)return sameTaskRow(a.task,b.task);
+  if('plan' in a && 'plan' in b)return a.index===b.index && a.open===b.open && a.plan.title===b.plan.title && a.plan.delivery===b.plan.delivery;
+  return true;
+}
+
+const isMessageSending=(msg:RepoMessage)=>msg.role==='user' && (msg.id==null || msg.analysisState==='queued');
+
+function analysisExcerpt(text:string){
+  const clean=text.replace(/\s+/g,' ').trim();
+  const end=clean.search(/[。！？!?]|\.(?= )/);
+  const line=end<0?clean:clean.slice(0,end+1);
+  if(line.length<=80)return line;
+  const chars=Array.from(line);
+  return chars.length>80?chars.slice(0,77).join('').trimEnd()+'...':line;
+}
+
+const deliveryLabels={
+  coordinatorReceived:'协调员已收到',
+  agentReceived:'执行中的 agent 已收到',
+  queuedForNextRun:'待下轮执行时使用'
+};
+
+function correctionLabel(message:RepoMessage,task:TaskRow|undefined){
+  const {result,retryCount,missedAttempts}=message.correction!;
+  const prefix='修正 #'+message.id+' ';
+  if(result)return prefix+(result.status==='applied'?'已处理':'已回报 ('+result.status+')');
+  const received=message.deliveryStatus==='agentReceived';
+  if(missedAttempts.length>retryCount){
+    if(received)return prefix+'已重新送达，待回报';
+    const resumed=task?.state==='running' || task?.state==='waiting';
+    return prefix+'自动续跑后仍漏报处理结果'+(resumed?'，待重新送达':'，任务已暂停');
+  }
+  const retry=retryCount?'首次漏报，自动续跑 '+retryCount+' 次，':'';
+  return prefix+retry+(received?'已送达，待回报':'待送达');
+}
+
+const discussionPlanBlockedStates=new Set([
+  'running','building','delivering','delivery_interrupted','integration_conflict',
+  'deleting','handing_off','handed_off'
+]);
+
+function isDiscussionPlanBlocked(state:string|undefined):boolean{
+  return !!state && discussionPlanBlockedStates.has(state);
+}
+
+function canPlanConfirmedDiscussion(
+  message:RepoMessage,
+  round:DiscussionRound,
+  current:boolean,
+  req:Requirement|undefined,
+  execution:string|undefined
+):boolean{
+  return current
+    && round.status==='confirmed'
+    && !req?.plan
+    && req?.state!=='planning'
+    && !isDiscussionPlanBlocked(execution)
+    && !round.started
+    && !(message.role==='user' && message.content==='确认摘要并按计划开始开发');
+}
+
+function DiscussionActions(p:{repo:RepoStore;message:RepoMessage;start:boolean;compact:boolean}){
+  const r=p.repo;
+  const disabled=()=>r.busy() || r.selectedRequirement()?.state==='planning';
+  const status=()=>p.message.discussion?.status;
+  const planFromConfirmed=()=>!p.start && status()==='confirmed';
+  const planBlocked=()=>isDiscussionPlanBlocked(r.selectedRequirement()?.executionState??r.selectedRequirement()?.state);
+  return <Each of={p.message.id!=null?[p.message.id]:[]}>{item=>{
+    const messageId=item();
+    return <Toolbar axis="horizontal" accessibilityLabel="讨论摘要操作" class={p.start || planFromConfirmed()?cardActionRow:'flex-row flex-wrap items-center gap-2'}>
+      <If when={p.start} else={
+        <If when={status()==='confirmed'} else={
+          <>
+            <Action size={p.compact?'md':'sm'} variant="primary" centered touch={p.compact}
+              label="确认摘要"
+              disabled={disabled()} busy={r.actionBusy('confirm-discussion')}
+              busyLabel="正在确认摘要" onPress={()=>void r.confirmDiscussion(messageId,false)}/>
+            <If when={!planBlocked()}>
+              <Action size={p.compact?'md':'sm'} variant="secondary" centered touch={p.compact}
+                label="确认并生成计划"
+                disabled={disabled()} busy={r.actionBusy('plan-discussion')}
+                busyLabel="正在生成计划" onPress={()=>void r.planDiscussion(messageId)}/>
+            </If>
+            <Action size={p.compact?'md':'sm'} variant="ghost" centered touch={p.compact} label="提出修改"
+              hint="填写修改意见" disabled={disabled()} onPress={r.focusComposer}/>
+          </>
+        }>
+          <Action size={p.compact?'lg':'md'} shape="card" variant="primary" centered touch={p.compact} fullWidth={p.compact}
+            label="生成执行计划"
+            disabled={disabled()} busy={r.actionBusy('plan-discussion')}
+            busyLabel="正在生成计划" onPress={()=>void r.planDiscussion(messageId)}/>
+          <Action size={p.compact?'md':'sm'} variant="ghost" centered touch={p.compact} label="继续讨论"
+            hint="补充说明" disabled={disabled()} onPress={r.focusComposer}/>
+        </If>
+      }>
+        <Action size={p.compact?'lg':'md'} shape="card" variant="primary" centered touch={p.compact} fullWidth={p.compact}
+          label={status()==='confirmed'?'按计划开始开发':'确认摘要并开始开发'}
+          disabled={disabled()} busy={r.actionBusy('start')}
+          busyLabel="正在启动开发" onPress={()=>void r.confirmDiscussion(messageId,true)}/>
+        <Action size={p.compact?'md':'sm'} variant="ghost" centered touch={p.compact} label="提出修改"
+          hint="填写修改意见" disabled={disabled()} onPress={r.focusComposer}/>
+      </If>
+    </Toolbar>;
+  }}</Each>;
+}
+
+function SkipVerificationAndMerge(p:{repo:RepoStore;candidate?:string|null;label:string;disabled?:boolean;touch?:boolean}){
+  // Key the button by SHA so an old press handler keeps its displayed candidate.
+  return <Each of={p.candidate?[p.candidate]:[]}>{item=>{
+    const candidate=item();
+    return <Action shape="card" variant="secondary" size="md" centered touch={p.touch} label={p.label} busy={p.repo.actionBusy('skip-test-and-merge')} busyLabel="正在合并到分支" disabled={p.repo.busy() || p.disabled}
+      onPress={()=>void p.repo.sendCoordinator('skip-test-and-merge','',undefined,undefined,candidate)}/>;
+  }}</Each>;
+}
+
+export function requirementStateTone(state:string|undefined):SemanticTone{
+  if(!state)return 'muted';
+  if(state==='artifact_ready')return 'success';
+  if(['failed','inspect','integration_conflict','delivery_interrupted'].includes(state))return 'danger';
+  if(['ready','paused'].includes(state))return 'warning';
+  if(isRequirementActive(state) || ['delivering','deleting','queued','waiting','handing_off'].includes(state))return 'primary';
+  return 'muted';
+}
+
+export function requirementStatusLabel(req:Requirement|null|undefined,currentDiscussion:DiscussionRound|null|undefined):string{
+  if(req?.state==='draft' && currentDiscussion)return discussionLabels[currentDiscussion.status];
+  if(req?.state==='waiting' || req?.state==='queued')return '排队中';
+  return requirementStateLabel(req);
+}
+
+export function taskRowButtonClass(mobile:boolean,compact:boolean):string{
+  const layout='flex-1 flex-row items-center py-1 rounded-[7px]'+(compact?'':' pr-1');
+  const bg=mobile?'bg-transparent':(compact?'hover:bg-muted/50 selected:bg-accent active:bg-accent/60':'hover:bg-muted/60 selected:bg-accent active:bg-accent/60');
+  return layout+' '+bg+' '+focusRingClass;
+}
+
+function summarizeCoordinatorError(raw:string):{title:string;detail:string}{
+  const clean=raw.trim();
+  if(/already has an active writer|thread-store conflict/i.test(clean)){
+    return {title:'协调员正忙，请稍后重发',detail:clean};
+  }
+  const lines=clean.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  if(/^候选合并(?:失败|冲突)/.test(clean)){
+    const first=lines[0]??clean;
+    return {title:first.length>110?first.slice(0,108)+'…':first,detail:lines.length>1?clean:''};
+  }
+  const last=lines.at(-1)??clean;
+  if(lines.length===1 && last.length<=110)return {title:last.replace(/^Error:\s*/,''),detail:''};
+  const brief=last.replace(/^Error:\s*/,'');
+  return {title:brief.length>110?brief.slice(0,108)+'…':brief,detail:clean};
+}
+
+export function createComposerDrop(r:RepoStore){
+  const dragOver=signal<'file'|'code'|null>(null);
+  const leave=()=>dragOver.set(null);
+  return {
+    dragOver,
+    files:{
+      onFileDragEnter:()=>dragOver.set('file'),
+      onFileDragLeave:leave,
+      onFileDrop:(e:{uris:string[]})=>{
+        leave();
+        r.attachPaths(e.uris.map(fileUriToPath).filter(Boolean));
+      }
+    },
+    refs:{
+      canDrop:(value:unknown)=>!!r.codeRefDrop(value),
+      onDragEnter:()=>dragOver.set('code'),
+      onDragLeave:leave,
+      onDrop:(e:{value:unknown})=>{
+        leave();
+        r.codeRefDrop(e.value)?.();
+      }
+    }
+  };
+}
+
+export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()=>number;topOverlayOffset?:()=>number;
+  dockedInspectorOpen?:()=>boolean;
+  autoFocusBlocked?:()=>boolean;scrollValue?:AnimatedValue;
+  onPreview:OpenPreviewFn}){
+  const r=p.repo;
+  const drop=createComposerDrop(r);
+  const showErrorDetail=linkedSignal(()=>{void r.draftKey();return false;});
+  const boardManualToggle=linkedSignal<boolean|null>(()=>{
+    void r.draftKey();
+    void p.dockedInspectorOpen?.();
+    return null;
+  });
+  const expandedSkills=linkedSignal<Record<string,string>>(()=>{void r.draftKey();return {};});
+  const expandedThinking=linkedSignal<Map<string,Set<string>>>(()=>{void r.draftKey();return new Map();});
+  const viewedDiscussion=linkedSignal<DiscussionDetail|null>(()=>{void r.draftKey();return null;});
+  const enteringMessages=new Set<RepoMessage>();
+  const atEnd=linkedSignal(()=>{void r.draftKey();return true;});
+  const bottomThreshold=32;
+  let jumpToEnd:(()=>void)|undefined;
+  let lastReqKey='',lastMessageCount=0;
+  let lastMessageId:number|undefined;
+  let lastUnread=0;
+
+  const snap=()=>r.snapshot();
+  const rid=()=>r.requirement();
+  const req=()=>r.selectedRequirement();
+  const emptyTitle=()=>r.sessionReadOnly()?'直接开始对话':'有什么可以帮你';
+  const boardTitle='执行任务';
+  const messages=r.messages;
+  const corrections=computed(()=>messages().filter(m=>m.correction && m.targetTaskId));
+  let awaitingHydration=true;
+  const lastMessage=computed(()=>messages().at(-1));
+  const currentDiscussion=computed(()=>lastMessage()?.discussion);
+  const discussionPlan=computed(()=>hasDiscussionPlan(req()));
+  const work=computed(()=>(snap()?.tasks??[]).filter(t=>t.requirement===rid() && t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
+  const unread=linkedSignal<number>(()=>{
+    const key=r.draftKey(),list=messages(),count=list.length;
+    if(key!==lastReqKey){
+      lastReqKey=key;
+      enteringMessages.clear();
+      awaitingHydration=count===0;
+      lastMessageCount=count;
+      lastMessageId=list.at(-1)?.id;
+      lastUnread=0;
+      return 0;
+    }
+    if(count>lastMessageCount){
+      let start=lastMessageCount;
+      if(lastMessageId!==undefined && list[start-1]?.id!==lastMessageId){
+        const previous=list.findLastIndex(message=>message.id===lastMessageId);
+        if(previous>=0)start=previous+1;
+      }
+      if(!awaitingHydration && start<count){
+        if(untracked(atEnd)){
+          enteringMessages.clear();
+          for(const message of list.slice(start))enteringMessages.add(message);
+        }else{
+          lastUnread+=count-start;
+        }
+      }
+      awaitingHydration=false;
+    }
+    lastMessageCount=count;
+    lastMessageId=list.at(-1)?.id;
+    return lastUnread;
+  });
+  const picked=signal({key:'',options:[] as number[]});
+  const {activeQuestion,questionKey}=r;
+  const selected=()=>activeQuestion() && picked().key===questionKey()?picked().options:[];
+  const selectedOptions=()=>{
+    const opts=activeQuestion()?.options;
+    if(!opts)return [] as {index:number;label:string}[];
+    return selected().filter(i=>i>=0 && i<opts.length).map(index=>({index,label:opts[index]}));
+  };
+  const removeOption=(index:number)=>{
+    const next=selected().filter(v=>v!==index);
+    picked.set(next.length?{key:questionKey(),options:next}:{key:'',options:[]});
+  };
+  const commandKey=()=>JSON.stringify([rid(),req()?.question?.mergeCandidate,req()?.rev]);
+  const commandDraft=signal({key:'',text:''});
+  const testCommand=()=>commandDraft().key===commandKey()?commandDraft().text:'';
+  const {execution,skipModuleVerification,skipFullVerification}=createSessionSettingsState(r);
+  const isBoardCollapsed=computed(()=>boardManualToggle()??(!!p.dockedInspectorOpen?.() ||
+    (!r.mobile && (execution()==='merged' || execution()==='applied'))));
+  let milestoneSeq=0,lastMountedMilestone='';
+  const deliveredCheckScale=createAnimatedValue(1);
+  let lastDeliveryReq=untracked(()=>req()?.id??'');
+  let lastDeliveryExec=untracked(()=>execution()??'');
+  let lastDeliveryCand=untracked(()=>req()?.candidate??'');
+  type MilestoneEvent={scan:string;delivered:boolean;reset:boolean};
+  const milestoneEvent=computed<MilestoneEvent>((prev:MilestoneEvent|undefined)=>{
+    const current=prev??{scan:'',delivered:false,reset:false};
+    const id=req()?.id??'',ex=execution()??'',cand=req()?.candidate??'';
+    if(id!==lastDeliveryReq){
+      lastDeliveryReq=id;lastDeliveryExec=ex;lastDeliveryCand=cand;
+      return {scan:'',delivered:false,reset:true};
+    }
+    const prevExec=lastDeliveryExec,prevCand=lastDeliveryCand;
+    lastDeliveryExec=ex;lastDeliveryCand=cand;
+    if(!id || r.sessionReadOnly())return current;
+    const becameDelivered=prevExec!=='merged' && prevExec!=='applied' && (ex==='merged' || ex==='applied');
+    const becameReady=!prevCand && !!cand && !untracked(()=>hasCandidateConflict(req()));
+    if(!becameDelivered && !becameReady)return current;
+    return {scan:'ms-'+(++milestoneSeq),delivered:becameDelivered,reset:false};
+  });
+  const milestoneScan=()=>milestoneEvent().scan;
+  let animDisposed=false;
+  cleanup(()=>{animDisposed=true;});
+  let lastHandledMilestone='';
+  let deliveredScaleDirty=false;
+  effect(()=>{
+    const ev=milestoneEvent();
+    if(ev.reset){
+      lastHandledMilestone='';
+      if(deliveredScaleDirty){
+        let active=true;
+        queueMicrotask(()=>{
+          if(!active || animDisposed)return;
+          deliveredScaleDirty=false;
+          deliveredCheckScale.set(1);
+        });
+        return ()=>{active=false;};
+      }
+      return;
+    }
+    if(!ev.scan || ev.scan===lastHandledMilestone)return;
+    lastHandledMilestone=ev.scan;
+    hapticNotify('success');
+    if(ev.delivered && !reduceMotion()){
+      let active=true;
+      let anim:CompositeAnimation|null=null;
+      queueMicrotask(()=>{
+        if(!active || animDisposed)return;
+        deliveredScaleDirty=true;
+        deliveredCheckScale.set(0.7);
+        anim=Animated.spring(deliveredCheckScale,{toValue:1,...spring.tactile});
+        void anim.start();
+      });
+      return ()=>{active=false;anim?.stop();};
+    }
+  });
+  const showScrollPill=()=>!atEnd();
+  const pillOpacity=createAnimatedValue(0);
+  const pillLift=createAnimatedValue(12);
+  const pillScale=createAnimatedValue(1);
+  let lastPillKey=untracked(()=>r.draftKey());
+  effect(()=>{
+    const key=r.draftKey();
+    const visible=showScrollPill();
+    if(key!==lastPillKey){
+      lastPillKey=key;
+      if(visible){
+        let active=true;
+        queueMicrotask(()=>{
+          if(active && !animDisposed){pillOpacity.set(1);pillLift.set(0);pillScale.set(1);}
+        });
+        return ()=>{active=false;};
+      }
+      return;
+    }
+    if(!visible)return;
+    if(reduceMotion()){
+      let active=true;
+      queueMicrotask(()=>{
+        if(active && !animDisposed){pillOpacity.set(1);pillLift.set(0);pillScale.set(1);}
+      });
+      return ()=>{active=false;};
+    }
+    let active=true;
+    let anim:CompositeAnimation|null=null;
+    queueMicrotask(()=>{
+      if(!active || animDisposed)return;
+      pillOpacity.set(0);pillLift.set(12);pillScale.set(0.92);
+      anim=Animated.parallel([
+        Animated.timing(pillOpacity,{toValue:1,duration:150,easing:'easeOut'}),
+        Animated.spring(pillLift,{toValue:0,...spring.snappy}),
+        Animated.spring(pillScale,{toValue:1,...spring.snappy})
+      ]);
+      void anim.start();
+    });
+    return ()=>{active=false;anim?.stop();};
+  });
+  const questionOpacity=createAnimatedValue(1);
+  const questionLift=createAnimatedValue(0);
+  const questionScale=createAnimatedValue(1);
+  let lastQuestionSession=untracked(()=>r.draftKey());
+  let lastAnimatedQuestion=untracked(()=>activeQuestion()?questionKey():'');
+  let questionAnimDirty=false;
+  effect(()=>{
+    const session=r.draftKey();
+    const q=activeQuestion();
+    const key=q?questionKey():'';
+    if(session!==lastQuestionSession){
+      lastQuestionSession=session;
+      lastAnimatedQuestion=key;
+      if(questionAnimDirty){
+        let active=true;
+        queueMicrotask(()=>{
+          if(!active || animDisposed)return;
+          questionAnimDirty=false;
+          questionOpacity.set(1);questionLift.set(0);questionScale.set(1);
+        });
+        return ()=>{active=false;};
+      }
+      return;
+    }
+    if(!key){lastAnimatedQuestion='';return;}
+    if(key===lastAnimatedQuestion)return;
+    lastAnimatedQuestion=key;
+    if(reduceMotion()){
+      if(questionAnimDirty){
+        let active=true;
+        queueMicrotask(()=>{
+          if(!active || animDisposed)return;
+          questionAnimDirty=false;
+          questionOpacity.set(1);questionLift.set(0);questionScale.set(1);
+        });
+        return ()=>{active=false;};
+      }
+      return;
+    }
+    let active=true;
+    let anim:CompositeAnimation|null=null;
+    queueMicrotask(()=>{
+      if(!active || animDisposed)return;
+      questionAnimDirty=true;
+      questionOpacity.set(0);questionLift.set(10);questionScale.set(0.98);
+      anim=Animated.parallel([
+        Animated.timing(questionOpacity,{toValue:1,duration:160,easing:'easeOut'}),
+        Animated.spring(questionLift,{toValue:0,...spring.fluid}),
+        Animated.spring(questionScale,{toValue:1,...spring.fluid})
+      ]);
+      void anim.start();
+    });
+    return ()=>{active=false;anim?.stop();};
+  });
+  const showLiveStatus=computed(()=>req()?.state==='planning' && !r.discussing());
+  let lastUnreadCount=untracked(unread);
+  effect(()=>{
+    const count=unread();
+    const grew=count>lastUnreadCount && count>0;
+    lastUnreadCount=count;
+    if(!grew || reduceMotion())return;
+    let active=true;
+    let anim:CompositeAnimation|null=null;
+    queueMicrotask(()=>{
+      if(!active || animDisposed)return;
+      anim=Animated.sequence([
+        Animated.timing(pillScale,{toValue:1.06,duration:90,easing:'easeOut'}),
+        Animated.spring(pillScale,{toValue:1,...spring.tactile})
+      ]);
+      void anim.start();
+    });
+    return ()=>{active=false;anim?.stop();};
+  });
+  const planned=computed(()=>getPlanTasks(req()));
+  const doneCount=computed(()=>work().filter(t=>isTaskComplete(t.state)).length);
+  const runningCount=computed(()=>work().filter(t=>t.state==='running').length);
+  const waitingCount=computed(()=>work().filter(t=>t.state==='waiting').length);
+  const boardState=computed<AgentState|undefined>(()=>{
+    if(execution()==='building' || execution()==='delivering')return 'merge';
+    if(runningCount()>1)return 'parallel';
+    if(runningCount())return 'dispatch';
+    if(waitingCount())return 'waiting';
+    if(work().length && doneCount()===work().length)return 'complete';
+    if(work().some(t=>['failed','inspect','resume_failed'].includes(t.state)))return 'error';
+  });
+  const boardCount=()=>doneCount()+'/'+work().length;
+  const boardSummary=()=>boardCount()+' 已完成'+(runningCount()>0?' · '+runningCount()+' 项执行中':'');
+  const boardProgress=()=>Math.round(doneCount()*100/Math.max(1,work().length));
+  const viewedTask=computed(()=>{
+    const item=r.activeInspector();
+    return item?.kind==='diff'?diffTaskId(r):item?.task;
+  });
+  const isEmpty=()=>!req() && !messages().length;
+  const isDesktopEmpty=()=>!r.mobile && !p.compact() && isEmpty();
+  const isMobileEmpty=()=>r.mobile && isEmpty();
+  const newRequirementEntry=computed(()=>{
+    const current=r.repo();
+    if(!current || r.requirement())return '';
+    return current.root+'\0'+r.newRequirementSeq();
+  });
+  let lastNewRequirementEntry='';
+  let nextAutoFocusId=0;
+  let activeAutoFocusId=0;
+  const autoFocusRequest=linkedSignal<number>(()=>{
+    const entry=newRequirementEntry();
+    const blocked=!!p.autoFocusBlocked?.();
+    if(!entry){
+      lastNewRequirementEntry='';
+      activeAutoFocusId=0;
+      return 0;
+    }
+    if(entry!==lastNewRequirementEntry){
+      lastNewRequirementEntry=entry;
+      activeAutoFocusId=blocked?0:++nextAutoFocusId;
+      return activeAutoFocusId;
+    }
+    if(blocked)activeAutoFocusId=0;
+    return activeAutoFocusId;
+  });
+  const handleAutoFocusHandled=(id:number)=>{
+    if(activeAutoFocusId===id){
+      activeAutoFocusId=0;
+      autoFocusRequest.set(0);
+    }
+  };
+  const mergeQuestionDisabled=()=>req()?.state==='planning';
+  const openCandidateDiff=(file?:string)=>p.compact()
+    ? r.openInspector({kind:'diff',...(file?{file}:{})})
+    : r.openWideDiff(file);
+  const showCandidate=computed(()=>shouldShowCandidate(req(),work()));
+
+  function setAtEnd(value:boolean){
+    if(untracked(atEnd)===value)return;
+    atEnd.set(value);
+    if(value){lastUnread=0;unread.set(0);}
+    else enteringMessages.clear();
+  }
+  function scrollToBottom(){
+    if(untracked(atEnd))return;
+    setAtEnd(true);
+    jumpToEnd?.();
+  }
+  function handleSending(){
+    r.messageSearch.set([]);
+    awaitingHydration=false;
+    scrollToBottom();
+  }
+  const planText=computed(()=>req()?.plan);
+  const expandedPlan=linkedSignal<Set<string>>(()=>{
+    void r.draftKey();
+    void planText();
+    return new Set();
+  });
+  function togglePlanTask(key:string){
+    const next=new Set(expandedPlan());
+    if(!next.delete(key))next.add(key);
+    expandedPlan.set(next);
+  }
+
+  const timeZone=computed(()=>localeSettings().timeZone);
+  const analysisStartedAt=computed(()=>{
+    const started=req()?.analysisStartedAt;
+    return typeof started==='number' && Number.isFinite(started) && started>0?started:null;
+  });
+  const hasLiveTimer=computed(()=>
+    (showLiveStatus() && analysisStartedAt()!=null)
+    || execution()==='building'
+    || req()?.candidateReview?.status==='running'
+    || (snap()?.tasks??[]).some(t=>t.requirement===rid() && t.enabled && t.state==='running')
+  );
+  const now=linkedSignal(()=>{
+    void hasLiveTimer();
+    void lifecycle();
+    void isMotionActive();
+    return Date.now();
+  });
+  effect(()=>{
+    if(!hasLiveTimer() || lifecycle()!=='active' || !isMotionActive())return;
+    const id=setInterval(()=>now.set(Date.now()),1000);
+    return ()=>clearInterval(id);
+  });
+
+  const taskTimings=computed(()=>{
+    const needFallback=work().filter(t=>t.view===undefined);
+    const out=new Map<string,{sum:number;start:number;end:number}>();
+    if(!needFallback.length)return out;
+    const timeline=snap()?.timeline??[];
+    const byTask=new Map<string,typeof timeline>();
+    for(const row of timeline){
+      if(!row.task || row.requirement!==rid())continue;
+      const list=byTask.get(row.task);
+      if(list)list.push(row);else byTask.set(row.task,[row]);
+    }
+    for(const task of needFallback){
+      const all=byTask.get(task.id);
+      if(!all?.length)continue;
+      const filtered=task.current_attempt?all.filter(e=>e.attempt===task.current_attempt):all;
+      const list=filtered.length?filtered:all;
+      let sum=0;
+      for(const row of list)sum+=row.event.duration??0;
+      out.set(task.id,{sum,start:list[0].at,end:list[list.length-1].at});
+    }
+    return out;
+  });
+
+  const taskDuration=(task:TaskRow)=>{
+    const view=task.view;
+    if(view!==undefined){
+      if(task.state==='running')return view.startedAt>0?Math.max(view.durationSum,now()-view.startedAt):view.durationSum;
+      return view.endedAt>view.startedAt?Math.max(view.durationSum,view.endedAt-view.startedAt):view.durationSum;
+    }
+    const info=taskTimings().get(task.id);
+    if(!info)return 0;
+    if(task.state==='running')return info.start>0?Math.max(info.sum,now()-info.start):info.sum;
+    return info.end>info.start?Math.max(info.sum,info.end-info.start):info.sum;
+  };
+  const analysisAttempt=computed(()=>req()?.analysis);
+  const liveAttempts=computed(()=>showLiveStatus()?[analysisAttempt()??String(analysisStartedAt())]:[]);
+  effect(()=>{
+    void liveAttempts();
+    if(untracked(expandedThinking).has('live')){
+      queueMicrotask(()=>{
+        const current=untracked(expandedThinking);
+        if(current.has('live')){
+          const next=new Map(current);
+          next.delete('live');
+          expandedThinking.set(next);
+        }
+      });
+    }
+  });
+  const timeline=computed(()=>snap()?.timeline);
+  const analysisEvents=computed<RepoSnapshot['timeline']>(()=>{
+    const aid=analysisAttempt(),id=rid();
+    if(!aid)return [];
+    return timeline()?.filter(row=>{
+      if(row.requirement!==id || row.task || row.attempt!==aid)return false;
+      const kind=row.event.kind;
+      return kind!=='final_answer' && (isAgentOperation(kind) || !!activityTitle(kind) || kind==='reasoning' || kind==='stage');
+    })??[];
+  },{equals:(a,b)=>a===b || (!!a && a.length===b.length && a.every((row,i)=>row===b[i]))});
+  const fallbackSteps=computed(()=>{
+    const out:AnalysisStep[]=[];
+    const byOp=new Map<string,number>();
+    for(const row of analysisEvents()){
+      const ev=row.event;
+      const index=ev.op?byOp.get(ev.op):undefined;
+      const previous=index===undefined?undefined:out[index];
+      const command=ev.kind==='command'?ev.command || previous?.command:undefined;
+      const label=analysisExcerpt(command?stripShellWrapper(command):ev.text??'') || previous?.label;
+      if(!label)continue;
+      const item={kind:ev.kind,label,command,running:isAgentOperation(ev.kind) && ev.exit==null,error:ev.error && analysisExcerpt(ev.error)};
+      if(index!==undefined){
+        out[index]=item;
+      }else{
+        if(ev.op)byOp.set(ev.op,out.length);
+        out.push(item);
+      }
+    }
+    return out;
+  });
+  const analysisGroups=computed<AnalysisGroup[]|undefined>(()=>req()?.analysisGroups,{equals:sameAnalysisGroups});
+  const analysisSteps=computed<AnalysisStep[]>(()=>analysisGroups()!==undefined?[]:(req()?.analysisSteps??fallbackSteps()),{equals:sameAnalysisSteps});
+
+  const gutter=p.gutter;
+  const topOffset=()=>p.topOverlayOffset?.()??(r.mobile?mobileFloatingHeaderOffset(safeArea().top):0);
+  const hasHandedOffBanner=computed(()=>r.sessionHandedOff() && !!req());
+  const composerBottomInset=computed(()=>r.mobile && keyboardFrame().height<=0?safeArea().bottom:0);
+  const measuredComposerHeight=signal(0);
+  const panelWidth=signal(0);
+  const narrowTaskRow=computed(()=>p.compact() || (panelWidth()>0 && panelWidth()<Math.round(540*textScale())));
+  const composerDockHeight=computed(()=>measuredComposerHeight() || ((r.mobile?74:96)+composerBottomInset()));
+  const composerBreathingGap=space.md;
+  const threadPaddingTop=computed(()=>(hasHandedOffBanner()?0:topOffset())+space.sm);
+  const threadPaddingBottom=computed(()=>composerDockHeight()+composerBreathingGap);
+  const estimatedPanelWidth=()=>{
+    const vw=windowSize().width;
+    if(r.mobile || p.compact())return vw;
+    const sidebar=Math.min(304,Math.max(224,Math.round(vw*0.22)));
+    return Math.max(360,vw-sidebar);
+  };
+  const attachmentMaxWidth=(outgoing:boolean)=>{
+    const base=panelWidth()>0?panelWidth():estimatedPanelWidth();
+    const contentW=base-gutter()*2;
+    if(!outgoing)return Math.max(180,contentW);
+    return Math.max(1,Math.floor(contentW*0.76)-(r.mobile?space.gutter:space.xxl));
+  };
+  function renderMessageAttachments(msg:()=>RepoMessage,outgoing:()=>boolean,onLongPress?:()=>void){
+    return <MessageAttachments
+      repo={r}
+      message={msg}
+      outgoing={outgoing}
+      compact={p.compact}
+      availableWidth={()=>attachmentMaxWidth(outgoing())}
+      onPreview={p.onPreview}
+      onLongPress={onLongPress}
+    />;
+  }
+
+  const canConfirmDiscussion=computed(()=>!req()?.plan && req()?.state!=='planning');
+  const optimisticAliases=new Map<string,string>();
+  let pendingOptimistic:{root:string;requirement:string;index:number;clientId:string;content:string;targetTaskId:string|null}|null=null;
+  const messageRows=computed(()=>{
+    const list=messages(),result=new Map<string,ThreadRow>();
+    const readOnly=r.sessionReadOnly();
+    const root=r.activeRepo(),currentReq=rid();
+    if(pendingOptimistic){
+      const stillPending=list.some(msg=>msg.id==null && msg.clientId===pendingOptimistic!.clientId);
+      if(!stillPending){
+        const sameScope=pendingOptimistic.root===root
+          && (pendingOptimistic.requirement===currentReq || (pendingOptimistic.requirement==='' && !!currentReq));
+        if(sameScope){
+          const start=Math.min(pendingOptimistic.index,list.length);
+          for(let i=start;i<list.length;i++){
+            const candidate=list[i];
+            if(candidate.id==null || candidate.role!=='user')continue;
+            const aliasKey=root+'\0'+candidate.requirement+'\0'+candidate.id;
+            if(optimisticAliases.has(aliasKey))continue;
+            if(candidate.content===pendingOptimistic.content && (candidate.targetTaskId??null)===pendingOptimistic.targetTaskId){
+              optimisticAliases.set(aliasKey,pendingOptimistic.clientId);
+              break;
+            }
+          }
+        }
+        pendingOptimistic=null;
+      }
+    }
+    const lastAssistant=list.findLastIndex(msg=>msg.role!=='user');
+    const legacyCounts=new Map<string,number>();
+    for(const [index,message] of list.entries()){
+      if(message.id==null && message.clientId && message.role==='user'){
+        pendingOptimistic={
+          root,requirement:currentReq,index,clientId:message.clientId,
+          content:message.content,targetTaskId:message.targetTaskId??null
+        };
+      }
+      let id=message.id!=null
+        ?(optimisticAliases.get(root+'\0'+message.requirement+'\0'+message.id)??String(message.id))
+        :message.clientId;
+      if(id==null){
+        const fingerprint=JSON.stringify([message.role,message.content,message.attachments]);
+        const occurrence=legacyCounts.get(fingerprint)??0;
+        legacyCounts.set(fingerprint,occurrence+1);
+        id=fingerprint+':'+occurrence;
+      }
+      const current=index===list.length-1;
+      const latestAssistant=index===lastAssistant;
+      const key='message:'+id;
+      result.set(key,{kind:'message',key,message,current,latestAssistant});
+      if(readOnly)continue;
+      const round=message.discussion;
+      if(!round)continue;
+      if(
+        (current && round.status==='awaitingConfirmation' && canConfirmDiscussion())
+        || canPlanConfirmedDiscussion(message,round,current,req(),execution())
+      ){
+        const confirmKey='confirm:'+id;
+        result.set(confirmKey,{kind:'confirm',key:confirmKey,message,current,latestAssistant});
+      }
+    }
+    return result;
+  });
+  const workflowRows=computed(()=>{
+    const result:ThreadRow[]=[];
+    if(isEmpty())result.push({kind:'empty',key:'empty'});
+    if(showLiveStatus())result.push({kind:'live',key:'live'});
+    if(r.sessionReadOnly()){
+      if(req()?.error)result.push({kind:'error',key:'error'});
+      return new Map(result.map(row=>[row.key,row]));
+    }
+    if(activeQuestion())result.push({kind:'question',key:'question'});
+    if(req()?.plan && (!discussionPlan() || currentDiscussion())){
+      result.push({kind:'plan',key:'plan'});
+      for(const [index,plan] of planned().entries()){
+        const open=expandedPlan().has(plan.key);
+        result.push({kind:'planItem',key:'plan:'+plan.key,plan,index,open});
+        if(open)result.push({kind:'planDetail',key:'delivery:'+plan.key,plan,index,open});
+      }
+      result.push({kind:'planActions',key:'plan-actions'});
+    }
+    if(work().length){
+      result.push({kind:'board',key:'board'});
+      if(!isBoardCollapsed())for(const task of work())result.push({kind:'task',key:'task:'+task.id,task});
+    }
+    if(req()?.error)result.push({kind:'error',key:'error'});
+    if(showCandidate())
+      result.push({kind:'candidate',key:'candidate:'+(req()?.candidate || req()?.candidateRun || rid())});
+    return new Map(result.map(row=>[row.key,row]));
+  });
+  const keyOrder={equals:(a:string[],b:string[])=>!!a && a.length===b.length && a.every((key,i)=>key===b[i])};
+  const messageKeys=computed(()=>Array.from(messageRows().keys()),keyOrder);
+  const searchKeys=computed(()=>{
+    const tokens=r.messageSearch();
+    if(!tokens.length)return [];
+    const full:string[]=[],partial:string[]=[];
+    for(const row of messageRows().values()){
+      if(row.kind!=='message')continue;
+      const text=row.message.content.toLowerCase();
+      if(tokens.every(token=>text.includes(token)))full.push(row.key);
+      else if(tokens.some(token=>text.includes(token)))partial.push(row.key);
+    }
+    return full.length?full:partial;
+  },keyOrder);
+  const selectedMatch=linkedSignal(()=>{void r.messageSearch();return '';});
+  const matchKey=computed(()=>searchKeys().includes(selectedMatch())?selectedMatch():searchKeys().at(-1));
+  const matchIndex=()=>searchKeys().indexOf(matchKey()??'');
+  function moveMatch(delta:number){
+    const keys=searchKeys();
+    selectedMatch.set(keys[(matchIndex()+delta+keys.length)%keys.length]);
+  }
+  const workflowKeys=computed(()=>Array.from(workflowRows().keys()),keyOrder);
+  const rowSource=computed<ThreadListSource>((previous:ThreadListSource|undefined)=>createThreadListSource(messageKeys(),workflowKeys(),previous));
+
+  function renderMessageCell(key:()=>string,item:()=>ThreadRow|undefined){
+    const row=computed<MessageRow>((previous:MessageRow|undefined)=>{
+      const cur=item();
+      return cur && cur.kind==='message'?cur:previous!;
+    });
+    const m=computed(()=>row().message);
+    const userText=computed(()=>m().role==='user'?m().content:'');
+    const names=computed(()=>mentionedSkillNames(userText()));
+    effect(()=>{
+      if(!names().size)return;
+      let cancelled=false;
+      queueMicrotask(()=>{
+        if(cancelled)return;
+        untracked(()=>{if(r.skillsStale(skillCatalogTtlMs))r.loadSkills(false);});
+      });
+      return ()=>{cancelled=true;};
+    });
+    const skills=computed(()=>names().size?selectSkills(names(),r.skills()??[]):undefined);
+    const targetTask=computed(()=>{
+      const id=m().targetTaskId;
+      return id?snap()?.tasks.find(t=>t.requirement===m().requirement && t.id===id):undefined;
+    });
+    const taskTitle=computed(()=>{
+      const task=targetTask();
+      return task?getTaskSpec(task).title:m().targetTaskId??'';
+    });
+    const deliveryLabel=computed(()=>{
+      const message=m(),status=message.deliveryStatus;
+      if(message.correction){
+        const task=targetTask();
+        const detail=message.correction.result?.summary ||
+          (status==='queuedForNextRun' && !message.correction.retryCount?task?.stage:'');
+        return correctionLabel(message,task)+(detail?'，'+detail:'');
+      }
+      return status?deliveryLabels[status]:'';
+    });
+    const outgoing=()=>m().role==='user';
+    const sending=()=>isMessageSending(m());
+    const messageTime=computed(()=>{
+      const createdAt=m().createdAt;
+      return typeof createdAt==='number' && Number.isFinite(createdAt) && createdAt>0
+        ? formatMessageTime(createdAt,undefined,timeZone())
+        : undefined;
+    });
+    const replyDuration=computed(()=>{
+      if(outgoing())return undefined;
+      const ms=m().analysisDurationMs;
+      return typeof ms==='number' && Number.isFinite(ms) && ms>=0
+        ? formatDuration(ms,false)
+        : undefined;
+    });
+    const hasDiscussion=computed(()=>!!m().discussion);
+    const renderDiscussion=()=><If when={m().discussion}>
+      {round=><DiscussionSummary id={key()} round={round()} current={row().current} showQuestion={!row().current || !activeQuestion()}
+        compact={p.compact()} onOpenDetail={detail=>viewedDiscussion.set(detail)}/>}
+    </If>;
+    const historyGroups=computed(()=>!outgoing() && m().analysisGroups?.length?m().analysisGroups:undefined,{equals:sameAnalysisGroups});
+    const historySteps=computed(()=>!outgoing() && m().analysisGroups===undefined && m().analysisSteps?.length?m().analysisSteps:undefined,{equals:sameAnalysisSteps});
+    const hasHistory=()=>!!(historyGroups() || historySteps());
+    const message=<Message rowKey={key()} searchTokens={matchKey()===key()?r.messageSearch():undefined}
+      wide={!p.compact()} mobile={r.mobile} hoverActions={!p.compact() && !row().latestAssistant} role="协调员"
+      outgoing={outgoing()} sending={sending()} time={messageTime()} duration={hasHistory()?undefined:replyDuration()}
+      streaming={row().current && !outgoing() && (m().analysisState==='running' || showLiveStatus())}
+      body={m().content} enter={(void unread(),enteringMessages.has(m()))} onEntered={()=>{enteringMessages.delete(m());}}
+      meta={m().authorName || undefined}
+      expandedSkill={expandedSkills()[key()]??''}
+      onSkillChange={name=>{
+        const k=key();
+        expandedSkills.update(prev=>{
+          const next={...prev};
+          if(name)next[k]=name;else delete next[k];
+          return next;
+        });
+      }}
+      skills={skills()}
+      attachments={onLongPress=><>
+        {renderMessageAttachments(m,outgoing,onLongPress)}
+        <If when={taskTitle() || deliveryLabel()}>
+          <View class="flex-row flex-wrap items-center justify-end gap-2 pt-1">
+            <If when={taskTitle()}>{title=><View testID={'message-task-tag-'+key()} accessibilityLabel={'消息目标任务 '+title()} class="px-2 py-1 rounded-md bg-muted/75 border border-border/60" style={{maxWidth:'100%'}}>
+              <Text class={`${typeClass.caption} font-medium text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{title()}</Text>
+            </View>}</If>
+            <If when={deliveryLabel()}>{label=><Text accessibilityLiveRegion="polite" class={captionClass} style={{maxWidth:'100%'}}>{label()}</Text>}</If>
+          </View>
+        </If>
+      </>}
+      footerEnd={hasDiscussion()?renderDiscussion:undefined}
+      reuseDisabled={r.readOnly()}
+      onReuse={m().role==='user'?()=>{if(!r.readOnly())void r.fillDraft(m().content,getMessageAttachments(m()));}:undefined}/>;
+    return <>
+      <If when={hasHistory()}>
+        <CoordinatorThinking id={'repo-coordinator-history-'+key()} expansion={expandedThinking}
+          groups={historyGroups()} steps={historySteps()} duration={replyDuration()}/>
+      </If>
+      {message}
+    </>;
+  }
+
+  function renderConfirmCell(item:()=>ThreadRow|undefined){
+    const row=computed<MessageRow>((previous:MessageRow|undefined)=>{
+      const cur=item();
+      return cur && cur.kind==='confirm'?cur:previous!;
+    });
+    return <DiscussionActions repo={r} message={row().message} start={false} compact={p.compact()}/>;
+  }
+
+  function renderTaskCell(item:()=>ThreadRow|undefined){
+    const t=computed<TaskRow>((previous:TaskRow|undefined)=>{
+      const cur=item();
+      return cur && cur.kind==='task'?cur.task:previous!;
+    });
+    return renderTask(t);
+  }
+
+  function renderPlanDetailCell(item:()=>ThreadRow|undefined){
+    const row=computed<PlanRow>((previous:PlanRow|undefined)=>{
+      const cur=item();
+      return cur && cur.kind==='planDetail'?cur:previous!;
+    });
+    const t=computed(()=>row().plan);
+    const delivery=()=>t().delivery??'';
+    return <View class={r.mobile?layoutSpace.rowPad:`${layoutSpace.rowPad} rounded-lg bg-sidebar/55 border border-border/60`}
+      style={r.mobile?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):undefined}>
+      <Text testID={'plan-task-delivery-'+t().key} class={captionClass}>{delivery()}</Text>
+    </View>;
+  }
+
+  function renderPlanItemCell(item:()=>ThreadRow|undefined){
+    const row=computed<PlanRow>((previous:PlanRow|undefined)=>{
+      const cur=item();
+      return cur && cur.kind==='planItem'?cur:previous!;
+    });
+    const t=computed(()=>row().plan);
+    const idx=()=>row().index;
+    const open=()=>row().open;
+    const delivery=()=>t().delivery??'';
+    return <View class={r.mobile?'overflow-hidden':'rounded-[10px] bg-card border border-border'}
+      style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({tone:'default',radius:16,shadow:false}):{})}}>
+      <If when={!!delivery().trim()} else={
+        <View class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'':'rounded-[9px] '}${layoutSpace.rowPad}`} style={{minWidth:0}}>
+          <Text class="text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16,flexShrink:0}}>
+            {(idx()+1)+'.'}
+          </Text>
+          <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>
+            {t().title}
+          </Text>
+        </View>
+      }>
+        <Button
+          testID={'plan-task-'+t().key}
+          accessibilityLabel={(open()?'收起':'展开')+'计划项 '+t().title}
+          accessibilityHint={(open()?'收起':'展开')+'交付说明'}
+          expanded={open()}
+          hitSlop={p.compact()?{top:2,bottom:2,left:4,right:4}:undefined}
+          onPress={()=>togglePlanTask(t().key)}
+          class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'rounded-[16px]':'rounded-[9px]'} ${layoutSpace.rowPad} ${focusRingClass}`}
+          classList={r.mobile
+            ? {'bg-transparent active:bg-muted/60':true}
+            : {
+              'bg-muted/50 hover:bg-muted/75 active:bg-muted':open(),
+              'bg-transparent hover:bg-muted/50 active:bg-muted/75':!open()
+            }}
+          style={{minWidth:0,...(p.compact()?{minHeight:mobileTouchSize()??40}:undefined),...pressTransition()}}>
+          <Text class="text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16,flexShrink:0}}>
+            {(idx()+1)+'.'}
+          </Text>
+          <View class="flex-1 gap-1" style={{minWidth:0}}>
+            <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0}}>
+              {t().title}
+            </Text>
+            <If when={!open()}>
+              <Text testID={'plan-task-delivery-'+t().key} class={captionClass}
+                style={{numberOfLines:2,textOverflow:'ellipsis'}}>{delivery()}</Text>
+            </If>
+          </View>
+          <View style={{
+            flexShrink:0,height:scaledLineHeight(typeScale.label),justifyContent:'center',opacity:open()?0.85:0.55,
+            transform:[{rotate:open()?'90deg':'0deg'}],
+            transitionProperty:'transform',
+            transitionDuration:reduceMotion()?0:open()?motion.reveal:motion.dismiss,
+            transitionTimingFunction:easeOutCurve
+          }}>
+            <Glyph name="chevronRight" size={13} tone="muted"/>
+          </View>
+        </Button>
+      </If>
+    </View>;
+  }
+
+  function renderCandidateCell(){
+    const seen=lastMountedMilestone;
+    effect(()=>{lastMountedMilestone=milestoneScan();});
+    const scan=()=>milestoneScan()===seen?'':milestoneScan();
+    return <If when={showCandidate()}>
+      <CandidateCard
+        repo={r}
+        surface="conversation"
+        compact={p.compact()}
+        now={now}
+        openDiff={openCandidateDiff}
+        milestoneScan={scan()}
+        deliveredCheckScale={deliveredCheckScale}/>
+    </If>;
+  }
+
+  function renderRow(key:()=>string){
+    const item=computed<ThreadRow|undefined>((previous:ThreadRow|undefined)=>{
+      const k=key();
+      return messageRows().get(k)??workflowRows().get(k)??(previous?.key===k?previous:undefined);
+    },{equals:(a,b)=>a===b || (!!a && !!b && sameThreadRow(a,b))});
+    const kind=computed(()=>item()?.kind);
+    return <>
+      <If when={kind()==='message'}>{renderMessageCell(key,item)}</If>
+      <If when={kind()==='confirm'}>{renderConfirmCell(item)}</If>
+      <If when={kind()==='task'}>{renderTaskCell(item)}</If>
+      <If when={kind()==='planItem'}>{renderPlanItemCell(item)}</If>
+      <If when={kind()==='planDetail'}>{renderPlanDetailCell(item)}</If>
+      <If when={kind()==='empty'}>
+        <View class="py-10 items-center">
+          <AgentWelcome size={72}/>
+          <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground`} style={{textAlign:'center'}}>
+            {emptyTitle()}
+          </Text>
+        </View>
+      </If>
+      <If when={kind()==='live'}>
+        <Each of={liveAttempts()} key={attempt=>attempt}>{()=>
+          <CoordinatorThinking id="repo-coordinator-live" expansion={expandedThinking} live
+            groups={analysisGroups()} steps={analysisSteps()}
+            stopping={r.actionBusy('stop-analysis')} focused={!viewedTask()}
+            duration={analysisStartedAt()==null?undefined:formatDuration(Math.max(0,now()-analysisStartedAt()!),true)}/>
+        }</Each>
+      </If>
+      <If when={kind()==='question'}>
+        <If when={activeQuestion()}>{q=><View testID="repo-question-card" style={{minWidth:0,...(reduceMotion()?{}:{opacity:questionOpacity,transform:[{translateY:questionLift},{scale:questionScale}]})}}>
+          <View class={r.mobile?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`${layoutSpace.cardPad} ${layoutSpace.cardGap} rounded-[10px] bg-card border border-border`}
+            style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({radius:20}):{boxShadow:softShadow()})}}>
+            <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+              <AgentStatus state="waiting" size={16}/>
+              <Text class={headingClass} style={{minWidth:0,maxWidth:'100%',flexShrink:1,userSelect:'text'}}>{q().prompt}</Text>
+              <If when={!q().mergeCandidate}><Text class={`px-2 rounded bg-muted/80 ${typeClass.caption} font-medium text-muted-foreground`} style={{flexShrink:0}}>
+                {q().mode==='multiple'?'多选':'单选'}
+              </Text></If>
+              <If when={!!q().mergeCandidate && skipFullVerification()}>
+                <SkipVerificationBadge module={skipModuleVerification()} full={skipFullVerification()}/>
+              </If>
+            </View>
+            <If when={q().mergeCandidate} else={
+              <QuestionOptions compact={p.compact()} question={q} disabled={r.busy} selected={selected}
+                toggle={index=>{
+                  const old=selected();
+                  const options=q().mode==='single'?[index]:old.includes(index)?old.filter(v=>v!==index):[...old,index].sort((a,b)=>a-b);
+                  picked.set({key:questionKey(),options});
+                }}/>
+            }>
+              <If when={!skipFullVerification()} else={
+                <View class={cardActionRow}>
+                  <CoordinatorAction repo={r} action="merge" variant="primary" size={p.compact()?'lg':'md'} fullWidth={p.compact()} centered touch={p.compact()}
+                    label="跳过验证并合并" disabled={mergeQuestionDisabled()}/>
+                </View>
+              }>
+                <AppInput accessibilityLabel="候选验证命令" placeholder="验证命令" value={testCommand()}
+                  onChange={e=>commandDraft.set({key:commandKey(),text:e.value})}/>
+                <View class={cardActionRow}>
+                  <Action shape="card" variant="primary" size={p.compact()?'lg':'md'} fullWidth={p.compact()} centered touch={p.compact()} label="验证通过后合并"
+                    busy={r.actionBusy('test-and-merge')} busyLabel="正在验证并合并" disabled={r.busy() || mergeQuestionDisabled() || !testCommand().trim()}
+                    onPress={()=>void r.sendCoordinator('test-and-merge',testCommand())}/>
+                  <SkipVerificationAndMerge repo={r} candidate={q().mergeCandidate} touch={p.compact()}
+                    label="跳过验证并合并" disabled={mergeQuestionDisabled()}/>
+                </View>
+              </If>
+            </If>
+          </View>
+        </View>}</If>
+      </If>
+      <If when={kind()==='plan'}>
+        <View testID="repo-plan-card" class={r.mobile?layoutSpace.rowPad:`rounded-[10px] bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}
+          style={r.mobile?mobileMinimalCardSurface({tone:'muted',radius:16,shadow:false}):undefined}>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-foreground" style={chatType.role}>执行计划</Text>
+            <Text class={captionClass}>{planned().length+' 项任务'}</Text>
+          </View>
+        </View>
+      </If>
+      <If when={kind()==='planActions'}>
+        <If when={discussionPlan()} else={
+          <View class={cardActionRow}>
+            <CoordinatorAction repo={r} action="start" size={p.compact()?'lg':'md'} centered={p.compact()} fullWidth={p.compact()} touch={p.compact()} label="按计划开始开发" variant="primary" disabled={req()?.state==='planning'}/>
+          </View>
+        }>
+          <If when={lastMessage()}>{msg=><DiscussionActions repo={r} message={msg()} start compact={p.compact()}/>}</If>
+        </If>
+      </If>
+      <If when={kind()==='board'}>
+        <View testID="repo-task-board"
+          class={r.mobile?'flex-row items-center overflow-hidden pr-3 gap-2':'flex-row items-center rounded-[10px] bg-sidebar/55 border border-border/70 overflow-hidden pr-3 gap-2'}
+          style={r.mobile?mobileMinimalCardSurface({tone:'muted',radius:16,shadow:false}):undefined}>
+          <Button accessibilityLabel={(isBoardCollapsed()?'展开':'收起')+boardTitle+'看板'} expanded={!isBoardCollapsed()}
+            onPress={()=>{boardManualToggle.set(!isBoardCollapsed());}}
+            class={'flex-1 flex-row items-center gap-2 pl-3 py-2 hover:bg-muted/60 '+focusRingClass}
+            style={{minWidth:0,minHeight:p.compact()?mobileTouchSize()??44:undefined}}>
+            <View style={{flexShrink:0,transform:[{rotate:isBoardCollapsed()?'0deg':'90deg'}],transitionProperty:'transform',
+              transitionDuration:reduceMotion()?0:isBoardCollapsed()?motion.dismiss:motion.reveal,transitionTimingFunction:easeOutCurve}}>
+              <Glyph name="chevronRight" size={14} tone="muted"/>
+            </View>
+            <If when={boardState()}>{state=><AgentStatus state={state()} size={16} active={!showLiveStatus()}/>}</If>
+            <Text class="text-foreground" style={{...chatType.role,flexShrink:0}}>{boardTitle}</Text>
+            <Text class={'flex-1 '+captionClass} style={{...tabular,minWidth:0,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
+              {r.mobile?boardCount():boardSummary()}
+            </Text>
+          </Button>
+          <StatusHint label={boardTitle+'进度'} progress={boardProgress()}
+            description={boardSummary()+(waitingCount()?' · '+waitingCount()+' 项等待中':'')}
+            trigger={<View class="justify-center" style={{minHeight:mobileTouchSize()??28}}>
+              <AppProgress value={boardProgress()} tone={doneCount()===work().length?'success':'default'}
+                accessibilityLabel="子任务看板进度" class={p.compact()?'w-14 shrink-0':'w-20 shrink-0'}/>
+            </View>}/>
+        </View>
+      </If>
+      <If when={kind()==='error'}>
+        <If when={req()?.error}>
+          {err=>{
+            const parsed=()=>summarizeCoordinatorError(err());
+            return <View style={{minWidth:0}}>
+              <View class={r.mobile?layoutSpace.cardPadMobile:`${layoutSpace.cardPad} rounded-[10px] bg-destructive/10`}
+                style={r.mobile?mobileMinimalCardSurface({tone:'danger',radius:16}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
+                <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+                  <AgentStatus state="error" size={16}/>
+                  <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
+                    {parsed().title}
+                    <If when={!!parsed().detail}>
+                      {' '}
+                      <InlineAction id="coord-err-detail" size={12} tone="link" expanded={showErrorDetail()}
+                        label={showErrorDetail()?'收起详情':'查看详情'}
+                        onPress={()=>showErrorDetail.set(!showErrorDetail())}/>
+                    </If>
+                  </Text>
+                </View>
+                <If when={!!parsed().detail}>
+                  <Collapsible open={showErrorDetail()} reveal revealSpring={spring.fluid} content={
+                    <View class="pt-2">
+                      <View class="p-3 rounded-lg bg-card/90">
+                        <Text class="text-foreground" style={{...codeFont,...typeScale.caption}}>{parsed().detail}</Text>
+                      </View>
+                    </View>
+                  }/>
+                </If>
+              </View>
+            </View>;
+          }}
+        </If>
+      </If>
+      <If when={kind()==='candidate'}>{renderCandidateCell()}</If>
+    </>;
+  }
+
+  function renderTask(t:()=>TaskRow){
+    const def=computed(()=>getTaskSpec(t()));
+    const progress=computed(()=>{
+      const rows=corrections().filter(m=>m.targetTaskId===t().id);
+      const pending=rows.filter(m=>!m.correction?.result);
+      return (pending.length?pending:rows.slice(-1)).map(m=>correctionLabel(m,t())).join('\n');
+    });
+    function CorrectionProgress(){
+      return <If when={progress()}>{label=>
+        <Text class={`${typeClass.caption} ${stageToneClass(state())}`} style={{width:'100%'}}>{label()}</Text>
+      }</If>;
+    }
+    const openDetail=()=>r.openInspector({kind:'tasks',task:t().id});
+    const targetTask=()=>{
+      if(r.readOnly() || !t().enabled || r.draftTask()?.id===t().id)return;
+      hapticImpact('light');
+      r.selectDraftTask(t());
+    };
+    const followUpTask=()=>{
+      if(r.readOnly() || !t().enabled)return;
+      hapticImpact('light');
+      r.selectDraftTask(t());
+      if(!r.mobile)r.focusComposer();
+    };
+    const detailOpen=()=>{
+      const cur=r.activeInspector();
+      return cur?.kind==='tasks' && cur.task===t().id;
+    };
+    const state=computed(()=>t().state);
+    const isLive=()=>state()==='running';
+    const active=()=>isLive() || state()==='waiting';
+    const failed=()=>['failed','inspect','resume_failed'].includes(state());
+    const dur=()=>taskDuration(t());
+    const stageOpacity=createAnimatedValue(1);
+    const stageLift=createAnimatedValue(0);
+    let previousTaskId=untracked(()=>t().id);
+    let previousState=untracked(state);
+    let stageDirty=false;
+    let stageDisposed=false;
+    cleanup(()=>{stageDisposed=true;});
+    effect(()=>{
+      const taskId=t().id,current=state(),immediate=reduceMotion();
+      if(taskId!==previousTaskId){
+        previousTaskId=taskId;
+        previousState=current;
+        if(stageDirty){
+          let active=true;
+          queueMicrotask(()=>{
+            if(!active || stageDisposed)return;
+            stageDirty=false;
+            stageOpacity.set(1);
+            stageLift.set(0);
+          });
+          return ()=>{active=false;};
+        }
+        return;
+      }
+      if(current===previousState)return;
+      previousState=current;
+      if(immediate)return;
+      let active=true;
+      let started=false;
+      let anim:CompositeAnimation|null=null;
+      queueMicrotask(()=>{
+        if(!active || stageDisposed)return;
+        started=true;
+        stageDirty=true;
+        stageOpacity.set(0.5);
+        stageLift.set(4);
+        anim=Animated.parallel([
+          Animated.timing(stageOpacity,{toValue:1,duration:160,easing:'easeOut'}),
+          Animated.timing(stageLift,{toValue:0,duration:160,easing:'easeOut'})
+        ]);
+        void anim.start();
+      });
+      return ()=>{
+        active=false;
+        anim?.stop();
+        if(started){
+          stageDirty=false;
+          queueMicrotask(()=>{
+            if(!stageDisposed){stageOpacity.set(1);stageLift.set(0);}
+          });
+        }
+      };
+    });
+    return <View testID={'repo-task-row-'+t().id}
+      class={r.mobile?`flex-row flex-wrap items-center gap-x-2 gap-y-1 ${layoutSpace.rowPad}`:'flex-row flex-wrap items-center gap-x-2 gap-y-1 px-2 rounded-[10px]'}
+      classList={r.mobile?undefined:{'py-2':narrowTaskRow(),'py-1':!narrowTaskRow(),'bg-card border border-border':isLive(),'bg-destructive/[0.06]':failed()}}
+      style={{
+        minWidth:0,
+        minHeight:Math.round(40*textScale()),
+        ...(r.mobile?mobileMinimalCardSurface({tone:failed()?'danger':isLive()?'default':'muted',radius:16,shadow:false}):{})
+      }}>
+      <TaskStatusHint task={t()} title={def().title} current={viewedTask()===t().id} execution/>
+      <View role="button" focusable accessibilityLabel={'查看任务 '+def().title} accessibilityHint={taskStage(t())}
+        accessibilityState={{selected:detailOpen()}} onPress={openDetail} onLongPress={targetTask}
+        hitSlop={narrowTaskRow()?4:undefined} class={taskRowButtonClass(r.mobile,narrowTaskRow())}
+        style={{minWidth:narrowTaskRow()?120:0,minHeight:mobileTouchSize()??(narrowTaskRow()?44:28)}}>
+        <View class="flex-1" style={{minWidth:0}}>
+          <Text classList={{'text-foreground':active() || failed(),'text-foreground/90':!active() && !failed()}}
+            style={{...typeScale.label,fontWeight:active() || failed()?600:500,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{def().title}</Text>
+          <View class="flex-row items-center gap-1" style={{minWidth:0}}>
+            <Text class={`${typeClass.caption} ${stageToneClass(state())}`}
+              style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',...(reduceMotion()?{}:{opacity:stageOpacity,transform:[{translateY:stageLift}]})}}>
+              {taskStage(t())}
+            </Text>
+            <If when={dur()>0 || isLive()}>
+              <Text class={captionClass} style={{...chatType.meta,...tabular,flexShrink:0,numberOfLines:1}}>{formatDuration(dur(),isLive())}</Text>
+            </If>
+          </View>
+        </View>
+      </View>
+      <If when={!r.readOnly() && !!t().enabled}>
+        <IconButton size="sm" compact touch={p.compact() || r.mobile} icon="chat"
+          label="追问此任务"
+          hint={'追问此任务：'+def().title}
+          selected={r.draftTask()?.id===t().id}
+          onPress={followUpTask}/>
+      </If>
+      <TaskActions repo={r} task={t()} touch={p.compact() || r.mobile} inlineCompact={narrowTaskRow()}/>
+      <CorrectionProgress/>
+    </View>;
+  }
+
+  function renderThread(session:string){
+    const scrollY=p.scrollValue??createAnimatedValue(0);
+    let listRef:ListRef|undefined;
+    let offset:number|undefined;
+    let viewport=0,content=0,revision=0;
+    let jumping=false;
+    const jump=()=>{
+      revision++;
+      jumping=!reduceMotion();
+      listRef?.scrollToEnd({animated:jumping});
+    };
+    jumpToEnd=jump;
+    const active=()=>jumpToEnd===jump && r.draftKey()===session;
+    cleanup(()=>{if(jumpToEnd===jump)jumpToEnd=undefined;});
+    function revealSearchMatch(view:ListRef|undefined,target:string|undefined){
+      if(!target || !view || !active())return;
+      const index=untracked(messageKeys).indexOf(target);
+      if(index<0)return;
+      revision++;
+      jumping=false;
+      queueMicrotask(()=>{if(active())setAtEnd(false);});
+      view.scrollToIndex({index,animated:false,viewOffset:topOffset()+space.md});
+    }
+    effect(()=>{
+      const target=matchKey();
+      void r.messageSearch();
+      revealSearchMatch(listRef,target);
+    });
+
+    function followEnd(){
+      const previous=offset??0;
+      if(!viewport || jumping || !untracked(atEnd) || content-previous-viewport<=bottomThreshold)return;
+      // Let native anchoring settle before correcting a gap left by a remeasured row.
+      const current=revision;
+      void scrollY.getValue().then(y=>{
+        if(!active() || revision!==current || !untracked(atEnd) || y<previous)return;
+        if(content-y-viewport>bottomThreshold)listRef?.scrollToEnd({animated:false});
+      });
+    }
+    function onSize(height:number){
+      if(!active() || height<=0 || height===content)return;
+      const grew=content>0 && height>content;
+      content=height;
+      revision++;
+      if(height<=viewport)setAtEnd(true);
+      else if(grew)followEnd();
+    }
+    function onScroll(y:number,height:number,view:number){
+      if(!active() || view<=0)return;
+      const nearEnd=height-y-view<=bottomThreshold;
+      const moved=y!==offset;
+      if(nearEnd || (offset!==undefined && y<offset))jumping=false;
+      offset=y;
+      viewport=view;
+      if(!moved && !nearEnd)return;
+      revision++;
+      if(!jumping)setAtEnd(nearEnd);
+    }
+    function onJumpEnd(y:number){
+      if(!active() || !jumping)return;
+      jumping=false;
+      offset=y;
+      followEnd();
+    }
+    return <List testID="repo-thread-scroll" each={rowSource()} keyExtractor={key=>key} class="flex-1"
+      ref={value=>{
+        listRef=value;
+        if(untracked(matchKey)){
+          queueMicrotask(()=>{
+            if(listRef===value)revealSearchMatch(value,untracked(matchKey));
+          });
+        }
+      }} keyboardShouldPersistTaps="handled" scrollbar={platform.desktop}
+      scrollValue={scrollY} scrollEventThrottle={64} alignment="top" initialScrollAtEnd={!matchKey()} estimatedItemSize={Math.round(88*textScale())}
+      maintainVisibleContentPosition={{autoscrollToBottomThreshold:bottomThreshold}}
+      contentStyle={{paddingTop:threadPaddingTop(),paddingBottom:threadPaddingBottom(),paddingHorizontal:gutter()}}
+      onLayout={e=>{viewport=e.bounds.size.height;}}
+      onScrollDragStart={e=>{jumping=false;offset=e.offset.y;revision++;}}
+      onScrollEnd={e=>onJumpEnd(e.offset.y)}
+      onContentSizeChange={e=>onSize(e.size.height)}
+      onScroll={e=>onScroll(e.offset.y,e.contentSize.height,e.size.height)}>
+      {key=><View testID={'thread-row-'+key()} style={{minWidth:0,paddingBottom:key().startsWith('message:')?(r.mobile?space.sm:space.lg):space.xs}}>
+        {renderRow(key)}
+      </View>}
+    </List>;
+  }
+
+  return <View class="flex-1 bg-background" style={{minHeight:0,flexDirection:'column',position:'relative'}}
+    onLayout={e=>{
+      const w=e.bounds.size.width;
+      if(w>0 && Math.abs(w-panelWidth())>0.5)panelWidth.set(w);
+    }}
+    {...drop.files}>
+
+    <If when={hasHandedOffBanner()}>
+      <View testID="handed-off-banner"
+        class={r.mobile?'flex-row flex-wrap items-center justify-between gap-2 px-4 py-3':'flex-row flex-wrap items-center justify-between gap-2 bg-card border-b border-border px-4 py-2'}
+        style={r.mobile
+          ? {marginHorizontal:gutter(),marginTop:topOffset()+space.sm,...mobileMinimalCardSurface({radius:16})}
+          : {paddingHorizontal:gutter(),marginTop:topOffset()}}>
+        <View class="flex-row items-center gap-2 flex-1" style={{minWidth:200}}>
+          <StatusDot tone="warning"/>
+          <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>
+            {'会话已迁移至 '+r.resolvePeerName(req()?.handoffToPc || '其他 PC')+'。当前 PC 只读。'}
+          </Text>
+        </View>
+        <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+          <If when={req()?.handoffToPc}>
+            {targetId=><Action variant="secondary" size="sm" centered label="前往目标 PC"
+              onPress={()=>r.jumpToPeer(targetId())}/>}
+          </If>
+          <Action variant="primary" size="sm" centered
+            busy={r.actionBusy('handoff-reclaim')} busyLabel="正在迁回"
+            label={r.isRemotePeer?'迁回当前 PC':'迁回本机'}
+            onPress={()=>void r.reclaimSession()}/>
+        </View>
+      </View>
+    </If>
+
+    <If when={isDesktopEmpty()} else={
+      <>
+        <If when={isMobileEmpty()} else={
+        <View class="flex-1" style={{minHeight:0,position:'relative',flexDirection:'column'}}>
+          <Each of={[r.draftKey()]} key={session=>session}>{session=>renderThread(session())}</Each>
+        </View>
+        }>
+          <View class="flex-1 items-center justify-center px-6"
+            style={{minHeight:0,overflow:'hidden',paddingTop:topOffset(),paddingBottom:composerDockHeight()}}>
+            <If when={windowSize().height-topOffset()-composerDockHeight()>156}><AgentWelcome size={76}/></If>
+            <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground`} style={{textAlign:'center'}}>
+              {emptyTitle()}
+            </Text>
+          </View>
+        </If>
+        <View testID="floating-composer-dock" {...drop.refs}
+          onLayout={e=>{
+            const h=e.bounds.size.height;
+            if(h>0 && Math.abs(h-measuredComposerHeight())>0.5)measuredComposerHeight.set(h);
+          }}
+          style={{position:'absolute',left:0,right:0,bottom:0,zIndex:16,pointerEvents:'box-none'}}>
+          <View accessible={false} style={{
+            position:'absolute',
+            top:-floatingBottomFadeTail,
+            left:0,
+            right:0,
+            bottom:0,
+            pointerEvents:'none',
+            ...floatingBottomBackdropSurface({mobile:r.mobile})
+          }}/>
+          <If when={!!matchKey()}>
+            <View testID="thread-search" class="flex-row items-center gap-2 rounded-xl bg-card border border-border pl-3 pr-1 py-1"
+              style={{marginHorizontal:gutter()}}>
+              <Glyph name="search" size={14} tone="muted"/>
+              <Text class={`flex-1 ${captionClass}`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{r.messageSearch().join(' ')}</Text>
+              <Text class={captionClass} style={tabular}>{(matchIndex()+1)+' / '+searchKeys().length}</Text>
+              <If when={searchKeys().length>1}>
+                <IconButton size="sm" icon="chevronUp" label="上一条匹配消息" onPress={()=>moveMatch(-1)}/>
+                <IconButton size="sm" icon="chevronDown" label="下一条匹配消息" onPress={()=>moveMatch(1)}/>
+              </If>
+              <IconButton size="sm" icon="close" label="关闭消息定位" onPress={()=>r.messageSearch.set([])}/>
+            </View>
+          </If>
+          <RepoComposer repo={r} compact={p.compact} gutter={gutter} dragOver={drop.dragOver}
+            floating
+            bottomInset={composerBottomInset}
+            autoFocusRequest={autoFocusRequest}
+            onPreview={p.onPreview} autoFocusBlocked={p.autoFocusBlocked}
+            onAutoFocusHandled={handleAutoFocusHandled}
+            selectedOptions={selectedOptions}
+            onRemoveOption={removeOption}
+            onClearOptions={()=>picked.set({key:'',options:[]})}
+            onSending={handleSending}/>
+        </View>
+        <If when={!isMobileEmpty() && showScrollPill()}>
+          <View testID="thread-scroll-pill" class="items-center" style={{position:'absolute',left:0,right:0,bottom:composerDockHeight()+space.md,zIndex:18,pointerEvents:'box-none'}}>
+            <View style={reduceMotion()?undefined:{opacity:pillOpacity,transform:[{translateY:pillLift},{scale:pillScale}]}}>
+              <If when={unread()>0} else={
+                <IconButton round elevated size="md" touch={p.compact()} icon="down" tone="default"
+                  label="回到底部" onPress={()=>{hapticImpact('light');scrollToBottom();}}/>
+              }>
+                <PillButton elevated touch={p.compact()} icon="down"
+                  label={'查看最新回复 ('+unread()+')'}
+                  onPress={()=>{hapticImpact('light');scrollToBottom();}}/>
+              </If>
+            </View>
+          </View>
+        </If>
+      </>
+    }>
+      <View class="flex-1 justify-end items-center pb-5" style={{paddingHorizontal:gutter(),paddingTop:topOffset()}}>
+        <If when={windowSize().height>520}><AgentWelcome size={windowSize().height>720?108:76}/></If>
+        <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground`} style={{textAlign:'center'}}>
+          {emptyTitle()}
+        </Text>
+      </View>
+      <View {...drop.refs}>
+        <RepoComposer repo={r} compact={p.compact} gutter={gutter} centered={()=>true} dragOver={drop.dragOver}
+          autoFocusRequest={autoFocusRequest}
+          onPreview={p.onPreview} autoFocusBlocked={p.autoFocusBlocked}
+          onAutoFocusHandled={handleAutoFocusHandled}/>
+      </View>
+      <View testID="repo-empty-spacer" class="flex-1"/>
+    </If>
+
+    <DiscussionModal detail={viewedDiscussion} compact={()=>p.compact() || !!r.mobile} onClose={()=>viewedDiscussion.set(null)}/>
+  </View>;
+}
