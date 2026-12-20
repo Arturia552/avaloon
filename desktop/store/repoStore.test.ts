@@ -7,8 +7,8 @@ import type {TerminalStreamEvent} from '../../shared/terminal';
 import {createPeerStore,createScopedPeerRequest} from './peerStore';
 import {messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
 import {
-  applyRepoSnapshotResponse,createRepoStore,getMessageAttachments,
-  type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse
+  applyRepoSnapshotResponse,canReviewCandidate,createRepoStore,getMessageAttachments,isControlAction,
+  type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement
 } from './repoStore';
 
 registerNativeEngines({FederationSnapshotStore,SnapshotEngine});
@@ -563,5 +563,125 @@ test('repoStore guards FederationSnapshotStore against out-of-order full snapsho
     expect(mobileStore.snapshotStore()!.cursor('local',root)).toMatchObject({seq:5,afterMessage:2,afterTimeline:20});
   }finally{
     aliveMobile.set(false);
+  }
+});
+
+test('canReviewCandidate and isControlAction validate candidate review preconditions and control actions',()=>{
+  const baseReq:Requirement={
+    id:'r1',rev:2,goal:'审查选择器测试',state:'artifact_ready',executionState:'artifact_ready',
+    plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:'cand-1',dir:'/repo/sel',
+    candidateReview:null
+  };
+  const baseReview:NonNullable<Requirement['candidateReview']>={
+    version:'rv-1',rev:2,base:'aaa',candidate:'cand-1',status:'succeeded',
+    error:null,summary:null,findings:[]
+  };
+
+  expect(canReviewCandidate(undefined)).toBe(false);
+  expect(canReviewCandidate(baseReq)).toBe(true);
+  expect(canReviewCandidate({...baseReq,executionState:undefined})).toBe(true);
+  expect(canReviewCandidate({...baseReq,candidateReview:{...baseReview,status:'failed',error:'审查失败'}})).toBe(true);
+  expect(canReviewCandidate({...baseReq,candidateReview:{...baseReview,submission:{sourceMessage:1,findingIds:['f1'],status:'submitted'}}})).toBe(true);
+  expect(canReviewCandidate({...baseReq,candidateReview:{...baseReview,submission:{sourceMessage:1,findingIds:['f1'],status:'failed'}}})).toBe(true);
+
+  expect(canReviewCandidate({...baseReq,readOnly:true})).toBe(false);
+  expect(canReviewCandidate({...baseReq,candidate:null})).toBe(false);
+  expect(canReviewCandidate({...baseReq,candidate:''})).toBe(false);
+  expect(canReviewCandidate({...baseReq,state:'running',executionState:'running'})).toBe(false);
+  expect(canReviewCandidate({...baseReq,executionState:'building'})).toBe(false);
+  expect(canReviewCandidate({...baseReq,plan:'{"tasks":[]}'})).toBe(false);
+  expect(canReviewCandidate({...baseReq,question:{prompt:'继续？',mode:'single',options:['是'],recommendation:null}})).toBe(false);
+  expect(canReviewCandidate({...baseReq,candidateReview:{...baseReview,submission:{sourceMessage:1,findingIds:['f1'],status:'pending'}}})).toBe(false);
+
+  expect(isControlAction('stop-review')).toBe(true);
+  expect(isControlAction('review')).toBe(false);
+});
+
+test('sendCoordinator review and stop-review forward expected payloads and respect read-only sessions',async()=>{
+  const root='/repo/review-controls';
+  const makeSnap=(seq:number,review:Requirement['candidateReview']):RepoSnapshot=>({
+    seq,stateHash:'h'+seq,
+    repo:{root,branch:'main',head:'aaa',changes:[]},
+    project:{root},spaces:[],tasks:[],messages:[],timeline:[],
+    requirements:[
+      {
+        id:'r-edit',rev:4,goal:'手动审查测试',state:'artifact_ready',executionState:'artifact_ready',
+        plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:'cand-42',dir:root,
+        candidateReview:review
+      },
+      {
+        id:'r-ro',rev:2,readOnly:true,goal:'只读会话测试',state:'artifact_ready',executionState:'artifact_ready',
+        plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:'cand-ro',dir:root,
+        candidateReview:{
+          version:'rv-ro',rev:2,base:'aaa',candidate:'cand-ro',status:'running',
+          error:null,summary:null,findings:[]
+        }
+      }
+    ]
+  });
+
+  let currentSnap=makeSnap(1,null);
+  const coordinatorBodies:Record<string,unknown>[]=[];
+  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
+    const body=rawBody as Record<string,unknown>;
+    if(route==='/projects' || route==='/projects/migrate')return [root] as T;
+    if(route==='/open')return currentSnap as T;
+    if(route==='/snapshot'){
+      return {seq:currentSnap.seq,unchanged:true,stateHash:currentSnap.stateHash} as T;
+    }
+    if(route==='/coordinator'){
+      coordinatorBodies.push(body);
+      if(body.action==='review'){
+        currentSnap=makeSnap(2,{
+          version:'rv-9',rev:4,base:'aaa',candidate:'cand-42',status:'running',
+          error:null,summary:null,findings:[]
+        });
+        return {...currentSnap,requirement:'r-edit'} as T;
+      }
+      if(body.action==='stop-review'){
+        currentSnap=makeSnap(3,null);
+        return {...currentSnap,requirement:'r-edit'} as T;
+      }
+    }
+    throw new Error('unexpected '+route);
+  };
+  const emptyKv={getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}};
+
+  const alive=signal(true);
+  let store!:ReturnType<typeof createRepoStore>;
+  effect(()=>{
+    if(alive())store=createRepoStore({request,storage:emptyKv});
+  });
+
+  try{
+    await waitForState(()=>!!store.snapshots()[root]);
+    await store.selectRequirement(root,'r-edit');
+
+    const reviewOk=await store.sendCoordinator('review','');
+    expect(reviewOk).toBe(true);
+    expect(coordinatorBodies.length).toBe(1);
+    expect(coordinatorBodies[0]).toMatchObject({
+      root,requirement:'r-edit',rev:4,expectedRev:4,candidate:'cand-42',action:'review'
+    });
+    expect('candidateVersion' in coordinatorBodies[0]).toBe(false);
+    expect(store.selectedRequirement()?.candidateReview?.version).toBe('rv-9');
+
+    const stopOk=await store.sendCoordinator('stop-review','');
+    expect(stopOk).toBe(true);
+    expect(coordinatorBodies.length).toBe(2);
+    expect(coordinatorBodies[1]).toMatchObject({
+      root,requirement:'r-edit',rev:4,candidateVersion:'rv-9',action:'stop-review'
+    });
+    expect('expectedRev' in coordinatorBodies[1]).toBe(false);
+    expect('candidate' in coordinatorBodies[1]).toBe(false);
+    expect(store.selectedRequirement()?.candidateReview).toBe(null);
+
+    await store.selectRequirement(root,'r-ro');
+    expect(store.sessionReadOnly()).toBe(true);
+    expect(await store.sendCoordinator('review','')).toBe(false);
+    expect(await store.sendCoordinator('stop-review','')).toBe(false);
+    expect(coordinatorBodies.length).toBe(2);
+  }finally{
+    alive.set(false);
   }
 });

@@ -1515,7 +1515,7 @@ export function createRepoStore(options:{
     return coordinatorAction('plan-discussion','',{discussionMessage});
   }
   const readOnlyBlockedActions=new Set([
-    'verify','continue-verification','new-task-session','retry','start','resume','pause','stop','stop-task','confirm-discussion','plan-discussion'
+    'verify','continue-verification','new-task-session','retry','start','resume','pause','stop','stop-task','review','stop-review','confirm-discussion','plan-discussion'
   ]);
   function coordinatorAction(actionName:string,text:string,{task,attachments,candidate,discussionMessage}:{
     task?:string;attachments?:string[];candidate?:string;discussionMessage?:number
@@ -1546,7 +1546,7 @@ export function createRepoStore(options:{
         void refresh(current.root);
         return;
       }
-      const useExpectedRev=!!rid && snapReq?.rev!==undefined && !['stop','stop-analysis','stop-task','pause'].includes(actionName);
+      const useExpectedRev=!!rid && snapReq?.rev!==undefined && !['stop','stop-analysis','stop-task','stop-review','pause'].includes(actionName);
       const newDiscussion=isDiscuss && !rid;
       const readOnlyMode=isDiscuss && sessionReadOnly();
       const wireAttachments=attachments?.length
@@ -1564,12 +1564,12 @@ export function createRepoStore(options:{
         requirement:rid||undefined,
         rev:selected?.rev,
         ...(useExpectedRev?{expectedRev:snapReq!.rev}:{}),
-        ...(['merge','apply','simplify','test-and-merge','skip-test-and-merge'].includes(actionName) && selected?.candidateReview
+        ...(['merge','apply','simplify','test-and-merge','skip-test-and-merge','stop-review'].includes(actionName) && selected?.candidateReview
           ?{candidateVersion:selected.candidateReview.version}:{}),
         ...(actionName==='stop-analysis'?{analysis:selected?.analysis}:{}),
         ...(actionName==='skip-test-and-merge'?{candidate}:{}),
         ...(actionName==='test-and-merge'?{candidate:selected?.question?.mergeCandidate,command:text}:{}),
-        ...(actionName==='simplify'?{candidate:selected?.candidate}:{}),
+        ...(['simplify','review'].includes(actionName)?{candidate:selected?.candidate}:{}),
         ...(['merge','apply'].includes(actionName) && (selected?.candidate || selected?.question?.mergeCandidate)?{candidate:selected?.candidate || selected?.question?.mergeCandidate}:{}),
         ...(['stop-task','retry','new-task-session'].includes(actionName)?{attempt:snap?.tasks.find(row=>row.id===task)?.current_attempt}:{}),
         ...(wireAgents?{agents:wireAgents}:{}),

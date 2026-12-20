@@ -302,6 +302,16 @@ export function canSimplifyCandidate(req:Requirement|undefined){
   return !req?.readOnly && !!req?.candidate && req.state==='artifact_ready' && !req.question;
 }
 
+export function canReviewCandidate(req:Requirement|undefined){
+  return !req?.readOnly
+    && !!req?.candidate
+    && req.state==='artifact_ready'
+    && (req.executionState??req.state)==='artifact_ready'
+    && !req.plan
+    && !req.question
+    && req.candidateReview?.submission?.status!=='pending';
+}
+
 export function candidateReviewLabel(review:NonNullable<Requirement['candidateReview']>){
   if(review.status==='running')return '候选审查中';
   if(review.status==='failed')return '候选审查失败';
@@ -373,7 +383,7 @@ export function shouldAutoOpenInspector(snap:RepoSnapshot|null|undefined,rid:str
 }
 
 export const CONTROL_ACTIONS=[
-  'stop','pause','stop-task','stop-analysis','set-skip-verification','set-reviewer-enabled','set-reviewer-config'
+  'stop','pause','stop-task','stop-analysis','stop-review','set-skip-verification','set-reviewer-enabled','set-reviewer-config'
 ] as const;
 
 export const isControlAction=(action:string)=>(CONTROL_ACTIONS as readonly string[]).includes(action);

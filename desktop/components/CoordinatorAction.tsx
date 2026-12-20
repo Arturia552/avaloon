@@ -1,11 +1,12 @@
 import {computed,View} from 'nsh';
 import {Action,IconButton,hapticImpact,layoutSpace,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
-import {canResumeCandidate,canSimplifyCandidate,isControlAction,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
+import {canResumeCandidate,canReviewCandidate,canSimplifyCandidate,isControlAction,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
 
 const waits={
   resume:'正在继续执行',pause:'正在暂停',stop:'正在停止',start:'正在启动开发',
   'stop-task':'正在停止任务',retry:'正在重试任务','new-task-session':'正在新建工作区',verify:'正在验证候选',
-  simplify:'正在简化候选',merge:'正在合并到分支',apply:'正在应用到工作区',rebase:'正在重建候选',resolve:'正在重试解决冲突'
+  simplify:'正在简化候选',review:'正在启动审查','stop-review':'正在停止审查',
+  merge:'正在合并到分支',apply:'正在应用到工作区',rebase:'正在重建候选',resolve:'正在重试解决冲突'
 };
 
 export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;task?:string;label:string;hint?:string;variant?:ActionVariant;size?:ControlSize;icon?:SymbolName;leadingIcon?:SymbolName;iconOnly?:boolean;disabled?:boolean;running?:boolean;centered?:boolean;touch?:boolean;compact?:boolean;fullWidth?:boolean}){
@@ -15,7 +16,7 @@ export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;ta
   const isDisabled=()=>(control()?p.repo.readOnly():p.repo.busy()) || stopping() || p.disabled;
   const isBusy=()=>p.running || stopping() || p.repo.actionBusy(p.action,p.repo.activeRepo(),p.repo.requirement(),p.task);
   const run=()=>{
-    if(p.action==='stop' || p.action==='stop-task')hapticImpact('medium');
+    if(p.action==='stop' || p.action==='stop-task' || p.action==='stop-review')hapticImpact('medium');
     else if(p.action==='merge' || p.action==='apply' || p.action==='start')hapticImpact('light');
     void p.repo.sendCoordinator(p.action,'',p.task);
   };
@@ -83,7 +84,7 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
   </If>;
 }
 
-type CandidateAction='resume'|'verify'|'merge'|'apply'|'simplify';
+type CandidateAction='resume'|'verify'|'merge'|'apply'|'simplify'|'review';
 type CandidateButton={action:CandidateAction;label:string;disabled:boolean};
 type CandidateLayout={lead:CandidateAction|null;leadItem:CandidateButton|null;secondary:CandidateButton[];items:CandidateButton[]};
 
@@ -150,6 +151,10 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
       {action:'apply',label:'应用到工作区',disabled:!p.delivery},
       {action:'simplify',label:'简化改动',disabled:!canSimplify}
     ];
+    if(!current.candidateReview){
+      const canReview=canReviewCandidate(current);
+      items.push({action:'review',label:'AI 审查',disabled:!canReview});
+    }
     const lead:CandidateAction|null=p.delivery??(canSimplify?'simplify':null);
     const rank=(item:CandidateButton)=>item.action===lead?0:item.disabled?2:1;
     items.sort((a,b)=>rank(a)-rank(b));

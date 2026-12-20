@@ -149,7 +149,7 @@ export function CandidateCard(p:CandidateCardProps){
     const rev=review();
     if(rev?.status==='running'){
       const dur=reviewStartedAt()>0?formatDuration(Math.max(0,p.now()-reviewStartedAt()),true):'';
-      return {tone:'primary',pulse:true,text:candidateReviewLabel(rev)+(dur?' · '+dur:'')};
+      return {tone:'primary',pulse:true,text:candidateReviewLabel(rev)+(dur?' · '+dur:''),inspectorLabel:'在检查器查看'};
     }
     if(rev?.status==='succeeded' && rev.findings.length>0 && !rev.submission){
       return {tone:'muted',text:`AI 审查给出 ${rev.findings.length} 项建议`,inspectorLabel:'在检查器查看'};
@@ -158,7 +158,7 @@ export function CandidateCard(p:CandidateCardProps){
       return {tone:'muted',text:rev.error?.trim() || '候选审查失败',inspectorLabel:'在检查器查看'};
     }
     if(rev?.status==='succeeded' && rev.findings.length===0 && !rev.submission){
-      return {tone:'success',text:candidateReviewLabel(rev)};
+      return {tone:'success',text:candidateReviewLabel(rev),inspectorLabel:'在检查器查看'};
     }
     return null;
   });
