@@ -97,6 +97,8 @@ const VERIFICATION_TEXT_FIELDS: &[&str] = &["reason", "text", "error", "log"];
 
 /// Default per-message character budget for coordinator history messages.
 pub(crate) const HISTORY_MESSAGE_MAX_CHARS: usize = 2_000;
+/// Higher character budget for the latest non-user reply before the current message.
+pub(crate) const LATEST_LEAD_MESSAGE_MAX_CHARS: usize = 4_000;
 /// Default total character budget across retained coordinator history messages.
 pub(crate) const HISTORY_MESSAGES_TOTAL_CHARS: usize = 8_000;
 /// Default character budget for the current verification failure log.
@@ -400,21 +402,39 @@ fn cap_field(value: &mut Value, key: &str, limit: usize) -> usize {
     used
 }
 
+fn is_non_user_message(message: &Value) -> bool {
+    message["role"].as_str().is_some_and(|role| role != "user")
+}
+
 /// Applies per-message and total character budgets to history messages while keeping `current_id` intact.
 pub(crate) fn truncate_history_messages(
     messages: &mut Vec<Value>,
     current_id: Option<i64>,
     per_message_budget: usize,
+    latest_lead_budget: usize,
     total_budget: usize,
 ) {
     let current = current_id.and_then(|id| messages.iter().rposition(|m| m["id"] == id));
-    budget_history(messages, current, per_message_budget, total_budget);
+    let before_current = current.unwrap_or(messages.len());
+    let latest_lead = messages[..before_current]
+        .iter()
+        .rposition(is_non_user_message);
+    budget_history(
+        messages,
+        current,
+        latest_lead,
+        per_message_budget,
+        latest_lead_budget,
+        total_budget,
+    );
 }
 
 fn budget_history(
     messages: &mut Vec<Value>,
     current: Option<usize>,
+    latest_lead: Option<usize>,
     per_message_budget: usize,
+    latest_lead_budget: usize,
     total_budget: usize,
 ) {
     let mut remaining = total_budget;
@@ -423,6 +443,12 @@ fn budget_history(
 
     for idx in (0..messages.len()).rev() {
         let is_current = current == Some(idx);
+        let is_latest_lead = !is_current && latest_lead == Some(idx);
+        let item_budget = if is_latest_lead {
+            latest_lead_budget.max(per_message_budget)
+        } else {
+            per_message_budget
+        };
         let Some(content) = messages[idx].get("content").and_then(Value::as_str) else {
             continue;
         };
@@ -433,7 +459,7 @@ fn budget_history(
         if messages[idx]["attachments"]
             .as_array()
             .is_none_or(Vec::is_empty)
-            && content.chars().nth(per_message_budget).is_none()
+            && content.chars().nth(item_budget).is_none()
             && !seen.insert((
                 messages[idx]["role"].clone(),
                 messages[idx]["targetTaskId"].clone(),
@@ -447,12 +473,16 @@ fn budget_history(
         if is_current {
             continue;
         }
-        let cap = per_message_budget.min(remaining);
+        let cap = item_budget.min(remaining);
         if cap == 0 {
             keep[idx] = false;
             continue;
         }
-        let (trimmed, count) = truncate_chars_counted(content, cap);
+        let (trimmed, count) = if is_latest_lead {
+            truncate_head_tail_counted(content, cap)
+        } else {
+            truncate_chars_counted(content, cap)
+        };
         remaining = remaining.saturating_sub(count);
         if let Cow::Owned(trimmed) = trimmed {
             messages[idx]["content"] = Value::String(trimmed);
@@ -1395,5 +1425,134 @@ mod tests {
         assert!(!split.user.contains("<host_constraints>"));
         let payload: Value = serde_json::from_str(split.user.lines().last().unwrap()).unwrap();
         assert_eq!(payload["handoff"], tags);
+    }
+
+    fn labeled_text(head: &str, fill: char, tail: &str, total_chars: usize) -> String {
+        let used = head.chars().count() + tail.chars().count();
+        let pad = total_chars.saturating_sub(used);
+        let mut out = String::with_capacity(head.len() + tail.len() + pad * fill.len_utf8());
+        out.push_str(head);
+        for _ in 0..pad {
+            out.push(fill);
+        }
+        out.push_str(tail);
+        out
+    }
+
+    #[test]
+    fn latest_lead_between_2000_and_4000_chars_is_preserved_while_older_is_capped() {
+        let older = labeled_text("OLD_HEAD:", 'x', ":OLD_TAIL", 3_000);
+        let latest = labeled_text("LATEST_HEAD:", 'y', ":LATEST_RECOMMENDATION", 3_200);
+        let mut messages = vec![
+            json!({"id": 1, "role": "lead", "content": older}),
+            json!({"id": 2, "role": "user", "content": "追问"}),
+            json!({"id": 3, "role": "lead", "content": latest}),
+            json!({"id": 4, "role": "user", "content": "按推荐继续"}),
+        ];
+
+        truncate_history_messages(
+            &mut messages,
+            Some(4),
+            HISTORY_MESSAGE_MAX_CHARS,
+            LATEST_LEAD_MESSAGE_MAX_CHARS,
+            HISTORY_MESSAGES_TOTAL_CHARS,
+        );
+
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2]["content"].as_str(), Some(latest.as_str()));
+        let older_out = messages[0]["content"].as_str().unwrap();
+        assert_eq!(older_out.chars().count(), HISTORY_MESSAGE_MAX_CHARS);
+        assert!(older_out.starts_with("OLD_HEAD:"));
+        assert!(older_out.ends_with(TRUNCATED_SUFFIX));
+        assert!(!older_out.contains(":OLD_TAIL"));
+        assert_eq!(messages[3]["content"], "按推荐继续");
+    }
+
+    #[test]
+    fn latest_lead_over_4000_chars_keeps_head_and_tail_within_budget() {
+        let older = labeled_text("OLD_HEAD:", 'x', ":OLD_TAIL", 3_000);
+        let latest = labeled_text("LATEST_HEAD:", 'y', ":FINAL_RECOMMENDATION", 5_200);
+        let mut messages = vec![
+            json!({"id": 1, "role": "lead", "content": older}),
+            json!({"id": 2, "role": "lead", "content": latest}),
+            json!({"id": 3, "role": "user", "content": "确认"}),
+        ];
+
+        truncate_history_messages(
+            &mut messages,
+            Some(3),
+            HISTORY_MESSAGE_MAX_CHARS,
+            LATEST_LEAD_MESSAGE_MAX_CHARS,
+            HISTORY_MESSAGES_TOTAL_CHARS,
+        );
+
+        assert_eq!(messages.len(), 3);
+        let latest_out = messages[1]["content"].as_str().unwrap();
+        assert_eq!(latest_out.chars().count(), LATEST_LEAD_MESSAGE_MAX_CHARS);
+        assert!(latest_out.starts_with("LATEST_HEAD:"));
+        assert!(latest_out.contains(HEAD_TAIL_MARKER));
+        assert!(latest_out.ends_with(":FINAL_RECOMMENDATION"));
+        let older_out = messages[0]["content"].as_str().unwrap();
+        assert_eq!(older_out.chars().count(), HISTORY_MESSAGE_MAX_CHARS);
+        assert!(older_out.ends_with(TRUNCATED_SUFFIX));
+        assert!(!older_out.contains(":OLD_TAIL"));
+
+        let mut tight = vec![
+            json!({"id": 1, "role": "lead", "content": latest}),
+            json!({"id": 2, "role": "user", "content": "u".repeat(1_000)}),
+            json!({"id": 3, "role": "user", "content": "ok"}),
+        ];
+        truncate_history_messages(
+            &mut tight,
+            Some(3),
+            HISTORY_MESSAGE_MAX_CHARS,
+            LATEST_LEAD_MESSAGE_MAX_CHARS,
+            2_600,
+        );
+        let tight_lead = tight[0]["content"].as_str().unwrap();
+        assert_eq!(tight_lead.chars().count(), 1_600);
+        assert!(tight_lead.starts_with("LATEST_HEAD:"));
+        assert!(tight_lead.contains(HEAD_TAIL_MARKER));
+        assert!(tight_lead.ends_with(":FINAL_RECOMMENDATION"));
+    }
+
+    #[test]
+    fn history_dedup_uses_each_message_effective_budget() {
+        let sql_prefix = "p".repeat(HISTORY_MESSAGE_MAX_CHARS + 1);
+        let mut messages = vec![
+            json!({"id": 1, "role": "lead", "content": sql_prefix}),
+            json!({"id": 2, "role": "lead", "content": sql_prefix}),
+            json!({"id": 3, "role": "user", "content": "继续"}),
+        ];
+        truncate_history_messages(
+            &mut messages,
+            Some(3),
+            HISTORY_MESSAGE_MAX_CHARS,
+            LATEST_LEAD_MESSAGE_MAX_CHARS,
+            HISTORY_MESSAGES_TOTAL_CHARS,
+        );
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[1]["content"].as_str().unwrap().chars().count(),
+            HISTORY_MESSAGE_MAX_CHARS + 1
+        );
+        let older_out = messages[0]["content"].as_str().unwrap();
+        assert_eq!(older_out.chars().count(), HISTORY_MESSAGE_MAX_CHARS);
+        assert!(older_out.ends_with(TRUNCATED_SUFFIX));
+
+        let mut short_dup = vec![
+            json!({"id": 1, "role": "lead", "content": "短回复"}),
+            json!({"id": 2, "role": "lead", "content": "短回复"}),
+            json!({"id": 3, "role": "user", "content": "继续"}),
+        ];
+        truncate_history_messages(
+            &mut short_dup,
+            Some(3),
+            HISTORY_MESSAGE_MAX_CHARS,
+            LATEST_LEAD_MESSAGE_MAX_CHARS,
+            HISTORY_MESSAGES_TOTAL_CHARS,
+        );
+        assert_eq!(short_dup.len(), 2);
+        assert_eq!(short_dup[0]["id"], 2);
     }
 }

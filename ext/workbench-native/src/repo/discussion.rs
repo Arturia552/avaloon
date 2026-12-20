@@ -325,20 +325,42 @@ pub(super) fn build_coordinator_context(
         8
     };
     let history_sql_cap = (crate::prompts::HISTORY_MESSAGE_MAX_CHARS + 1) as i64;
+    let latest_lead_id: Option<i64> = if message_limit > 1 {
+        db.query_row(
+            "SELECT id FROM messages
+             WHERE requirement=? AND id<? AND role='lead'
+               AND (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
+             ORDER BY id DESC LIMIT 1",
+            params![s, source, source],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
     let mut messages = rows(
         db,
         "SELECT id,role,content,attachments AS 'attachments:json',target_task_id AS targetTaskId
-         FROM (SELECT id,role,CASE WHEN id=? THEN content ELSE substr(content,1,?) END AS content,attachments,target_task_id
+         FROM (SELECT id,role,CASE WHEN id=? OR id=? THEN content ELSE substr(content,1,?) END AS content,attachments,target_task_id
                FROM messages WHERE requirement=? AND id<=? AND
                     (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
                ORDER BY id DESC LIMIT ?)
          ORDER BY id",
-        params![source, history_sql_cap, s, source, source, message_limit],
+        params![
+            source,
+            latest_lead_id,
+            history_sql_cap,
+            s,
+            source,
+            source,
+            message_limit
+        ],
     )?;
     crate::prompts::truncate_history_messages(
         &mut messages,
         Some(source),
         crate::prompts::HISTORY_MESSAGE_MAX_CHARS,
+        crate::prompts::LATEST_LEAD_MESSAGE_MAX_CHARS,
         crate::prompts::HISTORY_MESSAGES_TOTAL_CHARS,
     );
     let raw_verification = rows(

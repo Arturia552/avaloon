@@ -17,6 +17,7 @@ use crate::{
     process::{AgentSession, Cancellation, CodexPolicy, Invocation},
     prompts::{
         CoordinatorPrompt, HISTORY_MESSAGE_MAX_CHARS, HISTORY_MESSAGES_TOTAL_CHARS,
+        LATEST_LEAD_MESSAGE_MAX_CHARS,
         context::{ContextSnapshot, ContextWindow},
         coordinator_model_context, truncate_chars_counted, truncate_history_messages,
     },
@@ -34,6 +35,7 @@ use std::{path::Path, sync::Arc, time::Instant};
 const NATIVE_HISTORY_LIMIT: usize = 32;
 const NATIVE_COMPACT_MESSAGE_MAX_CHARS: usize = HISTORY_MESSAGE_MAX_CHARS / 2;
 const NATIVE_COMPACT_HISTORY_TOTAL_CHARS: usize = HISTORY_MESSAGES_TOTAL_CHARS / 4;
+const NATIVE_COMPACT_LATEST_LEAD_MAX_CHARS: usize = NATIVE_COMPACT_HISTORY_TOTAL_CHARS * 3 / 4;
 const NATIVE_TITLE_MAX_CHARS: usize = 80;
 
 struct Analysis {
@@ -148,13 +150,18 @@ fn build_native_fallback_prompt(
     current_prompt: String,
     compact: bool,
 ) -> (String, bool) {
-    let (per_message, total_budget) = if compact {
+    let (per_message, latest_lead, total_budget) = if compact {
         (
             NATIVE_COMPACT_MESSAGE_MAX_CHARS,
+            NATIVE_COMPACT_LATEST_LEAD_MAX_CHARS,
             NATIVE_COMPACT_HISTORY_TOTAL_CHARS,
         )
     } else {
-        (HISTORY_MESSAGE_MAX_CHARS, HISTORY_MESSAGES_TOTAL_CHARS)
+        (
+            HISTORY_MESSAGE_MAX_CHARS,
+            LATEST_LEAD_MESSAGE_MAX_CHARS,
+            HISTORY_MESSAGES_TOTAL_CHARS,
+        )
     };
     for message in &mut history {
         if message["content"].as_str().unwrap_or("").trim().is_empty() {
@@ -169,7 +176,7 @@ fn build_native_fallback_prompt(
             }
         }
     }
-    truncate_history_messages(&mut history, None, per_message, total_budget);
+    truncate_history_messages(&mut history, None, per_message, latest_lead, total_budget);
     match format_native_history(&history) {
         Some(prefix) if current_prompt.is_empty() => (prefix, true),
         Some(prefix) => (format!("{prefix}\n\n{current_prompt}"), true),
@@ -436,14 +443,29 @@ impl Analysis {
                 params![s, source],
             )?;
             let history = if session.thread.is_none() {
+                let latest_lead_id: Option<i64> = db
+                    .query_row(
+                        "SELECT id FROM messages
+                         WHERE requirement=? AND id<? AND role!='user'
+                         ORDER BY id DESC LIMIT 1",
+                        params![s, source],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
                 rows(
                     db,
                     "SELECT id,role,content,attachments AS 'attachments:json'
-                     FROM (SELECT id,role,substr(content,1,?) AS content,attachments
+                     FROM (SELECT id,role,CASE WHEN id=? THEN content ELSE substr(content,1,?) END AS content,attachments
                            FROM messages WHERE requirement=? AND id<?
                            ORDER BY id DESC LIMIT ?)
                      ORDER BY id ASC",
-                    params![sql_cap, s, source, NATIVE_HISTORY_LIMIT as i64],
+                    params![
+                        latest_lead_id,
+                        sql_cap,
+                        s,
+                        source,
+                        NATIVE_HISTORY_LIMIT as i64
+                    ],
                 )?
             } else {
                 Vec::new()
@@ -1072,5 +1094,152 @@ impl Analysis {
             cleanup(&self.st, removed);
             crate::gateway::repo_notice(root, s, "仓库分析失败", None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labeled(head: &str, fill: char, tail: &str, total_chars: usize) -> String {
+        let used = head.chars().count() + tail.chars().count();
+        let pad = total_chars.saturating_sub(used);
+        let mut out = String::with_capacity(head.len() + tail.len() + pad * fill.len_utf8());
+        out.push_str(head);
+        for _ in 0..pad {
+            out.push(fill);
+        }
+        out.push_str(tail);
+        out
+    }
+
+    #[test]
+    fn native_fallback_prompt_protects_latest_assistant_reply_in_normal_and_compact_modes() {
+        let older = labeled("OLD_HEAD:", 'a', ":OLD_TAIL", 3_000);
+        let mid_latest = labeled("MID_HEAD:", 'b', ":MID_REC", 3_200);
+        let (prompt_mid, has_history) = build_native_fallback_prompt(
+            vec![
+                json!({"id": 1, "role": "assistant", "content": older}),
+                json!({"id": 2, "role": "assistant", "content": mid_latest}),
+            ],
+            "按推荐来".into(),
+            false,
+        );
+        assert!(has_history);
+        assert!(prompt_mid.contains(&mid_latest));
+        assert!(prompt_mid.contains("OLD_HEAD:"));
+        assert!(prompt_mid.contains("...[已截断]"));
+        assert!(!prompt_mid.contains(":OLD_TAIL"));
+
+        let long_latest = labeled("LONG_HEAD:", 'c', ":FINAL_REC", 5_200);
+        let (prompt_long, has_history) = build_native_fallback_prompt(
+            vec![
+                json!({"id": 1, "role": "lead", "content": older}),
+                json!({"id": 2, "role": "lead", "content": long_latest}),
+            ],
+            "继续".into(),
+            false,
+        );
+        assert!(has_history);
+        assert!(prompt_long.contains("LONG_HEAD:"));
+        assert!(prompt_long.contains("\n...[已截断]...\n"));
+        assert!(prompt_long.contains(":FINAL_REC"));
+        assert!(!prompt_long.contains(":OLD_TAIL"));
+
+        let (prompt_compact, has_history) = build_native_fallback_prompt(
+            vec![
+                json!({"id": 1, "role": "lead", "content": older}),
+                json!({"id": 2, "role": "lead", "content": long_latest}),
+            ],
+            "继续".into(),
+            true,
+        );
+        assert!(has_history);
+        assert!(prompt_compact.contains("LONG_HEAD:"));
+        assert!(prompt_compact.contains("\n...[已截断]...\n"));
+        assert!(prompt_compact.contains(":FINAL_REC"));
+        assert!(!prompt_compact.contains(":OLD_TAIL"));
+        let history_part = prompt_compact.strip_suffix("\n\n继续").unwrap();
+        let body = history_part.strip_prefix("近期对话历史：\n").unwrap();
+        assert_eq!(
+            body.chars().count(),
+            "助手：".chars().count() * 2 + 1 + NATIVE_COMPACT_HISTORY_TOTAL_CHARS
+        );
+    }
+
+    #[test]
+    fn prepare_native_direct_exempts_latest_non_user_from_sql_truncation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let st = State::open(tmp.path())?;
+        let older = labeled("OLD_NATIVE:", 'a', ":OLD_NATIVE_TAIL", 5_200);
+        let latest = labeled("LATEST_NATIVE:", 'b', ":LATEST_NATIVE_REC", 5_200);
+        let source = st.write("root", |db| {
+            db.execute("INSERT INTO projects VALUES('root')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,read_only,analyzing,analysis)
+                 VALUES('native','root','','main','base',1,1,'tok')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('native','lead',?)",
+                [&older],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('native','user','追问')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('native','assistant',?)",
+                [&latest],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('native','user','按推荐来')",
+                [],
+            )?;
+            Ok(db.last_insert_rowid())
+        })?;
+
+        let make_analysis = || Analysis {
+            st: Arc::clone(&st),
+            session: "native".into(),
+            root: "root".into(),
+            token: "tok".into(),
+            source,
+            kind: Arc::new(AnalysisKind::Normal),
+            cancel: Cancellation::default(),
+            provider_session: Session::default(),
+            repair_conflicts: None,
+        };
+
+        let normal = make_analysis().prepare_native_direct(None)?;
+        let PreparedMode::NativeDirect {
+            prompt: normal_prompt,
+            sync_mode: normal_mode,
+        } = normal.mode
+        else {
+            anyhow::bail!("expected native direct mode");
+        };
+        assert_eq!(normal_mode, "fallback");
+        assert!(normal_prompt.contains("LATEST_NATIVE:"));
+        assert!(normal_prompt.contains("\n...[已截断]...\n"));
+        assert!(normal_prompt.contains(":LATEST_NATIVE_REC"));
+        assert!(normal_prompt.contains("OLD_NATIVE:"));
+        assert!(!normal_prompt.contains(":OLD_NATIVE_TAIL"));
+
+        let compact = make_analysis().prepare_native_direct(Some(provider::Recovery::Compact))?;
+        let PreparedMode::NativeDirect {
+            prompt: compact_prompt,
+            sync_mode: compact_mode,
+        } = compact.mode
+        else {
+            anyhow::bail!("expected native direct mode");
+        };
+        assert_eq!(compact_mode, "fallback");
+        assert!(compact_prompt.contains("LATEST_NATIVE:"));
+        assert!(compact_prompt.contains("\n...[已截断]...\n"));
+        assert!(compact_prompt.contains(":LATEST_NATIVE_REC"));
+        assert!(!compact_prompt.contains(":OLD_NATIVE_TAIL"));
+        assert!(compact_prompt.chars().count() < normal_prompt.chars().count());
+        Ok(())
     }
 }

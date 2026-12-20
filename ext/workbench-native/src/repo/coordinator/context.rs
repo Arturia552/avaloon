@@ -1,8 +1,9 @@
 use super::{
     COORDINATOR_VERIFICATION_ITEM_MAX_CHARS, CoordinatorMode, CoordinatorPrompt,
-    HISTORY_MESSAGE_MAX_CHARS, PLAN_TASKS_TOTAL_CHARS, VERIFICATION_LOG_MAX_CHARS,
-    budget_discussion, budget_history, budget_plan, budget_question, budget_task, budget_tasks,
-    cap_field, truncate_head_tail_counted, truncate_verification_log, truncate_verification_logs,
+    HISTORY_MESSAGE_MAX_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS, PLAN_TASKS_TOTAL_CHARS,
+    VERIFICATION_LOG_MAX_CHARS, budget_discussion, budget_history, budget_plan, budget_question,
+    budget_task, budget_tasks, cap_field, is_non_user_message, truncate_head_tail_counted,
+    truncate_verification_log, truncate_verification_logs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -195,15 +196,37 @@ fn project_history(model: &mut Value, next: &mut ContextSnapshot, budget: &Budge
         // Messages are immutable. Temporary attachment paths can change on every invocation.
         let content_len = |m: &Value| m["content"].as_str().map_or(0, |s| s.chars().count());
         let per_item = HISTORY_MESSAGE_MAX_CHARS.min(budget.history / 2);
+        let latest_lead_budget = LATEST_LEAD_MESSAGE_MAX_CHARS
+            .min(budget.history * 3 / 4)
+            .max(per_item);
+        let latest_lead_id = messages
+            .iter()
+            .rev()
+            .find(|m| is_non_user_message(m))
+            .and_then(|m| m["id"].as_i64());
         messages.retain(|m| {
+            let cap = if latest_lead_id.is_some_and(|id| m["id"].as_i64() == Some(id)) {
+                latest_lead_budget
+            } else {
+                per_item
+            };
             m["id"]
                 .as_i64()
                 .and_then(|id| next.messages.get(&id))
-                .is_none_or(|sent| *sent < content_len(m).min(per_item))
+                .is_none_or(|sent| *sent < content_len(m).min(cap))
         });
+        let latest_lead = latest_lead_id
+            .and_then(|id| messages.iter().rposition(|m| m["id"].as_i64() == Some(id)));
         let index = messages.len();
         messages.push(current);
-        budget_history(messages, Some(index), per_item, budget.history);
+        budget_history(
+            messages,
+            Some(index),
+            latest_lead,
+            per_item,
+            latest_lead_budget,
+            budget.history,
+        );
         let current = messages.pop().expect("the current message is retained");
         retain_latest(messages, budget.history);
         messages.push(current);
@@ -468,5 +491,144 @@ mod tests {
                 "tasks":[{"id":"a","definition":{"delivery":""}}]
             })
         );
+    }
+
+    fn labeled(head: &str, fill: char, tail: &str, total_chars: usize) -> String {
+        let used = head.chars().count() + tail.chars().count();
+        let pad = total_chars.saturating_sub(used);
+        let mut out = String::with_capacity(head.len() + tail.len() + pad * fill.len_utf8());
+        out.push_str(head);
+        for _ in 0..pad {
+            out.push(fill);
+        }
+        out.push_str(tail);
+        out
+    }
+
+    #[test]
+    fn incremental_history_preserves_latest_lead_without_resending_or_promoting_older_lead() {
+        let older_lead = labeled("OLD_LEAD:", 'a', ":OLD_END", 3_200);
+        let mid_lead = labeled("MID_LEAD:", 'b', ":MID_RECOMMENDATION", 3_200);
+        let mut context = json!({
+            "session": {"id": "s", "rev": 1},
+            "previousDiscussion": null,
+            "messages": [
+                {"id": 1, "role": "lead", "content": older_lead},
+                {"id": 2, "role": "user", "content": "追问"},
+                {"id": 3, "role": "lead", "content": mid_lead},
+                {"id": 4, "role": "user", "content": "按推荐继续"}
+            ],
+            "verification": [],
+            "tasks": [],
+            "targetTask": null
+        });
+        let large_window = ContextWindow {
+            size: 64_000,
+            used: 0,
+        };
+        let full = coordinator_model_context(&input(&context), None, large_window);
+        let full_msgs = full.payload["messages"].as_array().unwrap();
+        assert_eq!(full_msgs.len(), 4);
+        assert_eq!(full_msgs[2]["content"].as_str(), Some(mid_lead.as_str()));
+        let older_sent = full_msgs[0]["content"].as_str().unwrap();
+        assert_eq!(older_sent.chars().count(), HISTORY_MESSAGE_MAX_CHARS);
+        assert!(older_sent.ends_with("...[已截断]"));
+        assert!(!older_sent.contains(":OLD_END"));
+
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 5, "role": "user", "content": "补充一句"}));
+        let delta = coordinator_model_context(
+            &input(&context),
+            Some(full.snapshot),
+            ContextWindow {
+                size: 64_000,
+                used: 2_000,
+            },
+        );
+        assert_eq!(
+            delta.payload["messages"],
+            json!([{"id": 5, "role": "user", "content": "补充一句"}])
+        );
+
+        // Over-4000-char latest lead under default window keeps head+tail and is not re-sent.
+        let long_lead = labeled("LONG_HEAD:", 'c', ":LONG_RECOMMENDATION", 5_200);
+        let mut long_ctx = json!({
+            "session": {"id": "s2", "rev": 1},
+            "previousDiscussion": null,
+            "messages": [
+                {"id": 10, "role": "lead", "content": long_lead},
+                {"id": 11, "role": "user", "content": "继续"}
+            ],
+            "verification": [],
+            "tasks": [],
+            "targetTask": null
+        });
+        let long_full =
+            coordinator_model_context(&input(&long_ctx), None, ContextWindow::default());
+        let long_sent = long_full.payload["messages"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert_eq!(long_sent.chars().count(), 3_000);
+        assert!(long_sent.starts_with("LONG_HEAD:"));
+        assert!(long_sent.contains("\n...[已截断]...\n"));
+        assert!(long_sent.ends_with(":LONG_RECOMMENDATION"));
+        long_ctx["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 12, "role": "user", "content": "再问一句"}));
+        let long_delta = coordinator_model_context(
+            &input(&long_ctx),
+            Some(long_full.snapshot),
+            ContextWindow::default(),
+        );
+        assert_eq!(
+            long_delta.payload["messages"],
+            json!([{"id": 12, "role": "user", "content": "再问一句"}])
+        );
+
+        // Filtering out an already-sent latest lead must not promote an older lead.
+        let short_latest = labeled("LATEST_SHORT:", 'd', ":SHORT_END", 1_700);
+        let mut promote_ctx = json!({
+            "session": {"id": "s3", "rev": 1},
+            "previousDiscussion": null,
+            "messages": [
+                {"id": 20, "role": "lead", "content": older_lead},
+                {"id": 21, "role": "lead", "content": short_latest},
+                {"id": 22, "role": "user", "content": "确认"}
+            ],
+            "verification": [],
+            "tasks": [],
+            "targetTask": null
+        });
+        let tight_full = coordinator_model_context(
+            &input(&promote_ctx),
+            None,
+            ContextWindow {
+                size: 20_000,
+                used: 0,
+            },
+        );
+        assert_eq!(tight_full.payload["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(tight_full.payload["messages"][0]["id"], 21);
+
+        promote_ctx["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 23, "role": "user", "content": "继续"}));
+        let expanded_delta = coordinator_model_context(
+            &input(&promote_ctx),
+            Some(tight_full.snapshot),
+            large_window,
+        );
+        let expanded_msgs = expanded_delta.payload["messages"].as_array().unwrap();
+        assert_eq!(expanded_msgs.len(), 2);
+        assert_eq!(expanded_msgs[0]["id"], 20);
+        let promoted_check = expanded_msgs[0]["content"].as_str().unwrap();
+        assert_eq!(promoted_check.chars().count(), HISTORY_MESSAGE_MAX_CHARS);
+        assert!(promoted_check.ends_with("...[已截断]"));
+        assert!(!promoted_check.contains(":OLD_END"));
+        assert_eq!(expanded_msgs[1]["id"], 23);
     }
 }

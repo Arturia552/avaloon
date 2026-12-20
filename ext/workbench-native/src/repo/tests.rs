@@ -976,3 +976,148 @@ fn candidate_review_triggers_on_resume_without_duplicates_and_keeps_rebase_seman
     })?;
     Ok(())
 }
+
+#[test]
+fn build_coordinator_context_protects_latest_lead_in_scope() -> Result<()> {
+    let labeled = |head: &str, fill: char, tail: &str, total: usize| {
+        let pad = total.saturating_sub(head.chars().count() + tail.chars().count());
+        let mut out = String::with_capacity(head.len() + tail.len() + pad * fill.len_utf8());
+        out.push_str(head);
+        for _ in 0..pad {
+            out.push(fill);
+        }
+        out.push_str(tail);
+        out
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let st = State::open(tmp.path())?;
+    let older_main = labeled("OLD_MAIN:", 'a', ":OLD_MAIN_TAIL", 5_200);
+    let latest_main = labeled("LATEST_MAIN:", 'b', ":MAIN_RECOMMENDATION", 5_200);
+    let task1_old = labeled("TASK1_OLD:", 'c', ":TASK1_OLD_TAIL", 5_200);
+    let task1_mid = labeled("TASK1_MID:", 'd', ":TASK1_MID_END", 3_000);
+    let task2_newer = labeled("TASK2_NEW:", 'e', ":TASK2_NEW_END", 5_200);
+
+    let (older_id, latest_main_id, source_main, task1_mid_id, task2_id, source_task1) =
+        st.write("root", |db| {
+            db.execute("INSERT INTO projects VALUES('root')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base) VALUES('s','root','测试','main','base')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal) VALUES('task-1','s','k1','{\"key\":\"k1\"}',0)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal) VALUES('task-2','s','k2','{\"key\":\"k2\"}',1)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s','lead',?)",
+                [&older_main],
+            )?;
+            let older_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s','user','继续讨论')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s','lead',?)",
+                [&latest_main],
+            )?;
+            let latest_main_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,target_task_id) VALUES('s','lead',?,'task-1')",
+                [&task1_old],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s','user','按推荐方案执行')",
+                [],
+            )?;
+            let source_main = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,target_task_id) VALUES('s','lead',?,'task-1')",
+                [&task1_mid],
+            )?;
+            let task1_mid_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,target_task_id) VALUES('s','lead',?,'task-2')",
+                [&task2_newer],
+            )?;
+            let task2_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,target_task_id) VALUES('s','user','按上述建议改','task-1')",
+                [],
+            )?;
+            let source_task1 = db.last_insert_rowid();
+            Ok((
+                older_id,
+                latest_main_id,
+                source_main,
+                task1_mid_id,
+                task2_id,
+                source_task1,
+            ))
+        })?;
+
+    st.read(|db| {
+        let r = session(db, "s")?;
+
+        let main_ctx = build_coordinator_context(db, "s", &r, source_main, &AnalysisKind::Normal)?;
+        let main_msgs = main_ctx["messages"].as_array().context("main messages")?;
+        assert_eq!(main_msgs.len(), 4);
+        let main_latest = main_msgs
+            .iter()
+            .find(|m| m["id"] == latest_main_id)
+            .context("latest main lead")?["content"]
+            .as_str()
+            .context("content")?;
+        assert_eq!(
+            main_latest.chars().count(),
+            crate::prompts::LATEST_LEAD_MESSAGE_MAX_CHARS
+        );
+        assert!(main_latest.starts_with("LATEST_MAIN:"));
+        assert!(main_latest.contains("\n...[已截断]...\n"));
+        assert!(main_latest.ends_with(":MAIN_RECOMMENDATION"));
+        let main_older = main_msgs
+            .iter()
+            .find(|m| m["id"] == older_id)
+            .context("older main lead")?["content"]
+            .as_str()
+            .context("content")?;
+        assert_eq!(
+            main_older.chars().count(),
+            crate::prompts::HISTORY_MESSAGE_MAX_CHARS
+        );
+        assert!(main_older.starts_with("OLD_MAIN:"));
+        assert!(main_older.ends_with("...[已截断]"));
+        assert!(!main_older.contains(":OLD_MAIN_TAIL"));
+
+        let task_ctx = build_coordinator_context(db, "s", &r, source_task1, &AnalysisKind::Normal)?;
+        assert_eq!(task_ctx["targetTask"]["id"], "task-1");
+        let task_msgs = task_ctx["messages"].as_array().context("task messages")?;
+        assert!(!task_msgs.iter().any(|m| m["id"] == task2_id));
+        let mid_content = task_msgs
+            .iter()
+            .find(|m| m["id"] == task1_mid_id)
+            .context("task1 mid lead")?["content"]
+            .as_str()
+            .context("content")?;
+        assert_eq!(mid_content, task1_mid);
+        let prev_main = task_msgs
+            .iter()
+            .find(|m| m["id"] == latest_main_id)
+            .context("previous main lead")?["content"]
+            .as_str()
+            .context("content")?;
+        assert_eq!(
+            prev_main.chars().count(),
+            crate::prompts::HISTORY_MESSAGE_MAX_CHARS
+        );
+        assert!(prev_main.ends_with("...[已截断]"));
+        assert!(!prev_main.contains(":MAIN_RECOMMENDATION"));
+        Ok(())
+    })?;
+    Ok(())
+}
