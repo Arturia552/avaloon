@@ -8,6 +8,8 @@ const CODE_SESSION_ONLY_ACTIONS: &[&str] = &[
     "rebase",
     "resolve",
     "verify",
+    "review",
+    "stop-review",
     "submit-findings",
     "simplify",
     "start",
@@ -307,6 +309,7 @@ pub(crate) fn request_for(
     let mut queued_delivery = None;
     let mut pending_delivery = None;
     let mut pending_simplification = None;
+    let mut pending_review = None;
     let mut existing_read_only = false;
     if rid.is_empty()
         && let Some(expected_val) = b.get("expectedRev").filter(|v| !v.is_null())
@@ -846,6 +849,14 @@ pub(crate) fn request_for(
                 let enabled = b["enabled"].as_bool().context("缺少审查员设置")?;
                 ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
                 db.execute("UPDATE sessions SET reviewer_enabled=? WHERE id=?", params![enabled, s])?;
+                if enabled
+                    && r["state"] == "artifact_ready"
+                    && !session_read_only(&r)
+                    && r["plan"].is_null()
+                    && r["analyzing"] == 0
+                {
+                    pending_review = review::claim_auto(db, &s)?;
+                }
             }
             "set-reviewer-config" => {
                 ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
@@ -915,6 +926,9 @@ pub(crate) fn request_for(
                         s
                     ],
                 )?;
+                if restore_ready {
+                    pending_review = review::claim_auto(db, &s)?;
+                }
             }
             "confirm-discussion" => {
                 ensure!(r["analyzing"] == 0 && r["plan"].is_null(), "请查看最新讨论或确认当前计划");
@@ -999,6 +1013,27 @@ pub(crate) fn request_for(
                 review::require_processed(db, &r)?;
                 build = Some(CandidateAction::Verify);
             }
+            "review" => {
+                if let Some(rev) = b.get("rev").filter(|v| !v.is_null()) {
+                    ensure!(rev.as_i64().is_some_and(|v| r["rev"] == v), "会话版本已更新");
+                }
+                if let Some(candidate) = b.get("candidate").filter(|v| !v.is_null()) {
+                    ensure!(candidate == &r["candidate"], "候选已更新，请重新确认");
+                }
+                pending_review = Some(review::claim_manual(db, &r)?);
+                stop.push("candidate-review".to_owned());
+            }
+            "stop-review" => {
+                if let Some(rev) = b.get("rev").filter(|v| !v.is_null()) {
+                    ensure!(rev.as_i64().is_some_and(|v| r["rev"] == v), "会话版本已更新");
+                }
+                let expected_version = match b.get("candidateVersion") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().context("字段 candidateVersion 无效")?),
+                };
+                review::stop_running(db, &r, expected_version)?;
+                stop.push("candidate-review".to_owned());
+            }
             "simplify" => {
                 ensure!(b["candidate"] == r["candidate"] && b["rev"] == r["rev"], "候选已更新，请重新确认");
                 pending_simplification = Some(delivery::reserve_simplification(st, db, &root, &s, &r)?);
@@ -1039,6 +1074,7 @@ pub(crate) fn request_for(
                             "UPDATE sessions SET state='artifact_ready',error=NULL,question=NULL WHERE id=?",
                             [&s],
                         )?;
+                        pending_review = review::claim_auto(db, &s)?;
                     } else {
                         build = Some(CandidateAction::Resume);
                     }
@@ -1110,6 +1146,9 @@ pub(crate) fn request_for(
     }
     if let Some(action) = build {
         candidate(st, &root, &s, action)?
+    }
+    if let Some(run) = pending_review {
+        run.spawn(st, &root, &s);
     }
     if delivered {
         cleanup_delivery(st, &root, &s, None)?;

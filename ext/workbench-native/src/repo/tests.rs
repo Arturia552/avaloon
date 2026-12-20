@@ -1121,3 +1121,766 @@ fn build_coordinator_context_protects_latest_lead_in_scope() -> Result<()> {
     })?;
     Ok(())
 }
+
+fn find_requirement<'a>(snapshot: &'a Value, sid: &str) -> Result<&'a Value> {
+    snapshot["requirements"]
+        .as_array()
+        .context("missing requirements array")?
+        .iter()
+        .find(|r| r["id"] == sid)
+        .with_context(|| format!("missing requirement {sid}"))
+}
+
+#[test]
+fn auto_review_triggers_on_resume_shortcut_skip_verification_and_enable_switch() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_review_mock(&mut st);
+
+    // 1. resume shortcut skipping module verification directly enters artifact_ready and triggers review.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled,skip_module_verification,error)
+             VALUES('s_resume_skip',?,'','main',?,'failed',1,?,1,1,'module check failed')",
+            params![root, base, candidate_sha],
+        )?;
+        log(
+            db,
+            "s_resume_skip",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":candidate_sha,"rev":1,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        Ok(())
+    })?;
+    let wt_resume = insert_candidate_worktree(
+        &st,
+        &repo,
+        &root,
+        "s_resume_skip",
+        "wt-resume-skip",
+        &base,
+        &candidate_sha,
+    )?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_resume_skip'",
+            [wt_resume.to_str().context("worktree path")?],
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_resume_skip","action":"resume"}),
+    )?;
+    st.drain("s_resume_skip");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let r = session(db, "s_resume_skip")?;
+        assert_eq!(r["state"], "artifact_ready");
+        assert!(r["error"].is_null());
+        assert_eq!(
+            rows(
+                db,
+                "SELECT status,rev,base,candidate FROM candidate_reviews WHERE requirement='s_resume_skip'",
+                []
+            )?,
+            [json!({"status":"succeeded","rev":1,"base":base,"candidate":candidate_sha})]
+        );
+        let verify_count: i64 = db.query_row(
+            "SELECT count(*) FROM timeline WHERE requirement='s_resume_skip' AND json_extract(event,'$.kind')='verification'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(verify_count, 1, "shortcut resume should not rerun verification");
+        Ok(())
+    })?;
+
+    // 2. set-skip-verification restoring artifact_ready triggers review.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled,skip_module_verification,error)
+             VALUES('s_skip_restore',?,'','main',?,'failed',1,?,1,0,'module check failed')",
+            params![root, base, candidate_sha],
+        )?;
+        log(
+            db,
+            "s_skip_restore",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":candidate_sha,"rev":1,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        Ok(())
+    })?;
+    let wt_skip = insert_candidate_worktree(
+        &st,
+        &repo,
+        &root,
+        "s_skip_restore",
+        "wt-skip-restore",
+        &base,
+        &candidate_sha,
+    )?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_skip_restore'",
+            [wt_skip.to_str().context("worktree path")?],
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_skip_restore","action":"set-skip-verification","module":true}),
+    )?;
+    st.drain("s_skip_restore");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 2);
+    st.read(|db| {
+        let r = session(db, "s_skip_restore")?;
+        assert_eq!(r["state"], "artifact_ready");
+        assert!(r["error"].is_null());
+        assert_eq!(
+            rows(
+                db,
+                "SELECT status,rev,base,candidate FROM candidate_reviews WHERE requirement='s_skip_restore'",
+                []
+            )?,
+            [json!({"status":"succeeded","rev":1,"base":base,"candidate":candidate_sha})]
+        );
+        Ok(())
+    })?;
+
+    // 3. set-reviewer-enabled on artifact_ready triggers once and never overwrites existing reviews.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled)
+             VALUES('s_enable',?,'','main',?,'artifact_ready',1,?,0)",
+            params![root, base, candidate_sha],
+        )?;
+        Ok(())
+    })?;
+    let wt_enable = insert_candidate_worktree(
+        &st,
+        &repo,
+        &root,
+        "s_enable",
+        "wt-enable",
+        &base,
+        &candidate_sha,
+    )?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_enable'",
+            [wt_enable.to_str().context("worktree path")?],
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_enable","action":"set-reviewer-enabled","enabled":true}),
+    )?;
+    st.drain("s_enable");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 3);
+    let first_version = st.read(|db| {
+        let list = rows(
+            db,
+            "SELECT version,status FROM candidate_reviews WHERE requirement='s_enable'",
+            [],
+        )?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["status"], "succeeded");
+        Ok(field(&list[0], "version")?.to_owned())
+    })?;
+
+    // Re-enabling after disabling must not trigger again or replace existing review.
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_enable","action":"set-reviewer-enabled","enabled":false}),
+    )?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_enable","action":"set-reviewer-enabled","enabled":true}),
+    )?;
+    st.drain("s_enable");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 3);
+    st.read(|db| {
+        let list = rows(
+            db,
+            "SELECT version,status FROM candidate_reviews WHERE requirement='s_enable'",
+            [],
+        )?;
+        assert_eq!(
+            list,
+            [json!({"version":first_version,"status":"succeeded"})]
+        );
+        Ok(())
+    })?;
+
+    // Also must not overwrite an existing failed record.
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE candidate_reviews SET status='failed',error='旧错误',finished_at=1 WHERE version=?",
+            [&first_version],
+        )?;
+        Ok(())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_enable","action":"set-reviewer-enabled","enabled":false}),
+    )?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_enable","action":"set-reviewer-enabled","enabled":true}),
+    )?;
+    st.drain("s_enable");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 3);
+    st.read(|db| {
+        let list = rows(
+            db,
+            "SELECT version,status,error FROM candidate_reviews WHERE requirement='s_enable'",
+            [],
+        )?;
+        assert_eq!(
+            list,
+            [json!({"version":first_version,"status":"failed","error":"旧错误"})]
+        );
+        Ok(())
+    })?;
+
+    // Must not auto-trigger when analyzing, holding a pending plan, or read-only.
+    let wt_path = wt_enable.to_str().context("worktree path")?.to_owned();
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,reviewer_enabled,analyzing)
+             VALUES('s_analyzing',?,'','main',?,'artifact_ready',1,?,?,0,1)",
+            params![root, base, candidate_sha, wt_path],
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,reviewer_enabled,plan)
+             VALUES('s_planned',?,'','main',?,'artifact_ready',1,?,?,0,'{}')",
+            params![root, base, candidate_sha, wt_path],
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,reviewer_enabled,read_only)
+             VALUES('s_readonly',?,'','main',?,'artifact_ready',1,?,?,0,1)",
+            params![root, base, candidate_sha, wt_path],
+        )?;
+        Ok(())
+    })?;
+    for sid in ["s_analyzing", "s_planned", "s_readonly"] {
+        request(
+            &st,
+            "/coordinator",
+            &json!({"root":root,"requirement":sid,"action":"set-reviewer-enabled","enabled":true}),
+        )?;
+        st.drain(sid);
+        st.read(|db| {
+            assert!(
+                rows(
+                    db,
+                    "SELECT version FROM candidate_reviews WHERE requirement=?",
+                    [sid]
+                )?
+                .is_empty(),
+                "{sid} must not auto-trigger review"
+            );
+            Ok(())
+        })?;
+    }
+    assert_eq!(review_calls.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[test]
+fn manual_review_runs_when_disabled_replaces_terminal_versions_and_rejects_pending_submission()
+-> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_review_mock(&mut st);
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled)
+             VALUES('s_manual',?,'','main',?,'artifact_ready',2,?,0)",
+            params![root, base, candidate_sha],
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled,read_only)
+             VALUES('s_ro',?,'','main',?,'artifact_ready',1,?,0,1)",
+            params![root, base, candidate_sha],
+        )?;
+        Ok(())
+    })?;
+    let wt_dir = insert_candidate_worktree(
+        &st,
+        &repo,
+        &root,
+        "s_manual",
+        "wt-manual",
+        &base,
+        &candidate_sha,
+    )?;
+    let wt_str = wt_dir.to_str().context("worktree path")?.to_owned();
+    st.write(&root, |db| {
+        db.execute("UPDATE sessions SET dir=? WHERE id='s_manual'", [&wt_str])?;
+        Ok(())
+    })?;
+
+    // Read-only session is rejected.
+    let ro_err = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_ro","action":"review"}),
+    )
+    .unwrap_err();
+    assert!(ro_err.to_string().contains("原生对话会话不支持操作 review"));
+
+    // Non-ready, analyzing, and pending-plan states are rejected.
+    for (sql, label) in [
+        ("UPDATE sessions SET state='failed' WHERE id='s_manual'", "failed"),
+        ("UPDATE sessions SET state='artifact_ready',analyzing=1 WHERE id='s_manual'", "analyzing"),
+        ("UPDATE sessions SET analyzing=0,plan='{}' WHERE id='s_manual'", "plan"),
+    ] {
+        st.write(&root, |db| {
+            db.execute(sql, [])?;
+            Ok(())
+        })?;
+        let err = request(
+            &st,
+            "/coordinator",
+            &json!({"root":root,"requirement":"s_manual","action":"review","rev":2,"expectedRev":2,"candidate":candidate_sha}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("当前候选不可审查"),
+            "{label}: unexpected error: {err:#}"
+        );
+    }
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET state='artifact_ready',analyzing=0,plan=NULL WHERE id='s_manual'",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    // Mismatched candidate is rejected.
+    let cand_err = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_manual","action":"review","rev":2,"expectedRev":2,"candidate":"wrong-sha"}),
+    )
+    .unwrap_err();
+    assert!(cand_err.to_string().contains("候选已更新"));
+
+    // Manual review succeeds even when reviewer_enabled=0.
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_manual","action":"review","rev":2,"expectedRev":2,"candidate":candidate_sha}),
+    )?;
+    st.drain("s_manual");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    let v1 = st.read(|db| {
+        let r = session(db, "s_manual")?;
+        assert_eq!(r["reviewer_enabled"], 0);
+        let list = rows(
+            db,
+            "SELECT version,status,rev,base,candidate FROM candidate_reviews WHERE requirement='s_manual'",
+            [],
+        )?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["status"], "succeeded");
+        Ok(field(&list[0], "version")?.to_owned())
+    })?;
+
+    // Manual re-review after succeeded replaces the row with a new version.
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_manual","action":"review","rev":2,"expectedRev":2,"candidate":candidate_sha}),
+    )?;
+    st.drain("s_manual");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 2);
+    let v2 = st.read(|db| {
+        let list = rows(
+            db,
+            "SELECT version,status FROM candidate_reviews WHERE requirement='s_manual'",
+            [],
+        )?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["status"], "succeeded");
+        let ver = field(&list[0], "version")?.to_owned();
+        assert_ne!(ver, v1);
+        Ok(ver)
+    })?;
+
+    // Manual re-review after failed replaces the row with a new version.
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE candidate_reviews SET status='failed',error='执行失败',finished_at=1 WHERE version=?",
+            [&v2],
+        )?;
+        Ok(())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_manual","action":"review","rev":2,"expectedRev":2,"candidate":candidate_sha}),
+    )?;
+    st.drain("s_manual");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 3);
+    let v3 = st.read(|db| {
+        let list = rows(
+            db,
+            "SELECT version,status,error FROM candidate_reviews WHERE requirement='s_manual'",
+            [],
+        )?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["status"], "succeeded");
+        assert!(list[0]["error"].is_null());
+        let ver = field(&list[0], "version")?.to_owned();
+        assert_ne!(ver, v2);
+        Ok(ver)
+    })?;
+
+    // Pending submission blocks manual re-review.
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE candidate_reviews SET submission=? WHERE version=?",
+            params![json!({"status":"pending","messageId":1,"findingIds":["f1"]}), v3],
+        )?;
+        Ok(())
+    })?;
+    let pending_err = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_manual","action":"review","rev":2,"expectedRev":2,"candidate":candidate_sha}),
+    )
+    .unwrap_err();
+    assert!(
+        pending_err
+            .to_string()
+            .contains("请等待协调员处理当前候选的审查问题"),
+        "unexpected error: {pending_err:#}"
+    );
+    assert_eq!(review_calls.load(Ordering::SeqCst), 3);
+    st.read(|db| {
+        let list = rows(
+            db,
+            "SELECT version,status FROM candidate_reviews WHERE requirement='s_manual'",
+            [],
+        )?;
+        assert_eq!(list, [json!({"version":v3,"status":"succeeded"})]);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn stop_review_halts_immediately_even_during_analysis_and_allows_re_review() -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    let (_tmp, repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let block_next = Arc::new(AtomicBool::new(true));
+    let completed_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    {
+        let block_next = block_next.clone();
+        let completed_calls = completed_calls.clone();
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .review_mock = Some(Box::new(move |_, _, cancel| {
+            if block_next.load(Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !cancel.is_cancelled() {
+                    if Instant::now() >= deadline {
+                        bail!("timed out waiting for review cancellation");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                bail!("cancelled");
+            }
+            completed_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "verdict": "correct",
+                "justification": "重审通过",
+                "findings": []
+            })
+            .to_string())
+        }));
+    }
+
+    st.write(&root, |db| {
+        db.execute("INSERT INTO listed_projects(root) VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO remote_devices(id,name,public_key,kind,created_at,last_seen_at)
+             VALUES('phone','Phone','pk','mobile',1,1)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled)
+             VALUES('s_stop',?,'','main',?,'artifact_ready',1,?,0)",
+            params![root, base, candidate_sha],
+        )?;
+        Ok(())
+    })?;
+    let wt_dir = insert_candidate_worktree(
+        &st,
+        &repo,
+        &root,
+        "s_stop",
+        "wt-stop",
+        &base,
+        &candidate_sha,
+    )?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_stop'",
+            [wt_dir.to_str().context("worktree path")?],
+        )?;
+        Ok(())
+    })?;
+
+    let phone = crate::remote_storage::Device {
+        id: "phone",
+        public_key: "pk",
+    };
+    let started = crate::remote_storage::request(
+        &st,
+        &phone,
+        "/coordinator",
+        json!({
+            "root": root,
+            "requirement": "s_stop",
+            "action": "review",
+            "rev": 1,
+            "expectedRev": 1,
+            "candidate": candidate_sha
+        }),
+    )?;
+    let started_req = find_requirement(&started, "s_stop")?;
+    assert_eq!(started_req["candidateReview"]["status"], "running");
+    let v1 = field(&started_req["candidateReview"], "version")?.to_owned();
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .context("review mock did not start")?;
+
+    // Reject duplicate manual review while already running.
+    let dup_err = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_stop","action":"review","rev":1,"expectedRev":1,"candidate":candidate_sha}),
+    )
+    .unwrap_err();
+    assert!(dup_err.to_string().contains("正在审查中"));
+
+    // Reject stop-review with mismatched candidateVersion.
+    let mismatch_err = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_stop","action":"stop-review","rev":1,"candidateVersion":"stale-version"}),
+    )
+    .unwrap_err();
+    assert!(mismatch_err.to_string().contains("候选审查已更新"));
+
+    // Allow stop-review without expectedRev even while analyzing and holding a plan.
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET analyzing=1,plan='{}' WHERE id='s_stop'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let stopped = crate::remote_storage::request(
+        &st,
+        &phone,
+        "/coordinator",
+        json!({
+            "root": root,
+            "requirement": "s_stop",
+            "action": "stop-review",
+            "rev": 1,
+            "candidateVersion": v1
+        }),
+    )?;
+    let stopped_req = find_requirement(&stopped, "s_stop")?;
+    assert_eq!(stopped_req["candidateReview"]["status"], "failed");
+    assert_eq!(stopped_req["candidateReview"]["error"], "候选审查已停止");
+    assert!(stopped_req["candidateReview"]["finishedAt"].is_i64());
+
+    st.drain("s_stop");
+    st.read(|db| {
+        let list = rows(
+            db,
+            "SELECT version,status,error,finished_at FROM candidate_reviews WHERE requirement='s_stop'",
+            [],
+        )?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["version"], v1);
+        assert_eq!(list[0]["status"], "failed");
+        assert_eq!(list[0]["error"], "候选审查已停止");
+        assert!(list[0]["finished_at"].is_i64());
+        Ok(())
+    })?;
+
+    // Stopping again when no review is running fails.
+    let no_running_err = request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_stop","action":"stop-review"}),
+    )
+    .unwrap_err();
+    assert!(no_running_err.to_string().contains("没有进行中的候选审查"));
+
+    // Clear analyzing/plan and allow a fresh manual review to succeed.
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET analyzing=0,plan=NULL WHERE id='s_stop'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    block_next.store(false, Ordering::SeqCst);
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_stop","action":"review","rev":1,"expectedRev":1,"candidate":candidate_sha}),
+    )?;
+    st.drain("s_stop");
+    assert_eq!(completed_calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let list = rows(
+            db,
+            "SELECT version,status,error FROM candidate_reviews WHERE requirement='s_stop'",
+            [],
+        )?;
+        assert_eq!(list.len(), 1);
+        assert_ne!(list[0]["version"], v1);
+        assert_eq!(list[0]["status"], "succeeded");
+        assert!(list[0]["error"].is_null());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn review_restores_missing_candidate_worktree_and_updates_session_dir() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (tmp, _repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_review_mock(&mut st);
+    let gone_dir = tmp.path().join("gone-review-worktree");
+    let gone_str = gone_dir.to_str().context("gone path")?.to_owned();
+    assert!(!gone_dir.exists());
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,reviewer_enabled)
+             VALUES('s_null_dir',?,'','main',?,'artifact_ready',1,?,NULL,0)",
+            params![root, base, candidate_sha],
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,reviewer_enabled)
+             VALUES('s_gone_dir',?,'','main',?,'artifact_ready',1,?,?,0)",
+            params![root, base, candidate_sha, gone_str],
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,reviewer_enabled)
+             VALUES('s_missing_sha',?,'','main',?,'artifact_ready',1,'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',NULL,0)",
+            params![root, base],
+        )?;
+        Ok(())
+    })?;
+
+    for sid in ["s_null_dir", "s_gone_dir"] {
+        request(
+            &st,
+            "/coordinator",
+            &json!({"root":root,"requirement":sid,"action":"review","rev":1,"expectedRev":1,"candidate":candidate_sha}),
+        )?;
+        st.drain(sid);
+        st.read(|db| {
+            let r = session(db, sid)?;
+            let reviews = rows(
+                db,
+                "SELECT version,status,error FROM candidate_reviews WHERE requirement=?",
+                [sid],
+            )?;
+            assert_eq!(reviews.len(), 1);
+            assert_eq!(reviews[0]["status"], "succeeded", "{}", reviews[0]["error"]);
+            let version = field(&reviews[0], "version")?;
+            let expected_dir = worktree_dir(&st, Path::new(&root), "review", "review", version);
+            let expected_str = expected_dir.to_str().context("expected worktree path")?;
+            let restored = field(&r, "dir")?;
+            assert_eq!(restored, expected_str);
+            let restored_path = Path::new(restored);
+            assert!(restored_path.is_dir(), "{sid}: restored worktree must exist");
+            assert_eq!(git(restored_path, &["rev-parse", "HEAD"])?, candidate_sha);
+            let wt_rows = rows(
+                db,
+                "SELECT id,dir,base,artifact FROM worktrees WHERE requirement=?",
+                [sid],
+            )?;
+            assert_eq!(
+                wt_rows,
+                [json!({"id":version,"dir":restored,"base":base,"artifact":candidate_sha})]
+            );
+            Ok(())
+        })?;
+    }
+    assert_eq!(review_calls.load(Ordering::SeqCst), 2);
+
+    // Missing candidate commit fails cleanly without creating worktree rows or updating sessions.dir.
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s_missing_sha","action":"review","rev":1,"expectedRev":1}),
+    )?;
+    st.drain("s_missing_sha");
+    st.read(|db| {
+        let r = session(db, "s_missing_sha")?;
+        assert!(r["dir"].is_null());
+        let reviews = rows(
+            db,
+            "SELECT status,error FROM candidate_reviews WHERE requirement='s_missing_sha'",
+            [],
+        )?;
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["status"], "failed");
+        assert!(
+            field(&reviews[0], "error")?.contains("候选提交不存在"),
+            "unexpected error: {}",
+            reviews[0]["error"]
+        );
+        assert!(
+            rows(db, "SELECT id FROM worktrees WHERE requirement='s_missing_sha'", [])?.is_empty()
+        );
+        Ok(())
+    })?;
+    Ok(())
+}

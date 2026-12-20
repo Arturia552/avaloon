@@ -30,6 +30,30 @@ pub(super) fn require_ready_candidate(r: &Value, review: &Value, request: &Value
     Ok(())
 }
 
+pub(super) struct AdvisoryRun {
+    pub(super) version: String,
+    pub(super) dir: Option<PathBuf>,
+    pub(super) base: String,
+    pub(super) sha: String,
+}
+
+impl AdvisoryRun {
+    pub(super) fn spawn(self, st: &Arc<State>, root: &str, session: &str) {
+        spawn_advisory(st, root, session, self.version, self.dir, self.base, self.sha);
+    }
+}
+
+fn session_advisory_target(r: &Value) -> Result<(Option<PathBuf>, String, String)> {
+    let base = field(r, "base")?.to_owned();
+    let sha = r["candidate"]
+        .as_str()
+        .filter(|sha| !sha.trim().is_empty())
+        .context("当前候选不可审查")?
+        .to_owned();
+    let dir = r["dir"].as_str().map(PathBuf::from);
+    Ok((dir, base, sha))
+}
+
 pub(super) fn claim(db: &Connection, session: &str, attempt: &str) -> Result<Option<String>> {
     let version = id();
     let inserted = db.execute(
@@ -53,6 +77,105 @@ pub(super) fn claim(db: &Connection, session: &str, attempt: &str) -> Result<Opt
         }),
     )?;
     Ok(Some(version))
+}
+
+pub(super) fn claim_auto(db: &Connection, session: &str) -> Result<Option<AdvisoryRun>> {
+    let version = id();
+    let inserted = db.execute(
+        "INSERT INTO candidate_reviews(version,requirement,rev,base,candidate,status,step,started_at)
+         SELECT ?,id,rev,base,candidate,'running','正在启动审查员',? FROM sessions
+         WHERE id=? AND reviewer_enabled=1 AND read_only=0 AND state='artifact_ready'
+           AND candidate IS NOT NULL AND trim(candidate)<>''
+           AND NOT EXISTS(
+               SELECT 1 FROM candidate_reviews
+               WHERE requirement=sessions.id AND rev=sessions.rev
+                 AND base=sessions.base AND candidate=sessions.candidate
+           )
+         ON CONFLICT(requirement,rev,base,candidate) DO NOTHING",
+        params![version, now(), session],
+    )?;
+    if inserted == 0 {
+        return Ok(None);
+    }
+    let r = super::session(db, session)?;
+    let (dir, base, sha) = session_advisory_target(&r)?;
+    Ok(Some(AdvisoryRun {
+        version,
+        dir,
+        base,
+        sha,
+    }))
+}
+
+pub(super) fn claim_manual(db: &Connection, r: &Value) -> Result<AdvisoryRun> {
+    ensure!(!session_read_only(r), "原生对话会话不支持候选审查");
+    ensure!(
+        !matches!(
+            r["state"].as_str(),
+            Some("merged" | "applied" | "handing_off" | "handed_off")
+        ),
+        "候选已交付，无法审查"
+    );
+    ensure!(
+        r["state"] == "artifact_ready"
+            && r["plan"].is_null()
+            && r["analyzing"] == 0
+            && r["candidate"]
+                .as_str()
+                .is_some_and(|sha| !sha.trim().is_empty()),
+        "当前候选不可审查"
+    );
+    let existing = current(db, r)?;
+    ensure!(
+        existing["submission"]["status"] != "pending",
+        "请等待协调员处理当前候选的审查问题"
+    );
+    ensure!(existing["status"] != "running", "当前候选正在审查中");
+    let session_id = field(r, "id")?;
+    let rev = r["rev"].as_i64().context("缺少会话版本")?;
+    let (dir, base, sha) = session_advisory_target(r)?;
+    if !existing.is_null() {
+        db.execute(
+            "DELETE FROM candidate_reviews WHERE requirement=? AND rev=? AND base=? AND candidate=?",
+            params![session_id, rev, base, sha],
+        )?;
+    }
+    let version = id();
+    db.execute(
+        "INSERT INTO candidate_reviews(version,requirement,rev,base,candidate,status,step,started_at)
+         VALUES(?,?,?,?,?,'running','正在启动审查员',?)",
+        params![version, session_id, rev, base, sha, now()],
+    )?;
+    Ok(AdvisoryRun {
+        version,
+        dir,
+        base,
+        sha,
+    })
+}
+
+pub(super) fn stop_running(
+    db: &Connection,
+    r: &Value,
+    expected_version: Option<&str>,
+) -> Result<()> {
+    ensure!(!session_read_only(r), "原生对话会话不支持候选审查");
+    let current_review = current(db, r)?;
+    ensure!(
+        current_review["status"] == "running",
+        "当前没有进行中的候选审查"
+    );
+    let version = field(&current_review, "version")?;
+    if let Some(expected) = expected_version {
+        ensure!(expected == version, "候选审查已更新");
+    }
+    let updated = db.execute(
+        "UPDATE candidate_reviews SET status='failed',error='候选审查已停止',finished_at=?
+         WHERE version=? AND status='running'",
+        params![now(), version],
+    )?;
+    ensure!(updated == 1, "当前没有进行中的候选审查");
+    Ok(())
 }
 
 pub(super) fn current(db: &Connection, r: &Value) -> Result<Value> {
@@ -261,16 +384,94 @@ struct CompletedReview {
 }
 
 impl CompletedReview {
-    fn save(self, db: &Connection) -> Result<()> {
+    fn save(self, db: &Connection) -> Result<bool> {
         let (status, summary, items, error) = match self.result {
             Ok((summary, items)) => ("succeeded", Some(summary), items, None),
             Err(e) => ("failed", None, Vec::new(), Some(format!("{e:#}"))),
         };
-        db.execute(
+        let updated = db.execute(
             "UPDATE candidate_reviews SET status=?,summary=?,findings=?,error=?,finished_at=? WHERE version=? AND status='running'",
             params![status, summary, json!(items), error, now(), self.version],
         )?;
-        Ok(())
+        Ok(updated > 0)
+    }
+}
+
+fn ensure_review_worktree(
+    st: &State,
+    root: &str,
+    session_id: &str,
+    version: &str,
+    dir: Option<PathBuf>,
+    base: &str,
+    sha: &str,
+    cancel: &Cancellation,
+) -> Result<PathBuf> {
+    let missing = dir.as_deref().is_none_or(|p| {
+        p.to_str().is_some_and(|s| s.trim().is_empty()) || !p.is_dir()
+    });
+    if !missing {
+        return Ok(dir.expect("checked present dir"));
+    }
+    ensure!(!cancel.is_cancelled(), "候选审查已取消");
+    ensure!(
+        !sha.trim().is_empty()
+            && !sha.starts_with('-')
+            && project::git_cancellable(
+                Path::new(root),
+                &[
+                    "--no-replace-objects",
+                    "cat-file",
+                    "-e",
+                    &format!("{sha}^{{commit}}"),
+                ],
+                cancel,
+            )
+            .is_ok(),
+        "候选提交不存在，无法恢复工作区"
+    );
+    let restored = worktree_dir(st, Path::new(root), "review", "review", version);
+    let restored_str = restored.to_str().context("候选工作区路径无效")?;
+    fs::create_dir_all(restored.parent().context("缺少工作区父目录")?)?;
+    project::git_cancellable(
+        Path::new(root),
+        &["worktree", "add", "--detach", restored_str, sha],
+        cancel,
+    )?;
+    let old_dir = dir.as_ref().and_then(|p| p.to_str());
+    let registered = st.write(root, |db| {
+        let still_running = db
+            .prepare("SELECT 1 FROM candidate_reviews WHERE version=? AND status='running'")?
+            .exists([version])?;
+        if cancel.is_cancelled() || !still_running {
+            return Ok(false);
+        }
+        db.execute(
+            "INSERT INTO worktrees(id,requirement,dir,base,artifact) VALUES(?,?,?,?,?)",
+            params![version, session_id, restored_str, base, sha],
+        )?;
+        db.execute(
+            "UPDATE sessions SET dir=?1
+             WHERE id=?2
+               AND state='artifact_ready'
+               AND rev=(SELECT rev FROM candidate_reviews WHERE version=?3 AND status='running')
+               AND base=?4
+               AND candidate=?5
+               AND (dir IS ?6 OR (?6 IS NULL AND trim(coalesce(dir,''))=''))",
+            params![restored_str, session_id, version, base, sha, old_dir],
+        )?;
+        Ok(true)
+    });
+    match registered {
+        Ok(true) => Ok(restored),
+        Ok(false) => {
+            let _ = remove_worktree_dir(st, Path::new(root), &restored);
+            bail!("候选审查已取消")
+        }
+        Err(err) => {
+            let _ = remove_worktree_dir(st, Path::new(root), &restored);
+            Err(err)
+        }
     }
 }
 
@@ -279,14 +480,25 @@ pub(super) fn spawn_advisory(
     root: &str,
     session: &str,
     version: String,
-    dir: PathBuf,
+    dir: impl Into<Option<PathBuf>>,
     base: String,
     sha: String,
 ) {
+    let dir = dir.into();
     let root = root.to_owned();
     let session_id = session.to_owned();
     st.launch(session, "candidate-review", move |st, cancel| {
         let result = (|| {
+            let dir = ensure_review_worktree(
+                &st,
+                &root,
+                &session_id,
+                &version,
+                dir,
+                &base,
+                &sha,
+                &cancel,
+            )?;
             project::check_candidate(&dir, &sha, &cancel)?;
             let reviewer =
                 st.read(|db| crate::SessionRef::Repository(&session_id).effective_reviewer(db))?;
@@ -317,7 +529,7 @@ pub(super) fn spawn_advisory(
             return;
         }
         let completed = CompletedReview { version, result };
-        if st.write(&root, |db| completed.save(db)).is_ok() {
+        if st.write(&root, |db| completed.save(db)).unwrap_or(false) {
             st.notify("attention");
         }
     });

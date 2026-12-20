@@ -455,6 +455,8 @@ pub fn request_response_with_conn(
                                 | "retry"
                                 | "new-task-session"
                                 | "verify"
+                                | "review"
+                                | "stop-review"
                                 | "simplify"
                                 | "merge"
                                 | "test-and-merge"
