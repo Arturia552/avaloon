@@ -451,6 +451,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      apk_sha256: ${{ steps.package.outputs.apk_sha256 }}
     steps:
       - name: Checkout release commit
         uses: actions/checkout@v7
@@ -540,6 +543,7 @@ jobs:
           esac
 
       - name: Prebuild Android APK without release keystore and verify manifest
+        id: package
         shell: bash
         env:
           ANDROID_VERSION: ${{ needs.detect.outputs.android_version }}
@@ -588,6 +592,19 @@ jobs:
             });
             validateManifest(manifest, "android");
           '
+
+          apk_sha256="$(sha256sum dist/mobile/Avalonz.apk | awk '{print $1}')"
+          echo "apk_sha256=${apk_sha256}" >> "${GITHUB_OUTPUT}"
+          echo "artifact_name=android-prebuilt-${ANDROID_VERSION}-${ANDROID_BUILD}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload prebuilt Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: dist/mobile/Avalonz.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
   publish-windows:
     name: Sign and publish Windows
@@ -810,7 +827,42 @@ jobs:
               --version "${ANDROID_VERSION}" \
               --build "${ANDROID_BUILD}"
 
-      - name: Validate Android signing secrets
+      - name: Download prebuilt Android APK
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build-android.outputs.artifact_name }}
+          path: ${{ runner.temp }}/android-prebuilt
+
+      - name: Verify downloaded APK integrity
+        shell: bash
+        env:
+          EXPECTED_APK_SHA256: ${{ needs.build-android.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          apk="${RUNNER_TEMP}/android-prebuilt/Avalonz.apk"
+          test -s "${apk}"
+          printf '%s  %s\n' "${EXPECTED_APK_SHA256}" "${apk}" | sha256sum --check --strict
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Android Build Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_tools="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          if [ ! -d "${build_tools}" ]; then
+            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${ANDROID_HOME}" "build-tools;${ANDROID_BUILD_TOOLS_VERSION}"
+          fi
+          test -x "${build_tools}/apksigner"
+          test -x "${build_tools}/aapt2"
+          test -x "${build_tools}/zipalign"
+          echo "${build_tools}" >> "${GITHUB_PATH}"
+
+      - name: Sign prebuilt APK with the release key
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -819,121 +871,28 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD}" ]; then
-            echo "::error::Missing Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASSWORD) in release-android environment."
+            echo "::error::Missing Android signing secrets in release-android environment."
             exit 1
           fi
 
-      - name: Set up JDK ${{ env.JAVA_VERSION }}
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: ${{ env.JAVA_VERSION }}
-
-      - name: Set up Android SDK, build-tools, and NDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "${sdk_root}" ]; then
-            echo "::error::Android SDK directory not found: ${sdk_root}"
-            exit 1
-          fi
-          export ANDROID_HOME="${sdk_root}"
-          echo "ANDROID_HOME=${ANDROID_HOME}" >> "${GITHUB_ENV}"
-          echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "${GITHUB_ENV}"
-
-          sdkmanager="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "${sdkmanager}" ]; then
-            sdkmanager="$(command -v sdkmanager || find "${ANDROID_HOME}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
-          fi
-          if [ -z "${sdkmanager}" ] || [ ! -x "${sdkmanager}" ]; then
-            echo "::error::Android sdkmanager not found under ${ANDROID_HOME}"
-            exit 1
-          fi
-
-          set +o pipefail
-          yes | "${sdkmanager}" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
-          set -o pipefail
-
-          "${sdkmanager}" --sdk_root="${ANDROID_HOME}" \
-            "platforms;android-${ANDROID_PLATFORM_VERSION}" \
-            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
-            "ndk;${ANDROID_NDK_VERSION}"
-
-          ndk_home="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
-          build_tools="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
-          test -d "${ndk_home}"
-          test -x "${build_tools}/aapt2"
-          test -x "${build_tools}/apksigner"
-          echo "ANDROID_NDK_HOME=${ndk_home}" >> "${GITHUB_ENV}"
-          echo "${build_tools}" >> "${GITHUB_PATH}"
-
-      - name: Install Rust ${{ env.RUST_VERSION }} and Android target
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install "${RUST_VERSION}" --profile minimal --target aarch64-linux-android --no-self-update
-          rustup default "${RUST_VERSION}"
-          echo "RUSTC=$(rustup which rustc)" >> "${GITHUB_ENV}"
-          rustc --version
-
-      - name: Install NSH ${{ env.NSH_VERSION }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          export NSH_INSTALL_DIR="${RUNNER_TEMP}/nsh-release"
-          installer="${RUNNER_TEMP}/install-nsh.sh"
-          curl -fsSL "https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/install.sh" -o "${installer}"
-          sh "${installer}"
-          rm -f "${installer}"
-          test -x "${NSH_INSTALL_DIR}/bin/nsh"
-          echo "${NSH_INSTALL_DIR}/bin" >> "${GITHUB_PATH}"
-          version_output="$("${NSH_INSTALL_DIR}/bin/nsh" --version)"
-          echo "${version_output}"
-          expected_version="${NSH_VERSION#v}"
-          case "${version_output}" in
-            *"${expected_version}"*) ;;
-            *)
-              echo "::error::Installed NSH version '${version_output}' does not match expected ${expected_version}"
-              exit 1
-              ;;
-          esac
-
-      - name: Patch Android build in temporary working copy
-        shell: bash
-        env:
-          ANDROID_BUILD: ${{ needs.detect.outputs.android_build }}
-          ANDROID_NOTES_PATH: ${{ needs.detect.outputs.android_notes_path }}
-        run: |
-          set -euo pipefail
-          test -s "${ANDROID_NOTES_PATH}"
-          node scripts/release/release.mjs patch-android-build "${ANDROID_BUILD}"
-
-      - name: Package formally signed Android APK
-        shell: bash
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        run: |
-          set -euo pipefail
           umask 077
           keystore_path="${RUNNER_TEMP}/android-release.keystore"
+          trap 'rm -f "${keystore_path}"' EXIT
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${keystore_path}"
-          chmod 600 "${keystore_path}"
           unset ANDROID_KEYSTORE_BASE64
-          test -s "${keystore_path}"
+          mkdir -p dist/mobile
+          apksigner sign \
+            --ks "${keystore_path}" \
+            --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --v4-signing-enabled false \
+            --out dist/mobile/Avalonz.apk \
+            "${RUNNER_TEMP}/android-prebuilt/Avalonz.apk"
 
-          nsh package \
-            --target android \
-            --abi arm64-v8a \
-            --format apk \
-            --keystore "${keystore_path}" \
-            --key-alias "${ANDROID_KEY_ALIAS}" \
-            --out dist/mobile \
-            mobile
-
-          rm -f "${keystore_path}"
+          expected_cert="$(keytool -exportcert -keystore "${keystore_path}" -alias "${ANDROID_KEY_ALIAS}" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | awk '{print $1}')"
+          echo "EXPECTED_CERT_SHA256=${expected_cert}" >> "${GITHUB_ENV}"
 
       - name: Verify signed Android APK with apksigner and aapt2
         shell: bash
@@ -943,8 +902,14 @@ jobs:
         run: |
           set -euo pipefail
           test -s dist/mobile/Avalonz.apk
-          "${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/apksigner" verify --verbose dist/mobile/Avalonz.apk
-          badging="$("${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/aapt2" dump badging dist/mobile/Avalonz.apk)"
+          zipalign -c 4 dist/mobile/Avalonz.apk
+          certs="$(apksigner verify --print-certs dist/mobile/Avalonz.apk)"
+          actual_cert="$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' <<< "${certs}")"
+          if [ "${actual_cert}" != "${EXPECTED_CERT_SHA256}" ]; then
+            echo "::error::Signed APK must have exactly one signer matching the release key."
+            exit 1
+          fi
+          badging="$(aapt2 dump badging dist/mobile/Avalonz.apk)"
           APK_BADGING="${badging}" node --input-type=module -e '
             import { parseApkBadging } from "./scripts/release/publish.mjs";
             const { versionCode, versionName } = parseApkBadging(process.env.APK_BADGING);

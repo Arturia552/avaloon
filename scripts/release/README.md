@@ -105,7 +105,9 @@ Android 清单示例（`url` 中的正式标签经 URL 编码，`+` 编码为 `%
 1. **Required reviewers**：指定有权限批准正式发版的维护者，确保每次正式签名发布与固定清单重建均须人工批准。
 2. **Deployment branches and tags**：选择 **Selected branches and tags**，仅允许 `main` 分支部署。
 
-审批前的 `detect`、`build-windows` 和 `build-android` 作业均未绑定 Environment 且仅拥有 `contents: read` 权限，无法访问正式签名密钥。Android 正式签名的打包步骤被安排在审批后的 `publish-android` 中执行。
+审批前的 `detect`、`build-windows` 和 `build-android` 作业均未绑定 Environment 且仅拥有 `contents: read` 权限，无法访问正式签名密钥。
+
+Android 仅在 `build-android` 中编译一次。预构建的 arm64-v8a APK 使用调试签名，作为 Actions 构件保留 7 天。审批后，`publish-android` 复核版本和构建号，下载该构件并校验 SHA-256，再用 `apksigner` 替换为正式签名。通过证书指纹、ZIP 对齐和版本校验后，工作流对正式 APK 执行 Cosign 签名并发布。若构件已过期，请重新运行完整工作流。
 
 ### 2.2 分支与标签保护建议
 
@@ -123,7 +125,7 @@ Android 清单示例（`url` 中的正式标签经 URL 编码，`+` 编码为 `%
 | `WINDOWS_UPDATE_PUBLIC_KEY` | Repository Variable | 可选 | 64 位小写十六进制 Ed25519 公钥。审批前 `build-windows` 与审批后 `publish-windows` 均通过 `vars.WINDOWS_UPDATE_PUBLIC_KEY` 读取，因此必须配置为仓库级 Variable；未设置时打包使用源码 `ext/workbench-native/src/windows_update.rs` 内置公钥，签名阶段自动由私钥推导并验签；若配置，必须与私钥推导公钥完全一致 |
 | `ANDROID_KEYSTORE_BASE64` | `release-android` Environment Secret | 必填 | Android 正式签名 JKS/PKCS12 keystore 文件的 Base64 编码内容（工作流解码前会自动剔除换行与空白） |
 | `ANDROID_KEY_ALIAS` | `release-android` Environment Secret | 必填 | Android 正式签名密钥别名（例如 `avalonz`） |
-| `ANDROID_KEYSTORE_PASSWORD` | `release-android` Environment Secret | 必填 | Android keystore 与私钥密码（NSH 使用同一密码，工作流通过 `NSH_KEYSTORE_PASSWORD` 传入 `nsh package`） |
+| `ANDROID_KEYSTORE_PASSWORD` | `release-android` Environment Secret | 必填 | Android keystore 与私钥使用同一密码，`apksigner` 从环境变量读取 |
 | `GITHUB_TOKEN` | GitHub Actions 自动提供 | 自动 | 仅用于当前仓库 Release 读写与拉取标签，无需额外配置 PAT 或任何第三方存储凭据 |
 
 生成 `ANDROID_KEYSTORE_BASE64` 内容示例：
