@@ -5,7 +5,7 @@ import {
   captionClass,discussionPillActiveSurface,discussionPillHoverSurface,discussionPillSurface,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pressTransition,space,spring,tooltip,typeClass,typeScale,
   scaledLineHeight,type SemanticTone
 } from '../../shared/ui';
-import type {ChoiceQuestion} from '../../shared/chat';
+import {recommendationForOption,type ChoiceQuestion} from '../../shared/chat';
 import type {DiscussionRound} from '../store/repoStore';
 import type {DiscussionDetail} from './DiscussionModal';
 
@@ -112,7 +112,7 @@ export function QuestionOptions(p:{compact?:boolean;question:()=>ChoiceQuestion;
     ? `group flex-row items-center ${layoutSpace.cardGap} px-4 py-3 rounded-xl bg-secondary/70 active:bg-accent checked:bg-accent ${focusRingClass}`
     : `group flex-row items-start ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-lg bg-muted/65 hover:bg-muted checked:bg-accent ${focusRingClass}`;
   function optionText(opt:()=>string,idx:()=>number,checked:()=>boolean){
-    const recommendation=()=>idx()===0?p.question().recommendation:null;
+    const recommendation=()=>recommendationForOption(p.question(),idx());
     return <View class="flex-1 gap-1" style={{minWidth:0}}>
       <View class={p.compact?'gap-1':'flex-row flex-wrap items-center gap-2'}>
         <Text class="text-foreground"

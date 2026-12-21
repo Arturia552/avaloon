@@ -1,4 +1,10 @@
-export type ChoiceQuestion = {prompt:string;mode:'single'|'multiple';options:string[];recommendation:string|null};
+export type ChoiceQuestion = {prompt:string;mode:'single'|'multiple';options:string[];recommendedIndex?:number|null;recommendation:string|null};
+
+export function recommendationForOption(question:ChoiceQuestion,index:number){
+  if(index!==question.recommendedIndex || !Number.isInteger(index) || index<0 || index>=question.options.length)return null;
+  return question.recommendation?.trim() || null;
+}
+
 export function isImageFilename(name:string){return /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(name);}
 export const mobileUploadPrefix='mobile-upload/';
 export const repoFilePrefix='repo-file:';

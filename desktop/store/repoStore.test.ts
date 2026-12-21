@@ -1,6 +1,7 @@
 import {effect,signal} from 'nsh';
 import {expect,test} from 'nsh/test';
 import {FederationSnapshotStore,SnapshotEngine} from 'workbench-native';
+import {recommendationForOption,type ChoiceQuestion} from '../../shared/chat';
 import {registerNativeEngines} from '../../shared/nativeEngines';
 import type {RequestFn} from '../../shared/request';
 import type {TerminalStreamEvent} from '../../shared/terminal';
@@ -564,6 +565,63 @@ test('repoStore guards FederationSnapshotStore against out-of-order full snapsho
     expect(mobileStore.snapshotStore()!.cursor('local',root)).toMatchObject({seq:5,afterMessage:2,afterTimeline:20});
   }finally{
     aliveMobile.set(false);
+  }
+});
+
+test('single and multiple choice recommendations follow only the supplied option index',()=>{
+  const reasons=(q:ChoiceQuestion)=>q.options.map((_,index)=>recommendationForOption(q,index));
+  for(const mode of ['single','multiple'] as const){
+    const question={mode,prompt:'选择方案',options:['甲','乙','丙'],recommendation:'建议选乙'};
+    expect(reasons({...question,recommendedIndex:1})).toEqual([null,'建议选乙',null]);
+    expect(reasons({...question,recommendedIndex:0,recommendation:'成本低'})).toEqual(['成本低',null,null]);
+    expect(reasons(question)).toEqual([null,null,null]);
+    for(const recommendedIndex of [null,-1,0.5,3]){
+      expect(reasons({...question,recommendedIndex})).toEqual([null,null,null]);
+    }
+    expect(reasons({...question,recommendedIndex:1,recommendation:null})).toEqual([null,null,null]);
+    expect(reasons({...question,recommendedIndex:1,recommendation:'  '})).toEqual([null,null,null]);
+  }
+});
+
+test('a manual answer is sent unchanged and does not hide a question with a different recommended index',async()=>{
+  const root='/repo/choice';
+  const makeSnap=(seq:number,recommendedIndex:number):RepoSnapshot=>({
+    seq,stateHash:'h'+seq,repo:{root,branch:'main',head:'aaa',changes:[]},
+    project:{root},spaces:[],tasks:[],messages:[],timeline:[],
+    requirements:[{
+      id:'r1',rev:1,goal:'选择方案',state:'draft',plan:null,error:null,base:'aaa',branch:'main',candidate:null,dir:null,
+      question:{mode:'single',prompt:'选择方案',options:['甲','乙'],recommendedIndex,recommendation:'成本低'}
+    }]
+  });
+  let snap=makeSnap(1,1);
+  const answers:object[]=[];
+  const request:RequestFn=async <T,>(route:string,body:object)=>{
+    if(route==='/projects' || route==='/projects/migrate')return [root] as T;
+    if(route==='/open' || route==='/snapshot')return snap as T;
+    if(route==='/coordinator'){
+      answers.push(body);
+      snap=makeSnap(2,0);
+      return snap as T;
+    }
+    throw new Error('unexpected '+route);
+  };
+  const storage={getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}};
+  const alive=signal(true);
+  let store!:ReturnType<typeof createRepoStore>;
+  effect(()=>{
+    if(alive())store=createRepoStore({request,storage});
+  });
+  try{
+    await waitForState(()=>!!store.snapshots()[root]);
+    await store.selectRequirement(root,'r1');
+    expect(store.activeQuestion()?.recommendedIndex).toBe(1);
+    const key=store.questionKey();
+    expect(await store.sendDiscussion(store.activeQuestion()!.options[0],[])).toBe(true);
+    expect(answers[0]).toMatchObject({action:'discuss',text:'甲'});
+    expect(store.questionKey()===key).toBe(false);
+    expect(store.activeQuestion()?.recommendedIndex).toBe(0);
+  }finally{
+    alive.set(false);
   }
 });
 

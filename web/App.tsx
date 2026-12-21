@@ -897,7 +897,8 @@ const repoSnapshots=new Map<string,RepoSnapshot>([[sampleRepoRoot,{
       question:{
         mode:'single',
         prompt:'检查器中的代码改动面板默认使用哪种视图？',
-        options:['多文件折叠统一补丁 (Unified)','逐文件左右分栏对比 (Split)'],
+        options:['逐文件左右分栏对比 (Split)','多文件折叠统一补丁 (Unified)'],
+        recommendedIndex:1,
         recommendation:'右侧检查器宽度较窄时，统一补丁更易阅读且支持行级引用。'
       },
       base:'f2d90328a1bc45de901234567890abcdef123456',

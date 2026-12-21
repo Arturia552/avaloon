@@ -1429,7 +1429,7 @@ export function createRepoStore(options:{
     const rows=savedMessages();
     const index=rows.findLastIndex(m=>(m.role==='lead' || m.role==='assistant') && (m.targetTaskId??null)===(q.targetTaskId??null));
     const source=q.sourceMessages??rows[index]?.id??index;
-    return JSON.stringify([draftKey(),source,q.targetTaskId,q.rev,q.prompt,q.mode,q.options,q.recommendation]);
+    return JSON.stringify([draftKey(),source,q.targetTaskId,q.rev,q.prompt,q.mode,q.options,q.recommendedIndex,q.recommendation]);
   });
   const activeQuestion=computed(()=>{
     const q=selectedRequirement()?.question??null;
