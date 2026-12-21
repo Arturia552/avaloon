@@ -107,7 +107,8 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
     loading.set(true);
     if(!silent)error.set('');
 
-    const task=(async():Promise<ComposerPredictConfig>=>{
+    let task:Promise<ComposerPredictConfig>|null=null;
+    const runLoad=async():Promise<ComposerPredictConfig>=>{
       try{
         const raw=await request<unknown>(
           COMPOSER_PREDICT_ROUTES.config,
@@ -146,7 +147,7 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
         return untracked(config);
       }finally{
         if(loadController===controller)loadController=null;
-        if(activeLoad===task){
+        if(task && activeLoad===task){
           activeLoad=null;
           activeLoadSilent=true;
         }
@@ -154,9 +155,10 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
           loading.set(false);
         }
       }
-    })();
+    };
+    task=runLoad();
 
-    activeLoad=task;
+    if(loadController===controller)activeLoad=task;
     return task;
   }
 

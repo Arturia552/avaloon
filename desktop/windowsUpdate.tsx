@@ -114,7 +114,7 @@ export function buildInstallConfirmOptions(release:Release,activeTasks:number,ac
 }
 
 export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOptions){
-  const current=options?.current??appInfo().version;
+  const current=options?.current??appInfo().version??'';
   const pollIntervalMs=options?.pollIntervalMs??DEFAULT_POLL_INTERVAL_MS;
   const storage=options?.storage??Storage;
   const confirm=options?.confirm??confirmAlert;
