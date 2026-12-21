@@ -12,6 +12,7 @@ import {SystemPanel,type RuntimeMachineOption} from './SystemPanel';
 import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './windowsUpdate';
 import {RepositoryWorkbench,TERMINAL_HEIGHT_STORAGE_KEY,parseStoredTerminalHeight,type MobileSessionActions} from './RepositoryWorkbench';
 import {AuthLoginModal} from './components/AuthLoginModal';
+import {ComposerPredictSettings} from './components/ComposerPredictSettings';
 import {RepoSidebar} from './components/RepoSidebar';
 import {RepoDialogs} from './components/RepoDialogs';
 import {CommandPaletteDialog,type PaletteAction} from './components/CommandPaletteDialog';
@@ -460,6 +461,20 @@ export function WorkbenchApp(p:{
     const id=runtimeMachineId();
     return id==='local'?p.request:(peerStore?.getStore(id).request??p.request);
   });
+
+  const runtimeStore=computed<RepoStore>(()=>{
+    const id=runtimeMachineId();
+    return !mobile && peerStore && id!=='local'?peerStore.getStore(id):localRepo;
+  });
+
+  const runtimeOffline=computed<boolean>(()=>{
+    const id=runtimeMachineId();
+    return resolveQuotaTarget(id).offline || runtimeStore().disconnected();
+  });
+
+  const runtimeTargetName=computed<string>(()=>
+    mobile?(p.remoteStatus?.()?.name??''):runtimeMachineName()
+  );
 
   const runtimeActiveTasks=computed<number>(()=>{
     const id=runtimeMachineId();
@@ -1024,6 +1039,15 @@ export function WorkbenchApp(p:{
                     }}
                     onOpenLogin={(id,opts)=>openAuthLogin({provider:id,machineId:runtimeMachineId(),switchAccount:opts?.switchAccount})}
                     onAuthMutated={handleSystemAuthMutated}/>
+                  <ComposerPredictSettings
+                    repo={runtimeStore()}
+                    open={settingsOpen() && activeTab()==='runtime'}
+                    inSheet={mobileSheet}
+                    remote={mobile}
+                    compact={compact()}
+                    offline={runtimeOffline()}
+                    machineName={runtimeTargetName()}
+                    refreshSeq={systemRefreshSeq}/>
                 </View>
               </If>
               <If when={displayTab()==='remote'}>
