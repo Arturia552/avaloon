@@ -933,24 +933,84 @@ pub(crate) fn request_for(
             "set-read-only" => {
                 let mode = read_only.context("缺少只读模式设置")?;
                 if mode != session_read_only(&r) {
+                    let state = r["state"].as_str().unwrap_or("");
+                    let has_pending_analysis = db
+                        .prepare(
+                            "SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL",
+                        )?
+                        .exists([&s])?;
+                    let has_active_tasks = db
+                        .prepare(
+                            "SELECT 1 FROM tasks WHERE requirement=? AND enabled=1 AND state IN ('running','waiting')",
+                        )?
+                        .exists([&s])?;
                     ensure!(
-                        matches!(r["state"].as_str(), Some("draft" | "paused" | "stopped"))
-                            && r["analyzing"] == 0
+                        r["analyzing"] == 0
                             && r["plan"].is_null()
-                            && r["candidate"].is_null()
-                            && r["candidate_run"].is_null()
-                            && !db.prepare("SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL")?.exists([&s])?
-                            && !db.prepare("SELECT 1 FROM tasks WHERE requirement=?")?.exists([&s])?,
-                        "仅空闲且没有待处理消息、计划、任务或候选的会话可切换只读模式，请等待分析结束或新建会话"
+                            && r["candidate_run"].as_str().is_none_or(str::is_empty)
+                            && !has_pending_analysis
+                            && !matches!(
+                                state,
+                                "running"
+                                    | "building"
+                                    | "delivering"
+                                    | "delivery_interrupted"
+                                    | "deleting"
+                                    | "handing_off"
+                                    | "handed_off"
+                            )
+                            && !has_active_tasks,
+                        "仅空闲且没有进行中的分析、计划或任务时可切换会话模式，请等待当前操作结束"
                     );
+                    let has_candidate = r["candidate"]
+                        .as_str()
+                        .is_some_and(|candidate| !candidate.trim().is_empty());
+                    if mode {
+                        ensure!(
+                            !has_candidate || matches!(state, "merged" | "applied" | "completed"),
+                            "存在未交付的候选提交，请先合并或应用后再切回原生对话"
+                        );
+                    }
+                    let (next_branch, next_base) = if !mode
+                        && !has_candidate
+                        && (r["branch"].as_str().is_none_or(str::is_empty)
+                            || r["base"].as_str().is_none_or(str::is_empty))
+                    {
+                        match refresh_meta(st, &root) {
+                            Ok(meta) => (
+                                meta["branch"].as_str().unwrap_or_default().to_owned(),
+                                meta["head"].as_str().unwrap_or_default().to_owned(),
+                            ),
+                            Err(err) => {
+                                log::warn!("切入编排模式时刷新仓库分支基线失败: {err}");
+                                (
+                                    r["branch"].as_str().unwrap_or_default().to_owned(),
+                                    r["base"].as_str().unwrap_or_default().to_owned(),
+                                )
+                            }
+                        }
+                    } else {
+                        (
+                            r["branch"].as_str().unwrap_or_default().to_owned(),
+                            r["base"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    };
+                    let next_state =
+                        if mode && !has_candidate && !matches!(state, "merged" | "applied") {
+                            "draft"
+                        } else {
+                            state
+                        };
                     discarded_thread = coordinator::storage::reset_idle(db, &s)?;
                     db.execute(
                         "UPDATE sessions
                          SET read_only=?1,
-                             state=CASE WHEN ?1 THEN 'draft' ELSE state END,
-                             question=CASE WHEN ?1 THEN NULL ELSE question END
-                         WHERE id=?2",
-                        params![mode, s],
+                             state=?2,
+                             question=CASE WHEN ?1 THEN NULL ELSE question END,
+                             branch=?3,
+                             base=?4
+                         WHERE id=?5",
+                        params![mode, next_state, next_branch, next_base, s],
                     )?;
                 }
             }

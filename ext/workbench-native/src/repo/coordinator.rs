@@ -33,6 +33,11 @@ pub(crate) use session::cleanup;
 use std::{path::Path, sync::Arc, time::Instant};
 
 const NATIVE_HISTORY_LIMIT: usize = 32;
+const NATIVE_COMPLETED_TASKS_LIMIT: usize = 8;
+const NATIVE_TASK_SUMMARY_MAX_CHARS: usize = 400;
+const NATIVE_TASK_SUMMARIES_TOTAL_CHARS: usize = 1_600;
+const NATIVE_COMPACT_TASK_SUMMARY_MAX_CHARS: usize = 200;
+const NATIVE_COMPACT_TASK_SUMMARIES_TOTAL_CHARS: usize = 600;
 const NATIVE_COMPACT_MESSAGE_MAX_CHARS: usize = HISTORY_MESSAGE_MAX_CHARS / 2;
 const NATIVE_COMPACT_HISTORY_TOTAL_CHARS: usize = HISTORY_MESSAGES_TOTAL_CHARS / 4;
 const NATIVE_COMPACT_LATEST_LEAD_MAX_CHARS: usize = NATIVE_COMPACT_HISTORY_TOTAL_CHARS * 3 / 4;
@@ -145,8 +150,51 @@ fn format_native_history(messages: &[Value]) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+fn format_native_completed_tasks(tasks: &[Value], compact: bool) -> Option<String> {
+    let (per_task, mut remaining) = if compact {
+        (
+            NATIVE_COMPACT_TASK_SUMMARY_MAX_CHARS,
+            NATIVE_COMPACT_TASK_SUMMARIES_TOTAL_CHARS,
+        )
+    } else {
+        (
+            NATIVE_TASK_SUMMARY_MAX_CHARS,
+            NATIVE_TASK_SUMMARIES_TOTAL_CHARS,
+        )
+    };
+    let mut kept_rev = Vec::new();
+    for task in tasks.iter().rev() {
+        let summary = task["summary"].as_str().unwrap_or("").trim();
+        if summary.is_empty() {
+            continue;
+        }
+        let cap = per_task.min(remaining);
+        if cap == 0 {
+            break;
+        }
+        let (trimmed, count) = truncate_chars_counted(summary, cap);
+        remaining = remaining.saturating_sub(count);
+        let key = task["plan_key"].as_str().unwrap_or("").trim();
+        let title = task["title"].as_str().unwrap_or("").trim();
+        let workspace = task["workspace"].as_str().unwrap_or("worktree").trim();
+        let label = match (title.is_empty(), key.is_empty() || key == title) {
+            (false, false) => format!("{title}（{key}）"),
+            (false, true) => title.to_owned(),
+            (true, false) => key.to_owned(),
+            (true, true) => "任务".to_owned(),
+        };
+        kept_rev.push(format!("- [{workspace}] {label}：{trimmed}"));
+    }
+    if kept_rev.is_empty() {
+        return None;
+    }
+    kept_rev.reverse();
+    Some(format!("近期已完成任务摘要：\n{}", kept_rev.join("\n")))
+}
+
 fn build_native_fallback_prompt(
     mut history: Vec<Value>,
+    completed_tasks: &[Value],
     current_prompt: String,
     compact: bool,
 ) -> (String, bool) {
@@ -177,11 +225,18 @@ fn build_native_fallback_prompt(
         }
     }
     truncate_history_messages(&mut history, None, per_message, latest_lead, total_budget);
-    match format_native_history(&history) {
-        Some(prefix) if current_prompt.is_empty() => (prefix, true),
-        Some(prefix) => (format!("{prefix}\n\n{current_prompt}"), true),
-        None => (current_prompt, false),
+    let mut sections = Vec::new();
+    if let Some(history_block) = format_native_history(&history) {
+        sections.push(history_block);
     }
+    if let Some(tasks_block) = format_native_completed_tasks(completed_tasks, compact) {
+        sections.push(tasks_block);
+    }
+    let has_history = !sections.is_empty();
+    if !current_prompt.is_empty() {
+        sections.push(current_prompt);
+    }
+    (sections.join("\n\n"), has_history)
 }
 
 fn native_direct_title(db: &Connection, session_id: &str) -> Result<Option<String>> {
@@ -428,7 +483,7 @@ impl Analysis {
         } else {
             HISTORY_MESSAGE_MAX_CHARS
         } + 1) as i64;
-        let (lead, session, mut current_message, history) = st.read(|db| {
+        let (lead, session, mut current_message, history, completed_tasks) = st.read(|db| {
             self.current(db)?;
             let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
             let session = if recovery.is_some() {
@@ -442,7 +497,7 @@ impl Analysis {
                  FROM messages WHERE requirement=? AND id=?",
                 params![s, source],
             )?;
-            let history = if session.thread.is_none() {
+            let (history, completed_tasks) = if session.thread.is_none() {
                 let latest_lead_id: Option<i64> = db
                     .query_row(
                         "SELECT id FROM messages
@@ -452,7 +507,7 @@ impl Analysis {
                         |row| row.get(0),
                     )
                     .optional()?;
-                rows(
+                let history = rows(
                     db,
                     "SELECT id,role,content,attachments AS 'attachments:json'
                      FROM (SELECT id,role,CASE WHEN id=? THEN content ELSE substr(content,1,?) END AS content,attachments
@@ -466,11 +521,42 @@ impl Analysis {
                         source,
                         NATIVE_HISTORY_LIMIT as i64
                     ],
-                )?
+                )?;
+                let completed_tasks = rows(
+                    db,
+                    "WITH latest_summary AS (
+                         SELECT task, id, json_extract(event,'$.text') AS summary,
+                                ROW_NUMBER() OVER (PARTITION BY task ORDER BY id DESC) AS rn
+                         FROM timeline
+                         WHERE requirement=?1 AND task IS NOT NULL AND json_extract(event,'$.kind')='summary'
+                     )
+                     SELECT plan_key, title, workspace, summary
+                     FROM (
+                         SELECT t.plan_key,
+                                t.definition->>'$.title' AS title,
+                                coalesce(t.definition->>'$.workspace','worktree') AS workspace,
+                                ls.summary AS summary,
+                                coalesce(ls.id, 0) AS summary_id,
+                                t.ordinal,
+                                t.rowid AS task_rowid
+                         FROM tasks t
+                         JOIN latest_summary ls ON ls.task=t.id AND ls.rn=1
+                         WHERE t.requirement=?1
+                           AND t.enabled=1
+                           AND t.state='artifact_ready'
+                           AND ls.summary IS NOT NULL
+                           AND trim(ls.summary, char(9, 10, 13, 32)) != ''
+                         ORDER BY summary_id DESC, t.ordinal DESC, t.rowid DESC
+                         LIMIT ?2
+                     )
+                     ORDER BY summary_id ASC, ordinal ASC, task_rowid ASC",
+                    params![s, NATIVE_COMPLETED_TASKS_LIMIT as i64],
+                )?;
+                (history, completed_tasks)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            Ok((lead, session, current_message, history))
+            Ok((lead, session, current_message, history, completed_tasks))
         })?;
         let image_dir = tempfile::tempdir()?;
         let images = prepare_attachments(st, &mut current_message, image_dir.path(), true)?;
@@ -489,7 +575,7 @@ impl Analysis {
             (current_prompt, "resume")
         } else {
             let (prompt, has_history) =
-                build_native_fallback_prompt(history, current_prompt, compact);
+                build_native_fallback_prompt(history, &completed_tasks, current_prompt, compact);
             (prompt, if has_history { "fallback" } else { "direct" })
         };
         let gate = st.gate("session", s);
@@ -1125,6 +1211,7 @@ mod tests {
                 json!({"id": 1, "role": "assistant", "content": older}),
                 json!({"id": 2, "role": "assistant", "content": mid_latest}),
             ],
+            &[],
             "按推荐来".into(),
             false,
         );
@@ -1140,6 +1227,7 @@ mod tests {
                 json!({"id": 1, "role": "lead", "content": older}),
                 json!({"id": 2, "role": "lead", "content": long_latest}),
             ],
+            &[],
             "继续".into(),
             false,
         );
@@ -1154,6 +1242,7 @@ mod tests {
                 json!({"id": 1, "role": "lead", "content": older}),
                 json!({"id": 2, "role": "lead", "content": long_latest}),
             ],
+            &[],
             "继续".into(),
             true,
         );
@@ -1243,6 +1332,156 @@ mod tests {
         assert!(compact_prompt.contains(":LATEST_NATIVE_REC"));
         assert!(!compact_prompt.contains(":OLD_NATIVE_TAIL"));
         assert!(compact_prompt.chars().count() < normal_prompt.chars().count());
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_native_direct_includes_recent_completed_task_summaries_and_skips_when_resuming()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let st = State::open(tmp.path())?;
+        let long_direct_summary = labeled("DIRECT_HEAD:", 'd', ":DIRECT_TAIL", 500);
+        let source = st.write("root", |db| {
+            db.execute("INSERT INTO projects VALUES('root')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,read_only,analyzing,analysis)
+                 VALUES('native_tasks','root','','main','base',1,1,'tok')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('native_tasks','user','帮我调研并修改')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('native_tasks','lead','已派发只读和直改任务')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('native_tasks','user','切回原生对话后总结一下')",
+                [],
+            )?;
+            let source = db.last_insert_rowid();
+
+            let ro_def = json!({"key":"audit","title":"只读调研","delivery":"调研","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"readonly"});
+            let direct_def = json!({"key":"patch","title":"原地修复","delivery":"修改","dependsOn":["audit"],"paths":["a.rs"],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"direct"});
+            let old_def = json!({"key":"superseded","title":"旧任务","delivery":"旧","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"direct"});
+            let failed_def = json!({"key":"broken","title":"失败任务","delivery":"失败","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"direct"});
+            let blank_def = json!({"key":"blank","title":"空摘要","delivery":"空","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"readonly"});
+
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
+                 VALUES('t_ro','native_tasks','audit',?1,0,'artifact_ready',1),
+                       ('t_direct','native_tasks','patch',?2,1,'artifact_ready',1),
+                       ('t_old','native_tasks','superseded',?3,2,'artifact_ready',0),
+                       ('t_failed','native_tasks','broken',?4,3,'failed',1),
+                       ('t_blank','native_tasks','blank',?5,4,'artifact_ready',1)",
+                params![
+                    ro_def.to_string(),
+                    direct_def.to_string(),
+                    old_def.to_string(),
+                    failed_def.to_string(),
+                    blank_def.to_string(),
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO timeline(requirement,task,attempt,at,event)
+                 VALUES('native_tasks','t_ro','a1',1,?1),
+                       ('native_tasks','t_ro','a2',2,?2),
+                       ('native_tasks','t_direct','a3',3,?3),
+                       ('native_tasks','t_old','a4',4,?4),
+                       ('native_tasks','t_failed','a5',5,?5),
+                       ('native_tasks','t_blank','a6',6,?6)",
+                params![
+                    json!({"kind":"summary","text":"过期的调研结论"}).to_string(),
+                    json!({"kind":"summary","text":"最新调研结论：发现模式切换限制"}).to_string(),
+                    json!({"kind":"summary","text":long_direct_summary}).to_string(),
+                    json!({"kind":"summary","text":"被替换任务摘要"}).to_string(),
+                    json!({"kind":"summary","text":"失败任务摘要"}).to_string(),
+                    json!({"kind":"summary","text":" \n\t "}).to_string(),
+                ],
+            )?;
+            Ok(source)
+        })?;
+
+        let make_analysis = || Analysis {
+            st: Arc::clone(&st),
+            session: "native_tasks".into(),
+            root: "root".into(),
+            token: "tok".into(),
+            source,
+            kind: Arc::new(AnalysisKind::Normal),
+            cancel: Cancellation::default(),
+            provider_session: Session::default(),
+            repair_conflicts: None,
+        };
+
+        let normal = make_analysis().prepare_native_direct(None)?;
+        let PreparedMode::NativeDirect {
+            prompt: normal_prompt,
+            sync_mode: normal_mode,
+        } = normal.mode
+        else {
+            anyhow::bail!("expected native direct mode");
+        };
+        assert_eq!(normal_mode, "fallback");
+        assert!(normal_prompt.contains("近期对话历史：\n"));
+        assert!(normal_prompt.contains("近期已完成任务摘要：\n"));
+        let ro_pos = normal_prompt
+            .find("- [readonly] 只读调研（audit）：最新调研结论：发现模式切换限制")
+            .context("missing readonly summary")?;
+        let direct_pos = normal_prompt
+            .find("- [direct] 原地修复（patch）：DIRECT_HEAD:")
+            .context("missing direct summary")?;
+        assert!(ro_pos < direct_pos, "completed summaries should stay chronological");
+        assert!(normal_prompt.contains("...[已截断]"));
+        assert!(!normal_prompt.contains(":DIRECT_TAIL"));
+        assert!(!normal_prompt.contains("过期的调研结论"));
+        assert!(!normal_prompt.contains("被替换任务摘要"));
+        assert!(!normal_prompt.contains("失败任务摘要"));
+        assert!(!normal_prompt.contains("空摘要"));
+        assert!(normal_prompt.ends_with("\n\n切回原生对话后总结一下"));
+
+        let compact = make_analysis().prepare_native_direct(Some(provider::Recovery::Compact))?;
+        let PreparedMode::NativeDirect {
+            prompt: compact_prompt,
+            sync_mode: compact_mode,
+        } = compact.mode
+        else {
+            anyhow::bail!("expected native direct mode");
+        };
+        assert_eq!(compact_mode, "fallback");
+        assert!(compact_prompt.contains("近期已完成任务摘要：\n"));
+        assert!(compact_prompt.contains("最新调研结论：发现模式切换限制"));
+        assert!(compact_prompt.chars().count() < normal_prompt.chars().count());
+
+        let thread_id = uuid::Uuid::new_v4().to_string();
+        st.write_silent(|db| {
+            storage::commit(
+                db,
+                "native_tasks",
+                "tok",
+                &storage::CoordinatorState {
+                    provider: "codex".into(),
+                    model: None,
+                    thread: thread_id,
+                    protocol_version: session::NATIVE_DIRECT_PROTOCOL_VERSION,
+                    last_message_id: source - 1,
+                    context_snapshot: json!({}),
+                    valid: true,
+                },
+            )?;
+            Ok(())
+        })?;
+        let resumed = make_analysis().prepare_native_direct(None)?;
+        let PreparedMode::NativeDirect {
+            prompt: resumed_prompt,
+            sync_mode: resumed_mode,
+        } = resumed.mode
+        else {
+            anyhow::bail!("expected native direct mode");
+        };
+        assert_eq!(resumed_mode, "resume");
+        assert_eq!(resumed_prompt, "切回原生对话后总结一下");
         Ok(())
     }
 }

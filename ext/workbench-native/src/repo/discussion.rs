@@ -303,7 +303,7 @@ pub(super) fn build_coordinator_context(
         AnalysisKind::Normal => db
             .query_row(
                 "SELECT discussion FROM messages WHERE requirement=? AND id<? AND target_task_id IS NULL
-                 AND (role='lead' OR discussion IS NOT NULL) ORDER BY id DESC LIMIT 1",
+                 AND (role!='user' OR discussion IS NOT NULL) ORDER BY id DESC LIMIT 1",
                 params![s, source],
                 |row| row.get(0),
             )
@@ -328,7 +328,7 @@ pub(super) fn build_coordinator_context(
     let latest_lead_id: Option<i64> = if message_limit > 1 {
         db.query_row(
             "SELECT id FROM messages
-             WHERE requirement=? AND id<? AND role='lead'
+             WHERE requirement=? AND id<? AND role!='user'
                AND (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
              ORDER BY id DESC LIMIT 1",
             params![s, source, source],

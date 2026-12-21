@@ -362,7 +362,10 @@ pub(crate) fn json_byte_len<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
 }
 
 fn is_terminal_session_state(state: Option<&str>) -> bool {
-    matches!(state, Some("merged" | "applied" | "failed" | "stopped"))
+    matches!(
+        state,
+        Some("merged" | "applied" | "completed" | "failed" | "stopped")
+    )
 }
 
 fn strip_timeline_raw_updates(rows: &mut [Value]) {

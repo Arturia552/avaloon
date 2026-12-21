@@ -216,6 +216,7 @@ fn compute_session_fingerprint(
                 "state": t["state"],
                 "stage": t["stage"],
                 "error": t["error"],
+                "summaryLen": t["summary"].as_str().map_or(0, str::len),
             })
         })
         .collect();
@@ -244,6 +245,13 @@ fn compute_session_fingerprint(
         "review": review_state,
         "latestVerificationId": latest_verification_id,
     }))
+}
+
+fn is_ineligible_session_state(state: Option<&str>) -> bool {
+    matches!(
+        state,
+        Some("deleting" | "handing_off" | "handed_off" | "delivering" | "merged" | "applied")
+    )
 }
 
 fn load_predict_snapshot(
@@ -352,13 +360,11 @@ fn load_predict_snapshot(
         review.as_ref(),
     )?;
 
+    // Completed non-worktree sessions remain eligible for follow-up questions and new tasks.
     let terminal_or_busy = session["analyzing"] == 1
         || has_pending_analysis
         || messages.is_empty()
-        || matches!(
-            session["state"].as_str(),
-            Some("deleting" | "handing_off" | "handed_off" | "delivering" | "merged" | "applied")
-        );
+        || is_ineligible_session_state(session["state"].as_str());
 
     let lead_config = session["lead_config"]
         .as_str()
@@ -775,6 +781,136 @@ mod tests {
                 (Some("fixture-predict".to_owned()), None),
                 (Some("fixture-predict".to_owned()), Some("high".to_owned())),
             ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn predict_allows_completed_non_worktree_sessions_and_tracks_mode_changes() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_string_lossy().into_owned();
+        let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&captured_prompts);
+
+        let mut st = State::open(&tmp.path().join("state"))?;
+        let runner = &mut Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent;
+        runner.mock_models = Some(json!([{
+            "model": "fixture-predict",
+            "displayName": "Predict",
+            "hidden": false,
+            "isDefault": true,
+            "defaultReasoningEffort": "medium",
+            "inputModalities": ["text"],
+            "supportedReasoningEfforts": [
+                { "reasoningEffort": "low", "description": "Low" }
+            ]
+        }]));
+        runner.mock = Some(Box::new(move |_config, args, _cancel| {
+            seen.lock()
+                .expect("captured predict prompt lock poisoned")
+                .push(args.prompt.to_owned());
+            Ok(json!({ "suggestion": "继续追问改动细节" }).to_string())
+        }));
+
+        let task_def = json!({
+            "key": "patch",
+            "title": "原地修改",
+            "delivery": "原地修改配置",
+            "dependsOn": [],
+            "paths": ["app.txt"],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "handoff": "",
+            "workspace": "direct"
+        });
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES(?1)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, branch, base, read_only)
+                 VALUES('s_done', ?1, '测试完成态', 'completed', 'main', 'base', 0)",
+                [&root],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement, role, content)
+                 VALUES('s_done', 'user', '请直接改 app.txt'),
+                       ('s_done', 'lead', '已派发直改任务')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, stage)
+                 VALUES('t_patch', 's_done', 'patch', ?1, 0, 'artifact_ready', '已完成')",
+                [task_def.to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO timeline(requirement, task, attempt, at, event)
+                 VALUES('s_done', 't_patch', 'att-1', 1, ?1)",
+                [json!({"kind": "summary", "text": "已原地更新 app.txt"}).to_string()],
+            )?;
+            Ok(())
+        })?;
+
+        let completed_snap = st.read_snapshot(|db| load_predict_snapshot(db, &root, "s_done"))?;
+        assert!(completed_snap.eligible);
+        assert_eq!(completed_snap.session_for_prompt["state"], "completed");
+        assert_eq!(completed_snap.session_for_prompt["hasCandidate"], false);
+        assert_eq!(completed_snap.tasks.len(), 1);
+        assert_eq!(completed_snap.tasks[0]["summary"], "已原地更新 app.txt");
+        assert_eq!(completed_snap.tasks[0]["definition"]["workspace"], "direct");
+
+        let reply = request_async(
+            &st,
+            PREDICT_ROUTE,
+            &json!({ "root": &root, "requirement": "s_done" }),
+        )
+        .await?;
+        assert_eq!(reply["suggestion"], "继续追问改动细节");
+        {
+            let prompts = captured_prompts
+                .lock()
+                .expect("captured predict prompt lock poisoned");
+            assert_eq!(prompts.len(), 1);
+            assert!(prompts[0].contains("\"state\":\"completed\""));
+            assert!(prompts[0].contains("已原地更新 app.txt"));
+        }
+
+        st.write_silent(|db| {
+            db.execute("UPDATE sessions SET read_only=1 WHERE id='s_done'", [])?;
+            Ok(())
+        })?;
+        let native_snap = st.read_snapshot(|db| load_predict_snapshot(db, &root, "s_done"))?;
+        assert!(native_snap.eligible);
+        assert_ne!(
+            completed_snap.server_fingerprint,
+            native_snap.server_fingerprint
+        );
+
+        for terminal in ["merged", "applied"] {
+            st.write_silent(|db| {
+                db.execute(
+                    "UPDATE sessions SET state=?1, candidate='sha-1' WHERE id='s_done'",
+                    [terminal],
+                )?;
+                Ok(())
+            })?;
+            let snap = st.read_snapshot(|db| load_predict_snapshot(db, &root, "s_done"))?;
+            assert!(!snap.eligible, "{terminal} must be ineligible");
+            let skipped = request_async(
+                &st,
+                PREDICT_ROUTE,
+                &json!({ "root": &root, "requirement": "s_done" }),
+            )
+            .await?;
+            assert!(skipped["suggestion"].is_null());
+        }
+        assert_eq!(
+            captured_prompts
+                .lock()
+                .expect("captured predict prompt lock poisoned")
+                .len(),
+            1
         );
         Ok(())
     }
