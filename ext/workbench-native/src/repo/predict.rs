@@ -485,6 +485,7 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
     let slot_guard = st.begin_predict(&root, &requirement, request_id);
     let cancel = slot_guard.cancellation();
 
+    let resolve_lowest_effort = snapshot.config.model.is_none();
     let effective_config = match snapshot.config.model {
         Some(configured) => configured,
         None => AgentConfig {
@@ -523,6 +524,7 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
             .run_composer_predict_async(
                 &options_dir,
                 effective_config,
+                resolve_lowest_effort,
                 system_prompt.as_deref(),
                 &prompt,
                 schema,
@@ -650,5 +652,130 @@ pub(crate) fn request(st: &Arc<State>, route: &str, body: &Value) -> Result<Valu
         CANCEL_ROUTE => cancel_sync(st, body),
         PREDICT_ROUTE => process::runtime()?.block_on(predict_async(st, body)),
         _ => bail!("不支持的预测路由 {route}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn predict_resolves_lowest_effort_only_when_following_lead_model() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_string_lossy().into_owned();
+        let captured = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let seen = Arc::clone(&captured);
+
+        let mut st = State::open(&tmp.path().join("state"))?;
+        let runner = &mut Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent;
+        runner.mock_models = Some(json!([{
+            "model": "fixture-predict",
+            "displayName": "Predict",
+            "hidden": false,
+            "isDefault": true,
+            "defaultReasoningEffort": "medium",
+            "inputModalities": ["text"],
+            "supportedReasoningEfforts": [
+                { "reasoningEffort": "low", "description": "Low" },
+                { "reasoningEffort": "medium", "description": "Medium" },
+                { "reasoningEffort": "high", "description": "High" }
+            ]
+        }]));
+        runner.mock = Some(Box::new(move |config, _args, _cancel| {
+            seen.lock()
+                .expect("captured predict config lock poisoned")
+                .push((config.model.clone(), config.effort.clone()));
+            Ok(json!({ "suggestion": "继续检查" }).to_string())
+        }));
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES(?1)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, branch, base, lead_config)
+                 VALUES('s1', ?1, '测试', 'main', 'main', ?2)",
+                params![
+                    &root,
+                    json!({
+                        "provider": "codex",
+                        "model": "fixture-predict",
+                        "effort": "high"
+                    })
+                    .to_string(),
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO messages(id, requirement, role, content)
+                 VALUES(1, 's1', 'user', '请检查改动')",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        let follow = request_async(
+            &st,
+            PREDICT_ROUTE,
+            &json!({ "root": &root, "requirement": "s1" }),
+        )
+        .await?;
+        assert_eq!(follow["suggestion"], "继续检查");
+
+        request_async(
+            &st,
+            CONFIGURE_ROUTE,
+            &json!({
+                "enabled": true,
+                "model": {
+                    "provider": "codex",
+                    "model": "fixture-predict",
+                    "effort": null
+                }
+            }),
+        )
+        .await?;
+        let explicit_default = request_async(
+            &st,
+            PREDICT_ROUTE,
+            &json!({ "root": &root, "requirement": "s1" }),
+        )
+        .await?;
+        assert_eq!(explicit_default["suggestion"], "继续检查");
+
+        request_async(
+            &st,
+            CONFIGURE_ROUTE,
+            &json!({
+                "enabled": true,
+                "model": {
+                    "provider": "codex",
+                    "model": "fixture-predict",
+                    "effort": "high"
+                }
+            }),
+        )
+        .await?;
+        let explicit_high = request_async(
+            &st,
+            PREDICT_ROUTE,
+            &json!({ "root": &root, "requirement": "s1" }),
+        )
+        .await?;
+        assert_eq!(explicit_high["suggestion"], "继续检查");
+
+        let seen = captured
+            .lock()
+            .expect("captured predict config lock poisoned")
+            .clone();
+        assert_eq!(
+            seen,
+            vec![
+                (Some("fixture-predict".to_owned()), Some("low".to_owned())),
+                (Some("fixture-predict".to_owned()), None),
+                (Some("fixture-predict".to_owned()), Some("high".to_owned())),
+            ]
+        );
+        Ok(())
     }
 }

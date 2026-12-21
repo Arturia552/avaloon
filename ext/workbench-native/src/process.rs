@@ -1911,12 +1911,13 @@ impl Agent {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "composer prediction needs distinct options_dir, config, prompt parts, schema, timeout, and cancellation"
+        reason = "composer prediction needs distinct options_dir, config, effort policy, prompt parts, schema, timeout, and cancellation"
     )]
     pub(crate) async fn run_composer_predict_async(
         &self,
         options_dir: &Path,
         stored: crate::AgentConfig,
+        resolve_lowest_effort: bool,
         system_prompt: Option<&str>,
         prompt: &str,
         schema: &str,
@@ -1927,7 +1928,7 @@ impl Agent {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut config = RoleConfig::try_from(stored.clone())?;
         let mut resolved_lowest_effort = false;
-        if config.effort().is_none() {
+        if resolve_lowest_effort && config.effort().is_none() {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             ensure!(!remaining.is_zero(), "预测超时");
             let probe_limit = remaining.min(PREDICT_EFFORT_PROBE_TIMEOUT);
@@ -2571,6 +2572,79 @@ mod watchdog_tests {
             "unexpected silence timeout: {err}"
         );
         assert!(err.contains("sep-tick-"), "missing stdout tail: {err}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod predict_effort_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn composer_predict_resolves_lowest_effort_only_when_requested() -> Result<()> {
+        let captured = std::sync::Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen = std::sync::Arc::clone(&captured);
+        let agent = Agent {
+            mock_models: Some(json!([{
+                "model": "fixture-predict",
+                "displayName": "Predict",
+                "hidden": false,
+                "isDefault": true,
+                "defaultReasoningEffort": "medium",
+                "inputModalities": ["text"],
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "low", "description": "Low" },
+                    { "reasoningEffort": "medium", "description": "Medium" },
+                    { "reasoningEffort": "high", "description": "High" }
+                ]
+            }])),
+            mock: Some(Box::new(move |config, _args, _cancel| {
+                seen.lock()
+                    .expect("captured effort lock poisoned")
+                    .push(config.effort.clone());
+                Ok(json!({ "suggestion": "继续检查" }).to_string())
+            })),
+            ..Agent::default()
+        };
+
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancellation::default();
+        let config = crate::AgentConfig {
+            provider: "codex".into(),
+            model: Some("fixture-predict".into()),
+            effort: None,
+        };
+
+        agent
+            .run_composer_predict_async(
+                dir.path(),
+                config.clone(),
+                false,
+                None,
+                "prompt",
+                "{}",
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .await?;
+        agent
+            .run_composer_predict_async(
+                dir.path(),
+                config,
+                true,
+                None,
+                "prompt",
+                "{}",
+                Duration::from_secs(5),
+                &cancel,
+            )
+            .await?;
+
+        let seen = captured
+            .lock()
+            .expect("captured effort lock poisoned")
+            .clone();
+        assert_eq!(seen, vec![None, Some("low".to_owned())]);
         Ok(())
     }
 }
