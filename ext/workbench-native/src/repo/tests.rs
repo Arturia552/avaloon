@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn legacy_choice_keeps_its_reason_without_an_index() -> Result<()> {
+    let choice: Choice = serde_json::from_value(json!({
+        "mode":"single","prompt":"范围","options":["全部","部分"],"recommendation":"覆盖全部场景"
+    }))?;
+    assert_eq!(choice.recommended_index, None);
+    assert_eq!(choice.recommendation.as_deref(), Some("覆盖全部场景"));
+    Ok(())
+}
+
+#[test]
 fn rejected_decisions_preserve_the_candidate_tasks_and_question() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut st = State::open(tmp.path())?;
@@ -10,7 +20,7 @@ fn rejected_decisions_preserve_the_candidate_tasks_and_question() -> Result<()> 
         let mut decision = json!({
             "intent":"clarify","title":"","message":"确认范围","tasks":[],"cancelTasks":[],
             "fullTest":false,"reviewTests":false,
-            "question":{"mode":"single","prompt":"范围","options":["全部","部分"],"recommendation":null}
+            "question":{"mode":"single","prompt":"范围","options":["全部","部分"],"recommendedIndex":null,"recommendation":null}
         });
         match field(&ctx["session"], "id")? {
             "add" => {
@@ -1941,6 +1951,7 @@ fn review_decision(intent: &str) -> Value {
                 "mode": "single",
                 "prompt": "请选择修复策略",
                 "options": ["保守修复", "重构修复"],
+                "recommendedIndex": null,
                 "recommendation": null
             },
             "fullTest": false,

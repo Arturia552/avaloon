@@ -70,7 +70,7 @@ const COORDINATOR_PLAN_FROM_DISCUSSION_NOTICE: &str = concat!(
 
 const COORDINATOR_GRILL_DISCUSSION_PROTOCOL: &str = concat!(
     "本轮填写 discussion。confirmedItems 完整列出用户已明确的事项，移除被纠正的旧约定。message 简短回应本轮反馈。",
-    "有待决问题时 status=awaitingAnswer，intent=clarify，question 只问一个选择题并给出推荐，summary 留空。",
+    "有待决问题时 status=awaitingAnswer，intent=clarify，question 只问一个选择题，summary 留空。有依据时推荐一项并说明选择该项的理由。",
     "讨论收敛时 status=awaitingConfirmation，将完整共识方案原文写入 discussion.summary，保留 Markdown 标题、列表、顺序和全部细节。",
     "仅当用户明确认可已展示的 previousDiscussion.summary 且未提出修改时返回 confirmed。回答单个问题或继续讨论不算认可。",
     "讨论收敛或用户确认尚无计划的方案时，纯概念讨论或用户明确不拆任务则返回 reply，",
@@ -872,7 +872,8 @@ fn append_coordinator_skills(
     }
 
     let mut rules = format!(
-        "- 范围：{READ_ONLY_RULES}不得直接执行子任务。遵守本轮的意图、讨论和派工规则。\n- 输出格式：严格按 JSON Schema 返回 Decision，title 用简短中文，message 用中文 Markdown。仅澄清时填 question，提供 2 到 8 个非空选项，其余填 null。\n- 验证禁令：{READ_ONLY_VERIFICATION}"
+        "- 范围：{READ_ONLY_RULES}不得直接执行子任务。遵守本轮的意图、讨论和派工规则。\n- 输出格式：严格按 JSON Schema 返回 Decision，title 用简短中文，message 用中文 Markdown。仅澄清时填 question，提供 2 到 8 个非空选项，其余填 null。\
+         保持 options 原始顺序。推荐时 recommendedIndex 填从 0 开始的整数索引，recommendation 写明推荐 options[recommendedIndex] 的具体理由。无推荐时 recommendedIndex 和 recommendation 均填 null。\n- 验证禁令：{READ_ONLY_VERIFICATION}"
     );
     if allow_review
         && skills

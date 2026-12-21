@@ -169,7 +169,7 @@ pub enum ChoiceMode {
 
 /// 协调员在 clarify 阶段向用户发起的结构化选择题。
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Choice {
     /// 向用户提问的简明中文题干。
     pub prompt: String,
@@ -177,7 +177,9 @@ pub struct Choice {
     pub mode: ChoiceMode,
     /// 供用户选择的 2 到 8 个非空选项文案。
     pub options: Vec<String>,
-    /// 协调员推荐选项说明，无推荐时填 null。
+    /// 推荐选项在 options 中从 0 开始的索引，无推荐时填 null。
+    pub recommended_index: Option<usize>,
+    /// 推荐 options[recommendedIndex] 的理由，无推荐时填 null。
     pub recommendation: Option<String>,
 }
 impl Choice {
@@ -188,6 +190,14 @@ impl Choice {
                 && self.options.iter().all(|s| !s.trim().is_empty()),
             "选择题格式无效"
         );
+        match (self.recommended_index, &self.recommendation) {
+            (Some(index), Some(reason)) => {
+                ensure!(index < self.options.len(), "推荐选项索引越界");
+                ensure!(!reason.trim().is_empty(), "推荐理由不能为空");
+            }
+            (None, None) => {}
+            _ => bail!("推荐选项索引和理由必须同时提供或同时为 null"),
+        }
         Ok(())
     }
 }

@@ -76,7 +76,7 @@ fn spec(key: &str) -> Value {
 fn decision(intent: &str, tasks: Value) -> Value {
     json!({"intent":intent,"fullTest":matches!(intent,"plan" | "execute"),"reviewTests":false,
         "message":"已记录","title":"仓库讨论","tasks":tasks,
-        "question":if intent=="clarify"{json!({"mode":"single","prompt":"选择目标","options":["甲","乙"],"recommendation":null})}else{Value::Null}})
+        "question":if intent=="clarify"{json!({"mode":"single","prompt":"选择目标","options":["甲","乙"],"recommendedIndex":null,"recommendation":null})}else{Value::Null}})
 }
 
 fn mixed_agents() -> Value {

@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde_json::{Value, json};
 
-pub(crate) const PROTOCOL_VERSION: i64 = 3;
+pub(crate) const PROTOCOL_VERSION: i64 = 4;
 
 pub(super) struct DecisionProtocol {
     pub(super) schema: String,
@@ -163,6 +163,41 @@ mod tests {
             handoff_section: "",
             context,
         }
+    }
+
+    #[test]
+    fn choice_recommendation_preserves_option_order_and_requires_a_valid_pair() -> Result<()> {
+        let protocol = DecisionProtocol::new(&input(&json!({"tasks":[]})))?;
+        let mut decision = json!({
+            "intent":"clarify","title":"范围","message":"确认范围",
+            "fullTest":false,"reviewTests":false,"tasks":[],
+            "question":{"mode":"single","prompt":"范围","options":["全部","部分"],"recommendation":null}
+        });
+        assert!(protocol.parse(&decision.to_string()).is_err());
+        for (index, reason) in [
+            (Some(0), Some("覆盖全部场景")),
+            (Some(1), Some("缩小改动范围")),
+            (None, None),
+        ] {
+            decision["question"]["recommendedIndex"] = json!(index);
+            decision["question"]["recommendation"] = json!(reason);
+            let parsed = protocol.parse(&decision.to_string())?;
+            assert_eq!(json!(parsed.question), decision["question"]);
+        }
+        for (index, reason) in [
+            (json!(-1), Some("越界")),
+            (json!(2), Some("越界")),
+            (json!(0.5), Some("非整数")),
+            (json!("1"), Some("字符串")),
+            (json!(0), None),
+            (json!(1), Some("  ")),
+            (Value::Null, Some("缺少索引")),
+        ] {
+            decision["question"]["recommendedIndex"] = index;
+            decision["question"]["recommendation"] = json!(reason);
+            assert!(protocol.parse(&decision.to_string()).is_err(), "{decision}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -1026,7 +1026,7 @@ impl Delivery {
                 }
                 Ok(Outcome::Ask) => {
                     question = Some(
-                        json!({"mode":"single","prompt":MISSING_MERGE_TEST,"options":["补测","直接合并"],"recommendation":null,"mergeCandidate":r["candidate"],"rev":self.rev}),
+                        json!({"mode":"single","prompt":MISSING_MERGE_TEST,"options":["补测","直接合并"],"recommendedIndex":null,"recommendation":null,"mergeCandidate":r["candidate"],"rev":self.rev}),
                     );
                     "paused"
                 }
