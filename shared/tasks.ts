@@ -1,7 +1,35 @@
+export type TaskWorkspace = 'readonly' | 'direct' | 'worktree';
+
 export type TaskSpec = {
   key:string; title:string; delivery:string; dependsOn:string[]; paths:string[];
   reuseAttempt?:string; reusePaths:string[]; handoff:string; skills?:string[];
+  workspace?:TaskWorkspace;
 };
+
+export function isTaskWorkspace(value:unknown):value is TaskWorkspace{
+  return value==='readonly' || value==='direct' || value==='worktree';
+}
+
+export function taskWorkspace(workspace?:unknown):TaskWorkspace{
+  return isTaskWorkspace(workspace)?workspace:'worktree';
+}
+
+/** Maps a task workspace mode to its display label. */
+export function taskWorkspaceLabel(workspace?:TaskWorkspace|null):string{
+  switch(taskWorkspace(workspace)){
+    case 'readonly':return '只读';
+    case 'direct':return '主工作区';
+    case 'worktree':return '隔离工作区';
+  }
+}
+
+export function hasNonWorktreeWorkspace(items:readonly {workspace?:TaskWorkspace}[]):boolean{
+  return items.some(item=>taskWorkspace(item.workspace)!=='worktree');
+}
+
+export function shouldShowWorkspaceBadge(workspace:TaskWorkspace|undefined,mixed:boolean):boolean{
+  return taskWorkspace(workspace)!=='worktree' || mixed;
+}
 
 export type TaskActivity={kind:string;label:string};
 

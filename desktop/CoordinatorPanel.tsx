@@ -1,11 +1,11 @@
 import {cardActionRow,CoordinatorAction,TaskActions} from './components/CoordinatorAction';
 import {CoordinatorThinking} from './components/CoordinatorThinking';
 import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
-import {TaskStatusHint,diffTaskId,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
+import {TaskStatusHint,TaskWorkspaceBadge,diffTaskId,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
 import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
 import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef} from 'nsh';
-import {activityTitle,isAgentOperation,type TaskSpec} from '../shared/tasks';
+import {activityTitle,hasNonWorktreeWorkspace,isAgentOperation,taskWorkspace,type TaskSpec} from '../shared/tasks';
 import {Button} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
 import {
@@ -69,7 +69,7 @@ function sameTaskRow(a:TaskRow,b:TaskRow):boolean{
     || a.enabled!==b.enabled || a.ordinal!==b.ordinal || a.state!==b.state || a.stage!==b.stage
     || a.current_attempt!==b.current_attempt || a.artifact!==b.artifact || a.dir!==b.dir || a.error!==b.error)return false;
   const sx=a.spec,sy=b.spec;
-  if(sx!==sy && (!sx || !sy || sx.key!==sy.key || sx.title!==sy.title || sx.delivery!==sy.delivery))return false;
+  if(sx!==sy && (!sx || !sy || sx.key!==sy.key || sx.title!==sy.title || sx.delivery!==sy.delivery || sx.workspace!==sy.workspace))return false;
   const vx=a.view,vy=b.view;
   if(vx!==vy && (!vx || !vy || vx.summary!==vy.summary || vx.durationSum!==vy.durationSum || vx.startedAt!==vy.startedAt || vx.endedAt!==vy.endedAt))return false;
   return true;
@@ -89,7 +89,7 @@ export function sameThreadRow(a:ThreadRow,b:ThreadRow):boolean{
       sameAttachments(x.parsedAttachments,y.parsedAttachments) && sameDiscussion(x.discussion,y.discussion));
   }
   if('task' in a && 'task' in b)return sameTaskRow(a.task,b.task);
-  if('plan' in a && 'plan' in b)return a.index===b.index && a.open===b.open && a.plan.title===b.plan.title && a.plan.delivery===b.plan.delivery;
+  if('plan' in a && 'plan' in b)return a.index===b.index && a.open===b.open && a.plan.title===b.plan.title && a.plan.delivery===b.plan.delivery && a.plan.workspace===b.plan.workspace;
   return true;
 }
 
@@ -205,7 +205,7 @@ function SkipVerificationAndMerge(p:{repo:RepoStore;candidate?:string|null;label
 
 export function requirementStateTone(state:string|undefined):SemanticTone{
   if(!state)return 'muted';
-  if(state==='artifact_ready')return 'success';
+  if(state==='artifact_ready' || state==='completed')return 'success';
   if(['failed','inspect','integration_conflict','delivery_interrupted'].includes(state))return 'danger';
   if(['ready','paused'].includes(state))return 'warning';
   if(isRequirementActive(state) || ['delivering','deleting','queued','waiting','handing_off'].includes(state))return 'primary';
@@ -521,6 +521,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     return ()=>{active=false;anim?.stop();};
   });
   const planned=computed(()=>getPlanTasks(req()));
+  const planHasMixedWorkspace=computed(()=>hasNonWorktreeWorkspace(planned()));
+  const tasksHaveMixedWorkspace=computed(()=>work().some(t=>taskWorkspace(getTaskSpec(t).workspace)!=='worktree'));
   const doneCount=computed(()=>work().filter(t=>isTaskComplete(t.state)).length);
   const runningCount=computed(()=>work().filter(t=>t.state==='running').length);
   const waitingCount=computed(()=>work().filter(t=>t.state==='waiting').length);
@@ -1003,9 +1005,12 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           <Text class="text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16,flexShrink:0}}>
             {(idx()+1)+'.'}
           </Text>
-          <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>
-            {t().title}
-          </Text>
+          <View class="flex-1 flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+            <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0,flexShrink:1}}>
+              {t().title}
+            </Text>
+            <TaskWorkspaceBadge workspace={t().workspace} mixed={planHasMixedWorkspace()} testID={'plan-task-workspace-'+t().key}/>
+          </View>
         </View>
       }>
         <Button
@@ -1027,9 +1032,12 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             {(idx()+1)+'.'}
           </Text>
           <View class="flex-1 gap-1" style={{minWidth:0}}>
-            <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0}}>
-              {t().title}
-            </Text>
+            <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+              <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0,flexShrink:1}}>
+                {t().title}
+              </Text>
+              <TaskWorkspaceBadge workspace={t().workspace} mixed={planHasMixedWorkspace()} testID={'plan-task-workspace-'+t().key}/>
+            </View>
             <If when={!open()}>
               <Text testID={'plan-task-delivery-'+t().key} class={captionClass}
                 style={{numberOfLines:2,textOverflow:'ellipsis'}}>{delivery()}</Text>
@@ -1315,8 +1323,11 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         hitSlop={narrowTaskRow()?4:undefined} class={taskRowButtonClass(r.mobile,narrowTaskRow())}
         style={{minWidth:narrowTaskRow()?120:0,minHeight:mobileTouchSize()??(narrowTaskRow()?44:28)}}>
         <View class="flex-1" style={{minWidth:0}}>
-          <Text classList={{'text-foreground':active() || failed(),'text-foreground/90':!active() && !failed()}}
-            style={{...typeScale.label,fontWeight:active() || failed()?600:500,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{def().title}</Text>
+          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+            <Text classList={{'text-foreground':active() || failed(),'text-foreground/90':!active() && !failed()}}
+              style={{...typeScale.label,fontWeight:active() || failed()?600:500,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{def().title}</Text>
+            <TaskWorkspaceBadge workspace={def().workspace} mixed={tasksHaveMixedWorkspace()} testID={'task-workspace-'+t().id}/>
+          </View>
           <View class="flex-row items-center gap-1" style={{minWidth:0}}>
             <Text class={`${typeClass.caption} ${stageToneClass(state())}`}
               style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',...(reduceMotion()?{}:{opacity:stageOpacity,transform:[{translateY:stageLift}]})}}>

@@ -21,9 +21,10 @@ function rememberInspectorHeaderHeight(key:string,height:number){
 
 export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean;defaultTab:()=>'tasks'|'diff'|'source';canRetro?:()=>boolean;onOpenRetro?:()=>void}){
   const r=p.repo;
+  const showHistoryTabs=()=>r.canInspectTasks();
   const showSourceTab=()=>!r.mobile;
   const tab=():'tasks'|'diff'|'source'|null=>{
-    if(r.sessionReadOnly())return showSourceTab()?'source':null;
+    if(!showHistoryTabs())return showSourceTab()?'source':null;
     const cur=r.activeInspector()?.kind ?? p.defaultTab();
     if(cur==='source')return showSourceTab()?'source':'tasks';
     if(cur==='diff')return 'diff';
@@ -117,10 +118,10 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
 
   function InspectorTabs(opt:{align?:'center';glass?:boolean}){
     return <AppTabs variant="segmented" compact={!opt.glass} glass={opt.glass} align={opt.align} orientation="horizontal" accessibilityLabel="仓库检查器">
-      <If when={!r.sessionReadOnly()}>
+      <If when={showHistoryTabs()}>
         <AppTab label="任务记录" accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{hapticSelection();r.openInspector({kind:'tasks'});}}/>
       </If>
-      <If when={!r.sessionReadOnly()}>
+      <If when={showHistoryTabs()}>
         <AppTab label="代码改动" accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{hapticSelection();r.openInspector({kind:'diff',task:r.activeInspector()?.task});}}/>
       </If>
       <If when={showSourceTab()}>

@@ -4,13 +4,16 @@ import {FederationSnapshotStore,SnapshotEngine} from 'workbench-native';
 import {recommendationForOption,type ChoiceQuestion} from '../../shared/chat';
 import {registerNativeEngines} from '../../shared/nativeEngines';
 import type {RequestFn} from '../../shared/request';
+import {taskWorkspace,taskWorkspaceLabel} from '../../shared/tasks';
 import type {TerminalStreamEvent} from '../../shared/terminal';
+import {diffableTasksFor} from '../components/inspectorShared';
+import {requirementInlineStatus} from '../components/RepoSidebar';
 import {createPeerStore,createScopedPeerRequest} from './peerStore';
 import {messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
 import {
-  applyRepoSnapshotResponse,canReviewCandidate,createRepoStore,getMessageAttachments,isControlAction,
-  shouldDemoteCandidateDelivery,
-  type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement
+  applyRepoSnapshotResponse,canReviewCandidate,createRepoStore,getMessageAttachments,getTaskSpec,isControlAction,
+  reqStateLabels,requirementStateLabel,shouldDemoteCandidateDelivery,
+  type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement,type TaskRow
 } from './repoStore';
 
 registerNativeEngines({FederationSnapshotStore,SnapshotEngine});
@@ -797,5 +800,208 @@ test('shouldDemoteCandidateDelivery demotes delivery button while review runs or
     };
     expect(shouldDemoteCandidateDelivery(submittedReq,false)).toBe(false);
     expect(shouldDemoteCandidateDelivery(submittedReq,true)).toBe(false);
+  }
+});
+
+test('getTaskSpec parses workspace with worktree default and reqStateLabels exposes completed',()=>{
+  expect(reqStateLabels.completed).toBe('已完成');
+  expect(requirementStateLabel({state:'completed'})).toBe('已完成');
+  expect(requirementInlineStatus({state:'completed'})).toBe('已完成');
+
+  expect(taskWorkspaceLabel('readonly')).toBe('只读');
+  expect(taskWorkspaceLabel('direct')).toBe('主工作区');
+  expect(taskWorkspaceLabel('worktree')).toBe('隔离工作区');
+  expect(taskWorkspaceLabel(undefined)).toBe('隔离工作区');
+  expect(taskWorkspace('invalid')).toBe('worktree');
+
+  const makeTask=(overrides:Partial<TaskRow>):TaskRow=>({
+    id:'t1',requirement:'r1',plan_key:'k1',definition:'{}',enabled:1,ordinal:0,
+    state:'artifact_ready',stage:'已完成',current_attempt:'a1',dir:'/repo/ws',error:null,
+    ...overrides
+  });
+
+  expect(getTaskSpec(makeTask({definition:'{"key":"k-ro","title":"调研","workspace":"readonly"}'})).workspace).toBe('readonly');
+  expect(getTaskSpec(makeTask({definition:'{"key":"k-direct","title":"原地改","workspace":"direct"}'})).workspace).toBe('direct');
+  expect(getTaskSpec(makeTask({definition:'{"key":"k-wt","title":"隔离改","workspace":"worktree"}'})).workspace).toBe('worktree');
+  expect(getTaskSpec(makeTask({definition:'{"key":"k-default","title":"默认"}'})).workspace).toBe('worktree');
+  expect(getTaskSpec(makeTask({definition:'{"key":"k-bad","title":"非法","workspace":"sandbox"}'})).workspace).toBe('worktree');
+  expect(getTaskSpec(makeTask({definition:'{not-json'})).workspace).toBe('worktree');
+
+  const directSpec={key:'k-spec',title:'预解析',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:'',workspace:'direct' as const};
+  expect(getTaskSpec(makeTask({spec:directSpec}))).toBe(directSpec);
+  const missingWsSpec={key:'k-spec-default',title:'缺省',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:''};
+  expect(getTaskSpec(makeTask({spec:missingWsSpec})).workspace).toBe('worktree');
+});
+
+test('diffableTasksFor excludes readonly tasks and retains direct and worktree tasks',()=>{
+  const root='/repo/diffable';
+  const makeTask=(id:string,overrides:Partial<TaskRow>):TaskRow=>({
+    id,requirement:'r1',plan_key:id,definition:'{"title":"'+id+'"}',enabled:1,ordinal:0,
+    state:'artifact_ready',stage:'已完成',current_attempt:'a1',dir:root,artifact:null,error:null,
+    ...overrides
+  });
+  const snap:RepoSnapshot={
+    seq:1,stateHash:'hd1',
+    repo:{root,branch:'main',head:'aaa',changes:[]},
+    project:{root},spaces:[],messages:[],timeline:[],
+    requirements:[{
+      id:'r1',rev:1,goal:'Diff 过滤测试',state:'completed',executionState:'completed',
+      plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null
+    }],
+    tasks:[
+      makeTask('t-ro-def',{ordinal:0,definition:'{"title":"只读调研","workspace":"readonly"}',dir:root,artifact:'sha-ro'}),
+      makeTask('t-ro-spec',{ordinal:1,dir:root,spec:{key:'t-ro-spec',title:'只读验证',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:'',workspace:'readonly'}}),
+      makeTask('t-direct',{ordinal:3,definition:'{"title":"主工作区直改","workspace":"direct"}',dir:root,artifact:null}),
+      makeTask('t-wt',{ordinal:2,definition:'{"title":"隔离工作区"}',dir:null,artifact:'sha-wt'}),
+      makeTask('t-disabled',{ordinal:4,enabled:0,definition:'{"title":"已替换","workspace":"direct"}',dir:root}),
+      makeTask('t-empty',{ordinal:5,definition:'{"title":"无产物","workspace":"direct"}',dir:null,artifact:null}),
+      makeTask('t-other-req',{requirement:'r2',ordinal:0,definition:'{"title":"其他会话","workspace":"direct"}',dir:root})
+    ]
+  };
+  const diffable=diffableTasksFor({snapshot:()=>snap,requirement:()=>'r1'});
+  expect(diffable.map(t=>t.id)).toEqual(['t-wt','t-direct']);
+});
+
+test('sessionModeError enforces bidirectional idle rules and keeps historical task inspector open in native dialog',async()=>{
+  const root='/repo/mode-switch';
+  const makeReq=(id:string,overrides:Partial<Requirement>):Requirement=>({
+    id,rev:1,goal:id,state:'draft',executionState:'draft',
+    plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null,
+    ...overrides
+  });
+  const makeTask=(id:string,requirement:string,overrides:Partial<TaskRow>={}):TaskRow=>({
+    id,requirement,plan_key:id,definition:'{"title":"'+id+'","workspace":"direct"}',enabled:1,ordinal:0,
+    state:'artifact_ready',stage:'已完成',current_attempt:'a1',dir:root,artifact:null,error:null,
+    ...overrides
+  });
+
+  let currentSnap:RepoSnapshot={
+    seq:1,stateHash:'hm1',
+    repo:{root,branch:'main',head:'aaa',changes:[]},
+    project:{root},spaces:[],timeline:[],
+    requirements:[
+      makeReq('r-completed',{state:'completed',executionState:'completed',candidate:null}),
+      makeReq('r-merged',{state:'merged',executionState:'merged',candidate:'cand-merged'}),
+      makeReq('r-applied',{state:'applied',executionState:'applied',candidate:'cand-applied'}),
+      makeReq('r-artifact',{state:'artifact_ready',executionState:'artifact_ready',candidate:'cand-open'}),
+      makeReq('r-failed-cand',{state:'failed',executionState:'failed',candidate:'cand-fail'}),
+      makeReq('r-failed-idle',{state:'failed',executionState:'failed',candidate:null}),
+      makeReq('r-planning',{state:'planning',executionState:'draft',candidate:null}),
+      makeReq('r-queued-analysis',{state:'draft',executionState:'draft',candidate:null}),
+      makeReq('r-plan',{state:'ready',executionState:'draft',plan:'{"tasks":[]}',candidate:null}),
+      makeReq('r-running-task',{state:'paused',executionState:'paused',candidate:null}),
+      makeReq('r-disabled-running',{state:'stopped',executionState:'stopped',candidate:null}),
+      makeReq('r-building',{state:'building',executionState:'building',candidateRun:'run-1'}),
+      makeReq('r-no-tasks',{state:'draft',executionState:'draft',candidate:null})
+    ],
+    tasks:[
+      makeTask('t-completed-ro','r-completed',{ordinal:0,definition:'{"title":"只读","workspace":"readonly"}'}),
+      makeTask('t-completed-direct','r-completed',{ordinal:1,definition:'{"title":"直改","workspace":"direct"}'}),
+      makeTask('t-merged','r-merged',{definition:'{"title":"已合并"}'}),
+      makeTask('t-failed','r-failed-idle',{state:'failed'}),
+      makeTask('t-waiting','r-running-task',{state:'waiting',enabled:1}),
+      makeTask('t-disabled-run','r-disabled-running',{state:'running',enabled:0})
+    ],
+    messages:[
+      {id:1,requirement:'r-queued-analysis',role:'user',content:'排队分析中',attachments:'[]',analysisState:'queued'}
+    ]
+  };
+
+  const modePayloads:Record<string,unknown>[]=[];
+  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
+    const body=rawBody as Record<string,unknown>;
+    if(route==='/projects' || route==='/projects/migrate')return [root] as T;
+    if(route==='/open')return currentSnap as T;
+    if(route==='/snapshot'){
+      return {seq:currentSnap.seq,unchanged:true,stateHash:currentSnap.stateHash} as T;
+    }
+    if(route==='/coordinator' && body.action==='set-read-only'){
+      modePayloads.push(body);
+      const rid=String(body.requirement);
+      const nextReadOnly=Boolean(body.readOnly);
+      const nextSeq=currentSnap.seq+1;
+      currentSnap={
+        ...currentSnap,
+        seq:nextSeq,
+        stateHash:'hm'+nextSeq,
+        requirements:currentSnap.requirements.map(r=>r.id===rid?{...r,rev:r.rev+1,readOnly:nextReadOnly}:r)
+      };
+      return {...currentSnap,requirement:rid} as T;
+    }
+    throw new Error('unexpected '+route);
+  };
+  const emptyKv={getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}};
+
+  const alive=signal(true);
+  let store!:ReturnType<typeof createRepoStore>;
+  effect(()=>{
+    if(alive())store=createRepoStore({request,storage:emptyKv});
+  });
+
+  try{
+    await waitForState(()=>!!store.snapshots()[root]);
+
+    // Idle completed session with historical tasks allows bidirectional switch and keeps inspector open.
+    await store.selectRequirement(root,'r-completed');
+    expect(store.sessionModeError(true)).toBe('');
+    expect(store.sessionModeError(false)).toBe('');
+    store.openInspector({kind:'tasks'});
+    expect(store.activeInspector()).toEqual({kind:'tasks'});
+    expect(await store.setSessionReadOnly(true)).toBe(true);
+    expect(store.sessionReadOnly()).toBe(true);
+    expect(store.hasSessionTasks()).toBe(true);
+    expect(store.canInspectTasks()).toBe(true);
+    expect(store.activeInspector()).toEqual({kind:'tasks'});
+    store.openInspector({kind:'diff'});
+    expect(store.activeInspector()).toEqual({kind:'diff'});
+    expect(await store.setSessionReadOnly(false)).toBe(true);
+    expect(store.sessionReadOnly()).toBe(false);
+
+    // Delivered merged and applied sessions allow switching to native dialog even with candidate SHA.
+    for(const rid of ['r-merged','r-applied']){
+      await store.selectRequirement(root,rid);
+      expect(store.sessionModeError(true)).toBe('');
+      expect(store.sessionModeError(false)).toBe('');
+    }
+    await store.selectRequirement(root,'r-merged');
+    expect(await store.setSessionReadOnly(true)).toBe(true);
+    expect(store.sessionReadOnly()).toBe(true);
+    expect(modePayloads.at(-1)).toMatchObject({requirement:'r-merged',action:'set-read-only',readOnly:true});
+
+    // Undelivered candidate blocks switching into native dialog (true) but allows switching back (false).
+    for(const rid of ['r-artifact','r-failed-cand']){
+      await store.selectRequirement(root,rid);
+      expect(store.sessionModeError(true)).toContain('未交付候选');
+      expect(store.sessionModeError(false)).toBe('');
+    }
+
+    // Idle failed session without candidate and session with only disabled running tasks allow switching.
+    for(const rid of ['r-failed-idle','r-disabled-running']){
+      await store.selectRequirement(root,rid);
+      expect(store.sessionModeError(true)).toBe('');
+      expect(store.sessionModeError(false)).toBe('');
+    }
+
+    // Analyzing, pending plan, running/waiting enabled task, and building block both directions.
+    for(const rid of ['r-planning','r-queued-analysis','r-plan','r-running-task','r-building']){
+      await store.selectRequirement(root,rid);
+      expect(store.sessionModeError(true).length).toBeGreaterThan(0);
+      expect(store.sessionModeError(false).length).toBeGreaterThan(0);
+    }
+
+    // Session without historical tasks still closes task inspector when entering native dialog.
+    await store.selectRequirement(root,'r-no-tasks');
+    store.openInspector({kind:'tasks'});
+    expect(store.activeInspector()).toEqual({kind:'tasks'});
+    expect(await store.setSessionReadOnly(true)).toBe(true);
+    expect(store.hasSessionTasks()).toBe(false);
+    expect(store.canInspectTasks()).toBe(false);
+    expect(store.activeInspector()).toBe(null);
+    store.openInspector({kind:'tasks'});
+    expect(store.activeInspector()).toBe(null);
+    store.openInspector({kind:'source'});
+    expect(store.activeInspector()).toEqual({kind:'source'});
+  }finally{
+    alive.set(false);
   }
 });

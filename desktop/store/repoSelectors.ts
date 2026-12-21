@@ -1,5 +1,5 @@
 import {errorCode,formatAccessError} from '../../shared/request';
-import type {TaskSpec} from '../../shared/tasks';
+import {isTaskWorkspace,taskWorkspace,type TaskSpec} from '../../shared/tasks';
 import type {
   DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,RepoMessageAttachment,
   RepoSnapshot,Requirement,TaskRow
@@ -7,7 +7,7 @@ import type {
 
 export const reqStateLabels:Record<string,string>={
   draft:'讨论中',planning:'分析中',ready:'待确认计划',running:'执行中',building:'正在处理候选',
-  delivering:'正在交付',delivery_interrupted:'交付中断，需核对工作区',integration_conflict:'整合冲突待处理',artifact_ready:'待审查合并',failed:'需处理',paused:'已暂停',stopped:'已停止',deleting:'清理中',merged:'已合并',applied:'已应用到工作区',
+  delivering:'正在交付',delivery_interrupted:'交付中断，需核对工作区',integration_conflict:'整合冲突待处理',artifact_ready:'待审查合并',failed:'需处理',paused:'已暂停',stopped:'已停止',deleting:'清理中',merged:'已合并',applied:'已应用到工作区',completed:'已完成',
   handing_off:'迁移中',handed_off:'已迁移'
 };
 
@@ -24,7 +24,11 @@ export function parsePlanTasks(plan:string|null|undefined):TaskSpec[]{
 }
 
 export function getTaskSpec(task:TaskRow):TaskSpec{
-  if(task.spec)return task.spec;
+  if(task.spec){
+    return isTaskWorkspace(task.spec.workspace)
+      ? task.spec
+      : {...task.spec,workspace:taskWorkspace(task.spec.workspace)};
+  }
   try{
     const parsed=JSON.parse(task.definition) as Partial<TaskSpec>;
     return {
@@ -36,10 +40,11 @@ export function getTaskSpec(task:TaskRow):TaskSpec{
       reusePaths:Array.isArray(parsed.reusePaths)?parsed.reusePaths:[],
       ...(parsed.reuseAttempt!==undefined?{reuseAttempt:parsed.reuseAttempt}:{}),
       handoff:parsed.handoff??'',
-      ...(Array.isArray(parsed.skills)?{skills:parsed.skills}:{})
+      ...(Array.isArray(parsed.skills)?{skills:parsed.skills}:{}),
+      workspace:taskWorkspace(parsed.workspace)
     };
   }catch{
-    return {key:task.plan_key,title:'未命名任务',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:''};
+    return {key:task.plan_key,title:'未命名任务',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:'',workspace:'worktree'};
   }
 }
 
@@ -376,7 +381,7 @@ export function shouldShowCandidate(req:Requirement|undefined,tasks:TaskRow[]){
 }
 
 const inspectorAutoOpenStates=new Set([
-  'running','pausing','building','delivering','delivery_interrupted','integration_conflict','artifact_ready','merged','applied'
+  'running','pausing','building','delivering','delivery_interrupted','integration_conflict','artifact_ready','merged','applied','completed'
 ]);
 
 export function shouldAutoOpenInspector(snap:RepoSnapshot|null|undefined,rid:string):boolean{

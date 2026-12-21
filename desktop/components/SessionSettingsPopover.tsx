@@ -8,7 +8,8 @@ import {effectiveReviewer} from '../../shared/agents';
 import {canResumeRequirement,skipFullVerificationOf,skipModuleVerificationOf,type RepoStore} from '../store/repoStore';
 import {formatAgentModelShort} from './SessionAgentFields';
 
-const nativeDialogDescription='直连原生 Agent，不走工作台任务编排与代码交付';
+const nativeDialogEnableDescription='直连原生 Agent 对话，不触发任务编排；空闲时可随时与编排模式互切';
+const nativeDialogActiveDescription='当前为原生对话；关闭即可切回编排模式，继续规划与多代理任务';
 const nativeDialogUnavailableDescription='原生对话模式下不可用';
 function reviewerDescription(r:RepoStore){
   const custom=r.reviewerConfig();
@@ -158,7 +159,7 @@ export function createSessionSettingsControls(r:RepoStore){
   const modeError=()=>r.sessionModeError(!r.sessionReadOnly());
   const readOnlyBusy=()=>r.actionBusy('set-read-only',r.activeRepo(),r.requirement());
   const modeDisabled=()=>r.busy() || r.disconnected() || !!modeError();
-  const readOnlyDescription=()=>modeError() || nativeDialogDescription;
+  const readOnlyDescription=()=>modeError() || (r.sessionReadOnly()?nativeDialogActiveDescription:nativeDialogEnableDescription);
   const reviewerEnabled=computed(()=>r.reviewerEnabled());
   const reviewerBusy=computed(()=>r.actionBusy('set-reviewer-enabled',r.activeRepo(),r.requirement()));
   const reviewerDisabled=computed(()=>base.isDelivered() || (!base.hasRequirement() && r.busy()) || r.readOnly() || reviewerBusy());
@@ -196,80 +197,82 @@ export function SessionSettingsMenuItems(p:{repo:RepoStore;open:()=>boolean;onRe
   const r=p.repo;
   const s=createSessionSettingsControls(r);
 
-  return <If when={!s.isDelivered()}>
-    <>
-      <If when={!r.mobile && !r.sessionReadOnly() && s.execution()==='running'}>
-        <>
-          <AppMenuItem icon="pause" label="暂停执行" disabled={s.executionDisabled() || r.actionBusy('pause')}
-            onSelect={()=>void r.sendCoordinator('pause','')}/>
-          <AppMenuSeparator/>
-        </>
-      </If>
-      <If when={s.canResume()}>
-        <>
-          <AppMenuItem icon="play" label="继续执行" disabled={s.executionDisabled() || r.busy()}
-            onSelect={()=>void r.sendCoordinator('resume','')}/>
-          <AppMenuSeparator/>
-        </>
-      </If>
-      <SettingToggleItem
-        label="原生对话"
-        description={s.readOnlyDescription()}
-        checked={r.sessionReadOnly()}
-        busy={s.readOnlyBusy()}
-        disabled={s.modeDisabled()}
-        onSelect={()=>{
-          if(s.modeDisabled())return;
-          hapticSelection();
-          s.setReadOnly(!r.sessionReadOnly());
-        }}/>
-      <SettingToggleItem
-        label="启用 AI 代码审查"
-        description={r.sessionReadOnly()?nativeDialogUnavailableDescription:reviewerDescription(r)}
-        checked={!r.sessionReadOnly() && s.reviewerEnabled()}
-        busy={s.reviewerBusy()}
-        disabled={r.sessionReadOnly() || s.reviewerDisabled()}
-        onSelect={()=>{
-          if(r.sessionReadOnly() || s.reviewerDisabled())return;
-          hapticSelection();
-          s.setReviewer(!s.reviewerEnabled());
-        }}/>
+  return <>
+    <If when={!s.isDelivered() && !r.mobile && !r.sessionReadOnly() && s.execution()==='running'}>
+      <>
+        <AppMenuItem icon="pause" label="暂停执行" disabled={s.executionDisabled() || r.actionBusy('pause')}
+          onSelect={()=>void r.sendCoordinator('pause','')}/>
+        <AppMenuSeparator/>
+      </>
+    </If>
+    <If when={!s.isDelivered() && s.canResume()}>
+      <>
+        <AppMenuItem icon="play" label="继续执行" disabled={s.executionDisabled() || r.busy()}
+          onSelect={()=>void r.sendCoordinator('resume','')}/>
+        <AppMenuSeparator/>
+      </>
+    </If>
+    <SettingToggleItem
+      label="原生对话"
+      description={s.readOnlyDescription()}
+      checked={r.sessionReadOnly()}
+      busy={s.readOnlyBusy()}
+      disabled={s.modeDisabled()}
+      onSelect={()=>{
+        if(s.modeDisabled())return;
+        hapticSelection();
+        s.setReadOnly(!r.sessionReadOnly());
+      }}/>
+    <If when={!s.isDelivered()}>
+      <>
+        <SettingToggleItem
+          label="启用 AI 代码审查"
+          description={r.sessionReadOnly()?nativeDialogUnavailableDescription:reviewerDescription(r)}
+          checked={!r.sessionReadOnly() && s.reviewerEnabled()}
+          busy={s.reviewerBusy()}
+          disabled={r.sessionReadOnly() || s.reviewerDisabled()}
+          onSelect={()=>{
+            if(r.sessionReadOnly() || s.reviewerDisabled())return;
+            hapticSelection();
+            s.setReviewer(!s.reviewerEnabled());
+          }}/>
 
-      <If when={s.hasRequirement()}>
-        <>
-          <AppMenuSeparator/>
-          <SettingToggleItem
-            label="跳过模块检查"
-            description={r.sessionReadOnly()?nativeDialogUnavailableDescription:skipModuleDescription}
-            checked={!r.sessionReadOnly() && s.skipModuleVerification()}
-            busy={s.skipBusy()}
-            disabled={r.sessionReadOnly() || s.skipDisabled()}
-            warningTone
-            onSelect={()=>{
-              if(!p.open() || s.skipDisabled() || !s.hasRequirement() || r.sessionReadOnly())return;
-              const next=!s.skipModuleVerification();
-              if(r.mobile && !next)return p.onRestore('module');
-              hapticSelection();
-              s.setSkipModuleVerification(next);
-            }}/>
-          <SettingToggleItem
-            label="跳过全量测试"
-            description={r.sessionReadOnly()?nativeDialogUnavailableDescription:skipFullDescription}
-            checked={!r.sessionReadOnly() && s.skipFullVerification()}
-            busy={s.skipBusy()}
-            disabled={r.sessionReadOnly() || s.skipDisabled()}
-            warningTone
-            onSelect={()=>{
-              if(!p.open() || s.skipDisabled() || !s.hasRequirement() || r.sessionReadOnly())return;
-              const next=!s.skipFullVerification();
-              if(r.mobile && !next)return p.onRestore('full');
-              hapticSelection();
-              s.setSkipFullVerification(next);
-            }}/>
-        </>
-      </If>
-    </>
-  </If>;
+        <If when={s.hasRequirement()}>
+          <>
+            <AppMenuSeparator/>
+            <SettingToggleItem
+              label="跳过模块检查"
+              description={r.sessionReadOnly()?nativeDialogUnavailableDescription:skipModuleDescription}
+              checked={!r.sessionReadOnly() && s.skipModuleVerification()}
+              busy={s.skipBusy()}
+              disabled={r.sessionReadOnly() || s.skipDisabled()}
+              warningTone
+              onSelect={()=>{
+                if(!p.open() || s.skipDisabled() || !s.hasRequirement() || r.sessionReadOnly())return;
+                const next=!s.skipModuleVerification();
+                if(r.mobile && !next)return p.onRestore('module');
+                hapticSelection();
+                s.setSkipModuleVerification(next);
+              }}/>
+            <SettingToggleItem
+              label="跳过全量测试"
+              description={r.sessionReadOnly()?nativeDialogUnavailableDescription:skipFullDescription}
+              checked={!r.sessionReadOnly() && s.skipFullVerification()}
+              busy={s.skipBusy()}
+              disabled={r.sessionReadOnly() || s.skipDisabled()}
+              warningTone
+              onSelect={()=>{
+                if(!p.open() || s.skipDisabled() || !s.hasRequirement() || r.sessionReadOnly())return;
+                const next=!s.skipFullVerification();
+                if(r.mobile && !next)return p.onRestore('full');
+                hapticSelection();
+                s.setSkipFullVerification(next);
+              }}/>
+          </>
+        </If>
+      </>
+    </If>
+  </>;
 }
 
 export function SessionSettingsPopover(p:{repo:RepoStore;compact:()=>boolean;offset:()=>number}){
@@ -281,6 +284,7 @@ export function SessionSettingsPopover(p:{repo:RepoStore;compact:()=>boolean;off
   });
 
   const skipSummary=()=>{
+    if(s.isDelivered())return '';
     const mod=s.skipModuleVerification(),full=s.skipFullVerification();
     if(mod && full)return '已开启跳过验证';
     if(mod)return '已开启跳过模块检查';
@@ -290,68 +294,66 @@ export function SessionSettingsPopover(p:{repo:RepoStore;compact:()=>boolean;off
   const triggerLabel=()=>skipSummary()?'会话设置，'+skipSummary():'会话设置';
   const triggerHint=()=>skipSummary()?'会话设置 · '+skipSummary():'会话设置';
 
-  return <If when={!s.isDelivered()}>
-    <AppPopover open={open()} onOpenChange={e=>{
-      if(e.open)r.blurComposer();
-      open.set(e.open);
-    }} placement="top" align="start" offset={p.offset()} margin={space.md} width={296}
-      trigger={<Action variant="ghost" centered touch={p.compact()} shape="composer" icon="settings"
-        label={triggerLabel()} hint={triggerHint()} expanded={open()}
-        dot={s.skipAnyVerification()?'warning':undefined} dotTestID="session-settings-warning-dot"/>}>
-      <View class={layoutSpace.tightGap}>
-        <If when={!r.mobile && !r.sessionReadOnly() && s.execution()==='running'}>
-          <>
-            <PopoverActionRow icon="pause" label="暂停执行" disabled={s.executionDisabled() || r.actionBusy('pause')}
-              onPress={()=>{open.set(false);void r.sendCoordinator('pause','');}}/>
-            <View accessible={false} class="my-1 border-t border-border/60"/>
-          </>
-        </If>
-        <If when={s.canResume()}>
-          <>
-            <PopoverActionRow icon="play" label="继续执行"
-              disabled={s.executionDisabled() || r.busy()}
-              onPress={()=>{open.set(false);void r.sendCoordinator('resume','');}}/>
-            <View accessible={false} class="my-1 border-t border-border/60"/>
-          </>
-        </If>
+  return <AppPopover open={open()} onOpenChange={e=>{
+    if(e.open)r.blurComposer();
+    open.set(e.open);
+  }} placement="top" align="start" offset={p.offset()} margin={space.md} width={296}
+    trigger={<Action variant="ghost" centered touch={p.compact()} shape="composer" icon="settings"
+      label={triggerLabel()} hint={triggerHint()} expanded={open()}
+      dot={!s.isDelivered() && s.skipAnyVerification()?'warning':undefined} dotTestID="session-settings-warning-dot"/>}>
+    <View class={layoutSpace.tightGap}>
+      <If when={!s.isDelivered() && !r.mobile && !r.sessionReadOnly() && s.execution()==='running'}>
+        <>
+          <PopoverActionRow icon="pause" label="暂停执行" disabled={s.executionDisabled() || r.actionBusy('pause')}
+            onPress={()=>{open.set(false);void r.sendCoordinator('pause','');}}/>
+          <View accessible={false} class="my-1 border-t border-border/60"/>
+        </>
+      </If>
+      <If when={!s.isDelivered() && s.canResume()}>
+        <>
+          <PopoverActionRow icon="play" label="继续执行"
+            disabled={s.executionDisabled() || r.busy()}
+            onPress={()=>{open.set(false);void r.sendCoordinator('resume','');}}/>
+          <View accessible={false} class="my-1 border-t border-border/60"/>
+        </>
+      </If>
+      <PopoverSettingSwitch
+        label="原生对话"
+        description={s.readOnlyDescription()}
+        checked={r.sessionReadOnly()}
+        busy={s.readOnlyBusy()}
+        disabled={s.modeDisabled()}
+        onChange={checked=>s.setReadOnly(checked)}/>
+      <If when={!r.sessionReadOnly() && !s.isDelivered()}>
         <PopoverSettingSwitch
-          label="原生对话"
-          description={s.readOnlyDescription()}
-          checked={r.sessionReadOnly()}
-          busy={s.readOnlyBusy()}
-          disabled={s.modeDisabled()}
-          onChange={checked=>s.setReadOnly(checked)}/>
-        <If when={!r.sessionReadOnly()}>
+          label="启用 AI 代码审查"
+          description={reviewerDescription(r)}
+          checked={s.reviewerEnabled()}
+          busy={s.reviewerBusy()}
+          disabled={s.reviewerDisabled()}
+          onChange={checked=>s.setReviewer(checked)}/>
+      </If>
+      <If when={s.hasRequirement() && !r.sessionReadOnly() && !s.isDelivered()}>
+        <>
+          <View accessible={false} class="my-1 border-t border-border/60"/>
           <PopoverSettingSwitch
-            label="启用 AI 代码审查"
-            description={reviewerDescription(r)}
-            checked={s.reviewerEnabled()}
-            busy={s.reviewerBusy()}
-            disabled={s.reviewerDisabled()}
-            onChange={checked=>s.setReviewer(checked)}/>
-        </If>
-        <If when={s.hasRequirement() && !r.sessionReadOnly()}>
-          <>
-            <View accessible={false} class="my-1 border-t border-border/60"/>
-            <PopoverSettingSwitch
-              label="跳过模块检查"
-              description={skipModuleDescription}
-              checked={s.skipModuleVerification()}
-              busy={s.skipBusy()}
-              disabled={s.skipDisabled()}
-              warningTone
-              onChange={checked=>s.setSkipModuleVerification(checked)}/>
-            <PopoverSettingSwitch
-              label="跳过全量测试"
-              description={skipFullDescription}
-              checked={s.skipFullVerification()}
-              busy={s.skipBusy()}
-              disabled={s.skipDisabled()}
-              warningTone
-              onChange={checked=>s.setSkipFullVerification(checked)}/>
-          </>
-        </If>
-      </View>
-    </AppPopover>
-  </If>;
+            label="跳过模块检查"
+            description={skipModuleDescription}
+            checked={s.skipModuleVerification()}
+            busy={s.skipBusy()}
+            disabled={s.skipDisabled()}
+            warningTone
+            onChange={checked=>s.setSkipModuleVerification(checked)}/>
+          <PopoverSettingSwitch
+            label="跳过全量测试"
+            description={skipFullDescription}
+            checked={s.skipFullVerification()}
+            busy={s.skipBusy()}
+            disabled={s.skipDisabled()}
+            warningTone
+            onChange={checked=>s.setSkipFullVerification(checked)}/>
+        </>
+      </If>
+    </View>
+  </AppPopover>;
 }

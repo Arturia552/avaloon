@@ -357,7 +357,7 @@ export function WorkbenchApp(p:{
     const cur=activeStore();
     const item=cur.activeInspector();
     if(!item)return null;
-    if(cur.sessionReadOnly())return !mobile && item.kind==='source'?item:null;
+    if(!cur.canInspectTasks())return !mobile && item.kind==='source'?item:null;
     return item;
   });
   const hasInspector=computed(()=>!!visibleInspector());
@@ -1112,7 +1112,7 @@ export function WorkbenchApp(p:{
         run:()=>{cur.toggleSourceInspector();}
       });
     }
-    if(rid && !cur.sessionReadOnly()){
+    if(rid && cur.canInspectTasks()){
       list.push({
         id:'toggle-inspector',
         label:hasInspector?'收起检查器':'打开检查器',

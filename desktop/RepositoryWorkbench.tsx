@@ -139,15 +139,15 @@ export function RepositoryWorkbench(p:{
   const visibleInspector=computed(()=>{
     const item=r.activeInspector();
     if(!item)return null;
-    if(r.sessionReadOnly())return !r.mobile && item.kind==='source'?item:null;
+    if(!r.canInspectTasks())return !r.mobile && item.kind==='source'?item:null;
     return item;
   });
   let prevHasInspector=untracked(()=>!!visibleInspector());
-  let prevDiffExpanded=untracked(()=>!r.sessionReadOnly() && r.diffExpanded());
+  let prevDiffExpanded=untracked(()=>r.canInspectTasks() && r.diffExpanded());
   const inspectorOpenSeq=computed<number>((prev:number|undefined)=>{
     const current=prev??0;
     const hasInspector=!!visibleInspector();
-    const diffExpanded=!r.sessionReadOnly() && r.diffExpanded();
+    const diffExpanded=r.canInspectTasks() && r.diffExpanded();
     const opened=(!prevHasInspector && hasInspector) || (!prevDiffExpanded && diffExpanded);
     prevHasInspector=hasInspector;
     prevDiffExpanded=diffExpanded;
@@ -322,7 +322,7 @@ export function RepositoryWorkbench(p:{
       && !p.mobileDrawerOpen?.()
       && !previewRequest()
       && !visibleInspector()
-      && !r.sessionReadOnly()
+      && r.canInspectTasks()
       && !!repo()
       && !!rid()
       && !terminalOpen()
@@ -366,7 +366,7 @@ export function RepositoryWorkbench(p:{
   });
   const reviewerBusy=computed(()=>r.actionBusy('set-reviewer-config',r.activeRepo(),rid()));
   const reviewerDisabled=computed(()=>isDelivered() || r.readOnly() || r.disconnected() || reviewerBusy());
-  const showInspector=()=>!!rid() && !r.sessionReadOnly() && !terminalOpen();
+  const showInspector=()=>!!rid() && r.canInspectTasks() && !terminalOpen();
   const showHandoff=()=>!terminalOpen() && !!mobileActions?.canHandoff();
   const hasHeavyMobileMenuItems=()=>canTerminal() || showHandoff();
   const showMore=computed(()=>showAgentSettings() || showInspector() || hasHeavyMobileMenuItems());
@@ -761,7 +761,7 @@ export function RepositoryWorkbench(p:{
                     <IconButton size="md" icon="retro" label="复盘"
                       hint="查看耗时和改进建议" onPress={p.onOpenRetro}/>
                   </If>
-                  <If when={!!rid() && !r.sessionReadOnly()}>
+                  <If when={!!rid() && r.canInspectTasks()}>
                     <IconButton size="md" icon="panelRight" label="检查器"
                       hint={visibleInspector()?'收起检查器':'查看任务和改动'}
                       selected={!!visibleInspector()} onPress={r.toggleTasksInspector}/>
@@ -791,7 +791,7 @@ export function RepositoryWorkbench(p:{
                         </>
                       </AppMenu>
                     </If>
-                    <If when={!!rid() && !r.sessionReadOnly()}>
+                    <If when={!!rid() && r.canInspectTasks()}>
                       <IconButton size="md" touch icon="panelRight" label="检查器"
                         hint={visibleInspector()?'收起检查器':'查看任务和改动'}
                         selected={!!visibleInspector()} onPress={r.toggleTasksInspector}/>
@@ -1008,7 +1008,7 @@ export function RepositoryWorkbench(p:{
           open={inspectorSheetOpen()}
           onOpenChange={e=>{
             if(e.open){
-              if(!!repo() && !!rid() && !r.sessionReadOnly() && !terminalOpen())r.openInspector({kind:lastInspectorTab()});
+              if(!!repo() && !!rid() && r.canInspectTasks() && !terminalOpen())r.openInspector({kind:lastInspectorTab()});
               return;
             }
             if(e.reason==='cancel')r.stepBackInspector();

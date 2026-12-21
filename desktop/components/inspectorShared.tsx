@@ -1,7 +1,8 @@
 import {Animated,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,lifecycle,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
-import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,spring,tabular,toneColor,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
+import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
+import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,spring,tabular,toneColor,tooltip,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
-import {getPlanTasks,isRequirementActive,isTaskComplete,requirementStateLabel,type RepoStore,type TaskRow} from '../store/repoStore';
+import {getPlanTasks,getTaskSpec,isRequirementActive,isTaskComplete,requirementStateLabel,type RepoSnapshot,type RepoStore,type TaskRow} from '../store/repoStore';
 
 export function normalizeRepoPath(path:string):string{
   const normalized=path.replace(/\\/g,'/');
@@ -22,10 +23,53 @@ export function splitPathParts(path:string):{name:string;dir:string}{
   return {name:normalized.slice(i+1),dir:normalized.slice(0,i+1)};
 }
 
-export function diffableTasksFor(repo:RepoStore){
+export function isTaskDiffable(task:TaskRow):boolean{
+  return taskWorkspace(getTaskSpec(task).workspace)!=='readonly' && (!!task.dir || !!task.artifact);
+}
+
+export function diffableTasksFor(repo:{snapshot:()=>RepoSnapshot|null;requirement:()=>string}){
   return (repo.snapshot()?.tasks??[])
-    .filter(t=>t.requirement===repo.requirement() && t.enabled && (!!t.dir || !!t.artifact))
+    .filter(t=>t.requirement===repo.requirement() && !!t.enabled && isTaskDiffable(t))
     .sort((a,b)=>a.ordinal-b.ordinal);
+}
+
+export function workspaceBadgeMeta(workspace?:TaskWorkspace|null):{label:string;bg:string;text:string;hint:string}{
+  switch(taskWorkspace(workspace)){
+    case 'readonly':
+      return {
+        label:taskWorkspaceLabel('readonly'),
+        bg:'bg-muted/80 border border-border/60',
+        text:'text-muted-foreground',
+        hint:'只读任务：直接在当前目录运行，不创建隔离工作区，不产生代码改动'
+      };
+    case 'direct':
+      return {
+        label:taskWorkspaceLabel('direct'),
+        bg:'bg-warning/12',
+        text:'text-warning',
+        hint:'主工作区任务：直接在当前工作区原地修改代码，复用未提交改动与构建缓存'
+      };
+    case 'worktree':
+      return {
+        label:taskWorkspaceLabel('worktree'),
+        bg:'bg-action-soft',
+        text:'text-action-soft-foreground',
+        hint:'隔离工作区任务：在独立 Git worktree 中运行，完成后参与候选合成与交付'
+      };
+  }
+}
+
+export function TaskWorkspaceBadge(p:{workspace?:TaskWorkspace|null;mixed?:boolean;testID?:string}){
+  const show=()=>shouldShowWorkspaceBadge(p.workspace??undefined,!!p.mixed);
+  const meta=()=>workspaceBadgeMeta(p.workspace);
+  return <If when={show()}>
+    <View testID={p.testID} tooltip={tooltip(meta().hint)}
+      class={`px-2 rounded ${meta().bg}`} style={{flexShrink:0}}>
+      <Text class={`${typeClass.micro} font-medium ${meta().text}`} style={{numberOfLines:1}}>
+        {meta().label}
+      </Text>
+    </View>
+  </If>;
 }
 
 export function diffTaskId(repo:RepoStore,diffableTasks=()=>diffableTasksFor(repo)){
@@ -282,7 +326,7 @@ function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
 
 export function requirementTone(state:string|undefined):SemanticTone{
   if(!state)return 'muted';
-  if(['artifact_ready','merged','applied'].includes(state))return 'success';
+  if(['artifact_ready','merged','applied','completed'].includes(state))return 'success';
   if(['failed','inspect','integration_conflict','delivery_interrupted'].includes(state))return 'danger';
   if(requirementActivity(state)!=='static' || state==='paused')return 'warning';
   return 'muted';
@@ -368,6 +412,7 @@ export function InspectorEmptyCard(p:{
   const branch=()=>req()?.branch || r.repo()?.branch || '';
   const base=()=>req()?.base || r.repo()?.head || '';
   const planned=computed(()=>getPlanTasks(req()));
+  const planMixed=computed(()=>hasNonWorktreeWorkspace(planned()));
   const title=()=>p.kind==='tasks'
     ? '暂无执行任务'
     : p.running?'暂无已保存的改动':'暂无代码改动';
@@ -380,7 +425,11 @@ export function InspectorEmptyCard(p:{
         if(currentTask.state==='stopped')return '可切换到其他任务或重新执行。';
         if(['failed','inspect','resume_failed'].includes(currentTask.state))return '可在任务详情查看异常原因。';
       }
-      if(p.running)return '任务正在隔离工作区运行。有改动后可逐文件审查，引用代码行或修改块。';
+      if(p.running){
+        return currentTask && taskWorkspace(getTaskSpec(currentTask).workspace)==='direct'
+          ? '任务正在主工作区运行。有改动后可逐文件审查，引用代码行或修改块。'
+          : '任务正在隔离工作区运行。有改动后可逐文件审查，引用代码行或修改块。';
+      }
       if(planned().length>0)return '启动计划后，可逐文件审查改动，引用代码行或修改块。';
       return '可逐文件审查任务或候选的改动，并引用到对话。';
     }
@@ -436,7 +485,10 @@ export function InspectorEmptyCard(p:{
         <View class="gap-1">
           <Each of={planned()} key={t=>t.key}>{(t,idx)=><View class="flex-row items-start gap-2" style={{minWidth:0}}>
             <Text class={captionClass} style={{...tabular,minWidth:16}}>{(idx()+1)+'.'}</Text>
-            <Text class={`flex-1 ${typeClass.caption} text-foreground`} style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>{t().title}</Text>
+            <View class="flex-1 flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+              <Text class={`${typeClass.caption} text-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:2,textOverflow:'ellipsis'}}>{t().title}</Text>
+              <TaskWorkspaceBadge workspace={t().workspace} mixed={planMixed()}/>
+            </View>
           </View>}</Each>
         </View>
       </View>

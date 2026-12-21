@@ -1,11 +1,11 @@
 import {Animated,batch,cleanup,Clipboard,computed,createAnimatedValue,effect,linkedSignal,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {Button,type TextViewBlock,type TextViewDocument,type TextViewInline,type TextViewTable} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
-import {activityTitle,isAgentOperation,type TaskActivity} from '../../shared/tasks';
+import {activityTitle,isAgentOperation,shouldShowWorkspaceBadge,taskWorkspace,type TaskActivity} from '../../shared/tasks';
 import {ReportBody} from '../WorkbenchUI';
 import {CoordinatorAction,TaskActions} from './CoordinatorAction';
 import {
-  InspectorEmptyCard,TaskStatusHint,fileKindMeta,normalizeRepoPath,splitPathParts,
+  InspectorEmptyCard,TaskStatusHint,TaskWorkspaceBadge,fileKindMeta,isTaskDiffable,normalizeRepoPath,splitPathParts,
   stageToneClass,stripShellWrapper,taskStage
 } from './inspectorShared';
 import {
@@ -523,7 +523,7 @@ function ProgressLine(p:{text:string;active?:boolean;failed?:boolean;note?:boole
   </View>;
 }
 
-function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:boolean;muted?:boolean}){
+function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:boolean;mixedWorkspace:()=>boolean;muted?:boolean}){
   const r=p.repo,t=p.task;
   const spec=computed(()=>getTaskSpec(t()));
   const view=()=>t().view;
@@ -567,6 +567,7 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
           {spec().title}
         </Text>
         <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+          <TaskWorkspaceBadge workspace={spec().workspace} mixed={p.mixedWorkspace()} testID={'inspector-task-workspace-'+t().id}/>
           <Text class={`${typeClass.caption} `+(p.muted?'text-muted-foreground font-normal':stageToneClass(t().state))}
             style={{minWidth:0,flexShrink:1,maxWidth:'100%'}}>
             {taskStage(t())}
@@ -587,7 +588,7 @@ function mobileGlassScrollStyle(p:{mobileGlass?:boolean;topInset?:()=>number;bot
   return p.mobileGlass?{paddingTop:(p.topInset?.()??0)+space.sm,paddingBottom:(p.bottomInset?.()??0)+space.lg}:undefined;
 }
 
-function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()=>number;mobileGlass?:boolean;topInset?:()=>number;bottomInset?:()=>number}){
+function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()=>number;mixedWorkspace:()=>boolean;mobileGlass?:boolean;topInset?:()=>number;bottomInset?:()=>number}){
   const r=p.repo,t=p.task,compact=()=>!p.docked;
   const taskId=computed(()=>t().id);
   const showProgress=linkedSignal(()=>{void r.requirement();void taskId();return false;});
@@ -727,8 +728,10 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
     if(v!==undefined)return v.failedCommandCount;
     return commands().filter(c=>c.failed).length;
   });
-  const canViewDiff=()=>!!t().dir || !!t().artifact;
-  const showStopIcon=()=>r.mobile && compact() && !!t().enabled && active();
+  const workspaceMode=computed(()=>taskWorkspace(spec().workspace));
+  const showWorkspaceBadge=computed(()=>shouldShowWorkspaceBadge(spec().workspace,p.mixedWorkspace()));
+  const canViewDiff=()=>isTaskDiffable(t());
+  const showStopIcon=()=>!r.sessionReadOnly() && r.mobile && compact() && !!t().enabled && active();
   const replacedBadge=()=>!t().enabled && taskStage(t())!=='已替换';
 
   return <View class="flex-1" style={{minHeight:0,...(reduceMotion()?{}:{opacity:detailOpacity,transform:[{translateX:detailShift}]})}}>
@@ -759,8 +762,9 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             {spec().title}
           </Text>
           <If when={compact()} else={
-            <If when={replacedBadge() || duration()>0 || isLive() || changedFiles().length>0 || !!contextUsage()}>
+            <If when={showWorkspaceBadge() || replacedBadge() || duration()>0 || isLive() || changedFiles().length>0 || !!contextUsage()}>
               <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+                <TaskWorkspaceBadge workspace={spec().workspace} mixed={p.mixedWorkspace()} testID="task-detail-workspace-badge"/>
                 <If when={replacedBadge()}>
                   <View class="px-2 rounded bg-muted">
                     <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>已替换</Text>
@@ -781,6 +785,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             <View class="flex-row flex-wrap items-center justify-between gap-2">
               <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1 flex-1" style={{minWidth:0}}>
                 <TaskStatusHint task={t()} title={spec().title} current detail/>
+                <TaskWorkspaceBadge workspace={spec().workspace} mixed={p.mixedWorkspace()} testID="task-detail-workspace-badge"/>
                 <If when={replacedBadge()}>
                   <View class="px-2 rounded bg-muted">
                     <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>已替换</Text>
@@ -809,6 +814,49 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           </If>
         </View>
 
+        <If when={workspaceMode()==='readonly' || workspaceMode()==='direct'}>
+          <View testID="task-workspace-hint"
+            class={`${layoutSpace.rowPad} flex-row items-start gap-2 `+(p.mobileGlass
+              ? 'rounded-xl'
+              : workspaceMode()==='direct'
+                ? 'rounded-[10px] bg-warning/10'
+                : 'rounded-[10px] bg-sidebar/55 border border-border/70')}
+            style={p.mobileGlass
+              ? (workspaceMode()==='direct'
+                ? {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder}
+                : mobileGlassCardSurface({tone:'muted',variant:'clear'}))
+              : (workspaceMode()==='direct'
+                ? {borderWidth:1,borderColor:color.tintWarningBorder}
+                : undefined)}>
+            <View style={{flexShrink:0,marginTop:space.xs}}>
+              <StatusDot tone={workspaceMode()==='direct'?'warning':'muted'}/>
+            </View>
+            <Text class={`flex-1 ${typeClass.caption} `+(workspaceMode()==='direct'?'text-foreground/90':'text-muted-foreground')}
+              style={{minWidth:0,userSelect:'text'}}>
+              {workspaceMode()==='readonly'
+                ? (active()
+                  ? '只读任务：直接在当前目录运行，不创建隔离工作区，不会修改仓库文件。'
+                  : '只读任务：在当前目录运行，不产生代码改动或候选提交。')
+                : (active()
+                  ? '主工作区原地修改：直接在当前工作区编辑并复用未提交现场与构建缓存，不经候选合并。'
+                  : canViewDiff()
+                    ? '主工作区原地修改：改动已直接写入当前工作区，无需走候选合并，可点击右上角查看改动。'
+                    : '主工作区原地修改：改动已直接写入当前工作区，无需走候选合并。')}
+            </Text>
+          </View>
+        </If>
+
+        <If when={r.sessionReadOnly()}>
+          <View testID="inspector-tasks-readonly-hint"
+            class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+            style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+            <View style={{flexShrink:0}}><StatusDot tone="lead"/></View>
+            <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
+              原生对话模式下历史任务记录仅只读查看
+            </Text>
+          </View>
+        </If>
+
         <If when={failure()}>{e=><View class={`${layoutSpace.rowPad} gap-1 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-destructive/10')}
           style={p.mobileGlass?mobileGlassCardSurface({tone:'danger'}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
           <View class="flex-row items-center gap-2">
@@ -820,7 +868,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           <Text class={`${typeClass.caption} text-destructive`} style={{userSelect:'text'}}>{e()}</Text>
         </View>}</If>
 
-        <If when={!showStopIcon()}>
+        <If when={!r.sessionReadOnly() && !showStopIcon()}>
           <TaskActions repo={r} task={t()} touch={compact()} detail/>
         </If>
 
@@ -872,7 +920,8 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 const parts=computed(()=>splitPathParts(targetFile()),{equals:(a,b)=>a===b || (!!a && !!b && a.name===b.name && a.dir===b.dir)});
                 const meta=computed(()=>fileKindMeta(f().kind),{equals:(a,b)=>a===b || (!!a && !!b && a.label===b.label && a.cls===b.cls)});
                 return <Button accessibilityLabel={'查看文件改动 '+targetFile()} tooltip={tooltip(targetFile())}
-                  onPress={()=>r.openInspector({kind:'diff',task:t().id,file:targetFile()},{push:true})}
+                  disabled={!canViewDiff()}
+                  onPress={()=>{if(canViewDiff())r.openInspector({kind:'diff',task:t().id,file:targetFile()},{push:true});}}
                   class={'flex-row items-center gap-2 p-2 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
                   activeStyle={pressScale()}
                   style={{minWidth:0,minHeight:compact()?(mobileTouchSize()??44):32,...pressTransition()}}>
@@ -989,6 +1038,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   const tasks=computed(()=>(r.snapshot()?.tasks??[]).filter(t=>t.requirement===r.requirement()));
   const activeTasks=computed(()=>tasks().filter(t=>!!t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
   const replacedTasks=computed(()=>tasks().filter(t=>!t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
+  const mixedWorkspace=computed(()=>tasks().some(t=>taskWorkspace(getTaskSpec(t).workspace)!=='worktree'));
   const selectedTask=computed(()=>selectedInspectorTask(r));
 
   const steps=computed(()=>{
@@ -1020,6 +1070,16 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   return <If when={selectedTask()} else={
     <AppScroll class="flex-1">
       <View class={`${layoutSpace.cardPad} ${layoutSpace.cardGap}`} style={mobileGlassScrollStyle(p)}>
+        <If when={r.sessionReadOnly() && tasks().length>0}>
+          <View testID="inspector-tasks-readonly-hint"
+            class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+            style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+            <View style={{flexShrink:0}}><StatusDot tone="lead"/></View>
+            <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
+              原生对话模式下历史任务记录仅只读查看
+            </Text>
+          </View>
+        </If>
         <If when={activeTasks().length>0}>
           <View class="gap-1">
             <View class="flex-row items-center justify-between gap-2 px-3 pb-1">
@@ -1027,7 +1087,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
               <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{readyCount()+'/'+activeTasks().length}</Text>
             </View>
             <Each of={activeTasks()} key={t=>t.id}>
-              {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()}/>}
+              {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mixedWorkspace={mixedWorkspace}/>}
             </Each>
           </View>
         </If>
@@ -1076,7 +1136,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
                 <Collapsible open={showReplaced()} reveal={!reduceMotion() && listUserToggled()} revealSpring={spring.fluid} content={
                   <View class="gap-1">
                     <Each of={replacedTasks()} key={t=>t.id}>
-                      {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} muted/>}
+                      {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mixedWorkspace={mixedWorkspace} muted/>}
                     </Each>
                   </View>
                 }/>
@@ -1087,7 +1147,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
       </View>
     </AppScroll>
   }>
-    {task=><TaskDetailView repo={r} task={task} docked={p.docked} now={p.now}
+    {task=><TaskDetailView repo={r} task={task} docked={p.docked} now={p.now} mixedWorkspace={mixedWorkspace}
       mobileGlass={p.mobileGlass} topInset={p.topInset} bottomInset={p.bottomInset}/>}
   </If>;
 }

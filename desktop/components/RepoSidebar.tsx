@@ -108,6 +108,7 @@ export function requirementInlineStatus(item:Pick<Requirement,'state'|'execution
     case 'building':return '处理候选';
     case 'delivering':return '交付中';
     case 'artifact_ready':return item.candidateReview?.status==='running'?'审查中':'待合并';
+    case 'completed':return '已完成';
     case 'failed':
     case 'inspect':
       return '需处理';

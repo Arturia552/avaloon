@@ -623,8 +623,12 @@ export function createRepoStore(options:{
         delete remainingAnswers[key];
       }
     }
-    const closeHiddenInspector=root===activeRepo() && !!requirement()
-      && !!next.requirements.find(r=>r.id===requirement())?.readOnly
+    const activeRid=requirement();
+    const activeNextReq=root===activeRepo() && activeRid
+      ? next.requirements.find(r=>r.id===activeRid)
+      : undefined;
+    const closeHiddenInspector=!!activeNextReq?.readOnly
+      && !next.tasks.some(t=>t.requirement===activeRid)
       && !!activeInspector() && activeInspector()?.kind!=='source';
     batch(()=>{
       snapshots.set({...snapshots(),[root]:next});
@@ -980,7 +984,7 @@ export function createRepoStore(options:{
   }
 
   function openInspector(item:RepoInspectorItem,options?:{push?:boolean;replace?:boolean}){
-    if(sessionReadOnly() && item.kind!=='source')return;
+    if(!canInspectTasks() && item.kind!=='source')return;
     batch(()=>{
       diffFilePickerOpen.set(false);
       inspectorAnimatedSeq.update(n=>n+1);
@@ -1030,7 +1034,7 @@ export function createRepoStore(options:{
   }
 
   function openWideDiff(file?:string,task?:string){
-    if(sessionReadOnly())return;
+    if(!canInspectTasks())return;
     diffExpanded.set(true);
     openInspector({kind:'diff',file,task});
   }
@@ -1070,7 +1074,7 @@ export function createRepoStore(options:{
   }
 
   function toggleTasksInspector(){
-    if(sessionReadOnly())return;
+    if(!canInspectTasks())return;
     if(activeInspector())closeInspector();
     else openInspector({kind:'tasks'});
   }
@@ -1417,15 +1421,45 @@ export function createRepoStore(options:{
   });
   const savedMessages=computed(()=>selectedMessages().rows);
   const messages=computed(()=>pending()[draftKey()]??savedMessages());
-  const modeLocked=computed(()=>{
-    if(!requirement())return false;
-    const req=selectedRequirement();
-    return !req || req.state==='planning' || !['draft','paused','stopped'].includes(req.executionState??req.state)
-      || req.plan!=null || !!req.candidate || !!req.candidateRun
-      || messages().some(m=>!!m.analysisState) || !!snapshot()?.tasks.some(t=>t.requirement===req.id);
+  const sessionTasks=computed(()=>{
+    const rid=requirement();
+    if(!rid)return [] as TaskRow[];
+    return (snapshot()?.tasks??[]).filter(t=>t.requirement===rid);
   });
-  function sessionModeError(_enabled?:boolean){
-    if(modeLocked())return '仅空闲且没有计划或任务时可切换';
+  const hasSessionTasks=computed(()=>sessionTasks().length>0);
+  const canInspectTasks=computed(()=>!sessionReadOnly() || hasSessionTasks());
+  const modeIdleStates=new Set(['draft','paused','stopped','completed','merged','applied','artifact_ready','failed','inspect']);
+  const deliveredExecStates=new Set(['merged','applied','completed']);
+  const modeBlockReason=computed(()=>{
+    if(!requirement())return '';
+    const req=selectedRequirement();
+    if(!req)return '会话状态加载中，暂不可切换';
+    const exec=req.executionState??req.state;
+    if(req.state==='planning' || exec==='planning' || messages().some(m=>!!m.analysisState)){
+      return '正在分析回复中，请等待完成后再切换';
+    }
+    if(req.plan!=null || req.state==='ready' || exec==='ready'){
+      return '当前有待确认计划，请先处理后再切换';
+    }
+    if(sessionTasks().some(t=>!!t.enabled && (t.state==='running' || t.state==='waiting'))){
+      return '仍有任务在运行或等待中，请等待完成或停止后再切换';
+    }
+    if(req.candidateRun || !modeIdleStates.has(req.state) || !modeIdleStates.has(exec)){
+      return '仅会话空闲时可切换模式';
+    }
+    return '';
+  });
+  const modeLocked=computed(()=>!!modeBlockReason());
+  function sessionModeError(enabled?:boolean){
+    if(modeLocked())return modeBlockReason();
+    const req=selectedRequirement();
+    const target=enabled??!sessionReadOnly();
+    if(target && req){
+      const exec=req.executionState??req.state;
+      if(!!req.candidate && !deliveredExecStates.has(exec)){
+        return '当前存在未交付候选，请先合并或应用后再切回原生对话';
+      }
+    }
     return '';
   }
   const questionKey=computed(()=>{
@@ -1681,7 +1715,7 @@ export function createRepoStore(options:{
         if(visit!==navigation || activeRepo()!==current.root || requirement()!==rid)return;
         if(nextReq!==rid)diffFilePickerOpen.set(false);
         requirement.set(nextReq);
-        if(next.requirements.find(r=>r.id===nextReq)?.readOnly)closeNonSourceInspector();
+        if(next.requirements.find(r=>r.id===nextReq)?.readOnly && !next.tasks.some(t=>t.requirement===nextReq))closeNonSourceInspector();
         setStatus('');
         deliveryError.set(null);
       });
@@ -1748,7 +1782,7 @@ export function createRepoStore(options:{
     const selected=selectedRequirement();
     if(!root || !rid || !selected)return Promise.resolve(false);
     const exec=selected.executionState??selected.state;
-    if(exec==='merged' || exec==='applied')return Promise.resolve(false);
+    if(action!=='set-read-only' && (exec==='merged' || exec==='applied'))return Promise.resolve(false);
     const key=draftKey(),visit=navigation;
     const sendExpectedRev=action==='set-read-only' || !!federation?.optimisticLock?.();
     return runAction({action,root,id:rid},async()=>{
@@ -2557,7 +2591,7 @@ export function createRepoStore(options:{
     askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
     snapshot,repo,requirement,selectedRequirement,messages,activeQuestion,questionKey,
     sessionHandedOff,reclaimSession,
-    sessionReadOnly,setSessionReadOnly,sessionModeError,
+    sessionReadOnly,setSessionReadOnly,sessionModeError,hasSessionTasks,canInspectTasks,
     status,setStatus,
     deliveryError,clearDeliveryError:()=>deliveryError.set(null),
     mobile,openNotification,pickStatus,cancelPick:()=>pickers()[draftKey()]?.controller.abort(),readOnly,disconnected:isDisconnected,busy,discussing,agents,setAgents,editAgentOptions,

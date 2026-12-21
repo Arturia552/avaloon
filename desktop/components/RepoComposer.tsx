@@ -241,7 +241,7 @@ export function RepoComposer(p:{
     skipModuleVerification,skipFullVerification,skipAnyVerification,
     skipBusy,skipDisabled
   }=createSessionSettingsState(r);
-  const hasSessionSettings=computed(()=>!!r.repo() && !isDelivered());
+  const hasSessionSettings=computed(()=>!!r.repo());
   const canSelectTask=computed(()=>!r.readOnly() && !r.sessionReadOnly() && !!r.snapshot()?.tasks.some(t=>t.requirement===r.requirement() && t.enabled));
   const canAddContent=computed(()=>!r.picking() && !r.busy() && !r.disconnected());
   const canOpenAddMenu=computed(()=>(!r.mobile || lifecycle()==='active') &&
@@ -250,7 +250,7 @@ export function RepoComposer(p:{
     void canOpenAddMenu();
     return false;
   });
-  const showSkipTag=computed(()=>hasSessionSettings() && skipAnyVerification());
+  const showSkipTag=computed(()=>hasSessionSettings() && !isDelivered() && skipAnyVerification());
   const skipTagStatic=computed(()=>skipDisabled() || r.busy() || r.disconnected());
   const skipTagId=r.mobile?'composer-verification-status':'composer-skip-verification-tag';
   const skipTagLabel=computed(()=>{
@@ -262,8 +262,11 @@ export function RepoComposer(p:{
   });
   const skipTagActionLabel=()=>r.mobile?skipTagLabel():skipTagLabel()+'，点击关闭';
   const canRestoreTag=computed(()=>showSkipTag() && !skipTagStatic());
-  const canRestoreMenuModule=computed(()=>hasSessionSettings() && skipModuleVerification() && !skipDisabled());
-  const canRestoreMenuFull=computed(()=>hasSessionSettings() && skipFullVerification() && !skipDisabled());
+  const canRestoreMenuModule=computed(()=>hasSessionSettings() && !isDelivered() && skipModuleVerification() && !skipDisabled());
+  const canRestoreMenuFull=computed(()=>hasSessionSettings() && !isDelivered() && skipFullVerification() && !skipDisabled());
+  const readOnlyBusy=computed(()=>r.actionBusy('set-read-only',r.activeRepo(),r.requirement()));
+  const switchBackError=computed(()=>r.sessionReadOnly()?r.sessionModeError(false):'');
+  const switchBackDisabled=computed(()=>r.busy() || r.disconnected() || readOnlyBusy() || !!switchBackError());
   const canRestore=(source:RestoreSource,target:RestoreTarget)=>{
     if(source==='tag')return canRestoreTag();
     if(target==='module')return canRestoreMenuModule();
@@ -844,7 +847,28 @@ export function RepoComposer(p:{
             : (!reduceMotion()?{transitionProperty:'border-color, background-color',transitionDuration:motion.fast,transitionTimingFunction:easeOutCurve}:{}))
         }}>
         <If when={r.sessionReadOnly()}>
-          <Text testID="session-read-only" accessibilityLiveRegion="polite" class={`px-2 ${typeClass.caption} font-medium text-action-soft-foreground`}>原生对话</Text>
+          <View testID="session-read-only" class="flex-row flex-wrap items-center justify-between gap-2 px-2 pt-1" style={{minWidth:0}}>
+            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+              <View style={{flexShrink:0}}><StatusDot tone="lead"/></View>
+              <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} font-medium text-action-soft-foreground`} style={{flexShrink:0}}>
+                原生对话
+              </Text>
+              <If when={!r.mobile && !p.compact()}>
+                <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {switchBackError() || '空闲时可随时切回编排模式'}
+                </Text>
+              </If>
+            </View>
+            <If when={!r.readOnly()}>
+              <Action variant="chip" size="sm" compact centered touch={isCompactChip()}
+                label="切回编排模式"
+                busy={readOnlyBusy()}
+                busyLabel="切换中"
+                disabled={switchBackDisabled()}
+                hint={switchBackError() || '切回编排模式，支持任务规划与多代理执行'}
+                onPress={()=>{hapticSelection();void r.setSessionReadOnly(false);}}/>
+            </If>
+          </View>
         </If>
         <If when={isDragOver()}>
           <Text class={`${typeClass.label} text-ring px-2`}>{p.dragOver?.()==='code'?'松开引用代码':'松开添加附件'}</Text>
@@ -1099,8 +1123,8 @@ export function RepoComposer(p:{
             }}
               placement="top" align="start" minWidth={268} trigger={
                 <Action variant="ghost" touch centered shape="composer" icon="plus"
-                  label={hasSessionSettings()?(skipAnyVerification()?'添加内容与会话设置，'+skipTagLabel():'添加内容与会话设置'):'添加内容'}
-                  dot={hasSessionSettings() && skipAnyVerification()?'warning':undefined}
+                  label={hasSessionSettings()?(showSkipTag()?'添加内容与会话设置，'+skipTagLabel():'添加内容与会话设置'):'添加内容'}
+                  dot={showSkipTag()?'warning':undefined}
                   dotTestID="session-settings-warning-dot"
                   disabled={!canOpenAddMenu()}/>
               }>
