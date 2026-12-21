@@ -1163,6 +1163,7 @@ const request:RequestFn=async <T,>(route:string,rawBody:object):Promise<T>=>{
     const target=body.requirement?snap.requirements.find(r=>r.id===body.requirement):undefined;
     if(target?.candidateReview){
       target.candidateReview.submission={sourceMessage:nextMsg,findingIds:body.findingIds??[],status:'submitted'};
+      target.reviewerEnabled=false;
     }
     snap.seq++;
     return {...copySnapshot(snap),requirement:body.requirement||'',submission:'submitted'} as T;

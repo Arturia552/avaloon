@@ -12,9 +12,9 @@ const nativeDialogDescription='直连原生 Agent，不走工作台任务编排�
 const nativeDialogUnavailableDescription='原生对话模式下不可用';
 function reviewerDescription(r:RepoStore){
   const custom=r.reviewerConfig();
-  if(!custom)return '候选整合后自动审查一次 · 沿用主代理';
+  if(!custom)return '候选整合后自动审查，提交问题后自动关闭 · 沿用主代理';
   const model=formatAgentModelShort(effectiveReviewer(custom,r.agents().lead));
-  return model?`候选整合后自动审查一次 · ${model}`:'候选整合后自动审查一次';
+  return model?`候选整合后自动审查，提交问题后自动关闭 · ${model}`:'候选整合后自动审查，提交问题后自动关闭';
 }
 const skipModuleDescription='候选整合与简化时跳过模块检查';
 const skipFullDescription='合并候选到分支时跳过全量测试';
