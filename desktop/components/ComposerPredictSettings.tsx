@@ -54,7 +54,7 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
   const isOffline=()=>Boolean(p.offline) || p.repo.disconnected();
   const saving=()=>predict().saving();
   const loading=()=>predict().loading();
-  const controlsDisabled=()=>isOffline() || saving();
+  const controlsDisabled=()=>isOffline() || saving() || !predict().loaded();
   const catalogRoot=computed(()=>p.repo.activeRepo() || p.repo.repos()[0] || '');
 
   const catalogEntry=computed<ReturnType<RepoStore['agentCatalog']>|null>(()=>{

@@ -15,7 +15,8 @@ import {
   type ComposerPredictConfig,
   type ComposerPredictConfigPatch,
   type ComposerPredictRequest,
-  type ComposerPredictResponse
+  type ComposerPredictResponse,
+  type SetComposerPredictConfigRequest
 } from '../../shared/composerPredict';
 import {errorCode,formatAccessError,isAbortError,type RequestFn} from '../../shared/request';
 import type {RepoMessage,Requirement} from './repoTypes';
@@ -63,14 +64,22 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
   let loadController:AbortController|null=null;
   let saveController:AbortController|null=null;
 
-  function abortLoad(){
+  function abortLoad(syncLoading=true){
     if(loadController){
       loadController.abort();
       loadController=null;
     }
     activeLoad=null;
     activeLoadSilent=true;
-    if(!closed && untracked(loading))loading.set(false);
+    if(!closed && untracked(loading)){
+      if(syncLoading){
+        loading.set(false);
+      }else{
+        queueMicrotask(()=>{
+          if(!closed && !loadController && untracked(loading))loading.set(false);
+        });
+      }
+    }
   }
 
   async function load(
@@ -164,6 +173,19 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
 
   async function save(patch:ComposerPredictConfigPatch):Promise<boolean>{
     if(closed)return false;
+
+    const payload:SetComposerPredictConfigRequest={};
+    let hasField=false;
+    if(typeof patch.enabled==='boolean'){
+      payload.enabled=patch.enabled;
+      hasField=true;
+    }
+    if(patch.model!==undefined){
+      payload.model=normalizeComposerPredictModel(patch.model);
+      hasField=true;
+    }
+    if(!hasField)return false;
+
     if(untracked(isOffline)){
       error.set(OFFLINE_SAVE_ERROR);
       return false;
@@ -171,8 +193,8 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
 
     const prev=untracked(config);
     const next:ComposerPredictConfig={
-      enabled:typeof patch.enabled==='boolean'?patch.enabled:prev.enabled,
-      model:patch.model!==undefined?normalizeComposerPredictModel(patch.model):prev.model
+      enabled:payload.enabled!==undefined?payload.enabled:prev.enabled,
+      model:payload.model!==undefined?payload.model:prev.model
     };
 
     const myVersion=++version;
@@ -196,7 +218,7 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
     try{
       const raw=await request<unknown>(
         COMPOSER_PREDICT_ROUTES.setConfig,
-        next,
+        payload,
         {signal:controller.signal}
       );
       if(closed || mySaveSeq!==saveSeq || controller.signal.aborted){
@@ -239,7 +261,7 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
   }
 
   const unsubscribe=closed?undefined:request.subscribe?.(topic=>{
-    if(closed || topic!==COMPOSER_PREDICT_CONFIG_TOPIC)return;
+    if(closed || (topic!==COMPOSER_PREDICT_CONFIG_TOPIC && topic!=='*'))return;
     dirty=true;
     if(untracked(isOffline) || saveController)return;
     void load(true,{silent:true});
@@ -250,10 +272,13 @@ export function createComposerPredictConfigStore(options:CreateComposerPredictCo
     effect(()=>{
       if(closed)return;
       const off=isOffline();
-      if(wasOffline && !off && dirty){
+      if(off){
+        dirty=true;
+        abortLoad(false);
+      }else if(wasOffline && dirty){
         queueMicrotask(()=>{
           if(!closed && dirty && !untracked(isOffline) && !saveController){
-            void load(true,{silent:true});
+            void load(false,{silent:true});
           }
         });
       }

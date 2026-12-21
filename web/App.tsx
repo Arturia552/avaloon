@@ -22,7 +22,7 @@ import {
   COMPOSER_PREDICT_CONFIG_TOPIC,
   COMPOSER_PREDICT_ROUTES,
   DEFAULT_COMPOSER_PREDICT_CONFIG,
-  normalizeComposerPredictConfig,
+  normalizeComposerPredictModel,
   type ComposerPredictConfig,
   type ComposerPredictResponse
 } from '../shared/composerPredict';
@@ -1090,9 +1090,54 @@ const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestO
     return cloneJson(previewPredictConfig) as T;
   }
   if(route===COMPOSER_PREDICT_ROUTES.setConfig){
-    const next=normalizeComposerPredictConfig(rawBody);
-    if(!next)throw Error('预测配置无效');
-    previewPredictConfig=next;
+    if(!isRecord(rawBody))throw Error('请求格式无效');
+    let nextEnabled:boolean|undefined;
+    const rawEnabled=rawBody.enabled;
+    if(rawEnabled!==undefined){
+      if(typeof rawEnabled!=='boolean')throw Error('字段 enabled 必须为布尔值');
+      nextEnabled=rawEnabled;
+    }
+    let hasModel=false;
+    let nextModel:AgentConfig|null=null;
+    const rawModel=rawBody.model;
+    if(rawModel!==undefined){
+      hasModel=true;
+      if(rawModel===null){
+        nextModel=null;
+      }else{
+        if(!isRecord(rawModel))throw Error('预测模型配置格式无效');
+        const rawProvider=rawModel.provider;
+        const rawModelId=rawModel.model;
+        const rawEffort=rawModel.effort;
+        if(
+          typeof rawProvider!=='string'
+          || (rawModelId!==undefined && rawModelId!==null && typeof rawModelId!=='string')
+          || (rawEffort!==undefined && rawEffort!==null && typeof rawEffort!=='string')
+        ){
+          throw Error('预测模型配置格式无效');
+        }
+        const parsed=normalizeComposerPredictModel({
+          provider:rawProvider.trim(),
+          model:rawModelId??null,
+          effort:rawEffort??null
+        });
+        if(!parsed)throw Error('预测模型配置格式无效');
+        if(parsed.model && (Array.from(parsed.model).length>256 || /[\u0000-\u001f\u007f-\u009f]/.test(parsed.model))){
+          throw Error('预测模型名称无效');
+        }
+        if(parsed.effort && (Array.from(parsed.effort).length>64 || /[\u0000-\u001f\u007f-\u009f]/.test(parsed.effort))){
+          throw Error('预测推理强度无效');
+        }
+        nextModel=parsed;
+      }
+    }
+    previewPredictConfig={
+      enabled:nextEnabled!==undefined?nextEnabled:previewPredictConfig.enabled,
+      model:hasModel?nextModel:previewPredictConfig.model
+    };
+    if(!previewPredictConfig.enabled){
+      for(const [,entry] of [...pendingPredictions.entries()])entry.cancel();
+    }
     emitTopic(COMPOSER_PREDICT_CONFIG_TOPIC);
     return cloneJson(previewPredictConfig) as T;
   }

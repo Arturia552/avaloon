@@ -6,7 +6,7 @@ export const COMPOSER_PREDICT_ROUTES={
   predict:'/composer/predict',
   cancel:'/composer/predict/cancel',
   config:'/composer/predict/config',
-  setConfig:'/composer/predict/config/set'
+  setConfig:'/composer/predict/configure'
 } as const;
 
 export type ComposerPredictRoute=(typeof COMPOSER_PREDICT_ROUTES)[keyof typeof COMPOSER_PREDICT_ROUTES];
@@ -18,7 +18,7 @@ export type ComposerPredictConfig={
 
 export type ComposerPredictConfigPatch=Partial<ComposerPredictConfig>;
 export type ComposerPredictConfigResponse=ComposerPredictConfig;
-export type SetComposerPredictConfigRequest=ComposerPredictConfig;
+export type SetComposerPredictConfigRequest=ComposerPredictConfigPatch;
 
 export const DEFAULT_COMPOSER_PREDICT_CONFIG:ComposerPredictConfig={
   enabled:true,
