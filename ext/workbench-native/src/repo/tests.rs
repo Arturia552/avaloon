@@ -1884,3 +1884,507 @@ fn review_restores_missing_candidate_worktree_and_updates_session_dir() -> Resul
     })?;
     Ok(())
 }
+
+fn install_finding_review_mock(st: &mut Arc<State>) -> Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    Arc::get_mut(st)
+        .expect("fresh state is unique")
+        .agent
+        .review_mock = Some(Box::new(move |_, _, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({
+            "verdict": "incorrect",
+            "justification": "发现需修复问题",
+            "findings": [{
+                "priority": "P1",
+                "title": "修复边界处理缺陷",
+                "body": "change.txt 缺少边界处理，请补充修复。",
+                "path": "change.txt",
+                "startLine": 1,
+                "endLine": 1
+            }]
+        })
+        .to_string())
+    }));
+    calls
+}
+
+fn review_decision(intent: &str) -> Value {
+    match intent {
+        "execute" | "plan" => json!({
+            "intent": intent,
+            "title": "",
+            "message": "已受理审查问题",
+            "question": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "tasks": [{
+                "key": "fix",
+                "title": "修复审查问题",
+                "delivery": "修复 change.txt 的边界处理缺陷",
+                "dependsOn": [],
+                "paths": ["fix.txt"],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "handoff": ""
+            }]
+        }),
+        "clarify" => json!({
+            "intent": "clarify",
+            "title": "",
+            "message": "请确认修复方式",
+            "question": {
+                "mode": "single",
+                "prompt": "请选择修复策略",
+                "options": ["保守修复", "重构修复"],
+                "recommendation": null
+            },
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "tasks": []
+        }),
+        "reply" => json!({
+            "intent": "reply",
+            "title": "",
+            "message": "该问题无需返修",
+            "question": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "tasks": []
+        }),
+        other => unreachable!("unsupported review decision intent {other}"),
+    }
+}
+
+fn prepare_reviewed_session(
+    st: &Arc<State>,
+    root: &str,
+    sid: &str,
+    base: &str,
+    candidate_sha: &str,
+) -> Result<()> {
+    seed_merge_review_session(st, root, sid, base, candidate_sha, true, false)?;
+    candidate(st, root, sid, CandidateAction::Merge)?;
+    st.drain(sid);
+    Ok(())
+}
+
+fn submit_first_finding(st: &Arc<State>, root: &str, sid: &str) -> Result<(String, String)> {
+    let (rev, candidate_sha, version, finding_id) = st.read(|db| {
+        let r = session(db, sid)?;
+        let rev = r["rev"].as_i64().context("missing rev")?;
+        let candidate_sha = field(&r, "candidate")?.to_owned();
+        let current = review::current(db, &r)?;
+        let version = field(&current, "version")?.to_owned();
+        let finding_id = field(&current["findings"][0], "id")?.to_owned();
+        Ok((rev, candidate_sha, version, finding_id))
+    })?;
+    let resp = review::handle_route(
+        st,
+        "/review/submit",
+        &json!({
+            "root": root,
+            "requirement": sid,
+            "expectedRev": rev,
+            "candidate": candidate_sha,
+            "candidateVersion": version,
+            "findingIds": [finding_id]
+        }),
+        None,
+    )?;
+    assert_eq!(resp["submission"], "submitted");
+    Ok((candidate_sha, version))
+}
+
+fn review_submission(db: &Connection, version: &str) -> Result<Value> {
+    Ok(one(
+        db,
+        "SELECT submission AS 'submission:json' FROM candidate_reviews WHERE version=?",
+        [version],
+    )?["submission"]
+        .clone())
+}
+
+#[test]
+fn submit_findings_accepted_disables_auto_review_and_skips_rework_auto_review() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, _repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_finding_review_mock(&mut st);
+    Arc::get_mut(&mut st)
+        .expect("fresh state is unique")
+        .agent
+        .mock = Some(Box::new(|_, invocation, _| {
+        if invocation.schema.is_some() {
+            let ctx: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("context")?)?;
+            let decision = match field(&ctx["session"], "id")? {
+                "s_exec" => review_decision("execute"),
+                "s_plan" => review_decision("plan"),
+                "s_clarify" => review_decision("clarify"),
+                other => bail!("unexpected session {other}"),
+            };
+            return Ok(decision.to_string());
+        }
+        fs::write(invocation.dir.join("fix.txt"), "fixed")?;
+        Ok("已完成修复\n---COMMIT---\n修复审查问题".into())
+    }));
+
+    // Execute consumes reviewer_enabled and reworked candidate does not auto-trigger review.
+    prepare_reviewed_session(&st, &root, "s_exec", &base, &candidate_sha)?;
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    let (first_sha, v_exec) = submit_first_finding(&st, &root, "s_exec")?;
+    st.drain("s_exec");
+    assert_eq!(
+        review_calls.load(Ordering::SeqCst),
+        1,
+        "reworked candidate must not auto-trigger review after submission"
+    );
+    st.read(|db| {
+        let r = session(db, "s_exec")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert!(r["error"].is_null());
+        assert_eq!(r["rev"], 2);
+        assert_eq!(r["reviewer_enabled"], 0);
+        assert_ne!(field(&r, "candidate")?, first_sha);
+        assert!(
+            review::current(db, &r)?.is_null(),
+            "reworked candidate must not have an auto review row"
+        );
+        assert_eq!(review_submission(db, &v_exec)?["status"], "submitted");
+        Ok(())
+    })?;
+    let snap = snapshot(&st, &root)?;
+    assert_eq!(find_requirement(&snap, "s_exec")?["reviewerEnabled"], false);
+
+    // Plan and Clarify also consume reviewer_enabled when accepting findings.
+    for (sid, expected_calls) in [("s_plan", 2), ("s_clarify", 3)] {
+        prepare_reviewed_session(&st, &root, sid, &base, &candidate_sha)?;
+        assert_eq!(review_calls.load(Ordering::SeqCst), expected_calls);
+        let (_, version) = submit_first_finding(&st, &root, sid)?;
+        st.drain(sid);
+        st.read(|db| {
+            let r = session(db, sid)?;
+            assert!(r["error"].is_null(), "{sid}: {}", r["error"]);
+            assert_eq!(r["analyzing"], 0);
+            assert_eq!(r["state"], "artifact_ready");
+            assert_eq!(r["reviewer_enabled"], 0, "{sid} must disable auto review");
+            if sid == "s_plan" {
+                assert!(r["plan"].is_string());
+            } else {
+                assert!(r["question"].is_object());
+            }
+            assert_eq!(review_submission(db, &version)?["status"], "submitted");
+            Ok(())
+        })?;
+        let snap = snapshot(&st, &root)?;
+        assert_eq!(find_requirement(&snap, sid)?["reviewerEnabled"], false);
+    }
+    assert_eq!(review_calls.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+#[test]
+fn disabled_auto_review_after_submit_still_allows_manual_review_and_reenabling() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, _repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let review_calls = install_finding_review_mock(&mut st);
+    Arc::get_mut(&mut st)
+        .expect("fresh state is unique")
+        .agent
+        .mock = Some(Box::new(|_, invocation, _| {
+        if invocation.schema.is_some() {
+            let ctx: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("context")?)?;
+            let decision = match field(&ctx["session"], "id")? {
+                "s_manual" | "s_reenable_ready" => review_decision("execute"),
+                "s_reenable_plan" => review_decision("plan"),
+                other => bail!("unexpected session {other}"),
+            };
+            return Ok(decision.to_string());
+        }
+        fs::write(invocation.dir.join("fix.txt"), "fixed")?;
+        Ok("已完成修复\n---COMMIT---\n修复审查问题".into())
+    }));
+
+    // 1. After auto-review is turned off, manual review still works on the new candidate.
+    prepare_reviewed_session(&st, &root, "s_manual", &base, &candidate_sha)?;
+    submit_first_finding(&st, &root, "s_manual")?;
+    st.drain("s_manual");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+    let manual_new_sha = st.read(|db| {
+        let r = session(db, "s_manual")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(r["rev"], 2);
+        assert_eq!(r["reviewer_enabled"], 0);
+        assert!(review::current(db, &r)?.is_null());
+        Ok(field(&r, "candidate")?.to_owned())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root": root,
+            "requirement": "s_manual",
+            "action": "review",
+            "rev": 2,
+            "expectedRev": 2,
+            "candidate": manual_new_sha
+        }),
+    )?;
+    st.drain("s_manual");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 2);
+    st.read(|db| {
+        let r = session(db, "s_manual")?;
+        assert_eq!(r["reviewer_enabled"], 0);
+        let current = review::current(db, &r)?;
+        assert_eq!(current["status"], "succeeded");
+        assert_eq!(current["rev"], 2);
+        assert_eq!(current["candidate"], manual_new_sha);
+        Ok(())
+    })?;
+
+    // 2. Re-enabling set-reviewer-enabled on an unreviewed ready candidate triggers auto-review.
+    prepare_reviewed_session(&st, &root, "s_reenable_ready", &base, &candidate_sha)?;
+    submit_first_finding(&st, &root, "s_reenable_ready")?;
+    st.drain("s_reenable_ready");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 3);
+    st.read(|db| {
+        let r = session(db, "s_reenable_ready")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(r["rev"], 2);
+        assert_eq!(r["reviewer_enabled"], 0);
+        assert!(review::current(db, &r)?.is_null());
+        Ok(())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root": root,
+            "requirement": "s_reenable_ready",
+            "action": "set-reviewer-enabled",
+            "enabled": true
+        }),
+    )?;
+    st.drain("s_reenable_ready");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 4);
+    st.read(|db| {
+        let r = session(db, "s_reenable_ready")?;
+        assert_eq!(r["reviewer_enabled"], 1);
+        let current = review::current(db, &r)?;
+        assert_eq!(current["status"], "succeeded");
+        assert_eq!(current["rev"], 2);
+        Ok(())
+    })?;
+    let snap = snapshot(&st, &root)?;
+    assert_eq!(
+        find_requirement(&snap, "s_reenable_ready")?["reviewerEnabled"],
+        true
+    );
+
+    // 3. Re-enabling set-reviewer-enabled before starting a repair plan auto-reviews the next merge.
+    prepare_reviewed_session(&st, &root, "s_reenable_plan", &base, &candidate_sha)?;
+    submit_first_finding(&st, &root, "s_reenable_plan")?;
+    st.drain("s_reenable_plan");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 5);
+    st.read(|db| {
+        let r = session(db, "s_reenable_plan")?;
+        assert_eq!(r["reviewer_enabled"], 0);
+        assert!(r["plan"].is_string());
+        Ok(())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root": root,
+            "requirement": "s_reenable_plan",
+            "action": "set-reviewer-enabled",
+            "enabled": true
+        }),
+    )?;
+    st.drain("s_reenable_plan");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 5);
+    request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root": root,
+            "requirement": "s_reenable_plan",
+            "action": "start"
+        }),
+    )?;
+    st.drain("s_reenable_plan");
+    assert_eq!(review_calls.load(Ordering::SeqCst), 6);
+    st.read(|db| {
+        let r = session(db, "s_reenable_plan")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(r["rev"], 2);
+        assert_eq!(r["reviewer_enabled"], 1);
+        let current = review::current(db, &r)?;
+        assert_eq!(current["status"], "succeeded");
+        assert_eq!(current["rev"], 2);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn submit_findings_reply_failure_and_stop_preserve_auto_review_until_accepted() -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    let (_tmp, _repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    let _review_calls = install_finding_review_mock(&mut st);
+    let reply_first = Arc::new(AtomicBool::new(true));
+    let fail_first = Arc::new(AtomicBool::new(true));
+    let block_stop = Arc::new(AtomicBool::new(true));
+    let (stop_entered_tx, stop_entered_rx) = mpsc::channel();
+    {
+        let reply_first = reply_first.clone();
+        let fail_first = fail_first.clone();
+        let block_stop = block_stop.clone();
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock = Some(Box::new(move |_, invocation, cancel| {
+            let ctx: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("context")?)?;
+            match field(&ctx["session"], "id")? {
+                "s_reply" => {
+                    let intent = if reply_first.swap(false, Ordering::SeqCst) {
+                        "reply"
+                    } else {
+                        "plan"
+                    };
+                    Ok(review_decision(intent).to_string())
+                }
+                "s_fail" => {
+                    if fail_first.swap(false, Ordering::SeqCst) {
+                        bail!("模拟协调员分析失败");
+                    }
+                    Ok(review_decision("clarify").to_string())
+                }
+                "s_stop" => {
+                    if block_stop.load(Ordering::SeqCst) {
+                        let _ = stop_entered_tx.send(());
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !cancel.is_cancelled() {
+                            if Instant::now() >= deadline {
+                                bail!("timed out waiting for stop-analysis cancellation");
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        bail!("stopped");
+                    }
+                    Ok(review_decision("plan").to_string())
+                }
+                other => bail!("unexpected session {other}"),
+            }
+        }));
+    }
+
+    // 1. Reply clears submission and keeps reviewer_enabled=1 until a resubmission is accepted.
+    prepare_reviewed_session(&st, &root, "s_reply", &base, &candidate_sha)?;
+    let (_, v_reply) = submit_first_finding(&st, &root, "s_reply")?;
+    st.drain("s_reply");
+    st.read(|db| {
+        let r = session(db, "s_reply")?;
+        assert!(r["error"].is_null(), "{}", r["error"]);
+        assert_eq!(r["analyzing"], 0);
+        assert_eq!(r["reviewer_enabled"], 1);
+        assert!(review_submission(db, &v_reply)?.is_null());
+        Ok(())
+    })?;
+    assert_eq!(
+        find_requirement(&snapshot(&st, &root)?, "s_reply")?["reviewerEnabled"],
+        true
+    );
+    submit_first_finding(&st, &root, "s_reply")?;
+    st.drain("s_reply");
+    st.read(|db| {
+        let r = session(db, "s_reply")?;
+        assert!(r["error"].is_null(), "{}", r["error"]);
+        assert_eq!(r["reviewer_enabled"], 0);
+        assert_eq!(review_submission(db, &v_reply)?["status"], "submitted");
+        Ok(())
+    })?;
+    assert_eq!(
+        find_requirement(&snapshot(&st, &root)?, "s_reply")?["reviewerEnabled"],
+        false
+    );
+
+    // 2. Analysis failure marks submission failed and keeps reviewer_enabled=1 until accepted.
+    prepare_reviewed_session(&st, &root, "s_fail", &base, &candidate_sha)?;
+    let (_, v_fail) = submit_first_finding(&st, &root, "s_fail")?;
+    st.drain("s_fail");
+    st.read(|db| {
+        let r = session(db, "s_fail")?;
+        assert_eq!(r["analyzing"], 0);
+        assert!(
+            field(&r, "error")?.contains("协调员未完成审查问题处理"),
+            "unexpected error: {}",
+            r["error"]
+        );
+        assert_eq!(r["reviewer_enabled"], 1);
+        assert_eq!(review_submission(db, &v_fail)?["status"], "failed");
+        Ok(())
+    })?;
+    submit_first_finding(&st, &root, "s_fail")?;
+    st.drain("s_fail");
+    st.read(|db| {
+        let r = session(db, "s_fail")?;
+        assert!(r["error"].is_null(), "{}", r["error"]);
+        assert_eq!(r["analyzing"], 0);
+        assert_eq!(r["reviewer_enabled"], 0);
+        assert_eq!(review_submission(db, &v_fail)?["status"], "submitted");
+        Ok(())
+    })?;
+
+    // 3. Manual stop-analysis marks submission failed and keeps reviewer_enabled=1 until accepted.
+    prepare_reviewed_session(&st, &root, "s_stop", &base, &candidate_sha)?;
+    let (_, v_stop) = submit_first_finding(&st, &root, "s_stop")?;
+    stop_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .context("review findings analysis did not start")?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root": root,
+            "requirement": "s_stop",
+            "action": "stop-analysis"
+        }),
+    )?;
+    st.drain("s_stop");
+    st.read(|db| {
+        let r = session(db, "s_stop")?;
+        assert_eq!(r["analyzing"], 0);
+        assert_eq!(r["reviewer_enabled"], 1);
+        assert_eq!(review_submission(db, &v_stop)?["status"], "failed");
+        Ok(())
+    })?;
+    block_stop.store(false, Ordering::SeqCst);
+    submit_first_finding(&st, &root, "s_stop")?;
+    st.drain("s_stop");
+    st.read(|db| {
+        let r = session(db, "s_stop")?;
+        assert!(r["error"].is_null(), "{}", r["error"]);
+        assert_eq!(r["analyzing"], 0);
+        assert_eq!(r["reviewer_enabled"], 0);
+        assert_eq!(review_submission(db, &v_stop)?["status"], "submitted");
+        Ok(())
+    })?;
+    Ok(())
+}

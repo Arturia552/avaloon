@@ -1037,11 +1037,14 @@ impl Analysis {
                     params![version, source],
                 )?;
             } else {
-                db.execute(
+                let updated = db.execute(
                     "UPDATE candidate_reviews SET submission=json_set(submission,'$.status','submitted')
                      WHERE version=? AND json_extract(submission,'$.sourceMessage')=?",
                     params![version, source],
                 )?;
+                if updated > 0 {
+                    db.execute("UPDATE sessions SET reviewer_enabled=0 WHERE id=?", [s])?;
+                }
             }
         }
         Ok(())
