@@ -122,7 +122,17 @@ pub(crate) fn reply_excerpt(message: &str) -> Option<String> {
     Some(out)
 }
 
-/// 协调员派发给隔离工作区子代理的单个任务定义。
+/// 单个任务的工作区执行模式：readonly 只读、direct 主工作区原地读写、worktree 隔离工作区。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TaskWorkspace {
+    Readonly,
+    Direct,
+    #[default]
+    Worktree,
+}
+
+/// 协调员派发给子代理的单个任务定义。
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct TaskSpec {
@@ -145,6 +155,19 @@ pub(crate) struct TaskSpec {
     /// 本会话用户通过 $技能名 显式指定且适用于本任务的技能名称列表。
     #[serde(default)]
     pub(crate) skills: Vec<String>,
+    /// 任务工作区执行模式，省略时默认 worktree。
+    #[serde(default)]
+    pub(crate) workspace: TaskWorkspace,
+}
+
+impl TaskSpec {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.workspace != TaskWorkspace::Readonly || self.reuse_paths.is_empty(),
+            "只读任务不能指定 reusePaths"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -274,11 +297,15 @@ impl Decision {
                 ensure!(!self.changes_tasks(), "目标不明确时不能增撤任务");
                 ensure!(question.mode == ChoiceMode::Single, "请选择唯一目标任务");
             }
-            return question.validate();
+            question.validate()?;
+        } else {
+            ensure!(self.question.is_none(), "只有澄清时可以提交选择题");
+            if matches!(self.intent, Intent::Reply | Intent::Merge) {
+                ensure!(!self.changes_tasks(), "回复或合并不能派发或撤回任务");
+            }
         }
-        ensure!(self.question.is_none(), "只有澄清时可以提交选择题");
-        if matches!(self.intent, Intent::Reply | Intent::Merge) {
-            ensure!(!self.changes_tasks(), "回复或合并不能派发或撤回任务");
+        for task in &self.tasks {
+            task.validate()?;
         }
         Ok(())
     }

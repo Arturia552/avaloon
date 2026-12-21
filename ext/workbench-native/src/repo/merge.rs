@@ -170,7 +170,8 @@ impl Merge<'_> {
 pub(crate) fn task_contract(task: &TaskSpec) -> Value {
     json!({
         "key": task.key, "title": task.title, "delivery": task.delivery,
-        "dependsOn": task.depends_on, "paths": task.paths, "handoff": task.handoff
+        "dependsOn": task.depends_on, "paths": task.paths, "handoff": task.handoff,
+        "workspace": task.workspace
     })
 }
 
@@ -193,7 +194,8 @@ pub(crate) fn contracts(
             "WITH inputs AS (SELECT value FROM json_each(?2))
              SELECT plan_key AS key, definition->>'$.title' AS title,
                     definition->>'$.delivery' AS delivery, definition->>'$.handoff' AS handoff,
-                    definition->'$.dependsOn' AS 'dependsOn:json', definition->'$.paths' AS 'paths:json'
+                    definition->'$.dependsOn' AS 'dependsOn:json', definition->'$.paths' AS 'paths:json',
+                    coalesce(definition->>'$.workspace', 'worktree') AS workspace
              FROM tasks t WHERE requirement=?1 AND (
                 (enabled=1 AND (?3 OR definition->'$.dependsOn'=?4)) OR artifact IN inputs
                 OR id IN (SELECT task FROM worktrees WHERE requirement=?1 AND artifact IN inputs)
@@ -2005,6 +2007,75 @@ mod tests {
         assert_eq!(check_resolution(&dir, base, &inputs[0], &cancel)?, outcome);
         assert_eq!(resume(&dir, base, &inputs, &resolver, &cancel)?, outcome);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn task_contract_and_contracts_preserve_workspace_with_legacy_fallback() -> Result<()> {
+        use super::super::TaskWorkspace;
+
+        let spec = TaskSpec {
+            key: "direct-task".into(),
+            title: "直改任务".into(),
+            delivery: "在主工作区修改".into(),
+            depends_on: vec!["audit".into()],
+            paths: vec!["src/lib.rs".into()],
+            reuse_paths: vec![],
+            reuse_attempt: None,
+            handoff: "保持接口稳定".into(),
+            skills: vec![],
+            workspace: TaskWorkspace::Direct,
+        };
+        assert_eq!(
+            task_contract(&spec),
+            json!({
+                "key": "direct-task",
+                "title": "直改任务",
+                "delivery": "在主工作区修改",
+                "dependsOn": ["audit"],
+                "paths": ["src/lib.rs"],
+                "handoff": "保持接口稳定",
+                "workspace": "direct"
+            })
+        );
+
+        let tmp = tempfile::tempdir()?;
+        let st = State::open(&tmp.path().join("state"))?;
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects VALUES('root')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base) VALUES('s','root','','main','base')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,enabled) VALUES
+                 ('t-legacy','s','legacy',?1,0,1),
+                 ('t-direct','s','direct-task',?2,1,1)",
+                params![
+                    json!({
+                        "key": "legacy",
+                        "title": "旧任务",
+                        "delivery": "无 workspace 字段",
+                        "dependsOn": [],
+                        "paths": [],
+                        "handoff": ""
+                    })
+                    .to_string(),
+                    serde_json::to_string(&spec)?
+                ],
+            )?;
+            Ok(())
+        })?;
+
+        let all = contracts(&st, "s", &[], None)?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["key"], "legacy");
+        assert_eq!(all[0]["workspace"], "worktree");
+        assert_eq!(all[1], task_contract(&spec));
+
+        // Passing Some(&spec) does not duplicate a matching DB contract.
+        let scoped = contracts(&st, "s", &["sha-audit".into()], Some(&spec))?;
+        assert_eq!(scoped, vec![task_contract(&spec)]);
         Ok(())
     }
 }

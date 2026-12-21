@@ -100,6 +100,7 @@ pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Resul
     }
     ensure!(!missing_dependency, "保留的任务依赖了需要替换的任务");
     for t in &d.tasks {
+        t.validate()?;
         ensure!(
             !t.key.is_empty()
                 && !t.title.trim().is_empty()
@@ -169,27 +170,33 @@ pub(super) fn install(db: &Connection, s: &str, d: &Decision, source: i64) -> Re
     const NEED_COMMIT: &str = "请先在目标分支创建提交，再开始执行";
     let session = session(db, s)?;
     ensure!(!session_read_only(&session), "原生对话会话不支持创建任务");
-    let branch = field(&session, "branch")?;
-    ensure!(!branch.is_empty(), NEED_COMMIT);
-    if field(&session, "base")?.is_empty() {
-        let repo = Path::new(field(&session, "root")?);
-        let head = git(
-            repo,
-            &[
-                "branch",
-                "--list",
-                "--no-column",
-                "--format=%(objectname)",
-                "--",
-                branch,
-            ],
-        )?;
-        ensure!(!head.is_empty(), NEED_COMMIT);
-        let base = git(
-            repo,
-            &["rev-parse", "--verify", &format!("{head}^{{commit}}")],
-        )?;
-        db.execute("UPDATE sessions SET base=? WHERE id=?", params![base, s])?;
+    let has_worktree = d
+        .tasks
+        .iter()
+        .any(|t| t.workspace == TaskWorkspace::Worktree);
+    if has_worktree {
+        let branch = field(&session, "branch")?;
+        ensure!(!branch.is_empty(), NEED_COMMIT);
+        if field(&session, "base")?.is_empty() {
+            let repo = Path::new(field(&session, "root")?);
+            let head = git(
+                repo,
+                &[
+                    "branch",
+                    "--list",
+                    "--no-column",
+                    "--format=%(objectname)",
+                    "--",
+                    branch,
+                ],
+            )?;
+            ensure!(!head.is_empty(), NEED_COMMIT);
+            let base = git(
+                repo,
+                &["rev-parse", "--verify", &format!("{head}^{{commit}}")],
+            )?;
+            db.execute("UPDATE sessions SET base=? WHERE id=?", params![base, s])?;
+        }
     }
     validate_schedule(db, s, d)?;
     let active = rows(
@@ -283,4 +290,120 @@ pub(super) fn inherit_simplification(db: &Connection, s: &str, rev: i64) -> Resu
         delivery::save_simplification_checkpoint(db, s, rev, &sha)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(key: &str, workspace: TaskWorkspace, reuse_paths: Vec<String>) -> TaskSpec {
+        TaskSpec {
+            key: key.into(),
+            title: key.into(),
+            delivery: format!("交付 {key}"),
+            depends_on: vec![],
+            paths: vec![],
+            reuse_paths,
+            reuse_attempt: None,
+            handoff: String::new(),
+            skills: vec![],
+            workspace,
+        }
+    }
+
+    fn execute_decision(tasks: Vec<TaskSpec>) -> Decision {
+        Decision {
+            intent: Intent::Execute,
+            target_task_id: None,
+            full_test: Some(false),
+            review_tests: Some(false),
+            title: "测试".into(),
+            message: "开始执行".into(),
+            question: None,
+            discussion: None,
+            cancel_tasks: vec![],
+            tasks,
+        }
+    }
+
+    #[test]
+    fn install_only_requires_branch_and_base_for_worktree_tasks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-b", "main"])?;
+        let root = repo.to_string_lossy().into_owned();
+        let st = State::open(&tmp.path().join("state"))?;
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+            // Unborn branch: branch="main", base=""
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base) VALUES('unborn',?,'','main','')",
+                [&root],
+            )?;
+            // Detached HEAD: branch="", base=""
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base) VALUES('detached',?,'','','')",
+                [&root],
+            )?;
+            db.execute(
+                "INSERT INTO messages(id,requirement,role,content) VALUES(1,'unborn','user','req'),(2,'detached','user','req')",
+                [],
+            )?;
+
+            // Pure readonly + direct plans succeed on unborn branch and detached HEAD without base commit.
+            let non_worktree = execute_decision(vec![
+                task("audit", TaskWorkspace::Readonly, vec![]),
+                task("patch", TaskWorkspace::Direct, vec![]),
+            ]);
+            install(db, "unborn", &non_worktree, 1)?;
+            assert_eq!(field(&session(db, "unborn")?, "base")?, "");
+            assert_eq!(
+                rows(db, "SELECT plan_key FROM tasks WHERE requirement='unborn' ORDER BY ordinal", [])?.len(),
+                2
+            );
+
+            install(db, "detached", &non_worktree, 2)?;
+            assert_eq!(field(&session(db, "detached")?, "base")?, "");
+
+            // Readonly with non-empty reuse_paths fails validate_schedule.
+            let bad_readonly = execute_decision(vec![task(
+                "bad",
+                TaskWorkspace::Readonly,
+                vec!["src/lib.rs".into()],
+            )]);
+            let err = validate_schedule(db, "unborn", &bad_readonly).unwrap_err();
+            assert!(err.to_string().contains("只读任务不能指定 reusePaths"));
+
+            // Adding a worktree task still fails without a branch commit or on detached HEAD.
+            let mixed_worktree = execute_decision(vec![
+                task("audit2", TaskWorkspace::Readonly, vec![]),
+                task("iso", TaskWorkspace::Worktree, vec![]),
+            ]);
+            let err_unborn = install(db, "unborn", &mixed_worktree, 1).unwrap_err();
+            assert!(err_unborn.to_string().contains("请先在目标分支创建提交"));
+            let err_detached = install(db, "detached", &mixed_worktree, 2).unwrap_err();
+            assert!(err_detached.to_string().contains("请先在目标分支创建提交"));
+
+            // Once a commit exists on main, worktree task resolves and stores sessions.base.
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+            )?;
+            let head = git(&repo, &["rev-parse", "HEAD"])?;
+            install(db, "unborn", &mixed_worktree, 1)?;
+            assert_eq!(field(&session(db, "unborn")?, "base")?, head);
+            Ok(())
+        })
+    }
 }

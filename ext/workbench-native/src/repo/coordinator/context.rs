@@ -631,4 +631,71 @@ mod tests {
         assert!(!promoted_check.contains(":OLD_END"));
         assert_eq!(expanded_msgs[1]["id"], 23);
     }
+
+    #[test]
+    fn task_workspace_is_preserved_across_full_budgeted_and_incremental_contexts() {
+        let long_delivery = "长".repeat(3_000);
+        let mut context = json!({
+            "session": {
+                "id": "s",
+                "rev": 1,
+                "plan": {
+                    "title": "混用计划",
+                    "tasks": [
+                        {"key": "p1", "title": "调研", "delivery": long_delivery, "workspace": "readonly"},
+                        {"key": "p2", "title": "直改", "delivery": "原地修改", "workspace": "direct"}
+                    ]
+                }
+            },
+            "previousDiscussion": null,
+            "messages": [{"id": 1, "role": "user", "content": "开始"}],
+            "verification": [],
+            "tasks": [
+                {"id": "t1", "definition": {"key": "a", "delivery": long_delivery, "workspace": "readonly"}, "state": "artifact_ready"},
+                {"id": "t2", "definition": {"key": "b", "delivery": "原地改代码", "workspace": "direct"}, "state": "running"}
+            ],
+            "targetTask": {
+                "id": "t3",
+                "definition": {"key": "c", "delivery": "隔离实现", "workspace": "worktree"},
+                "state": "waiting"
+            }
+        });
+        let full = coordinator_model_context(&input(&context), None, ContextWindow::default());
+        assert_eq!(
+            full.payload["session"]["plan"]["tasks"][0]["workspace"],
+            "readonly"
+        );
+        assert_eq!(
+            full.payload["session"]["plan"]["tasks"][1]["workspace"],
+            "direct"
+        );
+        assert_eq!(
+            full.payload["tasks"][0]["definition"]["workspace"],
+            "readonly"
+        );
+        assert_eq!(
+            full.payload["tasks"][1]["definition"]["workspace"],
+            "direct"
+        );
+        assert_eq!(
+            full.payload["targetTask"]["definition"]["workspace"],
+            "worktree"
+        );
+
+        // Changing only definition.workspace emits an incremental patch preserving the new workspace.
+        context["tasks"][1]["definition"]["workspace"] = json!("worktree");
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 2, "role": "user", "content": "改成隔离模式"}));
+        let delta = coordinator_model_context(
+            &input(&context),
+            Some(full.snapshot),
+            ContextWindow::default(),
+        );
+        assert_eq!(
+            delta.payload["tasks"],
+            json!([{"id": "t2", "definition": {"key": "b", "delivery": "原地改代码", "workspace": "worktree"}}])
+        );
+    }
 }

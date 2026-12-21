@@ -192,6 +192,7 @@ pub(super) fn dispatch_verification_repair(
         reuse_attempt: None,
         handoff: "修复失败原因并保留原验证要求，工作台会重新执行原命令。".into(),
         skills: vec![],
+        workspace: TaskWorkspace::Worktree,
     };
     db.execute(
         "INSERT INTO messages(requirement,role,content,created_at) VALUES(?,'lead',?,?)",

@@ -1642,6 +1642,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 } else {
                                     crate::prompts::WorkerSessionMode::Fresh
                                 },
+                                workspace: spec.workspace,
                                 nsh_restrictions,
                                 skills: &skill_refs,
                                 handoff_section: &handoff_section,

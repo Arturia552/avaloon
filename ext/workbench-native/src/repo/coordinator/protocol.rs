@@ -7,12 +7,13 @@ use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde_json::{Value, json};
 
-pub(crate) const PROTOCOL_VERSION: i64 = 4;
+pub(crate) const PROTOCOL_VERSION: i64 = 5;
 
 pub(super) struct DecisionProtocol {
     pub(super) schema: String,
     validator: jsonschema::Validator,
     route_by_id: bool,
+    allows_tasks: bool,
 }
 
 fn compact_schema<T: JsonSchema>() -> Result<Value> {
@@ -89,9 +90,12 @@ impl DecisionProtocol {
         } else {
             omit(&mut doc, &["fullTest", "reviewTests"]);
         }
-        if !scene.allows_tasks() {
+        let allows_tasks = scene.allows_tasks();
+        if !allows_tasks {
             omit(&mut doc, &["tasks", "cancelTasks"]);
-            doc["$defs"].as_object_mut().unwrap().remove("TaskSpec");
+            let defs = doc["$defs"].as_object_mut().unwrap();
+            defs.remove("TaskSpec");
+            defs.remove("TaskWorkspace");
         } else {
             if !input.has_history() {
                 omit(&mut doc, &["cancelTasks"]);
@@ -108,6 +112,7 @@ impl DecisionProtocol {
             schema: doc.to_string(),
             validator: jsonschema::validator_for(&doc)?,
             route_by_id,
+            allows_tasks,
         })
     }
 
@@ -118,6 +123,18 @@ impl DecisionProtocol {
             && let Some(object) = value.as_object_mut()
         {
             object.entry("targetTaskId").or_insert(Value::Null);
+        }
+        // Older decisions may omit task workspace; fall back to worktree before validation.
+        if self.allows_tasks
+            && let Some(tasks) = value.get_mut("tasks").and_then(Value::as_array_mut)
+        {
+            for task in tasks {
+                if let Some(object) = task.as_object_mut() {
+                    object
+                        .entry("workspace")
+                        .or_insert_with(|| json!("worktree"));
+                }
+            }
         }
         self.validator.validate(&value).map_err(|error| {
             anyhow::anyhow!(
@@ -223,6 +240,111 @@ mod tests {
         assert!(targeted.parse(&decision.to_string()).is_err());
         decision.as_object_mut().unwrap().remove("targetTaskId");
         targeted.parse(&decision.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn task_workspace_schema_legacy_fallback_and_readonly_reuse_validation() -> Result<()> {
+        use crate::repo::{TaskSpec, TaskWorkspace};
+
+        assert_eq!(PROTOCOL_VERSION, 5);
+
+        let planning = DecisionProtocol::new(&input(&json!({"tasks":[]})))?;
+        let schema: Value = serde_json::from_str(&planning.schema)?;
+        assert_eq!(
+            schema["$defs"]["TaskWorkspace"],
+            json!({"type":"string","enum":["readonly","direct","worktree"]})
+        );
+        assert_eq!(
+            schema["$defs"]["TaskSpec"]["properties"]["workspace"],
+            json!({"$ref":"#/$defs/TaskWorkspace"})
+        );
+        assert!(
+            schema["$defs"]["TaskSpec"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("workspace"))
+        );
+
+        let targeted_schema: Value = serde_json::from_str(
+            &DecisionProtocol::new(&input(&json!({"targetTask":{"id":"a"}})))?.schema,
+        )?;
+        assert!(targeted_schema["$defs"].get("TaskSpec").is_none());
+        assert!(targeted_schema["$defs"].get("TaskWorkspace").is_none());
+
+        // Explicit modes and legacy omission default to worktree.
+        let decision = json!({
+            "intent":"execute","title":"混用任务","message":"已拆分为只读、直改和隔离任务",
+            "question":null,"fullTest":false,"reviewTests":false,
+            "tasks":[
+                {"key":"audit","title":"调研","delivery":"只读排查","dependsOn":[],"paths":["src/a.rs"],"handoff":"","workspace":"readonly"},
+                {"key":"patch","title":"直改","delivery":"主目录修改","dependsOn":["audit"],"paths":["src/a.rs"],"handoff":"","workspace":"direct"},
+                {"key":"iso","title":"隔离","delivery":"隔离实现","dependsOn":["audit"],"paths":["src/b.rs"],"handoff":"","workspace":"worktree"},
+                {"key":"legacy","title":"旧格式","delivery":"兼容缺省","dependsOn":[],"paths":[],"handoff":""}
+            ]
+        });
+        let parsed = planning.parse(&decision.to_string())?;
+        let modes: Vec<_> = parsed.tasks.iter().map(|t| t.workspace).collect();
+        assert_eq!(
+            modes,
+            vec![
+                TaskWorkspace::Readonly,
+                TaskWorkspace::Direct,
+                TaskWorkspace::Worktree,
+                TaskWorkspace::Worktree
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed.tasks[0])?["workspace"],
+            json!("readonly")
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed.tasks[1])?["workspace"],
+            json!("direct")
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed.tasks[3])?["workspace"],
+            json!("worktree")
+        );
+
+        // Direct TaskSpec deserialization also defaults missing workspace to worktree.
+        let legacy_spec: TaskSpec = serde_json::from_value(json!({
+            "key":"old","title":"旧任务","delivery":"兼容","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":""
+        }))?;
+        assert_eq!(legacy_spec.workspace, TaskWorkspace::Worktree);
+
+        // Invalid or null workspace is rejected by JSON Schema.
+        for bad in [json!("sandbox"), Value::Null, json!(1)] {
+            let mut invalid = decision.clone();
+            invalid["tasks"][0]["workspace"] = bad;
+            assert!(planning.parse(&invalid.to_string()).is_err());
+        }
+
+        // Readonly task with non-empty reusePaths is rejected; empty reusePaths and non-readonly reusePaths succeed.
+        let with_history = DecisionProtocol::new(&input(&json!({"tasks":[{"id":"t1"}]})))?;
+        let mut history_decision = json!({
+            "intent":"execute","title":"返修","message":"检查复用路径",
+            "question":null,"targetTaskId":null,"fullTest":false,"reviewTests":false,"cancelTasks":[],
+            "tasks":[{
+                "key":"audit","title":"调研","delivery":"只读排查","dependsOn":[],
+                "paths":["src/a.rs"],"reusePaths":["src/a.rs"],"reuseAttempt":"a1",
+                "handoff":"","workspace":"readonly"
+            }]
+        });
+        let err = with_history
+            .parse(&history_decision.to_string())
+            .unwrap_err();
+        assert!(err.to_string().contains("只读任务不能指定 reusePaths"));
+
+        history_decision["tasks"][0]["reusePaths"] = json!([]);
+        with_history.parse(&history_decision.to_string())?;
+
+        history_decision["tasks"][0]["reusePaths"] = json!(["src/a.rs"]);
+        history_decision["tasks"][0]["workspace"] = json!("direct");
+        with_history.parse(&history_decision.to_string())?;
+
+        history_decision["tasks"][0]["workspace"] = json!("worktree");
+        with_history.parse(&history_decision.to_string())?;
         Ok(())
     }
 }
