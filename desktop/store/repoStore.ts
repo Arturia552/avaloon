@@ -1,6 +1,7 @@
 import {batch,cleanup,computed,effect,linkedSignal,resource,signal,Storage,untracked,type InputRef,type PasteEvent} from 'nsh';
 import {defaultAgents,normalizeAgentConfig,storedSelection,type AgentConfig,type AgentSelection,type SessionAgents} from '../../shared/agents';
 import {createAgentOptionsCache} from './agentOptions';
+import {createComposerPredictConfigStore} from './composerPredictStore';
 import type {ChatSkill} from '../../shared/skills';
 import {errorCode,formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../shared/request';
 
@@ -203,6 +204,11 @@ export function createRepoStore(options:{
   });
   const readOnly=computed(()=>!!options.readOnly?.() || networkOffline() || sessionHandedOff());
   const isDisconnected=computed(()=>networkOffline() || disconnected());
+  const predictConfig=createComposerPredictConfigStore({
+    request,
+    offline:isDisconnected,
+    signal:optionsLifetime.signal
+  });
   const isStaleMobileDisconnect=(gen:number,error:unknown,message:string)=>
     mobile && (gen!==connectionGen || (!options.readOnly?.() && isDisconnectError(error,message)));
   const currentDraftKey=computed(()=>JSON.stringify([activeRepo(),requirement()]));
@@ -1276,6 +1282,7 @@ export function createRepoStore(options:{
     pushTimers.clear();
     if(draftRetryTimer!==undefined)clearTimeout(draftRetryTimer);
     optionsLifetime.abort();
+    predictConfig.dispose();
     paste.dispose();
     if(codeRefHighlightTimer!==undefined){
       clearTimeout(codeRefHighlightTimer);
@@ -2538,7 +2545,7 @@ export function createRepoStore(options:{
       federation?.onRequestHandoff?.(mode,root,rid,candidate),
     jumpToPeer:(targetPcId:string,root=activeRepo(),rid=requirement())=>
       federation?.onJumpToPeer?.(targetPcId,root,rid),
-    repos,expandedRepos,activeRepo,snapshots,repoFor,searchSessions,messageSearch,agentCatalog,
+    repos,expandedRepos,activeRepo,snapshots,repoFor,searchSessions,messageSearch,agentCatalog,predictConfig,
     listSourceDirectory:async(root:string,path:string,signal:AbortSignal)=>{
       const res=await request<SourceEntry[]|{entries:SourceEntry[]}>('/files/list',{root,path},{signal});
       return Array.isArray(res)?res:(res?.entries??[]);
