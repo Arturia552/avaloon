@@ -151,7 +151,7 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
     return found;
   });
 
-  const statusDot=computed<UpdateStatusDot|undefined>(()=>{
+  const statusDot=computed(():UpdateStatusDot|undefined=>{
     if(manual() || preparing() || installing()){
       return {tone:'primary',activity:'running'};
     }
@@ -591,7 +591,7 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
                 {busy()?'正在启动更新':'发现新版本'}
               </Text>
             </View>
-            <VersionCompare current={u.current} next={rel().version}/>
+            <VersionCompare current={u.current??''} next={rel().version}/>
           </View>
           <Text class={captionClass}>
             {busy()?'Avalonz 将退出，静默安装后自动重启。':'安装包已就绪，确认后将静默安装并自动重启。'}
@@ -633,7 +633,7 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
   const errorMessage=()=>u.messageTone()==='danger'?u.message():'';
   const showOverviewProgress=()=>isChecking() || ((isPreparing() || isInstalling()) && !u.release());
 
-  const overviewDot=computed<UpdateStatusDot|undefined>(()=>{
+  const overviewDot=computed(():UpdateStatusDot|undefined=>{
     if(isBusy())return {tone:'primary',activity:'running'};
     if(errorMessage())return {tone:'danger',activity:'static'};
     const rel=u.release();
@@ -737,7 +737,7 @@ export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean})
               <Text role="header" accessibilityLevel={3} class={headingClass}>{'v'+rel().version+' 更新说明'}</Text>
             </View>
             <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0}}>
-              <VersionCompare current={u.current} next={rel().version}/>
+              <VersionCompare current={u.current??''} next={rel().version}/>
               <If when={dismissed()}>
                 <View class="px-2 py-1 rounded-full bg-muted/80" style={{flexShrink:0}}>
                   <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>已忽略标题栏提醒</Text>
