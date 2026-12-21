@@ -20,9 +20,9 @@ const autoResolvedSourceLabels:Record<AutoResolvedConflicts['source'],string>={
   rebase:'重建候选时'
 };
 
-function autoResolvedSummary(info:AutoResolvedConflicts,inspector=true){
+function autoResolvedSummary(info:AutoResolvedConflicts,detailed=true){
   const prefix=autoResolvedSourceLabels[info.source]??'候选整合时';
-  return inspector
+  return detailed
     ? `${prefix}已自动解决 ${info.paths.length} 个文件的冲突，点击文件可查看改动`
     : `${prefix}已自动解决 ${info.paths.length} 个文件的冲突`;
 }
@@ -58,21 +58,19 @@ export function BranchShaPill(p:{branch?:string|null;sha?:string|null}){
 
 export type CandidateCardProps={
   repo:RepoStore;
-  surface:'conversation'|'inspector';
   compact:boolean;
-  mobileGlass?:boolean;
   now:()=>number;
   openDiff:(file?:string)=>void;
   milestoneScan?:string;
   deliveredCheckScale?:AnimatedValue;
 };
 
-type ConversationNotice={
+type CollapsedNotice={
   tone:SemanticTone;
   pulse?:boolean;
   text:string;
-  inspectorLabel?:string;
-  inspectorVariant?:'tonal'|'chip';
+  expandLabel?:string;
+  expandVariant?:'tonal'|'chip';
   stopReview?:boolean;
 };
 
@@ -81,8 +79,14 @@ export function CandidateCard(p:CandidateCardProps){
   const req=r.selectedRequirement;
   const snap=r.snapshot;
   const rid=r.requirement;
+  const candidateId=computed(()=>req()?.candidate??'');
+  const detailsExpanded=linkedSignal(()=>{
+    void r.activeRepo();
+    void rid();
+    void candidateId();
+    return false;
+  });
   const showDeliveryDetail=linkedSignal(()=>{void r.deliveryError();return false;});
-  const inConversation=()=>p.surface==='conversation';
 
   const work=computed(()=>(snap()?.tasks??[]).filter(t=>t.requirement===rid() && !!t.enabled));
   const execution=computed(()=>req()?.executionState??req()?.state);
@@ -125,27 +129,56 @@ export function CandidateCard(p:CandidateCardProps){
     const rev=review();
     return rev?.status==='running' && rev.startedAt?rev.startedAt:0;
   });
+  const hasVisibleReview=computed(()=>{
+    const rev=review();
+    return !!rev && !(rev.status==='running' && execution()==='building');
+  });
+  const settledReqError=computed(()=>{
+    const err=req()?.error?.trim()||'';
+    if(!err)return '';
+    return hasConflict() || verifyFailed() || isDeliveryInterrupted() || req()?.state==='artifact_ready'?err:'';
+  });
+  const hasSecondaryActions=computed(()=>{
+    const current=req();
+    if(!current || current.readOnly || hasConflict())return false;
+    const exec=execution();
+    if(current.state==='delivery_interrupted' || exec==='delivery_interrupted')return true;
+    return current.state==='artifact_ready' && exec==='artifact_ready' && !!current.candidate;
+  });
+  const hasHandoffActions=computed(()=>!hasConflict() && !r.mobile && r.canHandoff() && !r.sessionHandedOff());
+  const canExpandSettled=computed(()=>
+    !!settledReqError()
+    || hasVisibleReview()
+    || !!autoResolved()
+    || !!guidance().reason
+    || isCleanReadyRefresh()
+    || !!activeDeliveryErr()
+    || hasSecondaryActions()
+    || hasHandoffActions()
+  );
+  const canExpandProcessing=computed(()=>hasVisibleReview());
+  const expanded=computed(()=>detailsExpanded() && (isProcessing()?canExpandProcessing():!isDelivered() && canExpandSettled()));
 
-  const conversationNotice=computed<ConversationNotice|null>(():ConversationNotice|null=>{
+  const collapsedNotice=computed<CollapsedNotice|null>(():CollapsedNotice|null=>{
     const err=activeDeliveryErr();
     if(err){
-      return {tone:'danger',text:err.title,inspectorLabel:'在检查器处理'};
+      return {tone:'danger',text:err.title,expandLabel:'展开处理'};
     }
     const resolved=autoResolved();
     if(resolved){
-      return {tone:'warning',text:autoResolvedSummary(resolved,false),inspectorLabel:'在检查器处理'};
+      return {tone:'warning',text:autoResolvedSummary(resolved,false),expandLabel:'展开处理'};
     }
     const guide=guidance().reason;
     if(guide){
-      return {tone:'warning',text:guide,inspectorLabel:'在检查器处理'};
+      return {tone:'warning',text:guide,expandLabel:'展开处理'};
     }
-    const reqErr=req()?.error?.trim();
-    if(reqErr && (hasConflict() || verifyFailed() || isDeliveryInterrupted() || req()?.state==='artifact_ready')){
+    const reqErr=settledReqError();
+    if(reqErr){
       const firstLine=reqErr.split(/\r?\n/)[0]?.trim() || reqErr;
       return {
         tone:hasConflict() || verifyFailed() || isDeliveryInterrupted()?'danger':'warning',
         text:firstLine,
-        inspectorLabel:'在检查器处理'
+        expandLabel:'展开处理'
       };
     }
     const rev=review();
@@ -154,10 +187,10 @@ export function CandidateCard(p:CandidateCardProps){
       return {tone:'primary',pulse:true,text:candidateReviewLabel(rev)+(dur?' · '+dur:''),stopReview:true};
     }
     if(rev?.status==='succeeded' && rev.findings.length>0 && !rev.submission){
-      return {tone:'muted',text:`AI 审查给出 ${rev.findings.length} 项建议`,inspectorLabel:'查看建议',inspectorVariant:'tonal'};
+      return {tone:'muted',text:`AI 审查给出 ${rev.findings.length} 项建议`,expandLabel:'查看建议',expandVariant:'tonal'};
     }
     if(rev?.status==='failed'){
-      return {tone:'muted',text:rev.error?.trim() || '候选审查失败',inspectorLabel:'在检查器查看',inspectorVariant:'chip'};
+      return {tone:'muted',text:rev.error?.trim() || '候选审查失败',expandLabel:'展开查看',expandVariant:'chip'};
     }
     if(rev?.status==='succeeded' && rev.findings.length===0 && !rev.submission){
       return {tone:'success',text:candidateReviewLabel(rev)};
@@ -248,82 +281,112 @@ export function CandidateCard(p:CandidateCardProps){
     return '候选已就绪';
   });
 
+  const touch=()=>p.compact || r.mobile;
   const diffHint=()=>p.compact?undefined:'宽屏查看改动';
   const canStopBuild=()=>execution()==='building';
   const hasCandidate=()=>!!req()?.candidate;
-  const hasProcessingActions=()=>inConversation()?canStopBuild():(hasCandidate() || canStopBuild());
-  const detailToggleId=()=>p.surface==='conversation'?'toggle-delivery-error-detail':'inspector-toggle-delivery-error-detail';
-  const isMobileCard=()=>!!p.mobileGlass || r.mobile;
-  const cardSurfaceClass=()=>isMobileCard()?'':' rounded-[10px] bg-card border border-border';
-  const cardSurfaceStyle=(delivered=false):ViewStyle=>isMobileCard()
+  const cardSurfaceClass=()=>r.mobile?'':' rounded-[10px] bg-card border border-border';
+  const cardSurfaceStyle=(delivered=false):ViewStyle=>r.mobile
     ? mobileMinimalCardSurface({tone:delivered?'muted':'default',radius:20})
     : (delivered?{}:{boxShadow:softShadow()});
   const warningInsetStyle=():ViewStyle=>{
     const dark=colorScheme()==='dark';
     return {
-      borderRadius:isMobileCard()?14:10,
-      backgroundColor:withAlpha(color.tintWarning,dark?(isMobileCard()?0.58:0.52):(isMobileCard()?0.78:0.74)),
+      borderRadius:r.mobile?14:10,
+      backgroundColor:withAlpha(color.tintWarning,dark?(r.mobile?0.58:0.52):(r.mobile?0.78:0.74)),
       borderWidth:1,
       borderColor:withAlpha(color.tintWarningBorder,dark?0.30:0.22)
     };
   };
-  const dangerInsetStyle=():ViewStyle=>isMobileCard()
+  const dangerInsetStyle=():ViewStyle=>r.mobile
     ? mobileMinimalCardSurface({tone:'danger',radius:14,shadow:false})
     : {borderWidth:1,borderColor:color.tintDangerBorder};
-  const openTasksInspector=()=>r.openInspector({kind:'tasks'});
 
-  return <View testID={inConversation()?'repo-delivery-card':'inspector-delivery-card'} style={{minWidth:0}}>
+  return <View testID="repo-delivery-card" style={{minWidth:0}}>
     <If when={isDelivered()} else={
       <If when={isProcessing()} else={
-        <View class={`${isMobileCard()?layoutSpace.cardPadMobile:layoutSpace.cardPadDesktop} ${inConversation()?layoutSpace.inlineGap:layoutSpace.cardGap}${cardSurfaceClass()}`}
+        <View class={`${r.mobile?layoutSpace.cardPadMobile:layoutSpace.cardPadDesktop} ${expanded()?layoutSpace.cardGap:layoutSpace.inlineGap}${cardSurfaceClass()}`}
           style={{minWidth:0,position:'relative',overflow:'hidden',...cardSurfaceStyle()}}>
           <If when={p.milestoneScan!==undefined}>
             <EvidenceScanBeam triggerKey={p.milestoneScan??''} tone="success"/>
           </If>
-          <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+          <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:120}}>
               <View style={{flexShrink:0}}><StatusDot tone={settledTone()}/></View>
               <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {settledTitle()}
               </Text>
             </View>
-            <If when={(!inConversation() && isCleanReadyRefresh()) || hasCandidate()}>
+            <If when={hasCandidate() || canExpandSettled()}>
               <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
-                <If when={!inConversation() && isCleanReadyRefresh()}>
-                  <IconButton size="sm" compact touch={p.compact} icon="refresh"
-                    label={refreshBusy()?'正在刷新工作区':'刷新工作区'}
-                    disabled={r.busy()} busy={refreshBusy()}
-                    onPress={()=>void r.refreshWorkspace()}/>
-                </If>
                 <If when={hasCandidate()}>
-                  <Action variant="chip" size="sm" compact centered touch={p.compact}
+                  <Action variant="chip" size="sm" compact centered touch={touch()}
                     leadingIcon="fileDiff" label="查看改动" hint={diffHint()}
                     onPress={()=>p.openDiff()}/>
+                </If>
+                <If when={canExpandSettled()}>
+                  <Action variant="chip" size="sm" compact centered touch={touch()}
+                    expanded={expanded()}
+                    trailingIcon={expanded()?'chevronUp':'chevronDown'}
+                    label={expanded()?'收起':'详情'}
+                    hint={expanded()?'收起候选详情与次要操作':'展开候选详情与次要操作'}
+                    onPress={()=>detailsExpanded.set(!expanded())}/>
                 </If>
               </View>
             </If>
           </View>
 
-          <If when={(!p.compact && hasCandidate()) || (!inConversation() && skipAnyVerification() && !hasConflict())}>
+          <If when={(!p.compact && hasCandidate()) || (skipAnyVerification() && !hasConflict())}>
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <If when={!p.compact && hasCandidate()}>
                 <BranchShaPill branch={req()?.branch} sha={req()?.candidate}/>
               </If>
-              <If when={!inConversation() && skipAnyVerification() && !hasConflict()}>
+              <If when={skipAnyVerification() && !hasConflict()}>
                 <SkipVerificationBadge module={skipModuleVerification()} full={skipFullVerification()}/>
               </If>
             </View>
           </If>
 
-          <If when={inConversation()} else={<>
-            <If when={hasConflict() && req()?.error}>
-              {err=><Text class={captionClass} style={{numberOfLines:3,textOverflow:'ellipsis'}}>{err()}</Text>}
+          <If when={expanded()?null:collapsedNotice()}>{notice=>
+            <View testID="candidate-conversation-summary" class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+              <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+                <View style={{flexShrink:0}}>
+                  <If when={notice().tone==='success'} else={<StatusDot tone={notice().tone} pulse={notice().pulse}/>}>
+                    <Glyph name="check" size={13} tone="success"/>
+                  </If>
+                </View>
+                <Text class={`flex-1 ${typeClass.caption} `+(notice().tone==='danger'?'text-destructive font-medium':notice().tone==='success'?'text-success font-medium':'text-muted-foreground')}
+                  style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {notice().text}
+                </Text>
+              </View>
+              <If when={notice().stopReview} else={
+                <If when={notice().expandLabel}>{label=>
+                  <View style={{flexShrink:0}}>
+                    <Action variant={notice().expandVariant??(notice().tone==='muted'?'chip':'tonal')} size="sm" compact centered touch={touch()}
+                      label={label()} onPress={()=>detailsExpanded.set(true)}/>
+                  </View>
+                }</If>
+              }>
+                <View style={{flexShrink:0}}>
+                  <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={touch()}
+                    disabled={r.sessionReadOnly()} label="停止"/>
+                </View>
+              </If>
+            </View>
+          }</If>
+
+          <If when={expanded()}>
+            <If when={settledReqError()}>
+              {err=><Text class={captionClass} style={{numberOfLines:3,textOverflow:'ellipsis',userSelect:'text'}}>{err()}</Text>}
             </If>
 
-            <ReviewCard now={p.now} compact={p.compact} canMerge={guidance().primary==='merge' && !r.busy()} mobileGlass={p.mobileGlass}/>
+            <If when={hasVisibleReview()}>
+              <ReviewCard now={p.now} compact={p.compact} canMerge={guidance().primary==='merge' && !r.busy()}/>
+            </If>
 
             <If when={autoResolved()}>{info=><View testID="candidate-auto-resolved-conflicts"
-              class={`${isMobileCard()?'':'rounded-[10px] '}${layoutSpace.rowPad} gap-2`}
+              class={`${r.mobile?'':'rounded-[10px] '}${layoutSpace.rowPad} gap-2`}
               style={{minWidth:0,...warningInsetStyle()}}>
               <View class="flex-row items-start gap-2" style={{minWidth:0}}>
                 <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="warning"/></View>
@@ -334,10 +397,10 @@ export function CandidateCard(p:CandidateCardProps){
               <View class="flex-row flex-wrap gap-2" style={{minWidth:0,paddingLeft:p.compact?0:space.lg}}>
                 <Each of={info().paths} key={f=>f}>{path=><Button accessibilityLabel={'查看已解决冲突文件 '+path()}
                   tooltip={tooltip('在代码改动中查看 '+path())}
-                  hitSlop={p.compact?{top:8,bottom:8,left:4,right:4}:undefined}
+                  hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
                   onPress={()=>p.openDiff(path())}
                   class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-card border border-border/70 hover:bg-muted active:bg-muted ${focusRingClass}`}
-                  style={{minHeight:p.compact?28:26,maxWidth:'100%',minWidth:0}}>
+                  style={{minHeight:touch()?28:26,maxWidth:'100%',minWidth:0}}>
                   <View style={{flexShrink:0}}><Glyph name="fileDiff" size={12} tone="warning"/></View>
                   <Text class={`${typeClass.caption} text-foreground`}
                     style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -348,7 +411,7 @@ export function CandidateCard(p:CandidateCardProps){
             </View>}</If>
 
             <If when={!!guidance().reason}>
-              <View class={`${isMobileCard()?'':'rounded-[10px] '}${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`}
+              <View class={`${r.mobile?'':'rounded-[10px] '}${layoutSpace.rowPad} flex-row flex-wrap items-center justify-between gap-2`}
                 style={{minWidth:0,...warningInsetStyle()}}>
                 <View class="flex-row items-start gap-2 flex-1" style={{minWidth:180}}>
                   <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="warning"/></View>
@@ -357,36 +420,47 @@ export function CandidateCard(p:CandidateCardProps){
                   </Text>
                 </View>
                 <If when={canRefreshWorkspace()}>
-                  <Action variant="secondary" size="sm" compact centered touch={p.compact}
+                  <Action variant="secondary" size="sm" compact centered touch={touch()}
                     leadingIcon="refresh" label="刷新工作区"
                     disabled={r.busy()} busy={refreshBusy()} busyLabel="正在刷新工作区"
                     onPress={()=>void r.refreshWorkspace()}/>
                 </If>
               </View>
             </If>
+          </If>
 
-            <If when={hasConflict()} else={<>
-              <CandidateActions repo={r} delivery={guidance().primary} touch={p.compact} conversationCard={false}/>
-              <If when={!r.mobile && r.canHandoff() && !r.sessionHandedOff()}>
-                <View class="flex-row flex-wrap items-center gap-2">
+          <If when={hasConflict()} else={
+            <CandidateActions repo={r} delivery={guidance().primary} touch={p.compact} expanded={expanded()}/>
+          }>
+            <View class={cardActionRow} style={{minWidth:0,width:p.compact?'100%':undefined}}>
+              <CoordinatorAction repo={r} action="resolve" variant="primary"
+                size={p.compact?'lg':'md'} centered={p.compact} touch={touch()} fullWidth={p.compact}
+                label="重试解决冲突"/>
+            </View>
+          </If>
+
+          <If when={expanded()}>
+            <If when={isCleanReadyRefresh() || hasHandoffActions()}>
+              <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+                <If when={isCleanReadyRefresh()}>
+                  <Action variant="ghost" size="sm" centered touch={touch()}
+                    leadingIcon="refresh" label="刷新工作区"
+                    disabled={r.busy()} busy={refreshBusy()} busyLabel="正在刷新工作区"
+                    onPress={()=>void r.refreshWorkspace()}/>
+                </If>
+                <If when={hasHandoffActions()}>
                   <Action variant="ghost" size="sm" centered label="迁移会话到其他 PC"
                     onPress={()=>r.requestHandoff('transfer')}/>
                   <If when={hasCandidate()}>
                     <Action variant="ghost" size="sm" centered label="仅投递补丁到其他 PC"
                       onPress={()=>r.requestHandoff('patch')}/>
                   </If>
-                </View>
-              </If>
-            </>}>
-              <View class={cardActionRow} style={{minWidth:0,width:p.compact?'100%':undefined}}>
-                <CoordinatorAction repo={r} action="resolve" variant="primary"
-                  size={p.compact?'lg':'md'} centered={p.compact} touch={p.compact} fullWidth={p.compact}
-                  label="重试解决冲突"/>
+                </If>
               </View>
             </If>
 
             <If when={activeDeliveryErr()}>{err=><View testID="repo-delivery-error"
-              class={`${isMobileCard()?layoutSpace.rowPad:`rounded-[10px] ${layoutSpace.rowPad} bg-destructive/10`} gap-2`}
+              class={`${r.mobile?layoutSpace.rowPad:`rounded-[10px] ${layoutSpace.rowPad} bg-destructive/10`} gap-2`}
               style={{minWidth:0,...dangerInsetStyle()}}>
               <View class="flex-row items-start justify-between gap-2">
                 <View class="flex-row items-start gap-2 flex-1" style={{minWidth:0}}>
@@ -394,26 +468,27 @@ export function CandidateCard(p:CandidateCardProps){
                   <Text class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>{err().title}</Text>
                 </View>
                 <View style={{flexShrink:0}}>
-                  <IconButton size="sm" compact touch={p.compact} icon="close" label="关闭提示" onPress={r.clearDeliveryError}/>
+                  <IconButton size="sm" compact touch={touch()} icon="close" label="关闭提示" onPress={r.clearDeliveryError}/>
                 </View>
               </View>
               <If when={err().conflicts.length>0}>
-                <View class="flex-row flex-wrap gap-2" style={{paddingLeft:space.lg}}>
+                <View class="flex-row flex-wrap gap-2" style={{minWidth:0,paddingLeft:p.compact?0:space.lg}}>
                   <Each of={err().conflicts} key={f=>f}>{path=><Button accessibilityLabel={'查看冲突文件 '+path()} tooltip={tooltip('在代码改动中查看 '+path())}
-                    hitSlop={p.compact?8:undefined}
+                    hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
                     onPress={()=>p.openDiff(path())}
                     class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-card border border-border/70 hover:bg-muted active:bg-muted ${focusRingClass}`}
-                    style={{minHeight:26}}>
-                    <Glyph name="file" size={12} tone="danger"/>
-                    <Text class={`${typeClass.caption} text-foreground`} style={codeFont}>{path()}</Text>
+                    style={{minHeight:touch()?28:26,maxWidth:'100%',minWidth:0}}>
+                    <View style={{flexShrink:0}}><Glyph name="file" size={12} tone="danger"/></View>
+                    <Text class={`${typeClass.caption} text-foreground`}
+                      style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{path()}</Text>
                   </Button>}</Each>
                 </View>
               </If>
               <If when={!!err().hint}>
-                <Text class={captionClass} style={{paddingLeft:space.lg}}>{err().hint}</Text>
+                <Text class={captionClass} style={{paddingLeft:p.compact?0:space.lg}}>{err().hint}</Text>
               </If>
               <If when={!!err().detail}>
-                <View style={{paddingLeft:space.lg}}>
+                <View style={{paddingLeft:p.compact?0:space.lg}}>
                   <Collapsible open={showDeliveryDetail()} reveal revealSpring={spring.fluid} content={
                     <View class="pt-2">
                       <View class="rounded-md bg-card/90 p-2">
@@ -421,141 +496,94 @@ export function CandidateCard(p:CandidateCardProps){
                       </View>
                     </View>
                   }>
-                    <InlineAction id={detailToggleId()} size={12} expanded={showDeliveryDetail()}
+                    <InlineAction id="toggle-delivery-error-detail" size={12} expanded={showDeliveryDetail()}
                       label={showDeliveryDetail()?'收起日志':'查看日志'}
                       onPress={()=>showDeliveryDetail.set(!showDeliveryDetail())}/>
                   </Collapsible>
                 </View>
               </If>
             </View>}</If>
-          </>}>
-            <>
-              <If when={conversationNotice()}>{notice=>
-                <View testID="candidate-conversation-summary" class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-                  <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-                    <View style={{flexShrink:0}}>
-                      <If when={notice().tone==='success'} else={<StatusDot tone={notice().tone} pulse={notice().pulse}/>}>
-                        <Glyph name="check" size={13} tone="success"/>
-                      </If>
-                    </View>
-                    <Text class={`flex-1 ${typeClass.caption} `+(notice().tone==='danger'?'text-destructive font-medium':notice().tone==='success'?'text-success font-medium':'text-muted-foreground')}
-                      style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-                      {notice().text}
-                    </Text>
-                  </View>
-                  <If when={notice().stopReview} else={
-                    <If when={notice().inspectorLabel}>{label=>
-                      <View style={{flexShrink:0}}>
-                        <Action variant={notice().inspectorVariant??(notice().tone==='muted'?'chip':'tonal')} size="sm" compact centered touch={p.compact}
-                          label={label()} onPress={openTasksInspector}/>
-                      </View>
-                    }</If>
-                  }>
-                    <View style={{flexShrink:0}}>
-                      <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={p.compact}
-                        disabled={r.sessionReadOnly()} label="停止"/>
-                    </View>
-                  </If>
-                </View>
-              }</If>
-
-              <If when={hasConflict()} else={
-                <CandidateActions repo={r} delivery={guidance().primary} touch={p.compact} conversationCard/>
-              }>
-                <View class={cardActionRow} style={{minWidth:0,width:p.compact?'100%':undefined}}>
-                  <CoordinatorAction repo={r} action="resolve" variant="primary"
-                    size={p.compact?'lg':'md'} centered={p.compact} touch={p.compact} fullWidth={p.compact}
-                    label="重试解决冲突"/>
-                </View>
-              </If>
-            </>
           </If>
         </View>
       }>
-        <View class={`${isMobileCard()?layoutSpace.cardPadMobile:layoutSpace.cardPadDesktop} ${inConversation()?layoutSpace.inlineGap:layoutSpace.cardGap}${cardSurfaceClass()}`}
+        <View class={`${r.mobile?layoutSpace.cardPadMobile:layoutSpace.cardPadDesktop} ${expanded()?layoutSpace.cardGap:layoutSpace.inlineGap}${cardSurfaceClass()}`}
           style={{minWidth:0,position:'relative',overflow:'hidden',...cardSurfaceStyle()}}>
           <If when={p.milestoneScan!==undefined}>
             <EvidenceScanBeam triggerKey={p.milestoneScan??''} tone="success"/>
           </If>
-          <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+          <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:120}}>
               <View style={{flexShrink:0}}><StatusDot tone="primary" pulse/></View>
-              <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:inConversation()?1:2,textOverflow:'ellipsis'}}>
+              <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:expanded()?2:1,textOverflow:'ellipsis'}}>
                 {processingTitle()}
               </Text>
             </View>
-            <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
-              <If when={!!primaryElapsedText()}>
-                <Text class={captionClass} style={{...tabular,flexShrink:0,numberOfLines:1}}>
-                  {primaryElapsedText()}
-                </Text>
-              </If>
-              <If when={inConversation() && hasCandidate()}>
-                <Action variant="chip" size="sm" compact centered touch={p.compact}
-                  leadingIcon="fileDiff" label="查看改动" hint={diffHint()}
-                  onPress={()=>p.openDiff()}/>
-              </If>
-            </View>
+            <If when={!!primaryElapsedText() || hasCandidate() || canExpandProcessing()}>
+              <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+                <If when={!!primaryElapsedText()}>
+                  <Text class={captionClass} style={{...tabular,flexShrink:0,numberOfLines:1,marginRight:space.xs}}>
+                    {primaryElapsedText()}
+                  </Text>
+                </If>
+                <If when={hasCandidate()}>
+                  <Action variant="chip" size="sm" compact centered touch={touch()}
+                    leadingIcon="fileDiff" label="查看改动" hint={diffHint()}
+                    onPress={()=>p.openDiff()}/>
+                </If>
+                <If when={canExpandProcessing()}>
+                  <Action variant="chip" size="sm" compact centered touch={touch()}
+                    expanded={expanded()}
+                    trailingIcon={expanded()?'chevronUp':'chevronDown'}
+                    label={expanded()?'收起':'审查'}
+                    hint={expanded()?'收起审查记录':'展开查看审查记录'}
+                    onPress={()=>detailsExpanded.set(!expanded())}/>
+                </If>
+              </View>
+            </If>
           </View>
 
           <AppProgress indeterminate tone="primary" accessibilityLabel="候选处理进度" class="w-full"/>
 
           <If when={!!processingHint()}>
-            <Text class={captionClass} style={{opacity:0.88,minWidth:0,numberOfLines:inConversation()?1:2,textOverflow:'ellipsis'}}>
+            <Text class={captionClass} style={{opacity:0.88,minWidth:0,numberOfLines:expanded()?2:1,textOverflow:'ellipsis'}}>
               {processingHint()}
             </Text>
           </If>
 
-          <If when={(!p.compact && hasCandidate()) || (!inConversation() && skipAnyVerification())}>
+          <If when={(!p.compact && hasCandidate()) || skipAnyVerification()}>
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <If when={!p.compact && hasCandidate()}>
                 <BranchShaPill branch={req()?.branch} sha={req()?.candidate}/>
               </If>
-              <If when={!inConversation() && skipAnyVerification()}>
+              <If when={skipAnyVerification()}>
                 <SkipVerificationBadge module={skipModuleVerification()} full={skipFullVerification()}/>
               </If>
             </View>
           </If>
 
-          <If when={!inConversation()}>
-            <ReviewCard now={p.now} compact={p.compact} canMerge={false} mobileGlass={p.mobileGlass}/>
+          <If when={expanded() && hasVisibleReview()}>
+            <ReviewCard now={p.now} compact={p.compact} canMerge={false}/>
           </If>
 
-          <If when={hasProcessingActions()}>
+          <If when={canStopBuild()}>
             <If when={p.compact} else={
               <View class={cardActionRow} style={{minWidth:0}}>
-                <If when={!inConversation() && hasCandidate()}>
-                  <Action shape="card" variant="secondary" size="md" centered touch={false}
-                    leadingIcon="fileDiff" label="查看改动" hint={diffHint()}
-                    onPress={()=>p.openDiff()}/>
-                </If>
-                <If when={canStopBuild()}>
-                  <CoordinatorAction repo={r} action="stop" variant="danger" size="md" centered touch={false}
-                    leadingIcon="stop" label="停止整合"/>
-                </If>
+                <CoordinatorAction repo={r} action="stop" variant="danger" size="md" centered touch={r.mobile}
+                  leadingIcon="stop" label="停止整合"/>
               </View>
             }>
               <View class="flex-row items-center gap-2 pt-1" style={{minWidth:0,width:'100%'}}>
-                <If when={!inConversation() && hasCandidate()}>
-                  <View class="flex-1" style={{minWidth:0}}>
-                    <Action shape="card" variant="secondary" size="md" centered touch fullWidth
-                      leadingIcon="fileDiff" label="查看改动" hint={diffHint()}
-                      onPress={()=>p.openDiff()}/>
-                  </View>
-                </If>
-                <If when={canStopBuild()}>
-                  <View class="flex-1" style={{minWidth:0}}>
-                    <CoordinatorAction repo={r} action="stop" variant="danger" size="md" centered touch fullWidth
-                      leadingIcon="stop" label="停止整合"/>
-                  </View>
-                </If>
+                <View class="flex-1" style={{minWidth:0}}>
+                  <CoordinatorAction repo={r} action="stop" variant="danger" size="md" centered touch fullWidth
+                    leadingIcon="stop" label="停止整合"/>
+                </View>
               </View>
             </If>
           </If>
         </View>
       </If>
     }>
-      <View class={`${isMobileCard()?'px-4 py-3':layoutSpace.rowPad} flex-row items-center justify-between gap-2${cardSurfaceClass()}`}
+      <View class={`${r.mobile?'px-4 py-3':layoutSpace.rowPad} flex-row items-center justify-between gap-2${cardSurfaceClass()}`}
         style={{minWidth:0,position:'relative',overflow:'hidden',...cardSurfaceStyle(true)}}>
         <If when={p.milestoneScan!==undefined}>
           <EvidenceScanBeam triggerKey={p.milestoneScan??''} tone="success"/>
@@ -573,7 +601,7 @@ export function CandidateCard(p:CandidateCardProps){
         </View>
         <If when={hasCandidate()}>
           <View style={{flexShrink:0}}>
-            <Action variant="chip" size="sm" compact centered touch={p.compact}
+            <Action variant="chip" size="sm" compact centered touch={touch()}
               leadingIcon="fileDiff" label="查看改动" hint={diffHint()}
               onPress={()=>p.openDiff()}/>
           </View>

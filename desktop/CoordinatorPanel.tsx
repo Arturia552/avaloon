@@ -1056,7 +1056,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     return <If when={showCandidate()}>
       <CandidateCard
         repo={r}
-        surface="conversation"
         compact={p.compact()}
         now={now}
         openDiff={openCandidateDiff}

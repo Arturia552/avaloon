@@ -45,7 +45,6 @@ export type ReviewCardProps={
   now:()=>number;
   compact:boolean;
   canMerge:boolean;
-  mobileGlass?:boolean;
 };
 
 /** Creates a reactive advisory AI candidate code-review card with selective finding submission. */
@@ -70,7 +69,7 @@ export function createCandidateReviewCard(repo:RepoStore){
   });
   return (p:ReviewCardProps)=><Each of={entries()} key={entry=>entry.key}>{entry=><CandidateReview
     repo={repo} target={entry().target} review={entry().review}
-    now={p.now} compact={p.compact} canMerge={p.canMerge} mobileGlass={p.mobileGlass}/>}</Each>;
+    now={p.now} compact={p.compact} canMerge={p.canMerge}/>}</Each>;
 }
 
 function CandidateReview(p:ReviewCardProps & {
@@ -109,10 +108,9 @@ function CandidateReview(p:ReviewCardProps & {
   const cleanDuration=(rev:CandidateReviewRecord)=>rev.startedAt
     ? formatDuration(Math.max(0,(rev.finishedAt??p.now())-rev.startedAt),status()==='running')
     : '';
-  const isMobileCard=()=>!!p.mobileGlass || r.mobile;
   const isErrorState=()=>status()==='failed' || submission()?.status==='failed';
   const reviewInsetStyle=():ViewStyle=>{
-    if(isMobileCard()){
+    if(r.mobile){
       return mobileMinimalCardSurface({tone:isErrorState()?'danger':'muted',radius:14,shadow:false});
     }
     if(isErrorState()){
@@ -124,8 +122,8 @@ function CandidateReview(p:ReviewCardProps & {
     }
     return {};
   };
-  const desktopNeutralInset=()=>!isMobileCard() && !isErrorState();
-  const compactInsetStyle=():ViewStyle=>isMobileCard()?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):{};
+  const desktopNeutralInset=()=>!r.mobile && !isErrorState();
+  const compactInsetStyle=():ViewStyle=>r.mobile?mobileMinimalCardSurface({tone:'muted',radius:14,shadow:false}):{};
 
   async function submit(){
     const count=totalSelected();
@@ -144,7 +142,7 @@ function CandidateReview(p:ReviewCardProps & {
     <If when={isRunningVisible()} else={
       <If when={isCleanPass()} else={
         <View testID="unified-candidate-review"
-          class={`gap-2 ${isMobileCard()?'':`rounded-[10px]${desktopNeutralInset()?' bg-sidebar/55 border border-border/70':''} `}${layoutSpace.cardPadDesktop}`}
+          class={`gap-2 ${r.mobile?'':`rounded-[10px]${desktopNeutralInset()?' bg-sidebar/55 border border-border/70':''} `}${layoutSpace.cardPadDesktop}`}
           style={{minWidth:0,...reviewInsetStyle()}}>
           <CandidateReviewHeading repo={r} review={p.review} now={p.now} canMerge={p.canMerge} compact={p.compact} canReview={canReview()}/>
           <If when={detail()}>
@@ -198,7 +196,7 @@ function CandidateReview(p:ReviewCardProps & {
         </View>
       }>
         <View testID="unified-candidate-review"
-          class={`flex-row items-center justify-between gap-2 ${isMobileCard()?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
+          class={`flex-row items-center justify-between gap-2 ${r.mobile?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
           style={{minWidth:0,...compactInsetStyle()}}>
           <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
             <View style={{flexShrink:0}}><Glyph name="check" size={13} tone="success"/></View>
@@ -220,7 +218,7 @@ function CandidateReview(p:ReviewCardProps & {
       </If>
     }>
       <View testID="unified-candidate-review"
-        class={`flex-row items-center justify-between gap-2 ${isMobileCard()?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
+        class={`flex-row items-center justify-between gap-2 ${r.mobile?'':'rounded-[10px] bg-sidebar/55 border border-border/70 '}${layoutSpace.rowPad}`}
         style={{minWidth:0,...compactInsetStyle()}}>
         <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
           <View style={{flexShrink:0}}><StatusDot tone="primary" pulse/></View>

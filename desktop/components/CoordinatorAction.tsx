@@ -88,7 +88,7 @@ type CandidateAction='resume'|'verify'|'merge'|'apply'|'simplify'|'review';
 type CandidateButton={action:CandidateAction;label:string;disabled:boolean};
 type CandidateLayout={lead:CandidateAction|null;leadItem:CandidateButton|null;secondary:CandidateButton[];items:CandidateButton[];demoteLead?:boolean};
 
-export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null;touch:boolean;conversationCard?:boolean}){
+export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null;touch:boolean;expanded?:boolean}){
   const req=p.repo.selectedRequirement;
   const running=computed<CandidateAction|null>(()=>{
     const current=req();
@@ -160,16 +160,17 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
     items.sort((a,b)=>rank(a)-rank(b));
     const leadItem=lead?items.find(item=>item.action===lead)??null:null;
     const secondary=leadItem?items.filter(item=>item.action!==lead):items;
-    return {lead,leadItem,secondary,items,demoteLead:shouldDemoteCandidateDelivery(current,!p.conversationCard)};
+    return {lead,leadItem,secondary,items,demoteLead:shouldDemoteCandidateDelivery(current,!!p.expanded)};
   });
+  const isExpanded=()=>!!p.expanded;
   const demoteLead=()=>!!layout().demoteLead;
   const leadItems=computed(()=>{
     const item=layout().leadItem;
     return item?[item]:[];
   });
-  const visibleItems=computed(()=>p.conversationCard?leadItems():layout().items);
+  const visibleItems=computed(()=>isExpanded()?layout().items:leadItems());
   const secondaryRows=computed(()=>{
-    if(p.conversationCard)return [] as CandidateButton[][];
+    if(!isExpanded())return [] as CandidateButton[][];
     const rest=layout().secondary;
     const rows:CandidateButton[][]=[];
     for(let i=0;i<rest.length;i+=2)rows.push(rest.slice(i,i+2));
@@ -182,7 +183,7 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
           const isLead=()=>item().action===layout().lead;
           return <CoordinatorAction repo={p.repo} action={item().action} label={item().label}
             disabled={!!running() || item().disabled} running={item().action===running()}
-            variant={isLead() && !demoteLead()?'primary':'secondary'} size="md" touch={false}/>;
+            variant={isLead() && !demoteLead()?'primary':'secondary'} size="md" touch={p.repo.mobile}/>;
         }}</Each>
       </View>
     }>
