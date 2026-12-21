@@ -1,25 +1,70 @@
-import {appInfo,batch,computed,reduceMotion,signal,Storage,Text,View} from 'nsh';
-import {Button,Tooltip,type AlertDialogOptions} from 'nsh/base';
+import {appInfo,batch,computed,linkedSignal,platform,reduceMotion,signal,Storage,Text,View,windowSize} from 'nsh';
+import {Button,type AlertDialogOptions} from 'nsh/base';
 import {getNativeTextEngine} from '../shared/nativeEngines';
 import {formatAccessError,type RequestFn} from '../shared/request';
 import {
-  Action,AppContextMenu,AppMenuItem,AppMenuSeparator,Glyph,Spinner,
-  captionClass,color,confirmAlert,dialogStyles,elevatedShadow,focusRingClass,
-  layoutSpace,motion,pressScale,pressTransition,pushToast,springCurve,tabular,typeClass,typeScale
+  Action,AppPopover,AppProgress,AppScroll,Glyph,Spinner,StatusDot,TextView,
+  captionClass,color,confirmAlert,dialogStyles,easeOutCurve,focusRingClass,headingClass,
+  layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,space,tabular,tooltip,typeClass,typeScale,
+  type SemanticTone,type TextViewStyles
 } from '../shared/ui';
+import {openExternalLink} from './WorkbenchUI';
 
 export type Release={version:string;notes:string;url:string;sha256:string;signature:string;dismissed:boolean};
 
+export type UpdateStatusDot={
+  tone:SemanticTone;
+  activity?:'static'|'running'|'waiting';
+  pulse?:boolean;
+};
+
+export type WindowsUpdateStorage={
+  getItem:(key:string)=>Promise<string|null>;
+  setItem:(key:string,value:string)=>Promise<void>;
+  removeItem:(key:string)=>Promise<void>;
+};
+
 export type WindowsUpdateOptions={
+  current?:string;
   pollIntervalMs?:number;
   activeTasks?:()=>number;
   activeTerminals?:()=>number;
   beforeInstall?:()=>Promise<boolean>;
   quit?:()=>void;
+  storage?:WindowsUpdateStorage;
+  confirm?:(options:AlertDialogOptions)=>Promise<{action:string|null}>;
+  notify?:(text:string,tone?:SemanticTone)=>void;
 };
 
 export const DEFAULT_POLL_INTERVAL_MS=60*60*1000;
 const dismissedKey='windows-update/dismissed-version';
+
+const releaseNotesMarkdownOptions={math:false,html:false} as const;
+const releaseNotesStyleCache=new Map<string,TextViewStyles>();
+
+function releaseNotesStyles():TextViewStyles{
+  const ink=color.ink;
+  const codeBg=color.source;
+  const key=ink+'\0'+codeBg;
+  const cached=releaseNotesStyleCache.get(key);
+  if(cached)return cached;
+  if(releaseNotesStyleCache.size>=16)releaseNotesStyleCache.clear();
+  const base={fontSize:typeScale.label.fontSize,lineHeight:20} as const;
+  const monoStyle={...mono,color:ink};
+  const built:TextViewStyles={
+    root:{...base,color:ink},
+    paragraph:{...base,color:ink,marginTop:0,marginBottom:space.xs},
+    heading:{...base,fontWeight:600,color:ink,marginTop:space.sm,marginBottom:space.xs},
+    heading1:{...typeScale.heading,fontWeight:600,color:ink},
+    heading2:{...typeScale.label,fontWeight:600,color:ink},
+    heading3:{...typeScale.label,fontWeight:600,color:ink},
+    codeBlock:{backgroundColor:codeBg,borderRadius:radius.control,borderWidth:0,padding:space.sm},
+    codeBlockCode:{...monoStyle,lineHeight:typeScale.heading.lineHeight},
+    code:{...monoStyle,backgroundColor:codeBg,borderRadius:space.xs,paddingHorizontal:space.xs}
+  };
+  releaseNotesStyleCache.set(key,built);
+  return built;
+}
 
 function isVersionDismissed(version:string,dismissed:string|null):boolean{
   if(!dismissed)return false;
@@ -69,8 +114,11 @@ export function buildInstallConfirmOptions(release:Release,activeTasks:number,ac
 }
 
 export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOptions){
-  const current=appInfo().version;
+  const current=options?.current??appInfo().version;
   const pollIntervalMs=options?.pollIntervalMs??DEFAULT_POLL_INTERVAL_MS;
+  const storage=options?.storage??Storage;
+  const confirm=options?.confirm??confirmAlert;
+  const notify=options?.notify??pushToast;
   const release=signal<Release|null>(null);
   const ready=signal<Release|null>(null);
   const dismissedVersion=signal<string|null>(null);
@@ -91,10 +139,30 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
   let preparedKey:string|null=null;
   const inFlightPrepares=new Map<string,Promise<void>>();
 
+  function isDismissed(target?:Release|null):boolean{
+    const item=target??release()??ready();
+    if(!item)return false;
+    return Boolean(item.dismissed || isVersionDismissed(item.version,dismissedVersion()));
+  }
+
   const titleBarRelease=computed<Release|null>(()=>{
     const found=ready();
-    if(!found || found.dismissed || isVersionDismissed(found.version,dismissedVersion()))return null;
+    if(!found || isDismissed(found))return null;
     return found;
+  });
+
+  const statusDot=computed<UpdateStatusDot|undefined>(()=>{
+    if(manual() || preparing() || installing()){
+      return {tone:'primary',activity:'running'};
+    }
+    if(messageTone()==='danger' && message()){
+      return {tone:'danger',activity:'static'};
+    }
+    const found=titleBarRelease()??(release() && !isDismissed(release())?release():null);
+    if(found){
+      return {tone:'success',activity:'static'};
+    }
+    return undefined;
   });
 
   function isReady(target?:Release|null):boolean{
@@ -133,7 +201,7 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
       });
       let found:Release|null=null;
       try{
-        const savedDismissed=await Storage.getItem(dismissedKey).catch(()=>dismissedVersion());
+        const savedDismissed=await storage.getItem(dismissedKey).catch(()=>dismissedVersion());
         if(disposed || seq!==checkSeq)return;
         if(!saving())dismissedVersion.set(savedDismissed);
         found=await request<Release|null>('/windows-update/check',{current,dismissed:null});
@@ -161,17 +229,20 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
         return;
       }
 
+      const alreadyPrepared=preparedKey===releaseKey(found);
       batch(()=>{
         manual.set(false);
         release.set(found);
+        if(alreadyPrepared){
+          ready.set(found);
+        }else{
+          ready.set(null);
+          preparing.set(true);
+        }
       });
 
-      if(preparedKey===releaseKey(found)){
-        ready.set(found);
-        return;
-      }
+      if(alreadyPrepared)return;
 
-      preparing.set(true);
       try{
         await ensurePrepared(found);
         if(disposed || seq!==checkSeq)return;
@@ -194,7 +265,7 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
     const myBgSeq=++bgSeq;
     const seq=++checkSeq;
     try{
-      const savedDismissed=await Storage.getItem(dismissedKey).catch(()=>dismissedVersion());
+      const savedDismissed=await storage.getItem(dismissedKey).catch(()=>dismissedVersion());
       if(disposed || seq!==checkSeq)return;
       if(!saving())dismissedVersion.set(savedDismissed);
       const found=await request<Release|null>('/windows-update/check',{current,dismissed:savedDismissed});
@@ -242,30 +313,68 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
     });
   }
 
-  async function dismiss(){
-    const found=titleBarRelease();
-    if(disposed || !found || saving() || installing() || confirming())return;
+  async function dismiss(target?:Release|null){
+    const found=target??titleBarRelease()??release()??ready();
+    if(disposed || !found || saving() || installing() || confirming() || isDismissed(found))return;
     const prevDismissed=dismissedVersion();
-    const prevRelease=release();
     batch(()=>{
       saving.set(true);
       dismissedVersion.set(found.version);
-      if(prevRelease && releaseKey(prevRelease)===releaseKey(found))release.set(null);
       message.set('');
       messageTone.set('muted');
     });
     try{
-      await Storage.setItem(dismissedKey,found.version);
+      await storage.setItem(dismissedKey,found.version);
     }catch(e){
       if(!disposed){
         const err='无法忽略此版本：'+formatAccessError(e);
         batch(()=>{
           dismissedVersion.set(prevDismissed);
-          if(!release() && prevRelease)release.set(prevRelease);
           messageTone.set('danger');
           message.set(err);
         });
-        pushToast(err,'danger');
+        notify(err,'danger');
+      }
+    }finally{
+      if(!disposed)saving.set(false);
+    }
+  }
+
+  async function restoreReminder(){
+    const curRelease=release();
+    const curReady=ready();
+    const hasDismissed=Boolean(dismissedVersion() || curRelease?.dismissed || curReady?.dismissed);
+    if(disposed || !hasDismissed || saving() || installing() || confirming())return;
+    const prevDismissed=dismissedVersion();
+    const prevRelease=curRelease;
+    const prevReady=curReady;
+    batch(()=>{
+      saving.set(true);
+      dismissedVersion.set(null);
+      if(curRelease?.dismissed)release.set({...curRelease,dismissed:false});
+      if(curReady?.dismissed)ready.set({...curReady,dismissed:false});
+      message.set('');
+      messageTone.set('muted');
+    });
+    try{
+      await storage.removeItem(dismissedKey);
+    }catch(e){
+      if(!disposed){
+        const err='无法恢复标题栏提醒：'+formatAccessError(e);
+        batch(()=>{
+          dismissedVersion.set(prevDismissed);
+          const latestRelease=release();
+          if(prevRelease && latestRelease && releaseKey(latestRelease)===releaseKey(prevRelease)){
+            release.set(prevRelease);
+          }
+          const latestReady=ready();
+          if(prevReady && latestReady && releaseKey(latestReady)===releaseKey(prevReady)){
+            ready.set(prevReady);
+          }
+          messageTone.set('danger');
+          message.set(err);
+        });
+        notify(err,'danger');
       }
     }finally{
       if(!disposed)saving.set(false);
@@ -279,7 +388,7 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
     try{
       const tasks=options?.activeTasks?.()??0;
       const terminals=options?.activeTerminals?.()??0;
-      const answer=await confirmAlert(buildInstallConfirmOptions(found,tasks,terminals));
+      const answer=await confirm(buildInstallConfirmOptions(found,tasks,terminals));
       if(disposed || answer?.action!=='install')return false;
       if(options?.beforeInstall && !await options.beforeInstall())return false;
     }catch(e){
@@ -289,7 +398,7 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
           messageTone.set('danger');
           message.set(err);
         });
-        pushToast(err,'danger');
+        notify(err,'danger');
       }
       return false;
     }finally{
@@ -320,7 +429,7 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
           messageTone.set('danger');
           message.set(err);
         });
-        pushToast(err,'danger');
+        notify(err,'danger');
       }
       return false;
     }
@@ -359,10 +468,13 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
     installing,
     message,
     messageTone,
+    statusDot,
     isReady,
+    isDismissed,
     check,
     showDetails,
     dismiss,
+    restoreReminder,
     requestInstall,
     start,
     dispose
@@ -371,98 +483,312 @@ export function createWindowsUpdate(request:RequestFn,options?:WindowsUpdateOpti
 
 export type WindowsUpdate=ReturnType<typeof createWindowsUpdate>;
 
-export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetails:()=>void}){
+function VersionCompare(p:{current:string;next:string}){
+  return <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+    <Text class={`${typeClass.caption} text-muted-foreground`} style={tabular}>
+      {p.current?'v'+p.current:'未知版本'}
+    </Text>
+    <View accessible={false} style={{flexShrink:0}}>
+      <Glyph name="chevronRight" size={11} tone="muted"/>
+    </View>
+    <View class="px-2 py-1 rounded-md bg-action-soft">
+      <Text class={`${typeClass.micro} font-semibold text-action-soft-foreground`} style={tabular}>
+        {'v'+p.next}
+      </Text>
+    </View>
+  </View>;
+}
+
+function UpdateNotesMarkdown(p:{markdown:string}){
+  const content=computed(()=>p.markdown.trim());
+  return <If when={content()} else={<Text class={captionClass}>暂无更新说明</Text>}>
+    {md=><TextView selectable markdown={md()} options={releaseNotesMarkdownOptions}
+      styles={releaseNotesStyles()}
+      codeBlockScrollbar={platform.desktop}
+      tableScrollbar={platform.desktop}
+      onLinkPress={e=>{void openExternalLink(e.url);}}/>}
+  </If>;
+}
+
+export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetails:()=>void;focused?:boolean}){
   const u=p.update;
+  const open=linkedSignal(()=>{
+    void u.titleBarRelease();
+    return false;
+  });
   return <If when={u.titleBarRelease()}>{rel=>{
-    const summary=()=>summarizeReleaseNotes(rel().notes);
     const busy=()=>u.installing();
     const disabled=()=>u.installing() || u.saving() || u.confirming();
-    const button=()=><Button
-      testID="windows-update-button"
-      accessibilityLabel={busy()?'正在更新到 v'+rel().version:'更新到 v'+rel().version}
-      accessibilityHint="点击安装并重启，右键打开菜单"
-      busy={busy()}
-      disabled={disabled()}
-      tooltip={<Tooltip
-        class={`max-w-[300px] bg-popover border border-border rounded-[10px] ${layoutSpace.rowPad}`+(reduceMotion()?'':' transition')}
-        startingClass={reduceMotion()?'opacity-0':'opacity-0 scale-95'}
-        endingClass={reduceMotion()?'opacity-0':'opacity-0 scale-95'}
-        style={{boxShadow:elevatedShadow(),...(reduceMotion()?{}:{transitionDuration:motion.instant,transitionTimingFunction:springCurve})}}>
-        <View class="gap-1">
-          <Text class={`${typeClass.caption} font-semibold text-foreground`}>{'Avalonz v'+rel().version+' 更新说明'}</Text>
-          <If when={summary()}>{text=><Text class={captionClass}>{text()}</Text>}</If>
-          <Text class={`${typeClass.micro} text-muted-foreground`}>点击安装并重启，右键打开菜单</Text>
-        </View>
-      </Tooltip>}
-      onPress={()=>void u.requestInstall(rel())}
-      class={'flex-row items-center justify-center gap-2 px-3 py-1 rounded-full border border-action-soft-foreground/20 bg-action-soft hover:bg-action-soft-hover active:bg-action-soft-active disabled:opacity-65 '+focusRingClass}
-      activeStyle={disabled()?undefined:pressScale(true)}
-      style={{
-        minHeight:24,
-        flexShrink:0,
-        ...pressTransition(true)
-      }}>
-      <View accessible={false} style={{flexShrink:0}}>
-        <If when={busy()} else={<Glyph name="down" size={12} tone="action-soft" strokeWidth={2.2}/>}>
-          <Spinner size={12} tone="action-soft"/>
-        </If>
-      </View>
-      <Text class={`${typeClass.micro} font-semibold text-action-soft-foreground`} style={{...tabular,numberOfLines:1}}>
-        {busy()?'正在更新…':'更新到 v'+rel().version}
-      </Text>
-    </Button>;
+    const isFocused=()=>p.focused!==false;
+    const popoverWidth=()=>Math.min(360,Math.max(280,windowSize().width-space.xxl));
+    const notesMaxHeight=()=>Math.min(220,Math.max(120,Math.round(windowSize().height*0.34)));
+    const tipText=()=>busy()
+      ? '正在更新到 v'+rel().version
+      : 'Avalonz v'+rel().version+' 已就绪，点击查看更新说明';
 
-    return <AppContextMenu minWidth={172} trigger={button()}>
-      <AppMenuItem size="sm" icon="file" label="完整更新说明"
-        onSelect={()=>{u.showDetails(rel());p.onOpenDetails();}}/>
-      <AppMenuSeparator/>
-      <AppMenuItem size="sm" icon="close" label="忽略此版本"
-        disabled={disabled()}
-        onSelect={()=>void u.dismiss()}/>
-    </AppContextMenu>;
+    return <AppPopover
+      open={open()}
+      onOpenChange={e=>{
+        if(e.open && disabled())return;
+        open.set(e.open);
+      }}
+      placement="bottom"
+      align="end"
+      offset={space.sm}
+      margin={space.md}
+      padding={0}
+      width={popoverWidth()}
+      style={{flexShrink:0}}
+      popupStyle={{maxWidth:'100%'}}
+      trigger={
+        <Button
+          testID="windows-update-button"
+          accessibilityLabel={busy()?'正在更新到 v'+rel().version:'更新到 v'+rel().version}
+          accessibilityHint="点击查看更新说明与操作"
+          expanded={open()}
+          hasPopup
+          busy={busy()}
+          disabled={disabled()}
+          tooltip={!open()?tooltip(tipText()):undefined}
+          class={'flex-row items-center justify-center gap-2 px-3 py-1 rounded-full border border-action-soft-foreground/20 bg-action-soft hover:bg-action-soft-hover active:bg-action-soft-active aria-expanded:bg-action-soft-active disabled:opacity-65 '+focusRingClass}
+          activeStyle={disabled()?undefined:pressScale(true)}
+          style={{
+            minHeight:24,
+            flexShrink:0,
+            opacity:isFocused() || open()?1:0.72,
+            ...(reduceMotion()?{}:{
+              ...pressTransition(true),
+              transitionProperty:'transform, background-color, border-color, box-shadow, opacity'
+            })
+          }}>
+          <View accessible={false} style={{flexShrink:0}}>
+            <If when={busy()} else={<Glyph name="down" size={12} tone="action-soft" strokeWidth={2.2}/>}>
+              <Spinner size={12} tone="action-soft"/>
+            </If>
+          </View>
+          <Text class={`${typeClass.micro} font-semibold text-action-soft-foreground`} style={{...tabular,numberOfLines:1}}>
+            {busy()?'正在更新...':'更新到 v'+rel().version}
+          </Text>
+          <If when={!busy()}>
+            <View accessible={false} style={{
+              flexShrink:0,
+              transform:[{rotate:open()?'180deg':'0deg'}],
+              ...(reduceMotion()?{}:{transitionProperty:'transform',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})
+            }}>
+              <Glyph name="chevronDown" size={11} tone="action-soft" strokeWidth={2.2}/>
+            </View>
+          </If>
+        </Button>
+      }>
+      <View testID="windows-update-popover" class={`${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>
+        <View class="gap-1">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+              <View style={{flexShrink:0}}>
+                <StatusDot tone={busy()?'primary':'success'} activity={busy()?'running':'static'}/>
+              </View>
+              <Text role="header" accessibilityLevel={3} class={headingClass}>
+                {busy()?'正在启动更新':'发现新版本'}
+              </Text>
+            </View>
+            <VersionCompare current={u.current} next={rel().version}/>
+          </View>
+          <Text class={captionClass}>
+            {busy()?'Avalonz 将退出，静默安装后自动重启。':'安装包已就绪，确认后将静默安装并自动重启。'}
+          </Text>
+        </View>
+        <View class="rounded-[10px] bg-sidebar/55 border border-border/70 overflow-hidden">
+          <AppScroll style={{maxHeight:notesMaxHeight()}} contentClass={layoutSpace.rowPad}>
+            <UpdateNotesMarkdown markdown={rel().notes}/>
+          </AppScroll>
+        </View>
+        <View class="flex-row flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
+          <View class="flex-row flex-wrap items-center gap-1">
+            <Action size="sm" variant="ghost" leadingIcon="file" label="完整说明"
+              onPress={()=>{open.set(false);u.showDetails(rel());p.onOpenDetails();}}/>
+            <Action size="sm" variant="ghost" label="忽略此版本"
+              disabled={disabled()}
+              onPress={()=>{open.set(false);void u.dismiss(rel());}}/>
+          </View>
+          <Action variant="primary" label="更新并重启"
+            busy={busy()} busyLabel="更新中"
+            disabled={disabled()}
+            onPress={()=>{open.set(false);void u.requestInstall(rel());}}/>
+        </View>
+      </View>
+    </AppPopover>;
   }}</If>;
 }
 
-export function WindowsUpdateSettings(p:{update:WindowsUpdate}){
+const cardClass=`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`;
+
+export function WindowsUpdateSettings(p:{update:WindowsUpdate;compact?:boolean}){
   const u=p.update;
-  return <View class="gap-3">
-    <View class="flex-row items-center justify-between gap-2">
-      <View class="gap-1 flex-1" style={{minWidth:0}}>
-        <Text role="header" class="text-foreground" style={dialogStyles.title}>Avalonz Windows 版</Text>
-        <Text class={captionClass} style={{...dialogStyles.description,...tabular}}>{u.current?'当前 v'+u.current:'当前版本未知'}</Text>
+  const compact=()=>!!p.compact;
+  const isChecking=()=>u.manual();
+  const isPreparing=()=>u.preparing();
+  const isInstalling=()=>u.installing();
+  const isBusy=()=>isChecking() || isPreparing() || isInstalling();
+  const actionDisabled=()=>isBusy() || u.saving() || u.confirming();
+  const errorMessage=()=>u.messageTone()==='danger'?u.message():'';
+  const showOverviewProgress=()=>isChecking() || ((isPreparing() || isInstalling()) && !u.release());
+
+  const overviewDot=computed<UpdateStatusDot|undefined>(()=>{
+    if(isBusy())return {tone:'primary',activity:'running'};
+    if(errorMessage())return {tone:'danger',activity:'static'};
+    const rel=u.release();
+    if(!rel)return undefined;
+    return u.isDismissed(rel)
+      ? {tone:'muted',activity:'static'}
+      : {tone:'success',activity:'static'};
+  });
+
+  const overviewSummary=computed(()=>{
+    const rel=u.release();
+    if(isChecking())return '正在检查更新...';
+    if(isInstalling())return u.message() || (rel?'正在更新到 v'+rel.version:'正在启动更新');
+    if(isPreparing())return rel?'发现 v'+rel.version+'，正在准备安装包':'正在准备更新安装包';
+    if(errorMessage())return rel?'v'+rel.version+' 更新未完成':'上次检查更新失败';
+    if(rel){
+      if(u.isDismissed(rel)){
+        return u.isReady(rel)?'v'+rel.version+' 已就绪（已忽略标题栏提醒）':'已忽略 v'+rel.version+' 的标题栏提醒';
+      }
+      return u.isReady(rel)?'新版本 v'+rel.version+' 已就绪':'发现新版本 v'+rel.version;
+    }
+    return u.message() || '后台会自动检查更新，也可随时手动检查。';
+  });
+
+  return <View testID="windows-update-settings" class={layoutSpace.sectionGapDesktop}>
+    <View testID="windows-update-overview-card" class={cardClass}>
+      <View class={compact()?'gap-3':'flex-row items-center justify-between gap-3'}>
+        <View class="gap-1 flex-1" style={{minWidth:0}}>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text role="header" accessibilityLevel={3} class={headingClass}>Avalonz Windows 版</Text>
+            <View class="px-2 py-1 rounded-md bg-muted/75" style={{flexShrink:0}}>
+              <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
+                {u.current?'当前 v'+u.current:'当前版本未知'}
+              </Text>
+            </View>
+          </View>
+          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+            <If when={overviewDot()}>
+              {dot=><View style={{flexShrink:0}}><StatusDot tone={dot().tone} activity={dot().activity}/></View>}
+            </If>
+            <Text accessibilityLiveRegion="polite"
+              class={`flex-1 ${errorMessage()?`${typeClass.caption} text-destructive`:captionClass}`}
+              style={{minWidth:0}}>
+              {overviewSummary()}
+            </Text>
+          </View>
+        </View>
+        <Action centered fullWidth={compact()} label="检查更新"
+          busy={isChecking()} busyLabel="检查中"
+          disabled={actionDisabled()}
+          onPress={()=>void u.check(true)}/>
       </View>
-      <Action centered label="检查更新" busy={u.manual()} busyLabel="检查中"
-        disabled={u.manual() || u.preparing() || u.installing() || u.saving() || u.confirming()}
-        onPress={()=>void u.check(true)}/>
+      <If when={showOverviewProgress()}>
+        <AppProgress indeterminate tone="primary" class="w-full"
+          accessibilityLabel={isChecking()?'正在检查更新':isInstalling()?'正在启动更新':'正在准备更新安装包'}/>
+      </If>
     </View>
+
+    <If when={errorMessage()}>{err=>
+      <View testID="windows-update-error-card"
+        class={`rounded-[10px] bg-destructive/10 ${layoutSpace.cardPadDesktop} ${layoutSpace.inlineGap}`}
+        style={{borderWidth:1,borderColor:color.tintDangerBorder}}>
+        <View class="flex-row items-start gap-2" style={{minWidth:0}}>
+          <View style={{flexShrink:0,marginTop:space.xs}}><StatusDot tone="danger" activity="static"/></View>
+          <Text accessibilityLiveRegion="polite" class={`flex-1 ${typeClass.label} text-destructive`} style={{minWidth:0}}>
+            {err()}
+          </Text>
+        </View>
+        <View style={compact()?undefined:dialogStyles.actions}>
+          <Action size="sm" centered fullWidth={compact()} label="重新检查"
+            disabled={actionDisabled()}
+            onPress={()=>void u.check(true)}/>
+        </View>
+      </View>
+    }</If>
+
     <If when={u.release()}>{rel=>{
-      const isPreparing=()=>u.preparing();
-      const isInstalling=()=>u.installing();
       const readyForRelease=()=>u.isReady(rel());
+      const dismissed=()=>u.isDismissed(rel());
+      const releaseDot=():UpdateStatusDot=>{
+        if(isPreparing() || isInstalling())return {tone:'primary',activity:'running'};
+        if(errorMessage() && !readyForRelease())return {tone:'danger',activity:'static'};
+        if(readyForRelease())return {tone:'success',activity:'static'};
+        return {tone:'muted',activity:'static'};
+      };
       const statusText=()=>isInstalling()
-        ? 'Avalonz 将退出，静默安装后自动重启。'
+        ? (u.message() || 'Avalonz 将退出，静默安装后自动重启。')
         : isPreparing()
-          ? '后台下载并校验安装包'
+          ? '正在后台下载并校验安装包，完成后即可安装。'
           : readyForRelease()
-            ? '安装包已就绪。确认后静默安装并自动重启。'
-            : '预下载未完成。可点"下载并安装"重试。';
-      return <View class={`rounded-[10px] border border-border bg-card ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}>
+            ? (dismissed()?'安装包已就绪，已隐藏标题栏提醒，仍可在此随时安装。':'安装包已就绪，确认后将静默安装并自动重启。')
+            : '预下载未完成，可点击「下载并安装」重试。';
+
+      return <View testID="windows-update-release-card" class={cardClass}>
         <View class="gap-1">
-          <Text role="header" class="text-foreground" style={dialogStyles.title}>{'v'+rel().version+' 更新说明'}</Text>
-          <Text class={captionClass} style={dialogStyles.description}>{statusText()}</Text>
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+              <View style={{flexShrink:0}}>
+                <StatusDot tone={releaseDot().tone} activity={releaseDot().activity}/>
+              </View>
+              <Text role="header" accessibilityLevel={3} class={headingClass}>{'v'+rel().version+' 更新说明'}</Text>
+            </View>
+            <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0}}>
+              <VersionCompare current={u.current} next={rel().version}/>
+              <If when={dismissed()}>
+                <View class="px-2 py-1 rounded-full bg-muted/80" style={{flexShrink:0}}>
+                  <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>已忽略标题栏提醒</Text>
+                </View>
+              </If>
+            </View>
+          </View>
+          <Text class={captionClass}>{statusText()}</Text>
         </View>
-        <Text class="text-foreground" style={{...typeScale.label,fontWeight:400}}>{rel().notes}</Text>
-        <View style={dialogStyles.actions}>
-          <Action variant="primary"
-            label={readyForRelease()?'更新并重启':'下载并安装'}
-            busy={isPreparing() || isInstalling()}
-            busyLabel={isInstalling()?'更新中':'准备中'}
-            disabled={isPreparing() || isInstalling() || u.saving() || u.confirming()}
-            onPress={()=>void u.requestInstall(rel())}/>
+
+        <If when={isPreparing() || isInstalling()}>
+          <AppProgress indeterminate tone="primary" class="w-full"
+            accessibilityLabel={isInstalling()?'正在启动更新':'后台下载并校验安装包'}/>
+        </If>
+
+        <View testID="windows-update-notes" class={`rounded-[10px] bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}>
+          <UpdateNotesMarkdown markdown={rel().notes}/>
         </View>
+
+        <If when={compact()} else={
+          <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1">
+            <Action variant="ghost"
+              label={dismissed()?'恢复标题栏提醒':'忽略此版本'}
+              busy={u.saving()}
+              busyLabel={dismissed()?'恢复中':'保存中'}
+              disabled={isInstalling() || u.saving() || u.confirming()}
+              onPress={()=>void (dismissed()?u.restoreReminder():u.dismiss(rel()))}/>
+            <Action variant="primary"
+              label={readyForRelease()?'更新并重启':'下载并安装'}
+              busy={isPreparing() || isInstalling()}
+              busyLabel={isInstalling()?'更新中':'准备中'}
+              disabled={isPreparing() || isInstalling() || u.saving() || u.confirming()}
+              onPress={()=>void u.requestInstall(rel())}/>
+          </View>
+        }>
+          <View class="gap-2 pt-1">
+            <Action variant="primary" centered fullWidth
+              label={readyForRelease()?'更新并重启':'下载并安装'}
+              busy={isPreparing() || isInstalling()}
+              busyLabel={isInstalling()?'更新中':'准备中'}
+              disabled={isPreparing() || isInstalling() || u.saving() || u.confirming()}
+              onPress={()=>void u.requestInstall(rel())}/>
+            <Action variant="ghost" centered fullWidth
+              label={dismissed()?'恢复标题栏提醒':'忽略此版本'}
+              busy={u.saving()}
+              busyLabel={dismissed()?'恢复中':'保存中'}
+              disabled={isInstalling() || u.saving() || u.confirming()}
+              onPress={()=>void (dismissed()?u.restoreReminder():u.dismiss(rel()))}/>
+          </View>
+        </If>
       </View>;
     }}</If>
-    <If when={u.message()}>{msg=><Text accessibilityLiveRegion="polite"
-      class={u.messageTone()==='danger'?`${typeClass.caption} text-destructive`:captionClass} style={dialogStyles.description}>{msg()}</Text>}</If>
   </View>;
 }

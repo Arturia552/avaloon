@@ -229,7 +229,8 @@ export function RepoSidebar(p:{
   onCloseDrawer:()=>void;
   onRemoteSettings?:()=>void;
   remoteStatus?:()=>{name:string;status:string;tone:SemanticTone};
-  apkStatusDot?:()=>{tone:SemanticTone;pulse?:boolean}|undefined;
+  updateStatusDot?:()=>{tone:SemanticTone;activity?:'static'|'running'|'waiting';pulse?:boolean}|undefined;
+  apkStatusDot?:()=>{tone:SemanticTone;activity?:'static'|'running'|'waiting';pulse?:boolean}|undefined;
 }){
   const r=()=>p.repo;
   const isMobile=p.repo.mobile;
@@ -489,12 +490,13 @@ export function RepoSidebar(p:{
   }
 
   function SettingsButton(){
+    const statusDot=()=>p.updateStatusDot?.()??p.apkStatusDot?.();
     return <View class={phone()?'relative self-start rounded-full overflow-hidden':p.railCollapsed()?'relative self-center':'relative self-start'}
       style={phone()?{minWidth:mobileIslandSize(),minHeight:mobileIslandSize(),alignItems:'center',justifyContent:'center',...mobileGlassIslandSurface()}:undefined}>
       <IconButton icon="settings" label="设置" round={phone()} touch={isMobile || p.compact()} selected={settingsActive()}
         hint={isMobile?undefined:'设置 ('+keymap.label('mod+,')+')'} onPress={p.onOpenSettings}/>
-      <If when={p.apkStatusDot?.()}>
-        {dot=><View style={{position:'absolute',top:7,right:7,pointerEvents:'none'}}><StatusDot tone={dot().tone} pulse={dot().pulse}/></View>}
+      <If when={statusDot()}>
+        {dot=><View style={{position:'absolute',top:7,right:7,pointerEvents:'none'}}><StatusDot tone={dot().tone} activity={dot().activity} pulse={dot().pulse}/></View>}
       </If>
     </View>;
   }

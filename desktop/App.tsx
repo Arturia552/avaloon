@@ -148,7 +148,7 @@ function App(){
             <Text class="text-xs font-semibold text-foreground" style={{lineHeight:16}}>Avalonz</Text>
           </View>
           <If when={windowsUpdate}>
-            {update=><WindowsUpdateTitleBarButton update={update()} onOpenDetails={()=>navigation?.openSettings('update')}/>}
+            {update=><WindowsUpdateTitleBarButton update={update()} focused={windowFocused()} onOpenDetails={()=>navigation?.openSettings('update')}/>}
           </If>
         </View>
       </TitleBar>

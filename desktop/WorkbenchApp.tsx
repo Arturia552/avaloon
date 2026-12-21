@@ -9,7 +9,7 @@ import {
   layoutSpace,pushToast,space,textScale,type SemanticTone
 } from '../shared/ui';
 import {SystemPanel,type RuntimeMachineOption} from './SystemPanel';
-import {WindowsUpdateSettings,type WindowsUpdate} from './windowsUpdate';
+import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './windowsUpdate';
 import {RepositoryWorkbench,TERMINAL_HEIGHT_STORAGE_KEY,parseStoredTerminalHeight,type MobileSessionActions} from './RepositoryWorkbench';
 import {AuthLoginModal} from './components/AuthLoginModal';
 import {RepoSidebar} from './components/RepoSidebar';
@@ -268,7 +268,7 @@ export function WorkbenchApp(p:{
   peerStore?:PeerStore;
   apkSettings?:()=>JSX.Element;
   windowsUpdate?:WindowsUpdate;
-  apkStatusDot?:()=>{tone:SemanticTone;pulse?:boolean}|undefined;
+  apkStatusDot?:()=>UpdateStatusDot|undefined;
   remoteSettings?:(close:()=>void)=>JSX.Element;
   remoteStatus?:()=>{name:string;status:string;tone:SemanticTone};
   sessionToolbarAction?:()=>JSX.Element;
@@ -325,6 +325,9 @@ export function WorkbenchApp(p:{
     if(p.apkSettings || p.windowsUpdate)list.push('update');
     return list;
   });
+  const updateStatusDot=computed<UpdateStatusDot|undefined>(()=>
+    p.apkStatusDot?.()??p.windowsUpdate?.statusDot()
+  );
   const multiTab=()=>tabs().length>=2;
   const settingsOpen=()=>settingsTab()!==null;
   const activeTab=():SettingsTab=>{
@@ -989,7 +992,7 @@ export function WorkbenchApp(p:{
             </If>
             <If when={!!p.apkSettings || !!p.windowsUpdate}>
               <AppTab label={shortSettingsTabs()?'更新':'更新版本'} accessibilityLabel="更新版本" selected={displayTab()==='update'}
-                dot={p.apkStatusDot?.()?.tone} dotPulse={p.apkStatusDot?.()?.pulse}
+                dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
                 onPress={()=>settingsTab.set('update')}/>
             </If>
           </AppTabs>
@@ -1028,7 +1031,7 @@ export function WorkbenchApp(p:{
                 {p.remoteSettings?.(closeSettings)}
               </If>
               <If when={displayTab()==='update'}>
-                <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()}/>}</If>
+                <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()} compact={compact()}/>}</If>
                 {p.apkSettings?.()}
               </If>
             </>
@@ -1168,7 +1171,7 @@ export function WorkbenchApp(p:{
     onCloseDrawer={()=>drawer.set(false)}
     onRemoteSettings={p.remoteSettings?()=>openSidebarSettings('remote'):undefined}
     remoteStatus={p.remoteStatus}
-    apkStatusDot={p.apkStatusDot}/>;
+    updateStatusDot={updateStatusDot}/>;
 
   const renderWorkbench=(store:RepoStore)=><RepositoryWorkbench repo={store} compact={compact} canDock={canDockRepo} showRail={showRail}
     mobileDrawerOpen={mobileDrawerOpen}
