@@ -368,6 +368,22 @@ pub(crate) fn request_for(
             ensure!(version == &review["version"], "候选已更新，请重新确认");
         }
         if action == "diff" {
+            enum DiffTarget {
+                Trees {
+                    dir: PathBuf,
+                    from: String,
+                    to: String,
+                },
+                Worktree {
+                    dir: PathBuf,
+                    base: String,
+                },
+                DirectWorkingTree {
+                    root: PathBuf,
+                    before_tree: String,
+                },
+            }
+
             let file = match b.get("file") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(diff::validate_file_path(
@@ -375,51 +391,113 @@ pub(crate) fn request_for(
                 )?),
             };
             let index_only = b["indexOnly"].as_bool().unwrap_or(false);
-            let (base, sha, dir) = if let Some(task) = b["task"].as_str() {
-                let t = st.read(|db| {
-                    one(
+            let target = if let Some(task) = b["task"].as_str() {
+                let (t, direct_snapshot) = st.read(|db| -> Result<_> {
+                    let t = one(
                         db,
-                        "SELECT t.state, coalesce(w.base,s.base) base, coalesce(w.artifact,t.artifact) artifact, coalesce(w.dir,t.dir) dir
+                        "SELECT t.state, t.current_attempt,
+                                coalesce(json_extract(t.definition,'$.workspace'),'worktree') workspace,
+                                coalesce(w.base,s.base) base,
+                                coalesce(w.artifact,t.artifact) artifact,
+                                coalesce(w.dir,t.dir) dir
                          FROM tasks t
                          JOIN sessions s ON s.id=t.requirement
                          LEFT JOIN worktrees w ON t.current_attempt=w.id
                          WHERE t.id=? AND t.requirement=?",
                         params![task, s],
-                    )
-                })?;
-                let sha = t["artifact"].as_str().map(str::to_owned);
-                let dir = if sha.is_some() {
-                    PathBuf::from(&root)
-                } else {
-                    let Some(raw_dir) = t["dir"].as_str() else {
-                        return Ok(diff::empty_response(file));
+                    )?;
+                    let direct_snapshot = if t["workspace"] == "direct"
+                        && let Some(attempt) = t["current_attempt"].as_str()
+                    {
+                        db.query_row(
+                            "SELECT event FROM timeline
+                             WHERE requirement=?1 AND task=?2 AND attempt=?3
+                               AND json_extract(event,'$.kind')='direct_snapshot'
+                             ORDER BY id DESC LIMIT 1",
+                            params![s, task, attempt],
+                            |row| row.get::<_, Value>(0),
+                        )
+                        .optional()?
+                    } else {
+                        None
                     };
-                    let path = PathBuf::from(raw_dir);
-                    if !path.exists() {
-                        if t["state"] == "running" {
+                    Ok((t, direct_snapshot))
+                })?;
+                match t["workspace"].as_str() {
+                    Some("readonly") => return Ok(diff::empty_response(file)),
+                    Some("direct") => {
+                        let Some(snap) = direct_snapshot else {
                             return Ok(diff::empty_response(file));
+                        };
+                        let Some(before_tree) =
+                            snap["beforeTree"].as_str().filter(|v| !v.is_empty())
+                        else {
+                            return Ok(diff::empty_response(file));
+                        };
+                        if let Some(after_tree) =
+                            snap["afterTree"].as_str().filter(|v| !v.is_empty())
+                        {
+                            DiffTarget::Trees {
+                                dir: PathBuf::from(&root),
+                                from: before_tree.to_owned(),
+                                to: after_tree.to_owned(),
+                            }
+                        } else {
+                            DiffTarget::DirectWorkingTree {
+                                root: PathBuf::from(&root),
+                                before_tree: before_tree.to_owned(),
+                            }
                         }
-                        bail!("任务工作区已清理");
                     }
-                    path
-                };
-                (field(&t, "base")?.to_owned(), sha, dir)
+                    _ => {
+                        let sha = t["artifact"].as_str().map(str::to_owned);
+                        if let Some(sha) = sha {
+                            DiffTarget::Trees {
+                                dir: PathBuf::from(&root),
+                                from: field(&t, "base")?.to_owned(),
+                                to: sha,
+                            }
+                        } else {
+                            let Some(raw_dir) = t["dir"].as_str() else {
+                                return Ok(diff::empty_response(file));
+                            };
+                            let path = PathBuf::from(raw_dir);
+                            if !path.exists() {
+                                if t["state"] == "running" {
+                                    return Ok(diff::empty_response(file));
+                                }
+                                bail!("任务工作区已清理");
+                            }
+                            DiffTarget::Worktree {
+                                dir: path,
+                                base: field(&t, "base")?.to_owned(),
+                            }
+                        }
+                    }
+                }
             } else {
                 let Some(cand) = r["candidate"].as_str() else {
                     return Ok(diff::empty_response(file));
                 };
-                (
-                    field(&r, "base")?.to_owned(),
-                    Some(cand.to_owned()),
-                    PathBuf::from(&root),
-                )
+                DiffTarget::Trees {
+                    dir: PathBuf::from(&root),
+                    from: field(&r, "base")?.to_owned(),
+                    to: cand.to_owned(),
+                }
             };
             drop(guard);
             if index_only {
-                let raw = if let Some(sha) = &sha {
-                    project::diff_commit_numstat(&dir, &base, sha, file)?
-                } else {
-                    project::diff_worktree_numstat(&dir, &base, file)?
+                let raw = match &target {
+                    DiffTarget::Trees { dir, from, to } => {
+                        project::diff_commit_numstat(dir, from, to, file)?
+                    }
+                    DiffTarget::Worktree { dir, base } => {
+                        project::diff_worktree_numstat(dir, base, file)?
+                    }
+                    DiffTarget::DirectWorkingTree { root, before_tree } => {
+                        let current_tree = project::snapshot_working_tree(root)?;
+                        project::diff_commit_numstat(root, before_tree, &current_tree, file)?
+                    }
                 };
                 let stats = diff::parse_numstat_z(&raw);
                 return diff::build_response(
@@ -430,10 +508,13 @@ pub(crate) fn request_for(
                     truncate_remote_diff,
                 );
             }
-            let patch = if let Some(sha) = &sha {
-                project::diff_commit(&dir, &base, sha, file)?
-            } else {
-                project::diff_worktree(&dir, &base, file)?
+            let patch = match &target {
+                DiffTarget::Trees { dir, from, to } => project::diff_commit(dir, from, to, file)?,
+                DiffTarget::Worktree { dir, base } => project::diff_worktree(dir, base, file)?,
+                DiffTarget::DirectWorkingTree { root, before_tree } => {
+                    let current_tree = project::snapshot_working_tree(root)?;
+                    project::diff_commit(root, before_tree, &current_tree, file)?
+                }
             };
             let stats = diff::parse_diff_stats(&patch);
             return diff::build_response(
@@ -457,13 +538,41 @@ pub(crate) fn request_for(
             drop(guard);
             st.drain(&s);
             let guard = gate.lock().expect("request lock poisoned");
-            let trees =
-                st.read(|db| rows(db, "SELECT dir FROM worktrees WHERE requirement=?", [&s]))?;
+            let (trees, direct_attempts) = st.read(|db| -> Result<_> {
+                let trees = rows(db, "SELECT dir FROM worktrees WHERE requirement=?", [&s])?;
+                let mut stmt = db.prepare(
+                    "SELECT DISTINCT attempt FROM timeline
+                      WHERE requirement=?1 AND attempt IS NOT NULL
+                        AND json_extract(event,'$.kind')='direct_snapshot'
+                     UNION
+                     SELECT DISTINCT current_attempt FROM tasks
+                      WHERE requirement=?1 AND current_attempt IS NOT NULL
+                        AND coalesce(json_extract(definition,'$.workspace'),'worktree')='direct'
+                     UNION
+                     SELECT DISTINCT c.attempt FROM task_runs c
+                      JOIN tasks t ON t.id = c.task
+                      WHERE t.requirement=?1
+                        AND coalesce(json_extract(t.definition,'$.workspace'),'worktree')='direct'",
+                )?;
+                let attempts = stmt
+                    .query_map([&s], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((trees, attempts))
+            })?;
             for t in trees {
                 let dir = field(&t, "dir")?;
                 remove_worktree_dir(st, Path::new(&root), Path::new(dir))?;
             }
             let _ = git(Path::new(&root), &["worktree", "prune"]);
+            for attempt in &direct_attempts {
+                if attempt.is_empty() || attempt.contains("..") || attempt.starts_with('-') {
+                    continue;
+                }
+                for phase in ["before", "after"] {
+                    let ref_name = worker::direct_snapshot_ref(attempt, phase);
+                    let _ = git(Path::new(&root), &["update-ref", "-d", &ref_name]);
+                }
+            }
             let threads = st.write(&root, |db| {
                 let mut threads = {
                     let mut stmt = db.prepare(

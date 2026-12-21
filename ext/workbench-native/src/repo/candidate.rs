@@ -862,15 +862,17 @@ pub(super) fn with_candidate_resolver<T>(
     })
 }
 
-fn task_inputs(db: &Connection, s: &str) -> Result<Vec<(String, String)>> {
-    // Downstream artifacts already contain their dependencies, possibly with rewritten IDs.
+pub(super) fn task_inputs(db: &Connection, s: &str) -> Result<Vec<(String, String)>> {
+    // Downstream worktree artifacts already contain their dependencies, possibly with rewritten IDs.
+    // Ignore tasks without commit artifacts so readonly/direct tasks never mask worktree commits.
     rows(
         db,
         "SELECT artifact, definition AS 'definition:json' FROM tasks
-         WHERE requirement=?1 AND enabled=1 AND plan_key NOT IN (
-             SELECT d.value FROM tasks t, json_each(t.definition,'$.dependsOn') d
-             WHERE t.requirement=?1 AND t.enabled=1
-         ) ORDER BY ordinal,rowid",
+         WHERE requirement=?1 AND enabled=1 AND artifact IS NOT NULL AND artifact != ''
+           AND plan_key NOT IN (
+               SELECT d.value FROM tasks t, json_each(t.definition,'$.dependsOn') d
+               WHERE t.requirement=?1 AND t.enabled=1 AND t.artifact IS NOT NULL AND t.artifact != ''
+           ) ORDER BY ordinal,rowid",
         [s],
     )?
     .into_iter()
@@ -997,10 +999,10 @@ pub(super) fn candidate(
         } else {
             task_inputs(db, s)?
         };
-        ensure!(!shas.is_empty(), "没有可合成的提交");
         if let Some(sha) = &retained {
             shas.insert(0, ("先前简化候选".into(), sha.clone()));
         }
+        ensure!(!shas.is_empty(), "没有可合成的提交");
         let dir = if matches!(action, CandidateAction::Resolve) {
             let dir = PathBuf::from(field(&r, "dir")?);
             ensure!(r["candidate"].is_null() && is_managed_worktree_dir(st, Path::new(root), &dir), "冲突工作区已改变");

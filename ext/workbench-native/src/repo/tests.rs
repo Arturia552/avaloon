@@ -2399,3 +2399,328 @@ fn submit_findings_reply_failure_and_stop_preserve_auto_review_until_accepted() 
     })?;
     Ok(())
 }
+
+#[test]
+fn diff_and_delete_handle_readonly_and_direct_snapshots() -> Result<()> {
+    use std::sync::{Condvar, Mutex, mpsc};
+
+    let (_tmp, repo, root, base, _candidate_sha, mut st) = init_candidate_test_repo()?;
+    fs::write(repo.join("tracked.txt"), "line1\n")?;
+    fs::write(repo.join("dirty.txt"), "base-dirty\n")?;
+    git(&repo, &["add", "tracked.txt", "dirty.txt"])?;
+    git(&repo, &["commit", "-m", "seed diff files"])?;
+    let head = git(&repo, &["rev-parse", "HEAD"])?;
+    assert_ne!(head, base);
+
+    // Pre-existing dirty and untracked files in main working tree.
+    fs::write(repo.join("dirty.txt"), "pre-existing-dirty\n")?;
+    fs::write(repo.join("pre_untracked.txt"), "untouched\n")?;
+
+    let release_direct = Arc::new((Mutex::new(false), Condvar::new()));
+    let (live_tx, live_rx) = mpsc::channel();
+    {
+        let release_direct = Arc::clone(&release_direct);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock = Some(Box::new(move |_, invocation, cancel| {
+            let spec: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+            match field(&spec, "key")? {
+                "ro" => Ok("只读检查完成".into()),
+                "direct_live" => {
+                    fs::write(invocation.dir.join("tracked.txt"), "line1\nline2\n")?;
+                    fs::write(invocation.dir.join("live.txt"), "live-content\n")?;
+                    live_tx.send(())?;
+                    let (lock, cv) = &*release_direct;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        if cancel.is_cancelled() {
+                            bail!("cancelled");
+                        }
+                        let (next, _) = cv
+                            .wait_timeout(done, std::time::Duration::from_millis(10))
+                            .unwrap();
+                        done = next;
+                    }
+                    Ok("直改完成".into())
+                }
+                other => bail!("unexpected key {other}"),
+            }
+        }));
+    }
+
+    refresh_meta(&st, &root)?;
+    let ro_spec = json!({
+        "key": "ro",
+        "title": "只读任务",
+        "delivery": "只读调研",
+        "dependsOn": [],
+        "paths": [],
+        "reusePaths": [],
+        "reuseAttempt": null,
+        "handoff": "",
+        "workspace": "readonly"
+    });
+    let direct_spec = json!({
+        "key": "direct_live",
+        "title": "直改任务",
+        "delivery": "原地修改",
+        "dependsOn": [],
+        "paths": ["tracked.txt", "live.txt"],
+        "reusePaths": [],
+        "reuseAttempt": null,
+        "handoff": "",
+        "workspace": "direct"
+    });
+    let other_snap = project::snapshot_working_tree(&repo)?;
+    git(
+        &repo,
+        &["update-ref", "refs/avalonz/direct/other-att-before", &other_snap],
+    )?;
+    git(
+        &repo,
+        &["update-ref", "refs/avalonz/direct/other-att-after", &other_snap],
+    )?;
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,skip_module_verification,skip_full_verification)
+             VALUES('s_diff',?,'测试 diff','main',?,'running',1,1)",
+            params![root, head],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('s_diff','user','执行')",
+            [],
+        )?;
+        let src = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+             VALUES('t_ro','s_diff',?,'ro',?,0,'waiting'),
+                   ('t_direct','s_diff',?,'direct_live',?,1,'waiting')",
+            params![src, ro_spec.to_string(), src, direct_spec.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state)
+             VALUES('s_other',?,'其他会话','main',?,'completed')",
+            params![root, head],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,current_attempt)
+             VALUES('t_other','s_other','other',?,0,'artifact_ready','other-att')",
+            [direct_spec.to_string()],
+        )?;
+        log(
+            db,
+            "s_other",
+            Some("t_other"),
+            Some("other-att"),
+            &json!({"kind":"direct_snapshot","beforeTree":other_snap,"afterTree":other_snap}),
+        )?;
+        Ok(())
+    })?;
+
+    schedule(&st, &root, "s_diff")?;
+    live_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .context("direct worker did not start")?;
+
+    // Readonly task always returns empty diff.
+    let ro_diff = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_diff", "action": "diff", "task": "t_ro"}),
+    )?;
+    assert_eq!(ro_diff["diff"], "");
+    assert_eq!(ro_diff["files"], json!([]));
+    assert_eq!(ro_diff["totalAdded"], 0);
+    assert_eq!(ro_diff["totalRemoved"], 0);
+
+    // Running direct task returns live diff (beforeTree..workingTree) excluding pre-existing dirty files.
+    let live_diff = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_diff", "action": "diff", "task": "t_direct"}),
+    )?;
+    let live_patch = field(&live_diff, "diff")?;
+    assert!(live_patch.contains("tracked.txt"));
+    assert!(live_patch.contains("+line2"));
+    assert!(live_patch.contains("live.txt"));
+    assert!(live_patch.contains("+live-content"));
+    assert!(!live_patch.contains("dirty.txt"));
+    assert!(!live_patch.contains("pre_untracked.txt"));
+
+    let live_index = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_diff", "action": "diff", "task": "t_direct", "indexOnly": true}),
+    )?;
+    assert_eq!(live_index["diff"], "");
+    let live_paths: Vec<&str> = live_index["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(live_paths, vec!["live.txt", "tracked.txt"]);
+
+    let single_file = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_diff", "action": "diff", "task": "t_direct", "file": "live.txt"}),
+    )?;
+    assert_eq!(single_file["file"], "live.txt");
+    assert!(field(&single_file, "diff")?.contains("+live-content"));
+    assert!(!field(&single_file, "diff")?.contains("tracked.txt"));
+
+    // Finish direct task, then mutate another file in working tree; completed diff stays frozen at beforeTree..afterTree.
+    {
+        let (lock, cv) = &*release_direct;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    st.drain("s_diff");
+    let attempt = st.read(|db| -> Result<String> {
+        assert_eq!(session(db, "s_diff")?["state"], "completed");
+        Ok(field(
+            &one(
+                db,
+                "SELECT current_attempt FROM tasks WHERE id='t_direct'",
+                [],
+            )?,
+            "current_attempt",
+        )?
+        .to_owned())
+    })?;
+
+    fs::write(repo.join("after_unrelated.txt"), "later\n")?;
+    let done_diff = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_diff", "action": "diff", "task": "t_direct"}),
+    )?;
+    let done_patch = field(&done_diff, "diff")?;
+    assert!(done_patch.contains("tracked.txt"));
+    assert!(done_patch.contains("live.txt"));
+    assert!(!done_patch.contains("after_unrelated.txt"));
+    assert!(!done_patch.contains("dirty.txt"));
+
+    let before_ref = format!("refs/avalonz/direct/{attempt}-before");
+    let after_ref = format!("refs/avalonz/direct/{attempt}-after");
+    assert!(git(&repo, &["rev-parse", "--verify", &before_ref]).is_ok());
+    assert!(git(&repo, &["rev-parse", "--verify", &after_ref]).is_ok());
+
+    // Deleting s_diff cleans up its direct snapshot refs without touching s_other's refs.
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_diff", "action": "delete"}),
+    )?;
+    assert!(git(&repo, &["rev-parse", "--verify", &before_ref]).is_err());
+    assert!(git(&repo, &["rev-parse", "--verify", &after_ref]).is_err());
+    assert!(git(&repo, &["rev-parse", "--verify", "refs/avalonz/direct/other-att-before"]).is_ok());
+    assert!(git(&repo, &["rev-parse", "--verify", "refs/avalonz/direct/other-att-after"]).is_ok());
+    Ok(())
+}
+
+#[test]
+fn candidate_task_inputs_ignores_non_worktree_dependents_and_keeps_retained_checkpoint() -> Result<()>
+{
+    let (_tmp, repo, root, base, candidate_sha, mut st) = init_candidate_test_repo()?;
+    Arc::get_mut(&mut st)
+        .expect("fresh state is unique")
+        .agent
+        .mock = Some(Box::new(|_, _, _| Ok("只读补充复核完成".into())));
+
+    // 1. Direct/readonly dependents never mask upstream worktree commits in task_inputs.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state) VALUES('s_inputs',?,'','main',?,'running')",
+            params![root, base],
+        )?;
+        let insert_task = |id: &str, key: &str, title: &str, ws: &str, deps: Value, ordinal: i64, artifact: Option<&str>| -> Result<()> {
+            let def = json!({
+                "key": key,
+                "title": title,
+                "delivery": title,
+                "dependsOn": deps,
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "handoff": "",
+                "workspace": ws
+            });
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,artifact)
+                 VALUES(?1,'s_inputs',?2,?3,?4,'artifact_ready',?5)",
+                params![id, key, def.to_string(), ordinal, artifact],
+            )?;
+            Ok(())
+        };
+        // w1 -> ro_mid -> w2 (w2 does NOT directly depend on w1, so both w1 and w2 are inputs)
+        // w3 -> w4 -> direct_leaf (w4 contains w3; direct_leaf does NOT mask w4)
+        insert_task("t1", "w1", "隔离1", "worktree", json!([]), 0, Some("sha-w1"))?;
+        insert_task("t2", "ro_mid", "中间只读", "readonly", json!(["w1"]), 1, None)?;
+        insert_task("t3", "w2", "隔离2", "worktree", json!(["ro_mid"]), 2, Some("sha-w2"))?;
+        insert_task("t4", "w3", "隔离3", "worktree", json!([]), 3, Some("sha-w3"))?;
+        insert_task("t5", "w4", "隔离4", "worktree", json!(["w3"]), 4, Some("sha-w4"))?;
+        insert_task("t6", "direct_leaf", "下游直改", "direct", json!(["w4"]), 5, None)?;
+
+        let inputs = task_inputs(db, "s_inputs")?;
+        assert_eq!(
+            inputs,
+            vec![
+                ("隔离1".to_owned(), "sha-w1".to_owned()),
+                ("隔离2".to_owned(), "sha-w2".to_owned()),
+                ("隔离4".to_owned(), "sha-w4".to_owned()),
+            ]
+        );
+        Ok(())
+    })?;
+
+    // 2. Session with only readonly tasks plus a retained simplification checkpoint still synthesizes candidate.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,skip_module_verification,skip_full_verification)
+             VALUES('s_retained',?,'','main',?,'running',1,1,1)",
+            params![root, base],
+        )?;
+        delivery::save_simplification_checkpoint(db, "s_retained", 1, &candidate_sha)?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('s_retained','user','复核')",
+            [],
+        )?;
+        let src = db.last_insert_rowid();
+        let ro_def = json!({
+            "key": "audit_only",
+            "title": "只读复核",
+            "delivery": "复核简化候选",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "handoff": "",
+            "workspace": "readonly"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+             VALUES('t_ret_ro','s_retained',?,'audit_only',?,0,'waiting')",
+            params![src, ro_def.to_string()],
+        )?;
+        Ok(())
+    })?;
+
+    schedule(&st, &root, "s_retained")?;
+    st.drain("s_retained");
+    st.read(|db| {
+        let sess = session(db, "s_retained")?;
+        assert_eq!(sess["state"], "artifact_ready", "{}", sess["error"]);
+        let built = field(&sess, "candidate")?;
+        assert_eq!(
+            git(&repo, &["show", &format!("{built}:change.txt")])?,
+            "candidate"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}

@@ -52,15 +52,15 @@ fn corrections_retry_only_missing_ids_and_block_completion_until_reported() -> R
     db.execute("INSERT INTO messages(requirement,role,content,target_task_id,delivery_status,correction)
         VALUES('s','user','新增','t','queuedForNextRun','{\"retryCount\":0,\"missedAttempts\":[]}')", [])?;
     assert!(matches!(report("manual", 3)?, Some(AttemptEnd::Retry)));
-    finish("manual", AttemptEnd::Completed("checkpoint".into()))?;
+    finish("manual", AttemptEnd::Completed(Some("checkpoint".into())))?;
     assert_eq!(task()?["state"], "waiting");
     assert_eq!(task()?["artifact"], "checkpoint");
     assert_eq!(start("late")?.len(), 1);
-    finish("late", AttemptEnd::Completed("checkpoint".into()))?;
+    finish("late", AttemptEnd::Completed(Some("checkpoint".into())))?;
     assert_eq!(task()?["state"], "waiting");
     assert_eq!(start("resume")?[0]["correction"]["retryCount"], 0);
     assert!(report("resume", 3)?.is_none());
-    finish("resume", AttemptEnd::Completed("final".into()))?;
+    finish("resume", AttemptEnd::Completed(Some("final".into())))?;
     assert_eq!(task()?["state"], "artifact_ready");
     Ok(())
 }
@@ -120,7 +120,7 @@ fn rerun_rebuilds_dependents_in_order_and_keeps_the_simplified_candidate() -> Re
         let stopped = route_task_message(db, "s", db.last_insert_rowid(), "a", &decision)?;
         assert!(stopped.contains(&"old-c".to_owned()));
         assert!(stopped.contains(&"candidate".to_owned()));
-        finish_task_attempt(db, "s", "c", "old-c", false, Ok(AttemptEnd::Completed("obsolete".to_owned())))?;
+        finish_task_attempt(db, "s", "c", "old-c", false, Ok(AttemptEnd::Completed(Some("obsolete".to_owned()))))?;
         assert!(one(db, "SELECT artifact FROM worktrees WHERE id='old-c'", [])?["artifact"].is_null());
         for dep in rows(db, "SELECT * FROM tasks WHERE id IN ('b','c')", [])? {
             assert_eq!(dep["state"], "stopped");
@@ -1077,5 +1077,624 @@ fn throttled_session_wakes_when_active_session_is_cancelled_and_skips_deleted() 
         Ok(())
     })?;
     assert_eq!(st.active_worker_slots(), 0);
+    Ok(())
+}
+
+fn seed_workspace_session(
+    db: &Connection,
+    root: &str,
+    base: &str,
+    sid: &str,
+    tasks: &[(&str, TaskWorkspace, &[&str], &[&str])],
+) -> Result<()> {
+    db.execute("INSERT OR IGNORE INTO projects VALUES(?)", [root])?;
+    db.execute(
+        "INSERT INTO sessions(id,root,goal,branch,base,state,skip_module_verification,skip_full_verification)
+         VALUES(?1,?2,'多模式测试','main',?3,'running',1,1)",
+        params![sid, root, base],
+    )?;
+    db.execute(
+        "INSERT INTO messages(requirement,role,content) VALUES(?,'user','执行多模式任务')",
+        [sid],
+    )?;
+    let source = db.last_insert_rowid();
+    for (ordinal, (key, workspace, deps, paths)) in tasks.iter().enumerate() {
+        let spec = TaskSpec {
+            key: (*key).to_owned(),
+            title: format!("任务-{key}"),
+            delivery: format!("交付 {key}"),
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            paths: paths.iter().map(|s| (*s).to_owned()).collect(),
+            reuse_paths: Vec::new(),
+            reuse_attempt: None,
+            handoff: String::new(),
+            skills: Vec::new(),
+            workspace: *workspace,
+        };
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+             VALUES(?1,?2,?3,?4,?5,?6,'waiting')",
+            params![
+                format!("{sid}-{key}"),
+                sid,
+                source,
+                key,
+                serde_json::to_string(&spec)?,
+                ordinal as i64
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_paths_conflict_normalizes_prefixes_and_empty_scopes() {
+    let paths = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert!(direct_paths_conflict(&paths(&[]), &paths(&["src/a.rs"])));
+    assert!(direct_paths_conflict(&paths(&["src/a.rs"]), &paths(&[])));
+    assert!(direct_paths_conflict(&paths(&[]), &paths(&[])));
+    assert!(direct_paths_conflict(&paths(&["."]), &paths(&["src/a.rs"])));
+    assert!(direct_paths_conflict(&paths(&["./"]), &paths(&["src/a.rs"])));
+    assert!(direct_paths_conflict(
+        &paths(&["./src\\a.rs"]),
+        &paths(&["src/a.rs"])
+    ));
+    assert!(direct_paths_conflict(
+        &paths(&["src/sub/"]),
+        &paths(&["src/sub/file.rs"])
+    ));
+    assert!(direct_paths_conflict(
+        &paths(&["src/sub/file.rs"]),
+        &paths(&["./src\\sub"])
+    ));
+    assert!(!direct_paths_conflict(
+        &paths(&["src/foo"]),
+        &paths(&["src/foobar"])
+    ));
+    assert!(!direct_paths_conflict(
+        &paths(&["dir_a/a.rs"]),
+        &paths(&["dir_b/b.rs"])
+    ));
+}
+
+#[test]
+fn pure_readonly_session_runs_in_root_without_worktree_resumes_in_place_and_completes() -> Result<()>
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    fs::write(repo.join("notes.txt"), "initial\n")?;
+    let root = git(&repo, &["rev-parse", "--show-toplevel"])?;
+    let mut st = State::open(&tmp.path().join("db"))?;
+
+    let gate = Arc::new(MockGate::new());
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_parallel = Arc::new(AtomicUsize::new(0));
+    let prompts_seen = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    {
+        let root_path = PathBuf::from(&root);
+        let gate = Arc::clone(&gate);
+        let active = Arc::clone(&active);
+        let max_parallel = Arc::clone(&max_parallel);
+        let prompts_seen = Arc::clone(&prompts_seen);
+        Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, cancel| {
+            ensure!(
+                invocation.dir == root_path.as_path(),
+                "readonly task must run in repo root, got {}",
+                invocation.dir.display()
+            );
+            let spec: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+            let key = field(&spec, "key")?.to_owned();
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_parallel.fetch_max(current, Ordering::SeqCst);
+            let _counter = ActiveCounterGuard(Arc::clone(&active));
+            prompts_seen
+                .lock()
+                .unwrap()
+                .insert(key.clone(), invocation.prompt.to_owned());
+            started_tx.send(key.clone())?;
+            if matches!(key.as_str(), "ro_a" | "ro_b") {
+                gate.wait(&key, cancel)?;
+            }
+            Ok(format!("只读结论:{key}"))
+        }));
+    }
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(
+            db,
+            &root,
+            "",
+            "s_ro",
+            &[
+                ("ro_a", TaskWorkspace::Readonly, &[], &[]),
+                ("ro_b", TaskWorkspace::Readonly, &[], &[]),
+                ("ro_c", TaskWorkspace::Readonly, &["ro_a"], &[]),
+            ],
+        )
+    })?;
+
+    schedule(&st, &root, "s_ro")?;
+    let timeout = std::time::Duration::from_secs(10);
+    let mut initial = HashSet::new();
+    initial.insert(started_rx.recv_timeout(timeout)?);
+    initial.insert(started_rx.recv_timeout(timeout)?);
+    assert_eq!(initial, HashSet::from(["ro_a".into(), "ro_b".into()]));
+    assert_eq!(max_parallel.load(Ordering::SeqCst), 2);
+
+    gate.release("ro_a");
+    gate.release("ro_b");
+    assert_eq!(started_rx.recv_timeout(timeout)?, "ro_c");
+    st.drain("s_ro");
+
+    let ro_c_prompt = prompts_seen.lock().unwrap().get("ro_c").cloned().unwrap();
+    assert!(ro_c_prompt.contains("上游任务摘要"));
+    assert!(ro_c_prompt.contains("[ro_a | readonly]"));
+    assert!(ro_c_prompt.contains("只读结论:ro_a"));
+
+    let ro_a_attempt = st.read(|db| -> Result<String> {
+        let sess = session(db, "s_ro")?;
+        assert_eq!(sess["state"], "completed", "{}", sess["error"]);
+        assert!(sess["candidate"].is_null());
+        assert!(sess["error"].is_null());
+        assert!(rows(db, "SELECT id FROM worktrees WHERE requirement='s_ro'", [])?.is_empty());
+        let tasks = rows(
+            db,
+            "SELECT id,plan_key,state,artifact,dir,current_attempt FROM tasks WHERE requirement='s_ro' ORDER BY ordinal",
+            [],
+        )?;
+        assert_eq!(tasks.len(), 3);
+        for t in &tasks {
+            assert_eq!(t["state"], "artifact_ready");
+            assert!(t["artifact"].is_null());
+            assert_eq!(t["dir"], root);
+        }
+        let summary: String = db.query_row(
+            "SELECT json_extract(event,'$.text') FROM timeline
+             WHERE requirement='s_ro' AND task='s_ro-ro_a' AND json_extract(event,'$.kind')='summary'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(summary, "只读结论:ro_a");
+        Ok(field(&tasks[0], "current_attempt")?.to_owned())
+    })?;
+    assert!(git(&repo, &["rev-parse", "--verify", "HEAD"]).is_err());
+
+    // Verify readonly task supports in-place session resume in repo root without worktree.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider)
+             VALUES(?1,'s_ro-ro_a','th-ro-1','','[]','codex')",
+            [&ro_a_attempt],
+        )?;
+        db.execute(
+            "UPDATE tasks SET state='waiting',stage='等待依赖' WHERE id='s_ro-ro_a'",
+            [],
+        )?;
+        db.execute("UPDATE sessions SET state='running' WHERE id='s_ro'", [])?;
+        Ok(())
+    })?;
+    gate.release("ro_a");
+    schedule(&st, &root, "s_ro")?;
+    st.drain("s_ro");
+
+    let resumed_prompt = prompts_seen.lock().unwrap().get("ro_a").cloned().unwrap();
+    assert!(resumed_prompt.contains("继续在当前仓库目录以只读方式完成本轮任务"));
+    st.read(|db| {
+        let sess = session(db, "s_ro")?;
+        assert_eq!(sess["state"], "completed", "{}", sess["error"]);
+        assert!(rows(db, "SELECT id FROM worktrees WHERE requirement='s_ro'", [])?.is_empty());
+        let new_attempt: String = db.query_row(
+            "SELECT current_attempt FROM tasks WHERE id='s_ro-ro_a'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_ne!(new_attempt, ro_a_attempt);
+        let thread: String = db.query_row(
+            "SELECT thread FROM task_runs WHERE attempt=?",
+            [&new_attempt],
+            |r| r.get(0),
+        )?;
+        assert_eq!(thread, "th-ro-1");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn dirty_workspace_direct_task_snapshots_without_committing_and_preserves_index() -> Result<()> {
+    let (_tmp, repo, root, base, mut st) = init_worker_test_repo()?;
+    fs::write(repo.join("staged.txt"), "base-staged\n")?;
+    fs::write(repo.join("dirty.txt"), "base-dirty\n")?;
+    fs::write(repo.join("target.txt"), "base-target\n")?;
+    git(&repo, &["add", "."])?;
+    git(&repo, &["commit", "-m", "seed files"])?;
+    let head_before = git(&repo, &["rev-parse", "HEAD"])?;
+    assert_ne!(head_before, base);
+
+    // Pre-existing dirty state in main working tree and real index.
+    fs::write(repo.join("staged.txt"), "staged-v1\n")?;
+    git(&repo, &["add", "staged.txt"])?;
+    fs::write(repo.join("staged.txt"), "worktree-v2\n")?;
+    fs::write(repo.join("dirty.txt"), "local-dirty\n")?;
+    fs::write(repo.join("pre_untracked.txt"), "keep-untracked\n")?;
+    let real_index_before = git(&repo, &["write-tree"])?;
+
+    let root_path = PathBuf::from(&root);
+    Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
+        ensure!(
+            invocation.dir == root_path.as_path(),
+            "direct task must run in repo root"
+        );
+        fs::write(invocation.dir.join("target.txt"), "edited-by-direct\n")?;
+        fs::write(invocation.dir.join("added.txt"), "created-by-direct\n")?;
+        Ok("已在主工作区原地更新 target.txt 并新增 added.txt".into())
+    }));
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(
+            db,
+            &root,
+            &head_before,
+            "s_direct",
+            &[("d1", TaskWorkspace::Direct, &[], &["target.txt"])],
+        )
+    })?;
+
+    schedule(&st, &root, "s_direct")?;
+    st.drain("s_direct");
+
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, head_before);
+    assert_eq!(git(&repo, &["write-tree"])?, real_index_before);
+    assert_eq!(git(&repo, &["show", ":staged.txt"])?, "staged-v1");
+    assert_eq!(fs::read_to_string(repo.join("staged.txt"))?, "worktree-v2\n");
+    assert_eq!(fs::read_to_string(repo.join("dirty.txt"))?, "local-dirty\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("pre_untracked.txt"))?,
+        "keep-untracked\n"
+    );
+
+    st.read(|db| {
+        let sess = session(db, "s_direct")?;
+        assert_eq!(sess["state"], "completed", "{}", sess["error"]);
+        assert!(sess["candidate"].is_null());
+        assert!(sess["error"].is_null());
+        assert!(rows(db, "SELECT id FROM worktrees WHERE requirement='s_direct'", [])?.is_empty());
+
+        let task = one(db, "SELECT * FROM tasks WHERE id='s_direct-d1'", [])?;
+        assert_eq!(task["state"], "artifact_ready");
+        assert!(task["artifact"].is_null());
+        assert_eq!(task["dir"], root);
+        let attempt = field(&task, "current_attempt")?;
+
+        let snap: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_direct' AND task='s_direct-d1' AND attempt=?
+               AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        let before_tree = field(&snap, "beforeTree")?;
+        let after_tree = field(&snap, "afterTree")?;
+        assert_ne!(before_tree, after_tree);
+        assert_eq!(
+            git(&repo, &["rev-parse", &direct_snapshot_ref(attempt, "before")])?,
+            before_tree
+        );
+        assert_eq!(
+            git(&repo, &["rev-parse", &direct_snapshot_ref(attempt, "after")])?,
+            after_tree
+        );
+
+        let files_ev: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_direct' AND task='s_direct-d1' AND attempt=?
+               AND json_extract(event,'$.kind')='files'
+             ORDER BY id DESC LIMIT 1",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            files_ev["files"],
+            json!([
+                {"path": "added.txt", "kind": "add"},
+                {"path": "target.txt", "kind": "update"},
+            ])
+        );
+        let summary: String = db.query_row(
+            "SELECT json_extract(event,'$.text') FROM timeline
+             WHERE requirement='s_direct' AND task='s_direct-d1' AND attempt=?
+               AND json_extract(event,'$.kind')='summary'
+             ORDER BY id DESC LIMIT 1",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        assert!(summary.contains("原地更新 target.txt"));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn direct_concurrency_runs_disjoint_paths_in_parallel_and_serializes_overlapping_across_sessions()
+-> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, repo, root, base, mut st) = init_worker_test_repo()?;
+    let gate = Arc::new(MockGate::new());
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_observed = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    {
+        let gate = Arc::clone(&gate);
+        let active = Arc::clone(&active);
+        let max_observed = Arc::clone(&max_observed);
+        Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, cancel| {
+            let spec: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+            let key = field(&spec, "key")?.to_owned();
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_observed.fetch_max(current, Ordering::SeqCst);
+            let _counter = ActiveCounterGuard(Arc::clone(&active));
+            started_tx.send(key.clone())?;
+            gate.wait(&key, cancel)?;
+            match key.as_str() {
+                "da" => {
+                    fs::create_dir_all(invocation.dir.join("dir_a"))?;
+                    fs::write(invocation.dir.join("dir_a/a.txt"), "from-da\n")?;
+                }
+                "db" => {
+                    fs::create_dir_all(invocation.dir.join("dir_b"))?;
+                    fs::write(invocation.dir.join("dir_b/b.txt"), "from-db\n")?;
+                }
+                "dh" => {
+                    fs::create_dir_all(invocation.dir.join("shared"))?;
+                    fs::write(invocation.dir.join("shared/root.txt"), "from-dh\n")?;
+                }
+                "dw_child" => {
+                    fs::create_dir_all(invocation.dir.join("shared/sub"))?;
+                    fs::write(invocation.dir.join("shared/sub/file.txt"), "from-child\n")?;
+                }
+                "dw_empty" => {
+                    fs::write(invocation.dir.join("whole.txt"), "from-empty\n")?;
+                }
+                other => bail!("unexpected key {other}"),
+            }
+            Ok(format!("完成 {key}"))
+        }));
+    }
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s_par",
+            &[
+                ("da", TaskWorkspace::Direct, &[], &["dir_a/"]),
+                ("db", TaskWorkspace::Direct, &[], &["dir_b/"]),
+            ],
+        )?;
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s_hold",
+            &[("dh", TaskWorkspace::Direct, &[], &["shared/"])],
+        )?;
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s_wait",
+            &[
+                (
+                    "dw_child",
+                    TaskWorkspace::Direct,
+                    &[],
+                    &["shared/sub/file.txt"],
+                ),
+                ("dw_empty", TaskWorkspace::Direct, &[], &[]),
+            ],
+        )?;
+        Ok(())
+    })?;
+
+    let timeout = std::time::Duration::from_secs(10);
+
+    // Part A: disjoint direct paths run in parallel and filter files attribution by spec.paths.
+    schedule(&st, &root, "s_par")?;
+    let mut par_started = HashSet::new();
+    par_started.insert(started_rx.recv_timeout(timeout)?);
+    par_started.insert(started_rx.recv_timeout(timeout)?);
+    assert_eq!(par_started, HashSet::from(["da".into(), "db".into()]));
+    assert_eq!(max_observed.load(Ordering::SeqCst), 2);
+    gate.release("da");
+    gate.release("db");
+    st.drain("s_par");
+
+    st.read(|db| {
+        assert_eq!(session(db, "s_par")?["state"], "completed");
+        let da_files: Value = db.query_row(
+            "SELECT event->'$.files' FROM timeline
+             WHERE requirement='s_par' AND task='s_par-da' AND json_extract(event,'$.kind')='files'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let db_files: Value = db.query_row(
+            "SELECT event->'$.files' FROM timeline
+             WHERE requirement='s_par' AND task='s_par-db' AND json_extract(event,'$.kind')='files'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(da_files, json!([{"path": "dir_a/a.txt", "kind": "add"}]));
+        assert_eq!(db_files, json!([{"path": "dir_b/b.txt", "kind": "add"}]));
+        Ok(())
+    })?;
+
+    // Part B: overlapping / empty paths across two sessions serialize with stage '等待主工作区释放'.
+    max_observed.store(0, Ordering::SeqCst);
+    schedule(&st, &root, "s_hold")?;
+    assert_eq!(started_rx.recv_timeout(timeout)?, "dh");
+
+    schedule(&st, &root, "s_wait")?;
+    assert!(started_rx.try_recv().is_err());
+    st.read(|db| {
+        assert_eq!(session(db, "s_wait")?["state"], "running");
+        for tid in ["s_wait-dw_child", "s_wait-dw_empty"] {
+            let t = one(db, "SELECT state,stage FROM tasks WHERE id=?", [tid])?;
+            assert_eq!(t["state"], "waiting", "{tid}");
+            assert_eq!(t["stage"], "等待主工作区释放", "{tid}");
+        }
+        Ok(())
+    })?;
+
+    gate.release("dh");
+    st.drain("s_hold");
+
+    let first_waiter = started_rx.recv_timeout(timeout)?;
+    assert_eq!(first_waiter, "dw_child");
+    assert!(started_rx.try_recv().is_err());
+    st.read(|db| {
+        let second = one(
+            db,
+            "SELECT state,stage FROM tasks WHERE id='s_wait-dw_empty'",
+            [],
+        )?;
+        assert_eq!(second["state"], "waiting");
+        assert_eq!(second["stage"], "等待主工作区释放");
+        Ok(())
+    })?;
+
+    gate.release("dw_child");
+    assert_eq!(started_rx.recv_timeout(timeout)?, "dw_empty");
+    gate.release("dw_empty");
+    st.drain("s_wait");
+
+    assert_eq!(max_observed.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        assert_eq!(session(db, "s_hold")?["state"], "completed");
+        assert_eq!(session(db, "s_wait")?["state"], "completed");
+        Ok(())
+    })?;
+    assert!(repo.join("shared/root.txt").is_file());
+    assert!(repo.join("shared/sub/file.txt").is_file());
+    assert!(repo.join("whole.txt").is_file());
+    Ok(())
+}
+
+#[test]
+fn mixed_three_mode_session_passes_upstream_summaries_and_synthesizes_only_worktree_commits()
+-> Result<()> {
+    let (_tmp, repo, root, base, mut st) = init_worker_test_repo()?;
+    let root_path = PathBuf::from(&root);
+    let prompts_seen = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    {
+        let root_path = root_path.clone();
+        let prompts_seen = Arc::clone(&prompts_seen);
+        Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
+            let spec: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+            let key = field(&spec, "key")?.to_owned();
+            prompts_seen
+                .lock()
+                .unwrap()
+                .insert(key.clone(), invocation.prompt.to_owned());
+            match key.as_str() {
+                "audit" => {
+                    ensure!(invocation.dir == root_path.as_path());
+                    Ok("调研结论：需要在 feature.txt 中增加校验".into())
+                }
+                "work" => {
+                    ensure!(invocation.dir != root_path.as_path());
+                    fs::write(invocation.dir.join("feature.txt"), "validated\n")?;
+                    Ok("已实现 feature.txt\n---COMMIT---\n新增特性校验文件".into())
+                }
+                "patch" => {
+                    ensure!(invocation.dir == root_path.as_path());
+                    fs::write(invocation.dir.join("local_note.txt"), "direct-only\n")?;
+                    Ok("已在主工作区补充 local_note.txt".into())
+                }
+                "verify_ro" => {
+                    ensure!(invocation.dir == root_path.as_path());
+                    Ok("最终复核通过".into())
+                }
+                other => bail!("unexpected key {other}"),
+            }
+        }));
+    }
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s_mix",
+            &[
+                ("audit", TaskWorkspace::Readonly, &[], &[]),
+                ("work", TaskWorkspace::Worktree, &["audit"], &["feature.txt"]),
+                ("patch", TaskWorkspace::Direct, &["work"], &["local_note.txt"]),
+                (
+                    "verify_ro",
+                    TaskWorkspace::Readonly,
+                    &["work", "patch"],
+                    &[],
+                ),
+            ],
+        )
+    })?;
+
+    schedule(&st, &root, "s_mix")?;
+    st.drain("s_mix");
+
+    let prompts = prompts_seen.lock().unwrap();
+    assert!(prompts["work"].contains("[audit | readonly]"));
+    assert!(prompts["work"].contains("调研结论：需要在 feature.txt 中增加校验"));
+    assert!(prompts["patch"].contains("[work | worktree]"));
+    assert!(prompts["patch"].contains("已实现 feature.txt"));
+    assert!(prompts["verify_ro"].contains("[work | worktree]"));
+    assert!(prompts["verify_ro"].contains("[patch | direct]"));
+    assert!(prompts["verify_ro"].contains("已在主工作区补充 local_note.txt"));
+
+    st.read(|db| {
+        let sess = session(db, "s_mix")?;
+        assert_eq!(sess["state"], "artifact_ready", "{}", sess["error"]);
+        let cand = field(&sess, "candidate")?;
+        assert!(!cand.is_empty());
+        assert_eq!(
+            git(&repo, &["show", &format!("{cand}:feature.txt")])?,
+            "validated"
+        );
+        assert!(git(&repo, &["cat-file", "-e", &format!("{cand}:local_note.txt")]).is_err());
+
+        for (key, expect_artifact) in [
+            ("audit", false),
+            ("work", true),
+            ("patch", false),
+            ("verify_ro", false),
+        ] {
+            let t = one(
+                db,
+                "SELECT state,artifact FROM tasks WHERE id=?",
+                [format!("s_mix-{key}")],
+            )?;
+            assert_eq!(t["state"], "artifact_ready", "{key}");
+            assert_eq!(t["artifact"].is_string(), expect_artifact, "{key}");
+        }
+        Ok(())
+    })?;
+    assert_eq!(
+        fs::read_to_string(repo.join("local_note.txt"))?,
+        "direct-only\n"
+    );
     Ok(())
 }

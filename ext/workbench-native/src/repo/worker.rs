@@ -265,7 +265,7 @@ fn received_task_inputs(
 }
 
 enum AttemptEnd {
-    Completed(String),
+    Completed(Option<String>),
     Retry,
     Pause(String),
 }
@@ -464,8 +464,7 @@ fn finish_task_attempt(
             notice = Some(reason.clone());
             ("resume_failed", "修正待确认", None, Some(reason))
         }
-        Ok(AttemptEnd::Completed(output)) => {
-            let sha = Some(output);
+        Ok(AttemptEnd::Completed(sha)) => {
             let pending = db.prepare("SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
                 AND (delivery_status='queuedForNextRun' OR (correction IS NOT NULL AND correction->'$.result' IS NULL))")?
                 .exists(params![s, task])?;
@@ -557,7 +556,8 @@ fn load_previous_run(db: &Connection, requirement: &str, attempt: &str) -> Resul
                    AND (e.event->>'$.status'='completed'
                         OR (c.provider='codex' AND e.event->>'$.status' IN ('failed','interrupted')))
                  ORDER BY e.id DESC LIMIT 1) last_turn,
-                t.enabled,t.current_attempt
+                t.enabled,t.current_attempt,t.dir task_dir,
+                coalesce(t.definition->>'$.workspace','worktree') prev_workspace
          FROM task_runs c
          JOIN tasks t ON t.id=c.task
          LEFT JOIN worktrees w ON w.id=c.attempt AND w.requirement=t.requirement AND w.task IS NOT NULL
@@ -888,10 +888,194 @@ where
     result
 }
 
-struct WorkerWorkspace {
-    commands: crate::validation::WorkerCommands,
-    before: String,
-    start_head: String,
+pub(super) const DIRECT_REF_PREFIX: &str = "refs/avalonz/direct/";
+
+pub(super) fn direct_snapshot_ref(attempt: &str, phase: &str) -> String {
+    format!("{DIRECT_REF_PREFIX}{attempt}-{phase}")
+}
+
+fn path_prefix_overlaps(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(super) fn direct_paths_conflict(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let mut norm_a = Vec::with_capacity(a.len());
+    for raw in a {
+        match project::normalize_repo_rel_path(raw) {
+            Some(norm) => norm_a.push(norm),
+            None => return true,
+        }
+    }
+    let mut norm_b = Vec::with_capacity(b.len());
+    for raw in b {
+        match project::normalize_repo_rel_path(raw) {
+            Some(norm) => norm_b.push(norm),
+            None => return true,
+        }
+    }
+    norm_a
+        .iter()
+        .any(|pa| norm_b.iter().any(|pb| path_prefix_overlaps(pa, pb)))
+}
+
+#[derive(Deserialize)]
+struct TaskScopePaths {
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+fn running_direct_paths(db: &Connection, root: &str) -> Result<Vec<Vec<String>>> {
+    let running = rows(
+        db,
+        "SELECT t.definition
+         FROM tasks t
+         JOIN sessions s ON s.id = t.requirement
+         WHERE s.root = ?1
+           AND t.enabled = 1
+           AND t.state = 'running'
+           AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'",
+        [root],
+    )?;
+    let mut scopes = Vec::with_capacity(running.len());
+    for row in running {
+        let scope: TaskScopePaths = serde_json::from_str(field(&row, "definition")?)?;
+        scopes.push(scope.paths);
+    }
+    Ok(scopes)
+}
+
+fn has_concurrent_direct_activity(
+    st: &State,
+    root: &str,
+    tid: &str,
+    attempt: &str,
+    start_snapshot_id: i64,
+) -> Result<bool> {
+    st.read(|db| {
+        Ok(db.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM tasks t
+                 JOIN sessions s ON s.id = t.requirement
+                 WHERE s.root = ?1
+                   AND t.enabled = 1
+                   AND t.state = 'running'
+                   AND t.id != ?2
+                   AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'
+             ) OR EXISTS(
+                 SELECT 1 FROM timeline e
+                 JOIN sessions s ON s.id = e.requirement
+                 WHERE s.root = ?1
+                   AND e.id > ?3
+                   AND e.attempt IS NOT ?4
+                   AND json_extract(e.event, '$.kind') = 'direct_snapshot'
+             )",
+            params![root, tid, start_snapshot_id, attempt],
+            |r| r.get(0),
+        )?)
+    })
+}
+
+fn load_upstream_summaries(
+    db: &Connection,
+    s: &str,
+    depends_on: &[String],
+) -> Result<Vec<Value>> {
+    if depends_on.is_empty() {
+        return Ok(Vec::new());
+    }
+    let upstream_rows = rows(
+        db,
+        "SELECT t.plan_key,
+                t.definition->>'$.title' AS title,
+                coalesce(t.definition->>'$.workspace', 'worktree') AS workspace,
+                (SELECT json_extract(e.event, '$.text')
+                 FROM timeline e
+                 WHERE e.requirement = t.requirement
+                   AND e.task = t.id
+                   AND json_extract(e.event, '$.kind') = 'summary'
+                 ORDER BY e.id DESC
+                 LIMIT 1) AS summary
+         FROM tasks t
+         WHERE t.requirement = ?1
+           AND t.enabled = 1
+           AND t.plan_key IN (SELECT value FROM json_each(?2))",
+        params![s, json!(depends_on)],
+    )?;
+    let by_key: HashMap<&str, &Value> = upstream_rows
+        .iter()
+        .filter_map(|row| Some((row["plan_key"].as_str()?, row)))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut summaries = Vec::new();
+    for key in depends_on {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
+        let Some(row) = by_key.get(key.as_str()) else {
+            continue;
+        };
+        let Some(summary) = row["summary"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        summaries.push(json!({
+            "key": key,
+            "title": row["title"].as_str().unwrap_or(""),
+            "workspace": row["workspace"].as_str().unwrap_or("worktree"),
+            "summary": summary,
+        }));
+    }
+    Ok(summaries)
+}
+
+fn wake_repo_direct_waiters(st: &Arc<State>, root: &str, exclude_session: Option<&str>) {
+    let Ok(sessions) = st.read(|db| {
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT s.id
+             FROM sessions s
+             JOIN tasks t ON t.requirement = s.id
+             WHERE s.root = ?1
+               AND s.state = 'running'
+               AND t.enabled = 1
+               AND t.state = 'waiting'
+               AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'
+             ORDER BY s.rowid",
+        )?;
+        let ids = stmt
+            .query_map([root], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }) else {
+        return;
+    };
+    for sid in sessions {
+        if exclude_session == Some(sid.as_str()) {
+            continue;
+        }
+        let _ = schedule(st, root, &sid);
+    }
+}
+
+enum WorkerWorkspace {
+    Readonly,
+    Direct {
+        before_tree: String,
+        start_snapshot_id: i64,
+        other_running_at_start: bool,
+    },
+    Worktree {
+        commands: crate::validation::WorkerCommands,
+        before: String,
+        start_head: String,
+    },
 }
 
 fn set_task_stage(
@@ -1099,6 +1283,7 @@ struct ScheduledTask {
 struct SchedulePlan {
     selected: Vec<ScheduledTask>,
     build: bool,
+    completed: bool,
     failed: bool,
     wake_others: bool,
 }
@@ -1110,6 +1295,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
     let SchedulePlan {
         selected,
         build,
+        completed,
         failed,
         wake_others,
     } = st.write(root, |db| {
@@ -1120,6 +1306,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
             return Ok(SchedulePlan {
                 selected: Vec::new(),
                 build: false,
+                completed: false,
                 failed: false,
                 wake_others: false,
             });
@@ -1131,9 +1318,11 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         let session_slots = MAX_CONCURRENCY.saturating_sub(running_count);
         let mut picked = Vec::new();
         let mut throttled_by_global = false;
+        let mut blocked_by_direct = false;
         let mut released_unused_slot = false;
         if session_slots > 0 {
             let priorities = task_priorities(&tasks);
+            let mut active_direct_paths = running_direct_paths(db, root)?;
             let mut ready = Vec::new();
             for (idx, task) in tasks
                 .iter()
@@ -1141,17 +1330,22 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 .filter(|(_, t)| t["state"] == "waiting")
             {
                 let def: TaskSpec = serde_json::from_str(field(task, "definition")?)?;
+                let mut all_deps_ready = true;
                 let mut inputs = Vec::new();
                 for k in &def.depends_on {
-                    if let Some(sha) = tasks
+                    if let Some(dep_task) = tasks
                         .iter()
                         .find(|t| t["plan_key"] == *k && t["state"] == "artifact_ready")
-                        .and_then(|t| t["artifact"].as_str())
                     {
-                        inputs.push(sha.to_owned());
+                        if let Some(sha) = dep_task["artifact"].as_str().filter(|s| !s.is_empty()) {
+                            inputs.push(sha.to_owned());
+                        }
+                    } else {
+                        all_deps_ready = false;
+                        break;
                     }
                 }
-                if inputs.len() == def.depends_on.len() {
+                if all_deps_ready {
                     ready.push((idx, task, def, inputs));
                 }
             }
@@ -1160,6 +1354,20 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
             for (_, task, def, mut inputs) in ready {
                 if picked.len() >= session_slots {
                     break;
+                }
+                if def.workspace == TaskWorkspace::Direct
+                    && active_direct_paths
+                        .iter()
+                        .any(|running| direct_paths_conflict(&def.paths, running))
+                {
+                    blocked_by_direct = true;
+                    if task["stage"] != "等待主工作区释放" {
+                        db.execute(
+                            "UPDATE tasks SET stage='等待主工作区释放' WHERE id=? AND state='waiting'",
+                            [field(task, "id")?],
+                        )?;
+                    }
+                    continue;
                 }
                 let Some(slot) = st.try_acquire_worker_slot_or_enqueue(root, s) else {
                     throttled_by_global = true;
@@ -1222,30 +1430,62 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         continue;
                     }
                     let inputs_json = serde_json::to_string(&inputs)?;
-                    let can_resume_in_place = run["base"] == base
-                        && run["inputs"] == inputs_json
-                        && (run["task"] == tid || (cli == process::Cli::Codex
-                            && run["enabled"] == 0 && run["current_attempt"] == previous))
-                        && run["worktree_task"] == run["task"]
-                        && run["already_resumed"] == 0
-                        && run["dir"].as_str().is_some_and(|d| {
-                            let path = Path::new(d);
-                            if cli == process::Cli::Codex {
-                                check_codex_worktree(st, Path::new(root), path, &run, &inputs).is_ok()
-                            } else {
-                                is_managed_worktree_dir(st, Path::new(root), path) && path.join(".git").is_file()
-                            }
-                        });
-                    if can_resume_in_place {
-                        if let Some(sha) = run["checkpoint"].as_str() {
-                            db.execute("UPDATE task_runs SET expected_head=? WHERE attempt=? AND expected_head IS NULL",
-                                params![sha, previous])?;
+                    let can_resume_in_place = match def.workspace {
+                        TaskWorkspace::Worktree => {
+                            run["base"] == base
+                                && run["inputs"] == inputs_json
+                                && (run["task"] == tid
+                                    || (cli == process::Cli::Codex
+                                        && run["enabled"] == 0
+                                        && run["current_attempt"] == previous))
+                                && run["worktree_task"] == run["task"]
+                                && run["already_resumed"] == 0
+                                && run["dir"].as_str().is_some_and(|d| {
+                                    let path = Path::new(d);
+                                    if cli == process::Cli::Codex {
+                                        check_codex_worktree(st, Path::new(root), path, &run, &inputs)
+                                            .is_ok()
+                                    } else {
+                                        is_managed_worktree_dir(st, Path::new(root), path)
+                                            && path.join(".git").is_file()
+                                    }
+                                })
                         }
-                        db.execute("UPDATE worktrees SET id=?,task=?,artifact=NULL WHERE id=?", params![attempt, tid, previous])?;
-                        db.execute("INSERT INTO task_runs(attempt,task,thread,untracked,inputs,expected_head,provider,model_override,effort_override,session_model)
-                            SELECT ?,?,thread,untracked,inputs,?,provider,model_override,effort_override,session_model FROM task_runs WHERE attempt=?",
-                            params![attempt, tid, run["checkpoint"].as_str(), previous])?;
-                        (PathBuf::from(field(&run, "dir")?), TaskSessionPlan::Resume(run))
+                        TaskWorkspace::Readonly | TaskWorkspace::Direct => {
+                            let expected_ws = match def.workspace {
+                                TaskWorkspace::Readonly => "readonly",
+                                TaskWorkspace::Direct => "direct",
+                                TaskWorkspace::Worktree => unreachable!(),
+                            };
+                            run["inputs"] == inputs_json
+                                && (run["task"] == tid
+                                    || (cli == process::Cli::Codex
+                                        && run["enabled"] == 0
+                                        && run["current_attempt"] == previous))
+                                && run["worktree_task"].is_null()
+                                && run["prev_workspace"].as_str() == Some(expected_ws)
+                                && run["task_dir"].as_str() == Some(root)
+                                && run["already_resumed"] == 0
+                                && Path::new(root).is_dir()
+                        }
+                    };
+                    if can_resume_in_place {
+                        if def.workspace == TaskWorkspace::Worktree {
+                            if let Some(sha) = run["checkpoint"].as_str() {
+                                db.execute("UPDATE task_runs SET expected_head=? WHERE attempt=? AND expected_head IS NULL",
+                                    params![sha, previous])?;
+                            }
+                            db.execute("UPDATE worktrees SET id=?,task=?,artifact=NULL WHERE id=?", params![attempt, tid, previous])?;
+                            db.execute("INSERT INTO task_runs(attempt,task,thread,untracked,inputs,expected_head,provider,model_override,effort_override,session_model)
+                                SELECT ?,?,thread,untracked,inputs,?,provider,model_override,effort_override,session_model FROM task_runs WHERE attempt=?",
+                                params![attempt, tid, run["checkpoint"].as_str(), previous])?;
+                            (PathBuf::from(field(&run, "dir")?), TaskSessionPlan::Resume(run))
+                        } else {
+                            db.execute("INSERT INTO task_runs(attempt,task,thread,untracked,inputs,expected_head,provider,model_override,effort_override,session_model)
+                                SELECT ?,?,thread,untracked,inputs,NULL,provider,model_override,effort_override,session_model FROM task_runs WHERE attempt=?",
+                                params![attempt, tid, previous])?;
+                            (PathBuf::from(root), TaskSessionPlan::Resume(run))
+                        }
                     } else {
                         // Without lastTurnId the server forks the latest turn, including later repairs.
                         if cli == process::Cli::Codex && run["already_resumed"] == 1 && run["last_turn"].is_null() {
@@ -1258,17 +1498,21 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             released_unused_slot |= active_slot.release_quietly();
                             continue;
                         }
-                        let source_artifact = match run["source_artifact"].as_str() {
-                            Some(sha) => Some(sha.to_owned()),
-                            None if task["artifact"].is_null() && def.reuse_paths.is_empty() => {
-                                match def.reuse_attempt.as_deref() {
-                                    Some(reuse) => resolve_attempt_artifact(db, s, reuse)?,
-                                    None => None,
+                        let (dir, source_artifact) = if def.workspace == TaskWorkspace::Worktree {
+                            let source_artifact = match run["source_artifact"].as_str() {
+                                Some(sha) => Some(sha.to_owned()),
+                                None if task["artifact"].is_null() && def.reuse_paths.is_empty() => {
+                                    match def.reuse_attempt.as_deref() {
+                                        Some(reuse) => resolve_attempt_artifact(db, s, reuse)?,
+                                        None => None,
+                                    }
                                 }
-                            }
-                            None => None,
+                                None => None,
+                            };
+                            (create_worktree(db)?, source_artifact)
+                        } else {
+                            (PathBuf::from(root), None)
                         };
-                        let dir = create_worktree(db)?;
                         let event = if cli == process::Cli::Codex {
                             json!({"kind":"codex_fork","forkFrom":previous,"parentThread":run["thread"],"lastTurnId":run["last_turn"]})
                         } else {
@@ -1277,10 +1521,23 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         log(db, s, Some(&tid), Some(&attempt), &event)?;
                         (dir, TaskSessionPlan::Fork { run, source_artifact })
                     }
-                } else {
+                } else if def.workspace == TaskWorkspace::Worktree {
                     (create_worktree(db)?, TaskSessionPlan::New)
+                } else {
+                    (PathBuf::from(root), TaskSessionPlan::New)
                 };
-                db.execute("UPDATE tasks SET state='running',stage='准备工作区',current_attempt=?,dir=?,fresh_session=0,error=NULL WHERE id=?", params![attempt, dir.to_str(), tid])?;
+                let initial_stage = match def.workspace {
+                    TaskWorkspace::Readonly => "只读分析中",
+                    TaskWorkspace::Direct => "捕获主工作区快照",
+                    TaskWorkspace::Worktree => "准备工作区",
+                };
+                db.execute(
+                    "UPDATE tasks SET state='running',stage=?,current_attempt=?,dir=?,fresh_session=0,error=NULL WHERE id=?",
+                    params![initial_stage, attempt, dir.to_str(), tid],
+                )?;
+                if def.workspace == TaskWorkspace::Direct {
+                    active_direct_paths.push(def.paths.clone());
+                }
                 let checkpoint = task["artifact"].as_str().map(str::to_owned);
                 picked.push(ScheduledTask {
                     tid,
@@ -1300,8 +1557,29 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         if !throttled_by_global {
             st.remove_waiting_session(root, s);
         }
-        let build = !tasks.is_empty() && tasks.iter().all(|t| t["state"] == "artifact_ready");
-        if !build && picked.is_empty() && !throttled_by_global && running_count == 0 {
+        let all_ready = !tasks.is_empty() && tasks.iter().all(|t| t["state"] == "artifact_ready");
+        let rev = r["rev"].as_i64().context("缺少会话版本")?;
+        let has_worktree_artifact = tasks
+            .iter()
+            .any(|t| t["artifact"].as_str().is_some_and(|sha| !sha.is_empty()));
+        let has_retained_checkpoint = if all_ready && !has_worktree_artifact {
+            delivery::simplification_checkpoint(db, s, rev)?.is_some()
+        } else {
+            false
+        };
+        let build = all_ready && (has_worktree_artifact || has_retained_checkpoint);
+        let completed = all_ready && !build;
+        if completed {
+            db.execute(
+                "UPDATE sessions SET state='completed',candidate=NULL,candidate_run=NULL,dir=NULL,error=NULL WHERE id=? AND state='running'",
+                [s],
+            )?;
+        } else if !all_ready
+            && picked.is_empty()
+            && !throttled_by_global
+            && !blocked_by_direct
+            && running_count == 0
+        {
             let failed = tasks.iter().any(|t| t["state"] == "failed");
             let resume_error: Option<String> = db.query_row(
                 "SELECT coalesce(error,'原任务会话需要恢复') FROM tasks WHERE requirement=? AND enabled=1 AND state='resume_failed' ORDER BY ordinal,rowid LIMIT 1",
@@ -1313,6 +1591,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
             return Ok(SchedulePlan {
                 selected: picked,
                 build,
+                completed: false,
                 failed: state == "failed",
                 wake_others: released_unused_slot,
             });
@@ -1320,10 +1599,15 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         Ok(SchedulePlan {
             selected: picked,
             build,
+            completed,
             failed: false,
             wake_others: released_unused_slot,
         })
     })?;
+    if completed {
+        st.notify("attention");
+        crate::gateway::repo_notice(root, s, "仓库任务已完成", None);
+    }
     if failed {
         crate::gateway::repo_notice(root, s, "仓库任务执行失败", None);
     }
@@ -1344,7 +1628,11 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         let (root, s) = (root.to_owned(), s.to_owned());
         let (job, control) = st.register_task(&s, &tid, &attempt);
         job.start_async(&runtime, move |st, cancel| async move {
-            let tree_guard = st.worktree_gate(&dir).lock_owned().await;
+            let tree_guard = if spec.workspace == TaskWorkspace::Worktree {
+                Some(st.worktree_gate(&dir).lock_owned().await)
+            } else {
+                None
+            };
             let topics = st.events.subscribe();
             let is_fresh = matches!(session_plan, TaskSessionPlan::New);
             let fresh_without_reuse = is_fresh && spec.reuse_attempt.is_none();
@@ -1357,14 +1645,16 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     let tid = tid.clone();
                     let attempt = attempt.clone();
                     let spec_skills = spec.skills.clone();
+                    let spec_depends_on = spec.depends_on.clone();
                     let repair = repair;
                     tokio::task::spawn_blocking(move || -> Result<_> {
-                        let (mut message, additions, previous_inputs, allowed_user_skills, has_handoff_from) = st.write_silent(|db| {
+                        let (mut message, additions, previous_inputs, allowed_user_skills, upstream_summaries, has_handoff_from) = st.write_silent(|db| {
                             let sess = session(db, &s)?;
                             let has_handoff_from = sess["handoff_from_pc"].is_string();
                             let message = one(db, "SELECT m.id,m.content,m.attachments AS 'attachments:json' FROM tasks t JOIN messages m ON m.id=t.source WHERE t.id=?", [&tid])?;
                             let additions = claim_task_inputs(db, &s, &tid, &attempt)?;
                             let previous_inputs = received_task_inputs(db, &s, &tid, !is_fresh)?;
+                            let upstream_summaries = load_upstream_summaries(db, &s, &spec_depends_on)?;
                             let texts: Vec<String> = db
                                 .prepare("SELECT content FROM messages WHERE requirement=? AND role='user'
                                     AND (target_task_id IS NULL OR target_task_id=?) ORDER BY id")?
@@ -1378,7 +1668,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     }
                                 }
                             }
-                            Ok((message, additions, previous_inputs, allowed, has_handoff_from))
+                            Ok((message, additions, previous_inputs, allowed, upstream_summaries, has_handoff_from))
                         })?;
                         let mut source_mentions = message["content"]
                             .as_str()
@@ -1396,6 +1686,9 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         }
                         append_task_inputs(&st, &mut message, "priorTaskInputs", previous_inputs, image_dir.path(), &mut source_mentions)?;
                         append_task_inputs(&st, &mut message, "taskInputs", additions, image_dir.path(), &mut source_mentions)?;
+                        if !upstream_summaries.is_empty() {
+                            message["upstreamSummaries"] = Value::Array(upstream_summaries);
+                        }
                         let effective_skills =
                             effective_task_skills(&spec_skills, &source_mentions, &allowed_user_skills);
                         if let Some(repair) = repair {
@@ -1407,200 +1700,289 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     .context("准备任务输入任务异常退出")??
                 };
                 image_dir = Some(created_image_dir);
-                let workspace = {
-                    let mut fresh_inputs = inputs.clone();
-                    if let Some(sha) = checkpoint.as_ref()
-                        && !fresh_inputs.iter().any(|existing| existing == sha)
-                    {
-                        fresh_inputs.push(sha.clone());
-                    }
-
-                    set_task_stage_async(&st, &root, &s, &tid, &attempt, "准备工作区").await?;
-                    if let TaskSessionPlan::Resume(run) = &session_plan {
-                        let st = Arc::clone(&st);
-                        let root = PathBuf::from(&root);
-                        let dir = dir.clone();
-                        let checkpoint = run["checkpoint"].as_str().map(str::to_owned);
-                        tokio::task::spawn_blocking(move || {
-                            check_resume_dir(&st, &root, &dir, checkpoint.as_deref())
-                        })
-                        .await
-                        .context("检查恢复工作区任务异常退出")??;
-                    } else {
-                        let parent = dir.parent().expect("worktrees parent").to_path_buf();
-                        tokio::task::spawn_blocking(move || fs::create_dir_all(parent))
-                            .await
-                            .context("创建工作区目录任务异常退出")??;
-                        let path = dir.to_str().context("工作区路径无效")?;
-                        project::git_cancellable_async(
-                            Path::new(&root),
-                            &["worktree", "add", "--detach", path, &base],
-                            &cancel,
+                let workspace = match spec.workspace {
+                    TaskWorkspace::Readonly => {
+                        set_task_stage_async(
+                            &st,
+                            &root,
+                            &s,
+                            &tid,
+                            &attempt,
+                            if resuming {
+                                "恢复原任务会话"
+                            } else {
+                                "只读分析中"
+                            },
                         )
                         .await?;
-                        if let TaskSessionPlan::Fork {
-                            source_artifact: Some(sha),
-                            ..
-                        } = &session_plan
+                        WorkerWorkspace::Readonly
+                    }
+                    TaskWorkspace::Direct => {
+                        set_task_stage_async(&st, &root, &s, &tid, &attempt, "捕获主工作区快照")
+                            .await?;
+                        let (before_tree, start_snapshot_id, other_running_at_start) = {
+                            let st = Arc::clone(&st);
+                            let root = root.clone();
+                            let s = s.clone();
+                            let tid = tid.clone();
+                            let attempt = attempt.clone();
+                            let cancel = cancel.clone();
+                            let stage_label = if resuming {
+                                "恢复原任务会话"
+                            } else {
+                                "主工作区执行中"
+                            };
+                            tokio::task::spawn_blocking(move || -> Result<_> {
+                                ensure!(!cancel.is_cancelled(), "任务已停止");
+                                let snapshot_gate = st.gate("direct-snapshot", &root);
+                                let _snapshot_guard = snapshot_gate
+                                    .lock()
+                                    .expect("direct snapshot lock poisoned");
+                                ensure!(!cancel.is_cancelled(), "任务已停止");
+                                let repo_root = Path::new(&root);
+                                let before_tree = project::snapshot_working_tree(repo_root)?;
+                                let before_ref = direct_snapshot_ref(&attempt, "before");
+                                project::git(
+                                    repo_root,
+                                    &["update-ref", &before_ref, &before_tree],
+                                )?;
+                                let (start_snapshot_id, other_running_at_start) =
+                                    st.write(&root, |db| {
+                                        ensure!(!cancel.is_cancelled(), "任务已停止");
+                                        let other_running: bool = db.query_row(
+                                            "SELECT EXISTS(
+                                                 SELECT 1 FROM tasks t
+                                                 JOIN sessions s ON s.id = t.requirement
+                                                 WHERE s.root = ?1
+                                                   AND t.enabled = 1
+                                                   AND t.state = 'running'
+                                                   AND t.id != ?2
+                                                   AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'
+                                             )",
+                                            params![root, tid],
+                                            |r| r.get(0),
+                                        )?;
+                                        log(
+                                            db,
+                                            &s,
+                                            Some(&tid),
+                                            Some(&attempt),
+                                            &json!({
+                                                "kind": "direct_snapshot",
+                                                "beforeTree": before_tree,
+                                                "afterTree": Value::Null,
+                                            }),
+                                        )?;
+                                        let snapshot_id = db.last_insert_rowid();
+                                        set_task_stage(db, &s, &tid, &attempt, stage_label)?;
+                                        Ok((snapshot_id, other_running))
+                                    })?;
+                                Ok((before_tree, start_snapshot_id, other_running_at_start))
+                            })
+                            .await
+                            .context("捕获主工作区基线快照任务异常退出")??
+                        };
+                        WorkerWorkspace::Direct {
+                            before_tree,
+                            start_snapshot_id,
+                            other_running_at_start,
+                        }
+                    }
+                    TaskWorkspace::Worktree => {
+                        let mut fresh_inputs = inputs.clone();
+                        if let Some(sha) = checkpoint.as_ref()
                             && !fresh_inputs.iter().any(|existing| existing == sha)
                         {
                             fresh_inputs.push(sha.clone());
                         }
-                    }
-                    let mut restore = None;
-                    if is_fresh
-                        && (worker.provider != "codex" || checkpoint.is_none())
-                        && let Some(reuse) = &spec.reuse_attempt
-                    {
-                        let (sha, saved_session) = {
+
+                        set_task_stage_async(&st, &root, &s, &tid, &attempt, "准备工作区").await?;
+                        if let TaskSessionPlan::Resume(run) = &session_plan {
                             let st = Arc::clone(&st);
-                            let s = s.clone();
-                            let reuse = reuse.clone();
+                            let root = PathBuf::from(&root);
+                            let dir = dir.clone();
+                            let checkpoint = run["checkpoint"].as_str().map(str::to_owned);
                             tokio::task::spawn_blocking(move || {
-                                st.read(|db| {
-                                    let sha = resolve_attempt_artifact(db, &s, &reuse)?;
-                                    let saved_session: bool = db.query_row(
-                                        "SELECT EXISTS(SELECT 1 FROM task_runs c JOIN tasks t ON t.id=c.task WHERE attempt=?1 AND t.requirement=?2)",
-                                        params![reuse, s],
-                                        |r| r.get(0),
-                                    )?;
-                                    Ok((sha, saved_session))
-                                })
+                                check_resume_dir(&st, &root, &dir, checkpoint.as_deref())
                             })
                             .await
-                            .context("解析复用任务产物任务异常退出")??
-                        };
-                        if !spec.reuse_paths.is_empty() {
-                            restore = Some(sha.context("原任务没有可恢复文件的提交")?);
+                            .context("检查恢复工作区任务异常退出")??;
                         } else {
-                            ensure!(
-                                saved_session || has_handoff_from || sha.is_some(),
-                                "原任务产物不存在"
-                            );
-                            if (saved_session || has_handoff_from || worker.provider == "codex")
-                                && let Some(sha) = sha
-                                && !fresh_inputs.iter().any(|existing| existing == &sha)
-                            {
-                                fresh_inputs.push(sha);
-                            }
-                        }
-                    }
-                    if !matches!(session_plan, TaskSessionPlan::Resume(_))
-                        && !fresh_inputs.is_empty()
-                    {
-                        let st = Arc::clone(&st);
-                        let root = root.clone();
-                        let s = s.clone();
-                        let tid = tid.clone();
-                        let attempt = attempt.clone();
-                        let dir = dir.clone();
-                        let spec = spec.clone();
-                        let worker = worker.clone();
-                        let fresh_inputs = fresh_inputs.clone();
-                        let cancel = cancel.clone();
-                        tokio::task::spawn_blocking(move || -> Result<()> {
-                            let stage = |label: &str| {
-                                st.write(&root, |db| set_task_stage(db, &s, &tid, &attempt, label))
-                            };
-                            let contracts = merge::contracts(&st, &s, &fresh_inputs, Some(&spec))?;
-                            let resolver = merge::Resolver {
-                                st: &st,
-                                worker: &worker,
-                                contracts: &contracts,
-                                candidate: None,
-                                stage: &stage,
-                                event: &|event| {
-                                    if let Some(cleaned) = sanitize_agent_event(&event) {
-                                        let _ = st.write(&root, |db| {
-                                            log(db, &s, Some(&tid), Some(&attempt), &cleaned)
-                                        });
-                                    }
-                                },
-                            };
-                            let integration = merge::Integration {
-                                st: &st,
-                                worktree: Some(&attempt),
-                                stage: &stage,
-                            };
-                            merge::ordered(
-                                integration,
-                                &dir,
-                                &fresh_inputs,
-                                &cancel,
-                                |i| {
-                                    stage(&format!(
-                                        "正在变基工作区输入 {}/{}",
-                                        i + 1,
-                                        fresh_inputs.len()
-                                    ))
-                                },
-                                Some(&resolver),
-                            )?;
-                            Ok(())
-                        })
-                        .await
-                        .context("变基工作区输入任务异常退出")??;
-                    }
-                    if let Some(sha) = restore {
-                        let mut args = vec![
-                            "--literal-pathspecs",
-                            "restore",
-                            "--staged",
-                            "--worktree",
-                            "--source",
-                            &sha,
-                            "--",
-                        ];
-                        args.extend(spec.reuse_paths.iter().map(String::as_str));
-                        project::git_cancellable_async(&dir, &args, &cancel).await?;
-                    }
-                    set_task_stage_async(
-                        &st,
-                        &root,
-                        &s,
-                        &tid,
-                        &attempt,
-                        if resuming {
-                            "恢复原任务会话"
-                        } else {
-                            "子代理编写中"
-                        },
-                    )
-                    .await?;
-                    let start_head =
-                        project::git_cancellable_async(&dir, &["rev-parse", "HEAD"], &cancel)
-                            .await?;
-                    let check_base = if fresh_without_reuse {
-                        start_head.clone()
-                    } else {
-                        base.clone()
-                    };
-                    let commands = {
-                        let dir = dir.clone();
-                        let cancel = cancel.clone();
-                        tokio::task::spawn_blocking(move || {
-                            crate::validation::WorkerCommands::prepare(&dir, &check_base, &cancel)
-                        })
-                        .await
-                        .context("准备任务验证限制任务异常退出")??
-                    };
-                    let before = match &session_plan {
-                        TaskSessionPlan::Resume(run) if run["checkpoint"].is_null() => {
-                            field(run, "untracked")?.to_owned()
-                        }
-                        _ => {
+                            let parent = dir.parent().expect("worktrees parent").to_path_buf();
+                            tokio::task::spawn_blocking(move || fs::create_dir_all(parent))
+                                .await
+                                .context("创建工作区目录任务异常退出")??;
+                            let path = dir.to_str().context("工作区路径无效")?;
                             project::git_cancellable_async(
-                                &dir,
-                                &["ls-files", "--others", "--exclude-standard", "-z"],
+                                Path::new(&root),
+                                &["worktree", "add", "--detach", path, &base],
                                 &cancel,
                             )
-                            .await?
+                            .await?;
+                            if let TaskSessionPlan::Fork {
+                                source_artifact: Some(sha),
+                                ..
+                            } = &session_plan
+                                && !fresh_inputs.iter().any(|existing| existing == sha)
+                            {
+                                fresh_inputs.push(sha.clone());
+                            }
                         }
-                    };
-                    WorkerWorkspace {
-                        commands,
-                        before,
-                        start_head,
+                        let mut restore = None;
+                        if is_fresh
+                            && (worker.provider != "codex" || checkpoint.is_none())
+                            && let Some(reuse) = &spec.reuse_attempt
+                        {
+                            let (sha, saved_session) = {
+                                let st = Arc::clone(&st);
+                                let s = s.clone();
+                                let reuse = reuse.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    st.read(|db| {
+                                        let sha = resolve_attempt_artifact(db, &s, &reuse)?;
+                                        let saved_session: bool = db.query_row(
+                                            "SELECT EXISTS(SELECT 1 FROM task_runs c JOIN tasks t ON t.id=c.task WHERE attempt=?1 AND t.requirement=?2)",
+                                            params![reuse, s],
+                                            |r| r.get(0),
+                                        )?;
+                                        Ok((sha, saved_session))
+                                    })
+                                })
+                                .await
+                                .context("解析复用任务产物任务异常退出")??
+                            };
+                            if !spec.reuse_paths.is_empty() {
+                                restore = Some(sha.context("原任务没有可恢复文件的提交")?);
+                            } else {
+                                ensure!(
+                                    saved_session || has_handoff_from || sha.is_some(),
+                                    "原任务产物不存在"
+                                );
+                                if (saved_session || has_handoff_from || worker.provider == "codex")
+                                    && let Some(sha) = sha
+                                    && !fresh_inputs.iter().any(|existing| existing == &sha)
+                                {
+                                    fresh_inputs.push(sha);
+                                }
+                            }
+                        }
+                        if !matches!(session_plan, TaskSessionPlan::Resume(_))
+                            && !fresh_inputs.is_empty()
+                        {
+                            let st = Arc::clone(&st);
+                            let root = root.clone();
+                            let s = s.clone();
+                            let tid = tid.clone();
+                            let attempt = attempt.clone();
+                            let dir = dir.clone();
+                            let spec = spec.clone();
+                            let worker = worker.clone();
+                            let fresh_inputs = fresh_inputs.clone();
+                            let cancel = cancel.clone();
+                            tokio::task::spawn_blocking(move || -> Result<()> {
+                                let stage = |label: &str| {
+                                    st.write(&root, |db| set_task_stage(db, &s, &tid, &attempt, label))
+                                };
+                                let contracts = merge::contracts(&st, &s, &fresh_inputs, Some(&spec))?;
+                                let resolver = merge::Resolver {
+                                    st: &st,
+                                    worker: &worker,
+                                    contracts: &contracts,
+                                    candidate: None,
+                                    stage: &stage,
+                                    event: &|event| {
+                                        if let Some(cleaned) = sanitize_agent_event(&event) {
+                                            let _ = st.write(&root, |db| {
+                                                log(db, &s, Some(&tid), Some(&attempt), &cleaned)
+                                            });
+                                        }
+                                    },
+                                };
+                                let integration = merge::Integration {
+                                    st: &st,
+                                    worktree: Some(&attempt),
+                                    stage: &stage,
+                                };
+                                merge::ordered(
+                                    integration,
+                                    &dir,
+                                    &fresh_inputs,
+                                    &cancel,
+                                    |i| {
+                                        stage(&format!(
+                                            "正在变基工作区输入 {}/{}",
+                                            i + 1,
+                                            fresh_inputs.len()
+                                        ))
+                                    },
+                                    Some(&resolver),
+                                )?;
+                                Ok(())
+                            })
+                            .await
+                            .context("变基工作区输入任务异常退出")??;
+                        }
+                        if let Some(sha) = restore {
+                            let mut args = vec![
+                                "--literal-pathspecs",
+                                "restore",
+                                "--staged",
+                                "--worktree",
+                                "--source",
+                                &sha,
+                                "--",
+                            ];
+                            args.extend(spec.reuse_paths.iter().map(String::as_str));
+                            project::git_cancellable_async(&dir, &args, &cancel).await?;
+                        }
+                        set_task_stage_async(
+                            &st,
+                            &root,
+                            &s,
+                            &tid,
+                            &attempt,
+                            if resuming {
+                                "恢复原任务会话"
+                            } else {
+                                "子代理编写中"
+                            },
+                        )
+                        .await?;
+                        let start_head =
+                            project::git_cancellable_async(&dir, &["rev-parse", "HEAD"], &cancel)
+                                .await?;
+                        let check_base = if fresh_without_reuse {
+                            start_head.clone()
+                        } else {
+                            base.clone()
+                        };
+                        let commands = {
+                            let dir = dir.clone();
+                            let cancel = cancel.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::validation::WorkerCommands::prepare(&dir, &check_base, &cancel)
+                            })
+                            .await
+                            .context("准备任务验证限制任务异常退出")??
+                        };
+                        let before = match &session_plan {
+                            TaskSessionPlan::Resume(run) if run["checkpoint"].is_null() => {
+                                field(run, "untracked")?.to_owned()
+                            }
+                            _ => {
+                                project::git_cancellable_async(
+                                    &dir,
+                                    &["ls-files", "--others", "--exclude-standard", "-z"],
+                                    &cancel,
+                                )
+                                .await?
+                            }
+                        };
+                        WorkerWorkspace::Worktree {
+                            commands,
+                            before,
+                            start_head,
+                        }
                     }
                 };
                 let (images, system_prompt, prompt) = {
@@ -1612,7 +1994,10 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     let effective_skills = effective_skills.clone();
                     let spec = spec.clone();
                     let provider = worker.provider.clone();
-                    let nsh_restrictions = workspace.commands.nsh_restrictions;
+                    let nsh_restrictions = match &workspace {
+                        WorkerWorkspace::Worktree { commands, .. } => commands.nsh_restrictions,
+                        WorkerWorkspace::Readonly | WorkerWorkspace::Direct { .. } => false,
+                    };
                     tokio::task::spawn_blocking(move || -> Result<_> {
                         let images = prepare_attachments(&st, &mut message, &image_path, true)?;
                         let mut skill_refs = Vec::new();
@@ -1655,8 +2040,14 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     .await
                     .context("构建任务提示词任务异常退出")??
                 };
-                let policy =
-                    process::CodexPolicy::Worker(process::Subagents::for_skills(&effective_skills));
+                let policy = match spec.workspace {
+                    TaskWorkspace::Readonly => process::CodexPolicy::ReadOnly,
+                    TaskWorkspace::Direct | TaskWorkspace::Worktree => {
+                        process::CodexPolicy::Worker(process::Subagents::for_skills(
+                            &effective_skills,
+                        ))
+                    }
+                };
                 let mut received = false;
                 let provider = worker.provider.clone();
                 let explicit = |value: &Option<String>| provider == "antigravity" && value.as_deref().is_some_and(|v| v != "default");
@@ -1680,7 +2071,10 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 let save_s = s.clone();
                 let save_tid = tid.clone();
                 let save_attempt = attempt.clone();
-                let save_before = workspace.before.clone();
+                let save_before = match &workspace {
+                    WorkerWorkspace::Worktree { before, .. } => before.clone(),
+                    WorkerWorkspace::Readonly | WorkerWorkspace::Direct { .. } => String::new(),
+                };
                 let save_provider = provider.clone();
                 let save_is_resume = matches!(session_plan, TaskSessionPlan::Resume(_));
                 let save_codex_fork_usage = fork_parent
@@ -1801,6 +2195,10 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 }
                                 event_tx.push(event);
                             };
+                            let worker_commands = match &workspace {
+                                WorkerWorkspace::Worktree { commands, .. } => Some(commands),
+                                WorkerWorkspace::Readonly | WorkerWorkspace::Direct { .. } => None,
+                            };
                             st.agent.run_session_async(
                                 worker.clone(),
                                 process::Invocation {
@@ -1811,7 +2209,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     images: &images,
                                 },
                                 mode,
-                                Some(&workspace.commands),
+                                worker_commands,
                                 policy,
                                 fork_turn,
                                 Some(control),
@@ -1869,6 +2267,11 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     let tid = tid.clone();
                     let attempt = attempt.clone();
                     let cancel = cancel.clone();
+                    let post_stage = match spec.workspace {
+                        TaskWorkspace::Readonly => "整理摘要",
+                        TaskWorkspace::Direct => "整理变更快照",
+                        TaskWorkspace::Worktree => "整理提交",
+                    };
                     tokio::task::spawn_blocking(move || -> Result<_> {
                         let mut reply = reply;
                         let decision = st.write(&root, |db| {
@@ -1878,7 +2281,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             }
                             let decision = check_reports(db, &s, &tid, &attempt, &mut reply)?;
                             if decision.is_none() {
-                                set_task_stage(db, &s, &tid, &attempt, "整理提交")?;
+                                set_task_stage(db, &s, &tid, &attempt, post_stage)?;
                             }
                             Ok(decision)
                         })?;
@@ -1890,142 +2293,259 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 if let Some(end) = decision {
                     return Ok(end);
                 }
-                let WorkerWorkspace {
-                    commands: _commands,
-                    before,
-                    start_head,
-                } = workspace;
-                let check_base = if fresh_without_reuse {
-                    &start_head
-                } else {
-                    &base
-                };
-                let summary = {
-                    let st = Arc::clone(&st);
-                    let worker = worker.clone();
-                    let dir = dir.clone();
-                    let cancel = cancel.clone();
-                    tokio::task::spawn_blocking(move || {
-                        commit::finish_task(&st, &worker, &dir, &before, &reply, &cancel)
-                    })
-                    .await
-                    .context("提交任务改动任务异常退出")??
-                };
-                let sha = project::git_cancellable_async(&dir, &["rev-parse", "HEAD"], &cancel)
-                    .await?;
-                {
-                    let dir = dir.clone();
-                    let base = base.clone();
-                    let start_head = start_head.clone();
-                    let sha = sha.clone();
-                    let cancel = cancel.clone();
-                    tokio::task::spawn_blocking(move || {
-                        merge::check_history(
-                            &dir,
-                            &base,
-                            std::slice::from_ref(&start_head),
-                            &sha,
-                            &cancel,
-                        )
-                        .context("任务提交未包含派工基线或工作区集成结果")
-                    })
-                    .await
-                    .context("校验任务提交历史任务异常退出")??;
-                }
-                let changed_files = if start_head == sha {
-                    Vec::new()
-                } else {
-                    parse_name_status(
-                        &project::git_cancellable_async(
-                            &dir,
-                            &[
-                                "diff",
-                                "--name-status",
-                                "-z",
-                                "--no-renames",
-                                &start_head,
-                                &sha,
-                                "--",
-                            ],
-                            &cancel,
-                        )
-                        .await?,
-                    )
-                };
-                let check_files = if check_base == &start_head {
-                    None
-                } else if check_base == &sha {
-                    Some(Vec::new())
-                } else {
-                    Some(parse_name_status(
-                        &project::git_cancellable_async(
-                            &dir,
-                            &[
-                                "diff",
-                                "--name-status",
-                                "-z",
-                                "--no-renames",
-                                check_base,
-                                &sha,
-                                "--",
-                            ],
-                            &cancel,
-                        )
-                        .await?,
-                    ))
-                };
-                {
-                    let st = Arc::clone(&st);
-                    let root = root.clone();
-                    let s = s.clone();
-                    let tid = tid.clone();
-                    let attempt = attempt.clone();
-                    let dir = dir.clone();
-                    let sha = sha.clone();
-                    let cancel = cancel.clone();
-                    tokio::task::spawn_blocking(move || -> Result<()> {
-                        let check_slice = check_files.as_deref().unwrap_or(&changed_files);
-                        let mut cache = typecheck::DeclarationCache::new(&dir, &cancel);
-                        for app in typecheck::projects(&dir, check_slice)? {
-                            let passed = cache.check(&app)?;
-                            let text = if passed {
-                                "tsc 类型检查通过"
-                            } else {
-                                "类型检查待候选验证"
-                            };
-                            st.write(&root, |db| {
-                                log(
-                                    db,
-                                    &s,
-                                    Some(&tid),
-                                    Some(&attempt),
-                                    &json!({"kind":"stage","text":text,"typecheck":if passed {"passed"} else {"deferred"},"app":app,"artifact":sha}),
-                                )
-                            })?;
+                match workspace {
+                    WorkerWorkspace::Readonly => {
+                        let summary = reply.replace("\r\n", "\n").trim().to_owned();
+                        {
+                            let st = Arc::clone(&st);
+                            let root = root.clone();
+                            let s = s.clone();
+                            let tid = tid.clone();
+                            let attempt = attempt.clone();
+                            tokio::task::spawn_blocking(move || {
+                                st.write(&root, |db| {
+                                    log(
+                                        db,
+                                        &s,
+                                        Some(&tid),
+                                        Some(&attempt),
+                                        &json!({"kind": "summary", "text": summary}),
+                                    )
+                                })
+                            })
+                            .await
+                            .context("记录只读任务摘要任务异常退出")??;
                         }
-                        st.write(&root, |db| {
-                            if !changed_files.is_empty() {
-                                log(
-                                    db,
-                                    &s,
-                                    Some(&tid),
-                                    Some(&attempt),
-                                    &json!({"kind":"files","files":changed_files}),
+                        Ok(AttemptEnd::Completed(None))
+                    }
+                    WorkerWorkspace::Direct {
+                        before_tree,
+                        start_snapshot_id,
+                        other_running_at_start,
+                    } => {
+                        let summary = reply.replace("\r\n", "\n").trim().to_owned();
+                        {
+                            let st = Arc::clone(&st);
+                            let root = root.clone();
+                            let s = s.clone();
+                            let tid = tid.clone();
+                            let attempt = attempt.clone();
+                            let spec_paths = spec.paths.clone();
+                            let cancel = cancel.clone();
+                            tokio::task::spawn_blocking(move || -> Result<()> {
+                                ensure!(!cancel.is_cancelled(), "任务已停止");
+                                let snapshot_gate = st.gate("direct-snapshot", &root);
+                                let _snapshot_guard = snapshot_gate
+                                    .lock()
+                                    .expect("direct snapshot lock poisoned");
+                                ensure!(!cancel.is_cancelled(), "任务已停止");
+                                let repo_root = Path::new(&root);
+                                let after_tree = project::snapshot_working_tree(repo_root)?;
+                                let after_ref = direct_snapshot_ref(&attempt, "after");
+                                project::git(
+                                    repo_root,
+                                    &["update-ref", &after_ref, &after_tree],
                                 )?;
-                            }
-                            log(
-                                db,
-                                &s,
-                                Some(&tid),
-                                Some(&attempt),
-                                &json!({"kind":"summary","text":summary}),
+                                let concurrent_during_run = other_running_at_start
+                                    || has_concurrent_direct_activity(
+                                        &st,
+                                        &root,
+                                        &tid,
+                                        &attempt,
+                                        start_snapshot_id,
+                                    )?;
+                                let path_filter = (concurrent_during_run && !spec_paths.is_empty())
+                                    .then_some(spec_paths.as_slice());
+                                let changed_files = project::diff_trees_name_status(
+                                    repo_root,
+                                    &before_tree,
+                                    &after_tree,
+                                    path_filter,
+                                )?;
+                                st.write(&root, |db| {
+                                    ensure!(!cancel.is_cancelled(), "任务已停止");
+                                    log(
+                                        db,
+                                        &s,
+                                        Some(&tid),
+                                        Some(&attempt),
+                                        &json!({
+                                            "kind": "direct_snapshot",
+                                            "beforeTree": before_tree,
+                                            "afterTree": after_tree,
+                                        }),
+                                    )?;
+                                    let inserted_id = db.last_insert_rowid();
+                                    db.execute(
+                                        "DELETE FROM timeline
+                                         WHERE requirement=?1 AND task=?2 AND attempt=?3
+                                           AND json_extract(event,'$.kind')='direct_snapshot'
+                                           AND id < ?4",
+                                        params![s, tid, attempt, inserted_id],
+                                    )?;
+                                    if !changed_files.is_empty() {
+                                        log(
+                                            db,
+                                            &s,
+                                            Some(&tid),
+                                            Some(&attempt),
+                                            &json!({"kind": "files", "files": changed_files}),
+                                        )?;
+                                    }
+                                    log(
+                                        db,
+                                        &s,
+                                        Some(&tid),
+                                        Some(&attempt),
+                                        &json!({"kind": "summary", "text": summary}),
+                                    )
+                                })
+                            })
+                            .await
+                            .context("记录直改任务快照任务异常退出")??;
+                        }
+                        Ok(AttemptEnd::Completed(None))
+                    }
+                    WorkerWorkspace::Worktree {
+                        commands: _commands,
+                        before,
+                        start_head,
+                    } => {
+                        let check_base = if fresh_without_reuse {
+                            &start_head
+                        } else {
+                            &base
+                        };
+                        let summary = {
+                            let st = Arc::clone(&st);
+                            let worker = worker.clone();
+                            let dir = dir.clone();
+                            let cancel = cancel.clone();
+                            tokio::task::spawn_blocking(move || {
+                                commit::finish_task(&st, &worker, &dir, &before, &reply, &cancel)
+                            })
+                            .await
+                            .context("提交任务改动任务异常退出")??
+                        };
+                        let sha =
+                            project::git_cancellable_async(&dir, &["rev-parse", "HEAD"], &cancel)
+                                .await?;
+                        {
+                            let dir = dir.clone();
+                            let base = base.clone();
+                            let start_head = start_head.clone();
+                            let sha = sha.clone();
+                            let cancel = cancel.clone();
+                            tokio::task::spawn_blocking(move || {
+                                merge::check_history(
+                                    &dir,
+                                    &base,
+                                    std::slice::from_ref(&start_head),
+                                    &sha,
+                                    &cancel,
+                                )
+                                .context("任务提交未包含派工基线或工作区集成结果")
+                            })
+                            .await
+                            .context("校验任务提交历史任务异常退出")??;
+                        }
+                        let changed_files = if start_head == sha {
+                            Vec::new()
+                        } else {
+                            parse_name_status(
+                                &project::git_cancellable_async(
+                                    &dir,
+                                    &[
+                                        "diff",
+                                        "--name-status",
+                                        "-z",
+                                        "--no-renames",
+                                        &start_head,
+                                        &sha,
+                                        "--",
+                                    ],
+                                    &cancel,
+                                )
+                                .await?,
                             )
-                        })
-                    })
-                    .await
-                    .context("记录任务交付结果任务异常退出")??;
+                        };
+                        let check_files = if check_base == &start_head {
+                            None
+                        } else if check_base == &sha {
+                            Some(Vec::new())
+                        } else {
+                            Some(parse_name_status(
+                                &project::git_cancellable_async(
+                                    &dir,
+                                    &[
+                                        "diff",
+                                        "--name-status",
+                                        "-z",
+                                        "--no-renames",
+                                        check_base,
+                                        &sha,
+                                        "--",
+                                    ],
+                                    &cancel,
+                                )
+                                .await?,
+                            ))
+                        };
+                        {
+                            let st = Arc::clone(&st);
+                            let root = root.clone();
+                            let s = s.clone();
+                            let tid = tid.clone();
+                            let attempt = attempt.clone();
+                            let dir = dir.clone();
+                            let sha = sha.clone();
+                            let cancel = cancel.clone();
+                            tokio::task::spawn_blocking(move || -> Result<()> {
+                                let check_slice =
+                                    check_files.as_deref().unwrap_or(&changed_files);
+                                let mut cache = typecheck::DeclarationCache::new(&dir, &cancel);
+                                for app in typecheck::projects(&dir, check_slice)? {
+                                    let passed = cache.check(&app)?;
+                                    let text = if passed {
+                                        "tsc 类型检查通过"
+                                    } else {
+                                        "类型检查待候选验证"
+                                    };
+                                    st.write(&root, |db| {
+                                        log(
+                                            db,
+                                            &s,
+                                            Some(&tid),
+                                            Some(&attempt),
+                                            &json!({"kind":"stage","text":text,"typecheck":if passed {"passed"} else {"deferred"},"app":app,"artifact":sha}),
+                                        )
+                                    })?;
+                                }
+                                st.write(&root, |db| {
+                                    if !changed_files.is_empty() {
+                                        log(
+                                            db,
+                                            &s,
+                                            Some(&tid),
+                                            Some(&attempt),
+                                            &json!({"kind":"files","files":changed_files}),
+                                        )?;
+                                    }
+                                    log(
+                                        db,
+                                        &s,
+                                        Some(&tid),
+                                        Some(&attempt),
+                                        &json!({"kind":"summary","text":summary}),
+                                    )
+                                })
+                            })
+                            .await
+                            .context("记录任务交付结果任务异常退出")??;
+                        }
+                        Ok(AttemptEnd::Completed(Some(sha)))
+                    }
                 }
-                Ok(AttemptEnd::Completed(sha))
             }
             .await;
             drop(tree_guard);
@@ -2039,6 +2559,9 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 }
                 let _ = active_slot.release_quietly();
                 let _ = schedule(&st, &root, &s);
+                if spec.workspace == TaskWorkspace::Direct {
+                    wake_repo_direct_waiters(&st, &root, Some(&s));
+                }
                 wake_waiting_sessions(&st);
             })
             .await;

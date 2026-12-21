@@ -610,6 +610,130 @@ pub fn diff_commit_numstat(
     git_bytes(dir, &args, None)
 }
 
+/// Single file status change returned by [`diff_trees_name_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TreeFileChange {
+    pub path: String,
+    pub kind: &'static str,
+}
+
+/// Normalizes a repo-relative scope path to forward slashes without leading `./` or trailing `/`.
+/// Returns `None` when the path refers to the repository root (empty, `.`, `/`, or escapes root).
+pub(crate) fn normalize_repo_rel_path(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Captures the full working tree (including unstaged and non-ignored untracked files)
+/// into a Git tree object using a temporary `GIT_INDEX_FILE`, leaving the real index
+/// and working tree untouched.
+pub fn snapshot_working_tree(root: &Path) -> Result<String> {
+    let temp = tempfile::tempdir()?;
+    let tmp_index = temp.path().join("index");
+    let index = git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?;
+    if Path::new(&index).exists() {
+        fs::copy(&index, &tmp_index)?;
+    }
+    git_command(root, &["add", "-A"], None, Some(&tmp_index))?;
+    let out = git_command(root, &["write-tree"], None, Some(&tmp_index))?;
+    let tree = String::from_utf8(out)?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    ensure!(!tree.is_empty(), "工作区快照未能生成树对象");
+    Ok(tree)
+}
+
+/// Compares two Git tree SHAs and returns per-file status changes, optionally filtered by repo paths.
+pub fn diff_trees_name_status(
+    root: &Path,
+    from_tree: &str,
+    to_tree: &str,
+    paths: Option<&[String]>,
+) -> Result<Vec<TreeFileChange>> {
+    if from_tree == to_tree {
+        return Ok(Vec::new());
+    }
+    let mut filter = Vec::new();
+    if let Some(raw_paths) = paths
+        && !raw_paths.is_empty()
+    {
+        let mut covers_all = false;
+        let mut seen = HashSet::new();
+        for raw in raw_paths {
+            match normalize_repo_rel_path(raw) {
+                Some(norm) => {
+                    if seen.insert(norm.clone()) {
+                        filter.push(norm);
+                    }
+                }
+                None => {
+                    covers_all = true;
+                    break;
+                }
+            }
+        }
+        if covers_all {
+            filter.clear();
+        }
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(9 + filter.len());
+    if !filter.is_empty() {
+        args.push("--literal-pathspecs");
+    }
+    args.extend([
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--name-status",
+        "-z",
+        from_tree,
+        to_tree,
+        "--",
+    ]);
+    args.extend(filter.iter().map(String::as_str));
+    let out = git_bytes(root, &args, None)?;
+    let mut parts = out.split(|&b| b == 0);
+    let mut files = Vec::new();
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            continue;
+        }
+        let Some(path) = parts.next() else {
+            break;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let kind = match status {
+            b"A" => "add",
+            b"D" => "delete",
+            _ => "update",
+        };
+        files.push(TreeFileChange {
+            path: String::from_utf8_lossy(path).replace('\\', "/"),
+            kind,
+        });
+    }
+    Ok(files)
+}
+
 pub fn inspect(root: &Path) -> Result<Value> {
     ensure!(root.is_absolute(), "请选择绝对路径");
     let root = git(root, &["rev-parse", "--show-toplevel"])?;
@@ -675,6 +799,129 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("a.txt"))?, local_a);
         assert_eq!(fs::read_to_string(root.join("b.txt"))?, local_b);
         assert_eq!(git(root, &["write-tree"])?, tree_before);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_working_tree_preserves_index_and_diffs_with_path_filter() -> Result<()> {
+        let dir = init_repo()?;
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "*.ignored\n")?;
+        fs::write(root.join("a.txt"), "base-a\n")?;
+        fs::write(root.join("b.txt"), "base-b\n")?;
+        fs::write(root.join("c.txt"), "base-c\n")?;
+        fs::create_dir_all(root.join("dir2"))?;
+        fs::write(root.join("dir2/y.txt"), "base-y\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "seed"])?;
+
+        // Prepare dirty working tree: staged-then-edited, unstaged, deleted, untracked, and ignored.
+        fs::write(root.join("a.txt"), "staged-a\n")?;
+        git(root, &["add", "a.txt"])?;
+        fs::write(root.join("a.txt"), "worktree-a\n")?;
+        fs::write(root.join("b.txt"), "worktree-b\n")?;
+        fs::remove_file(root.join("c.txt"))?;
+        fs::write(root.join("untracked.txt"), "keep-me\n")?;
+        fs::write(root.join("cache.ignored"), "ignored-data\n")?;
+
+        let real_index_before = git(root, &["write-tree"])?;
+        let status_before = git(root, &["status", "--porcelain=v1", "-z"])?;
+
+        let snap_before = snapshot_working_tree(root)?;
+
+        // Real index, status, and working tree must remain untouched.
+        assert_eq!(git(root, &["write-tree"])?, real_index_before);
+        assert_eq!(git(root, &["status", "--porcelain=v1", "-z"])?, status_before);
+        assert_eq!(fs::read_to_string(root.join("a.txt"))?, "worktree-a\n");
+        assert_eq!(git(root, &["show", ":a.txt"])?, "staged-a");
+
+        // Snapshot reflects full disk working tree and excludes deleted/ignored files.
+        assert_eq!(
+            git(root, &["show", &format!("{snap_before}:a.txt")])?,
+            "worktree-a"
+        );
+        assert_eq!(
+            git(root, &["show", &format!("{snap_before}:untracked.txt")])?,
+            "keep-me"
+        );
+        assert!(git(root, &["cat-file", "-e", &format!("{snap_before}:c.txt")]).is_err());
+        assert!(
+            git(
+                root,
+                &["cat-file", "-e", &format!("{snap_before}:cache.ignored")]
+            )
+            .is_err()
+        );
+
+        // Apply incremental changes and capture a second snapshot.
+        fs::create_dir_all(root.join("dir1"))?;
+        fs::write(root.join("dir1/x.txt"), "new-x\n")?;
+        fs::write(root.join("dir2/y.txt"), "updated-y\n")?;
+        fs::remove_file(root.join("untracked.txt"))?;
+
+        let snap_after = snapshot_working_tree(root)?;
+        assert_eq!(
+            diff_trees_name_status(root, &snap_before, &snap_before, None)?,
+            Vec::new()
+        );
+        assert_eq!(
+            diff_trees_name_status(root, &snap_before, &snap_after, None)?,
+            vec![
+                TreeFileChange {
+                    path: "dir1/x.txt".into(),
+                    kind: "add",
+                },
+                TreeFileChange {
+                    path: "dir2/y.txt".into(),
+                    kind: "update",
+                },
+                TreeFileChange {
+                    path: "untracked.txt".into(),
+                    kind: "delete",
+                },
+            ]
+        );
+        assert_eq!(
+            diff_trees_name_status(
+                root,
+                &snap_before,
+                &snap_after,
+                Some(&["./dir1\\".into()])
+            )?,
+            vec![TreeFileChange {
+                path: "dir1/x.txt".into(),
+                kind: "add",
+            }]
+        );
+        assert_eq!(
+            diff_trees_name_status(root, &snap_before, &snap_after, Some(&[".".into()]))?.len(),
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_working_tree_works_on_unborn_repo() -> Result<()> {
+        let dir = init_repo()?;
+        let root = dir.path();
+
+        let empty_snap = snapshot_working_tree(root)?;
+        assert!(!empty_snap.is_empty());
+
+        fs::write(root.join("first.txt"), "hello\n")?;
+        let next_snap = snapshot_working_tree(root)?;
+        assert_eq!(
+            diff_trees_name_status(root, &empty_snap, &next_snap, None)?,
+            vec![TreeFileChange {
+                path: "first.txt".into(),
+                kind: "add",
+            }]
+        );
+        assert!(git(root, &["rev-parse", "--verify", "HEAD"]).is_err());
+        assert_eq!(
+            git(root, &["status", "--porcelain=v1"])?,
+            "?? first.txt"
+        );
         Ok(())
     }
 }
