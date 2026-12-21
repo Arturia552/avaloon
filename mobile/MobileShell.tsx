@@ -513,9 +513,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
         <View class={`${layoutSpace.sheetPad} pt-1 ${layoutSpace.sectionGapMobile}`}>
           <FontScaleSettings/>
           <If when={!!apk}>
-            <View class={layoutSpace.cardPadMobile} style={mobileMinimalCardSurface()}>
-              {apk?.render()}
-            </View>
+            {apk?.render()}
           </If>
         </View>
       </AppScroll>
