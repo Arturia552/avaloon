@@ -231,6 +231,20 @@ fn system_info_with(
         "codex":codex_obj,"state":st.dir,"active":st.active()})
 }
 
+pub(crate) fn optional_agent_options_root(body: &Value) -> Result<Option<&str>> {
+    match body.get("root") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(root)) => Ok((!root.trim().is_empty()).then_some(root.as_str())),
+        Some(_) => anyhow::bail!("字段 root 无效"),
+    }
+}
+
+fn agent_options_dir<'a>(st: &'a State, body: &'a Value) -> Result<&'a Path> {
+    Ok(optional_agent_options_root(body)?
+        .map(Path::new)
+        .unwrap_or(&st.dir))
+}
+
 pub(crate) fn dispatch(
     st: &Arc<State>,
     route: &str,
@@ -256,7 +270,7 @@ pub(crate) fn dispatch_with_conn(
         "/attachments/cancel" => crate::uploads::discard(st, device.context("缺少设备身份")?, body),
         "/system" => Ok(system_info(st)),
         "/agent-options" => {
-            let dir = Path::new(field(body, "root")?);
+            let dir = agent_options_dir(st, body)?;
             match field(body, "provider")? {
                 "codex" => st.agent.codex_options(dir, body["forceRefresh"] == true),
                 "antigravity" => Ok(json!(
@@ -1053,5 +1067,60 @@ impl Workbench {
     /// Stops the background remote gateway and closes managed app servers and terminals.
     pub async fn shutdown() -> Result<(), JsError> {
         blocking(crate::bridge::shutdown).await.map_err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_options_dir_falls_back_to_state_dir_for_absent_or_blank_root() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+
+        for body in [
+            json!({"provider": "unknown"}),
+            json!({"root": null, "provider": "unknown"}),
+            json!({"root": "", "provider": "unknown"}),
+            json!({"root": " \t\r\n ", "provider": "unknown"}),
+        ] {
+            let resolved = agent_options_dir(&st, &body)?;
+            assert_eq!(resolved, st.dir.as_path(), "body {body}");
+            assert!(std::path::absolute(resolved).is_ok(), "body {body}");
+
+            let err = dispatch(&st, "/agent-options", &body, None).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "不支持查询 unknown 的模型目录",
+                "body {body}"
+            );
+        }
+
+        let repo_path = dir.path().join("repo");
+        let repo_str = repo_path.to_string_lossy().into_owned();
+        assert_eq!(
+            agent_options_dir(&st, &json!({"root": repo_str, "provider": "codex"}))?,
+            repo_path.as_path()
+        );
+        assert_eq!(
+            agent_options_dir(&st, &json!({"root": " /repo/a ", "provider": "codex"}))?,
+            Path::new(" /repo/a ")
+        );
+
+        for invalid in [json!(123), json!(true), json!([]), json!({})] {
+            let body = json!({"root": invalid, "provider": "codex"});
+            let dir_err = agent_options_dir(&st, &body).unwrap_err();
+            assert_eq!(dir_err.to_string(), "字段 root 无效", "body {body}");
+            assert_eq!(
+                classify_error_code(&dir_err.to_string()),
+                Some("ERR_INVALID_ARGUMENT")
+            );
+
+            let dispatch_err = dispatch(&st, "/agent-options", &body, None).unwrap_err();
+            assert_eq!(dispatch_err.to_string(), "字段 root 无效", "body {body}");
+        }
+
+        Ok(())
     }
 }

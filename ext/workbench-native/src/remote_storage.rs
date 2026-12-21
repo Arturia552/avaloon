@@ -432,7 +432,13 @@ pub fn request_response_with_conn(
         ensure!(body.is_object(), "请求格式无效");
         match route {
             "/projects" => {}
-            "/open" | "/snapshot" | "/coordinator" | "/skills" | "/agent-options" => {
+            "/agent-options" => {
+                if let Some(root) = bridge::optional_agent_options_root(&body)? {
+                    let canonical = authorized_root(db, root)?;
+                    body["root"] = json!(canonical);
+                }
+            }
+            "/open" | "/snapshot" | "/coordinator" | "/skills" => {
                 let key = if route == "/open" { "path" } else { "root" };
                 if route != "/skills" || body[key].as_str().is_some_and(|p| !p.is_empty()) {
                     body[key] = json!(authorized_root(db, field(&body, key)?)?);
@@ -879,6 +885,137 @@ mod tests {
             );
             assert!(visible_topic(&st, &owner, topic)?, "owner: {topic}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_agent_options_allows_empty_root_and_enforces_whitelist_for_non_empty_root()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        st.read(|db| {
+            db.execute_batch(
+                "INSERT INTO remote_devices(id,name,public_key,kind,created_at,last_seen_at) VALUES
+                    ('phone','Phone','pk-phone','mobile',1,1),
+                    ('owner','Owner PC','pk-owner','owner_pc',1,1);",
+            )?;
+            Ok(())
+        })?;
+
+        let mobile = Device {
+            id: "phone",
+            public_key: "pk-phone",
+        };
+        let owner = Device {
+            id: "owner",
+            public_key: "pk-owner",
+        };
+        let unpaired = Device {
+            id: "unpaired",
+            public_key: "pk-unpaired",
+        };
+
+        for body in [
+            json!({"provider": "unknown"}),
+            json!({"root": null, "provider": "unknown"}),
+            json!({"root": "", "provider": "unknown"}),
+            json!({"root": " \t\r\n ", "provider": "unknown"}),
+        ] {
+            let unauth_err = request(&st, &unpaired, "/agent-options", body.clone()).unwrap_err();
+            assert_eq!(unauth_err.to_string(), "设备尚未授权", "unpaired {body}");
+
+            for device in [mobile, owner] {
+                let err = request(&st, &device, "/agent-options", body.clone()).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "不支持查询 unknown 的模型目录",
+                    "device {} body {body}",
+                    device.id
+                );
+            }
+        }
+
+        for invalid in [json!(123), json!(true), json!([]), json!({})] {
+            let body = json!({"root": invalid, "provider": "unknown"});
+            for device in [mobile, owner] {
+                let err = request(&st, &device, "/agent-options", body.clone()).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "字段 root 无效",
+                    "device {} body {body}",
+                    device.id
+                );
+            }
+        }
+
+        for device in [mobile, owner] {
+            let unlisted_err = request(
+                &st,
+                &device,
+                "/agent-options",
+                json!({"root": "/repo/unlisted", "provider": "unknown"}),
+            )
+            .unwrap_err();
+            assert_eq!(
+                unlisted_err.to_string(),
+                "仓库不在桌面列表中",
+                "device {} unlisted",
+                device.id
+            );
+        }
+
+        st.read(|db| {
+            db.execute_batch(
+                "INSERT INTO projects(root) VALUES('/repo/listed');
+                 INSERT INTO listed_projects(root) VALUES('/repo/listed');",
+            )?;
+            Ok(())
+        })?;
+
+        for device in [mobile, owner] {
+            let listed_err = request(
+                &st,
+                &device,
+                "/agent-options",
+                json!({"root": "/repo/listed", "provider": "unknown"}),
+            )
+            .unwrap_err();
+            assert_eq!(
+                listed_err.to_string(),
+                "不支持查询 unknown 的模型目录",
+                "device {} listed",
+                device.id
+            );
+
+            let padded_err = request(
+                &st,
+                &device,
+                "/agent-options",
+                json!({"root": " /repo/listed ", "provider": "unknown"}),
+            )
+            .unwrap_err();
+            assert_eq!(
+                padded_err.to_string(),
+                "仓库不在桌面列表中",
+                "device {} padded",
+                device.id
+            );
+
+            let unlisted_err = request(
+                &st,
+                &device,
+                "/agent-options",
+                json!({"root": "/repo/unlisted", "provider": "unknown"}),
+            )
+            .unwrap_err();
+            assert_eq!(
+                unlisted_err.to_string(),
+                "仓库不在桌面列表中",
+                "device {} still unlisted",
+                device.id
+            );
+        }
+
         Ok(())
     }
 }
