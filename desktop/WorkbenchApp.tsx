@@ -22,7 +22,7 @@ import {createPeerStore,type PeerStore} from './store/peerStore';
 import {createQuotaStore,type QuotaStore,type QuotaTarget} from './store/quotaStore';
 
 export type {LayoutStorage};
-export type SettingsTab='runtime'|'remote'|'update';
+export type SettingsTab='runtime'|'remote';
 export type OpenAuthLoginOptions={
   provider:AuthProviderId;
   machineId?:string;
@@ -322,7 +322,6 @@ export function WorkbenchApp(p:{
   const tabs=computed<readonly SettingsTab[]>(()=>{
     const list:SettingsTab[]=['runtime'];
     if(p.remoteSettings)list.push('remote');
-    if(p.apkSettings || p.windowsUpdate)list.push('update');
     return list;
   });
   const updateStatusDot=computed<UpdateStatusDot|undefined>(()=>
@@ -986,14 +985,11 @@ export function WorkbenchApp(p:{
         <View class={dialog?'pb-2':'px-4 pb-2'} style={dialog?dialogStyles.body:undefined}>
           <AppTabs variant="segmented" orientation="horizontal" accessibilityLabel="设置分类"
             align={mobileSheet?'stretch':undefined} equal={mobileSheet}>
-            <AppTab label={shortSettingsTabs()?'环境':'运行环境'} accessibilityLabel="运行环境" selected={displayTab()==='runtime'} onPress={()=>settingsTab.set('runtime')}/>
+            <AppTab label={shortSettingsTabs()?'环境':'运行环境'} accessibilityLabel="运行环境" selected={displayTab()==='runtime'}
+              dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
+              onPress={()=>settingsTab.set('runtime')}/>
             <If when={!!p.remoteSettings}>
               <AppTab label={shortSettingsTabs()?'远程':'远程访问'} accessibilityLabel="远程访问" selected={displayTab()==='remote'} onPress={()=>settingsTab.set('remote')}/>
-            </If>
-            <If when={!!p.apkSettings || !!p.windowsUpdate}>
-              <AppTab label={shortSettingsTabs()?'更新':'更新版本'} accessibilityLabel="更新版本" selected={displayTab()==='update'}
-                dot={updateStatusDot()?.tone} dotActivity={updateStatusDot()?.activity} dotPulse={updateStatusDot()?.pulse}
-                onPress={()=>settingsTab.set('update')}/>
             </If>
           </AppTabs>
         </View>
@@ -1006,12 +1002,15 @@ export function WorkbenchApp(p:{
               <If when={displayTab()==='runtime'}>
                 <View class={layoutSpace.sectionGap}>
                   <If when={platform.os!=='web'}><FontScaleSettings/></If>
+                  <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()} compact={compact()}/>}</If>
+                  {p.apkSettings?.()}
                   <SystemPanel
                     root={()=>runtimeMachineId()==='local'?localRepo.activeRepo():(peerStore?.getStore(runtimeMachineId()).activeRepo()??'')}
                     targetKey={runtimeMachineId}
                     request={runtimeRequest()}
                     remote={mobile}
                     remoteMachineName={runtimeMachineName()}
+                    hideAppVersion={!!p.windowsUpdate}
                     quota={systemPanelQuota()}
                     auth={authStore}
                     activeTasks={runtimeActiveTasks}
@@ -1029,10 +1028,6 @@ export function WorkbenchApp(p:{
               </If>
               <If when={displayTab()==='remote'}>
                 {p.remoteSettings?.(closeSettings)}
-              </If>
-              <If when={displayTab()==='update'}>
-                <If when={p.windowsUpdate}>{update=><WindowsUpdateSettings update={update()} compact={compact()}/>}</If>
-                {p.apkSettings?.()}
               </If>
             </>
           </If>
@@ -1143,13 +1138,19 @@ export function WorkbenchApp(p:{
         run:commands.addRepo.run
       });
     }
+    const hasWindowsUpdate=!!p.windowsUpdate;
     list.push({
       id:'settings',
       label:settingsTitle(),
-      description:p.remoteSettings?'运行环境与远程访问':'查看引擎版本',
+      description:p.remoteSettings
+        ? (hasWindowsUpdate?'运行环境、检查更新与远程访问':'运行环境与远程访问')
+        : (hasWindowsUpdate?'查看引擎版本与检查更新':'查看引擎版本'),
       icon:'settings',
       shortcut:commands.openRuntime.shortcut,
-      keywords:['settings','config','runtime','打开设置','运行环境','引擎版本','偏好配置'],
+      keywords:[
+        'settings','config','runtime','打开设置','运行环境','引擎版本','偏好配置',
+        ...(hasWindowsUpdate?['update','upgrade','version','更新','更新版本','检查更新','版本']:[])
+      ],
       run:()=>openSettings('runtime')
     });
     return list;

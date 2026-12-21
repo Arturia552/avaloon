@@ -426,6 +426,7 @@ type SystemProps={
   request:RequestFn;
   remote?:boolean;
   remoteMachineName?:string;
+  hideAppVersion?:boolean;
   quota?:QuotaStore;
   auth?:AuthStore;
   activeTasks?:()=>number;
@@ -449,6 +450,7 @@ export function SystemPanel(p:SystemProps & {root:()=>string;targetKey?:()=>stri
         request={p.request}
         remote={p.remote}
         remoteMachineName={p.remoteMachineName}
+        hideAppVersion={p.hideAppVersion}
         quota={p.quota}
         auth={p.auth}
         activeTasks={p.activeTasks}
@@ -465,7 +467,8 @@ export function SystemPanel(p:SystemProps & {root:()=>string;targetKey?:()=>stri
 
 function SystemDetails(p:SystemProps){
   const isRemotePeer=()=>!p.remote && !!p.remoteMachineName;
-  const appVersion=!p.remote && !isRemotePeer() && platform.desktop?appInfo().version:undefined;
+  const showAppVersion=()=>!p.hideAppVersion && !p.remote && !isRemotePeer() && platform.desktop;
+  const appVersion=()=>showAppVersion()?appInfo().version:undefined;
   const info=computed(async({signal})=>untracked(()=>p.request<System>('/system',{},{signal})));
   const copying=signal('');
   let closed=false;
@@ -740,10 +743,10 @@ function SystemDetails(p:SystemProps){
               {data().release}
             </Text>
           </View>
-          <If when={!p.remote && !isRemotePeer() && platform.desktop}>
+          <If when={showAppVersion()}>
             <View class="flex-row items-center justify-between gap-3 pt-3 border-t border-border/50">
               <Text class={captionClass} style={description}>应用版本</Text>
-              <Text class={valueMediumClass} style={tabular}>{appVersion?'Avalonz v'+appVersion:'未知'}</Text>
+              <Text class={valueMediumClass} style={tabular}>{appVersion()?'Avalonz v'+appVersion():'未知'}</Text>
             </View>
           </If>
           <View class="flex-row items-center justify-between gap-3 pt-3 border-t border-border/50">
