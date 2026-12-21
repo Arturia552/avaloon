@@ -26,6 +26,7 @@ pub(crate) mod diff;
 mod discussion;
 pub(crate) mod merge;
 mod planning;
+pub(crate) mod predict;
 pub(crate) mod review;
 mod routes;
 pub(crate) mod session_search;

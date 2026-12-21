@@ -28,6 +28,7 @@ pub(crate) enum CodexPolicy {
     NativeDirect,
     Worker(Subagents),
     SourceQuestion,
+    ComposerPredict,
 }
 
 pub(super) struct CodexRequest {
@@ -69,20 +70,20 @@ const SOURCE_DISABLED: &[&str] = &["plugins", "apps", "hooks", "shell_tool", "un
 impl CodexPolicy {
     fn disabled_features(self) -> &'static [&'static str] {
         match self {
-            Self::SourceQuestion => SOURCE_DISABLED,
+            Self::SourceQuestion | Self::ComposerPredict => SOURCE_DISABLED,
             Self::Coordinator | Self::NativeDirect | Self::ReadOnly | Self::Worker(_) => &[],
         }
     }
 
     pub(super) fn restricts_mcp(self) -> bool {
-        matches!(self, Self::SourceQuestion)
+        matches!(self, Self::SourceQuestion | Self::ComposerPredict)
     }
 
     fn subagent_override(self) -> Option<bool> {
         match self {
             Self::Coordinator | Self::NativeDirect => None,
             Self::Worker(subagents) => Some(subagents == Subagents::Enabled),
-            Self::ReadOnly | Self::SourceQuestion => Some(false),
+            Self::ReadOnly | Self::SourceQuestion | Self::ComposerPredict => Some(false),
         }
     }
 

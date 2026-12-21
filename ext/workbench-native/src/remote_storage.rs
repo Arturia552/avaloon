@@ -337,7 +337,10 @@ fn authorize_discuss_attachments(
 pub fn visible_topic(st: &State, device: &Device<'_>, topic: &str) -> Result<bool> {
     st.read_snapshot(|db| {
         let _ = authorize_grant(db, device)?;
-        if matches!(topic, "attention" | "auth" | "quota" | "*") {
+        if matches!(
+            topic,
+            "attention" | "auth" | "quota" | crate::repo::predict::CONFIG_TOPIC | "*"
+        ) {
             return Ok(true);
         }
         root_visible(db, topic)
@@ -555,6 +558,13 @@ pub fn request_response_with_conn(
             }
             "/system" | "/quota" => {}
             route if crate::auth::is_route(route) => {}
+            crate::repo::predict::CONFIG_ROUTE | crate::repo::predict::CONFIGURE_ROUTE => {}
+            crate::repo::predict::PREDICT_ROUTE | crate::repo::predict::CANCEL_ROUTE => {
+                let canonical = authorized_root(db, field(&body, "root")?)?;
+                body["root"] = json!(canonical);
+                let rid = field(&body, "requirement")?;
+                authorize_session(db, &canonical, rid)?;
+            }
             "/apk/start" | "/apk/status" | "/apk/chunk" | "/apk/received" => {}
             "/attachments/upload" | "/attachments/cancel" => {}
             "/attachments/preview" => {

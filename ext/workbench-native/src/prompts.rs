@@ -120,6 +120,31 @@ const TASKS_TOTAL_CHARS: usize = 16_000;
 const PLAN_TASKS_TOTAL_CHARS: usize = 6_000;
 const HANDOFF_MAX_CHARS: usize = 4_000;
 
+const PREDICT_GOAL_MAX_CHARS: usize = 300;
+const PREDICT_ERROR_MAX_CHARS: usize = 800;
+const PREDICT_MESSAGE_MAX_CHARS: usize = 1_200;
+const PREDICT_LATEST_MESSAGE_MAX_CHARS: usize = 2_400;
+const PREDICT_MESSAGES_TOTAL_CHARS: usize = 4_800;
+const PREDICT_PLAN_MAX_CHARS: usize = 1_200;
+const PREDICT_DISCUSSION_MAX_CHARS: usize = 1_200;
+const PREDICT_TASKS_TOTAL_CHARS: usize = 2_000;
+const PREDICT_VERIFICATION_ITEM_MAX_CHARS: usize = 400;
+const PREDICT_VERIFICATION_TOTAL_CHARS: usize = 800;
+const PREDICT_REVIEW_SUMMARY_MAX_CHARS: usize = 400;
+const PREDICT_REVIEW_FINDINGS_MAX_ITEMS: usize = 6;
+const PREDICT_REVIEW_FINDING_TITLE_MAX_CHARS: usize = 120;
+
+const COMPOSER_PREDICT_PREFIX: &str = concat!(
+    "你是开发工作台输入框的下一句回复预测器。根据当前会话状态、近期对话、待确认计划、澄清问题、任务进展与审查或验证结果，预测用户下一步最可能发送的一句简短消息。\n",
+    "要求：\n",
+    "- 仅基于给定上下文预测，不要调用任何工具、命令、MCP、插件、联网搜索或读取工作区文件。\n",
+    "- 站在用户视角，用与用户最近消息一致的语言（默认简洁中文）输出可直接发送的单句指令或回复，不加引号、编号、解释或前后缀。\n",
+    "- 长度尽量控制在 8 到 48 字之间，不超过 120 字，单行输出。\n",
+    "- 若有待回答的澄清选择题或推荐方案，优先预测最自然的选择或确认；若有就绪候选、失败任务、审查问题或冲突，优先预测最合理的下一步动作。\n",
+    "- 若对话已自然结束、当前无明显后续动作或信息不足，将 suggestion 设为 null。\n",
+    "- 严禁编造上下文中不存在的文件名、命令或需求细节。"
+);
+
 /// Resolved skill content injected into a prompt inside `<skill_reference>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SkillReference {
@@ -315,6 +340,16 @@ pub(crate) struct CandidateSimplifyPrompt<'a> {
     pub head: &'a str,
     pub nsh_restrictions: bool,
     pub skill_body: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ComposerPredictPrompt<'a> {
+    pub session: &'a Value,
+    pub messages: &'a [Value],
+    pub tasks: &'a [Value],
+    pub verification: &'a [Value],
+    pub review: Option<&'a Value>,
+    pub discussion: Option<&'a Value>,
 }
 
 pub(crate) fn take_suffix_chars(text: &str, count: usize) -> &str {
@@ -1313,6 +1348,220 @@ pub(crate) fn candidate_simplify_prompt(input: &CandidateSimplifyPrompt<'_>) -> 
     );
     out.push_str(&host_constraints(&rules));
     out
+}
+
+fn predict_attachment_summary(attachments: &Value) -> Option<String> {
+    let names: Vec<&str> = attachments
+        .as_array()?
+        .iter()
+        .filter_map(|item| {
+            item["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .take(6)
+        .collect();
+    (!names.is_empty()).then(|| format!("附件：{}", names.join("、")))
+}
+
+fn budget_predict_review(review: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(status) = review.get("status").and_then(Value::as_str) {
+        out.insert("status".into(), json!(status));
+    }
+    if let Some(summary) = review
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (capped, _) = truncate_head_tail_counted(summary, PREDICT_REVIEW_SUMMARY_MAX_CHARS);
+        out.insert("summary".into(), json!(capped));
+    }
+    if let Some(error) = review
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (capped, _) = truncate_head_tail_counted(error, PREDICT_REVIEW_SUMMARY_MAX_CHARS);
+        out.insert("error".into(), json!(capped));
+    }
+    if let Some(status) = review
+        .get("submission")
+        .and_then(|s| s.get("status"))
+        .and_then(Value::as_str)
+    {
+        out.insert("submissionStatus".into(), json!(status));
+    }
+    if let Some(findings) = review.get("findings").and_then(Value::as_array)
+        && !findings.is_empty()
+    {
+        out.insert("totalFindings".into(), json!(findings.len()));
+        let compact: Vec<Value> = findings
+            .iter()
+            .take(PREDICT_REVIEW_FINDINGS_MAX_ITEMS)
+            .map(|item| {
+                let mut entry = Map::new();
+                if let Some(priority) = item.get("priority").and_then(Value::as_str) {
+                    entry.insert("priority".into(), json!(priority));
+                }
+                if let Some(title) = item.get("title").and_then(Value::as_str) {
+                    let (capped, _) =
+                        truncate_chars_counted(title.trim(), PREDICT_REVIEW_FINDING_TITLE_MAX_CHARS);
+                    entry.insert("title".into(), json!(capped));
+                }
+                if let Some(path) = item.get("path").and_then(Value::as_str) {
+                    entry.insert("path".into(), json!(path));
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        out.insert("findings".into(), Value::Array(compact));
+    }
+    Value::Object(out)
+}
+
+fn budget_composer_predict_context(input: &ComposerPredictPrompt<'_>) -> Value {
+    let previous_discussion = input.discussion.unwrap_or(&Value::Null);
+    let mut session = input.session.clone();
+    if session.is_object() {
+        cap_field(&mut session, "goal", PREDICT_GOAL_MAX_CHARS);
+        if let Some(Value::String(error)) = session.get_mut("error") {
+            *error = truncate_verification_log(error, PREDICT_ERROR_MAX_CHARS);
+        }
+        if let Some(question) = session.get_mut("question") {
+            budget_question(question);
+        }
+        if let Some(plan) = session.get_mut("plan") {
+            if let Some(raw) = plan.as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+            {
+                *plan = parsed;
+            }
+            if plan.is_object() {
+                budget_plan(plan, previous_discussion, PREDICT_DISCUSSION_MAX_CHARS);
+                budget_tasks(plan, &Value::Null, PREDICT_PLAN_MAX_CHARS, |_| true);
+            } else {
+                cap_field(&mut session, "plan", PREDICT_PLAN_MAX_CHARS);
+            }
+        }
+    }
+
+    let mut messages: Vec<Value> = input
+        .messages
+        .iter()
+        .map(|msg| {
+            let mut item = Map::new();
+            item.insert("role".into(), msg["role"].clone());
+            let raw_content = msg["content"].as_str().unwrap_or("");
+            let content = if raw_content.trim().is_empty() {
+                predict_attachment_summary(&msg["attachments"]).unwrap_or_default()
+            } else {
+                raw_content.to_owned()
+            };
+            item.insert("content".into(), Value::String(content));
+            if let Some(target) = msg.get("targetTaskId").filter(|v| !v.is_null()) {
+                item.insert("targetTaskId".into(), target.clone());
+            }
+            Value::Object(item)
+        })
+        .collect();
+    let latest_lead = messages.iter().rposition(is_non_user_message);
+    budget_history(
+        &mut messages,
+        None,
+        latest_lead,
+        PREDICT_MESSAGE_MAX_CHARS,
+        PREDICT_LATEST_MESSAGE_MAX_CHARS,
+        PREDICT_MESSAGES_TOTAL_CHARS,
+    );
+
+    let mut payload = json!({
+        "session": session,
+        "messages": messages,
+    });
+
+    if let Some(discussion) = input.discussion
+        && discussion.is_object()
+    {
+        let mut budgeted = discussion.clone();
+        budget_discussion(&mut budgeted, PREDICT_DISCUSSION_MAX_CHARS);
+        payload["discussion"] = budgeted;
+    }
+
+    if !input.tasks.is_empty() {
+        let compact_tasks: Vec<Value> = input
+            .tasks
+            .iter()
+            .map(|task| {
+                let mut item = Map::new();
+                for key in ["plan_key", "state", "stage", "error", "summary"] {
+                    if let Some(val) = task.get(key).filter(|v| !v.is_null()) {
+                        item.insert(key.into(), val.clone());
+                    }
+                }
+                if let Some(def) = task.get("definition").and_then(Value::as_object) {
+                    let mut compact_def = Map::new();
+                    for key in ["title", "delivery"] {
+                        if let Some(val) = def.get(key).filter(|v| !v.is_null()) {
+                            compact_def.insert(key.into(), val.clone());
+                        }
+                    }
+                    if !compact_def.is_empty() {
+                        item.insert("definition".into(), Value::Object(compact_def));
+                    }
+                }
+                Value::Object(item)
+            })
+            .collect();
+        payload["tasks"] = Value::Array(compact_tasks);
+        budget_tasks(&mut payload, &Value::Null, PREDICT_TASKS_TOTAL_CHARS, |_| true);
+    }
+
+    if !input.verification.is_empty() {
+        let verification = truncate_verification_logs(
+            input.verification,
+            PREDICT_VERIFICATION_ITEM_MAX_CHARS,
+            PREDICT_VERIFICATION_TOTAL_CHARS,
+        );
+        if !verification.is_empty() {
+            payload["verification"] = Value::Array(verification);
+        }
+    }
+
+    if let Some(review) = input.review
+        && review.is_object()
+    {
+        let compact = budget_predict_review(review);
+        if compact.as_object().is_some_and(|obj| !obj.is_empty()) {
+            payload["review"] = compact;
+        }
+    }
+
+    payload
+}
+
+/// Builds the budgeted composer-prediction prompt, split for providers with system prompts.
+#[must_use]
+pub(crate) fn composer_predict_invocation_prompt(
+    provider: &str,
+    input: &ComposerPredictPrompt<'_>,
+) -> (Option<String>, String) {
+    let mut prefix_and_skills = COMPOSER_PREDICT_PREFIX.to_owned();
+    let rules = format!(
+        "- 范围与只读约束：{READ_ONLY_RULES}\n- 验证禁令：{READ_ONLY_VERIFICATION}\n- 输出格式：严格按 JSON Schema 返回对象，只包含 suggestion 字段。"
+    );
+    let host_constraints = append_skills(&mut prefix_and_skills, &[], &rules);
+    let user = budget_composer_predict_context(input).to_string();
+    PromptSections {
+        prefix_and_skills,
+        host_constraints,
+        user,
+        has_handoff: false,
+    }
+    .into_invocation(provider)
 }
 
 /// Builds the ACP structured-output schema instruction block.

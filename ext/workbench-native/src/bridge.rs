@@ -268,6 +268,7 @@ pub(crate) fn dispatch_with_conn(
         }
         "/quota" => crate::quota::request(st, body),
         route if crate::auth::is_route(route) => crate::auth::request(st, route, body, device),
+        route if repo::predict::is_route(route) => repo::predict::request(st, route, body),
         "/source/question" => {
             let question = field(body, "question")?;
             let reference = field(&body["reference"], "text")?;
@@ -494,6 +495,11 @@ async fn value_request(st: Arc<State>, path: String, mut body: Value) -> Result<
             .await
             .map_err(anyhow_error);
     }
+    if repo::predict::is_route(&path) {
+        return repo::predict::request_async(&st, &path, &body)
+            .await
+            .map_err(anyhow_error);
+    }
     if path.starts_with("/remote/") || path.starts_with("/peers/") {
         let transport = st.peer_transport();
         let value = if path == "/peers/rpc" {
@@ -519,7 +525,7 @@ async fn value_request(st: Arc<State>, path: String, mut body: Value) -> Result<
 }
 
 async fn json_request(st: Arc<State>, path: String, payload: String) -> Result<String, JsError> {
-    if path == "/quota" || crate::auth::is_route(&path) {
+    if path == "/quota" || crate::auth::is_route(&path) || repo::predict::is_route(&path) {
         let body =
             serde_json::from_str(&payload).map_err(|e| error_code("ERR_INVALID_ARGUMENT", e))?;
         drop(payload);

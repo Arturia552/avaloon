@@ -1,0 +1,654 @@
+use crate::{
+    AgentConfig, process, prompts,
+    state::{State, field, json_hash, one, rows},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
+
+pub(crate) const CONFIG_ROUTE: &str = "/composer/predict/config";
+pub(crate) const CONFIGURE_ROUTE: &str = "/composer/predict/configure";
+pub(crate) const PREDICT_ROUTE: &str = "/composer/predict";
+pub(crate) const CANCEL_ROUTE: &str = "/composer/predict/cancel";
+pub(crate) const CONFIG_TOPIC: &str = "composer-predict-config";
+
+const PREDICT_TIMEOUT: Duration = Duration::from_secs(20);
+const PREDICT_MESSAGES_LIMIT: i64 = 8;
+const PREDICT_OLDER_MESSAGE_SQL_CAP: i64 = 1_201;
+const PREDICT_VERIFICATION_LIMIT: i64 = 3;
+const PREDICT_SUGGESTION_MAX_CHARS: usize = 200;
+
+pub(crate) fn is_route(path: &str) -> bool {
+    matches!(
+        path,
+        CONFIG_ROUTE | CONFIGURE_ROUTE | PREDICT_ROUTE | CANCEL_ROUTE
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ComposerPredictConfig {
+    pub enabled: bool,
+    pub model: Option<AgentConfig>,
+}
+
+impl Default for ComposerPredictConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: None,
+        }
+    }
+}
+
+/// 输入框下一句预测结果。
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PredictOutput {
+    /// 预测用户下一步最可能发送的一句简短消息；无合适预测时填 null。
+    suggestion: Option<String>,
+}
+
+static PREDICT_SCHEMA: LazyLock<String> = LazyLock::new(|| {
+    super::schema::<PredictOutput>().expect("composer predict JSON Schema is valid")
+});
+
+fn normalize_optional_token(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "default")
+}
+
+fn normalize_agent_config(mut config: AgentConfig) -> Result<AgentConfig> {
+    let provider = config.provider.trim().to_owned();
+    let _ = process::Cli::try_from(provider.as_str())?;
+    config.provider = provider;
+    config.model = normalize_optional_token(config.model);
+    config.effort = normalize_optional_token(config.effort);
+    if let Some(model) = &config.model {
+        ensure!(
+            model.chars().count() <= 256 && !model.chars().any(char::is_control),
+            "预测模型名称无效"
+        );
+    }
+    if let Some(effort) = &config.effort {
+        ensure!(
+            effort.chars().count() <= 64 && !effort.chars().any(char::is_control),
+            "预测推理强度无效"
+        );
+    }
+    Ok(config)
+}
+
+fn parse_optional_string(body: &Value, key: &str) -> Result<Option<String>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Some(_) => bail!("字段 {key} 无效"),
+    }
+}
+
+fn read_config_in(db: &Connection) -> Result<ComposerPredictConfig> {
+    let row: Option<(i64, Option<String>)> = db
+        .query_row(
+            "SELECT enabled, model_config FROM composer_predict_config WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((enabled, raw_model)) = row else {
+        return Ok(ComposerPredictConfig::default());
+    };
+    let model = raw_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(serde_json::from_str::<AgentConfig>)
+        .transpose()
+        .context("读取预测模型配置失败")?
+        .map(normalize_agent_config)
+        .transpose()?;
+    Ok(ComposerPredictConfig {
+        enabled: enabled != 0,
+        model,
+    })
+}
+
+fn config_sync(st: &State) -> Result<Value> {
+    let config = st.read_snapshot(read_config_in)?;
+    Ok(serde_json::to_value(config)?)
+}
+
+fn configure_sync(st: &State, body: &Value) -> Result<Value> {
+    ensure!(body.is_object(), "请求格式无效");
+    let next_enabled = match body.get("enabled") {
+        None => None,
+        Some(v) => Some(v.as_bool().context("字段 enabled 必须为布尔值")?),
+    };
+    let next_model = match body.get("model") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => {
+            let parsed: AgentConfig =
+                serde_json::from_value(v.clone()).context("预测模型配置格式无效")?;
+            Some(Some(normalize_agent_config(parsed)?))
+        }
+    };
+
+    let saved = st.write(CONFIG_TOPIC, |db| {
+        let mut current = read_config_in(db)?;
+        if let Some(enabled) = next_enabled {
+            current.enabled = enabled;
+        }
+        if let Some(model) = next_model {
+            current.model = model;
+        }
+        let raw_model = current.model.as_ref().map(serde_json::to_string).transpose()?;
+        db.execute(
+            "INSERT INTO composer_predict_config(id, enabled, model_config)
+             VALUES(1, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                 enabled = excluded.enabled,
+                 model_config = excluded.model_config",
+            params![i64::from(current.enabled), raw_model],
+        )?;
+        Ok(current)
+    })?;
+    if !saved.enabled {
+        st.cancel_all_predicts();
+    }
+    Ok(serde_json::to_value(saved)?)
+}
+
+fn cancel_sync(st: &State, body: &Value) -> Result<Value> {
+    ensure!(body.is_object(), "请求格式无效");
+    let root = field(body, "root")?.trim();
+    ensure!(!root.is_empty(), "缺少字段 root");
+    let requirement = field(body, "requirement")?.trim();
+    ensure!(!requirement.is_empty(), "缺少字段 requirement");
+    let request_id = parse_optional_string(body, "requestId")?;
+    let cancelled = st.cancel_predict(root, requirement, request_id.as_deref());
+    Ok(json!({ "cancelled": cancelled }))
+}
+
+struct PredictSnapshot {
+    config: ComposerPredictConfig,
+    session_for_prompt: Value,
+    lead_config: AgentConfig,
+    messages: Vec<Value>,
+    tasks: Vec<Value>,
+    verification: Vec<Value>,
+    review: Option<Value>,
+    discussion: Option<Value>,
+    eligible: bool,
+    server_fingerprint: String,
+}
+
+fn compute_session_fingerprint(
+    session: &Value,
+    has_pending_analysis: bool,
+    messages: &[Value],
+    tasks: &[Value],
+    verification: &[Value],
+    review: Option<&Value>,
+) -> Result<String> {
+    let latest_message = messages.last().map(|m| {
+        json!({
+            "id": m["id"],
+            "role": m["role"],
+            "contentLen": m["content"].as_str().map_or(0, str::len),
+            "discussion": m["discussion"],
+        })
+    });
+    let task_states: Vec<Value> = tasks
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t["id"],
+                "state": t["state"],
+                "stage": t["stage"],
+                "error": t["error"],
+            })
+        })
+        .collect();
+    let review_state = review.map(|r| {
+        json!({
+            "version": r["version"],
+            "status": r["status"],
+            "submission": r["submission"]["status"],
+        })
+    });
+    let latest_verification_id = verification.last().map(|v| &v["id"]);
+    json_hash(&json!({
+        "id": session["id"],
+        "state": session["state"],
+        "rev": session["rev"],
+        "analyzing": session["analyzing"],
+        "plan": session["plan"],
+        "question": session["question"],
+        "error": session["error"],
+        "candidate": session["candidate"],
+        "readOnly": session["read_only"],
+        "hasPendingAnalysis": has_pending_analysis,
+        "messageCount": messages.len(),
+        "latestMessage": latest_message,
+        "tasks": task_states,
+        "review": review_state,
+        "latestVerificationId": latest_verification_id,
+    }))
+}
+
+fn load_predict_snapshot(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+) -> Result<PredictSnapshot> {
+    let config = read_config_in(db)?;
+    let session = one(
+        db,
+        "SELECT id, root, goal, state, rev, analyzing, plan, error,
+                question AS 'question:json', candidate, branch, base,
+                read_only, lead_config,
+                skip_module_verification, skip_full_verification, reviewer_enabled
+         FROM sessions WHERE id=?",
+        [requirement],
+    )
+    .context("会话不存在")?;
+    ensure!(session["root"] == root, "会话不属于此仓库");
+
+    let has_pending_analysis: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL)",
+        [requirement],
+        |r| r.get(0),
+    )?;
+
+    let messages = rows(
+        db,
+        "SELECT id, role, content, attachments AS 'attachments:json',
+                discussion AS 'discussion:json', target_task_id AS targetTaskId
+         FROM (
+             SELECT id, role,
+                    CASE WHEN id=(SELECT max(id) FROM messages WHERE requirement=?1)
+                         THEN content
+                         ELSE substr(content, 1, ?2)
+                    END AS content,
+                    attachments, discussion, target_task_id
+             FROM messages
+             WHERE requirement=?1
+             ORDER BY id DESC
+             LIMIT ?3
+         )
+         ORDER BY id ASC",
+        params![requirement, PREDICT_OLDER_MESSAGE_SQL_CAP, PREDICT_MESSAGES_LIMIT],
+    )?;
+
+    let discussion: Option<Value> = db
+        .query_row(
+            "SELECT discussion FROM messages
+             WHERE requirement=? AND discussion IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            [requirement],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    let tasks = rows(
+        db,
+        "WITH latest_summary AS (
+             SELECT task, json_extract(event,'$.text') AS summary,
+                    ROW_NUMBER() OVER (PARTITION BY task ORDER BY id DESC) AS rn
+             FROM timeline
+             WHERE requirement=?1 AND task IS NOT NULL AND json_extract(event,'$.kind')='summary'
+         )
+         SELECT t.id, t.plan_key, t.state, t.stage, t.error,
+                ls.summary AS summary,
+                t.definition AS 'definition:json'
+         FROM tasks t
+         LEFT JOIN latest_summary ls ON ls.task=t.id AND ls.rn=1
+         WHERE t.requirement=?1 AND t.enabled=1
+         ORDER BY t.ordinal, t.rowid",
+        [requirement],
+    )?;
+
+    let verification = rows(
+        db,
+        "SELECT id,
+                json_extract(event,'$.kind') kind,
+                coalesce(json_extract(event,'$.text'), json_extract(event,'$.error')) reason,
+                json_extract(event,'$.command') command,
+                json_extract(event,'$.status') status,
+                json_extract(event,'$.firstFailedCase') firstFailedCase
+         FROM (
+             SELECT id, event FROM timeline
+             WHERE requirement=?1
+               AND json_extract(event,'$.kind') IN ('verification','verification_decision','integration_conflict')
+             ORDER BY id DESC
+             LIMIT ?2
+         )
+         ORDER BY id ASC",
+        params![requirement, PREDICT_VERIFICATION_LIMIT],
+    )?;
+
+    let review = {
+        let current = super::review::current(db, &session)?;
+        (!current.is_null()).then_some(current)
+    };
+
+    let server_fingerprint = compute_session_fingerprint(
+        &session,
+        has_pending_analysis,
+        &messages,
+        &tasks,
+        &verification,
+        review.as_ref(),
+    )?;
+
+    let terminal_or_busy = session["analyzing"] == 1
+        || has_pending_analysis
+        || messages.is_empty()
+        || matches!(
+            session["state"].as_str(),
+            Some("deleting" | "handing_off" | "handed_off" | "delivering" | "merged" | "applied")
+        );
+
+    let lead_config = session["lead_config"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<AgentConfig>(raw).ok())
+        .and_then(|cfg| normalize_agent_config(cfg).ok())
+        .unwrap_or_default();
+
+    let session_for_prompt = json!({
+        "goal": session["goal"],
+        "state": session["state"],
+        "readOnly": session["read_only"] == 1,
+        "plan": session["plan"],
+        "question": session["question"],
+        "error": session["error"],
+        "hasCandidate": session["candidate"].as_str().is_some_and(|c| !c.trim().is_empty()),
+        "skipModuleVerification": session["skip_module_verification"] == 1,
+        "skipFullVerification": session["skip_full_verification"] == 1,
+        "reviewerEnabled": session["reviewer_enabled"] == 1,
+    });
+
+    Ok(PredictSnapshot {
+        config,
+        session_for_prompt,
+        lead_config,
+        messages,
+        tasks,
+        verification,
+        review,
+        discussion,
+        eligible: !terminal_or_busy,
+        server_fingerprint,
+    })
+}
+
+fn check_still_fresh(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    expected_fp: &str,
+) -> Result<(bool, bool)> {
+    let config = read_config_in(db)?;
+    if !config.enabled {
+        return Ok((false, false));
+    }
+    let Ok(snapshot) = load_predict_snapshot(db, root, requirement) else {
+        return Ok((true, false));
+    };
+    Ok((
+        true,
+        snapshot.eligible && snapshot.server_fingerprint == expected_fp,
+    ))
+}
+
+fn strip_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some((open, rest)) = trimmed.split_once('\n') else {
+        return trimmed;
+    };
+    if !open.trim_start().starts_with("```") {
+        return trimmed;
+    }
+    let Some((body, close)) = rest.rsplit_once('\n') else {
+        return trimmed;
+    };
+    if close.trim() == "```" {
+        body.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_suggestion(reply: &str) -> Option<String> {
+    let candidate = strip_code_fence(reply);
+    let parsed: PredictOutput = serde_json::from_str(candidate).ok()?;
+    let raw = parsed.suggestion?;
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty()
+        || collapsed.eq_ignore_ascii_case("null")
+        || collapsed.eq_ignore_ascii_case("none")
+        || collapsed.chars().count() > PREDICT_SUGGESTION_MAX_CHARS
+    {
+        return None;
+    }
+    Some(collapsed)
+}
+
+async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
+    ensure!(body.is_object(), "请求格式无效");
+    let root = field(body, "root")?.trim().to_owned();
+    ensure!(!root.is_empty(), "缺少字段 root");
+    let requirement = field(body, "requirement")?.trim().to_owned();
+    ensure!(!requirement.is_empty(), "缺少字段 requirement");
+    let request_id = parse_optional_string(body, "requestId")?;
+    let client_fingerprint = parse_optional_string(body, "fingerprint")?;
+
+    let snapshot = {
+        let st = Arc::clone(st);
+        let root = root.clone();
+        let requirement = requirement.clone();
+        tokio::task::spawn_blocking(move || {
+            st.read_snapshot(|db| load_predict_snapshot(db, &root, &requirement))
+        })
+        .await
+        .context("读取预测上下文任务异常退出")??
+    };
+
+    let response_fingerprint = client_fingerprint.unwrap_or_else(|| snapshot.server_fingerprint.clone());
+    if !snapshot.config.enabled {
+        st.cancel_predict_session(&requirement);
+        return Ok(json!({
+            "suggestion": Value::Null,
+            "fingerprint": response_fingerprint,
+            "disabled": true,
+        }));
+    }
+    if !snapshot.eligible {
+        st.cancel_predict_session(&requirement);
+        return Ok(json!({
+            "suggestion": Value::Null,
+            "fingerprint": response_fingerprint,
+        }));
+    }
+
+    let slot_guard = st.begin_predict(&root, &requirement, request_id);
+    let cancel = slot_guard.cancellation();
+
+    let effective_config = match snapshot.config.model {
+        Some(configured) => configured,
+        None => AgentConfig {
+            provider: snapshot.lead_config.provider,
+            model: snapshot.lead_config.model,
+            effort: None,
+        },
+    };
+
+    let prompt_input = prompts::ComposerPredictPrompt {
+        session: &snapshot.session_for_prompt,
+        messages: &snapshot.messages,
+        tasks: &snapshot.tasks,
+        verification: &snapshot.verification,
+        review: snapshot.review.as_ref(),
+        discussion: snapshot.discussion.as_ref(),
+    };
+    let (system_prompt, prompt) =
+        prompts::composer_predict_invocation_prompt(&effective_config.provider, &prompt_input);
+    let schema = PREDICT_SCHEMA.as_str();
+
+    let deadline = tokio::time::Instant::now() + PREDICT_TIMEOUT;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let exec_st = Arc::clone(st);
+    let exec_cancel = cancel.clone();
+    let exec_root = root.clone();
+    // Keep the inner execution un-aborted on timeout/cancel so provider cleanup always finishes.
+    tokio::spawn(async move {
+        let options_dir = if Path::new(&exec_root).is_dir() {
+            PathBuf::from(&exec_root)
+        } else {
+            exec_st.dir.clone()
+        };
+        let res = exec_st
+            .agent
+            .run_composer_predict_async(
+                &options_dir,
+                effective_config,
+                system_prompt.as_deref(),
+                &prompt,
+                schema,
+                PREDICT_TIMEOUT,
+                &exec_cancel,
+            )
+            .await;
+        let _ = done_tx.send(res);
+    });
+
+    enum Outcome {
+        Replied(String),
+        Cancelled,
+        TimedOut,
+        Failed(anyhow::Error),
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Outcome::Cancelled,
+        _ = tokio::time::sleep_until(deadline) => {
+            cancel.cancel();
+            Outcome::TimedOut
+        }
+        res = done_rx => match res {
+            Ok(Ok(reply)) => Outcome::Replied(reply),
+            Ok(Err(_)) if cancel.is_cancelled() => Outcome::Cancelled,
+            Ok(Err(err)) => Outcome::Failed(err),
+            Err(_) => Outcome::Failed(anyhow::anyhow!("输入框预测任务异常退出")),
+        },
+    };
+
+    let reply = match outcome {
+        Outcome::Replied(reply) => reply,
+        Outcome::Cancelled => {
+            return Ok(json!({
+                "suggestion": Value::Null,
+                "fingerprint": response_fingerprint,
+            }));
+        }
+        Outcome::TimedOut => {
+            log::warn!(
+                "输入框预测超时（{} 秒）: session={requirement}",
+                PREDICT_TIMEOUT.as_secs()
+            );
+            return Ok(json!({
+                "suggestion": Value::Null,
+                "fingerprint": response_fingerprint,
+            }));
+        }
+        Outcome::Failed(err) => {
+            log::warn!("输入框预测失败: session={requirement}: {err:#}");
+            return Ok(json!({
+                "suggestion": Value::Null,
+                "fingerprint": response_fingerprint,
+            }));
+        }
+    };
+
+    let suggestion = parse_suggestion(&reply);
+    if suggestion.is_none() || cancel.is_cancelled() {
+        return Ok(json!({
+            "suggestion": Value::Null,
+            "fingerprint": response_fingerprint,
+        }));
+    }
+
+    let (enabled, fresh) = {
+        let st = Arc::clone(st);
+        let root = root.clone();
+        let requirement = requirement.clone();
+        let expected_fp = snapshot.server_fingerprint;
+        tokio::task::spawn_blocking(move || {
+            st.read_snapshot(|db| check_still_fresh(db, &root, &requirement, &expected_fp))
+        })
+        .await
+        .context("校验预测结果新鲜度任务异常退出")??
+    };
+    if !enabled {
+        return Ok(json!({
+            "suggestion": Value::Null,
+            "fingerprint": response_fingerprint,
+            "disabled": true,
+        }));
+    }
+    if !fresh || cancel.is_cancelled() {
+        return Ok(json!({
+            "suggestion": Value::Null,
+            "fingerprint": response_fingerprint,
+        }));
+    }
+
+    drop(slot_guard);
+    Ok(json!({
+        "suggestion": suggestion,
+        "fingerprint": response_fingerprint,
+    }))
+}
+
+pub(crate) async fn request_async(st: &Arc<State>, route: &str, body: &Value) -> Result<Value> {
+    match route {
+        CONFIG_ROUTE => {
+            let st = Arc::clone(st);
+            tokio::task::spawn_blocking(move || config_sync(&st))
+                .await
+                .context("读取预测配置任务异常退出")?
+        }
+        CONFIGURE_ROUTE => {
+            let st = Arc::clone(st);
+            let body = body.clone();
+            tokio::task::spawn_blocking(move || configure_sync(&st, &body))
+                .await
+                .context("保存预测配置任务异常退出")?
+        }
+        PREDICT_ROUTE => predict_async(st, body).await,
+        CANCEL_ROUTE => cancel_sync(st, body),
+        _ => bail!("不支持的预测路由 {route}"),
+    }
+}
+
+pub(crate) fn request(st: &Arc<State>, route: &str, body: &Value) -> Result<Value> {
+    match route {
+        CONFIG_ROUTE => config_sync(st),
+        CONFIGURE_ROUTE => configure_sync(st, body),
+        CANCEL_ROUTE => cancel_sync(st, body),
+        PREDICT_ROUTE => process::runtime()?.block_on(predict_async(st, body)),
+        _ => bail!("不支持的预测路由 {route}"),
+    }
+}

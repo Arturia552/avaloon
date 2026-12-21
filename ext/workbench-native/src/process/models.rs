@@ -13,6 +13,42 @@ use tokio::sync::Mutex;
 const TTL: Duration = Duration::from_secs(300);
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Selects the lowest-cost reasoning effort identifier from a provider's supported list.
+pub(super) fn lowest_effort<'a>(efforts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    fn rank(id: &str) -> Option<u8> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" => Some(0),
+            "minimal" | "min" | "xlow" => Some(1),
+            "low" => Some(2),
+            "medium" | "med" | "normal" => Some(3),
+            "high" => Some(4),
+            "xhigh" | "extra_high" | "extra-high" | "very_high" | "very-high" => Some(5),
+            "max" | "maximum" => Some(6),
+            "ultra" => Some(7),
+            _ => None,
+        }
+    }
+
+    let mut first: Option<&str> = None;
+    let mut best: Option<(u8, &str)> = None;
+    for raw in efforts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(trimmed);
+        }
+        if let Some(score) = rank(trimmed)
+            && best.is_none_or(|(best_score, _)| score < best_score)
+        {
+            best = Some((score, trimmed));
+        }
+    }
+    best.map(|(_, id)| id.to_owned())
+        .or_else(|| first.map(str::to_owned))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
@@ -102,6 +138,12 @@ impl Catalog {
             "模型 {id} 不支持图片输入，请切换模型或移除图片"
         );
         Ok(())
+    }
+
+    fn lowest_effort(&self, model: Option<&str>) -> Option<String> {
+        let id = model.or(self.default_model.as_deref())?;
+        let entry = self.models.iter().find(|m| m.id == id)?;
+        lowest_effort(entry.efforts.iter().map(|e| e.id.as_str()))
     }
 }
 
@@ -232,5 +274,26 @@ impl Agent {
                 .validate(role, images);
         }
         self.models.get(dir, false).await?.validate(role, images)
+    }
+
+    pub(super) async fn codex_lowest_effort_async(
+        &self,
+        dir: &Path,
+        model: Option<&str>,
+    ) -> Result<Option<String>> {
+        let model = model
+            .map(str::trim)
+            .filter(|&m| !m.is_empty() && m != "default");
+        #[cfg(test)]
+        if let Some(data) = &self.mock_models {
+            let catalog = Catalog::new(serde_json::from_value(data.clone())?, &Value::Null)?;
+            return Ok(catalog.lowest_effort(model));
+        }
+        #[cfg(test)]
+        if self.mock.is_some() {
+            return Ok(None);
+        }
+        let catalog = self.models.get(dir, false).await?;
+        Ok(catalog.lowest_effort(model))
     }
 }

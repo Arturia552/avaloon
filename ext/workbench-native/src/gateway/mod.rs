@@ -1615,6 +1615,7 @@ fn dispatch(
     replies: &mpsc::Sender<Reply>,
 ) -> Result<()> {
     let control = rpc.route == crate::auth::CANCEL_ROUTE
+        || rpc.route == crate::repo::predict::CANCEL_ROUTE
         || (rpc.route == "/coordinator"
             && matches!(
                 rpc.body["action"].as_str(),

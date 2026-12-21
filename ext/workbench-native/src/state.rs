@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 127;
+pub const SCHEMA: i64 = 128;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -323,6 +323,42 @@ fn shared_gate<T: Default>(registry: &GateRegistry<T>, scope: &'static str, key:
     lock
 }
 
+struct PredictSlot {
+    root: String,
+    request_id: Option<String>,
+    cancel: Cancellation,
+}
+
+/// RAII handle for an active per-session composer prediction cancellation slot.
+pub(crate) struct PredictSlotGuard {
+    state: Arc<State>,
+    session: String,
+    cancel: Cancellation,
+}
+
+impl PredictSlotGuard {
+    pub(crate) fn cancellation(&self) -> Cancellation {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for PredictSlotGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut slots = self
+            .state
+            .predict_slots
+            .lock()
+            .expect("predict slot lock poisoned");
+        if slots
+            .get(&self.session)
+            .is_some_and(|slot| slot.cancel.same_channel(&self.cancel))
+        {
+            slots.remove(&self.session);
+        }
+    }
+}
+
 pub struct State {
     pub(crate) apk: Mutex<crate::apk::Builds>,
     pub(crate) auth: crate::auth::Auth,
@@ -340,6 +376,7 @@ pub struct State {
     pub(crate) terminals: crate::terminal::TerminalManager,
     pub(crate) auth_cache: crate::remote_storage::RemoteAuthCache,
     jobs: Mutex<Vec<Job>>,
+    predict_slots: Mutex<HashMap<String, PredictSlot>>,
     worker_pool: Mutex<WorkerPool>,
     finished: Condvar,
     gates: GateRegistry<Mutex<()>>,
@@ -370,7 +407,7 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=126)
+                    matches!(version, 120..=127)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
@@ -497,6 +534,14 @@ impl State {
                          ALTER TABLE sessions DROP COLUMN skip_verification;",
                     )?;
                 }
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS composer_predict_config(
+                        id INTEGER PRIMARY KEY CHECK(id=1),
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        model_config TEXT
+                     ) STRICT;
+                     INSERT OR IGNORE INTO composer_predict_config(id) VALUES(1);",
+                )?;
                 ensure!(
                     !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
                     "数据库迁移外键完整性校验失败"
@@ -573,6 +618,7 @@ impl State {
             terminals,
             auth_cache: crate::remote_storage::RemoteAuthCache::new(),
             jobs: Mutex::default(),
+            predict_slots: Mutex::default(),
             worker_pool: Mutex::new(WorkerPool::new(max_global_workers)),
             finished: Condvar::new(),
             gates: Mutex::default(),
@@ -837,7 +883,93 @@ impl State {
                 job.cancel.cancel()
             }
         }
+        if key.is_none() {
+            self.cancel_predict_session(owner);
+        }
         self.finished.notify_all();
+    }
+    /// Registers a per-session composer prediction slot outside `jobs`, cancelling any prior slot for the same session.
+    pub(crate) fn begin_predict(
+        self: &Arc<Self>,
+        root: &str,
+        session: &str,
+        request_id: Option<String>,
+    ) -> PredictSlotGuard {
+        let cancel = Cancellation::default();
+        let next = PredictSlot {
+            root: root.to_owned(),
+            request_id,
+            cancel: cancel.clone(),
+        };
+        let previous = self
+            .predict_slots
+            .lock()
+            .expect("predict slot lock poisoned")
+            .insert(session.to_owned(), next);
+        if let Some(prev) = previous {
+            prev.cancel.cancel();
+        }
+        PredictSlotGuard {
+            state: Arc::clone(self),
+            session: session.to_owned(),
+            cancel,
+        }
+    }
+    /// Explicitly cancels an active composer prediction matching `root`, `session`, and optional `request_id`.
+    pub(crate) fn cancel_predict(
+        &self,
+        root: &str,
+        session: &str,
+        request_id: Option<&str>,
+    ) -> bool {
+        let removed = {
+            let mut slots = self
+                .predict_slots
+                .lock()
+                .expect("predict slot lock poisoned");
+            let matches = slots.get(session).is_some_and(|slot| {
+                slot.root == root
+                    && request_id.is_none_or(|wanted| slot.request_id.as_deref() == Some(wanted))
+            });
+            if matches {
+                slots.remove(session)
+            } else {
+                None
+            }
+        };
+        if let Some(slot) = removed {
+            slot.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+    /// Cancels any active composer prediction for `session`, regardless of `request_id`.
+    pub(crate) fn cancel_predict_session(&self, session: &str) -> bool {
+        let removed = self
+            .predict_slots
+            .lock()
+            .expect("predict slot lock poisoned")
+            .remove(session);
+        if let Some(slot) = removed {
+            slot.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+    /// Cancels all active composer predictions across all sessions.
+    pub(crate) fn cancel_all_predicts(&self) {
+        let drained: Vec<PredictSlot> = self
+            .predict_slots
+            .lock()
+            .expect("predict slot lock poisoned")
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in drained {
+            slot.cancel.cancel();
+        }
     }
     pub fn drain(&self, owner: &str) {
         let jobs = self.jobs.lock().expect("job lock poisoned");
@@ -981,6 +1113,7 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.cancel_all_predicts();
         self.acp_servers.close_all();
         self.app_servers.close_all();
         self.terminals.close_all();
@@ -1196,7 +1329,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 127);
+                assert_eq!(SCHEMA, 128);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -1410,7 +1543,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 127);
+            assert_eq!(SCHEMA, 128);
             assert_fk_clean(db)?;
 
             let build_objects: i64 = db.query_row(

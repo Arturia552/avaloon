@@ -1662,6 +1662,22 @@ pub type MockAgent =
 #[cfg(test)]
 type MockReview = Box<dyn Fn(&Path, &str, &Cancellation) -> Result<String> + Send + Sync>;
 
+const AGY_LOWEST_EFFORT_TTL: Duration = Duration::from_secs(300);
+const PREDICT_EFFORT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn normalize_agy_model_key(model: Option<&str>) -> Option<String> {
+    model
+        .map(str::trim)
+        .filter(|&m| !m.is_empty() && m != "default")
+        .map(str::to_owned)
+}
+
+fn extract_agy_lowest_effort(options: &antigravity::SessionOptions) -> Option<String> {
+    let value = serde_json::to_value(options).ok()?;
+    let efforts = value["efforts"].as_array()?;
+    models::lowest_effort(efforts.iter().filter_map(|item| item["id"].as_str()))
+}
+
 #[derive(Default)]
 pub struct Agent {
     servers: std::sync::Arc<codex::Manager>,
@@ -1670,6 +1686,7 @@ pub struct Agent {
     agy_quota: Option<std::sync::Arc<crate::quota::AntigravityCache>>,
     server_dir: std::path::PathBuf,
     models: models::Cache,
+    agy_lowest_efforts: Mutex<HashMap<Option<String>, (std::time::Instant, Option<String>)>>,
     #[cfg(test)]
     pub(crate) mock_models: Option<serde_json::Value>,
     #[cfg(test)]
@@ -1691,6 +1708,7 @@ impl Agent {
             worker_guard: crate::validation::SharedWorkerGuard::default(),
             agy_quota: Some(agy_quota),
             server_dir: dir,
+            agy_lowest_efforts: Mutex::default(),
             #[cfg(test)]
             mock_models: None,
             #[cfg(test)]
@@ -1782,7 +1800,229 @@ impl Agent {
             self.agy_ephemeral_cleanup(),
         ));
         self.clean_agy_conversations(&ephemeral);
+        if let Ok(options) = &result {
+            self.record_agy_lowest_effort(model, options);
+        }
         result
+    }
+
+    fn record_agy_lowest_effort(&self, model: Option<&str>, options: &antigravity::SessionOptions) {
+        let lowest = extract_agy_lowest_effort(options);
+        let key = normalize_agy_model_key(model);
+        let mut cache = self
+            .agy_lowest_efforts
+            .lock()
+            .expect("agy lowest effort cache lock poisoned");
+        cache.retain(|_, (at, _)| at.elapsed() < AGY_LOWEST_EFFORT_TTL);
+        cache.insert(key, (std::time::Instant::now(), lowest));
+    }
+
+    fn cached_agy_lowest_effort(&self, model: Option<&str>) -> Option<Option<String>> {
+        let key = normalize_agy_model_key(model);
+        let mut cache = self
+            .agy_lowest_efforts
+            .lock()
+            .expect("agy lowest effort cache lock poisoned");
+        cache.retain(|_, (at, _)| at.elapsed() < AGY_LOWEST_EFFORT_TTL);
+        cache.get(&key).map(|(_, effort)| effort.clone())
+    }
+
+    fn evict_agy_lowest_effort(&self, model: Option<&str>) {
+        let key = normalize_agy_model_key(model);
+        self.agy_lowest_efforts
+            .lock()
+            .expect("agy lowest effort cache lock poisoned")
+            .remove(&key);
+    }
+
+    pub(crate) async fn agy_lowest_effort_async(
+        &self,
+        dir: &Path,
+        model: Option<&str>,
+        limit: Duration,
+        cancel: &Cancellation,
+    ) -> Result<Option<String>> {
+        ensure!(!cancel.is_cancelled(), "已停止");
+        let model = model
+            .map(str::trim)
+            .filter(|&m| !m.is_empty() && m != "default");
+        #[cfg(test)]
+        if self.mock.is_some() {
+            return Ok(None);
+        }
+        if let Some(cached) = self.cached_agy_lowest_effort(model) {
+            return Ok(cached);
+        }
+        let cmd = tokio::task::spawn_blocking(|| Cli::Antigravity.command())
+            .await
+            .context("解析 CLI 命令任务异常退出")?;
+        let (server, _lease) = self.acp_config(cmd, None)?;
+        let acp_servers = std::sync::Arc::clone(&self.acp_servers);
+        let dir = dir.to_owned();
+        let model_owned = model.map(str::to_owned);
+        let on_ephemeral = self.agy_ephemeral_cleanup();
+        let skip_cleanup = self.skip_agy_cleanup();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (result, ephemeral) = acp_servers
+                .options_with_timeout(server, &dir, model_owned.as_deref(), limit, on_ephemeral)
+                .await;
+            if !skip_cleanup {
+                let _ = spawn_agy_cleanup_with(&ephemeral);
+            }
+            let _ = done_tx.send(result);
+        });
+        let options = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("已停止"),
+            res = done_rx => res.context("读取 Antigravity 会话选项任务异常退出")??,
+        };
+        let lowest = extract_agy_lowest_effort(&options);
+        self.record_agy_lowest_effort(model, &options);
+        Ok(lowest)
+    }
+
+    pub(crate) async fn lowest_effort_async(
+        &self,
+        dir: &Path,
+        config: &crate::AgentConfig,
+        limit: Duration,
+        cancel: &Cancellation,
+    ) -> Result<Option<String>> {
+        ensure!(!cancel.is_cancelled(), "已停止");
+        let role = RoleConfig::try_from(config.clone())?;
+        match role.cli {
+            Cli::Codex => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => bail!("已停止"),
+                    res = tokio::time::timeout(
+                        limit,
+                        self.codex_lowest_effort_async(dir, role.model()),
+                    ) => res.context("查询 Codex 推理强度超时")?,
+                }
+            }
+            Cli::Antigravity => {
+                self.agy_lowest_effort_async(dir, role.model(), limit, cancel)
+                    .await
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "composer prediction needs distinct options_dir, config, prompt parts, schema, timeout, and cancellation"
+    )]
+    pub(crate) async fn run_composer_predict_async(
+        &self,
+        options_dir: &Path,
+        stored: crate::AgentConfig,
+        system_prompt: Option<&str>,
+        prompt: &str,
+        schema: &str,
+        timeout: Duration,
+        cancel: &Cancellation,
+    ) -> Result<String> {
+        ensure!(!cancel.is_cancelled(), "已停止");
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut config = RoleConfig::try_from(stored.clone())?;
+        let mut resolved_lowest_effort = false;
+        if config.effort().is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            ensure!(!remaining.is_zero(), "预测超时");
+            let probe_limit = remaining.min(PREDICT_EFFORT_PROBE_TIMEOUT);
+            match self
+                .lowest_effort_async(options_dir, &stored, probe_limit, cancel)
+                .await
+            {
+                Ok(Some(effort)) => {
+                    config.effort = Some(effort);
+                    resolved_lowest_effort = true;
+                }
+                Ok(None) => {}
+                Err(err) if cancel.is_cancelled() => return Err(err),
+                Err(err) => {
+                    log::debug!("解析最低可用推理强度失败，回退默认强度: {err:#}");
+                }
+            }
+        }
+        ensure!(!cancel.is_cancelled(), "已停止");
+        if config.cli == Cli::Codex {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("已停止"),
+                result = self.validate_codex(options_dir, &config, false) => result?,
+            }
+        }
+        let isolated = tokio::task::spawn_blocking(tempfile::tempdir)
+            .await
+            .context("创建预测隔离目录任务异常退出")??;
+        let args = Invocation {
+            dir: isolated.path(),
+            system_prompt,
+            prompt,
+            schema: Some(schema),
+            images: &[],
+        };
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            return if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| mock(&config, &args, cancel))
+            } else {
+                mock(&config, &args, cancel)
+            };
+        }
+        let cli = config.cli;
+        let cmd = tokio::task::spawn_blocking(move || cli.command())
+            .await
+            .context("解析 CLI 命令任务异常退出")?;
+        let reply = match config.cli {
+            Cli::Codex => {
+                let request = CodexPolicy::ComposerPredict.request(
+                    &config,
+                    &args,
+                    AgentSession::Ephemeral,
+                    None,
+                )?;
+                let server = codex::Config::from_command(&self.server_dir, cmd);
+                self.servers
+                    .execute(
+                        server,
+                        CodexPolicy::ComposerPredict,
+                        request,
+                        None,
+                        cancel,
+                        |_| {},
+                    )
+                    .await
+            }
+            Cli::Antigravity => {
+                let (server, _guard_lease) = self.acp_config(cmd, None)?;
+                let (result, ephemeral) = self
+                    .acp_servers
+                    .execute(
+                        server,
+                        args,
+                        &config,
+                        AgentSession::Ephemeral,
+                        CodexPolicy::ComposerPredict,
+                        None,
+                        None,
+                        cancel,
+                        None,
+                        self.agy_ephemeral_cleanup(),
+                        |_| {},
+                    )
+                    .await;
+                self.clean_agy_conversations(&ephemeral);
+                if result.is_err() && resolved_lowest_effort {
+                    self.evict_agy_lowest_effort(config.model());
+                }
+                result
+            }
+        };
+        drop(isolated);
+        reply
     }
 
     pub(crate) fn validate_roles<'a>(
