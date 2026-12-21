@@ -4,7 +4,6 @@ import {formatAccessError} from '../../shared/request';
 import {activityTitle,isAgentOperation,type TaskActivity} from '../../shared/tasks';
 import {ReportBody} from '../WorkbenchUI';
 import {CoordinatorAction,TaskActions} from './CoordinatorAction';
-import {CandidateCard} from './CandidateCard';
 import {
   InspectorEmptyCard,TaskStatusHint,fileKindMeta,normalizeRepoPath,splitPathParts,
   stageToneClass,stripShellWrapper,taskStage
@@ -15,7 +14,7 @@ import {
   type TextViewStyles
 } from '../../shared/ui';
 import {
-  getTaskSpec,isTaskComplete,shouldShowCandidate,taskSummary,
+  getTaskSpec,isTaskComplete,taskSummary,
   type RepoStore,type TaskAutoReview,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
 } from '../store/repoStore';
 
@@ -1016,27 +1015,11 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
     return lines;
   });
 
-  const showCandidate=computed(()=>shouldShowCandidate(req(),activeTasks()));
-  const openDiff=(file?:string)=>file
-    ? r.openInspector({kind:'diff',file},{push:true})
-    : p.docked
-      ? r.openWideDiff()
-      : r.openInspector({kind:'diff'},{push:true});
   const readyCount=computed(()=>activeTasks().filter(t=>isTaskComplete(t.state)).length);
 
   return <If when={selectedTask()} else={
     <AppScroll class="flex-1">
       <View class={`${layoutSpace.cardPad} ${layoutSpace.cardGap}`} style={mobileGlassScrollStyle(p)}>
-        <If when={showCandidate()}>
-          <CandidateCard
-            repo={r}
-            surface="inspector"
-            compact={compact()}
-            mobileGlass={p.mobileGlass}
-            now={p.now}
-            openDiff={openDiff}/>
-        </If>
-
         <If when={activeTasks().length>0}>
           <View class="gap-1">
             <View class="flex-row items-center justify-between gap-2 px-3 pb-1">
@@ -1049,7 +1032,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
           </View>
         </If>
 
-        <If when={!tasks().length && !showCandidate() && !steps().length}>
+        <If when={!tasks().length && !steps().length}>
           <InspectorEmptyCard repo={r} kind="tasks" compact={compact()}/>
         </If>
 

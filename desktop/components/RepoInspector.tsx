@@ -29,7 +29,6 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
     if(cur==='diff')return 'diff';
     return 'tasks';
   };
-  const req=r.selectedRequirement;
   const hasRunning=computed(()=>(r.snapshot()?.tasks??[]).some(t=>t.requirement===r.requirement() && !!t.enabled && t.state==='running'));
   const detailTask=computed(()=>selectedInspectorTask(r));
   const inMobileTaskDetail=()=>!p.docked && tab()==='tasks' && !!detailTask();
@@ -88,8 +87,7 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
     return ()=>{active=false;anim?.stop();};
   });
 
-  const execution=computed(()=>req()?.executionState??req()?.state);
-  const tickerActive=computed(()=>(hasRunning() || execution()==='building' || req()?.candidateReview?.status==='running') && lifecycle()==='active' && isMotionActive() && tab()==='tasks');
+  const tickerActive=computed(()=>hasRunning() && lifecycle()==='active' && isMotionActive() && tab()==='tasks');
   let lastNow=Date.now();
   const now=linkedSignal(()=>{
     if(tickerActive())lastNow=Date.now();
