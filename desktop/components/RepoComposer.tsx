@@ -4,7 +4,7 @@ import {
   applyPickedSkill,hasLeadingSkillMention,inferCaret,removeSkillMention,skillAtCaret,skillCatalogTtlMs,splitLeadingSkills,type ChatSkill,type SkillWorkflow
 } from '../../shared/skills';
 import {
-  Action,AppDialog,AppMenu,AppMenuItem,AppMenuSeparator,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusDot,StatusHint,captionClass,chatLayout,chatType,codeFont,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type TypeMetric
+  Action,AppDialog,AppMenu,AppMenuItem,AppMenuSeparator,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusDot,StatusHint,captionClass,chatLayout,chatType,codeFont,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type TypeMetric
 } from '../../shared/ui';
 import {SkillPicker} from '../SkillPicker';
 import {ComposerAttachments,ComposerUploadStatus} from './ComposerAttachments';
@@ -12,6 +12,7 @@ import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {SessionAgentFields} from './SessionAgentFields';
 import {createSessionSettingsState,SessionSettingsMenuItems,SessionSettingsPopover,type SkipVerificationTarget} from './SessionSettingsPopover';
 import {ComposerSkillTags,SkillInput} from './SkillInput';
+import {createComposerPredictController} from '../store/composerPredictStore';
 import {isRequirementActive,type RepoStore} from '../store/repoStore';
 
 export type SelectedOption={index:number;label:string};
@@ -97,6 +98,7 @@ export function createComposerInputHeight(options:{
     return Math.max(minMeasuredHeight(),Math.min(maxInputHeight(),height));
   };
   const inputHeight=()=>{
+    if(!options.body() && !options.composing())return minInputHeight();
     const entry=measured();
     const scale=options.scale();
     const key=options.draftKey();
@@ -112,14 +114,16 @@ export function createComposerInputHeight(options:{
     if(next<=0)return;
     const scale=untracked(options.scale);
     const key=untracked(options.draftKey);
+    const composingNow=untracked(options.composing);
+    const body=untracked(options.body);
+    const line=untracked(singleLineHeight);
+    const singleLineCap=Math.round(line*1.35);
+    if(!composingNow && !body && next>singleLineCap)return;
     const prev=untracked(measured);
     if(!prev || prev.height!==next || prev.scale!==scale || prev.key!==key){
       measured.set({height:next,scale,key});
     }
-    if(untracked(options.composing))return;
-    const body=untracked(options.body);
-    const line=untracked(singleLineHeight);
-    const singleLineCap=Math.round(line*1.35);
+    if(composingNow)return;
     const curBase=untracked(base);
     if(!body){
       if(next<=singleLineCap && (!curBase || curBase.height!==next || curBase.scale!==scale)){
@@ -170,6 +174,8 @@ export function RepoComposer(p:{
     void r.draftKey();
     return null;
   });
+  let latestComposerAnchor:ViewRef|null=null;
+  const composerAnchor=signal<ViewRef|null>(null);
   let latestComposerBox:ViewRef|null=null;
   const composerBox=signal<ViewRef|null>(null);
   const composerWidth=signal(0);
@@ -178,6 +184,7 @@ export function RepoComposer(p:{
   function setComposing(active:boolean){
     clearTimeout(compositionEnd);
     if(active){
+      if(untracked(predict.suggestion))dismissPrediction();
       composing.set(true);
       workflowSkill.set(null);
     }else if(composing()){
@@ -492,6 +499,78 @@ export function RepoComposer(p:{
   const showSkillPicker=computed(()=>!!skillToken() && (editing() || composerFocused()));
   const pickerOpen=computed(()=>!!workflowSkill() || showSkillPicker());
 
+  function applyPrediction(text:string){
+    workflowSkill.set(null);
+    dismissedSkillStart.set(null);
+    r.setDraftValue(text,true);
+    focusAt(text.length);
+  }
+
+  const predict=createComposerPredictController({
+    repo:r,
+    selectedOptionsCount:()=>optionLabels().length,
+    pickerOpen:()=>pickerOpen(),
+    onAccept:applyPrediction
+  });
+  const desktopPrediction=computed(()=>!r.mobile?predict.suggestion():null);
+  const mobilePrediction=computed(()=>r.mobile?predict.suggestion():null);
+
+  function acceptPrediction(){
+    if(r.mobile && !reduceMotion())springLayout('fluid');
+    predict.accept();
+  }
+
+  function dismissPrediction(){
+    if(r.mobile && !reduceMotion())springLayout('fluid');
+    predict.dismiss();
+  }
+
+  const mobilePredictOpacity=createAnimatedValue(1);
+  const mobilePredictShift=createAnimatedValue(0);
+  let lastMobilePredictDraftKey=untracked(()=>r.draftKey());
+  let lastMobilePredictShown=untracked(()=>!!mobilePrediction());
+  if(r.mobile)effect(()=>{
+    const key=r.draftKey(),shown=!!mobilePrediction();
+    const switched=key!==lastMobilePredictDraftKey;
+    const changed=shown!==lastMobilePredictShown;
+    lastMobilePredictDraftKey=key;
+    lastMobilePredictShown=shown;
+    if(!changed)return;
+    if(!switched && !reduceMotion())springLayout('fluid');
+    if(!shown || reduceMotion()){
+      mobilePredictOpacity.set(1);
+      mobilePredictShift.set(0);
+      return;
+    }
+    let alive=true;
+    let anim:CompositeAnimation|null=null;
+    queueMicrotask(()=>{
+      if(!alive || disposed)return;
+      mobilePredictOpacity.set(0);
+      mobilePredictShift.set(6);
+      anim=Animated.parallel([
+        Animated.timing(mobilePredictOpacity,{toValue:1,duration:motion.reveal,easing:'easeOut'}),
+        Animated.spring(mobilePredictShift,{toValue:0,...spring.fluid})
+      ]);
+      void anim.start();
+    });
+    return ()=>{alive=false;anim?.stop();};
+  });
+
+  const mobilePredictAcceptHitSlop=()=>{
+    const touch=mobileTouchSize();
+    if(!touch)return {top:4,bottom:4,left:6,right:0};
+    const y=Math.max(4,Math.ceil((touch-30)/2));
+    return {top:y,bottom:y,left:6,right:0};
+  };
+  const mobilePredictCloseHitSlop=()=>{
+    const touch=mobileTouchSize();
+    if(!touch)return {top:4,bottom:4,left:4,right:6};
+    const y=Math.max(6,Math.ceil((touch-26)/2));
+    return {top:y,bottom:y,left:4,right:Math.max(8,touch-26-4)};
+  };
+  const singleLinePrediction=(text:string)=>text.replace(/\s*\n+\s*/g,' ').trim();
+
   const needsSkillCatalog=computed(()=>showSkillPicker() || hasLeadingSkillMention(r.draftValue()));
   effect(()=>{
     if(!needsSkillCatalog())return;
@@ -513,8 +592,10 @@ export function RepoComposer(p:{
   }
 
   function onDraftChange(value:string){
-    const nextCaret=inferCaret(r.draftValue(),value,caret());
-    if(value!==r.draftValue())workflowSkill.set(null);
+    const prev=r.draftValue();
+    if(value && value!==prev && untracked(predict.suggestion))dismissPrediction();
+    const nextCaret=inferCaret(prev,value,caret());
+    if(value!==prev)workflowSkill.set(null);
     caret.set(nextCaret);
     clearDismissedIfMoved(value,nextCaret);
     r.setDraftValue(value);
@@ -522,6 +603,7 @@ export function RepoComposer(p:{
 
   function triggerSkillPicker(){
     if(composing())return;
+    if(untracked(predict.suggestion))dismissPrediction();
     const text=r.draftValue();
     const pos=Math.max(0,Math.min(caret().end,text.length));
     const needSpace=pos>0 && !/\s/.test(text[pos-1]);
@@ -633,6 +715,10 @@ export function RepoComposer(p:{
       }}
       accessibilityLabel="输入消息或补充说明"
       placeholder={inactive() || r.sessionReadOnly()?'输入消息或问题':r.mobile?'继续补充或调整':'继续补充或调整后，会重新评估相关任务'}
+      prediction={desktopPrediction}
+      predictionActive={()=>!r.mobile && editing() && !pickerOpen()}
+      onAcceptPrediction={acceptPrediction}
+      onDismissPrediction={dismissPrediction}
       submitBehavior={pickerOpen()?'newline':'submit'}
       onFocus={()=>setEditing(true)}
       onBlur={()=>setEditing(false)}
@@ -682,7 +768,61 @@ export function RepoComposer(p:{
     <If when={r.composerError()}>
       {err=><View class="mb-2" style={errMotion.style}><Text accessibilityLiveRegion="polite" class="text-destructive">{err()}</Text></View>}
     </If>
-    <PrismComposerShell active={editing()} busy={composerBusy()} dragOver={isDragOver()} floating={isFloating()} mobilePill={r.mobile}>
+    <View
+      ref={v=>{
+        latestComposerAnchor=v;
+        queueMicrotask(()=>{if(!disposed && latestComposerAnchor===v && untracked(composerAnchor)!==v)composerAnchor.set(v);});
+      }}
+      style={isFloating()?{pointerEvents:'box-none'}:undefined}>
+      <If when={mobilePrediction()}>
+        {text=><View testID="mobile-composer-predict-pill"
+          class="mb-2 flex-row items-center rounded-full"
+          style={{
+            alignSelf:'flex-start',
+            maxWidth:'100%',
+            minWidth:0,
+            minHeight:36,
+            paddingLeft:space.xs,
+            paddingRight:space.xs,
+            gap:space.xs,
+            ...mobileGlassIslandSurface(),
+            ...(reduceMotion()?{}:{opacity:mobilePredictOpacity,transform:[{translateY:mobilePredictShift}]})
+          }}>
+          <Button testID="mobile-composer-predict-accept"
+            accessibilityLabel={'填入建议：'+singleLinePrediction(text())}
+            accessibilityHint="点击填入草稿并聚焦编辑"
+            hitSlop={mobilePredictAcceptHitSlop()}
+            onPress={()=>{hapticImpact('light');acceptPrediction();}}
+            class={'flex-row items-center gap-2 pl-2 pr-1 py-1 rounded-full active:bg-accent/70 '+focusRingClass}
+            activeStyle={pressScale()}
+            style={{flexShrink:1,minWidth:0,minHeight:30,...pressTransition()}}>
+            <View accessible={false} style={{flexShrink:0}}>
+              <Glyph name="skill" size={13} tone="lead"/>
+            </View>
+            <Text class="text-foreground"
+              style={{
+                minWidth:0,
+                flexShrink:1,
+                ...typeScale.label,
+                fontWeight:500,
+                numberOfLines:1,
+                textOverflow:'ellipsis'
+              }}>
+              {singleLinePrediction(text())}
+            </Text>
+          </Button>
+          <Button testID="mobile-composer-predict-dismiss"
+            accessibilityLabel="关闭输入建议"
+            hitSlop={mobilePredictCloseHitSlop()}
+            onPress={()=>{hapticSelection();dismissPrediction();}}
+            class={'items-center justify-center rounded-full active:bg-accent '+focusRingClass}
+            activeStyle={pressScale(true)}
+            style={{width:26,height:26,flexShrink:0,...pressTransition(true)}}>
+            <Glyph name="close" size={12} tone="muted"/>
+          </Button>
+        </View>}
+      </If>
+      <PrismComposerShell active={editing()} busy={composerBusy()} dragOver={isDragOver()} floating={isFloating()} mobilePill={r.mobile}>
       <View testID={editing()?'repo-composer-focused':'repo-composer'}
         ref={v=>{
           latestComposerBox=v;
@@ -933,6 +1073,21 @@ export function RepoComposer(p:{
                   trigger={<View accessibilityLiveRegion="polite" class="py-1"><Spinner size={14}/></View>}/>
               </If>
             </View>
+            <If when={desktopPrediction()}>
+              {text=><Button testID="composer-predict-tab-hint"
+                accessibilityLabel={'填入预测：'+singleLinePrediction(text())}
+                accessibilityHint="点击或按 Tab、右方向键填入草稿，按 Esc 关闭"
+                tooltip={tooltip('按 Tab 或右方向键填入预测，Esc 关闭')}
+                onPress={acceptPrediction}
+                class={'group flex-row items-center gap-1 px-2 rounded-md border border-border bg-secondary/75 hover:bg-muted active:bg-accent '+focusRingClass}
+                activeStyle={pressScale()}
+                style={{minHeight:24,flexShrink:0,...pressTransition()}}>
+                <Text class={`${typeClass.micro} font-medium text-muted-foreground group-hover:text-foreground`} style={codeFont}>Tab</Text>
+                <If when={!p.compact()}>
+                  <Text class={`${typeClass.micro} text-muted-foreground group-hover:text-foreground`}>填入</Text>
+                </If>
+              </Button>}
+            </If>
             <SendControls/>
           </View>
         </>}>
@@ -970,6 +1125,7 @@ export function RepoComposer(p:{
         </If>
       </View>
     </PrismComposerShell>
+    </View>
     <If when={r.mobile}>
       <AppDialog open={!!restoreRequest()} accessibilityLabel={restoreDialog().label} onOpenChange={e=>{if(!e.open)setRestoreRequest(null);}}>
         <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}>
@@ -982,9 +1138,9 @@ export function RepoComposer(p:{
         </View>
       </AppDialog>
     </If>
-    <If when={editing() && !pickerOpen() && composerBox()}>
+    <If when={editing() && !pickerOpen() && (composerAnchor() || composerBox())}>
       <View accessible={false} style={{position:'absolute',width:0,height:0,pointerEvents:'none'}}>
-        <Overlay anchor={composerBox()!} style={{width:0,height:0}} onPressOutside={()=>composerInput?.blur()}/>
+        <Overlay anchor={(composerAnchor() || composerBox())!} style={{width:0,height:0}} onPressOutside={()=>composerInput?.blur()}/>
       </View>
     </If>
     <If when={pickerOpen() && composerBox()}>

@@ -19,6 +19,14 @@ import {
   type ProviderAuthStatus
 } from '../shared/auth';
 import {
+  COMPOSER_PREDICT_CONFIG_TOPIC,
+  COMPOSER_PREDICT_ROUTES,
+  DEFAULT_COMPOSER_PREDICT_CONFIG,
+  normalizeComposerPredictConfig,
+  type ComposerPredictConfig,
+  type ComposerPredictResponse
+} from '../shared/composerPredict';
+import {
   registerNativeEngines,
   type NativeActiveSessionSlice,
   type NativeCrossPcAttentionItem,
@@ -44,7 +52,7 @@ import {
   type NativeSnapshotSessionRepoInput,
   type NativeTextEngine
 } from '../shared/nativeEngines';
-import type {RequestFn} from '../shared/request';
+import type {RequestFn,RequestOptions} from '../shared/request';
 import {release} from '../shared/version';
 
 function isRecord(value:unknown):value is Record<string,unknown>{
@@ -1002,6 +1010,24 @@ function previewAuthSnapshot():AuthStatusSnapshot{
   });
 }
 
+let previewPredictConfig:ComposerPredictConfig={...DEFAULT_COMPOSER_PREDICT_CONFIG};
+const pendingPredictions=new Map<string,{root:string;requirement:string;cancel:()=>void}>();
+
+function buildPreviewPrediction(snap:RepoSnapshot,req:Requirement):string{
+  if(req.error)return '根据刚才的报错排查根因并给出修复方案';
+  if(req.state==='artifact_ready'){
+    if(req.candidateReview?.findings?.length)return '按审查建议逐项修复问题并重新验证';
+    return '先检查本次候选改动是否还有遗漏的边界情况';
+  }
+  if(req.state==='ready')return '按当前计划开始拆解并推进执行';
+  if(req.readOnly)return '结合当前代码结构继续展开说明关键实现';
+  const reqMessages=snap.messages.filter(m=>m.requirement===req.id);
+  const lastUser=[...reqMessages].reverse().find(m=>m.role==='user')?.content??'';
+  if(/测试|检查|验证/.test(lastUser))return '继续补充边界场景并核对检查结果';
+  if(/样式|界面|UI|布局/i.test(lastUser))return '继续核对暗色模式与窄屏下的排版细节';
+  return '结合当前仓库代码给出具体修改方案并开始实现';
+}
+
 function copySnapshot(snapshot:RepoSnapshot):RepoSnapshot{return JSON.parse(JSON.stringify(snapshot));}
 
 const sampleSourceTree:Record<string,Array<{name:string;path:string;kind:'directory'|'file'}>>={
@@ -1054,10 +1080,102 @@ type PreviewRequestBody={
   reviewerConfig?:AgentConfig|null;
   worktree?:string;
   findingIds?:string[];
+  requestId?:string;
+  fingerprint?:string;
 };
 
-const request:RequestFn=async <T,>(route:string,rawBody:object):Promise<T>=>{
+const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestOptions):Promise<T>=>{
   const body=rawBody as PreviewRequestBody;
+  if(route===COMPOSER_PREDICT_ROUTES.config){
+    return cloneJson(previewPredictConfig) as T;
+  }
+  if(route===COMPOSER_PREDICT_ROUTES.setConfig){
+    const next=normalizeComposerPredictConfig(rawBody);
+    if(!next)throw Error('预测配置无效');
+    previewPredictConfig=next;
+    emitTopic(COMPOSER_PREDICT_CONFIG_TOPIC);
+    return cloneJson(previewPredictConfig) as T;
+  }
+  if(route===COMPOSER_PREDICT_ROUTES.cancel){
+    const root=body.root||sampleRepoRoot;
+    const reqId=body.requirement||'';
+    const requestId=typeof body.requestId==='string'?body.requestId:'';
+    let cancelled=false;
+    if(requestId){
+      const entry=pendingPredictions.get(requestId);
+      if(entry){
+        entry.cancel();
+        cancelled=true;
+      }
+    }else{
+      for(const [,entry] of [...pendingPredictions.entries()]){
+        if(entry.root===root && (!reqId || entry.requirement===reqId)){
+          entry.cancel();
+          cancelled=true;
+        }
+      }
+    }
+    return {ok:true,cancelled} as T;
+  }
+  if(route===COMPOSER_PREDICT_ROUTES.predict){
+    const root=body.root||sampleRepoRoot;
+    const reqId=body.requirement||'';
+    const requestId=typeof body.requestId==='string' && body.requestId?body.requestId:'preview-predict-'+Date.now();
+    const fingerprint=typeof body.fingerprint==='string'?body.fingerprint:undefined;
+    if(!previewPredictConfig.enabled){
+      const res:ComposerPredictResponse={suggestion:null,fingerprint,requestId,skipped:true,reason:'disabled'};
+      return res as T;
+    }
+    const snap=repoSnapshots.get(root)??repoSnapshots.get(sampleRepoRoot)!;
+    const target=reqId?snap.requirements.find(r=>r.id===reqId):undefined;
+    if(!target){
+      const res:ComposerPredictResponse={suggestion:null,fingerprint,requestId,skipped:true,reason:'missing_requirement'};
+      return res as T;
+    }
+    const suggestion=buildPreviewPrediction(snap,target);
+    return await new Promise<T>((resolve,reject)=>{
+      const signal=options?.signal;
+      let settled=false;
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      const cleanupPending=()=>{
+        if(timer!==undefined){
+          clearTimeout(timer);
+          timer=undefined;
+        }
+        pendingPredictions.delete(requestId);
+        signal?.removeEventListener('abort',onAbort);
+      };
+      const finishCancelled=()=>{
+        if(settled)return;
+        settled=true;
+        cleanupPending();
+        const res:ComposerPredictResponse={suggestion:null,fingerprint,requestId,skipped:true,reason:'cancelled'};
+        resolve(res as T);
+      };
+      const onAbort=()=>{
+        if(settled)return;
+        settled=true;
+        cleanupPending();
+        const err=new Error('预测请求已取消');
+        err.name='AbortError';
+        reject(err);
+      };
+      if(signal?.aborted){
+        onAbort();
+        return;
+      }
+      pendingPredictions.get(requestId)?.cancel();
+      timer=setTimeout(()=>{
+        if(settled)return;
+        settled=true;
+        cleanupPending();
+        const res:ComposerPredictResponse={suggestion,fingerprint,requestId};
+        resolve(res as T);
+      },120);
+      pendingPredictions.set(requestId,{root,requirement:reqId,cancel:finishCancelled});
+      signal?.addEventListener('abort',onAbort,{once:true});
+    });
+  }
   if(route==='/agent-options'){
     if(body.provider!=='antigravity')throw Error('网页预览未连接 Codex CLI，无法查询模型目录');
     const model=body.model==null || body.model==='default'?previewAgyModels[0]:previewAgyModels.find(m=>m.id===body.model);

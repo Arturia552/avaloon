@@ -1,10 +1,27 @@
-import {platform,Text,View,type InputRef} from 'nsh';
+import {effect,keymap,platform,Text,View,type InputRef} from 'nsh';
 import {Button} from 'nsh/base';
 import type {ChatSkill} from '../../shared/skills';
 import {AppInput,Glyph,focusRingClass,hapticImpact,mobileTouchSize,pressScale,pressTransition,skillBadgeSurface,space,tooltip,typeClass,typeScale,type InputProps} from '../../shared/ui';
 import {SkillStarIcon} from './SkillBadge';
 
 export type ParsedLeadingSkills={skills:ChatSkill[];prefix:string;body:string};
+
+type KeyPressLike={
+  key:string;
+  shiftKey?:boolean;
+  ctrlKey?:boolean;
+  altKey?:boolean;
+  metaKey?:boolean;
+};
+
+function hasKeyModifier(e:KeyPressLike):boolean{
+  return Boolean(e.shiftKey || e.ctrlKey || e.altKey || e.metaKey);
+}
+
+function formatPredictionPlaceholder(text?:string|null):string{
+  if(!text)return '';
+  return text.replace(/\s*\n+\s*/g,' ').trim();
+}
 
 /** Renders removable chips for leading `$skill` tokens parsed from composer text. */
 export function ComposerSkillTags(p:{
@@ -73,17 +90,40 @@ export function SkillInput(p:{
   inputRef:(ref:InputRef)=>void;
   accessibilityLabel:string;
   placeholder:string;
+  prediction?:()=>string|null;
+  predictionActive?:()=>boolean;
+  onAcceptPrediction?:()=>void;
+  onDismissPrediction?:()=>void;
   submitBehavior:InputProps['submitBehavior'];
   onFocus:()=>void;
   onBlur:()=>void;
   onCompositionChange:InputProps['onCompositionChange'];
   onPaste:InputProps['onPaste'];
+  onKeyPress?:InputProps['onKeyPress'];
   onSelectionChange:InputProps['onSelectionChange'];
   onContentSizeChange:InputProps['onContentSizeChange'];
   onSubmit:InputProps['onSubmit'];
   onChange:InputProps['onChange'];
 }){
   const padY=()=>p.paddingVertical??space.xs;
+  const predictionPlaceholder=()=>!p.parsed().prefix && !p.parsed().body
+    ? formatPredictionPlaceholder(p.prediction?.())
+    : '';
+  const placeholder=()=>predictionPlaceholder() || p.placeholder;
+  const canHandlePredictionKey=()=>
+    !!predictionPlaceholder()
+    && !p.composing()
+    && (p.predictionActive?p.predictionActive():true);
+
+  effect(()=>{
+    if(!canHandlePredictionKey())return;
+    return keymap.bind({
+      tab:()=>{if(canHandlePredictionKey())p.onAcceptPrediction?.();},
+      right:()=>{if(canHandlePredictionKey())p.onAcceptPrediction?.();},
+      escape:()=>{if(canHandlePredictionKey())p.onDismissPrediction?.();}
+    },{when:'always'});
+  });
+
   return <View class="gap-1" style={{minWidth:0}}>
     <If when={p.tags!==false}>
       <ComposerSkillTags skills={()=>p.parsed().skills} compact={p.compact} onRemove={p.onRemove}/>
@@ -92,11 +132,22 @@ export function SkillInput(p:{
       <AppInput variant="plain" multiline submitBehavior={p.submitBehavior}
         ref={p.inputRef}
         accessibilityLabel={p.accessibilityLabel}
-        placeholder={p.placeholder}
+        placeholder={placeholder()}
         onFocus={p.onFocus} onBlur={p.onBlur}
         onCompositionChange={p.onCompositionChange}
         onPaste={p.onPaste}
         onKeyPress={e=>{
+          if(canHandlePredictionKey() && !hasKeyModifier(e)){
+            if(e.key==='Tab' || e.key==='ArrowRight'){
+              p.onAcceptPrediction?.();
+              return;
+            }
+            if(e.key==='Escape'){
+              p.onDismissPrediction?.();
+              return;
+            }
+          }
+          p.onKeyPress?.(e);
           if(e.key!=='Backspace' || p.composing())return;
           const {start,end}=p.caret();
           const {skills,prefix}=p.parsed();
