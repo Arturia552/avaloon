@@ -1,7 +1,7 @@
 use super::{
     AgentSession, COMMAND_ERROR_TAIL_CHARS, Cancellation, CodexPolicy, ExecutionTimeouts,
-    FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, TaskControl, TaskControlEvent,
-    TaskInstruction, TimeoutKind, command_error_tail,
+    FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, SessionPurpose, TaskControl,
+    TaskControlEvent, TaskInstruction, TimeoutKind, command_error_tail,
     command_event::{CommandEvent, CommandOutcome},
     encode_image,
 };
@@ -764,9 +764,13 @@ struct PromptWatchdog {
 }
 
 impl PromptWatchdog {
-    fn default_agent() -> Self {
+    fn for_session(purpose: SessionPurpose) -> Self {
+        let mut timeouts = ExecutionTimeouts::agent();
+        if matches!(purpose, SessionPurpose::CandidateReview) {
+            timeouts.silence = None;
+        }
         Self {
-            timeouts: ExecutionTimeouts::agent(),
+            timeouts,
             stop_confirm: STOP_CONFIRM_TIMEOUT,
         }
     }
@@ -2750,7 +2754,7 @@ impl Manager {
         args: Invocation<'_>,
         config: &RoleConfig,
         session: AgentSession<'_>,
-        policy: CodexPolicy,
+        purpose: impl Into<SessionPurpose>,
         fork_turn: Option<&str>,
         control: Option<TaskControl>,
         cancel: &Cancellation,
@@ -2758,18 +2762,19 @@ impl Manager {
         on_ephemeral: Option<EphemeralCleanup>,
         event: impl FnMut(Value) + Send,
     ) -> (Result<String>, Vec<String>) {
+        let purpose = purpose.into();
         self.execute_with_watchdog(
             server,
             args,
             config,
             session,
-            policy,
+            purpose.codex_policy(),
             fork_turn,
             control,
             cancel,
             quota,
             on_ephemeral,
-            PromptWatchdog::default_agent(),
+            PromptWatchdog::for_session(purpose),
             event,
         )
         .await

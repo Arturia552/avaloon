@@ -1529,6 +1529,27 @@ fn combined_prompt<'a>(
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum SessionPurpose {
+    Standard(CodexPolicy),
+    CandidateReview,
+}
+
+impl From<CodexPolicy> for SessionPurpose {
+    fn from(policy: CodexPolicy) -> Self {
+        Self::Standard(policy)
+    }
+}
+
+impl SessionPurpose {
+    fn codex_policy(self) -> CodexPolicy {
+        match self {
+            Self::Standard(policy) => policy,
+            Self::CandidateReview => CodexPolicy::ReadOnly,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum AgentSession<'a> {
     Ephemeral,
     New,
@@ -2112,7 +2133,7 @@ impl Agent {
         let _ = base;
         progress("已启动审查员，正在检查候选改动")?;
         let mut step_error = Ok(());
-        let reply = self.call(
+        let reply = runtime()?.block_on(self.run_session_async(
             stored,
             Invocation {
                 dir,
@@ -2121,6 +2142,11 @@ impl Agent {
                 schema: Some(schema),
                 images: &[],
             },
+            AgentSession::Ephemeral,
+            None,
+            SessionPurpose::CandidateReview,
+            None,
+            None,
             cancel,
             |event| {
                 if step_error.is_err() {
@@ -2147,7 +2173,7 @@ impl Agent {
                     step_error = progress(&label);
                 }
             },
-        )?;
+        ))?;
         step_error?;
         progress("已收到审查意见")?;
         Ok(reply)
@@ -2221,7 +2247,7 @@ impl Agent {
         args: Invocation<'_>,
         session: AgentSession<'_>,
         commands: Option<&crate::validation::WorkerCommands>,
-        policy: CodexPolicy,
+        purpose: impl Into<SessionPurpose>,
         fork_turn: Option<&str>,
         control: Option<TaskControl>,
         cancel: &Cancellation,
@@ -2247,8 +2273,10 @@ impl Agent {
         let cmd = tokio::task::spawn_blocking(move || cli.command())
             .await
             .context("解析 CLI 命令任务异常退出")?;
+        let purpose = purpose.into();
         match config.cli {
             Cli::Codex => {
+                let policy = purpose.codex_policy();
                 let mut request = policy.request(&config, &args, session, commands)?;
                 if let Some(turn) = fork_turn {
                     request.thread["lastTurnId"] = json!(turn);
@@ -2267,7 +2295,7 @@ impl Agent {
                         args,
                         &config,
                         session,
-                        policy,
+                        purpose,
                         fork_turn,
                         control,
                         cancel,
