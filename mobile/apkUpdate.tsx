@@ -147,7 +147,7 @@ function releaseNotesMarkdownStyles():TextViewStyles{
   return built;
 }
 
-function ReleaseNotes(p:{notes?:string}){
+function ReleaseNotes(p:{notes?:string|null}){
   const text=computed(()=>(p.notes??'').trim());
   return <If when={text()}>{body=>
     <View testID="apk-update-notes" class={`p-3 ${layoutSpace.inlineGap}`}

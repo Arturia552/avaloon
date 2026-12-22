@@ -26,7 +26,13 @@ async function flush(turns=6){
   }
 }
 
-function gate<T=void>(){
+type Gate<T=void>={
+  promise:Promise<T>;
+  resolve:(value:T)=>void;
+  reject:(error:unknown)=>void;
+};
+
+function gate<T=void>():Gate<T>{
   let resolve!:(value:T)=>void;
   let reject!:(error:unknown)=>void;
   const promise=new Promise<T>((res,rej)=>{
@@ -173,7 +179,7 @@ test('cancelDownload aborts active transfer, resets progress, and isolates stale
     onProgress?:(progress:ApkDownloadProgress)=>void;
     signal?:AbortSignal;
     aborted:boolean;
-    finish:ReturnType<typeof gate>;
+    finish:Gate<void>;
   }>=[];
   let installCalls=0;
 
@@ -313,7 +319,7 @@ test('statusDot semantics transition across checking, available, downloading, in
   const mem=createMemoryStorage();
   const checkGate=gate<ApkRelease|null>();
   const downloadGate=gate<void>();
-  const installGates:Array<ReturnType<typeof gate>>=[];
+  const installGates:Array<Gate<void>>=[];
   let downloadCalls=0;
   let nextCheck:Promise<ApkRelease|null>=checkGate.promise;
 
