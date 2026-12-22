@@ -5,7 +5,7 @@ import {
   Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,
   Glyph,IconButton,StatusDot,StatusHint,Toolbar,
   captionClass,chatType,codeFont,color,createRetainedValue,dialogStyles,focusRingClass,
-  hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
+  formatMessageTime,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,pushToast,space,tabular,tooltip,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';

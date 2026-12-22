@@ -794,7 +794,7 @@ export function RetrospectiveDialog(p:{
             </View>
           </If>
 
-          <If when={savedRule() && !ruleOpen()}>
+          <If when={!ruleOpen() ? savedRule() : null}>
             {saved=><View testID="retro-rule-saved-banner"
               class={cardClass(p.compact(),'flex-row flex-wrap items-center justify-between gap-2')}
               style={cardStyle(p.compact())}>
