@@ -6,6 +6,7 @@ import {
   mobileGlassEdgeMask,mobileGlassIslandSurface,mobileGlassTopFadeTail,mobileGlassTopOffset,mobileTouchSize,space,spring,typeClass
 } from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
+import {isTaskDiffable} from './inspectorShared';
 import {RepoInspectorDiff} from './RepoInspectorDiff';
 import {RepoInspectorTasks,selectedInspectorTask} from './RepoInspectorTasks';
 import {SourceReader} from './SourceReader';
@@ -116,13 +117,25 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
   });
   const floatingBottomInset=computed(()=>mobileGlass() && !keyboardOpen()?bottomMaskHeight():0);
 
+  const diffTabTask=()=>{
+    const tid=r.activeInspector()?.task;
+    const rid=r.requirement();
+    if(!tid || !rid)return undefined;
+    const task=(r.snapshot()?.tasks??[]).find(t=>t.requirement===rid && t.id===tid);
+    return task && !!task.enabled && isTaskDiffable(task)?tid:undefined;
+  };
+
   function InspectorTabs(opt:{align?:'center';glass?:boolean}){
     return <AppTabs variant="segmented" compact={!opt.glass} glass={opt.glass} align={opt.align} orientation="horizontal" accessibilityLabel="仓库检查器">
       <If when={showHistoryTabs()}>
         <AppTab label="任务记录" accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{hapticSelection();r.openInspector({kind:'tasks'});}}/>
       </If>
       <If when={showHistoryTabs()}>
-        <AppTab label="代码改动" accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{hapticSelection();r.openInspector({kind:'diff',task:r.activeInspector()?.task});}}/>
+        <AppTab label="代码改动" accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{
+          hapticSelection();
+          const task=diffTabTask();
+          r.openInspector(task?{kind:'diff',task}:{kind:'diff'});
+        }}/>
       </If>
       <If when={showSourceTab()}>
         <AppTab label="源码" accessibilityLabel="源码" selected={tab()==='source'} onPress={()=>{hapticSelection();r.openInspector({kind:'source',file:r.activeInspector()?.file});}}/>
@@ -208,7 +221,7 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
               <Action icon={p.expanded?'contract':'expand'} centered variant="ghost"
                 label={p.expanded?'退出宽屏审查':'展开宽屏审查'}
                 hint={p.expanded?'退出宽屏审查 (Esc)':'宽屏审查，显示文件列表'}
-                onPress={()=>p.expanded?r.closeWideDiff():r.openWideDiff(r.activeInspector()?.file,r.activeInspector()?.task)}/>
+                onPress={()=>p.expanded?r.closeWideDiff():r.openWideDiff(r.activeInspector()?.file,diffTabTask())}/>
             </If>
             <Action icon="close" centered variant="ghost" label="关闭检查器" onPress={()=>r.closeInspector()}/>
           </Toolbar>

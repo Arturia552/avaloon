@@ -2,7 +2,7 @@ import {Animated,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
 import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,spring,tabular,toneColor,tooltip,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
-import {getPlanTasks,getTaskSpec,isRequirementActive,isTaskComplete,requirementStateLabel,type RepoSnapshot,type RepoStore,type TaskRow} from '../store/repoStore';
+import {getPlanTasks,getTaskSpec,isRequirementActive,isTaskComplete,requirementStateLabel,type RepoInspectorItem,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow} from '../store/repoStore';
 
 export function normalizeRepoPath(path:string):string{
   const normalized=path.replace(/\\/g,'/');
@@ -72,11 +72,23 @@ export function TaskWorkspaceBadge(p:{workspace?:TaskWorkspace|null;mixed?:boole
   </If>;
 }
 
-export function diffTaskId(repo:RepoStore,diffableTasks=()=>diffableTasksFor(repo)){
+export function diffTaskId(
+  repo:{
+    snapshot:()=>RepoSnapshot|null;
+    requirement:()=>string;
+    activeInspector:()=>RepoInspectorItem|null;
+    selectedRequirement:()=>Requirement|undefined;
+  },
+  diffableTasks=()=>diffableTasksFor(repo)
+){
   const explicit=repo.activeInspector()?.task;
-  if(explicit)return explicit;
+  let tasks:TaskRow[]|undefined;
+  if(explicit){
+    tasks=diffableTasks();
+    if(tasks.some(t=>t.id===explicit))return explicit;
+  }
   if(repo.selectedRequirement()?.candidate)return undefined;
-  const tasks=diffableTasks();
+  tasks??=diffableTasks();
   return (tasks.find(t=>t.state==='running')??tasks.at(-1))?.id;
 }
 
@@ -395,6 +407,38 @@ export function diffSelectedTaskEmptyStatus(task:Pick<TaskRow,'state'|'stage'>):
   return '所选任务：'+(task.stage?.trim() || task.state);
 }
 
+export function inspectorEmptyHint(options:{
+  kind:'tasks'|'diff';
+  state?:string;
+  running?:boolean;
+  plannedCount?:number;
+  task?:TaskRow;
+}):string{
+  if(options.kind==='diff'){
+    const currentTask=options.task;
+    if(currentTask){
+      if(currentTask.state==='running'){
+        return taskWorkspace(getTaskSpec(currentTask).workspace)==='direct'
+          ? '任务正在主工作区运行。有改动后可逐文件审查，引用代码行或修改块。'
+          : '任务正在隔离工作区运行。有改动后可逐文件审查，引用代码行或修改块。';
+      }
+      if(currentTask.state==='waiting')return '有改动后可逐文件审查，引用代码行或修改块。';
+      if(currentTask.state==='artifact_ready')return '可切换到其他任务或候选查看改动。';
+      if(currentTask.state==='stopped')return '可切换到其他任务或重新执行。';
+      if(['failed','inspect','resume_failed'].includes(currentTask.state))return '可在任务详情查看异常原因。';
+    }
+    if(!currentTask && options.running){
+      return '任务正在运行。有改动后可逐文件审查，引用代码行或修改块。';
+    }
+    if((options.plannedCount??0)>0)return '启动计划后，可逐文件审查改动，引用代码行或修改块。';
+    return '可逐文件审查任务或候选的改动，并引用到对话。';
+  }
+  if(options.state==='ready' || (options.plannedCount??0)>0)return '在对话中确认执行计划，即可跟踪任务进度和结果。';
+  if(options.state==='planning')return '协调员正在分析仓库，整理任务清单。';
+  if(options.state==='draft')return '先在对话中与协调员沟通，启动计划后可查看任务记录。';
+  return '执行后可查看各阶段耗时、文件改动和操作记录。';
+}
+
 export function InspectorEmptyCard(p:{
   repo:RepoStore;
   kind:'tasks'|'diff';
@@ -416,28 +460,13 @@ export function InspectorEmptyCard(p:{
   const title=()=>p.kind==='tasks'
     ? '暂无执行任务'
     : p.running?'暂无已保存的改动':'暂无代码改动';
-  const hint=()=>{
-    if(p.kind==='diff'){
-      const currentTask=task();
-      if(currentTask){
-        if(currentTask.state==='running' || currentTask.state==='waiting')return '有改动后可逐文件审查，引用代码行或修改块。';
-        if(currentTask.state==='artifact_ready')return '可切换到其他任务或候选查看改动。';
-        if(currentTask.state==='stopped')return '可切换到其他任务或重新执行。';
-        if(['failed','inspect','resume_failed'].includes(currentTask.state))return '可在任务详情查看异常原因。';
-      }
-      if(p.running){
-        return currentTask && taskWorkspace(getTaskSpec(currentTask).workspace)==='direct'
-          ? '任务正在主工作区运行。有改动后可逐文件审查，引用代码行或修改块。'
-          : '任务正在隔离工作区运行。有改动后可逐文件审查，引用代码行或修改块。';
-      }
-      if(planned().length>0)return '启动计划后，可逐文件审查改动，引用代码行或修改块。';
-      return '可逐文件审查任务或候选的改动，并引用到对话。';
-    }
-    if(state()==='ready' || planned().length>0)return '在对话中确认执行计划，即可跟踪任务进度和结果。';
-    if(state()==='planning')return '协调员正在分析仓库，整理任务清单。';
-    if(state()==='draft')return '先在对话中与协调员沟通，启动计划后可查看任务记录。';
-    return '执行后可查看各阶段耗时、文件改动和操作记录。';
-  };
+  const hint=()=>inspectorEmptyHint({
+    kind:p.kind,
+    state:state(),
+    running:p.running,
+    plannedCount:planned().length,
+    task:task()
+  });
   const mobileCard=!platform.desktop;
   return <View testID={p.kind==='tasks'?'inspector-tasks-empty':'inspector-diff-empty'}
     class={mobileCard?`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`:`rounded-[10px] bg-sidebar/45 border border-border/70 ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}

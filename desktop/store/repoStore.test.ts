@@ -6,7 +6,7 @@ import {registerNativeEngines} from '../../shared/nativeEngines';
 import type {RequestFn} from '../../shared/request';
 import {taskWorkspace,taskWorkspaceLabel} from '../../shared/tasks';
 import type {TerminalStreamEvent} from '../../shared/terminal';
-import {diffableTasksFor} from '../components/inspectorShared';
+import {diffTaskId,diffableTasksFor,inspectorEmptyHint} from '../components/inspectorShared';
 import {requirementInlineStatus} from '../components/RepoSidebar';
 import {createPeerStore,createScopedPeerRequest} from './peerStore';
 import {messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
@@ -1004,4 +1004,87 @@ test('sessionModeError enforces bidirectional idle rules and keeps historical ta
   }finally{
     alive.set(false);
   }
+});
+
+test('diffTaskId ignores readonly and non-diffable explicit tasks and falls back to diffable task or candidate',()=>{
+  const root='/repo/diff-fallback';
+  const makeTask=(id:string,overrides:Partial<TaskRow>):TaskRow=>({
+    id,requirement:'r1',plan_key:id,definition:'{"title":"'+id+'"}',enabled:1,ordinal:0,
+    state:'artifact_ready',stage:'已完成',current_attempt:'a1',dir:root,artifact:null,error:null,
+    ...overrides
+  });
+  const makeReq=(candidate:string|null):Requirement=>({
+    id:'r1',rev:1,goal:'只读切 Diff 测试',state:candidate?'artifact_ready':'running',
+    executionState:candidate?'artifact_ready':'running',
+    plan:null,error:null,question:null,base:'aaa',branch:'main',candidate,dir:null
+  });
+  const runDiffTaskId=(tasks:TaskRow[],candidate:string|null,explicitTask?:string)=>{
+    const req=makeReq(candidate);
+    const snap:RepoSnapshot={
+      seq:1,stateHash:'hf1',
+      repo:{root,branch:'main',head:'aaa',changes:[]},
+      project:{root},spaces:[],messages:[],timeline:[],
+      requirements:[req],
+      tasks
+    };
+    return diffTaskId({
+      snapshot:()=>snap,
+      requirement:()=>'r1',
+      activeInspector:()=>explicitTask?{kind:'diff',task:explicitTask}:{kind:'diff'},
+      selectedRequirement:()=>req
+    });
+  };
+
+  const roTask=makeTask('t-ro',{ordinal:0,definition:'{"title":"只读调研","workspace":"readonly"}',dir:root,artifact:'sha-ro'});
+  const directTask=makeTask('t-direct',{ordinal:1,definition:'{"title":"主工作区实现","workspace":"direct"}',dir:root});
+  const runningWtTask=makeTask('t-wt-run',{ordinal:2,state:'running',definition:'{"title":"隔离实现","workspace":"worktree"}',dir:root+'/wt'});
+  const disabledWtTask=makeTask('t-disabled',{ordinal:3,enabled:0,definition:'{"title":"已替换","workspace":"worktree"}',dir:root+'/old'});
+
+  // Readonly + single direct task without candidate: falls back to the direct task instead of getting stuck on readonly.
+  expect(runDiffTaskId([roTask,directTask],null,'t-ro')).toBe('t-direct');
+
+  // Readonly + completed direct + running worktree without candidate: falls back to the running diffable task.
+  expect(runDiffTaskId([roTask,directTask,runningWtTask],null,'t-ro')).toBe('t-wt-run');
+
+  // Mixed session with candidate: explicit readonly task falls back to candidate (undefined).
+  expect(runDiffTaskId([roTask,directTask,runningWtTask],'cand-1','t-ro')).toBe(undefined);
+
+  // Explicit diffable task is preserved even when candidate exists.
+  expect(runDiffTaskId([roTask,directTask,runningWtTask],'cand-1','t-direct')).toBe('t-direct');
+
+  // Disabled/non-diffable explicit task is ignored and falls back properly.
+  expect(runDiffTaskId([roTask,directTask,disabledWtTask],null,'t-disabled')).toBe('t-direct');
+
+  // Only readonly tasks and no candidate: returns undefined rather than the readonly task id.
+  expect(runDiffTaskId([roTask],null,'t-ro')).toBe(undefined);
+});
+
+test('inspectorEmptyHint distinguishes direct and worktree running states without unreachable branches',()=>{
+  const makeTask=(overrides:Partial<TaskRow>):TaskRow=>({
+    id:'t1',requirement:'r1',plan_key:'k1',definition:'{}',enabled:1,ordinal:0,
+    state:'running',stage:'执行中',current_attempt:'a1',dir:'/repo/empty-hint',artifact:null,error:null,
+    ...overrides
+  });
+
+  const directRunning=makeTask({definition:'{"title":"直改","workspace":"direct"}',state:'running'});
+  const wtExplicitRunning=makeTask({definition:'{"title":"隔离","workspace":"worktree"}',state:'running'});
+  const wtDefaultRunning=makeTask({definition:'{"title":"默认"}',state:'running'});
+  const directWaiting=makeTask({definition:'{"title":"等待直改","workspace":"direct"}',state:'waiting'});
+
+  expect(inspectorEmptyHint({kind:'diff',running:true,task:directRunning}))
+    .toBe('任务正在主工作区运行。有改动后可逐文件审查，引用代码行或修改块。');
+  expect(inspectorEmptyHint({kind:'diff',running:true,task:wtExplicitRunning}))
+    .toBe('任务正在隔离工作区运行。有改动后可逐文件审查，引用代码行或修改块。');
+  expect(inspectorEmptyHint({kind:'diff',running:true,task:wtDefaultRunning}))
+    .toBe('任务正在隔离工作区运行。有改动后可逐文件审查，引用代码行或修改块。');
+  expect(inspectorEmptyHint({kind:'diff',running:false,task:directWaiting}))
+    .toBe('有改动后可逐文件审查，引用代码行或修改块。');
+  expect(inspectorEmptyHint({kind:'diff',running:true}))
+    .toBe('任务正在运行。有改动后可逐文件审查，引用代码行或修改块。');
+  expect(inspectorEmptyHint({kind:'diff',running:false,task:makeTask({state:'artifact_ready'})}))
+    .toBe('可切换到其他任务或候选查看改动。');
+  expect(inspectorEmptyHint({kind:'diff',running:false,task:makeTask({state:'stopped'})}))
+    .toBe('可切换到其他任务或重新执行。');
+  expect(inspectorEmptyHint({kind:'diff',running:false,task:makeTask({state:'failed'})}))
+    .toBe('可在任务详情查看异常原因。');
 });
