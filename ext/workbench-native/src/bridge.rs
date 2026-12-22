@@ -143,6 +143,7 @@ fn service(dir: Option<PathBuf>) -> Result<Arc<State>> {
 pub(crate) fn shutdown_state(st: &State) {
     crate::gateway::shutdown();
     st.auth.shutdown();
+    st.watchdog.shutdown();
     st.board_mcp.shutdown();
     st.app_servers.close_all();
     st.acp_servers.close_all();

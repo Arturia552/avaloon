@@ -1484,9 +1484,13 @@ impl Analysis {
             }
             Ok(Some(removed))
         });
+        drop(_guard);
         if let Ok(Some(removed)) = changed {
             cleanup(&self.st, removed);
             crate::gateway::repo_notice(root, s, "仓库分析失败", None);
+        }
+        if self.kind.is_board_escalation() {
+            super::watchdog::on_transition(&self.st, root, s);
         }
     }
 }

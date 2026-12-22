@@ -185,7 +185,7 @@ pub(super) fn query_spaces(
                   THEN 1 ELSE 0
                 END active,
                 CASE
-                  WHEN (t.id IS NOT NULL AND t.state='running' AND t.current_attempt=w.id)
+                  WHEN (t.id IS NOT NULL AND t.state IN ('running','sleeping') AND t.current_attempt=w.id)
                     OR (w.task IS NULL AND s.state='building' AND s.dir=w.dir)
                     OR s.state='deleting'
                     OR (w.task IS NULL AND s.candidate IS NOT NULL AND s.dir=w.dir)

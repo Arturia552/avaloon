@@ -1682,6 +1682,20 @@ impl RoleConfig {
 pub type MockAgent =
     Box<dyn Fn(&RoleConfig, &Invocation, &Cancellation) -> Result<String> + Send + Sync>;
 #[cfg(test)]
+pub(crate) type MockSessionAgent = Box<
+    dyn Fn(
+            &RoleConfig,
+            &Invocation,
+            AgentSession<'_>,
+            Option<&BoardMcpEndpoint>,
+            Option<TaskControl>,
+            &Cancellation,
+            &mut dyn FnMut(Value),
+        ) -> Result<String>
+        + Send
+        + Sync,
+>;
+#[cfg(test)]
 type MockReview = Box<dyn Fn(&Path, &str, &Cancellation) -> Result<String> + Send + Sync>;
 
 const AGY_LOWEST_EFFORT_TTL: Duration = Duration::from_secs(300);
@@ -1714,6 +1728,8 @@ pub struct Agent {
     #[cfg(test)]
     pub mock: Option<MockAgent>,
     #[cfg(test)]
+    pub(crate) mock_session: Option<MockSessionAgent>,
+    #[cfg(test)]
     pub review_mock: Option<MockReview>,
 }
 impl Agent {
@@ -1736,13 +1752,15 @@ impl Agent {
             #[cfg(test)]
             mock: None,
             #[cfg(test)]
+            mock_session: None,
+            #[cfg(test)]
             review_mock: None,
         }
     }
 
     #[cfg(test)]
     fn skip_agy_cleanup(&self) -> bool {
-        self.mock.is_some()
+        self.mock.is_some() || self.mock_session.is_some()
     }
 
     #[cfg(not(test))]
@@ -2277,7 +2295,7 @@ impl Agent {
         fork_turn: Option<&str>,
         control: Option<TaskControl>,
         cancel: &Cancellation,
-        event: impl FnMut(Value) + Send,
+        mut event: impl FnMut(Value) + Send,
     ) -> Result<String> {
         ensure!(!cancel.is_cancelled(), "已停止");
         let config = RoleConfig::try_from(stored)?;
@@ -2286,6 +2304,32 @@ impl Agent {
                 _ = cancel.cancelled() => bail!("已停止"),
                 result = self.validate_codex(args.dir, &config, !args.images.is_empty()) => result?,
             }
+        }
+        #[cfg(test)]
+        if let Some(mock) = &self.mock_session {
+            return if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| {
+                    mock(
+                        &config,
+                        &args,
+                        session,
+                        board_mcp,
+                        control,
+                        cancel,
+                        &mut event,
+                    )
+                })
+            } else {
+                mock(
+                    &config,
+                    &args,
+                    session,
+                    board_mcp,
+                    control,
+                    cancel,
+                    &mut event,
+                )
+            };
         }
         #[cfg(test)]
         if let Some(mock) = &self.mock {

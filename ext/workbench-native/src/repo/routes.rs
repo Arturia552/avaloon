@@ -22,6 +22,9 @@ const CODE_SESSION_ONLY_ACTIONS: &[&str] = &[
     "stop",
     "resume",
     "set-reviewer-config",
+    "board-post",
+    "wake-task",
+    "board-pin",
 ];
 
 fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
@@ -321,6 +324,10 @@ pub(crate) fn request_for(
     let mut pending_simplification = None;
     let mut pending_review = None;
     let mut existing_read_only = false;
+    let mut board_events: Vec<board::BoardEvent> = Vec::new();
+    let mut response_board_post: Option<board::BoardPost> = None;
+    let mut response_woken_task: Option<String> = None;
+    let mut reset_watchdog = false;
     if rid.is_empty()
         && let Some(expected_val) = b.get("expectedRev").filter(|v| !v.is_null())
     {
@@ -1010,7 +1017,7 @@ pub(crate) fn request_for(
                         .exists([&s])?;
                     let has_active_tasks = db
                         .prepare(
-                            "SELECT 1 FROM tasks WHERE requirement=? AND enabled=1 AND state IN ('running','waiting')",
+                            "SELECT 1 FROM tasks WHERE requirement=? AND enabled=1 AND state IN ('running','waiting','sleeping')",
                         )?
                         .exists([&s])?;
                     ensure!(
@@ -1185,7 +1192,14 @@ pub(crate) fn request_for(
                 } else {
                     ensure!(b["discussionMessage"].is_null(), "计划已更新，请重新查看");
                 }
-                stop = install(db, &s, &d, source)?;
+                let (stopped, created_posts) = install_with_posts(db, &s, &d, source)?;
+                stop = stopped;
+                for post in created_posts {
+                    board_events.push(board::BoardEvent::PostCreated {
+                        root: root.clone(),
+                        post,
+                    });
+                }
                 if d.verify_existing(&r) {
                     build = Some(CandidateAction::Verify);
                 } else {
@@ -1227,24 +1241,201 @@ pub(crate) fn request_for(
                     } else {
                         ensure!(matches!(t["state"].as_str(), Some("failed" | "stopped" | "resume_failed")), "任务无法重试");
                     }
+                    reset_watchdog = true;
                     ("waiting", "等待依赖")
                 } else {
-                    ensure!(matches!(t["state"].as_str(), Some("running" | "waiting")), "任务已经结束");
+                    ensure!(matches!(t["state"].as_str(), Some("running" | "waiting" | "sleeping")), "任务已经结束");
                     ("stopped", "已停止")
                 };
+                board::clear_sleep_state(db, &s, task)?;
                 db.execute("UPDATE tasks SET state=?,stage=?,fresh_session=?,error=NULL WHERE id=?", params![state, stage, action == "new-task-session", task])?;
                 db.execute("UPDATE sessions SET state='running',error=NULL WHERE id=?", [&s])?;
                 schedule_next = true;
+            }
+            "board-post" => {
+                ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
+                let kind_raw = field(b, "kind")?;
+                let kind = kind_raw
+                    .parse::<board::BoardPostKind>()
+                    .map_err(|_| anyhow::anyhow!("无效的公告板帖子类型: {kind_raw}"))?;
+                let body = field(b, "body")?.to_owned();
+                let mentions = match b.get("mentions") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .context("字段 mentions 元素必须为字符串")
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    Some(_) => bail!("字段 mentions 必须为字符串数组"),
+                };
+                let reply_to = match b.get("replyTo") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().context("字段 replyTo 必须为整数")?),
+                };
+                let supersedes = match b.get("supersedes") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().context("字段 supersedes 必须为整数")?),
+                };
+                let pinned = match b.get("pinned") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().context("字段 pinned 必须为布尔值")?,
+                };
+                let post = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: s.clone(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::User,
+                        author_task_id: None,
+                        author_key: String::new(),
+                        author_attempt: None,
+                        kind,
+                        body,
+                        mentions,
+                        reply_to,
+                        supersedes,
+                        pinned,
+                    },
+                    &st.board_limits(),
+                )?;
+                response_board_post = Some(post.clone());
+                board_events.push(board::BoardEvent::PostCreated {
+                    root: root.clone(),
+                    post,
+                });
+            }
+            "wake-task" => {
+                ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
+                let task_ref = field(b, "task")?.trim();
+                ensure!(!task_ref.is_empty(), "缺少目标任务标识");
+                let normalized_ref = board::normalize_key(task_ref).ok().flatten();
+                let t = rows(
+                    db,
+                    "SELECT * FROM tasks WHERE requirement=?1 AND enabled=1 AND (id=?2 OR plan_key=?3) ORDER BY (id=?2) DESC LIMIT 1",
+                    params![s, task_ref, normalized_ref.as_deref().unwrap_or(task_ref)],
+                )?
+                .pop()
+                .context("任务不存在或已停用")?;
+                let task_id = field(&t, "id")?.to_owned();
+                let task_key = field(&t, "plan_key")?.to_owned();
+                let task_state = field(&t, "state")?;
+                let note = match b.get("note") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let text = v.as_str().context("字段 note 必须为字符串")?.trim();
+                        (!text.is_empty()).then(|| text.to_owned())
+                    }
+                };
+                match task_state {
+                    "sleeping" => {
+                        board::record_manual_wake(db, &s, &task_id)?;
+                        db.execute(
+                            "UPDATE tasks SET state='waiting',stage='等待人工唤醒',error=NULL WHERE id=?",
+                            [&task_id],
+                        )?;
+                        db.execute(
+                            "UPDATE sessions SET state='running',error=NULL WHERE id=?",
+                            [&s],
+                        )?;
+                        schedule_next = true;
+                        reset_watchdog = true;
+                        board_events.push(board::BoardEvent::SleepStateCleared {
+                            root: root.clone(),
+                            requirement: s.clone(),
+                            task_id: task_id.clone(),
+                        });
+                    }
+                    "artifact_ready" => {
+                        ensure!(
+                            r["candidate"].is_null() && !st.is_busy(&s, "candidate"),
+                            "候选已进入合成阶段，请通过对话发起返修"
+                        );
+                        board::record_manual_wake(db, &s, &task_id)?;
+                        db.execute(
+                            "UPDATE tasks SET state='waiting',stage='等待人工返工',error=NULL WHERE id=?",
+                            [&task_id],
+                        )?;
+                        board::invalidate_ready_downstream_tasks(db, &s, &task_id)?;
+                        db.execute(
+                            "UPDATE sessions SET state='running',error=NULL WHERE id=?",
+                            [&s],
+                        )?;
+                        schedule_next = true;
+                        reset_watchdog = true;
+                    }
+                    "waiting" => {
+                        board::record_manual_wake(db, &s, &task_id)?;
+                        db.execute(
+                            "UPDATE sessions SET state='running',error=NULL WHERE id=?",
+                            [&s],
+                        )?;
+                        schedule_next = true;
+                        reset_watchdog = true;
+                    }
+                    "running" => {}
+                    _ => bail!("任务当前状态不可唤醒，请使用重试操作"),
+                }
+                if let Some(note_body) = note {
+                    let post = board::create_post(
+                        db,
+                        &board::BoardPostInput {
+                            requirement: s.clone(),
+                            rev: None,
+                            author_kind: board::BoardAuthorKind::User,
+                            author_task_id: None,
+                            author_key: String::new(),
+                            author_attempt: None,
+                            kind: board::BoardPostKind::Notice,
+                            body: note_body,
+                            mentions: vec![task_key],
+                            reply_to: None,
+                            supersedes: None,
+                            pinned: false,
+                        },
+                        &st.board_limits(),
+                    )?;
+                    response_board_post = Some(post.clone());
+                    board_events.push(board::BoardEvent::PostCreated {
+                        root: root.clone(),
+                        post,
+                    });
+                }
+                response_woken_task = Some(task_id);
+            }
+            "board-pin" => {
+                ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
+                let post_id = b
+                    .get("postId")
+                    .and_then(Value::as_i64)
+                    .context("缺少有效的 postId")?;
+                let pinned = b
+                    .get("pinned")
+                    .and_then(Value::as_bool)
+                    .context("字段 pinned 必须为布尔值")?;
+                let post = board::set_post_pinned(db, &s, post_id, pinned)?;
+                response_board_post = Some(post);
             }
             "stop" | "pause" => {
                 ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
                 db.execute("UPDATE sessions SET state=?,analysis=NULL,analyzing=0,analysis_started_at=NULL,plan=NULL,question=CASE WHEN ? THEN NULL ELSE question END WHERE id=?", params![if action == "pause" { "paused" } else { "stopped" }, awaiting_merge_command(&r), s])?;
                 if action == "pause" {
                     db.execute("UPDATE messages SET analysis_state='queued',delivery_seq=(SELECT n+1 FROM sequence) WHERE requirement=? AND analysis_state='running'", [&s])?;
+                    db.execute("UPDATE tasks SET state='stopped',stage='已停止' WHERE requirement=? AND enabled=1 AND state IN ('waiting','running')", [&s])?;
                 } else {
                     db.execute("UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence) WHERE requirement=? AND analysis_state IS NOT NULL", [&s])?;
+                    let sleeping_ids: Vec<String> = db
+                        .prepare("SELECT id FROM tasks WHERE requirement=? AND enabled=1 AND state='sleeping'")?
+                        .query_map([&s], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for tid in sleeping_ids {
+                        board::clear_sleep_state(db, &s, &tid)?;
+                    }
+                    db.execute("UPDATE tasks SET state='stopped',stage='已停止' WHERE requirement=? AND enabled=1 AND state IN ('waiting','running','sleeping')", [&s])?;
                 }
-                db.execute("UPDATE tasks SET state='stopped',stage='已停止' WHERE requirement=? AND enabled=1 AND state IN ('waiting','running')", [&s])?;
+                reset_watchdog = true;
                 st.cancel(&s, None);
             }
             "verify" if r["candidate"].is_string() && matches!(r["state"].as_str(), Some("artifact_ready" | "failed" | "stopped" | "paused" | "delivery_interrupted")) => {
@@ -1322,6 +1513,7 @@ pub(crate) fn request_for(
                 ensure!(can_resume_tasks(db, &s)?, "请先为暂停的任务选择重试恢复或新开会话");
                 db.execute("UPDATE tasks SET state='waiting',stage='等待依赖' WHERE requirement=? AND enabled=1 AND state='stopped'", [&s])?;
                 db.execute("UPDATE sessions SET state='running' WHERE id=?", [&s])?;
+                reset_watchdog = true;
                 schedule_next = true;
             }
             "resolve" if r["state"] == "integration_conflict" => {
@@ -1392,6 +1584,12 @@ pub(crate) fn request_for(
         cleanup_delivery(st, &root, &s, None)?;
     }
     drop(guard);
+    if reset_watchdog {
+        st.watchdog.reset_session(&s);
+    }
+    for event in board_events {
+        st.emit_board_event(event);
+    }
     if action == "resume" || schedule_next {
         next_pending_analysis(st, &s, &root)?;
     }
@@ -1409,6 +1607,12 @@ pub(crate) fn request_for(
         } else {
             "alreadySubmitted"
         });
+    }
+    if let Some(post) = response_board_post {
+        next["post"] = serde_json::to_value(post)?;
+    }
+    if let Some(task_id) = response_woken_task {
+        next["task"] = json!(task_id);
     }
     Ok(next)
 }

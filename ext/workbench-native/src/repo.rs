@@ -37,6 +37,7 @@ mod timeline;
 mod typecheck;
 pub(crate) mod verification;
 pub(crate) mod viewmodel;
+pub(crate) mod watchdog;
 mod worker;
 mod worktrees;
 
@@ -47,10 +48,7 @@ use candidate::*;
 pub(crate) use candidate::{
     cleanup_delivery, stop_candidate, trigger_verify, validate_merge_request,
 };
-#[allow(unused_imports)]
-pub(crate) use coordinator::{
-    BOARD_ESCALATION_COOLDOWN_MS, BOARD_ESCALATION_MAX_PER_REV, enqueue_board_escalation,
-};
+pub(crate) use coordinator::enqueue_board_escalation;
 use discussion::*;
 use planning::*;
 #[cfg(test)]

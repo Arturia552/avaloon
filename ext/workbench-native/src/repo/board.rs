@@ -12,8 +12,12 @@ use std::{collections::HashSet, fmt, str::FromStr, sync::Arc};
 pub const COORDINATOR_KEY: &str = "coordinator";
 /// Canonical cursor ID used when the coordinator tracks its read position in `board_cursors`.
 pub const COORDINATOR_CURSOR_ID: &str = COORDINATOR_KEY;
+/// Alias key used in `@lead` mentions to escalate to the session coordinator.
+pub const LEAD_ALIAS_KEY: &str = "lead";
 /// Canonical author key for human user posts when no explicit key is supplied.
 pub const USER_KEY: &str = "user";
+/// Broadcast mention key notifying all currently running workers without waking sleeping tasks.
+pub const ALL_MENTION_KEY: &str = "all";
 /// Canonical author key for runtime/watchdog/breaker system posts.
 pub const SYSTEM_KEY: &str = "system";
 
@@ -542,17 +546,15 @@ pub enum BoardEvent {
 }
 
 /// Lightweight runtime hook for board side effects (mention routing, waking sleeping workers,
-/// watchdog scheduling). Mounted onto [`State`] by `worker-sleep-routing-watchdog`.
+/// watchdog scheduling). Mounted onto [`State`] via [`RuntimeBoardRouter`].
 pub trait BoardEventHook: Send + Sync {
     fn on_board_event(&self, st: &Arc<State>, event: BoardEvent);
 }
 
-/// Default no-op [`BoardEventHook`] active until runtime routing is mounted.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoopBoardEventHook;
-
-impl BoardEventHook for NoopBoardEventHook {
-    fn on_board_event(&self, _st: &Arc<State>, _event: BoardEvent) {}
+/// Returns whether `key` refers to the session coordinator (`coordinator` or `@lead` alias).
+#[must_use]
+pub(crate) fn is_lead_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case(COORDINATOR_KEY) || key.eq_ignore_ascii_case(LEAD_ALIAS_KEY)
 }
 
 /// Normalizes a single mention or actor key by trimming whitespace and stripping one leading `@`.
@@ -575,6 +577,15 @@ pub fn normalize_key(raw: &str) -> Result<Option<String>> {
     );
     if key.eq_ignore_ascii_case(COORDINATOR_KEY) {
         return Ok(Some(COORDINATOR_KEY.to_owned()));
+    }
+    if key.eq_ignore_ascii_case(LEAD_ALIAS_KEY) {
+        return Ok(Some(LEAD_ALIAS_KEY.to_owned()));
+    }
+    if key.eq_ignore_ascii_case(USER_KEY) {
+        return Ok(Some(USER_KEY.to_owned()));
+    }
+    if key.eq_ignore_ascii_case(ALL_MENTION_KEY) {
+        return Ok(Some(ALL_MENTION_KEY.to_owned()));
     }
     Ok(Some(key.to_owned()))
 }
@@ -1296,13 +1307,22 @@ fn relevant_posts_after_watermark(
     ];
 
     if !wait_for.is_empty() {
+        let mut expanded: Vec<&str> = Vec::with_capacity(wait_for.len() + 1);
+        for key in wait_for {
+            if !expanded.contains(&key.as_str()) {
+                expanded.push(key.as_str());
+            }
+            if key.eq_ignore_ascii_case(LEAD_ALIAS_KEY) && !expanded.contains(&COORDINATOR_KEY) {
+                expanded.push(COORDINATOR_KEY);
+            }
+        }
         sql.push_str(" OR p.author_key IN (");
-        for (idx, key) in wait_for.iter().enumerate() {
+        for (idx, key) in expanded.iter().enumerate() {
             if idx > 0 {
                 sql.push(',');
             }
             sql.push('?');
-            values.push(SqlValue::Text(key.clone()));
+            values.push(SqlValue::Text((*key).to_owned()));
         }
         sql.push(')');
     }
@@ -1586,6 +1606,983 @@ pub fn clear_sleep_state(
         params![requirement, task_id, updated_at],
     )?;
     cursor(db, requirement, task_id)
+}
+
+/// Result of atomically re-validating a worker's sleep watermark before committing `state='sleeping'`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SleepCommitCheck {
+    /// No relevant posts arrived after `sleep_after_post_id`; task may safely enter `sleeping`.
+    Confirmed(BoardCursor),
+    /// Sleep intent was already cleared or invalidated by newer relevant posts; task should resume.
+    Aborted,
+}
+
+/// Atomically re-checks a task's `sleep_after_post_id` watermark before committing `sleeping`.
+/// Clears sleep state if relevant newer posts arrived to guarantee zero lost wakeups.
+///
+/// # Errors
+/// Returns an error if the task does not exist or SQLite queries fail.
+pub(crate) fn verify_sleep_before_commit(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+) -> Result<SleepCommitCheck> {
+    let Some(existing) = cursor(db, requirement, task_id)? else {
+        return Ok(SleepCommitCheck::Aborted);
+    };
+    let Some(watermark) = existing.sleep_after_post_id else {
+        return Ok(SleepCommitCheck::Aborted);
+    };
+    let (plan_key, _state, _attempt, definition) = load_task_meta(db, requirement, task_id)?;
+    let task_key = normalize_key(&plan_key)?.context("任务标识无效")?;
+    let depends_on = extract_depends_on(&definition);
+    let missed = relevant_posts_after_watermark(
+        db,
+        requirement,
+        task_id,
+        &task_key,
+        watermark,
+        &existing.sleep_wait_for,
+        &depends_on,
+    )?;
+    if !missed.is_empty() {
+        clear_sleep_state(db, requirement, task_id)?;
+        return Ok(SleepCommitCheck::Aborted);
+    }
+    Ok(SleepCommitCheck::Confirmed(existing))
+}
+
+/// Updates `board_posts.pinned` for a post within `requirement` and returns the updated row.
+///
+/// # Errors
+/// Returns an error if `post_id` is invalid, the post does not exist in `requirement`, or SQLite fails.
+pub fn set_post_pinned(
+    db: &Connection,
+    requirement: &str,
+    post_id: i64,
+    pinned: bool,
+) -> Result<BoardPost> {
+    ensure!(post_id > 0, "无效的公告板帖子编号");
+    let changed = db.execute(
+        "UPDATE board_posts SET pinned = ?1 WHERE id = ?2 AND requirement = ?3",
+        params![i64::from(pinned), post_id, requirement],
+    )?;
+    ensure!(changed == 1, "公告板帖子不存在或不属于当前会话");
+    db.query_row(
+        &format!(
+            "SELECT {BOARD_POST_COLUMNS} FROM board_posts p WHERE p.id = ?1 AND p.requirement = ?2"
+        ),
+        params![post_id, requirement],
+        row_to_post,
+    )
+    .map_err(Into::into)
+}
+
+/// Lists non-superseded posts strictly newer than `after_post_id` that should be pushed live to
+/// a running worker (`@<task_key>`, `@all`, or direct replies to this worker's posts).
+///
+/// # Errors
+/// Returns an error if SQLite queries fail.
+pub(crate) fn live_mentions_after(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    task_key: &str,
+    after_post_id: i64,
+) -> Result<Vec<BoardPost>> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {BOARD_POST_COLUMNS}
+         FROM board_posts p
+         WHERE p.requirement = ?1
+           AND p.id > ?2
+           AND (p.author_task_id IS NULL OR p.author_task_id != ?3)
+           AND p.author_key != ?4
+           AND NOT EXISTS(
+               SELECT 1 FROM board_posts newer
+               WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+           )
+           AND (
+               EXISTS(
+                   SELECT 1 FROM json_each(p.mentions) m
+                   WHERE m.value = ?4 OR m.value = ?5
+               )
+               OR (
+                   p.reply_to IS NOT NULL
+                   AND EXISTS(
+                       SELECT 1 FROM board_posts parent
+                       WHERE parent.id = p.reply_to
+                         AND parent.requirement = p.requirement
+                         AND (parent.author_task_id = ?3 OR parent.author_key = ?4)
+                   )
+               )
+           )
+         ORDER BY p.id ASC"
+    ))?;
+    let rows = stmt
+        .query_map(
+            params![requirement, after_post_id, task_id, task_key, ALL_MENTION_KEY],
+            row_to_post,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Records that live board mentions up to `post_id` were appended to a running worker, advancing
+/// its read watermark and clearing any older sleep intent superseded by `post_id`.
+///
+/// # Errors
+/// Returns an error if SQLite upsert fails.
+pub(crate) fn mark_live_mentions_delivered(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    post_id: i64,
+) -> Result<i64> {
+    let updated_at = now();
+    let last_read: i64 = db.query_row(
+        "INSERT INTO board_cursors(requirement, task_id, last_read_post_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(requirement, task_id) DO UPDATE SET
+             last_read_post_id = max(board_cursors.last_read_post_id, excluded.last_read_post_id),
+             sleep_after_post_id = CASE
+                 WHEN board_cursors.sleep_after_post_id IS NOT NULL
+                      AND board_cursors.sleep_after_post_id < excluded.last_read_post_id
+                 THEN NULL
+                 ELSE board_cursors.sleep_after_post_id
+             END,
+             sleep_reason = CASE
+                 WHEN board_cursors.sleep_after_post_id IS NOT NULL
+                      AND board_cursors.sleep_after_post_id < excluded.last_read_post_id
+                 THEN NULL
+                 ELSE board_cursors.sleep_reason
+             END,
+             sleep_wait_for = CASE
+                 WHEN board_cursors.sleep_after_post_id IS NOT NULL
+                      AND board_cursors.sleep_after_post_id < excluded.last_read_post_id
+                 THEN '[]'
+                 ELSE board_cursors.sleep_wait_for
+             END,
+             updated_at = excluded.updated_at
+         RETURNING last_read_post_id",
+        params![requirement, task_id, post_id, updated_at],
+        |r| r.get(0),
+    )?;
+    Ok(last_read)
+}
+
+/// Returns whether `(requirement, task_id, attempt)` already published a `handoff` post.
+///
+/// # Errors
+/// Returns an error if the SQLite query fails.
+pub(crate) fn has_attempt_handoff_post(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    attempt: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM board_posts
+             WHERE requirement = ?1
+               AND author_task_id = ?2
+               AND author_attempt = ?3
+               AND kind = 'handoff'
+         )",
+        params![requirement, task_id, attempt],
+        |r| r.get(0),
+    )?)
+}
+
+fn latest_active_task_handoff_id(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT p.id FROM board_posts p
+             WHERE p.requirement = ?1
+               AND p.author_task_id = ?2
+               AND p.kind = 'handoff'
+               AND NOT EXISTS(
+                   SELECT 1 FROM board_posts newer
+                   WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+               )
+             ORDER BY p.id DESC LIMIT 1",
+            params![requirement, task_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Publishes an automatic completion `handoff` post on behalf of a worker attempt when the worker
+/// did not publish one itself, superseding any earlier active handoff from the same task.
+/// Bypasses worker post circuit-breaker counts so completed work is never dropped.
+///
+/// # Errors
+/// Returns an error if the task/session does not exist or SQLite insert fails.
+pub(crate) fn create_auto_handoff_post(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    attempt: &str,
+    body: String,
+) -> Result<BoardPost> {
+    let supersedes = latest_active_task_handoff_id(db, requirement, task_id)?;
+    let unlimited = BoardCircuitLimits {
+        max_posts_per_task: u32::MAX,
+        max_posts_per_session: u32::MAX,
+        ..BoardCircuitLimits::default()
+    };
+    create_post(
+        db,
+        &BoardPostInput {
+            requirement: requirement.to_owned(),
+            rev: None,
+            author_kind: BoardAuthorKind::Worker,
+            author_task_id: Some(task_id.to_owned()),
+            author_key: String::new(),
+            author_attempt: Some(attempt.to_owned()),
+            kind: BoardPostKind::Handoff,
+            body,
+            mentions: Vec::new(),
+            reply_to: None,
+            supersedes,
+            pinned: false,
+        },
+        &unlimited,
+    )
+}
+
+/// Clears sleep intent and resets ping-pong streak when a human manually wakes a task.
+///
+/// # Errors
+/// Returns an error if SQLite upsert fails.
+pub(crate) fn record_manual_wake(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+) -> Result<BoardCursor> {
+    let updated_at = now();
+    db.execute(
+        "INSERT INTO board_cursors(
+            requirement, task_id, last_read_post_id,
+            sleep_after_post_id, sleep_reason, sleep_wait_for,
+            wake_count, rework_wake_count, last_waker_key, ping_pong_count, updated_at
+         ) VALUES (?1, ?2, 0, NULL, NULL, '[]', 0, 0, ?3, 0, ?4)
+         ON CONFLICT(requirement, task_id) DO UPDATE SET
+             sleep_after_post_id = NULL,
+             sleep_reason = NULL,
+             sleep_wait_for = '[]',
+             last_waker_key = excluded.last_waker_key,
+             ping_pong_count = 0,
+             updated_at = excluded.updated_at",
+        params![requirement, task_id, USER_KEY, updated_at],
+    )?;
+    cursor(db, requirement, task_id)?
+        .context("更新人工唤醒游标后记录缺失")
+}
+
+/// Wakes any `sleeping` tasks in `requirement` whose `dependsOn` are now all `artifact_ready`
+/// and whose `sleep_after_post_id` watermark already has missed relevant posts (for example,
+/// when a mention or upstream handoff arrived while the dependency was still running).
+///
+/// # Errors
+/// Returns an error if SQLite queries or wake updates fail.
+pub(crate) fn wake_unblocked_sleeping_tasks(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    limits: &BoardCircuitLimits,
+) -> Result<(Vec<BoardEvent>, Vec<BoardBreakerReason>)> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, plan_key, definition
+         FROM tasks
+         WHERE requirement = ?1 AND enabled = 1 AND state = 'sleeping'
+         ORDER BY ordinal, rowid",
+    )?;
+    let sleeping: Vec<(String, String, String)> = stmt
+        .query_map([requirement], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut wake_events = Vec::new();
+    let mut breaker_trips = Vec::new();
+    for (task_id, plan_key, definition) in sleeping {
+        let Some(task_key) = normalize_key(&plan_key)? else {
+            continue;
+        };
+        let depends_on = extract_depends_on(&definition);
+        if !deps_ready_in_db(db, requirement, &depends_on)? {
+            continue;
+        }
+        let Some(cur) = cursor(db, requirement, &task_id)? else {
+            continue;
+        };
+        let Some(watermark) = cur.sleep_after_post_id else {
+            continue;
+        };
+        let missed = relevant_posts_after_watermark(
+            db,
+            requirement,
+            &task_id,
+            &task_key,
+            watermark,
+            &cur.sleep_wait_for,
+            &depends_on,
+        )?;
+        let Some(trigger_post) = missed.last() else {
+            continue;
+        };
+        match check_and_record_wake(
+            db,
+            &BoardWakeInput {
+                requirement: requirement.to_owned(),
+                target_task_id: task_id.clone(),
+                waker_kind: trigger_post.author_kind,
+                waker_task_id: trigger_post.author_task_id.clone(),
+                waker_key: trigger_post.author_key.clone(),
+                rework: false,
+            },
+            limits,
+        )? {
+            BoardWakeOutcome::IgnoredSelfMention => {}
+            BoardWakeOutcome::Allowed { cursor, rework, .. } => {
+                let updated = db.execute(
+                    "UPDATE tasks SET state = 'waiting', stage = '等待公告板唤醒', error = NULL
+                     WHERE id = ?1 AND state = 'sleeping'",
+                    [&task_id],
+                )?;
+                if updated == 1 {
+                    wake_events.push(BoardEvent::WakeRecorded {
+                        root: root.to_owned(),
+                        requirement: requirement.to_owned(),
+                        task_id,
+                        waker_key: trigger_post.author_key.clone(),
+                        rework,
+                        cursor,
+                    });
+                }
+            }
+            BoardWakeOutcome::Tripped { reason, .. } => {
+                breaker_trips.push(reason);
+            }
+        }
+    }
+    Ok((wake_events, breaker_trips))
+}
+
+/// Checks whether all `depends_on` task keys in `requirement` are currently enabled and `artifact_ready`.
+///
+/// # Errors
+/// Returns an error if SQLite queries fail.
+pub(crate) fn deps_ready_in_db(
+    db: &Connection,
+    requirement: &str,
+    depends_on: &[String],
+) -> Result<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1 FROM tasks
+             WHERE requirement = ?1 AND enabled = 1 AND plan_key = ?2 AND state = 'artifact_ready'
+         )",
+    )?;
+    for dep in depends_on {
+        let ready: bool = stmt.query_row(params![requirement, dep], |r| r.get(0))?;
+        if !ready {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Resets any `artifact_ready` downstream tasks of `root_task_id` back to `waiting` when
+/// `root_task_id` is woken for pre-candidate rework, preventing stale downstream commits from
+/// masking reworked upstream artifacts during candidate synthesis.
+///
+/// # Errors
+/// Returns an error if dependency traversal or SQLite updates fail.
+pub(crate) fn invalidate_ready_downstream_tasks(
+    db: &Connection,
+    requirement: &str,
+    root_task_id: &str,
+) -> Result<Vec<String>> {
+    let mut invalidated = Vec::new();
+    for dep in super::repair_dependencies(db, requirement, &[root_task_id.to_owned()])? {
+        if dep["downstream"] != 1 {
+            continue;
+        }
+        let dep_id = crate::state::field(&dep, "id")?;
+        let state: Option<String> = db
+            .query_row(
+                "SELECT state FROM tasks WHERE id = ?1 AND requirement = ?2 AND enabled = 1",
+                params![dep_id, requirement],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if state.as_deref() != Some("artifact_ready") {
+            continue;
+        }
+        let retained = db.execute(
+            "UPDATE tasks SET state = 'waiting', stage = '等待依赖', artifact = NULL, error = NULL
+             WHERE id = ?1 AND state = 'artifact_ready' AND fresh_session = 0
+               AND EXISTS(SELECT 1 FROM task_runs WHERE attempt = tasks.current_attempt AND provider = 'codex')",
+            [dep_id],
+        )? == 1;
+        if !retained {
+            db.execute(
+                "UPDATE tasks
+                 SET state = 'waiting', stage = '等待依赖', current_attempt = NULL,
+                     artifact = NULL, dir = NULL, error = NULL, fresh_session = 1,
+                     definition = json_set(definition, '$.reuseAttempt', NULL, '$.reusePaths', json('[]'))
+                 WHERE id = ?1 AND state = 'artifact_ready'",
+                [dep_id],
+            )?;
+        }
+        clear_sleep_state(db, requirement, dep_id)?;
+        invalidated.push(dep_id.to_owned());
+    }
+    Ok(invalidated)
+}
+
+/// Full-role runtime `@mention` router and circuit-breaker escalator mounted on [`State`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RuntimeBoardRouter;
+
+impl BoardEventHook for RuntimeBoardRouter {
+    fn on_board_event(&self, st: &Arc<State>, event: BoardEvent) {
+        match event {
+            BoardEvent::PostCreated { root, post } => {
+                if let Err(err) = route_post_created(st, &root, &post) {
+                    log::warn!("公告板帖子 #{} 路由失败: {err:#}", post.id);
+                }
+            }
+            BoardEvent::CircuitBreakerTripped {
+                root,
+                requirement,
+                reason,
+            } => {
+                if let Err(err) = handle_circuit_breaker_tripped(st, &root, &requirement, &reason) {
+                    log::warn!("公告板熔断升级处理失败: {err:#}");
+                }
+            }
+            BoardEvent::SleepIntentRecorded {
+                root,
+                requirement,
+                task_id,
+                ..
+            } => {
+                st.watchdog.ensure_started(st);
+                let already_sleeping = st
+                    .read(|db| {
+                        Ok(db
+                            .query_row(
+                                "SELECT state = 'sleeping' FROM tasks WHERE id = ?1 AND requirement = ?2 AND enabled = 1",
+                                params![task_id, requirement],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .optional()?
+                            .unwrap_or(false))
+                    })
+                    .unwrap_or(false);
+                if already_sleeping {
+                    super::watchdog::on_transition(st, &root, &requirement);
+                }
+            }
+            BoardEvent::WakeRecorded { requirement, .. }
+            | BoardEvent::SleepStateCleared { requirement, .. }
+            | BoardEvent::SleepIntentAborted { requirement, .. } => {
+                st.watchdog.note_progress(&requirement);
+            }
+        }
+    }
+}
+
+struct RoutePlan {
+    session_delivered: bool,
+    live_notify_tasks: Vec<String>,
+    wake_events: Vec<BoardEvent>,
+    breaker_trips: Vec<BoardBreakerReason>,
+    need_schedule: bool,
+}
+
+fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<()> {
+    let requirement = &post.requirement;
+    let mentions_user = post.author_kind != BoardAuthorKind::User
+        && post
+            .mentions
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(USER_KEY));
+    let mentions_lead = !matches!(
+        post.author_kind,
+        BoardAuthorKind::Coordinator | BoardAuthorKind::System
+    ) && post.mentions.iter().any(|m| is_lead_key(m));
+    let mentions_all = post
+        .mentions
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(ALL_MENTION_KEY));
+    let explicit_task_keys: Vec<&str> = post
+        .mentions
+        .iter()
+        .map(String::as_str)
+        .filter(|m| {
+            !m.eq_ignore_ascii_case(USER_KEY)
+                && !m.eq_ignore_ascii_case(ALL_MENTION_KEY)
+                && !is_lead_key(m)
+        })
+        .collect();
+    let limits = st.board_limits();
+    let candidate_busy = st.is_busy(requirement, "candidate");
+
+    let gate = st.gate("session", requirement);
+    let guard = gate.lock().expect("session lock poisoned");
+    let plan = st.write(root, |db| -> Result<Option<RoutePlan>> {
+        let Some(r) = crate::state::rows(
+            db,
+            "SELECT id, root, state, rev, candidate, read_only FROM sessions WHERE id = ?1",
+            [requirement],
+        )?
+        .pop() else {
+            return Ok(None);
+        };
+        if r["root"].as_str() != Some(root)
+            || r["read_only"] == 1
+            || matches!(
+                r["state"].as_str(),
+                Some("deleting" | "handed_off" | "handing_off")
+            )
+        {
+            return Ok(None);
+        }
+        let session_state = r["state"].as_str().unwrap_or("");
+        let session_delivered = matches!(
+            session_state,
+            "delivering" | "delivery_interrupted" | "merged" | "applied"
+        );
+        if session_delivered {
+            return Ok(Some(RoutePlan {
+                session_delivered: true,
+                live_notify_tasks: Vec::new(),
+                wake_events: Vec::new(),
+                breaker_trips: Vec::new(),
+                need_schedule: false,
+            }));
+        }
+
+        let mut task_stmt = db.prepare_cached(
+            "SELECT id, plan_key, state, definition
+             FROM tasks
+             WHERE requirement = ?1 AND enabled = 1
+             ORDER BY ordinal, rowid",
+        )?;
+        struct ActiveTask {
+            id: String,
+            key: String,
+            state: String,
+            depends_on: Vec<String>,
+        }
+        let active_tasks: Vec<ActiveTask> = task_stmt
+            .query_map([requirement], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(id, plan_key, state, definition)| {
+                let key = normalize_key(&plan_key).ok()??;
+                Some(ActiveTask {
+                    id,
+                    key,
+                    state,
+                    depends_on: extract_depends_on(&definition),
+                })
+            })
+            .collect();
+
+        let is_self_task = |t: &ActiveTask| -> bool {
+            post.author_task_id.as_deref() == Some(t.id.as_str()) || post.author_key == t.key
+        };
+
+        let mut cursors = std::collections::HashMap::new();
+        for cur in list_cursors(db, requirement)? {
+            cursors.insert(cur.task_id.clone(), cur);
+        }
+
+        let reply_parent: Option<(Option<String>, String)> = match post.reply_to {
+            Some(parent_id) => db
+                .query_row(
+                    "SELECT author_task_id, author_key FROM board_posts WHERE id = ?1 AND requirement = ?2",
+                    params![parent_id, requirement],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?,
+            None => None,
+        };
+
+        // Map target task_id -> explicit mention flag (true = explicit @<task_key>, false = implicit).
+        let mut target_order: Vec<String> = Vec::new();
+        let mut target_explicit: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let mut add_target = |tid: &str, explicit: bool| {
+            match target_explicit.entry(tid.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if explicit {
+                        *entry.get_mut() = true;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(explicit);
+                    target_order.push(tid.to_owned());
+                }
+            }
+        };
+
+        for key in &explicit_task_keys {
+            if let Some(task) = active_tasks
+                .iter()
+                .find(|t| t.key == *key && !is_self_task(t))
+            {
+                add_target(&task.id, true);
+            }
+        }
+
+        if let Some((parent_tid, parent_key)) = &reply_parent
+            && let Some(task) = active_tasks.iter().find(|t| {
+                !is_self_task(t)
+                    && (parent_tid.as_deref() == Some(t.id.as_str()) || t.key == *parent_key)
+            })
+        {
+            add_target(&task.id, false);
+        }
+
+        for task in &active_tasks {
+            if task.state != "sleeping" || is_self_task(task) {
+                continue;
+            }
+            let Some(cur) = cursors.get(&task.id) else {
+                continue;
+            };
+            let Some(watermark) = cur.sleep_after_post_id else {
+                continue;
+            };
+            if post.id <= watermark {
+                continue;
+            }
+            let wait_for_match = cur.sleep_wait_for.iter().any(|w| {
+                *w == post.author_key
+                    || (post.author_kind == BoardAuthorKind::Coordinator && is_lead_key(w))
+            });
+            let handoff_dep_match = post.kind == BoardPostKind::Handoff
+                && task.depends_on.iter().any(|dep| *dep == post.author_key);
+            let open_decision_match = cur.sleep_wait_for.is_empty()
+                && !mentions_all
+                && explicit_task_keys.is_empty()
+                && matches!(
+                    post.author_kind,
+                    BoardAuthorKind::Coordinator | BoardAuthorKind::User
+                )
+                && matches!(post.kind, BoardPostKind::Contract | BoardPostKind::Decision);
+            if wait_for_match || handoff_dep_match || open_decision_match {
+                add_target(&task.id, false);
+            }
+        }
+
+        let mut live_notify_tasks: Vec<String> = Vec::new();
+        let mut live_seen: HashSet<String> = HashSet::new();
+        if mentions_all {
+            for task in &active_tasks {
+                if task.state == "running"
+                    && !is_self_task(task)
+                    && live_seen.insert(task.id.clone())
+                {
+                    live_notify_tasks.push(task.id.clone());
+                }
+            }
+        }
+
+        let pre_candidate =
+            session_state == "running" && r["candidate"].is_null() && !candidate_busy;
+        let allow_sleep_wake = session_state == "running";
+
+        let mut wake_events = Vec::new();
+        let mut breaker_trips = Vec::new();
+        let mut need_schedule = false;
+
+        for tid in target_order {
+            let Some(task) = active_tasks.iter().find(|t| t.id == tid) else {
+                continue;
+            };
+            let explicit = target_explicit.get(&tid).copied().unwrap_or(false);
+            match task.state.as_str() {
+                "running" => {
+                    if live_seen.insert(task.id.clone()) {
+                        live_notify_tasks.push(task.id.clone());
+                    }
+                }
+                "waiting" => {
+                    // Coalesce concurrent wakes: already queued to run and will read this post.
+                    if session_state == "running" {
+                        need_schedule = true;
+                    }
+                }
+                "sleeping" if allow_sleep_wake => {
+                    if !deps_ready_in_db(db, requirement, &task.depends_on)? {
+                        continue;
+                    }
+                    let outcome = check_and_record_wake(
+                        db,
+                        &BoardWakeInput {
+                            requirement: requirement.clone(),
+                            target_task_id: task.id.clone(),
+                            waker_kind: post.author_kind,
+                            waker_task_id: post.author_task_id.clone(),
+                            waker_key: post.author_key.clone(),
+                            rework: false,
+                        },
+                        &limits,
+                    )?;
+                    match outcome {
+                        BoardWakeOutcome::IgnoredSelfMention => {}
+                        BoardWakeOutcome::Allowed { cursor, rework, .. } => {
+                            let updated = db.execute(
+                                "UPDATE tasks SET state = 'waiting', stage = '等待公告板唤醒', error = NULL
+                                 WHERE id = ?1 AND state = 'sleeping'",
+                                [&task.id],
+                            )?;
+                            if updated == 1 {
+                                need_schedule = true;
+                                wake_events.push(BoardEvent::WakeRecorded {
+                                    root: root.to_owned(),
+                                    requirement: requirement.clone(),
+                                    task_id: task.id.clone(),
+                                    waker_key: post.author_key.clone(),
+                                    rework,
+                                    cursor,
+                                });
+                            }
+                        }
+                        BoardWakeOutcome::Tripped { reason, .. } => {
+                            breaker_trips.push(reason);
+                        }
+                    }
+                }
+                "artifact_ready" if explicit && pre_candidate => {
+                    if !deps_ready_in_db(db, requirement, &task.depends_on)? {
+                        continue;
+                    }
+                    let outcome = check_and_record_wake(
+                        db,
+                        &BoardWakeInput {
+                            requirement: requirement.clone(),
+                            target_task_id: task.id.clone(),
+                            waker_kind: post.author_kind,
+                            waker_task_id: post.author_task_id.clone(),
+                            waker_key: post.author_key.clone(),
+                            rework: true,
+                        },
+                        &limits,
+                    )?;
+                    match outcome {
+                        BoardWakeOutcome::IgnoredSelfMention => {}
+                        BoardWakeOutcome::Allowed { cursor, rework, .. } => {
+                            let updated = db.execute(
+                                "UPDATE tasks SET state = 'waiting', stage = '等待公告板返工', error = NULL
+                                 WHERE id = ?1 AND state = 'artifact_ready'",
+                                [&task.id],
+                            )?;
+                            if updated == 1 {
+                                invalidate_ready_downstream_tasks(db, requirement, &task.id)?;
+                                need_schedule = true;
+                                wake_events.push(BoardEvent::WakeRecorded {
+                                    root: root.to_owned(),
+                                    requirement: requirement.clone(),
+                                    task_id: task.id.clone(),
+                                    waker_key: post.author_key.clone(),
+                                    rework,
+                                    cursor,
+                                });
+                            }
+                        }
+                        BoardWakeOutcome::Tripped { reason, .. } => {
+                            breaker_trips.push(reason);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Some(RoutePlan {
+            session_delivered: false,
+            live_notify_tasks,
+            wake_events,
+            breaker_trips,
+            need_schedule,
+        }))
+    })?;
+    drop(guard);
+
+    let Some(plan) = plan else {
+        return Ok(());
+    };
+
+    for tid in &plan.live_notify_tasks {
+        st.notify(&format!("board_mention:{tid}:{}", post.id));
+    }
+    if mentions_user {
+        st.notify("attention");
+        crate::gateway::repo_notice(
+            root,
+            requirement,
+            "公告板有待您关注的消息",
+            super::reply_excerpt(&post.body),
+        );
+    }
+    if mentions_lead && !plan.session_delivered {
+        if let Err(err) =
+            super::enqueue_board_escalation(st, root, requirement, "mention", Some(post.id))
+        {
+            log::warn!("@lead 公告板升级触发失败: {err:#}");
+        }
+    }
+    for wake_event in plan.wake_events {
+        st.emit_board_event(wake_event);
+    }
+    for reason in plan.breaker_trips {
+        st.emit_board_event(BoardEvent::CircuitBreakerTripped {
+            root: root.to_owned(),
+            requirement: requirement.clone(),
+            reason,
+        });
+    }
+    if plan.need_schedule {
+        super::worker::schedule(st, root, requirement)?;
+    }
+    if post.kind == BoardPostKind::Blocker
+        && post.author_kind == BoardAuthorKind::Worker
+        && !plan.session_delivered
+    {
+        st.watchdog.ensure_started(st);
+    }
+    Ok(())
+}
+
+fn breaker_dedup_key(reason: &BoardBreakerReason) -> String {
+    match reason {
+        BoardBreakerReason::TaskPostLimit { task_id, .. } => format!("task_post:{task_id}"),
+        BoardBreakerReason::SessionPostLimit { .. } => "session_post".to_owned(),
+        BoardBreakerReason::WakeLimit { task_id, .. } => format!("wake:{task_id}"),
+        BoardBreakerReason::ReworkWakeLimit { task_id, .. } => format!("rework:{task_id}"),
+        BoardBreakerReason::PingPongLimit {
+            task_id, waker_key, ..
+        } => format!("ping_pong:{task_id}:{waker_key}"),
+    }
+}
+
+fn handle_circuit_breaker_tripped(
+    st: &Arc<State>,
+    root: &str,
+    requirement: &str,
+    reason: &BoardBreakerReason,
+) -> Result<()> {
+    let key = breaker_dedup_key(reason);
+    let message = BoardCircuitBreakerError::new(reason.clone()).to_string();
+    let gate = st.gate("session", requirement);
+    let guard = gate.lock().expect("session lock poisoned");
+    let recorded = st.write(root, |db| -> Result<Option<(i64, String)>> {
+        let Some(r) = crate::state::rows(
+            db,
+            "SELECT root, rev, state, read_only FROM sessions WHERE id = ?1",
+            [requirement],
+        )?
+        .pop() else {
+            return Ok(None);
+        };
+        if r["root"].as_str() != Some(root)
+            || r["read_only"] == 1
+            || matches!(
+                r["state"].as_str(),
+                Some("deleting" | "handed_off" | "handing_off" | "merged" | "applied")
+            )
+        {
+            return Ok(None);
+        }
+        let rev = r["rev"].as_i64().unwrap_or(0);
+        let duplicate: bool = db.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM timeline
+                 WHERE requirement = ?1 AND task IS NULL
+                   AND json_extract(event, '$.kind') = 'board_breaker'
+                   AND json_extract(event, '$.rev') = ?2
+                   AND json_extract(event, '$.key') = ?3
+             )",
+            params![requirement, rev, key],
+            |row| row.get(0),
+        )?;
+        if duplicate {
+            return Ok(None);
+        }
+        let post = create_post(
+            db,
+            &BoardPostInput {
+                requirement: requirement.to_owned(),
+                rev: Some(rev),
+                author_kind: BoardAuthorKind::System,
+                author_task_id: None,
+                author_key: String::new(),
+                author_attempt: None,
+                kind: BoardPostKind::Blocker,
+                body: format!("{message}，已自动升级协调员裁决。"),
+                mentions: vec![COORDINATOR_KEY.to_owned()],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &BoardCircuitLimits::default(),
+        )?;
+        super::log(
+            db,
+            requirement,
+            None,
+            None,
+            &serde_json::json!({
+                "kind": "board_breaker",
+                "rev": rev,
+                "key": key,
+                "postId": post.id,
+                "reason": reason,
+                "text": message,
+            }),
+        )?;
+        Ok(Some((post.id, message.clone())))
+    })?;
+    drop(guard);
+
+    if let Some((post_id, text)) = recorded {
+        let escalated = super::enqueue_board_escalation(
+            st,
+            root,
+            requirement,
+            "circuit_breaker",
+            Some(post_id),
+        )
+        .unwrap_or(false);
+        if !escalated {
+            st.notify("attention");
+            crate::gateway::repo_notice(
+                root,
+                requirement,
+                "公告板熔断触发，需要人工介入",
+                Some(text),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Writes a board post inside a `State` transaction and dispatches [`BoardEvent`] after commit.

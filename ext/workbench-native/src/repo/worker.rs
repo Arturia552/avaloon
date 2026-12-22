@@ -266,8 +266,66 @@ fn received_task_inputs(
 
 enum AttemptEnd {
     Completed(Option<String>),
+    Sleeping,
     Retry,
     Pause(String),
+}
+
+fn format_sleep_stage(reason: Option<&str>) -> String {
+    let Some(reason) = reason.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "休眠中".to_owned();
+    };
+    let (short, _) = crate::prompts::truncate_chars_counted(reason, 48);
+    format!("休眠中：{short}")
+}
+
+fn auto_handoff_body(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    sha: Option<&str>,
+) -> Result<String> {
+    let summary: Option<String> = db
+        .query_row(
+            "SELECT json_extract(event, '$.text') FROM timeline
+             WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
+               AND json_extract(event, '$.kind') = 'summary'
+             ORDER BY id DESC LIMIT 1",
+            params![s, task, attempt],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(text) = summary.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        return Ok(
+            crate::prompts::truncate_head_tail_counted(text, board::MAX_POST_BODY_CHARS)
+                .0
+                .into_owned(),
+        );
+    }
+    let (plan_key, title): (String, Option<String>) = db.query_row(
+        "SELECT plan_key, definition->>'$.title' FROM tasks WHERE id = ?1 AND requirement = ?2",
+        params![task, s],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let label = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != plan_key.as_str())
+        .map_or_else(
+            || plan_key.clone(),
+            |t| format!("{t}（{plan_key}）"),
+        );
+    Ok(match sha.filter(|v| !v.is_empty()) {
+        Some(commit) => format!("任务 {label} 已完成（提交 {}）。", &commit[..commit.len().min(8)]),
+        None => format!("任务 {label} 已完成。"),
+    })
+}
+
+struct FinishAttemptOutcome {
+    pause_notice: Option<String>,
+    auto_handoff: Option<board::BoardPost>,
 }
 
 fn correction_instruction(
@@ -298,72 +356,165 @@ fn correction_instruction(
     })
 }
 
-async fn watch_corrections(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "task signal watcher coordinates session/task identity, attachments dir, board watermark, and broadcast/done channels"
+)]
+async fn watch_task_signals(
     st: &Arc<State>,
     root: &str,
     s: &str,
     task: &str,
+    task_key: &str,
     attempt: &str,
     dir: &Path,
+    initial_board_post_id: i64,
     mut topics: tokio::sync::broadcast::Receiver<String>,
     mut done: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Option<AttemptEnd>> {
     use process::TaskControlEvent::*;
     use tokio::sync::broadcast::error::RecvError;
 
-    let prefix = format!("intervention:{task}:");
+    let corr_prefix = format!("intervention:{task}:");
+    let board_prefix = format!("board_mention:{task}:");
+    let normalized_key = board::normalize_key(task_key)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| task_key.to_owned());
+    let mut delivered_board_post_id = initial_board_post_id;
+
     loop {
-        tokio::select! {
+        let (check_corrections, check_board) = tokio::select! {
             biased;
             _ = &mut done => return Ok(None),
             topic = topics.recv() => match topic {
-                Ok(topic) if !topic.starts_with(&prefix) => continue,
+                Ok(topic) => {
+                    let is_corr = topic.starts_with(&corr_prefix);
+                    let is_board = topic.starts_with(&board_prefix);
+                    if !is_corr && !is_board {
+                        continue;
+                    }
+                    (is_corr, is_board)
+                }
                 Err(RecvError::Closed) => return Ok(None),
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Lagged(_)) => (true, true),
             }
-        }
-        let rows = {
-            let st = Arc::clone(st);
-            let s = s.to_owned();
-            let task = task.to_owned();
-            tokio::task::spawn_blocking(move || st.read(|db| corrections::for_task(db, &s, &task)))
+        };
+
+        if check_corrections {
+            let rows = {
+                let st = Arc::clone(st);
+                let s = s.to_owned();
+                let task = task.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    st.read(|db| corrections::for_task(db, &s, &task))
+                })
                 .await
                 .context("读取任务修正任务异常退出")??
-        };
-        for row in rows {
-            if row["deliveryStatus"] != "queuedForNextRun"
-                || row["deliveryAttempt"] == attempt
-                || !row["correction"]["result"].is_null()
-            {
+            };
+            for row in rows {
+                if row["deliveryStatus"] != "queuedForNextRun"
+                    || row["deliveryAttempt"] == attempt
+                    || !row["correction"]["result"].is_null()
+                {
+                    continue;
+                }
+                let id = row["id"].as_i64().context("缺少修正编号")?;
+                let instruction = {
+                    let st = Arc::clone(st);
+                    let dir = dir.to_path_buf();
+                    tokio::task::spawn_blocking(move || correction_instruction(&st, id, row, &dir))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(process::TaskInstruction::Interrupt)
+                };
+                let Some(mut receipt) = st.notify_task(s, task, attempt, instruction) else {
+                    return Ok(None);
+                };
+                match receipt.recv().await {
+                    Some(Appended) => {
+                        let st = Arc::clone(st);
+                        let root = root.to_owned();
+                        let s = s.to_owned();
+                        let task = task.to_owned();
+                        let attempt = attempt.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            st.write(&root, |db| {
+                                corrections::acknowledge(db, &s, &task, &attempt, id)
+                            })
+                        })
+                        .await
+                        .context("确认任务修正任务异常退出")??;
+                    }
+                    Some(WaitingForStop) => {
+                        let st = Arc::clone(st);
+                        let root = root.to_owned();
+                        let s = s.to_owned();
+                        let task = task.to_owned();
+                        let attempt = attempt.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            st.write(&root, |db| {
+                                db.execute(
+                                    "UPDATE tasks SET stage='等待执行者停止' WHERE requirement=? AND id=?
+                                     AND current_attempt=? AND enabled=1 AND state='running'",
+                                    params![s, task, attempt],
+                                )?;
+                                Ok(())
+                            })
+                        })
+                        .await
+                        .context("更新任务等待停止阶段任务异常退出")??;
+                        return Ok(match receipt.recv().await {
+                            Some(StopConfirmed) => Some(AttemptEnd::Retry),
+                            _ if receipt.is_cancelled() => None,
+                            _ => Some(AttemptEnd::Pause(format!(
+                                "修正 {id} 中断后未确认执行者已停止，任务已暂停。请确认原执行者停止后重试。"
+                            ))),
+                        });
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
+
+        if check_board {
+            let posts = {
+                let st = Arc::clone(st);
+                let s = s.to_owned();
+                let task = task.to_owned();
+                let key = normalized_key.clone();
+                let after_id = delivered_board_post_id;
+                tokio::task::spawn_blocking(move || {
+                    st.read(|db| board::live_mentions_after(db, &s, &task, &key, after_id))
+                })
+                .await
+                .context("读取公告板实时提及任务异常退出")??
+            };
+            if posts.is_empty() {
                 continue;
             }
-            let id = row["id"].as_i64().context("缺少修正编号")?;
-            let instruction = {
-                let st = Arc::clone(st);
-                let dir = dir.to_path_buf();
-                tokio::task::spawn_blocking(move || correction_instruction(&st, id, row, &dir))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(process::TaskInstruction::Interrupt)
+            let max_id = posts.last().expect("non-empty board posts").id;
+            let instruction = process::TaskInstruction::Append {
+                prompt: crate::prompts::worker_board_mention_prompt(&posts),
+                images: Vec::new(),
             };
             let Some(mut receipt) = st.notify_task(s, task, attempt, instruction) else {
                 return Ok(None);
             };
             match receipt.recv().await {
                 Some(Appended) => {
+                    delivered_board_post_id = max_id;
                     let st = Arc::clone(st);
-                    let root = root.to_owned();
                     let s = s.to_owned();
                     let task = task.to_owned();
-                    let attempt = attempt.to_owned();
                     tokio::task::spawn_blocking(move || {
-                        st.write(&root, |db| {
-                            corrections::acknowledge(db, &s, &task, &attempt, id)
+                        st.write_silent(|db| {
+                            board::mark_live_mentions_delivered(db, &s, &task, max_id)
                         })
                     })
                     .await
-                    .context("确认任务修正任务异常退出")??;
+                    .context("更新公告板实时提及游标任务异常退出")??;
                 }
                 Some(WaitingForStop) => {
                     let st = Arc::clone(st);
@@ -387,7 +538,7 @@ async fn watch_corrections(
                         Some(StopConfirmed) => Some(AttemptEnd::Retry),
                         _ if receipt.is_cancelled() => None,
                         _ => Some(AttemptEnd::Pause(format!(
-                            "修正 {id} 中断后未确认执行者已停止，任务已暂停。请确认原执行者停止后重试。"
+                            "公告板实时提及 #{max_id} 中断后未确认执行者已停止，任务已暂停。请确认原执行者停止后重试。"
                         ))),
                     });
                 }
@@ -441,40 +592,85 @@ fn check_reports(
     Ok(retry.then_some(AttemptEnd::Retry))
 }
 
-fn finish_task_attempt(
+fn finish_task_attempt_detailed(
     db: &Connection,
     s: &str,
     task: &str,
     attempt: &str,
     resuming: bool,
     result: Result<AttemptEnd>,
-) -> Result<Option<String>> {
+) -> Result<FinishAttemptOutcome> {
     if !db
         .prepare(
             "SELECT 1 FROM tasks WHERE requirement=? AND id=? AND current_attempt=? AND enabled=1 AND state='running'",
         )?
         .exists(params![s, task, attempt])?
     {
-        return Ok(None);
+        return Ok(FinishAttemptOutcome {
+            pause_notice: None,
+            auto_handoff: None,
+        });
     }
     let mut notice = None;
+    let mut auto_handoff = None;
+    let mut clear_expected_head = false;
     let (state, stage, sha, error) = match result {
-        Ok(AttemptEnd::Retry) => ("waiting", "等待修正续跑", None, None),
+        Ok(AttemptEnd::Retry) => ("waiting", "等待修正续跑".to_owned(), None, None),
         Ok(AttemptEnd::Pause(reason)) => {
+            board::clear_sleep_state(db, s, task)?;
             notice = Some(reason.clone());
-            ("resume_failed", "修正待确认", None, Some(reason))
+            ("resume_failed", "修正待确认".to_owned(), None, Some(reason))
+        }
+        Ok(AttemptEnd::Sleeping) => {
+            clear_expected_head = true;
+            let pending = db.prepare("SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
+                AND (delivery_status='queuedForNextRun' OR (correction IS NOT NULL AND correction->'$.result' IS NULL))")?
+                .exists(params![s, task])?;
+            if pending {
+                board::clear_sleep_state(db, s, task)?;
+                ("waiting", "等待依赖".to_owned(), None, None)
+            } else {
+                match board::verify_sleep_before_commit(db, s, task)? {
+                    board::SleepCommitCheck::Confirmed(cur) => {
+                        let stage = format_sleep_stage(cur.sleep_reason.as_deref());
+                        log(
+                            db,
+                            s,
+                            Some(task),
+                            Some(attempt),
+                            &json!({
+                                "kind": "stage",
+                                "text": stage,
+                                "sleepAfterPostId": cur.sleep_after_post_id,
+                                "sleepWaitFor": cur.sleep_wait_for,
+                            }),
+                        )?;
+                        ("sleeping", stage, None, None)
+                    }
+                    board::SleepCommitCheck::Aborted => {
+                        ("waiting", "等待公告板新帖续跑".to_owned(), None, None)
+                    }
+                }
+            }
         }
         Ok(AttemptEnd::Completed(sha)) => {
             let pending = db.prepare("SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
                 AND (delivery_status='queuedForNextRun' OR (correction IS NOT NULL AND correction->'$.result' IS NULL))")?
                 .exists(params![s, task])?;
             if pending {
-                ("waiting", "等待依赖", sha, None)
+                ("waiting", "等待依赖".to_owned(), sha, None)
             } else {
-                ("artifact_ready", "已完成", sha, None)
+                board::clear_sleep_state(db, s, task)?;
+                if !board::has_attempt_handoff_post(db, s, task, attempt)? {
+                    let body = auto_handoff_body(db, s, task, attempt, sha.as_deref())?;
+                    auto_handoff =
+                        Some(board::create_auto_handoff_post(db, s, task, attempt, body)?);
+                }
+                ("artifact_ready", "已完成".to_owned(), sha, None)
             }
         }
         Err(ref e) if let Some(pause) = e.downcast_ref::<commit::Pause>() => {
+            board::clear_sleep_state(db, s, task)?;
             log(
                 db,
                 s,
@@ -482,13 +678,25 @@ fn finish_task_attempt(
                 Some(attempt),
                 &json!({"kind":"summary","text":pause.summary}),
             )?;
-            ("resume_failed", "提交文本待修正", None, Some(e.to_string()))
+            (
+                "resume_failed",
+                "提交文本待修正".to_owned(),
+                None,
+                Some(e.to_string()),
+            )
         }
         Err(e) if resuming => {
+            board::clear_sleep_state(db, s, task)?;
             pause_resume(db, task, &format!("恢复任务会话失败: {e}"))?;
-            return Ok(None);
+            return Ok(FinishAttemptOutcome {
+                pause_notice: None,
+                auto_handoff: None,
+            });
         }
-        Err(e) => ("failed", "失败", None, Some(e.to_string())),
+        Err(e) => {
+            board::clear_sleep_state(db, s, task)?;
+            ("failed", "失败".to_owned(), None, Some(e.to_string()))
+        }
     };
     db.execute(
         "UPDATE tasks SET state=?,stage=?,artifact=coalesce(?,artifact),error=? WHERE id=?",
@@ -498,13 +706,33 @@ fn finish_task_attempt(
         "UPDATE worktrees SET artifact=? WHERE id=?",
         params![sha, attempt],
     )?;
-    if let Some(sha) = sha {
+    if clear_expected_head {
+        db.execute(
+            "UPDATE task_runs SET expected_head=NULL WHERE attempt=?",
+            [attempt],
+        )?;
+    } else if let Some(sha) = sha {
         db.execute(
             "UPDATE task_runs SET expected_head=? WHERE attempt=? AND provider='codex'",
             params![sha, attempt],
         )?;
     }
-    Ok(notice)
+    Ok(FinishAttemptOutcome {
+        pause_notice: notice,
+        auto_handoff,
+    })
+}
+
+#[cfg(test)]
+fn finish_task_attempt(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    resuming: bool,
+    result: Result<AttemptEnd>,
+) -> Result<Option<String>> {
+    Ok(finish_task_attempt_detailed(db, s, task, attempt, resuming, result)?.pause_notice)
 }
 
 enum TaskSessionPlan {
@@ -1238,6 +1466,8 @@ struct SchedulePlan {
     completed: bool,
     failed: bool,
     wake_others: bool,
+    check_watchdog: bool,
+    board_events: Vec<board::BoardEvent>,
 }
 
 pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
@@ -1250,6 +1480,8 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         completed,
         failed,
         wake_others,
+        check_watchdog,
+        board_events,
     } = st.write(root, |db| {
         let r = session(db, s)?;
         ensure!(!session_read_only(&r), "原生对话会话不支持任务调度");
@@ -1261,6 +1493,17 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 completed: false,
                 failed: false,
                 wake_others: false,
+                check_watchdog: false,
+                board_events: Vec::new(),
+            });
+        }
+        let (mut board_events, breaker_trips) =
+            board::wake_unblocked_sleeping_tasks(db, root, s, &st.board_limits())?;
+        for reason in breaker_trips {
+            board_events.push(board::BoardEvent::CircuitBreakerTripped {
+                root: root.to_owned(),
+                requirement: s.to_owned(),
+                reason,
             });
         }
         let tasks = rows(db, "SELECT * FROM tasks WHERE requirement=? AND enabled=1 ORDER BY ordinal,rowid", [s])?;
@@ -1519,6 +1762,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         } else {
             false
         };
+        let has_sleeping = tasks.iter().any(|t| t["state"] == "sleeping");
         let build = all_ready && (has_worktree_artifact || has_retained_checkpoint);
         let completed = all_ready && !build;
         if completed {
@@ -1530,6 +1774,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
             && picked.is_empty()
             && !throttled_by_global
             && !blocked_by_direct
+            && !has_sleeping
             && running_count == 0
         {
             let failed = tasks.iter().any(|t| t["state"] == "failed");
@@ -1546,14 +1791,19 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 completed: false,
                 failed: state == "failed",
                 wake_others: released_unused_slot,
+                check_watchdog: false,
+                board_events,
             });
         }
+        let check_watchdog = !completed && !build && (has_sleeping || st.watchdog.has_incident(s));
         Ok(SchedulePlan {
             selected: picked,
             build,
             completed,
             failed: false,
             wake_others: released_unused_slot,
+            check_watchdog,
+            board_events,
         })
     })?;
     if completed {
@@ -1958,7 +2208,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         }
                     }
                 };
-                let (images, system_prompt, prompt) = {
+                let (images, system_prompt, prompt, initial_board_post_id) = {
                     let st = Arc::clone(&st);
                     let root = root.clone();
                     let s = s.clone();
@@ -1994,6 +2244,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         };
                         let board_context =
                             st.read(|db| board::worker_board_context(db, &s, &tid))?;
+                        let initial_board_post_id = board_context.latest_post_id;
                         let task_spec_json = serde_json::to_string(&spec)?;
                         let (system_prompt, prompt) = crate::prompts::worker_invocation_prompt(
                             &provider,
@@ -2012,7 +2263,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 task_spec_json: &task_spec_json,
                             },
                         );
-                        Ok((images, system_prompt, prompt))
+                        Ok((images, system_prompt, prompt, initial_board_post_id))
                     })
                     .await
                     .context("构建任务提示词任务异常退出")??
@@ -2148,6 +2399,17 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     },
                     TaskSessionPlan::New => process::AgentSession::New,
                 };
+                let (board_endpoint, board_token_guard) = st.register_board_token(
+                    crate::board_mcp::BoardTokenSpec::worker(
+                        root.clone(),
+                        s.clone(),
+                        tid.clone(),
+                        spec.key.clone(),
+                        attempt.clone(),
+                        spec.workspace,
+                    )
+                    .with_limits(st.board_limits()),
+                )?;
                 let (event_tx, event_writer) = WorkerEvents::spawn(
                     Arc::clone(&st),
                     root.clone(),
@@ -2176,7 +2438,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 WorkerWorkspace::Worktree { commands, .. } => Some(commands),
                                 WorkerWorkspace::Readonly | WorkerWorkspace::Direct { .. } => None,
                             };
-                            st.agent.run_session_async(
+                            st.agent.run_session_with_board_async(
                                 worker.clone(),
                                 process::Invocation {
                                     dir: &dir,
@@ -2187,6 +2449,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 },
                                 mode,
                                 worker_commands,
+                                Some(&board_endpoint),
                                 policy,
                                 fork_turn,
                                 Some(control),
@@ -2201,8 +2464,20 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 let image_path = image_dir.as_ref().expect("image dir").path();
                 let ((reply, write_result), intervention) = tokio::join!(
                     run,
-                    watch_corrections(&st, &root, &s, &tid, &attempt, image_path, topics, done)
+                    watch_task_signals(
+                        &st,
+                        &root,
+                        &s,
+                        &tid,
+                        &spec.key,
+                        &attempt,
+                        image_path,
+                        initial_board_post_id,
+                        topics,
+                        done,
+                    )
                 );
+                drop(board_token_guard);
                 write_result?;
                 ensure!(!cancel.is_cancelled(), "任务已停止");
                 if let Some(end) = intervention? {
@@ -2257,10 +2532,18 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 acknowledge_task_inputs(db, &s, &tid, &attempt)?;
                             }
                             let decision = check_reports(db, &s, &tid, &attempt, &mut reply)?;
-                            if decision.is_none() {
-                                set_task_stage(db, &s, &tid, &attempt, post_stage)?;
+                            if decision.is_some() {
+                                board::clear_sleep_state(db, &s, &tid)?;
+                                return Ok(decision);
                             }
-                            Ok(decision)
+                            if board::cursor(db, &s, &tid)?
+                                .as_ref()
+                                .is_some_and(board::BoardCursor::is_sleeping)
+                            {
+                                return Ok(Some(AttemptEnd::Sleeping));
+                            }
+                            set_task_stage(db, &s, &tid, &attempt, post_stage)?;
+                            Ok(None)
                         })?;
                         Ok((decision, reply))
                     })
@@ -2527,13 +2810,22 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
             drop(tree_guard);
             let _ = tokio::task::spawn_blocking(move || {
                 drop(image_dir);
-                if let Ok(Some(reason)) = st.write(&root, |db| {
-                    finish_task_attempt(db, &s, &tid, &attempt, resuming, result)
-                }) {
-                    st.notify("attention");
-                    crate::gateway::repo_notice(&root, &s, "仓库任务修正已暂停", Some(reason));
-                }
+                let finish_outcome = st.write(&root, |db| {
+                    finish_task_attempt_detailed(db, &s, &tid, &attempt, resuming, result)
+                });
                 let _ = active_slot.release_quietly();
+                if let Ok(outcome) = finish_outcome {
+                    if let Some(reason) = outcome.pause_notice {
+                        st.notify("attention");
+                        crate::gateway::repo_notice(&root, &s, "仓库任务修正已暂停", Some(reason));
+                    }
+                    if let Some(post) = outcome.auto_handoff {
+                        st.emit_board_event(board::BoardEvent::PostCreated {
+                            root: root.clone(),
+                            post,
+                        });
+                    }
+                }
                 let _ = schedule(&st, &root, &s);
                 if spec.workspace == TaskWorkspace::Direct {
                     wake_repo_direct_waiters(&st, &root, Some(&s));
@@ -2547,6 +2839,12 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         candidate(st, root, s, CandidateAction::Merge)?;
     }
     drop(_guard);
+    for event in board_events {
+        st.emit_board_event(event);
+    }
+    if check_watchdog {
+        watchdog::on_transition(st, root, s);
+    }
     if wake_others {
         wake_waiting_sessions(st);
     }

@@ -366,6 +366,7 @@ pub struct State {
     pub(crate) app_servers: Arc<crate::app_server::Manager>,
     pub(crate) acp_servers: Arc<crate::process::antigravity::Manager>,
     pub(crate) board_mcp: Arc<crate::board_mcp::BoardMcpServer>,
+    pub(crate) watchdog: crate::repo::watchdog::Watchdog,
     pub(crate) agent: crate::process::Agent,
     pub(crate) antigravity_quota: Arc<crate::quota::AntigravityCache>,
     pub(crate) dir: PathBuf,
@@ -384,6 +385,7 @@ pub struct State {
     worktrees: GateRegistry<tokio::sync::Mutex<()>>,
     peer_transport: Mutex<Arc<dyn crate::handoff::PeerTransport>>,
     board_event_hook: Mutex<Arc<dyn crate::repo::board::BoardEventHook>>,
+    board_limits: Mutex<crate::repo::board::BoardCircuitLimits>,
 }
 impl State {
     /// Accepts grouped account quota from ACP /usage.
@@ -654,6 +656,7 @@ impl State {
             app_servers,
             acp_servers,
             board_mcp: Arc::new(crate::board_mcp::BoardMcpServer::new()),
+            watchdog: crate::repo::watchdog::Watchdog::new(),
             antigravity_quota,
             dir,
             db: Mutex::new(db),
@@ -670,7 +673,8 @@ impl State {
             gates: Mutex::default(),
             worktrees: Mutex::default(),
             peer_transport: Mutex::new(Arc::new(crate::handoff::OfflinePeerTransport)),
-            board_event_hook: Mutex::new(Arc::new(crate::repo::board::NoopBoardEventHook)),
+            board_event_hook: Mutex::new(Arc::new(crate::repo::board::RuntimeBoardRouter)),
+            board_limits: Mutex::new(crate::repo::board::BoardCircuitLimits::default()),
         }))
     }
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -753,6 +757,21 @@ impl State {
             .board_event_hook
             .lock()
             .expect("board event hook lock poisoned") = hook;
+    }
+    /// Returns the active board circuit-breaker limits configured on this state.
+    pub(crate) fn board_limits(&self) -> crate::repo::board::BoardCircuitLimits {
+        *self
+            .board_limits
+            .lock()
+            .expect("board limits lock poisoned")
+    }
+    /// Overrides board circuit-breaker limits in tests.
+    #[cfg(test)]
+    pub(crate) fn set_board_limits(&self, limits: crate::repo::board::BoardCircuitLimits) {
+        *self
+            .board_limits
+            .lock()
+            .expect("board limits lock poisoned") = limits;
     }
     /// Dispatches a board lifecycle event to the registered hook after releasing internal locks.
     pub(crate) fn emit_board_event(self: &Arc<Self>, event: crate::repo::board::BoardEvent) {
@@ -1194,6 +1213,7 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         self.cancel_all_predicts();
+        self.watchdog.shutdown();
         self.board_mcp.shutdown();
         self.acp_servers.close_all();
         self.app_servers.close_all();
