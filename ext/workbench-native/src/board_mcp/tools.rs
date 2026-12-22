@@ -1,0 +1,881 @@
+//! MCP tool catalog, input validation, authorization, and execution for session board
+//! and repository memory tools.
+
+use super::http::{
+    BoardTokenSpec, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, McpHttpReply, jsonrpc_err,
+    jsonrpc_ok,
+};
+use crate::{
+    files,
+    repo::{
+        board::{
+            self, BoardAuthorKind, BoardPost, BoardPostInput, BoardPostKind, BoardReadQuery,
+            BoardSleepInput, COORDINATOR_KEY, MAX_BOARD_ATTACHMENTS, MAX_POST_BODY_CHARS,
+            MAX_READ_LIMIT, MAX_SLEEP_REASON_CHARS,
+        },
+        memory::{
+            self, ProposeRepoMemoryInput, RepoMemoryKind, RepoMemoryQuery, RepoMemoryStatus,
+        },
+    },
+    state::State,
+};
+use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc};
+
+/// Canonical tool names served by [`super::BoardMcpServer`] and whitelisted in ACP permissions.
+pub(crate) const BOARD_MCP_TOOL_NAMES: &[&str] = &[
+    "board_read",
+    "board_post",
+    "board_sleep",
+    "memory_read",
+    "memory_propose",
+];
+
+/// Maximum number of MCP `image` content blocks appended to a single `board_read` response.
+pub(super) const MAX_READ_IMAGE_BLOCKS: usize = 4;
+/// Maximum raw byte length of a single image returned verbatim before thumbnail downscaling.
+pub(super) const MAX_READ_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum cumulative raw byte length across all MCP `image` blocks in one `board_read` call.
+pub(super) const MAX_READ_IMAGES_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Target max edge when downscaling oversized board images for MCP `image` blocks.
+const READ_IMAGE_THUMBNAIL_MAX_DIM: u32 = 1024;
+/// Default page size for `memory_read` when `limit` is omitted.
+const DEFAULT_MEMORY_READ_LIMIT: usize = 50;
+/// Maximum page size allowed by `memory_read`.
+const MAX_MEMORY_READ_LIMIT: usize = 200;
+
+fn tool_ok(payload: Value) -> Result<Value> {
+    tool_ok_with_blocks(payload, Vec::new())
+}
+
+fn tool_ok_with_blocks(payload: Value, extra_blocks: Vec<Value>) -> Result<Value> {
+    let text = serde_json::to_string(&payload)?;
+    let mut content = Vec::with_capacity(1 + extra_blocks.len());
+    content.push(json!({ "type": "text", "text": text }));
+    content.extend(extra_blocks);
+    Ok(json!({
+        "content": content,
+        "structuredContent": payload,
+        "isError": false,
+    }))
+}
+
+fn tool_err(message: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message.into() }],
+        "isError": true,
+    })
+}
+
+pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
+    let all_kinds: Vec<&str> = BoardPostKind::ALL.iter().map(|k| k.as_str()).collect();
+    let all_memory_kinds: Vec<&str> = RepoMemoryKind::ALL.iter().map(|k| k.as_str()).collect();
+    let all_memory_statuses: Vec<&str> = RepoMemoryStatus::ALL.iter().map(|s| s.as_str()).collect();
+
+    let mut read_props = serde_json::Map::new();
+    read_props.insert(
+        "afterId".into(),
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "description": "Only return posts with id strictly greater than afterId. Defaults to caller's read cursor."
+        }),
+    );
+    if record.cursor_task_id().is_some() {
+        read_props.insert(
+            "advanceCursor".into(),
+            json!({
+                "type": "boolean",
+                "description": "Advance caller's read cursor monotonically. Defaults to true for unfiltered incremental reads."
+            }),
+        );
+    }
+    read_props.insert(
+        "kinds".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": all_kinds
+            },
+            "description": "Optional filter by post kinds."
+        }),
+    );
+    read_props.insert(
+        "authorKey".into(),
+        json!({ "type": "string", "description": "Optional exact author key filter." }),
+    );
+    read_props.insert(
+        "mention".into(),
+        json!({ "type": "string", "description": "Optional mentioned actor key filter." }),
+    );
+    read_props.insert(
+        "replyTo".into(),
+        json!({ "type": "integer", "minimum": 1, "description": "Optional parent post ID filter." }),
+    );
+    read_props.insert(
+        "pinnedOnly".into(),
+        json!({ "type": "boolean", "description": "Restrict results to pinned posts." }),
+    );
+    read_props.insert(
+        "includeSuperseded".into(),
+        json!({ "type": "boolean", "description": "Include posts superseded by newer posts." }),
+    );
+    read_props.insert(
+        "includeImages".into(),
+        json!({
+            "type": "boolean",
+            "description": format!(
+                "When true, append bounded MCP image blocks (up to {MAX_READ_IMAGE_BLOCKS} images, {} MiB total) for image attachments in returned posts. Defaults to false (attachment metadata only).",
+                MAX_READ_IMAGES_TOTAL_BYTES / (1024 * 1024)
+            )
+        }),
+    );
+    read_props.insert(
+        "limit".into(),
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_READ_LIMIT,
+            "description": "Maximum number of posts to return."
+        }),
+    );
+
+    let mut tools = vec![json!({
+        "name": "board_read",
+        "description": "Read posts from the current session's coordination board with optional cursor pagination, filters, attachment metadata, and on-demand bounded image blocks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": Value::Object(read_props),
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    })];
+
+    if record.can_post() {
+        let kinds = if record.can_post_decision() {
+            json!(all_kinds)
+        } else {
+            let worker_kinds: Vec<&str> = BoardPostKind::ALL
+                .iter()
+                .filter(|k| **k != BoardPostKind::Decision)
+                .map(|k| k.as_str())
+                .collect();
+            json!(worker_kinds)
+        };
+        let mut post_props = serde_json::Map::new();
+        post_props.insert(
+            "kind".into(),
+            json!({
+                "type": "string",
+                "enum": kinds,
+                "description": "Semantic category of the board post."
+            }),
+        );
+        post_props.insert(
+            "body".into(),
+            json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_POST_BODY_CHARS,
+                "description": "Post content."
+            }),
+        );
+        post_props.insert(
+            "mentions".into(),
+            json!({
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Actor keys to notify (e.g. coordinator or sibling task keys)."
+            }),
+        );
+        post_props.insert(
+            "replyTo".into(),
+            json!({ "type": "integer", "minimum": 1, "description": "Optional post ID this post replies to." }),
+        );
+        post_props.insert(
+            "supersedes".into(),
+            json!({ "type": "integer", "minimum": 1, "description": "Optional older post ID superseded by this post." }),
+        );
+        post_props.insert(
+            "attachments".into(),
+            json!({
+                "type": "array",
+                "maxItems": MAX_BOARD_ATTACHMENTS,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Optional file paths within the caller's workspace or repository root to snapshot and attach (max 16 files, 8 MiB each, 32 MiB total; images and UTF-8/UTF-16 text supported)."
+            }),
+        );
+        if record.can_pin() {
+            post_props.insert(
+                "pinned".into(),
+                json!({ "type": "boolean", "description": "Pin this post in the session board context (coordinator only)." }),
+            );
+        }
+        tools.push(json!({
+            "name": "board_post",
+            "description": "Publish a post to the current session's coordination board with optional sandboxed file attachments. Author identity is bound by the active token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": Value::Object(post_props),
+                "required": ["kind", "body"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        }));
+    }
+
+    if record.can_sleep() {
+        tools.push(json!({
+            "name": "board_sleep",
+            "description": "Register a watermark-guarded sleep intent while waiting for board updates or replies. Aborts and returns new posts if relevant posts already arrived.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "afterPostId": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Last post ID observed before sleeping. Defaults to caller's read cursor."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_SLEEP_REASON_CHARS,
+                        "description": "Concise explanation of what this worker is waiting for."
+                    },
+                    "waitFor": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional actor keys whose posts should wake this worker."
+                    }
+                },
+                "required": ["reason"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "memory_read",
+        "description": "Read persistent repository-level memories for the current repository. Defaults to active memories only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "statuses": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": all_memory_statuses },
+                    "description": "Optional status filter. Defaults to [\"active\"]."
+                },
+                "kinds": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": all_memory_kinds },
+                    "description": "Optional filter by memory categories."
+                },
+                "tag": {
+                    "type": "string",
+                    "maxLength": memory::MAX_TAG_CHARS,
+                    "description": "Optional exact normalized tag filter."
+                },
+                "search": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring query across title, body, and tags."
+                },
+                "pinnedOnly": {
+                    "type": "boolean",
+                    "description": "Restrict results to pinned memories."
+                },
+                "includeProposed": {
+                    "type": "boolean",
+                    "description": "Include pending proposed memories alongside active memories."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_MEMORY_READ_LIMIT,
+                    "description": "Maximum number of memories to return."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    }));
+
+    if record.can_propose_memory() {
+        tools.push(json!({
+            "name": "memory_propose",
+            "description": format!(
+                "Propose a persistent repository-level memory for user approval (status='proposed', coordinator only; capped at {} pending proposals per repository).",
+                memory::MAX_PENDING_PROPOSALS_PER_REPO
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": all_memory_kinds,
+                        "description": "Semantic category of the repository memory."
+                    },
+                    "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": memory::MAX_TITLE_CHARS,
+                        "description": "Concise single-line memory title."
+                    },
+                    "body": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": memory::MAX_BODY_CHARS,
+                        "description": "Detailed memory content."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "maxItems": memory::MAX_TAGS_PER_MEMORY,
+                        "items": {
+                            "type": "string",
+                            "maxLength": memory::MAX_TAG_CHARS
+                        },
+                        "description": "Optional tags for categorization and search."
+                    },
+                    "sourcePostId": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional board post ID in the current session that originated this proposal."
+                    },
+                    "supersedesId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional existing repository memory ID that this proposal supersedes."
+                    }
+                },
+                "required": ["kind", "title", "body"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }));
+    }
+
+    tools
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BoardReadToolArgs {
+    #[serde(alias = "after_id")]
+    after_id: Option<i64>,
+    #[serde(alias = "advance_cursor")]
+    advance_cursor: Option<bool>,
+    #[serde(default)]
+    kinds: Vec<BoardPostKind>,
+    #[serde(alias = "author_key")]
+    author_key: Option<String>,
+    mention: Option<String>,
+    #[serde(alias = "reply_to")]
+    reply_to: Option<i64>,
+    #[serde(default, alias = "pinned_only")]
+    pinned_only: bool,
+    #[serde(default, alias = "include_superseded")]
+    include_superseded: bool,
+    #[serde(default, alias = "include_images")]
+    include_images: bool,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BoardPostToolArgs {
+    kind: BoardPostKind,
+    body: String,
+    #[serde(default)]
+    mentions: Vec<String>,
+    #[serde(alias = "reply_to")]
+    reply_to: Option<i64>,
+    supersedes: Option<i64>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BoardSleepToolArgs {
+    #[serde(alias = "after_post_id")]
+    after_post_id: Option<i64>,
+    reason: String,
+    #[serde(default, alias = "wait_for")]
+    wait_for: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MemoryReadToolArgs {
+    #[serde(default)]
+    statuses: Vec<RepoMemoryStatus>,
+    #[serde(default)]
+    kinds: Vec<RepoMemoryKind>,
+    tag: Option<String>,
+    search: Option<String>,
+    #[serde(default, alias = "pinned_only")]
+    pinned_only: bool,
+    #[serde(default, alias = "include_proposed")]
+    include_proposed: bool,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MemoryProposeToolArgs {
+    kind: RepoMemoryKind,
+    title: String,
+    body: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(alias = "source_post_id")]
+    source_post_id: Option<i64>,
+    #[serde(alias = "supersedes_id")]
+    supersedes_id: Option<String>,
+}
+
+pub(super) async fn handle_tools_call(
+    st: &Arc<State>,
+    record: &Arc<BoardTokenSpec>,
+    id: Value,
+    params: Value,
+) -> McpHttpReply {
+    let Some(obj) = params.as_object() else {
+        return jsonrpc_err(
+            200,
+            "OK",
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: expected object",
+        );
+    };
+    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+        return jsonrpc_err(
+            200,
+            "OK",
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: missing tool name",
+        );
+    };
+    let arguments = match obj.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(_) => {
+            return jsonrpc_err(
+                200,
+                "OK",
+                id,
+                JSONRPC_INVALID_PARAMS,
+                "Invalid params: arguments must be an object",
+            );
+        }
+    };
+    if !BOARD_MCP_TOOL_NAMES.contains(&name) {
+        return jsonrpc_err(
+            200,
+            "OK",
+            id,
+            JSONRPC_INVALID_PARAMS,
+            format!("Unknown tool: {name}"),
+        );
+    }
+
+    let st = Arc::clone(st);
+    let record = Arc::clone(record);
+    let tool_name = name.to_owned();
+    let result = tokio::task::spawn_blocking(move || match tool_name.as_str() {
+        "board_read" => exec_board_read(&st, &record, arguments),
+        "board_post" => exec_board_post(&st, &record, arguments),
+        "board_sleep" => exec_board_sleep(&st, &record, arguments),
+        "memory_read" => exec_memory_read(&st, &record, arguments),
+        "memory_propose" => exec_memory_propose(&st, &record, arguments),
+        _ => unreachable!(),
+    })
+    .await;
+
+    match result {
+        Ok(Ok(value)) => jsonrpc_ok(id, value),
+        Ok(Err(err)) => jsonrpc_err(
+            200,
+            "OK",
+            id,
+            JSONRPC_INTERNAL_ERROR,
+            format!("Internal error: {err}"),
+        ),
+        Err(join_err) => jsonrpc_err(
+            200,
+            "OK",
+            id,
+            JSONRPC_INTERNAL_ERROR,
+            format!("Tool task panicked: {join_err}"),
+        ),
+    }
+}
+
+pub(super) struct CollectedReadImages {
+    pub blocks: Vec<Value>,
+    pub included: Vec<Value>,
+    pub omitted: usize,
+}
+
+fn collect_read_images(
+    db: &Connection,
+    requirement: &str,
+    posts: &[BoardPost],
+) -> Result<CollectedReadImages> {
+    collect_read_images_with_limits(
+        db,
+        requirement,
+        posts,
+        MAX_READ_IMAGE_BLOCKS,
+        MAX_READ_IMAGE_BYTES,
+        MAX_READ_IMAGES_TOTAL_BYTES,
+    )
+}
+
+pub(super) fn collect_read_images_with_limits(
+    db: &Connection,
+    requirement: &str,
+    posts: &[BoardPost],
+    max_blocks: usize,
+    max_single_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<CollectedReadImages> {
+    let mut blocks = Vec::new();
+    let mut included = Vec::new();
+    let mut omitted = 0usize;
+    let mut used_bytes = 0usize;
+
+    for post in posts {
+        for att in &post.attachments {
+            if !att.is_image() {
+                continue;
+            }
+            let Some(file_id) = att.file_id() else {
+                omitted += 1;
+                continue;
+            };
+            if blocks.len() >= max_blocks {
+                omitted += 1;
+                continue;
+            }
+            let Some(file) = board::attachments::load_file_in_session(db, requirement, file_id)?
+            else {
+                omitted += 1;
+                continue;
+            };
+            if !file.is_image() {
+                omitted += 1;
+                continue;
+            }
+            let raw_bytes = usize::try_from(file.bytes).unwrap_or(usize::MAX);
+            let remaining = max_total_bytes.saturating_sub(used_bytes);
+            let chosen = if raw_bytes <= max_single_bytes && raw_bytes <= remaining {
+                Some((file.mime, file.content, raw_bytes))
+            } else if let Ok(decoded) = file.decode_bytes()
+                && let Some((thumb_mime, thumb_bytes)) =
+                    files::thumbnail_image(&decoded, READ_IMAGE_THUMBNAIL_MAX_DIM)
+                && thumb_bytes.len() <= max_single_bytes
+                && thumb_bytes.len() <= remaining
+            {
+                let len = thumb_bytes.len();
+                Some((thumb_mime.to_owned(), STANDARD.encode(&thumb_bytes), len))
+            } else {
+                None
+            };
+
+            let Some((mime, data, byte_len)) = chosen else {
+                omitted += 1;
+                continue;
+            };
+            used_bytes = used_bytes.saturating_add(byte_len);
+            included.push(json!({
+                "postId": post.id,
+                "path": att.path,
+                "name": att.name,
+                "mime": mime,
+                "bytes": byte_len,
+            }));
+            blocks.push(json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime,
+            }));
+        }
+    }
+
+    Ok(CollectedReadImages {
+        blocks,
+        included,
+        omitted,
+    })
+}
+
+fn exec_board_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    let args: BoardReadToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("board_read 参数无效: {err}"))),
+    };
+    let cursor_task_id = record.cursor_task_id();
+    let has_filter = !args.kinds.is_empty()
+        || args.author_key.is_some()
+        || args.mention.is_some()
+        || args.reply_to.is_some()
+        || args.pinned_only;
+    let advance_cursor = match (args.advance_cursor, cursor_task_id) {
+        (Some(true), None) => {
+            return Ok(tool_err("只读观察者令牌不能推进公告板读游标"));
+        }
+        (Some(flag), _) => flag,
+        (None, Some(_)) => !has_filter && args.after_id.is_none(),
+        (None, None) => false,
+    };
+    let query = BoardReadQuery {
+        after_id: args.after_id,
+        cursor_task_id: cursor_task_id.map(str::to_owned),
+        advance_cursor,
+        kinds: args.kinds,
+        author_key: args.author_key,
+        mention: args.mention,
+        reply_to: args.reply_to,
+        pinned_only: args.pinned_only,
+        include_superseded: args.include_superseded,
+        limit: args.limit,
+    };
+    let include_images = args.include_images;
+    let read_result = if advance_cursor {
+        st.write_silent(|db| {
+            let res = board::read_posts(db, &record.requirement, &query)?;
+            let images = include_images
+                .then(|| collect_read_images(db, &record.requirement, &res.posts))
+                .transpose()?;
+            Ok((res, images))
+        })
+    } else {
+        st.read_snapshot(|db| {
+            let res = board::read_posts(db, &record.requirement, &query)?;
+            let images = include_images
+                .then(|| collect_read_images(db, &record.requirement, &res.posts))
+                .transpose()?;
+            Ok((res, images))
+        })
+    };
+    match read_result {
+        Ok((res, Some(collected))) => {
+            let mut payload = serde_json::to_value(res)?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("includedImages".into(), Value::Array(collected.included));
+                obj.insert("omittedImages".into(), json!(collected.omitted));
+            }
+            tool_ok_with_blocks(payload, collected.blocks)
+        }
+        Ok((res, None)) => tool_ok(serde_json::to_value(res)?),
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn resolve_attachment_root(st: &Arc<State>, record: &BoardTokenSpec) -> Result<PathBuf> {
+    if let Some(task_id) = record.worker_task_id() {
+        let task_dir: Option<String> = st.read_snapshot(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT dir FROM tasks WHERE id = ?1 AND requirement = ?2",
+                    params![task_id, &record.requirement],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })?;
+        if let Some(dir) = task_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    Ok(PathBuf::from(&record.root))
+}
+
+fn exec_board_post(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
+    else {
+        return Ok(tool_err("当前令牌无公告板发帖权限"));
+    };
+    let args: BoardPostToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("board_post 参数无效: {err}"))),
+    };
+    if args.pinned && !record.can_pin() {
+        return Ok(tool_err("仅协调员可以置顶公告板帖子"));
+    }
+    if args.kind == BoardPostKind::Decision && !record.can_post_decision() {
+        return Ok(tool_err("仅协调员可以发布 decision 类型帖子"));
+    }
+
+    let prepared_files = if args.attachments.is_empty() {
+        Vec::new()
+    } else {
+        let root = match resolve_attachment_root(st, record) {
+            Ok(root) => root,
+            Err(err) => return Ok(tool_err(err.to_string())),
+        };
+        match board::attachments::prepare_sandboxed_attachments(&[root.as_path()], &args.attachments)
+        {
+            Ok(files) => files,
+            Err(err) => return Ok(tool_err(err.to_string())),
+        }
+    };
+
+    let input = BoardPostInput {
+        requirement: record.requirement.clone(),
+        rev: record.rev,
+        author_kind,
+        author_task_id: author_task_id.map(str::to_owned),
+        author_key: author_key.to_owned(),
+        author_attempt: author_attempt.map(str::to_owned),
+        kind: args.kind,
+        body: args.body,
+        mentions: args.mentions,
+        reply_to: args.reply_to,
+        supersedes: args.supersedes,
+        pinned: args.pinned,
+    };
+    match board::publish_post_with_attachments(
+        st,
+        &record.root,
+        &input,
+        &prepared_files,
+        &record.limits,
+    ) {
+        Ok(post) => tool_ok(json!({ "post": post })),
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn exec_board_sleep(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    let Some(task_id) = record.worker_task_id() else {
+        return Ok(tool_err("仅 worker 任务可以调用 board_sleep"));
+    };
+    let args: BoardSleepToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("board_sleep 参数无效: {err}"))),
+    };
+    let input = BoardSleepInput {
+        requirement: record.requirement.clone(),
+        task_id: task_id.to_owned(),
+        after_post_id: args.after_post_id,
+        reason: args.reason,
+        wait_for: args.wait_for,
+    };
+    match board::submit_sleep_intent(st, &record.root, &input) {
+        Ok(outcome) => tool_ok(serde_json::to_value(outcome)?),
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn exec_memory_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    let args: MemoryReadToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("memory_read 参数无效: {err}"))),
+    };
+    let mut statuses = if args.statuses.is_empty() {
+        vec![RepoMemoryStatus::Active]
+    } else {
+        args.statuses
+    };
+    if args.include_proposed && !statuses.contains(&RepoMemoryStatus::Proposed) {
+        statuses.push(RepoMemoryStatus::Proposed);
+    }
+    let limit = args
+        .limit
+        .unwrap_or(DEFAULT_MEMORY_READ_LIMIT)
+        .clamp(1, MAX_MEMORY_READ_LIMIT);
+    let query = RepoMemoryQuery {
+        statuses,
+        kinds: args.kinds,
+        tag: args.tag,
+        search: args.search,
+        pinned_only: args.pinned_only,
+        limit: Some(limit),
+    };
+    let read_result = st.read_snapshot(|db| {
+        let memories = memory::list(db, &record.root, &query)?;
+        let pending = memory::pending_proposal_count(db, &record.root)?;
+        Ok((memories, pending))
+    });
+    match read_result {
+        Ok((memories, pending_proposal_count)) => {
+            let count = memories.len();
+            tool_ok(json!({
+                "memories": memories,
+                "count": count,
+                "pendingProposalCount": pending_proposal_count,
+            }))
+        }
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn exec_memory_propose(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    if !record.can_propose_memory() {
+        return Ok(tool_err("仅协调员可以提议仓库记忆"));
+    }
+    let args: MemoryProposeToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("memory_propose 参数无效: {err}"))),
+    };
+    let input = ProposeRepoMemoryInput {
+        kind: args.kind,
+        title: args.title,
+        body: args.body,
+        tags: args.tags,
+        source_session_id: Some(record.requirement.clone()),
+        source_post_id: args.source_post_id,
+        supersedes_id: args.supersedes_id,
+        author_kind: BoardAuthorKind::Coordinator,
+        author_key: COORDINATOR_KEY.to_owned(),
+    };
+    let write_result = st.write(&record.root, |db| {
+        let memory = memory::propose_memory(db, &record.root, &input)?;
+        let pending = memory::pending_proposal_count(db, &record.root)?;
+        Ok((memory, pending))
+    });
+    match write_result {
+        Ok((memory, pending_proposal_count)) => tool_ok(json!({
+            "memory": memory,
+            "pendingProposalCount": pending_proposal_count,
+            "maxPendingProposals": memory::MAX_PENDING_PROPOSALS_PER_REPO,
+        })),
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
