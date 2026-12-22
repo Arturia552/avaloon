@@ -1383,6 +1383,7 @@ fn dirty_workspace_direct_task_snapshots_without_committing_and_preserves_index(
         )?;
         let before_tree = field(&snap, "beforeTree")?;
         let after_tree = field(&snap, "afterTree")?;
+        assert!(snap.get("paths").is_none());
         assert_ne!(before_tree, after_tree);
         assert_eq!(
             git(&repo, &["rev-parse", &direct_snapshot_ref(attempt, "before")])?,
@@ -1538,6 +1539,22 @@ fn direct_concurrency_runs_disjoint_paths_in_parallel_and_serializes_overlapping
         )?;
         assert_eq!(da_files, json!([{"path": "dir_a/a.txt", "kind": "add"}]));
         assert_eq!(db_files, json!([{"path": "dir_b/b.txt", "kind": "add"}]));
+        let da_snap: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_par' AND task='s_par-da' AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let db_snap: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_par' AND task='s_par-db' AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(da_snap["paths"], json!(["dir_a"]));
+        assert_eq!(db_snap["paths"], json!(["dir_b"]));
         Ok(())
     })?;
 
@@ -1696,5 +1713,212 @@ fn mixed_three_mode_session_passes_upstream_summaries_and_synthesizes_only_workt
         fs::read_to_string(repo.join("local_note.txt"))?,
         "direct-only\n"
     );
+    Ok(())
+}
+
+#[test]
+fn non_worktree_fresh_run_rejects_reuse_paths_and_unresolved_reuse_attempt() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let calls = Arc::clone(&calls);
+        Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok("非隔离任务执行完成".into())
+        }));
+    }
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        db.execute("INSERT OR IGNORE INTO projects VALUES(?)", [&root])?;
+        Ok(())
+    })?;
+
+    let seed_task = |sid: &str,
+                     tid: &str,
+                     handoff_from_pc: Option<&str>,
+                     fresh_session: bool,
+                     spec: &TaskSpec|
+     -> Result<()> {
+        st.write(&root, |db| {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,handoff_from_pc,skip_module_verification,skip_full_verification)
+                 VALUES(?1,?2,'复用校验','main',?3,'running',?4,1,1)",
+                params![sid, root, base, handoff_from_pc],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?,'user','返修')",
+                [sid],
+            )?;
+            let src = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,fresh_session)
+                 VALUES(?1,?2,?3,?4,?5,0,'waiting',?6)",
+                params![
+                    tid,
+                    sid,
+                    src,
+                    spec.key,
+                    serde_json::to_string(spec)?,
+                    i64::from(fresh_session)
+                ],
+            )?;
+            Ok(())
+        })
+    };
+
+    let make_spec = |key: &str,
+                     workspace: TaskWorkspace,
+                     reuse_paths: Vec<&str>,
+                     reuse_attempt: Option<&str>| TaskSpec {
+        key: key.into(),
+        title: format!("任务-{key}"),
+        delivery: format!("交付 {key}"),
+        depends_on: Vec::new(),
+        paths: Vec::new(),
+        reuse_paths: reuse_paths.into_iter().map(str::to_owned).collect(),
+        reuse_attempt: reuse_attempt.map(str::to_owned),
+        handoff: String::new(),
+        skills: Vec::new(),
+        workspace,
+    };
+
+    // 1. Direct and Readonly tasks with non-empty reuse_paths fail before running agent or taking snapshots.
+    for (sid, ws) in [
+        ("s_direct_rp", TaskWorkspace::Direct),
+        ("s_ro_rp", TaskWorkspace::Readonly),
+    ] {
+        let tid = format!("t_{sid}");
+        seed_task(
+            sid,
+            &tid,
+            None,
+            false,
+            &make_spec("k1", ws, vec!["a.txt"], Some("prev-att")),
+        )?;
+        schedule(&st, &root, sid)?;
+        st.drain(sid);
+        st.read(|db| {
+            let t = one(db, "SELECT state,error FROM tasks WHERE id=?", [&tid])?;
+            assert_eq!(t["state"], "failed", "{sid}");
+            assert!(
+                field(&t, "error")?.contains("仅隔离工作区任务支持 reusePaths"),
+                "{sid}: {}",
+                t["error"]
+            );
+            let snap_count: i64 = db.query_row(
+                "SELECT count(*) FROM timeline WHERE requirement=? AND json_extract(event,'$.kind')='direct_snapshot'",
+                [sid],
+                |r| r.get(0),
+            )?;
+            assert_eq!(snap_count, 0, "{sid}");
+            Ok(())
+        })?;
+    }
+
+    // 2. Direct and Readonly tasks with unresolvable reuse_attempt (and no handoff_from_pc) fail without silent fallback.
+    for (sid, ws) in [
+        ("s_direct_ra", TaskWorkspace::Direct),
+        ("s_ro_ra", TaskWorkspace::Readonly),
+    ] {
+        let tid = format!("t_{sid}");
+        seed_task(
+            sid,
+            &tid,
+            None,
+            false,
+            &make_spec("k2", ws, vec![], Some("missing-attempt")),
+        )?;
+        schedule(&st, &root, sid)?;
+        st.drain(sid);
+        st.read(|db| {
+            let t = one(db, "SELECT state,error FROM tasks WHERE id=?", [&tid])?;
+            assert_eq!(t["state"], "failed", "{sid}");
+            assert!(
+                field(&t, "error")?.contains("原任务没有可复用的本地会话"),
+                "{sid}: {}",
+                t["error"]
+            );
+            let snap_count: i64 = db.query_row(
+                "SELECT count(*) FROM timeline WHERE requirement=? AND json_extract(event,'$.kind')='direct_snapshot'",
+                [sid],
+                |r| r.get(0),
+            )?;
+            assert_eq!(snap_count, 0, "{sid}");
+            Ok(())
+        })?;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 3. Handed-off session allows missing local task_runs for reuse_attempt, but still rejects non-empty reuse_paths.
+    seed_task(
+        "s_handoff_bad_rp",
+        "t_handoff_bad_rp",
+        Some("pc-origin"),
+        false,
+        &make_spec("k3", TaskWorkspace::Direct, vec!["a.txt"], Some("remote-att")),
+    )?;
+    schedule(&st, &root, "s_handoff_bad_rp")?;
+    st.drain("s_handoff_bad_rp");
+    st.read(|db| {
+        let t = one(db, "SELECT state,error FROM tasks WHERE id='t_handoff_bad_rp'", [])?;
+        assert_eq!(t["state"], "failed");
+        assert!(field(&t, "error")?.contains("仅隔离工作区任务支持 reusePaths"));
+        Ok(())
+    })?;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    seed_task(
+        "s_handoff_ok",
+        "t_handoff_ok",
+        Some("pc-origin"),
+        false,
+        &make_spec("k4", TaskWorkspace::Direct, vec![], Some("remote-att")),
+    )?;
+    schedule(&st, &root, "s_handoff_ok")?;
+    st.drain("s_handoff_ok");
+    st.read(|db| {
+        assert_eq!(session(db, "s_handoff_ok")?["state"], "completed");
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='t_handoff_ok'", [])?["state"],
+            "artifact_ready"
+        );
+        Ok(())
+    })?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 4. Direct task with fresh_session=1 and a valid local task_runs row for reuse_attempt still succeeds.
+    seed_task(
+        "s_fresh_valid",
+        "t_fresh_valid",
+        None,
+        true,
+        &make_spec("k5", TaskWorkspace::Direct, vec![], Some("local-prev")),
+    )?;
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled,current_attempt)
+             VALUES('t_old_local','s_fresh_valid','old','{}',0,'superseded',0,'local-prev')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider)
+             VALUES('local-prev','t_old_local','th-local','','[]','codex')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    schedule(&st, &root, "s_fresh_valid")?;
+    st.drain("s_fresh_valid");
+    st.read(|db| {
+        assert_eq!(session(db, "s_fresh_valid")?["state"], "completed");
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='t_fresh_valid'", [])?["state"],
+            "artifact_ready"
+        );
+        Ok(())
+    })?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     Ok(())
 }

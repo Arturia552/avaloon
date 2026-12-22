@@ -949,6 +949,35 @@ fn running_direct_paths(db: &Connection, root: &str) -> Result<Vec<Vec<String>>>
     Ok(scopes)
 }
 
+pub(super) fn has_concurrent_direct_activity_in(
+    db: &Connection,
+    root: &str,
+    tid: &str,
+    attempt: &str,
+    start_snapshot_id: i64,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM tasks t
+             JOIN sessions s ON s.id = t.requirement
+             WHERE s.root = ?1
+               AND t.enabled = 1
+               AND t.state = 'running'
+               AND t.id != ?2
+               AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'
+         ) OR EXISTS(
+             SELECT 1 FROM timeline e
+             JOIN sessions s ON s.id = e.requirement
+             WHERE s.root = ?1
+               AND e.id > ?3
+               AND e.attempt IS NOT ?4
+               AND json_extract(e.event, '$.kind') = 'direct_snapshot'
+         )",
+        params![root, tid, start_snapshot_id, attempt],
+        |r| r.get(0),
+    )?)
+}
+
 fn has_concurrent_direct_activity(
     st: &State,
     root: &str,
@@ -956,28 +985,7 @@ fn has_concurrent_direct_activity(
     attempt: &str,
     start_snapshot_id: i64,
 ) -> Result<bool> {
-    st.read(|db| {
-        Ok(db.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM tasks t
-                 JOIN sessions s ON s.id = t.requirement
-                 WHERE s.root = ?1
-                   AND t.enabled = 1
-                   AND t.state = 'running'
-                   AND t.id != ?2
-                   AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'
-             ) OR EXISTS(
-                 SELECT 1 FROM timeline e
-                 JOIN sessions s ON s.id = e.requirement
-                 WHERE s.root = ?1
-                   AND e.id > ?3
-                   AND e.attempt IS NOT ?4
-                   AND json_extract(e.event, '$.kind') = 'direct_snapshot'
-             )",
-            params![root, tid, start_snapshot_id, attempt],
-            |r| r.get(0),
-        )?)
-    })
+    st.read(|db| has_concurrent_direct_activity_in(db, root, tid, attempt, start_snapshot_id))
 }
 
 fn load_upstream_summaries(
@@ -1700,6 +1708,30 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     .context("准备任务输入任务异常退出")??
                 };
                 image_dir = Some(created_image_dir);
+                if is_fresh && spec.workspace != TaskWorkspace::Worktree {
+                    spec.validate()?;
+                    if !has_handoff_from
+                        && let Some(reuse) = spec.reuse_attempt.as_deref()
+                    {
+                        let saved_session = {
+                            let st = Arc::clone(&st);
+                            let s = s.clone();
+                            let reuse = reuse.to_owned();
+                            tokio::task::spawn_blocking(move || {
+                                st.read(|db| -> Result<bool> {
+                                    Ok(db.query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM task_runs c JOIN tasks t ON t.id=c.task WHERE c.attempt=?1 AND t.requirement=?2)",
+                                        params![reuse, s],
+                                        |r| r.get(0),
+                                    )?)
+                                })
+                            })
+                            .await
+                            .context("校验复用任务会话任务异常退出")??
+                        };
+                        ensure!(saved_session, "原任务没有可复用的本地会话");
+                    }
+                }
                 let workspace = match spec.workspace {
                     TaskWorkspace::Readonly => {
                         set_task_stage_async(
@@ -1726,6 +1758,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             let s = s.clone();
                             let tid = tid.clone();
                             let attempt = attempt.clone();
+                            let spec_paths = spec.paths.clone();
                             let cancel = cancel.clone();
                             let stage_label = if resuming {
                                 "恢复原任务会话"
@@ -1746,6 +1779,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     repo_root,
                                     &["update-ref", &before_ref, &before_tree],
                                 )?;
+                                let scope_paths = project::normalize_scope_paths(&spec_paths);
                                 let (start_snapshot_id, other_running_at_start) =
                                     st.write(&root, |db| {
                                         ensure!(!cancel.is_cancelled(), "任务已停止");
@@ -1762,17 +1796,17 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                             params![root, tid],
                                             |r| r.get(0),
                                         )?;
-                                        log(
-                                            db,
-                                            &s,
-                                            Some(&tid),
-                                            Some(&attempt),
-                                            &json!({
-                                                "kind": "direct_snapshot",
-                                                "beforeTree": before_tree,
-                                                "afterTree": Value::Null,
-                                            }),
-                                        )?;
+                                        let mut event = json!({
+                                            "kind": "direct_snapshot",
+                                            "beforeTree": before_tree,
+                                            "afterTree": Value::Null,
+                                        });
+                                        if other_running
+                                            && let Some(paths) = &scope_paths
+                                        {
+                                            event["paths"] = json!(paths);
+                                        }
+                                        log(db, &s, Some(&tid), Some(&attempt), &event)?;
                                         let snapshot_id = db.last_insert_rowid();
                                         set_task_stage(db, &s, &tid, &attempt, stage_label)?;
                                         Ok((snapshot_id, other_running))
@@ -2354,27 +2388,26 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                         &attempt,
                                         start_snapshot_id,
                                     )?;
-                                let path_filter = (concurrent_during_run && !spec_paths.is_empty())
-                                    .then_some(spec_paths.as_slice());
+                                let scope_paths = concurrent_during_run
+                                    .then(|| project::normalize_scope_paths(&spec_paths))
+                                    .flatten();
                                 let changed_files = project::diff_trees_name_status(
                                     repo_root,
                                     &before_tree,
                                     &after_tree,
-                                    path_filter,
+                                    scope_paths.as_deref(),
                                 )?;
                                 st.write(&root, |db| {
                                     ensure!(!cancel.is_cancelled(), "任务已停止");
-                                    log(
-                                        db,
-                                        &s,
-                                        Some(&tid),
-                                        Some(&attempt),
-                                        &json!({
-                                            "kind": "direct_snapshot",
-                                            "beforeTree": before_tree,
-                                            "afterTree": after_tree,
-                                        }),
-                                    )?;
+                                    let mut event = json!({
+                                        "kind": "direct_snapshot",
+                                        "beforeTree": before_tree,
+                                        "afterTree": after_tree,
+                                    });
+                                    if let Some(paths) = &scope_paths {
+                                        event["paths"] = json!(paths);
+                                    }
+                                    log(db, &s, Some(&tid), Some(&attempt), &event)?;
                                     let inserted_id = db.last_insert_rowid();
                                     db.execute(
                                         "DELETE FROM timeline

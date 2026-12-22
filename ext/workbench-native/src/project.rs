@@ -578,36 +578,70 @@ pub fn diff_worktree_numstat(dir: &Path, base: &str, file: Option<&str>) -> Resu
     run_worktree_diff(dir, base, &["--no-ext-diff", "--numstat", "-z"], file)
 }
 
-pub fn diff_commit(dir: &Path, base: &str, sha: &str, file: Option<&str>) -> Result<String> {
-    let mut args: Vec<&str> = Vec::with_capacity(9);
-    if file.is_some() {
+fn run_commit_diff(
+    dir: &Path,
+    base: &str,
+    sha: &str,
+    diff_args: &[&str],
+    file: Option<&str>,
+    scope_paths: Option<&[String]>,
+) -> Result<Vec<u8>> {
+    if base == sha {
+        return Ok(Vec::new());
+    }
+    let pathspecs = match resolve_diff_pathspecs(file, scope_paths) {
+        ResolvedDiffPathspecs::All => Vec::new(),
+        ResolvedDiffPathspecs::Empty => return Ok(Vec::new()),
+        ResolvedDiffPathspecs::Paths(paths) => paths,
+    };
+    let mut args: Vec<&str> = Vec::with_capacity(diff_args.len() + 5 + pathspecs.len());
+    if !pathspecs.is_empty() {
         args.push("--literal-pathspecs");
     }
-    args.extend(["diff", "--no-ext-diff", "--no-color", base, sha, "--"]);
-    if let Some(path) = file {
-        args.push(path);
-    }
-    let out = git_bytes(dir, &args, None)?;
+    args.push("diff");
+    args.extend_from_slice(diff_args);
+    args.push(base);
+    args.push(sha);
+    args.push("--");
+    args.extend(pathspecs.iter().map(String::as_str));
+    git_bytes(dir, &args, None)
+}
+
+pub fn diff_commit_scoped(
+    dir: &Path,
+    base: &str,
+    sha: &str,
+    file: Option<&str>,
+    scope_paths: Option<&[String]>,
+) -> Result<String> {
+    let out = run_commit_diff(
+        dir,
+        base,
+        sha,
+        &["--no-ext-diff", "--no-color"],
+        file,
+        scope_paths,
+    )?;
     Ok(String::from_utf8_lossy(&out)
         .trim_end_matches(['\r', '\n'])
         .to_owned())
 }
 
-pub fn diff_commit_numstat(
+pub fn diff_commit_numstat_scoped(
     dir: &Path,
     base: &str,
     sha: &str,
     file: Option<&str>,
+    scope_paths: Option<&[String]>,
 ) -> Result<Vec<u8>> {
-    let mut args: Vec<&str> = Vec::with_capacity(9);
-    if file.is_some() {
-        args.push("--literal-pathspecs");
-    }
-    args.extend(["diff", "--no-ext-diff", "--numstat", "-z", base, sha, "--"]);
-    if let Some(path) = file {
-        args.push(path);
-    }
-    git_bytes(dir, &args, None)
+    run_commit_diff(
+        dir,
+        base,
+        sha,
+        &["--no-ext-diff", "--numstat", "-z"],
+        file,
+        scope_paths,
+    )
 }
 
 /// Single file status change returned by [`diff_trees_name_status`].
@@ -635,6 +669,55 @@ pub(crate) fn normalize_repo_rel_path(raw: &str) -> Option<String> {
         None
     } else {
         Some(parts.join("/"))
+    }
+}
+
+/// Normalizes and deduplicates repo-relative scope paths.
+/// Returns `None` when empty or when any entry covers the entire repository.
+pub(crate) fn normalize_scope_paths(raw_paths: &[String]) -> Option<Vec<String>> {
+    if raw_paths.is_empty() {
+        return None;
+    }
+    let mut filter = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_paths {
+        let norm = normalize_repo_rel_path(raw)?;
+        if seen.insert(norm.clone()) {
+            filter.push(norm);
+        }
+    }
+    (!filter.is_empty()).then_some(filter)
+}
+
+fn path_in_scope(path: &str, scope: &str) -> bool {
+    path == scope || path.strip_prefix(scope).is_some_and(|rest| rest.starts_with('/'))
+}
+
+enum ResolvedDiffPathspecs {
+    All,
+    Empty,
+    Paths(Vec<String>),
+}
+
+fn resolve_diff_pathspecs(
+    file: Option<&str>,
+    scope_paths: Option<&[String]>,
+) -> ResolvedDiffPathspecs {
+    let normalized_scope = scope_paths.and_then(normalize_scope_paths);
+    match (file, normalized_scope) {
+        (None, None) => ResolvedDiffPathspecs::All,
+        (None, Some(scope)) => ResolvedDiffPathspecs::Paths(scope),
+        (Some(path), None) => ResolvedDiffPathspecs::Paths(vec![path.to_owned()]),
+        (Some(path), Some(scope)) => {
+            let Some(norm_file) = normalize_repo_rel_path(path) else {
+                return ResolvedDiffPathspecs::Empty;
+            };
+            if scope.iter().any(|entry| path_in_scope(&norm_file, entry)) {
+                ResolvedDiffPathspecs::Paths(vec![norm_file])
+            } else {
+                ResolvedDiffPathspecs::Empty
+            }
+        }
     }
 }
 
@@ -670,29 +753,7 @@ pub fn diff_trees_name_status(
     if from_tree == to_tree {
         return Ok(Vec::new());
     }
-    let mut filter = Vec::new();
-    if let Some(raw_paths) = paths
-        && !raw_paths.is_empty()
-    {
-        let mut covers_all = false;
-        let mut seen = HashSet::new();
-        for raw in raw_paths {
-            match normalize_repo_rel_path(raw) {
-                Some(norm) => {
-                    if seen.insert(norm.clone()) {
-                        filter.push(norm);
-                    }
-                }
-                None => {
-                    covers_all = true;
-                    break;
-                }
-            }
-        }
-        if covers_all {
-            filter.clear();
-        }
-    }
+    let filter = paths.and_then(normalize_scope_paths).unwrap_or_default();
     let mut args: Vec<&str> = Vec::with_capacity(9 + filter.len());
     if !filter.is_empty() {
         args.push("--literal-pathspecs");
@@ -922,6 +983,111 @@ mod tests {
             git(root, &["status", "--porcelain=v1"])?,
             "?? first.txt"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn diff_commit_scoped_filters_patches_numstat_and_rejects_out_of_scope_files() -> Result<()> {
+        let dir = init_repo()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("dir_a/sub"))?;
+        fs::create_dir_all(root.join("dir_ab"))?;
+        fs::create_dir_all(root.join("dir_b"))?;
+        fs::write(root.join("dir_a/a.txt"), "a1\n")?;
+        fs::write(root.join("dir_a/sub/nested.txt"), "n1\n")?;
+        fs::write(root.join("dir_ab/sibling.txt"), "ab1\n")?;
+        fs::write(root.join("dir_b/b.txt"), "b1\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "seed"])?;
+        let before = snapshot_working_tree(root)?;
+
+        fs::write(root.join("dir_a/a.txt"), "a1\na2\n")?;
+        fs::write(root.join("dir_a/sub/nested.txt"), "n1\nn2\n")?;
+        fs::write(root.join("dir_ab/sibling.txt"), "ab1\nab2\n")?;
+        fs::write(root.join("dir_b/b.txt"), "b1\nb2\n")?;
+        let after = snapshot_working_tree(root)?;
+
+        assert_eq!(normalize_scope_paths(&[]), None);
+        assert_eq!(normalize_scope_paths(&[".".into(), "dir_a".into()]), None);
+        assert_eq!(
+            normalize_scope_paths(&["./dir_a\\".into(), "dir_a/".into(), "dir_b/b.txt".into()]),
+            Some(vec!["dir_a".into(), "dir_b/b.txt".into()])
+        );
+
+        let scope_a = vec!["./dir_a\\".to_owned()];
+        let patch_a = diff_commit_scoped(root, &before, &after, None, Some(&scope_a))?;
+        assert!(patch_a.contains("dir_a/a.txt"));
+        assert!(patch_a.contains("dir_a/sub/nested.txt"));
+        assert!(!patch_a.contains("dir_ab/sibling.txt"));
+        assert!(!patch_a.contains("dir_b/b.txt"));
+
+        let numstat_a = String::from_utf8_lossy(&diff_commit_numstat_scoped(
+            root,
+            &before,
+            &after,
+            None,
+            Some(&scope_a),
+        )?)
+        .into_owned();
+        assert!(numstat_a.contains("dir_a/a.txt"));
+        assert!(numstat_a.contains("dir_a/sub/nested.txt"));
+        assert!(!numstat_a.contains("dir_ab/sibling.txt"));
+        assert!(!numstat_a.contains("dir_b/b.txt"));
+
+        // Single file inside directory scope (including backslash normalization) succeeds.
+        let single_in = diff_commit_scoped(
+            root,
+            &before,
+            &after,
+            Some("./dir_a\\sub/nested.txt"),
+            Some(&scope_a),
+        )?;
+        assert!(single_in.contains("dir_a/sub/nested.txt"));
+        assert!(!single_in.contains("dir_a/a.txt"));
+        let single_in_stat = String::from_utf8_lossy(&diff_commit_numstat_scoped(
+            root,
+            &before,
+            &after,
+            Some("dir_a/sub/nested.txt"),
+            Some(&scope_a),
+        )?)
+        .into_owned();
+        assert!(single_in_stat.contains("dir_a/sub/nested.txt"));
+        assert!(!single_in_stat.contains("dir_a/a.txt"));
+
+        // Out-of-scope file, sibling prefix, root '.', and broader parent dir all return empty.
+        for leaked in ["dir_b/b.txt", "dir_ab/sibling.txt", "."] {
+            assert_eq!(
+                diff_commit_scoped(root, &before, &after, Some(leaked), Some(&scope_a))?,
+                "",
+                "patch must block out-of-scope {leaked}"
+            );
+            assert!(
+                diff_commit_numstat_scoped(root, &before, &after, Some(leaked), Some(&scope_a))?
+                    .is_empty(),
+                "numstat must block out-of-scope {leaked}"
+            );
+        }
+        let file_scope = vec!["dir_a/a.txt".to_owned()];
+        assert_eq!(
+            diff_commit_scoped(root, &before, &after, Some("dir_a"), Some(&file_scope))?,
+            ""
+        );
+        assert!(
+            diff_commit_numstat_scoped(root, &before, &after, Some("dir_a"), Some(&file_scope))?
+                .is_empty()
+        );
+        assert!(
+            diff_commit_scoped(root, &before, &after, Some("dir_a/a.txt"), Some(&file_scope))?
+                .contains("+a2")
+        );
+
+        // Empty or whole-repo scope leaves diff unrestricted.
+        let full_from_dot =
+            diff_commit_scoped(root, &before, &after, None, Some(&[".".to_owned()]))?;
+        assert!(full_from_dot.contains("dir_a/a.txt"));
+        assert!(full_from_dot.contains("dir_b/b.txt"));
+        assert!(full_from_dot.contains("dir_ab/sibling.txt"));
         Ok(())
     }
 }

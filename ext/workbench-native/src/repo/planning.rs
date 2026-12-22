@@ -367,14 +367,15 @@ mod tests {
             install(db, "detached", &non_worktree, 2)?;
             assert_eq!(field(&session(db, "detached")?, "base")?, "");
 
-            // Readonly with non-empty reuse_paths fails validate_schedule.
-            let bad_readonly = execute_decision(vec![task(
-                "bad",
-                TaskWorkspace::Readonly,
-                vec!["src/lib.rs".into()],
-            )]);
-            let err = validate_schedule(db, "unborn", &bad_readonly).unwrap_err();
-            assert!(err.to_string().contains("只读任务不能指定 reusePaths"));
+            // Non-worktree tasks with non-empty reuse_paths fail validate_schedule.
+            for (key, ws) in [
+                ("bad_ro", TaskWorkspace::Readonly),
+                ("bad_direct", TaskWorkspace::Direct),
+            ] {
+                let bad_task = execute_decision(vec![task(key, ws, vec!["src/lib.rs".into()])]);
+                let err = validate_schedule(db, "unborn", &bad_task).unwrap_err();
+                assert!(err.to_string().contains("仅隔离工作区任务支持 reusePaths"));
+            }
 
             // Adding a worktree task still fails without a branch commit or on detached HEAD.
             let mixed_worktree = execute_decision(vec![

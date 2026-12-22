@@ -24,6 +24,16 @@ const CODE_SESSION_ONLY_ACTIONS: &[&str] = &[
     "set-reviewer-config",
 ];
 
+fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
+    let raw: Vec<String> = value?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    project::normalize_scope_paths(&raw)
+}
+
 fn ensure_native_direct_action_allowed(r: &Value, action: &str) -> Result<()> {
     if session_read_only(r) && CODE_SESSION_ONLY_ACTIONS.contains(&action) {
         bail!("原生对话会话不支持操作 {action}");
@@ -373,6 +383,7 @@ pub(crate) fn request_for(
                     dir: PathBuf,
                     from: String,
                     to: String,
+                    scope_paths: Option<Vec<String>>,
                 },
                 Worktree {
                     dir: PathBuf,
@@ -381,6 +392,7 @@ pub(crate) fn request_for(
                 DirectWorkingTree {
                     root: PathBuf,
                     before_tree: String,
+                    scope_paths: Option<Vec<String>>,
                 },
             }
 
@@ -392,10 +404,11 @@ pub(crate) fn request_for(
             };
             let index_only = b["indexOnly"].as_bool().unwrap_or(false);
             let target = if let Some(task) = b["task"].as_str() {
-                let (t, direct_snapshot) = st.read(|db| -> Result<_> {
+                let (t, direct_snapshot, direct_scope) = st.read(|db| -> Result<_> {
                     let t = one(
                         db,
                         "SELECT t.state, t.current_attempt,
+                                t.definition AS 'definition:json',
                                 coalesce(json_extract(t.definition,'$.workspace'),'worktree') workspace,
                                 coalesce(w.base,s.base) base,
                                 coalesce(w.artifact,t.artifact) artifact,
@@ -410,23 +423,41 @@ pub(crate) fn request_for(
                         && let Some(attempt) = t["current_attempt"].as_str()
                     {
                         db.query_row(
-                            "SELECT event FROM timeline
+                            "SELECT id, event FROM timeline
                              WHERE requirement=?1 AND task=?2 AND attempt=?3
                                AND json_extract(event,'$.kind')='direct_snapshot'
                              ORDER BY id DESC LIMIT 1",
                             params![s, task, attempt],
-                            |row| row.get::<_, Value>(0),
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Value>(1)?)),
                         )
                         .optional()?
                     } else {
                         None
                     };
-                    Ok((t, direct_snapshot))
+                    let direct_scope = if let Some((snap_id, ref snap)) = direct_snapshot {
+                        let snap_scope = parse_scope_paths(snap.get("paths"));
+                        if snap_scope.is_some()
+                            || snap["afterTree"].as_str().is_some_and(|v| !v.is_empty())
+                        {
+                            snap_scope
+                        } else if let Some(attempt) = t["current_attempt"].as_str()
+                            && worker::has_concurrent_direct_activity_in(
+                                db, &root, task, attempt, snap_id,
+                            )?
+                        {
+                            parse_scope_paths(t["definition"].get("paths"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((t, direct_snapshot, direct_scope))
                 })?;
                 match t["workspace"].as_str() {
                     Some("readonly") => return Ok(diff::empty_response(file)),
                     Some("direct") => {
-                        let Some(snap) = direct_snapshot else {
+                        let Some((_, snap)) = direct_snapshot else {
                             return Ok(diff::empty_response(file));
                         };
                         let Some(before_tree) =
@@ -441,11 +472,13 @@ pub(crate) fn request_for(
                                 dir: PathBuf::from(&root),
                                 from: before_tree.to_owned(),
                                 to: after_tree.to_owned(),
+                                scope_paths: direct_scope,
                             }
                         } else {
                             DiffTarget::DirectWorkingTree {
                                 root: PathBuf::from(&root),
                                 before_tree: before_tree.to_owned(),
+                                scope_paths: direct_scope,
                             }
                         }
                     }
@@ -456,6 +489,7 @@ pub(crate) fn request_for(
                                 dir: PathBuf::from(&root),
                                 from: field(&t, "base")?.to_owned(),
                                 to: sha,
+                                scope_paths: None,
                             }
                         } else {
                             let Some(raw_dir) = t["dir"].as_str() else {
@@ -483,20 +517,40 @@ pub(crate) fn request_for(
                     dir: PathBuf::from(&root),
                     from: field(&r, "base")?.to_owned(),
                     to: cand.to_owned(),
+                    scope_paths: None,
                 }
             };
             drop(guard);
             if index_only {
                 let raw = match &target {
-                    DiffTarget::Trees { dir, from, to } => {
-                        project::diff_commit_numstat(dir, from, to, file)?
-                    }
+                    DiffTarget::Trees {
+                        dir,
+                        from,
+                        to,
+                        scope_paths,
+                    } => project::diff_commit_numstat_scoped(
+                        dir,
+                        from,
+                        to,
+                        file,
+                        scope_paths.as_deref(),
+                    )?,
                     DiffTarget::Worktree { dir, base } => {
                         project::diff_worktree_numstat(dir, base, file)?
                     }
-                    DiffTarget::DirectWorkingTree { root, before_tree } => {
+                    DiffTarget::DirectWorkingTree {
+                        root,
+                        before_tree,
+                        scope_paths,
+                    } => {
                         let current_tree = project::snapshot_working_tree(root)?;
-                        project::diff_commit_numstat(root, before_tree, &current_tree, file)?
+                        project::diff_commit_numstat_scoped(
+                            root,
+                            before_tree,
+                            &current_tree,
+                            file,
+                            scope_paths.as_deref(),
+                        )?
                     }
                 };
                 let stats = diff::parse_numstat_z(&raw);
@@ -509,11 +563,26 @@ pub(crate) fn request_for(
                 );
             }
             let patch = match &target {
-                DiffTarget::Trees { dir, from, to } => project::diff_commit(dir, from, to, file)?,
+                DiffTarget::Trees {
+                    dir,
+                    from,
+                    to,
+                    scope_paths,
+                } => project::diff_commit_scoped(dir, from, to, file, scope_paths.as_deref())?,
                 DiffTarget::Worktree { dir, base } => project::diff_worktree(dir, base, file)?,
-                DiffTarget::DirectWorkingTree { root, before_tree } => {
+                DiffTarget::DirectWorkingTree {
+                    root,
+                    before_tree,
+                    scope_paths,
+                } => {
                     let current_tree = project::snapshot_working_tree(root)?;
-                    project::diff_commit(root, before_tree, &current_tree, file)?
+                    project::diff_commit_scoped(
+                        root,
+                        before_tree,
+                        &current_tree,
+                        file,
+                        scope_paths.as_deref(),
+                    )?
                 }
             };
             let stats = diff::parse_diff_stats(&patch);
@@ -947,7 +1016,7 @@ pub(crate) fn request_for(
                     ensure!(
                         r["analyzing"] == 0
                             && r["plan"].is_null()
-                            && r["candidate_run"].as_str().is_none_or(str::is_empty)
+                            && !st.is_busy(&s, "candidate")
                             && !has_pending_analysis
                             && !matches!(
                                 state,

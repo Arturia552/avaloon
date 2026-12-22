@@ -23,8 +23,9 @@ const COORDINATOR_TASK_RULES: &str = concat!(
     "核对实际修改范围、函数职责和公共接口。不得仅因 paths 有交集就强制串行，同一文件中独立修改可并行。",
     "同一函数或接口高度重叠时指定主责，在 handoff 写清边界，难以拆分时合并任务。dependsOn 只列必需的上游任务 key，独立项填 []。",
     "每项按需设置 workspace（readonly / direct / worktree，默认 worktree）：",
-    "只读调研、代码审查、日志分析或只读验证用 readonly，直接在当前目录只读运行、免 worktree 且不产出提交，且不得指定非空 reusePaths；",
+    "只读调研、代码审查、日志分析或只读验证用 readonly，直接在当前目录只读运行、免 worktree 且不产出提交；",
     "明确需要在主工作区原地改代码、复用未提交现场或本地构建缓存并直接定向验证时用 direct，免 worktree 且不进候选合并，多任务同写主工作区时用 dependsOn 串行避免冲突；",
+    "readonly 与 direct 均不得指定非空 reusePaths，reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话；",
     "需要隔离开发、多任务并行修改、自动合成候选提交并统一验证交付时用 worktree。",
     "同一会话可按任务混用三档模式（如先 readonly 调研再 direct 或 worktree 实现，或 direct 与 worktree 分工协作）。",
     "工作台会自动将 dependsOn 上游已完成任务的执行摘要传递给下游，跨模式衔接时在 delivery 和 handoff 写明所需结论或接口约定；仅 worktree 任务会进入候选合成与合并。",
@@ -1925,7 +1926,8 @@ mod tests {
         assert!(rules.contains("readonly"));
         assert!(rules.contains("direct"));
         assert!(rules.contains("worktree"));
-        assert!(rules.contains("reusePaths"));
+        assert!(rules.contains("readonly 与 direct 均不得指定非空 reusePaths"));
+        assert!(rules.contains("reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话"));
         assert!(rules.contains("混用"));
         assert!(rules.contains("dependsOn"));
         assert!(rules.contains("执行摘要"));

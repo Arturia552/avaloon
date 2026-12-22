@@ -3198,11 +3198,22 @@ fn set_read_only_enforces_idle_and_candidate_guards() -> Result<()> {
     assert!(switch(true).is_err(), "pending plan must block switching");
 
     reset_session(0, "draft", None)?;
+    let active_candidate = st.register_candidate(&root, "s_guard", "run-1");
+    assert!(
+        switch(true).is_err(),
+        "active candidate job must block switching"
+    );
+    drop(active_candidate);
+
+    reset_session(0, "draft", None)?;
     st.write(&root, |db| {
         db.execute("UPDATE sessions SET candidate_run='run-1' WHERE id='s_guard'", [])?;
         Ok(())
     })?;
-    assert!(switch(true).is_err(), "candidate_run must block switching");
+    assert!(
+        switch(true).is_ok(),
+        "stale candidate_run on idle session must not block switching"
+    );
 
     for analysis_state in ["queued", "running"] {
         reset_session(1, "draft", None)?;
@@ -3278,9 +3289,16 @@ fn set_read_only_enforces_idle_and_candidate_guards() -> Result<()> {
         );
     }
 
-    // Delivered sessions (merged/applied) can switch bidirectionally while keeping delivered state and candidate.
+    // Delivered sessions (merged/applied) can switch bidirectionally even with residual candidate_run.
     for delivered_state in ["merged", "applied"] {
         reset_session(0, delivered_state, Some(&candidate_sha))?;
+        st.write(&root, |db| {
+            db.execute(
+                "UPDATE sessions SET candidate_run='stale-run' WHERE id='s_guard'",
+                [],
+            )?;
+            Ok(())
+        })?;
         switch(true)?;
         st.read(|db| {
             let sess = session(db, "s_guard")?;
@@ -3299,12 +3317,15 @@ fn set_read_only_enforces_idle_and_candidate_guards() -> Result<()> {
         })?;
     }
 
-    // Idle sessions with historical tasks and no candidate can switch to read_only=true and reset state/question.
+    // Idle sessions with historical tasks, residual candidate_run, and no candidate can switch to read_only=true.
     for idle_state in ["completed", "failed", "stopped", "paused"] {
         reset_session(0, idle_state, None)?;
         let q = json!({"mode":"single","prompt":"继续?","options":["是","否"],"recommendedIndex":null,"recommendation":null});
         st.write(&root, |db| {
-            db.execute("UPDATE sessions SET question=? WHERE id='s_guard'", [q])?;
+            db.execute(
+                "UPDATE sessions SET question=?,candidate_run='stale-run' WHERE id='s_guard'",
+                [q],
+            )?;
             db.execute(
                 "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
                  VALUES('t_hist','s_guard','t1',?1,0,'artifact_ready',1)",
@@ -3353,5 +3374,315 @@ fn set_read_only_enforces_idle_and_candidate_guards() -> Result<()> {
         assert_eq!(sess["base"], base);
         Ok(())
     })?;
+    Ok(())
+}
+
+#[test]
+fn concurrent_direct_diff_isolates_full_index_and_single_file_queries() -> Result<()> {
+    use std::sync::{Condvar, Mutex, mpsc};
+
+    let (_tmp, repo, root, _base, _candidate_sha, mut st) = init_candidate_test_repo()?;
+    fs::create_dir_all(repo.join("dir_a"))?;
+    fs::create_dir_all(repo.join("dir_b"))?;
+    fs::create_dir_all(repo.join("dir_ab"))?;
+    fs::write(repo.join("dir_a/a.txt"), "a1\n")?;
+    fs::write(repo.join("dir_b/b.txt"), "b1\n")?;
+    fs::write(repo.join("dir_ab/sibling.txt"), "ab1\n")?;
+    git(&repo, &["add", "."])?;
+    git(&repo, &["commit", "-m", "seed concurrent direct diff"])?;
+    let head = git(&repo, &["rev-parse", "HEAD"])?;
+    let before_all = project::snapshot_working_tree(&repo)?;
+
+    let allow_write = Arc::new((Mutex::new(false), Condvar::new()));
+    let allow_finish = Arc::new((Mutex::new(false), Condvar::new()));
+    let (a_started_tx, a_started_rx) = mpsc::channel();
+    let (b_started_tx, b_started_rx) = mpsc::channel();
+    let (a_written_tx, a_written_rx) = mpsc::channel();
+    let (b_written_tx, b_written_rx) = mpsc::channel();
+    {
+        let allow_write = Arc::clone(&allow_write);
+        let allow_finish = Arc::clone(&allow_finish);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock = Some(Box::new(move |_, invocation, cancel| {
+            let spec: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+            let wait = |gate: &(Mutex<bool>, Condvar)| -> Result<()> {
+                let (lock, cv) = gate;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    if cancel.is_cancelled() {
+                        bail!("cancelled");
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(done, std::time::Duration::from_millis(10))
+                        .unwrap();
+                    done = next;
+                }
+                Ok(())
+            };
+            match field(&spec, "key")? {
+                "da" => {
+                    a_started_tx.send(())?;
+                    wait(&allow_write)?;
+                    fs::write(invocation.dir.join("dir_a/a.txt"), "a1\na2\n")?;
+                    a_written_tx.send(())?;
+                    wait(&allow_finish)?;
+                    Ok("更新 dir_a/a.txt 完成".into())
+                }
+                "db" => {
+                    b_started_tx.send(())?;
+                    wait(&allow_write)?;
+                    fs::write(invocation.dir.join("dir_b/b.txt"), "b1\nb2\n")?;
+                    fs::write(invocation.dir.join("dir_ab/sibling.txt"), "ab1\nab2\n")?;
+                    b_written_tx.send(())?;
+                    wait(&allow_finish)?;
+                    Ok("更新 dir_b/b.txt 完成".into())
+                }
+                other => bail!("unexpected key {other}"),
+            }
+        }));
+    }
+
+    refresh_meta(&st, &root)?;
+    let spec_a = json!({
+        "key": "da",
+        "title": "直改A",
+        "delivery": "修改 dir_a",
+        "dependsOn": [],
+        "paths": ["./dir_a\\"],
+        "reusePaths": [],
+        "reuseAttempt": null,
+        "handoff": "",
+        "workspace": "direct"
+    });
+    let spec_b = json!({
+        "key": "db",
+        "title": "直改B",
+        "delivery": "修改 dir_b",
+        "dependsOn": [],
+        "paths": ["dir_b/"],
+        "reusePaths": [],
+        "reuseAttempt": null,
+        "handoff": "",
+        "workspace": "direct"
+    });
+    st.write(&root, |db| {
+        for (sid, tid, key, spec) in [
+            ("s_conc_a", "t_conc_a", "da", &spec_a),
+            ("s_conc_b", "t_conc_b", "db", &spec_b),
+        ] {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,skip_module_verification,skip_full_verification)
+                 VALUES(?1,?2,'并发直改','main',?3,'running',1,1)",
+                params![sid, root, head],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?,'user','执行')",
+                [sid],
+            )?;
+            let src = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+                 VALUES(?1,?2,?3,?4,?5,0,'waiting')",
+                params![tid, sid, src, key, spec.to_string()],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let timeout = std::time::Duration::from_secs(10);
+    let open_gate = |gate: &(Mutex<bool>, Condvar)| {
+        let (lock, cv) = gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    };
+    // Start s_conc_a alone first so its initial direct_snapshot has no paths field yet.
+    schedule(&st, &root, "s_conc_a")?;
+    a_started_rx
+        .recv_timeout(timeout)
+        .context("direct task A did not start")?;
+    st.read(|db| {
+        let snap_a: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_conc_a' AND task='t_conc_a'
+               AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(snap_a.get("paths").is_none());
+        Ok(())
+    })?;
+
+    // Start s_conc_b in a second session while s_conc_a is still running (before either edits files).
+    schedule(&st, &root, "s_conc_b")?;
+    b_started_rx
+        .recv_timeout(timeout)
+        .context("direct task B did not start")?;
+    st.read(|db| {
+        let snap_b: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_conc_b' AND task='t_conc_b'
+               AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(snap_b["paths"], json!(["dir_b"]));
+        Ok(())
+    })?;
+
+    open_gate(&allow_write);
+    a_written_rx
+        .recv_timeout(timeout)
+        .context("direct task A did not write files")?;
+    b_written_rx
+        .recv_timeout(timeout)
+        .context("direct task B did not write files")?;
+
+    let assert_isolated = |sid: &str,
+                           tid: &str,
+                           own_file: &str,
+                           own_line: &str,
+                           other_file: &str,
+                           phase: &str|
+     -> Result<()> {
+        let full = request(
+            &st,
+            "/coordinator",
+            &json!({"root": root, "requirement": sid, "action": "diff", "task": tid}),
+        )?;
+        let patch = field(&full, "diff")?;
+        assert!(patch.contains(own_file), "{phase} {tid}: {patch}");
+        assert!(patch.contains(own_line), "{phase} {tid}: {patch}");
+        assert!(!patch.contains(other_file), "{phase} {tid}: {patch}");
+        assert!(!patch.contains("dir_ab/sibling.txt"), "{phase} {tid}: {patch}");
+        let full_paths: Vec<&str> = full["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert_eq!(full_paths, vec![own_file], "{phase} {tid}");
+        assert_eq!(full["totalAdded"], 1, "{phase} {tid}");
+        assert_eq!(full["totalRemoved"], 0, "{phase} {tid}");
+
+        let index = request(
+            &st,
+            "/coordinator",
+            &json!({"root": root, "requirement": sid, "action": "diff", "task": tid, "indexOnly": true}),
+        )?;
+        assert_eq!(index["diff"], "", "{phase} {tid}");
+        let index_paths: Vec<&str> = index["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert_eq!(index_paths, vec![own_file], "{phase} {tid}");
+        assert_eq!(index["totalAdded"], 1, "{phase} {tid}");
+
+        let own_single = request(
+            &st,
+            "/coordinator",
+            &json!({"root": root, "requirement": sid, "action": "diff", "task": tid, "file": own_file}),
+        )?;
+        assert_eq!(own_single["file"], own_file, "{phase} {tid}");
+        assert!(
+            field(&own_single, "diff")?.contains(own_line),
+            "{phase} {tid}"
+        );
+        assert_eq!(own_single["totalAdded"], 1, "{phase} {tid}");
+
+        for leaked in [other_file, "dir_ab/sibling.txt"] {
+            let leaked_full = request(
+                &st,
+                "/coordinator",
+                &json!({"root": root, "requirement": sid, "action": "diff", "task": tid, "file": leaked}),
+            )?;
+            assert_eq!(leaked_full["file"], leaked, "{phase} {tid}");
+            assert_eq!(leaked_full["diff"], "", "{phase} {tid} {leaked}");
+            assert_eq!(leaked_full["files"], json!([]), "{phase} {tid} {leaked}");
+            assert_eq!(leaked_full["totalAdded"], 0, "{phase} {tid} {leaked}");
+            assert_eq!(leaked_full["totalRemoved"], 0, "{phase} {tid} {leaked}");
+
+            let leaked_index = request(
+                &st,
+                "/coordinator",
+                &json!({"root": root, "requirement": sid, "action": "diff", "task": tid, "file": leaked, "indexOnly": true}),
+            )?;
+            assert_eq!(leaked_index["files"], json!([]), "{phase} {tid} {leaked}");
+            assert_eq!(leaked_index["totalAdded"], 0, "{phase} {tid} {leaked}");
+        }
+        Ok(())
+    };
+
+    // Live DirectWorkingTree diff isolates both task A (fallback to definition.paths) and task B (snapshot paths).
+    assert_isolated("s_conc_a", "t_conc_a", "dir_a/a.txt", "+a2", "dir_b/b.txt", "live")?;
+    assert_isolated("s_conc_b", "t_conc_b", "dir_b/b.txt", "+b2", "dir_a/a.txt", "live")?;
+
+    // Complete both tasks and verify final direct_snapshot paths and Trees diff isolation.
+    open_gate(&allow_finish);
+    st.drain("s_conc_a");
+    st.drain("s_conc_b");
+
+    st.read(|db| {
+        assert_eq!(session(db, "s_conc_a")?["state"], "completed");
+        assert_eq!(session(db, "s_conc_b")?["state"], "completed");
+        let snap_a: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_conc_a' AND task='t_conc_a'
+               AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let snap_b: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_conc_b' AND task='t_conc_b'
+               AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(snap_a["paths"], json!(["dir_a"]));
+        assert_eq!(snap_b["paths"], json!(["dir_b"]));
+        Ok(())
+    })?;
+
+    assert_isolated("s_conc_a", "t_conc_a", "dir_a/a.txt", "+a2", "dir_b/b.txt", "done")?;
+    assert_isolated("s_conc_b", "t_conc_b", "dir_b/b.txt", "+b2", "dir_a/a.txt", "done")?;
+
+    // Legacy completed direct_snapshot without paths field stays unrestricted.
+    let after_all = project::snapshot_working_tree(&repo)?;
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state) VALUES('s_legacy',?,'旧记录','main',?,'completed')",
+            params![root, head],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,current_attempt)
+             VALUES('t_legacy','s_legacy','da',?,0,'artifact_ready','legacy-att')",
+            [spec_a.to_string()],
+        )?;
+        log(
+            db,
+            "s_legacy",
+            Some("t_legacy"),
+            Some("legacy-att"),
+            &json!({"kind": "direct_snapshot", "beforeTree": before_all, "afterTree": after_all}),
+        )
+    })?;
+    let legacy_diff = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_legacy", "action": "diff", "task": "t_legacy"}),
+    )?;
+    let legacy_patch = field(&legacy_diff, "diff")?;
+    assert!(legacy_patch.contains("dir_a/a.txt"));
+    assert!(legacy_patch.contains("dir_b/b.txt"));
+    assert!(legacy_patch.contains("dir_ab/sibling.txt"));
     Ok(())
 }

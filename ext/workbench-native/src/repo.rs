@@ -163,8 +163,8 @@ pub(crate) struct TaskSpec {
 impl TaskSpec {
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
-            self.workspace != TaskWorkspace::Readonly || self.reuse_paths.is_empty(),
-            "只读任务不能指定 reusePaths"
+            self.workspace == TaskWorkspace::Worktree || self.reuse_paths.is_empty(),
+            "仅隔离工作区任务支持 reusePaths"
         );
         Ok(())
     }
@@ -625,4 +625,45 @@ fn analysis_session(
         );
     }
     Ok(r)
+}
+
+#[cfg(test)]
+mod task_spec_tests {
+    use super::*;
+
+    fn spec(workspace: TaskWorkspace, reuse_paths: Vec<&str>, reuse_attempt: Option<&str>) -> TaskSpec {
+        TaskSpec {
+            key: "t1".into(),
+            title: "测试任务".into(),
+            delivery: "交付内容".into(),
+            depends_on: Vec::new(),
+            paths: Vec::new(),
+            reuse_paths: reuse_paths.into_iter().map(str::to_owned).collect(),
+            reuse_attempt: reuse_attempt.map(str::to_owned),
+            handoff: String::new(),
+            skills: Vec::new(),
+            workspace,
+        }
+    }
+
+    #[test]
+    fn validate_restricts_non_empty_reuse_paths_to_worktree_tasks() {
+        for ws in [TaskWorkspace::Readonly, TaskWorkspace::Direct] {
+            let err = spec(ws, vec!["src/lib.rs"], Some("prev-att"))
+                .validate()
+                .expect_err("non-worktree task with reusePaths must fail");
+            assert!(
+                err.to_string().contains("仅隔离工作区任务支持 reusePaths"),
+                "unexpected error for {ws:?}: {err}"
+            );
+            spec(ws, vec![], None).validate().expect("empty reusePaths ok");
+            spec(ws, vec![], Some("prev-att"))
+                .validate()
+                .expect("reuseAttempt without reusePaths ok");
+        }
+
+        spec(TaskWorkspace::Worktree, vec!["src/lib.rs"], Some("prev-att"))
+            .validate()
+            .expect("worktree task with reusePaths ok");
+    }
 }

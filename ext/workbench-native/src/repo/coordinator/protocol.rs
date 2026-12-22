@@ -320,7 +320,7 @@ mod tests {
             assert!(planning.parse(&invalid.to_string()).is_err());
         }
 
-        // Readonly task with non-empty reusePaths is rejected; empty reusePaths and non-readonly reusePaths succeed.
+        // Non-worktree tasks (readonly / direct) with non-empty reusePaths are rejected; empty reusePaths and worktree reusePaths succeed.
         let with_history = DecisionProtocol::new(&input(&json!({"tasks":[{"id":"t1"}]})))?;
         let mut history_decision = json!({
             "intent":"execute","title":"返修","message":"检查复用路径",
@@ -334,15 +334,22 @@ mod tests {
         let err = with_history
             .parse(&history_decision.to_string())
             .unwrap_err();
-        assert!(err.to_string().contains("只读任务不能指定 reusePaths"));
+        assert!(err.to_string().contains("仅隔离工作区任务支持 reusePaths"));
 
         history_decision["tasks"][0]["reusePaths"] = json!([]);
         with_history.parse(&history_decision.to_string())?;
 
         history_decision["tasks"][0]["reusePaths"] = json!(["src/a.rs"]);
         history_decision["tasks"][0]["workspace"] = json!("direct");
+        let err = with_history
+            .parse(&history_decision.to_string())
+            .unwrap_err();
+        assert!(err.to_string().contains("仅隔离工作区任务支持 reusePaths"));
+
+        history_decision["tasks"][0]["reusePaths"] = json!([]);
         with_history.parse(&history_decision.to_string())?;
 
+        history_decision["tasks"][0]["reusePaths"] = json!(["src/a.rs"]);
         history_decision["tasks"][0]["workspace"] = json!("worktree");
         with_history.parse(&history_decision.to_string())?;
         Ok(())
