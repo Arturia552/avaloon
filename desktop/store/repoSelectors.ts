@@ -1,7 +1,8 @@
+import {isImageFilename} from '../../shared/chat';
 import {errorCode,formatAccessError} from '../../shared/request';
 import {isTaskWorkspace,taskWorkspace,type TaskSpec} from '../../shared/tasks';
 import type {
-  BoardAuthorKind,BoardPost,BoardPostKind,DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,
+  BoardAuthorKind,BoardPost,BoardPostAttachment,BoardPostKind,DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,
   RepoMessageAttachment,RepoSnapshot,Requirement,StoreNoticeTone,TaskRow
 } from './repoTypes';
 
@@ -412,7 +413,84 @@ export function shouldAutoOpenInspector(snap:RepoSnapshot|null|undefined,rid:str
   return inspectorAutoOpenStates.has(req.state) || inspectorAutoOpenStates.has(exec);
 }
 
-export type BoardFilterKind='all'|'contract'|'alert'|'handoff';
+export type BoardFilterKind='all'|'contract'|'alert'|'handoff'|'visual';
+
+const emptyBoardAttachments:BoardPostAttachment[]=[];
+
+export function getBoardPostAttachments(
+  post:Pick<BoardPost,'attachments'>|null|undefined
+):BoardPostAttachment[]{
+  const list=post?.attachments;
+  if(!Array.isArray(list) || !list.length)return emptyBoardAttachments;
+  const valid=list.filter((item):item is BoardPostAttachment=>
+    !!item && typeof item.path==='string' && item.path.length>0 && typeof item.name==='string'
+  );
+  return valid.length?valid:emptyBoardAttachments;
+}
+
+export function isBoardImageAttachment(item:Pick<BoardPostAttachment,'name'|'mime'>):boolean{
+  return !!item.mime?.startsWith('image/') || isImageFilename(item.name);
+}
+
+export function hasBoardPostAttachments(post:Pick<BoardPost,'attachments'>|null|undefined):boolean{
+  return getBoardPostAttachments(post).length>0;
+}
+
+export function getBoardPostImages(
+  post:Pick<BoardPost,'attachments'>|null|undefined
+):BoardPostAttachment[]{
+  const all=getBoardPostAttachments(post);
+  if(!all.length)return emptyBoardAttachments;
+  const images=all.filter(isBoardImageAttachment);
+  return images.length?images:emptyBoardAttachments;
+}
+
+export function hasBoardPostImages(post:Pick<BoardPost,'attachments'>|null|undefined):boolean{
+  return getBoardPostAttachments(post).some(isBoardImageAttachment);
+}
+
+export type VisualEvidenceItem={
+  key:string;
+  post:BoardPost;
+  attachment:BoardPostAttachment;
+  attachmentIndex:number;
+};
+
+export type CandidateVisualEvidenceGroup={
+  rev:number;
+  posts:BoardPost[];
+  items:VisualEvidenceItem[];
+};
+
+const EMPTY_VISUAL_EVIDENCE:CandidateVisualEvidenceGroup={rev:0,posts:[],items:[]};
+
+export function extractCandidateVisualEvidence(
+  req:Pick<Requirement,'id'|'rev'>|null|undefined,
+  posts:readonly BoardPost[]
+):CandidateVisualEvidenceGroup{
+  if(!req || !posts.length)return EMPTY_VISUAL_EVIDENCE;
+  const reqPosts=posts.filter(post=>post.requirement===req.id);
+  if(!reqPosts.length)return EMPTY_VISUAL_EVIDENCE;
+  const superseded=supersededBoardPostMap(reqPosts);
+  const visualPosts=reqPosts
+    .filter(post=>post.rev===req.rev && !superseded.has(post.id) && hasBoardPostImages(post))
+    .sort((a,b)=>b.id-a.id);
+  if(!visualPosts.length)return EMPTY_VISUAL_EVIDENCE;
+  const items:VisualEvidenceItem[]=[];
+  for(const post of visualPosts){
+    const images=getBoardPostImages(post);
+    for(let i=0;i<images.length;i++){
+      const attachment=images[i];
+      items.push({
+        key:`${post.id}:${attachment.path}:${i}`,
+        post,
+        attachment,
+        attachmentIndex:i
+      });
+    }
+  }
+  return {rev:req.rev,posts:visualPosts,items};
+}
 
 export const BOARD_POST_KIND_LABELS:Record<BoardPostKind,string>={
   contract:'契约',
@@ -493,6 +571,7 @@ export function matchesBoardFilter(post:BoardPost,filter:BoardFilterKind):boolea
       || post.authorKind==='system'
       || (post.kind==='notice' && post.mentions.some(m=>m.toLowerCase()==='user'));
     case 'handoff':return post.kind==='handoff';
+    case 'visual':return hasBoardPostAttachments(post);
   }
 }
 

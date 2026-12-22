@@ -6,6 +6,7 @@ import {
   mobileGlassEdgeMask,mobileGlassIslandSurface,mobileGlassTopFadeTail,mobileGlassTopOffset,mobileTouchSize,space,spring,typeClass
 } from '../../shared/ui';
 import type {RepoInspectorTab,RepoStore} from '../store/repoStore';
+import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {isTaskDiffable} from './inspectorShared';
 import {RepoInspectorBoard} from './RepoInspectorBoard';
 import {RepoInspectorDiff} from './RepoInspectorDiff';
@@ -21,7 +22,7 @@ function rememberInspectorHeaderHeight(key:string,height:number){
   cachedInspectorHeaderHeights.set(key,height);
 }
 
-export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean;defaultTab:()=>RepoInspectorTab;canRetro?:()=>boolean;onOpenRetro?:()=>void}){
+export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean;defaultTab:()=>RepoInspectorTab;canRetro?:()=>boolean;onOpenRetro?:()=>void;onOpenPreview?:OpenPreviewFn}){
   const r=p.repo;
   const showHistoryTabs=()=>r.canInspectTasks();
   const showSourceTab=()=>!r.mobile;
@@ -294,7 +295,8 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
       </If>
       <If when={tab()==='board'}>
         <RepoInspectorBoard repo={r} docked={p.docked}
-          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}/>
+          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}
+          onOpenPreview={p.onOpenPreview}/>
       </If>
       <If when={tab()==='source' && !!r.activeRepo()}>
         <SourceReader repo={r} root={r.activeRepo()} compact={!p.docked}/>

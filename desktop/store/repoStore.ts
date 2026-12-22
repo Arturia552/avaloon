@@ -27,10 +27,15 @@ import {
   isImageFilename,isReusableRepoFile,mobileUploadPrefix,newId,releasePreviewUrl,repoFilePrefix
 } from '../../shared/chat';
 import {createAttachmentPaste} from './pasteImage';
+import {
+  canonicalAttachmentPath,createBoardAttachmentController,isBoardFilePath,
+  normalizeBoardWireAttachment
+} from './boardAttachments';
 import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
 
 export * from './repoTypes';
 export * from './repoSelectors';
+export * from './boardAttachments';
 export {applyRepoSnapshotResponse} from './repoSnapshot';
 
 export type AddCodeRefResult={status:'added'|'duplicate'|'limit_reached';id:string};
@@ -1299,6 +1304,7 @@ export function createRepoStore(options:{
     optionsLifetime.abort();
     predictConfig.dispose();
     paste.dispose();
+    boardAttachments.dispose();
     if(codeRefHighlightTimer!==undefined){
       clearTimeout(codeRefHighlightTimer);
       codeRefHighlightTimer=undefined;
@@ -1753,11 +1759,23 @@ export function createRepoStore(options:{
     });
   }
 
+  function sameBoardPostAttachments(a:BoardPost['attachments'],b:BoardPost['attachments']):boolean{
+    if(a===b)return true;
+    const la=a?.length??0,lb=b?.length??0;
+    if(la!==lb)return false;
+    for(let i=0;i<la;i++){
+      const x=a![i],y=b![i];
+      if(x.path!==y.path || x.name!==y.name || x.mime!==y.mime || x.bytes!==y.bytes)return false;
+    }
+    return true;
+  }
+
   function mergeReturnedBoardPost(next:RepoSnapshot,returned:BoardPost|undefined):RepoSnapshot{
     if(!returned)return next;
     const existing=next.boardPosts??[];
     const idx=existing.findIndex(p=>p.id===returned.id);
-    if(idx>=0 && existing[idx].pinned===returned.pinned && existing[idx].body===returned.body)return next;
+    if(idx>=0 && existing[idx].pinned===returned.pinned && existing[idx].body===returned.body
+      && sameBoardPostAttachments(existing[idx].attachments,returned.attachments))return next;
     const boardPosts=idx>=0
       ? existing.map((p,i)=>i===idx?returned:p)
       : [...existing,returned].sort((a,b)=>a.id-b.id);
@@ -1810,13 +1828,15 @@ export function createRepoStore(options:{
     const body=input.body.trim();
     if(!body)return Promise.resolve(false);
     const mentions=input.mentions?.map(m=>m.trim()).filter(Boolean)??[];
+    const attachments=input.attachments?.map(normalizeBoardWireAttachment).filter(Boolean)??[];
     return runBoardAction('board-post',{
       kind:input.kind,
       body,
       ...(mentions.length?{mentions}:{}),
       ...(input.replyTo!=null?{replyTo:input.replyTo}:{}),
       ...(input.supersedes!=null?{supersedes:input.supersedes}:{}),
-      ...(input.pinned?{pinned:true}:{})
+      ...(input.pinned?{pinned:true}:{}),
+      ...(attachments.length?{attachments}:{})
     });
   }
 
@@ -2045,6 +2065,43 @@ export function createRepoStore(options:{
     const previous=draftValue();
     setDraftValue(previous?previous+'\n\n'+text:text,true);
     return true;
+  }
+  function applyQuotedDraft(
+    key:string,
+    quoteText:string,
+    stagedPaths:string[],
+    stagedPreviews:Record<string,string>
+  ){
+    if(closed || draftKey()!==key)return;
+    const prevText=drafts()[key]??'';
+    const nextText=!prevText.trim()
+      ? quoteText
+      : prevText.includes(quoteText)
+        ? prevText
+        : prevText+'\n\n'+quoteText;
+    const prevFiles=draftFiles()[key]??[];
+    const nextFiles=stagedPaths.length
+      ? [...new Set([...prevFiles,...stagedPaths])].slice(0,16)
+      : prevFiles;
+    batch(()=>{
+      fillDraftSeq++;
+      if(nextText!==prevText)discussionRetries.delete(key);
+      drafts.set({...drafts(),[key]:nextText});
+      if(nextFiles!==prevFiles)draftFiles.set({...draftFiles(),[key]:nextFiles});
+      if(Object.keys(stagedPreviews).length){
+        imagePreviews.set({...untracked(imagePreviews),...stagedPreviews});
+      }
+      setComposerError('',key);
+      if(!mobile){
+        for(const filePath of stagedPaths){
+          if(nextFiles.includes(filePath) && isDraftImageAttachment(filePath) && !stagedPreviews[filePath]){
+            loadAttachmentPreview(filePath,false);
+          }
+        }
+      }
+    });
+    persistDrafts(true);
+    focusComposerAt?.(nextText.length);
   }
   let focusComposerAt:((pos:number)=>void)|undefined;
   async function fillDraft(text:string,attachments:readonly RepoMessageAttachment[]=[]){
@@ -2540,8 +2597,8 @@ export function createRepoStore(options:{
     }
   }
   function loadAttachmentPreview(filePath:string,force=false){
-    const requestPath=canonicalRepoFilePath(filePath);
-    if(mobile && !filePath.startsWith(mobileUploadPrefix) && !isReusableRepoFile(filePath))return;
+    const requestPath=canonicalAttachmentPath(filePath);
+    if(mobile && !filePath.startsWith(mobileUploadPrefix) && !isReusableRepoFile(filePath) && !isBoardFilePath(requestPath))return;
     const reading=untracked(previewReads);
     if(!force && (untracked(imagePreviews)[filePath] || reading.includes(filePath)))return;
     const seq=(previewSeq.get(filePath)??0)+1;
@@ -2589,8 +2646,8 @@ export function createRepoStore(options:{
     return rewritten??items;
   }
   function loadMessagePreview(filePath:string){
-    const requestPath=canonicalRepoFilePath(filePath);
-    if(mobile && !requestPath.startsWith(repoFilePrefix))return;
+    const requestPath=canonicalAttachmentPath(filePath);
+    if(mobile && !requestPath.startsWith(repoFilePrefix) && !isBoardFilePath(requestPath))return;
     const reading=untracked(messagePreviewReads);
     if(untracked(messagePreviews)[filePath] || reading.includes(filePath))return;
     const seq=(messagePreviewSeq.get(filePath)??0)+1;
@@ -2618,8 +2675,8 @@ export function createRepoStore(options:{
   }
   async function loadFullImagePreview(filePath:string,signal?:AbortSignal):Promise<string|null>{
     if(closed || signal?.aborted)return null;
-    const requestPath=canonicalRepoFilePath(filePath);
-    if(mobile && !requestPath.startsWith(repoFilePrefix) && !filePath.startsWith(mobileUploadPrefix))return null;
+    const requestPath=canonicalAttachmentPath(filePath);
+    if(mobile && !requestPath.startsWith(repoFilePrefix) && !isBoardFilePath(requestPath) && !filePath.startsWith(mobileUploadPrefix))return null;
     const local=untracked(imagePreviews)[filePath];
     if(pickedOriginals.has(local))return local;
     const res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath},signal?{signal}:undefined);
@@ -2630,6 +2687,23 @@ export function createRepoStore(options:{
     if(res.dataUrl?.startsWith('blob:'))signal?.addEventListener('abort',()=>releasePreviewUrl(res.dataUrl),{once:true});
     return res.dataUrl || null;
   }
+  const boardAttachments=createBoardAttachmentController({
+    request,
+    mobile,
+    isRemotePeer,
+    activeRepo,
+    repos,
+    draftKey,
+    boardPosts:sessionBoardPosts,
+    selectedRequirement,
+    disconnected:isDisconnected,
+    readOnly,
+    sessionReadOnly,
+    busy:()=>currentBusy(),
+    notify,
+    draftAttachments,
+    applyQuotedDraft
+  });
   effect(()=>{
     if(closed)return;
     const files=draftAttachments();
@@ -2705,7 +2779,7 @@ export function createRepoStore(options:{
     snapshot,repo,requirement,selectedRequirement,messages,activeQuestion,questionKey,
     sessionHandedOff,reclaimSession,
     sessionReadOnly,setSessionReadOnly,sessionModeError,hasSessionTasks,hasSessionBoardPosts,canInspectTasks,
-    boardPosts:sessionBoardPosts,sessionAttention,
+    boardPosts:sessionBoardPosts,boardAttachments,sessionAttention,
     status,setStatus,
     deliveryError,clearDeliveryError:()=>deliveryError.set(null),
     mobile,openNotification,pickStatus,cancelPick:()=>pickers()[draftKey()]?.controller.abort(),readOnly,disconnected:isDisconnected,busy,discussing,agents,setAgents,editAgentOptions,

@@ -895,7 +895,7 @@ export function RepositoryWorkbench(p:{
             <If when={!mobileTerminalOpen() && isWideDiff()}>
               <View class="flex-1" style={{minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}>
                 <View class="flex-1" style={{minHeight:0,paddingHorizontal:gutter(),paddingTop:space.sm,paddingBottom:space.xs}}>
-                  <RepoInspector repo={r} docked expanded defaultTab={lastInspectorTab}/>
+                  <RepoInspector repo={r} docked expanded defaultTab={lastInspectorTab} onOpenPreview={openPreview}/>
                 </View>
                 <WideDiffComposer/>
               </View>
@@ -941,7 +941,7 @@ export function RepositoryWorkbench(p:{
       <If when={dockContentMounted()}>
         <View class="flex-1" style={{minHeight:0,overflow:'hidden',...(reduceMotion()?{}:{opacity:dockOpacity,transform:[{translateX:dockShift}]})}}>
           <View class="flex-1" style={{minHeight:0,minWidth:dockExpanded()?undefined:inspectorWidth()}}>
-            <RepoInspector repo={r} docked defaultTab={lastInspectorTab}/>
+            <RepoInspector repo={r} docked defaultTab={lastInspectorTab} onOpenPreview={openPreview}/>
           </View>
         </View>
       </If>
@@ -1018,7 +1018,7 @@ export function RepositoryWorkbench(p:{
             if(e.open)return;
             r.closeInspector();
           }} accessibilityLabel="检查器">
-          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro}/>
+          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}/>
         </AppSheet>
       }>
         <MobileEdgeDrawer side="right"
@@ -1039,7 +1039,7 @@ export function RepositoryWorkbench(p:{
           canStepBack={()=>!!r.previousInspector()}
           onStepBack={()=>{r.stepBackInspector();}}
           escapeBlocked={()=>!!p.mobileModalOpen?.() || r.diffFilePickerOpen() || !!previewRequest()}>
-          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro}/>
+          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}/>
         </MobileEdgeDrawer>
       </If>
       <If when={r.mobile && showAgentSettings()}>

@@ -1077,6 +1077,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         compact={p.compact()}
         now={now}
         openDiff={openCandidateDiff}
+        onPreview={p.onPreview}
         milestoneScan={scan()}
         deliveredCheckScale={deliveredCheckScale}/>
     </If>;

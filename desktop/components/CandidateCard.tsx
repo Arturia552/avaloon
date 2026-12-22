@@ -13,6 +13,8 @@ import {
 } from '../store/repoStore';
 import {CandidateActions,cardActionRow,CoordinatorAction} from './CoordinatorAction';
 import {createCandidateReviewCard} from './CandidateReview';
+import {CandidateVisualEvidence} from './CandidateVisualEvidence';
+import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 
 const autoResolvedSourceLabels:Record<AutoResolvedConflicts['source'],string>={
   synthesis:'候选整合时',
@@ -61,6 +63,7 @@ export type CandidateCardProps={
   compact:boolean;
   now:()=>number;
   openDiff:(file?:string)=>void;
+  onPreview?:OpenPreviewFn;
   milestoneScan?:string;
   deliveredCheckScale?:AnimatedValue;
 };
@@ -347,6 +350,8 @@ export function CandidateCard(p:CandidateCardProps){
             </View>
           </If>
 
+          <CandidateVisualEvidence repo={r} compact={p.compact} onPreview={p.onPreview}/>
+
           <If when={expanded()?null:collapsedNotice()}>{notice=>
             <View testID="candidate-conversation-summary" class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
               <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
@@ -560,6 +565,8 @@ export function CandidateCard(p:CandidateCardProps){
               </If>
             </View>
           </If>
+
+          <CandidateVisualEvidence repo={r} compact={p.compact} onPreview={p.onPreview} allowRework={false}/>
 
           <If when={expanded() && hasVisibleReview()}>
             <ReviewCard now={p.now} compact={p.compact} canMerge={false}/>

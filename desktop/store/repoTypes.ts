@@ -43,6 +43,12 @@ export type TaskView={
 };
 export type BoardAuthorKind='coordinator'|'worker'|'user'|'system';
 export type BoardPostKind='contract'|'decision'|'question'|'answer'|'request'|'handoff'|'blocker'|'status'|'notice';
+export type BoardPostAttachment={
+  path:string;
+  name:string;
+  mime:string;
+  bytes:number;
+};
 export type BoardPost={
   id:number;
   requirement:string;
@@ -58,6 +64,7 @@ export type BoardPost={
   supersedes?:number|null;
   pinned:boolean;
   createdAt:number;
+  attachments?:BoardPostAttachment[];
 };
 export type BoardPostDraftInput={
   kind:BoardPostKind;
@@ -66,6 +73,7 @@ export type BoardPostDraftInput={
   replyTo?:number|null;
   supersedes?:number|null;
   pinned?:boolean;
+  attachments?:string[];
 };
 export type AnalysisStep={kind:string;label:string;command?:string;running:boolean;error?:string};
 export type AnalysisDetail=AnalysisStep & {key:string;index:number;summary:string};
@@ -112,6 +120,7 @@ export type RepoSnapshot={
   seq:number;stateHash?:string;cached?:boolean;repo:RepoInfo;project:{root:string};spaces:Space[];
   requirements:Requirement[];tasks:TaskRow[];messages:RepoMessage[];
   boardPosts?:BoardPost[];boardPostsTruncated?:boolean;
+  pendingMemoryCount?:number;activeMemoryCount?:number;
   timeline:{id:number;requirement:string;task:string|null;attempt:string|null;at:number;event:{
     kind:string;text?:string;op?:string;command?:string;exit?:number|null;duration?:number|null;error?:string;
     outcome?:CommandOutcome;rawStatus?:string;rawExitCode?:number;output?:number|string;
@@ -128,6 +137,7 @@ export type RepoSnapshotDelta={
   requirements?:Requirement[];tasks?:TaskRow[];
   messages?:RepoMessage[];timeline?:RepoSnapshot['timeline'];
   boardPosts?:BoardPost[];boardPostsTruncated?:boolean;
+  pendingMemoryCount?:number;activeMemoryCount?:number;
   requirement?:string;
 };
 export type RepoSnapshotResponse=RepoSnapshot|RepoSnapshotUnchanged|RepoSnapshotDelta;
