@@ -2253,8 +2253,16 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         } else {
                             String::new()
                         };
-                        let board_context =
-                            st.read(|db| board::worker_board_context(db, &s, &tid))?;
+                        let (board_context, pinned_memories) = st.read(|db| {
+                            let board_context = board::worker_board_context(db, &s, &tid)?;
+                            let pinned_memories = memory::pinned_memories_for_worker(
+                                db,
+                                &root,
+                                memory::DEFAULT_WORKER_PINNED_MAX_ITEMS,
+                                memory::DEFAULT_WORKER_PINNED_MAX_CHARS,
+                            )?;
+                            Ok((board_context, pinned_memories))
+                        })?;
                         let initial_board_post_id = board_context.latest_post_id;
                         let task_spec_json = serde_json::to_string(&spec)?;
                         let (system_prompt, prompt) = crate::prompts::worker_invocation_prompt(
@@ -2269,6 +2277,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 nsh_restrictions,
                                 skills: &skill_refs,
                                 handoff_section: &handoff_section,
+                                pinned_memories: Some(&pinned_memories),
                                 board_context: Some(&board_context),
                                 source_message: &message,
                                 task_spec_json: &task_spec_json,
@@ -2864,3 +2873,169 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn worker_injects_only_pinned_active_repo_memories_and_preserves_guidance_and_tail_lines()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-b", "main"])?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )?;
+        let base = git(&repo, &["rev-parse", "HEAD"])?;
+        let root = git(&repo, &["rev-parse", "--show-toplevel"])?;
+        let mut st = State::open(&tmp.path().join("db"))?;
+        let seen = Arc::new(std::sync::Mutex::new(None::<(Option<String>, String)>));
+        {
+            let seen = Arc::clone(&seen);
+            Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
+                *seen.lock().unwrap() = Some((
+                    invocation.system_prompt.map(str::to_owned),
+                    invocation.prompt.to_owned(),
+                ));
+                Ok("只读排查完成".into())
+            }));
+        }
+        refresh_meta(&st, &root)?;
+        st.write(&root, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+            db.execute("INSERT INTO projects VALUES('/other-repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,skip_module_verification,skip_full_verification)
+                 VALUES('s_mem',?,'验证记忆注入','main',?,'running',1,1)",
+                params![root, base],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s_mem','user','检查记忆')",
+                [],
+            )?;
+            let src = db.last_insert_rowid();
+            let spec = json!({
+                "key": "audit",
+                "title": "调研",
+                "delivery": "只读排查",
+                "dependsOn": [],
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "workspace": "readonly"
+            });
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+                 VALUES('t_audit','s_mem',?1,'audit',?2,0,'waiting')",
+                params![src, spec.to_string()],
+            )?;
+            memory::create(
+                db,
+                &root,
+                &memory::CreateRepoMemoryInput {
+                    kind: memory::RepoMemoryKind::Architecture,
+                    title: "核心置顶记忆".into(),
+                    body: "PINNED_CORE_INVARIANT".into(),
+                    tags: vec!["core".into()],
+                    pinned: true,
+                    status: Some(memory::RepoMemoryStatus::Active),
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            memory::create(
+                db,
+                &root,
+                &memory::CreateRepoMemoryInput {
+                    kind: memory::RepoMemoryKind::Convention,
+                    title: "普通生效记忆".into(),
+                    body: "UNPINNED_ACTIVE_MUST_NOT_BE_INJECTED".into(),
+                    tags: vec![],
+                    pinned: false,
+                    status: Some(memory::RepoMemoryStatus::Active),
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            memory::create(
+                db,
+                &root,
+                &memory::CreateRepoMemoryInput {
+                    kind: memory::RepoMemoryKind::Pitfall,
+                    title: "待审提议".into(),
+                    body: "PROPOSED_MUST_NOT_BE_INJECTED".into(),
+                    tags: vec![],
+                    pinned: false,
+                    status: Some(memory::RepoMemoryStatus::Proposed),
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            memory::create(
+                db,
+                "/other-repo",
+                &memory::CreateRepoMemoryInput {
+                    kind: memory::RepoMemoryKind::Contract,
+                    title: "其他仓库置顶".into(),
+                    body: "OTHER_REPO_MUST_NOT_BE_INJECTED".into(),
+                    tags: vec![],
+                    pinned: true,
+                    status: Some(memory::RepoMemoryStatus::Active),
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            Ok(())
+        })?;
+
+        schedule(&st, &root, "s_mem")?;
+        st.drain("s_mem");
+
+        let (system_prompt, prompt) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .context("worker was not invoked")?;
+        let full = match system_prompt {
+            Some(sys) => format!("{sys}\n{prompt}"),
+            None => prompt.clone(),
+        };
+        assert!(prompt.contains("仓库核心记忆"));
+        assert!(prompt.contains("核心置顶记忆"));
+        assert!(prompt.contains("PINNED_CORE_INVARIANT"));
+        assert!(!full.contains("UNPINNED_ACTIVE_MUST_NOT_BE_INJECTED"));
+        assert!(!full.contains("PROPOSED_MUST_NOT_BE_INJECTED"));
+        assert!(!full.contains("OTHER_REPO_MUST_NOT_BE_INJECTED"));
+        assert!(full.contains("memory_read"));
+        assert!(full.contains("memory_propose"));
+        assert!(full.contains("attachments"));
+        assert!(full.contains("截图"));
+        let tail: Value = serde_json::from_str(prompt.lines().last().context("tail spec")?)?;
+        assert_eq!(tail["key"], "audit");
+        Ok(())
+    }
+}

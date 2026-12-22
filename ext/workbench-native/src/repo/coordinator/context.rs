@@ -13,6 +13,9 @@ type Fields = BTreeMap<String, String>;
 
 const BOARD_CONTEXT_MAX_CHARS: usize = 8_000;
 const BOARD_ESCALATION_CONTEXT_MAX_CHARS: usize = 12_000;
+const REPO_MEMORY_CONTEXT_MAX_CHARS: usize = crate::repo::memory::DEFAULT_CONTEXT_MAX_CHARS;
+const REPO_MEMORY_REVIEW_CONTEXT_MAX_CHARS: usize = 3_000;
+const REPO_MEMORY_ESCALATION_CONTEXT_MAX_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -36,6 +39,20 @@ impl BoardSnapshot {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RepoMemorySnapshot {
+    items: BTreeMap<String, String>,
+    total_matching: usize,
+    omitted_count: usize,
+}
+
+impl RepoMemorySnapshot {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.total_matching == 0 && self.omitted_count == 0
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ContextSnapshot {
     session: Fields,
     tasks: BTreeMap<String, Fields>,
@@ -43,6 +60,8 @@ pub(crate) struct ContextSnapshot {
     messages: BTreeMap<i64, usize>,
     verification: BTreeMap<i64, String>,
     board: BoardSnapshot,
+    #[serde(default)]
+    repo_memory: RepoMemorySnapshot,
     discussion: String,
     handoff: String,
 }
@@ -83,6 +102,7 @@ struct Budget {
     discussion: usize,
     verification: usize,
     board: usize,
+    repo_memory: usize,
     handoff: usize,
 }
 
@@ -120,6 +140,13 @@ impl Budget {
                 share(10).clamp(512, 4_000)
             } else {
                 share(16).clamp(512, BOARD_CONTEXT_MAX_CHARS)
+            },
+            repo_memory: if review {
+                share(8).clamp(512, REPO_MEMORY_REVIEW_CONTEXT_MAX_CHARS)
+            } else if escalation {
+                share(10).clamp(512, REPO_MEMORY_ESCALATION_CONTEXT_MAX_CHARS)
+            } else {
+                share(15).clamp(512, REPO_MEMORY_CONTEXT_MAX_CHARS)
             },
             handoff: share(6).min(super::HANDOFF_MAX_CHARS),
         }
@@ -211,6 +238,20 @@ fn project_tasks(
             record_fields(task, next.tasks.entry(id.to_owned()).or_default());
         }
     }
+}
+
+fn retain_prioritized(items: &mut Vec<Value>, mut remaining: usize) -> usize {
+    let mut used = 0usize;
+    items.retain(|item| {
+        let cost = chars(item) + 1;
+        if cost > remaining {
+            return false;
+        }
+        remaining -= cost;
+        used = used.saturating_add(cost);
+        true
+    });
+    used
 }
 
 fn retain_latest(items: &mut Vec<Value>, mut remaining: usize) -> usize {
@@ -485,6 +526,113 @@ fn project_board(
     }
 }
 
+fn project_repo_memory(
+    model: &mut Value,
+    next: &mut ContextSnapshot,
+    budget: &Budget,
+    incremental: bool,
+) {
+    let has_memory = model.get("repoMemory").is_some_and(Value::is_object);
+    if !has_memory {
+        if !next.repo_memory.is_empty() {
+            if incremental {
+                model["repoMemory"] = Value::Null;
+            }
+            next.repo_memory = RepoMemorySnapshot::default();
+        } else if incremental && let Some(fields) = model.as_object_mut() {
+            fields.remove("repoMemory");
+        }
+        return;
+    }
+
+    let repo_memory = model
+        .get_mut("repoMemory")
+        .expect("repoMemory object checked");
+    let total = budget.repo_memory;
+    // Derive per-memory body cap from the stable total budget so unchanged entries
+    // keep identical digests across incremental turns.
+    let per_item = crate::repo::memory::MAX_MEMORY_ITEM_CHARS.min((total / 3).max(192));
+    let mut present = HashSet::new();
+    let mut input_count = 0usize;
+    if let Some(Value::Array(items)) = repo_memory.get_mut("items") {
+        input_count = items.len();
+        for item in items.iter_mut() {
+            if let Some(id) = item["id"].as_str() {
+                present.insert(id.to_owned());
+            }
+            cap_field(item, "title", crate::repo::memory::MAX_TITLE_CHARS);
+            let body_clipped = item
+                .get("body")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.chars().nth(per_item).is_some());
+            cap_field(item, "body", per_item);
+            if body_clipped {
+                item["truncated"] = Value::Bool(true);
+            }
+        }
+        items.retain(|item| {
+            item["id"]
+                .as_str()
+                .and_then(|id| next.repo_memory.items.get(id))
+                .is_none_or(|old| *old != digest(item))
+        });
+        retain_prioritized(items, total);
+        for item in items.iter() {
+            if let Some(id) = item["id"].as_str() {
+                next.repo_memory.items.insert(id.to_owned(), digest(item));
+            }
+        }
+    }
+
+    let removed: Vec<Value> = next
+        .repo_memory
+        .items
+        .extract_if(.., |id, _| !present.contains(id))
+        .map(|(id, _)| Value::String(id))
+        .collect();
+    if !removed.is_empty() {
+        repo_memory["removedIds"] = Value::Array(removed);
+    }
+
+    let total_matching = repo_memory["totalMatching"]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(input_count)
+        .max(input_count);
+    let omitted_count = total_matching.saturating_sub(next.repo_memory.items.len());
+    let total_changed = !incremental || total_matching != next.repo_memory.total_matching;
+    let omitted_changed = !incremental || omitted_count != next.repo_memory.omitted_count;
+    next.repo_memory.total_matching = total_matching;
+    next.repo_memory.omitted_count = omitted_count;
+
+    if let Some(fields) = repo_memory.as_object_mut() {
+        fields.remove("usedChars");
+        if total_changed {
+            fields.insert("totalMatching".into(), json!(total_matching));
+        } else {
+            fields.remove("totalMatching");
+        }
+        if omitted_changed && (omitted_count > 0 || incremental) {
+            fields.insert("omittedCount".into(), json!(omitted_count));
+        } else {
+            fields.remove("omittedCount");
+        }
+        fields.retain(|key, value| match key.as_str() {
+            "items" | "removedIds" => !value.as_array().is_some_and(Vec::is_empty),
+            _ => true,
+        });
+    }
+
+    if incremental
+        && model["repoMemory"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        && let Some(fields) = model.as_object_mut()
+    {
+        fields.remove("repoMemory");
+    }
+}
+
 pub(crate) fn coordinator_model_context(
     input: &CoordinatorPrompt<'_>,
     confirmed: Option<ContextSnapshot>,
@@ -534,6 +682,7 @@ pub(crate) fn coordinator_model_context(
         incremental,
     );
     project_board(&mut payload, &mut snapshot, &budget, incremental);
+    project_repo_memory(&mut payload, &mut snapshot, &budget, incremental);
     if let Some(post) = payload.pointer_mut("/escalation/post") {
         cap_field(post, "body", BOARD_POST_ITEM_MAX_CHARS);
     }
@@ -1003,5 +1152,164 @@ mod tests {
             ContextWindow::default(),
         );
         assert_eq!(cleared.payload["board"], Value::Null);
+    }
+
+    #[test]
+    fn incremental_repo_memory_has_independent_budget_priority_diff_clear_and_legacy_compat() {
+        let long_body = labeled("MEM_HEAD:", 'm', ":MEM_TAIL", 2_400);
+        let mut context = json!({
+            "session": {"id": "s", "rev": 1},
+            "previousDiscussion": null,
+            "messages": [{"id": 1, "role": "user", "content": "规划方案"}],
+            "verification": [],
+            "tasks": [],
+            "targetTask": null,
+            "repoMemory": {
+                "items": [
+                    {"id": "m1", "kind": "architecture", "title": "核心表规范", "body": long_body, "tags": ["sqlite"], "pinned": true, "updatedAt": 30},
+                    {"id": "m2", "kind": "convention", "title": "命名约定", "body": "接口字段统一使用 camelCase。", "pinned": false, "updatedAt": 20},
+                    {"id": "m3", "kind": "pitfall", "title": "旧踩坑", "body": "不要修改自动生成文件。", "pinned": false, "updatedAt": 10}
+                ],
+                "totalMatching": 4,
+                "omittedCount": 1,
+                "usedChars": 2_500
+            }
+        });
+
+        let full = coordinator_model_context(&input(&context), None, ContextWindow::default());
+        assert_eq!(full.payload["repoMemory"]["totalMatching"], 4);
+        assert_eq!(full.payload["repoMemory"]["omittedCount"], 1);
+        assert!(full.payload["repoMemory"].get("usedChars").is_none());
+        let items = full.payload["repoMemory"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["id"], "m1");
+        assert_eq!(items[0]["truncated"], true);
+        let m1_body = items[0]["body"].as_str().unwrap();
+        assert!(m1_body.starts_with("MEM_HEAD:"));
+        assert!(m1_body.contains("\n...[已截断]...\n"));
+        assert!(m1_body.ends_with(":MEM_TAIL"));
+        assert!(full.lengths()["repoMemory"] > 0);
+
+        // Unchanged repoMemory is completely elided on incremental turns.
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 2, "role": "user", "content": "继续"}));
+        let unchanged = coordinator_model_context(
+            &input(&context),
+            Some(full.snapshot),
+            ContextWindow::default(),
+        );
+        assert!(unchanged.payload.get("repoMemory").is_none());
+
+        // Updating m2, adding m4, and archiving m3 emits only deltas and removedIds.
+        context["repoMemory"] = json!({
+            "items": [
+                {"id": "m1", "kind": "architecture", "title": "核心表规范", "body": long_body, "tags": ["sqlite"], "pinned": true, "updatedAt": 30},
+                {"id": "m4", "kind": "decision", "title": "新裁决", "body": "统一通过 MCP 暴露记忆检索。", "pinned": true, "updatedAt": 40},
+                {"id": "m2", "kind": "convention", "title": "命名约定", "body": "接口字段与事件均使用 camelCase。", "pinned": false, "updatedAt": 35}
+            ],
+            "totalMatching": 3
+        });
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 3, "role": "user", "content": "同步记忆"}));
+        let delta = coordinator_model_context(
+            &input(&context),
+            Some(unchanged.snapshot),
+            ContextWindow::default(),
+        );
+        assert_eq!(
+            delta.payload["repoMemory"],
+            json!({
+                "items": [
+                    {"id": "m4", "kind": "decision", "title": "新裁决", "body": "统一通过 MCP 暴露记忆检索。", "pinned": true, "updatedAt": 40},
+                    {"id": "m2", "kind": "convention", "title": "命名约定", "body": "接口字段与事件均使用 camelCase。", "pinned": false, "updatedAt": 35}
+                ],
+                "removedIds": ["m3"],
+                "totalMatching": 3,
+                "omittedCount": 0
+            })
+        );
+
+        // Removing repoMemory emits explicit null and resets snapshot.
+        context.as_object_mut().unwrap().remove("repoMemory");
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 4, "role": "user", "content": "清空后继续"}));
+        let cleared = coordinator_model_context(
+            &input(&context),
+            Some(delta.snapshot),
+            ContextWindow::default(),
+        );
+        assert_eq!(cleared.payload["repoMemory"], Value::Null);
+
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 5, "role": "user", "content": "保持空"}));
+        let stayed_empty = coordinator_model_context(
+            &input(&context),
+            Some(cleared.snapshot),
+            ContextWindow::default(),
+        );
+        assert!(stayed_empty.payload.get("repoMemory").is_none());
+
+        // Tight independent budget prioritizes leading (pinned) entries and reports omittedCount.
+        let tight_ctx = json!({
+            "session": {"id": "s_tight", "rev": 1},
+            "previousDiscussion": null,
+            "messages": [{"id": 1, "role": "user", "content": "紧预算"}],
+            "verification": [],
+            "tasks": [],
+            "targetTask": null,
+            "repoMemory": {
+                "items": [
+                    {"id": "pin1", "kind": "architecture", "title": "置顶核心", "body": "a".repeat(260), "pinned": true, "updatedAt": 20},
+                    {"id": "norm1", "kind": "convention", "title": "普通记忆1", "body": "b".repeat(260), "pinned": false, "updatedAt": 15},
+                    {"id": "norm2", "kind": "pitfall", "title": "普通记忆2", "body": "c".repeat(260), "pinned": false, "updatedAt": 10}
+                ],
+                "totalMatching": 3
+            }
+        });
+        let tight = coordinator_model_context(
+            &input(&tight_ctx),
+            None,
+            ContextWindow {
+                size: 4_000,
+                used: 0,
+            },
+        );
+        let tight_items = tight.payload["repoMemory"]["items"].as_array().unwrap();
+        assert_eq!(tight_items.len(), 1);
+        assert_eq!(tight_items[0]["id"], "pin1");
+        assert_eq!(tight.payload["repoMemory"]["omittedCount"], 2);
+
+        // Legacy persisted snapshot without `repoMemory` deserializes cleanly and emits active items.
+        let legacy_snapshot: ContextSnapshot = serde_json::from_value(json!({
+            "session": {},
+            "tasks": {},
+            "target": null,
+            "messages": {"1": 3},
+            "verification": {},
+            "board": {"latestPostId": 0, "contracts": {}, "blockers": {}, "posts": {}, "sleeping": {}},
+            "discussion": "",
+            "handoff": ""
+        }))
+        .unwrap();
+        let migrated = coordinator_model_context(
+            &input(&tight_ctx),
+            Some(legacy_snapshot),
+            ContextWindow::default(),
+        );
+        assert_eq!(
+            migrated.payload["repoMemory"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }
