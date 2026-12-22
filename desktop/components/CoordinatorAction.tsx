@@ -1,6 +1,6 @@
 import {computed,View} from 'nsh';
 import {Action,IconButton,hapticImpact,layoutSpace,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
-import {canResumeCandidate,canReviewCandidate,canSimplifyCandidate,isControlAction,shouldDemoteCandidateDelivery,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
+import {canResumeCandidate,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,isControlAction,shouldDemoteCandidateDelivery,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
 
 const waits={
   resume:'正在继续执行',pause:'正在暂停',stop:'正在停止',start:'正在启动开发',
@@ -36,15 +36,22 @@ export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;ta
 export const cardActionRow=`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1`;
 
 export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?:boolean;inlineCompact?:boolean}){
-  const stop=()=>['running','waiting'].includes(p.task.state);
+  const stop=()=>['running','waiting','sleeping'].includes(p.task.state);
+  const wake=()=>!p.detail && !p.repo.readOnly() && !p.repo.sessionReadOnly() && canWakeSleepingTask(p.task,p.repo.selectedRequirement());
   const retry=()=>['failed','stopped'].includes(p.task.state);
   const recover=()=>p.task.state==='resume_failed';
+  const wakeBusy=()=>p.repo.actionBusy('wake-task',p.repo.activeRepo(),p.repo.requirement(),p.task.id);
   const inlineChip=()=>!!p.inlineCompact && !p.detail && !recover();
   const inlineRecover=()=>!!p.inlineCompact && !p.detail && recover();
-  return <If when={!!p.task.enabled && (stop() || retry() || recover())}>
+  return <If when={!!p.task.enabled && (stop() || wake() || retry() || recover())}>
     <If when={inlineChip()} else={
       <If when={inlineRecover()} else={
         <View class={p.detail?cardActionRow:`flex-row flex-wrap items-center ${layoutSpace.inlineGap}`} style={{minWidth:0,maxWidth:'100%',width:p.inlineCompact?'100%':undefined}}>
+          <If when={wake()}>
+            <Action variant="tonal" size="sm" centered={p.touch || !p.detail} touch={p.touch}
+              label="唤醒" busy={wakeBusy()} busyLabel="唤醒中"
+              onPress={()=>{hapticImpact('light');void p.repo.wakeTask(p.task.id);}}/>
+          </If>
           <If when={stop()}>
             <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger"
               size={p.detail?(p.touch?'lg':'md'):'sm'} centered={p.touch || !p.detail} touch={p.touch} fullWidth={p.detail && p.touch}
@@ -72,7 +79,12 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
         </View>
       </If>
     }>
-      <View style={{flexShrink:0}}>
+      <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+        <If when={wake()}>
+          <Action variant="tonal" size="sm" compact centered touch={p.touch}
+            label="唤醒" busy={wakeBusy()} busyLabel="唤醒中"
+            onPress={()=>{hapticImpact('light');void p.repo.wakeTask(p.task.id);}}/>
+        </If>
         <If when={stop()}>
           <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger-chip" centered touch={p.touch} compact label="停止此任务"/>
         </If>

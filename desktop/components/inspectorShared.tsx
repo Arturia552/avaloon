@@ -1,8 +1,13 @@
 import {Animated,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,lifecycle,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
-import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,motion,spring,tabular,toneColor,tooltip,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
+import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,tooltip,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
-import {getPlanTasks,getTaskSpec,isRequirementActive,isTaskComplete,requirementStateLabel,type RepoInspectorItem,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow} from '../store/repoStore';
+import {CoordinatorAction} from './CoordinatorAction';
+import {
+  boardAuthorLabel,canResumeRequirement,canWakeSleepingTask,formatBoardMentionKey,getPlanTasks,getTaskSpec,
+  isRequirementActive,isTaskComplete,isTaskSleeping,requirementStateLabel,
+  type BoardPost,type RepoInspectorItem,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
+} from '../store/repoStore';
 
 export function normalizeRepoPath(path:string):string{
   const normalized=path.replace(/\\/g,'/');
@@ -94,7 +99,9 @@ export function diffTaskId(
 
 export function taskActivity(task:TaskRow|undefined):StatusDotProps['activity']{
   if(!task?.enabled)return 'static';
-  return task.state==='running' || task.state==='waiting'?task.state:'static';
+  if(task.state==='running')return 'running';
+  if(task.state==='waiting' || task.state==='sleeping')return 'waiting';
+  return 'static';
 }
 
 export function requirementActivity(state:string|undefined):StatusDotProps['activity']{
@@ -106,6 +113,7 @@ export function requirementActivity(state:string|undefined):StatusDotProps['acti
 export function taskTone(state:string):SemanticTone{
   if(isTaskComplete(state))return 'success';
   if(['failed','inspect','resume_failed'].includes(state))return 'danger';
+  if(isTaskSleeping(state))return 'lead';
   if(['running','waiting'].includes(state))return 'warning';
   return 'muted';
 }
@@ -117,6 +125,7 @@ const ripple=new Path2D('M0 6'+'c4 -3 8 -3 12 0 c4 3 8 3 12 0'.repeat(2)+'V8'+'c
 const check=new Path2D('M1.4 6.3 Q2 5.5 3 6.2 L6 9 Q9.6 4.6 14 1.9 Q15.2 1.3 14.7 2.7 Q10.8 6.6 7.1 11.6 Q6.2 12.8 5.1 11.7 L1.5 7.9 Q0.9 7.1 1.4 6.3Z');
 const fault=new Path2D('M4 3 L12 11 M12 3 L4 11');
 const paused=new Path2D('M5.5 3.5 V10.5 M10.5 3.5 V10.5');
+const sleepingMoon=new Path2D('M10.5 2.67 A5 5 0 1 0 12.33 9.5 A4 4 0 0 1 10.5 2.67 Z');
 
 function ExecutionTaskMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
   const id=computed(()=>p.task.requirement+'\0'+p.task.id);
@@ -194,9 +203,19 @@ function ExecutionTaskMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
   const reveal=settle.interpolate({inputRange:[0.35,1],outputRange:[0,1],extrapolate:'clamp'});
   return <Canvas accessible={false} style={{width:22,height:22,pointerEvents:'none',opacity:activity()!=='static' && !p.current?0.76:1}} draw={cx=>{
     cx.translate(11,11);
-    cx.strokeStyle=toneColor(tone());
+    const ink=statusToneColor(tone());
+    cx.strokeStyle=ink;
     cx.lineWidth=1.8;
     cx.lineCap='round';
+    cx.lineJoin='round';
+    if(isTaskSleeping(p.task.state)){
+      cx.translate(-8,-7);
+      cx.fillStyle=withAlpha(ink,colorScheme()==='dark'?0.22:0.14);
+      cx.fill(sleepingMoon);
+      cx.lineWidth=1.5;
+      cx.stroke(sleepingMoon);
+      return;
+    }
     if(tone()==='muted'){
       cx.translate(-8,-7);
       cx.stroke(paused);
@@ -282,6 +301,17 @@ function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
     <Canvas accessible={false} style={{width:width()*scale,height:(done()?22:14)*scale,pointerEvents:'none'}} draw={cx=>{
       cx.scale(scale,scale);
       const tone=taskTone(state());
+      if(isTaskSleeping(state())){
+        const ink=statusToneColor('lead');
+        cx.lineCap='round';
+        cx.lineJoin='round';
+        cx.lineWidth=1.5;
+        cx.fillStyle=withAlpha(ink,colorScheme()==='dark'?0.22:0.14);
+        cx.fill(sleepingMoon);
+        cx.strokeStyle=ink;
+        cx.stroke(sleepingMoon);
+        return;
+      }
       if(tone==='danger' || tone==='muted'){
         cx.lineCap='round';
         cx.lineWidth=2;
@@ -346,14 +376,27 @@ export function requirementTone(state:string|undefined):SemanticTone{
 
 export function stageToneClass(state:string):string{
   if(['failed','inspect','resume_failed'].includes(state))return 'text-destructive font-medium';
+  if(isTaskSleeping(state))return 'text-lead-ink font-medium';
   if(['running','waiting'].includes(state))return 'text-warning font-medium';
   return 'text-muted-foreground font-normal';
+}
+
+export function formatTaskSleepSummary(task:Pick<TaskRow,'state'|'view'>):string{
+  if(!isTaskSleeping(task.state))return '';
+  const sleep=task.view?.sleep;
+  if(!sleep)return '休眠等待协作消息';
+  const targets=sleep.waitFor.map(formatBoardMentionKey).filter(Boolean);
+  const prefix=targets.length?'等待 '+targets.join('、'):'';
+  const reason=sleep.reason.trim();
+  if(prefix && reason)return prefix+' · '+reason;
+  return reason || prefix || '休眠等待协作消息';
 }
 
 export function taskStage(task:TaskRow){
   const stage=task.stage?.trim();
   if(stage)return stage;
   if(task.state==='running')return '执行中';
+  if(isTaskSleeping(task.state))return '休眠等待中';
   if(task.state==='waiting')return '等待中';
   if(task.state==='stopped')return '已停止';
   if(isTaskComplete(task.state))return '已完成';
@@ -365,7 +408,11 @@ export function TaskStatusHint(p:{task:TaskRow;title:string;current?:boolean;det
   const size=p.execution?22:mobileTouchSize()??24;
   const muted=computed(()=>!!p.muted || !p.task.enabled);
   const stage=()=>taskStage(p.task);
-  const description=()=>p.task.error && p.task.error!==stage()?stage()+'\n'+p.task.error:stage();
+  const description=()=>{
+    const sleepText=formatTaskSleepSummary(p.task);
+    if(sleepText && sleepText!==stage())return stage()+'\n'+sleepText;
+    return p.task.error && p.task.error!==stage()?stage()+'\n'+p.task.error:stage();
+  };
   return <StatusHint label={p.title} description={description()} style={{flexShrink:p.detail?1:0,minWidth:0}}
     trigger={<View class="flex-row items-center justify-center gap-1" style={{
       minWidth:size,minHeight:size,opacity:muted()?0.55:1
@@ -401,6 +448,7 @@ export function stripShellWrapper(raw:string):string{
 export function diffSelectedTaskEmptyStatus(task:Pick<TaskRow,'state'|'stage'>):string{
   if(task.state==='artifact_ready')return '所选任务已完成，无文件改动';
   if(task.state==='running')return '所选任务执行中，暂无已保存的改动';
+  if(isTaskSleeping(task.state))return '所选任务休眠等待中，暂无代码改动';
   if(task.state==='waiting')return '所选任务等待中，暂无代码改动';
   if(task.state==='stopped')return '所选任务已停止，无文件改动';
   if(['failed','inspect','resume_failed'].includes(task.state))return '所选任务执行异常，无文件改动';
@@ -422,6 +470,7 @@ export function inspectorEmptyHint(options:{
           ? '任务正在主工作区运行。有改动后可逐文件审查，引用代码行或修改块。'
           : '任务正在隔离工作区运行。有改动后可逐文件审查，引用代码行或修改块。';
       }
+      if(isTaskSleeping(currentTask.state))return '任务正在休眠等待协作消息，唤醒继续执行后可查看代码改动。';
       if(currentTask.state==='waiting')return '有改动后可逐文件审查，引用代码行或修改块。';
       if(currentTask.state==='artifact_ready')return '可切换到其他任务或候选查看改动。';
       if(currentTask.state==='stopped')return '可切换到其他任务或重新执行。';
@@ -528,4 +577,136 @@ export function InspectorEmptyCard(p:{
       </View>
     </If>
   </View>;
+}
+
+export function InspectorAttentionBanner(p:{
+  repo:RepoStore;
+  compact?:boolean;
+  mobileGlass?:boolean;
+  inBoard?:boolean;
+  onReplyToPost?:(post:BoardPost)=>void;
+}){
+  const r=p.repo;
+  const attention=r.sessionAttention;
+  const req=r.selectedRequirement;
+  const tasks=computed(()=>(r.snapshot()?.tasks??[]).filter(t=>t.requirement===r.requirement()));
+  const canResume=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canResumeRequirement(req(),tasks()));
+  const singleSleepingForUser=computed(()=>
+    attention().sleepingForUser.length===1 && !r.readOnly() && canWakeSleepingTask(attention().sleepingForUser[0],req())
+      ? attention().sleepingForUser[0]
+      : undefined
+  );
+  const cardSurface=(tone:'danger'|'warning')=>{
+    if(p.mobileGlass){
+      return tone==='danger'
+        ? mobileGlassCardSurface({tone:'danger'})
+        : {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
+    }
+    if(!platform.desktop){
+      return tone==='danger'
+        ? mobileMinimalCardSurface({tone:'danger',radius:16})
+        : {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder,borderRadius:16};
+    }
+    return tone==='danger'
+      ? {borderWidth:1,borderColor:color.tintDangerBorder}
+      : {borderWidth:1,borderColor:color.tintWarningBorder};
+  };
+  const cardClass=(tone:'danger'|'warning')=>`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass
+    ? 'rounded-xl'
+    : !platform.desktop
+      ? ''
+      : tone==='danger'
+        ? 'rounded-[10px] bg-destructive/10'
+        : 'rounded-[10px] bg-warning/10');
+
+  return <If when={attention().hasAttention}>
+    <View testID="inspector-attention-banner" class="gap-2" style={{minWidth:0}}>
+      <If when={attention().watchdogPaused}>
+        <View testID="attention-watchdog-banner" class={cardClass('danger')} style={cardSurface('danger')}>
+          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+            <View style={{flexShrink:0}}><StatusDot tone="danger"/></View>
+            <Text class={`flex-1 ${typeClass.caption} font-semibold text-destructive`} style={{minWidth:0}}>
+              Watchdog 已暂停协作
+            </Text>
+          </View>
+          <Text class={`${typeClass.caption} text-foreground/90`} style={{userSelect:'text'}}>
+            {attention().watchdogMessage}
+          </Text>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <If when={!p.inBoard}>
+              <Action variant="secondary" size="sm" compact touch={p.compact} label="查看公告板"
+                onPress={()=>r.openBoardInspector(attention().watchdogPost?.id)}/>
+            </If>
+            <If when={canResume()}>
+              <CoordinatorAction repo={r} action="resume" variant="primary" size="sm" compact touch={p.compact} label="继续执行"/>
+            </If>
+          </View>
+        </View>
+      </If>
+
+      <If when={attention().latestUserMention}>
+        {latest=><View testID="attention-user-mention-banner" class={cardClass('warning')} style={cardSurface('warning')}>
+          <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+              <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>
+              <Text class={`flex-1 ${typeClass.caption} font-semibold text-warning`} style={{minWidth:0}}>
+                {attention().userMentions.length>1
+                  ? '公告板有 '+attention().userMentions.length+' 条 @你 待关注'
+                  : '公告板有 @你 待关注'}
+              </Text>
+            </View>
+            <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0}}>
+              {'#'+latest().id}
+            </Text>
+          </View>
+          <Text class={`${typeClass.caption} text-foreground/90`} style={{numberOfLines:2,textOverflow:'ellipsis',userSelect:'text'}}>
+            {boardAuthorLabel(latest(),tasks())+'：'+latest().body.replace(/\s+/g,' ').trim()}
+          </Text>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <If when={!p.inBoard} else={
+              <If when={!!p.onReplyToPost && !r.readOnly() && !r.sessionReadOnly()}>
+                <Action variant="tonal" size="sm" compact touch={p.compact} label="回复此消息"
+                  onPress={()=>p.onReplyToPost!(latest())}/>
+              </If>
+            }>
+              <Action variant="tonal" size="sm" compact touch={p.compact} label="前往公告板"
+                onPress={()=>r.openBoardInspector(latest().id)}/>
+            </If>
+          </View>
+        </View>}
+      </If>
+
+      <If when={!attention().watchdogPaused && !attention().userMentions.length && attention().sleepingForUser.length>0}>
+        <View testID="attention-sleeping-user-banner" class={cardClass('warning')} style={cardSurface('warning')}>
+          <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+            <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>
+            <Text class={`flex-1 ${typeClass.caption} font-semibold text-warning`} style={{minWidth:0}}>
+              {attention().sleepingForUser.length>1
+                ? attention().sleepingForUser.length+' 项任务休眠等待你回应'
+                : '任务休眠等待你回应'}
+            </Text>
+          </View>
+          <View class="gap-1">
+            <Each of={attention().sleepingForUser} key={t=>t.id}>
+              {task=><Text class={`${typeClass.caption} text-foreground/90`} style={{numberOfLines:2,textOverflow:'ellipsis',userSelect:'text'}}>
+                {getTaskSpec(task()).title+'：'+formatTaskSleepSummary(task())}
+              </Text>}
+            </Each>
+          </View>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <If when={!p.inBoard}>
+              <Action variant="tonal" size="sm" compact touch={p.compact} label="前往公告板"
+                onPress={()=>r.openBoardInspector()}/>
+            </If>
+            <If when={singleSleepingForUser()}>
+              {target=><Action variant="secondary" size="sm" compact touch={p.compact} label="唤醒"
+                busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),target().id)}
+                busyLabel="唤醒中"
+                onPress={()=>void r.wakeTask(target().id)}/>}
+            </If>
+          </View>
+        </View>
+      </If>
+    </View>
+  </If>;
 }

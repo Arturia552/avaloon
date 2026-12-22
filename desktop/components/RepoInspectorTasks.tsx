@@ -5,8 +5,8 @@ import {activityTitle,isAgentOperation,shouldShowWorkspaceBadge,taskWorkspace,ty
 import {ReportBody} from '../WorkbenchUI';
 import {CoordinatorAction,TaskActions} from './CoordinatorAction';
 import {
-  InspectorEmptyCard,TaskStatusHint,TaskWorkspaceBadge,fileKindMeta,isTaskDiffable,normalizeRepoPath,splitPathParts,
-  stageToneClass,stripShellWrapper,taskStage
+  InspectorAttentionBanner,InspectorEmptyCard,TaskStatusHint,TaskWorkspaceBadge,fileKindMeta,formatTaskSleepSummary,
+  isTaskDiffable,normalizeRepoPath,splitPathParts,stageToneClass,stripShellWrapper,taskStage
 } from './inspectorShared';
 import {
   Action,AppScroll,Collapsible,Glyph,IconButton,InlineAction,StatusDot,TextView,captionClass,chatType,codeFont,color,easeOutCurve,focusRingClass,
@@ -14,7 +14,7 @@ import {
   type TextViewStyles
 } from '../../shared/ui';
 import {
-  getTaskSpec,isTaskComplete,taskSummary,
+  canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,isTaskActive,isTaskComplete,isTaskSleeping,taskSummary,
   type RepoStore,type TaskAutoReview,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
 } from '../store/repoStore';
 
@@ -528,7 +528,11 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
   const spec=computed(()=>getTaskSpec(t()));
   const view=()=>t().view;
   const events=computed(()=>view()!==undefined ? [] as TimelineRow[] : taskEventsFor(r,t()));
-  const active=()=>['running','waiting'].includes(t().state);
+  const active=()=>isTaskActive(t().state);
+  const sleeping=()=>isTaskSleeping(t().state);
+  const sleepSummary=computed(()=>formatTaskSleepSummary(t()));
+  const unreadMentions=()=>view()?.unreadMentions??0;
+  const canWake=computed(()=>!p.muted && !r.readOnly() && !r.sessionReadOnly() && canWakeSleepingTask(t(),r.selectedRequirement()));
   const failed=()=>['failed','inspect','resume_failed'].includes(t().state);
   const isLive=()=>t().state==='running';
   const duration=computed(()=>{
@@ -555,7 +559,7 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
     <TaskStatusHint task={t()} title={spec().title} muted={p.muted}/>
     <View role="button" focusable testID={'inspector-task-'+t().id}
       accessibilityLabel={'查看任务 '+spec().title}
-      accessibilityHint={taskStage(t())}
+      accessibilityHint={sleepSummary() || taskStage(t())}
       onPress={openDetail} onLongPress={targetTask}
       class={'flex-1 flex-row items-center px-3 py-1 rounded-[10px] bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
       activeStyle={pressScale()}
@@ -572,6 +576,13 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
             style={{minWidth:0,flexShrink:1,maxWidth:'100%'}}>
             {taskStage(t())}
           </Text>
+          <If when={unreadMentions()>0}>
+            <View testID={'inspector-task-unread-'+t().id} class="px-2 rounded bg-action-soft" style={{flexShrink:0}}>
+              <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={tabular}>
+                {'@提及 '+unreadMentions()}
+              </Text>
+            </View>
+          </If>
           <If when={duration()>0 || isLive()}>
             <Text class={captionClass} style={tabular}>{formatDuration(duration(),isLive())}</Text>
           </If>
@@ -579,8 +590,22 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
             <Text class={captionClass} style={tabular}>{fileCount()+' 个文件'}</Text>
           </If>
         </View>
+        <If when={sleeping() && !!sleepSummary()}>
+          <Text testID={'inspector-task-sleep-'+t().id} class={`${typeClass.micro} text-muted-foreground pt-0.5`}
+            style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+            {sleepSummary()}
+          </Text>
+        </If>
       </View>
     </View>
+    <If when={canWake()}>
+      <View testID={'inspector-wake-task-'+t().id} style={{flexShrink:0}}>
+        <Action variant="tonal" size="sm" compact touch={p.compact} label="唤醒"
+          busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),t().id)}
+          busyLabel="唤醒中"
+          onPress={()=>void r.wakeTask(t().id)}/>
+      </View>
+    </If>
   </View>;
 }
 
@@ -636,7 +661,12 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   const spec=computed(()=>getTaskSpec(t()));
   const view=()=>t().view;
   const events=computed(()=>view()!==undefined ? [] as TimelineRow[] : taskEventsFor(r,t()));
-  const active=()=>['running','waiting'].includes(t().state);
+  const active=()=>isTaskActive(t().state);
+  const sleeping=()=>isTaskSleeping(t().state);
+  const sleepInfo=computed(()=>sleeping()?(view()?.sleep??null):null);
+  const waitingOnUser=computed(()=>(sleepInfo()?.waitFor??[]).some(key=>key.toLowerCase()==='user'));
+  const unreadMentions=()=>view()?.unreadMentions??0;
+  const canWake=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canWakeSleepingTask(t(),r.selectedRequirement()));
   const isLive=()=>t().state==='running';
   const duration=computed(()=>{
     const v=view();
@@ -857,6 +887,84 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           </View>
         </If>
 
+        <If when={sleeping()}>
+          <View testID="task-sleep-card"
+            class={`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass
+              ? 'rounded-xl'
+              : waitingOnUser()
+                ? 'rounded-[10px] bg-warning/10'
+                : 'rounded-[10px] bg-action-soft/45')}
+            style={p.mobileGlass
+              ? (waitingOnUser()
+                ? {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder}
+                : mobileGlassCardSurface({tone:'default'}))
+              : (waitingOnUser()
+                ? {borderWidth:1,borderColor:color.tintWarningBorder}
+                : {borderWidth:1,borderColor:color.tintAccentBorder})}>
+            <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+              <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+                <View style={{flexShrink:0}}>
+                  <StatusDot tone={waitingOnUser()?'warning':'lead'} activity="waiting"/>
+                </View>
+                <Text class={`flex-1 ${typeClass.caption} font-semibold `+(waitingOnUser()?'text-warning':'text-lead-ink')} style={{minWidth:0}}>
+                  {waitingOnUser()?'休眠中 · 等待你回应':'休眠等待中'}
+                </Text>
+              </View>
+              <If when={unreadMentions()>0}>
+                <View class="px-2 rounded bg-action-soft" style={{flexShrink:0}}>
+                  <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={tabular}>
+                    {'未读 @提及 '+unreadMentions()}
+                  </Text>
+                </View>
+              </If>
+            </View>
+            <Text testID="task-sleep-reason" class={`${typeClass.caption} text-foreground/90`} style={{userSelect:'text'}}>
+              {sleepInfo()?.reason?.trim() || '任务已释放执行槽位，等待公告板协作消息或人工唤醒。'}
+            </Text>
+            <If when={(sleepInfo()?.waitFor.length??0)>0 || (sleepInfo()?.sincePostId??0)>0}>
+              <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
+                <Each of={sleepInfo()?.waitFor??[]} key={(item,idx)=>item+':'+idx}>{target=>
+                  <View class={'px-2 rounded-full '+(target().toLowerCase()==='user'?'bg-warning/15':'bg-muted/80')}>
+                    <Text class={`${typeClass.micro} font-medium `+(target().toLowerCase()==='user'?'text-warning':'text-foreground')} style={codeFont}>
+                      {formatBoardMentionKey(target())}
+                    </Text>
+                  </View>
+                }</Each>
+                <If when={(sleepInfo()?.sincePostId??0)>0}>
+                  <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
+                    {'· 水位线 #'+sleepInfo()!.sincePostId}
+                  </Text>
+                </If>
+              </View>
+            </If>
+            <View class="flex-row flex-wrap items-center gap-2 pt-1">
+              <If when={canWake()}>
+                <Action variant="primary" size="sm" compact touch={compact()} label="唤醒任务"
+                  busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),t().id)}
+                  busyLabel="正在唤醒"
+                  onPress={()=>void r.wakeTask(t().id)}/>
+              </If>
+              <Action variant="secondary" size="sm" compact touch={compact()} label="查看公告板"
+                onPress={()=>r.openBoardInspector(sleepInfo()?.sincePostId)}/>
+            </View>
+          </View>
+        </If>
+
+        <If when={!sleeping() && unreadMentions()>0}>
+          <View testID="task-unread-mentions-hint"
+            class={`${layoutSpace.rowPad} flex-row items-center justify-between gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+            style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+              <StatusDot tone="lead"/>
+              <Text class={`flex-1 ${typeClass.caption} text-foreground`} style={tabular}>
+                {'公告板有 '+unreadMentions()+' 条未读 @提及'}
+              </Text>
+            </View>
+            <Action variant="subtle" size="sm" compact touch={compact()} label="查看公告板"
+              onPress={()=>r.openBoardInspector()}/>
+          </View>
+        </If>
+
         <If when={failure()}>{e=><View class={`${layoutSpace.rowPad} gap-1 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-destructive/10')}
           style={p.mobileGlass?mobileGlassCardSurface({tone:'danger'}):{borderWidth:1,borderColor:color.tintDangerBorder}}>
           <View class="flex-row items-center gap-2">
@@ -1066,10 +1174,12 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   });
 
   const readyCount=computed(()=>activeTasks().filter(t=>isTaskComplete(t.state)).length);
+  const sleepingCount=computed(()=>activeTasks().filter(t=>isTaskSleeping(t.state)).length);
 
   return <If when={selectedTask()} else={
     <AppScroll class="flex-1">
       <View class={`${layoutSpace.cardPad} ${layoutSpace.cardGap}`} style={mobileGlassScrollStyle(p)}>
+        <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass}/>
         <If when={r.sessionReadOnly() && tasks().length>0}>
           <View testID="inspector-tasks-readonly-hint"
             class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
@@ -1084,7 +1194,9 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
           <View class="gap-1">
             <View class="flex-row items-center justify-between gap-2 px-3 pb-1">
               <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>执行任务</Text>
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{readyCount()+'/'+activeTasks().length}</Text>
+              <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
+                {sleepingCount()>0?`${readyCount()}/${activeTasks().length} · ${sleepingCount()} 休眠`:`${readyCount()}/${activeTasks().length}`}
+              </Text>
             </View>
             <Each of={activeTasks()} key={t=>t.id}>
               {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mixedWorkspace={mixedWorkspace}/>}

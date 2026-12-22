@@ -2,7 +2,7 @@ export type TaskWorkspace = 'readonly' | 'direct' | 'worktree';
 
 export type TaskSpec = {
   key:string; title:string; delivery:string; dependsOn:string[]; paths:string[];
-  reuseAttempt?:string; reusePaths:string[]; handoff:string; skills?:string[];
+  reuseAttempt?:string; reusePaths:string[]; skills?:string[];
   workspace?:TaskWorkspace;
 };
 

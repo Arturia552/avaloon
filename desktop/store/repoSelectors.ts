@@ -1,8 +1,8 @@
 import {errorCode,formatAccessError} from '../../shared/request';
 import {isTaskWorkspace,taskWorkspace,type TaskSpec} from '../../shared/tasks';
 import type {
-  DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,RepoMessageAttachment,
-  RepoSnapshot,Requirement,TaskRow
+  BoardAuthorKind,BoardPost,BoardPostKind,DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,
+  RepoMessageAttachment,RepoSnapshot,Requirement,StoreNoticeTone,TaskRow
 } from './repoTypes';
 
 export const reqStateLabels:Record<string,string>={
@@ -39,12 +39,11 @@ export function getTaskSpec(task:TaskRow):TaskSpec{
       paths:Array.isArray(parsed.paths)?parsed.paths:[],
       reusePaths:Array.isArray(parsed.reusePaths)?parsed.reusePaths:[],
       ...(parsed.reuseAttempt!==undefined?{reuseAttempt:parsed.reuseAttempt}:{}),
-      handoff:parsed.handoff??'',
       ...(Array.isArray(parsed.skills)?{skills:parsed.skills}:{}),
       workspace:taskWorkspace(parsed.workspace)
     };
   }catch{
-    return {key:task.plan_key,title:'未命名任务',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:'',workspace:'worktree'};
+    return {key:task.plan_key,title:'未命名任务',delivery:'',dependsOn:[],paths:[],reusePaths:[],workspace:'worktree'};
   }
 }
 
@@ -104,6 +103,24 @@ export function requirementStateLabel(req:Pick<Requirement,'state'>|null|undefin
 
 export function isTaskComplete(state:string){
   return state==='artifact_ready';
+}
+
+export function isTaskSleeping(state:string|undefined):boolean{
+  return state==='sleeping';
+}
+
+export function isTaskActive(state:string|undefined):boolean{
+  return state==='running' || state==='waiting' || state==='sleeping';
+}
+
+export function canWakeSleepingTask(
+  task:Pick<TaskRow,'enabled'|'state'>|null|undefined,
+  req:Pick<Requirement,'state'|'executionState'|'readOnly'|'handoffToPc'>|null|undefined
+):boolean{
+  if(!task || !task.enabled || task.state!=='sleeping')return false;
+  if(!req || req.readOnly || isRequirementHandedOff(req))return false;
+  const exec=req.executionState??req.state;
+  return exec!=='merged' && exec!=='applied';
 }
 
 function allEnabledTasksComplete(req:Requirement,tasks:TaskRow[]){
@@ -390,12 +407,251 @@ export function shouldAutoOpenInspector(snap:RepoSnapshot|null|undefined,rid:str
   if(!req)return false;
   if(req.candidate || hasCandidateConflict(req))return true;
   if(snap.tasks.some(t=>t.requirement===rid))return true;
+  if((snap.boardPosts??[]).some(p=>p.requirement===rid))return true;
   const exec=req.executionState??req.state;
   return inspectorAutoOpenStates.has(req.state) || inspectorAutoOpenStates.has(exec);
 }
 
+export type BoardFilterKind='all'|'contract'|'alert'|'handoff';
+
+export const BOARD_POST_KIND_LABELS:Record<BoardPostKind,string>={
+  contract:'契约',
+  decision:'决策',
+  question:'提问',
+  answer:'回复',
+  request:'请求',
+  handoff:'交接',
+  blocker:'阻塞',
+  status:'进展',
+  notice:'通知'
+};
+
+export function boardPostKindLabel(kind:BoardPostKind):string{
+  return BOARD_POST_KIND_LABELS[kind]??kind;
+}
+
+export function boardPostKindTone(kind:BoardPostKind,authorKind?:BoardAuthorKind):StoreNoticeTone{
+  switch(kind){
+    case 'blocker':return 'danger';
+    case 'contract':
+    case 'decision':return 'primary';
+    case 'handoff':return 'success';
+    case 'question':
+    case 'request':return 'warning';
+    case 'notice':return authorKind==='system'?'warning':'lead';
+    case 'answer':return 'lead';
+    default:return 'muted';
+  }
+}
+
+export function formatBoardMentionKey(key:string):string{
+  const trimmed=key.trim().replace(/^@+/,'');
+  const lower=trimmed.toLowerCase();
+  if(lower==='coordinator' || lower==='lead')return '@lead';
+  if(lower==='user')return '@user';
+  if(lower==='all')return '@all';
+  return trimmed?'@'+trimmed:'';
+}
+
+export function boardAuthorLabel(
+  post:Pick<BoardPost,'authorKind'|'authorKey'|'authorTaskId'>,
+  tasks?:readonly TaskRow[]
+):string{
+  if(post.authorKind==='user')return '你';
+  if(post.authorKind==='coordinator')return '协调员';
+  if(post.authorKind==='system')return '系统';
+  const matched=tasks?.find(t=>
+    (post.authorTaskId && t.id===post.authorTaskId)
+    || t.plan_key===post.authorKey
+  );
+  return matched?getTaskSpec(matched).title:(post.authorKey || '子任务');
+}
+
+export function supersededBoardPostMap(posts:readonly BoardPost[]):Map<number,number>{
+  const map=new Map<number,number>();
+  for(const post of posts){
+    if(post.supersedes!=null)map.set(post.supersedes,post.id);
+  }
+  return map;
+}
+
+export function pinnedActiveBoardPosts(posts:readonly BoardPost[]):BoardPost[]{
+  const superseded=supersededBoardPostMap(posts);
+  const rank=(kind:BoardPostKind)=>kind==='contract'?0:kind==='decision'?1:2;
+  return posts
+    .filter(post=>post.pinned && !superseded.has(post.id))
+    .sort((a,b)=>rank(a.kind)-rank(b.kind) || a.id-b.id);
+}
+
+export function matchesBoardFilter(post:BoardPost,filter:BoardFilterKind):boolean{
+  switch(filter){
+    case 'all':return true;
+    case 'contract':return post.kind==='contract' || post.kind==='decision';
+    case 'alert':return post.kind==='blocker'
+      || post.authorKind==='system'
+      || (post.kind==='notice' && post.mentions.some(m=>m.toLowerCase()==='user'));
+    case 'handoff':return post.kind==='handoff';
+  }
+}
+
+export function filterBoardPosts(posts:readonly BoardPost[],filter:BoardFilterKind):BoardPost[]{
+  if(filter==='all')return posts.slice();
+  return posts.filter(post=>matchesBoardFilter(post,filter));
+}
+
+function normalizeClientMentionKey(raw:string):string{
+  const key=raw.trim().replace(/^@+/,'');
+  if(!key || /[\s@]/.test(key))return '';
+  const lower=key.toLowerCase();
+  if(lower==='user')return '';
+  if(lower==='coordinator' || lower==='lead')return 'lead';
+  if(lower==='all')return 'all';
+  return key;
+}
+
+export function extractBoardMentions(
+  body:string,
+  allowedKeys:readonly string[],
+  explicit:readonly string[]=[]
+):string[]{
+  const canonicalAllowed=new Map<string,string>();
+  canonicalAllowed.set('lead','lead');
+  canonicalAllowed.set('coordinator','lead');
+  canonicalAllowed.set('all','all');
+  for(const raw of allowedKeys){
+    const key=normalizeClientMentionKey(raw);
+    if(key)canonicalAllowed.set(key.toLowerCase(),key);
+  }
+  const out:string[]=[];
+  const seen=new Set<string>();
+  const add=(raw:string)=>{
+    const key=normalizeClientMentionKey(raw);
+    if(!key)return;
+    const dedupe=key.toLowerCase();
+    if(seen.has(dedupe))return;
+    seen.add(dedupe);
+    out.push(key);
+  };
+  for(const item of explicit)add(item);
+  const pattern=/(?:^|[\s([{\u3000-\u303F\uFF00-\uFFEF,;:!?])@([A-Za-z0-9._-]+)/g;
+  for(const match of body.matchAll(pattern)){
+    const matched=canonicalAllowed.get(match[1].toLowerCase());
+    if(matched)add(matched);
+  }
+  return out;
+}
+
+const WATCHDOG_PAUSE_PATTERN=/Watchdog(?:\s+L3)?\s*(?:已暂停|暂停通知)/i;
+const TERMINAL_ATTENTION_STATES=new Set(['merged','applied','completed','stopped','deleting']);
+
+export function isWatchdogPausePost(post:Pick<BoardPost,'authorKind'|'body'>):boolean{
+  return post.authorKind==='system' && WATCHDOG_PAUSE_PATTERN.test(post.body);
+}
+
+export function isWatchdogPausedRequirement(
+  req:Pick<Requirement,'state'|'error'|'readOnly'|'handoffToPc'>|null|undefined,
+  boardPosts?:readonly BoardPost[]
+):boolean{
+  if(!req || req.readOnly || isRequirementHandedOff(req))return false;
+  if(req.state!=='paused')return false;
+  if(req.error && WATCHDOG_PAUSE_PATTERN.test(req.error))return true;
+  if(!boardPosts?.length)return false;
+  const latestSystem=boardPosts.findLast(post=>post.authorKind==='system');
+  return !!latestSystem && WATCHDOG_PAUSE_PATTERN.test(latestSystem.body);
+}
+
+export type SessionBoardAttention={
+  watchdogPaused:boolean;
+  watchdogMessage:string;
+  watchdogPost:BoardPost|null;
+  userMentions:BoardPost[];
+  latestUserMention:BoardPost|null;
+  sleepingForUser:TaskRow[];
+  hasAttention:boolean;
+  tone:'danger'|'warning'|null;
+  badge:string;
+  summary:string;
+};
+
+function singleLineExcerpt(text:string,maxChars=96):string{
+  const clean=text.replace(/\s+/g,' ').trim();
+  const chars=Array.from(clean);
+  return chars.length>maxChars?chars.slice(0,maxChars-1).join('').trimEnd()+'…':clean;
+}
+
+export function getSessionBoardAttention(
+  req:Pick<Requirement,'id'|'state'|'error'|'readOnly'|'handoffToPc'>|null|undefined,
+  tasks:readonly TaskRow[]=[],
+  boardPosts:readonly BoardPost[]=[]
+):SessionBoardAttention{
+  const empty:SessionBoardAttention={
+    watchdogPaused:false,
+    watchdogMessage:'',
+    watchdogPost:null,
+    userMentions:[],
+    latestUserMention:null,
+    sleepingForUser:[],
+    hasAttention:false,
+    tone:null,
+    badge:'',
+    summary:''
+  };
+  if(!req || req.readOnly || isRequirementHandedOff(req) || TERMINAL_ATTENTION_STATES.has(req.state)){
+    return empty;
+  }
+  const reqPosts=boardPosts.filter(post=>post.requirement===req.id);
+  const watchdogPaused=isWatchdogPausedRequirement(req,reqPosts);
+  const watchdogPost=watchdogPaused
+    ? (reqPosts.findLast(isWatchdogPausePost)??null)
+    : null;
+  const watchdogMessage=watchdogPaused
+    ? (req.error?.trim() || watchdogPost?.body.replace(/^\[Watchdog[^\]]*\]\s*/i,'').trim() || '团队协作已由 Watchdog 暂停，请人工介入处理。')
+    : '';
+  const superseded=supersededBoardPostMap(reqPosts);
+  let lastUserPostId=0;
+  for(const post of reqPosts){
+    if(post.authorKind==='user' && post.id>lastUserPostId)lastUserPostId=post.id;
+  }
+  const userMentions=reqPosts.filter(post=>
+    post.authorKind!=='user'
+    && post.id>lastUserPostId
+    && !superseded.has(post.id)
+    && !isWatchdogPausePost(post)
+    && post.mentions.some(m=>m.toLowerCase()==='user')
+  );
+  const latestUserMention=userMentions.at(-1)??null;
+  const sleepingForUser=tasks.filter(task=>
+    task.requirement===req.id
+    && !!task.enabled
+    && task.state==='sleeping'
+    && (task.view?.sleep?.waitFor??[]).some(key=>key.toLowerCase()==='user')
+  );
+  const hasAttention=watchdogPaused || userMentions.length>0 || sleepingForUser.length>0;
+  if(!hasAttention)return empty;
+  const tone:'danger'|'warning'=watchdogPaused?'danger':'warning';
+  const badge=watchdogPaused?'Watchdog 暂停':userMentions.length>0?'公告板 @你':'等待你回应';
+  const summary=watchdogPaused
+    ? singleLineExcerpt(watchdogMessage)
+    : latestUserMention
+      ? singleLineExcerpt(latestUserMention.body)
+      : singleLineExcerpt(sleepingForUser[0].view?.sleep?.reason || getTaskSpec(sleepingForUser[0]).title);
+  return {
+    watchdogPaused,
+    watchdogMessage,
+    watchdogPost,
+    userMentions,
+    latestUserMention,
+    sleepingForUser,
+    hasAttention,
+    tone,
+    badge,
+    summary
+  };
+}
+
 export const CONTROL_ACTIONS=[
-  'stop','pause','stop-task','stop-analysis','stop-review','set-skip-verification','set-reviewer-enabled','set-reviewer-config'
+  'stop','pause','stop-task','stop-analysis','stop-review','set-skip-verification','set-reviewer-enabled','set-reviewer-config',
+  'board-post','wake-task','board-pin'
 ] as const;
 
 export const isControlAction=(action:string)=>(CONTROL_ACTIONS as readonly string[]).includes(action);

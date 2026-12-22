@@ -25,6 +25,7 @@ export type Space={
 };
 
 export type TaskContextUsage={used:number;size:number};
+export type TaskSleepView={reason:string;waitFor:string[];sincePostId:number};
 export type TaskAutoReview={status?:string;escalated?:boolean;trigger?:string;reason?:string};
 export type TaskChangedFile={path:string;repoPath:string;kind:string};
 export type CommandOutcome='success'|'no_match'|'cancelled'|'declined'|'failed';
@@ -37,6 +38,34 @@ export type TaskView={
   activity?:TaskActivity[];
   changedFiles:TaskChangedFile[];commands:TaskCommand[];failedCommandCount:number;liveChangeSeq:number;
   contextUsage?:TaskContextUsage;
+  sleep?:TaskSleepView|null;
+  unreadMentions?:number;
+};
+export type BoardAuthorKind='coordinator'|'worker'|'user'|'system';
+export type BoardPostKind='contract'|'decision'|'question'|'answer'|'request'|'handoff'|'blocker'|'status'|'notice';
+export type BoardPost={
+  id:number;
+  requirement:string;
+  rev:number;
+  authorKind:BoardAuthorKind;
+  authorTaskId?:string|null;
+  authorKey:string;
+  authorAttempt?:string|null;
+  kind:BoardPostKind;
+  body:string;
+  mentions:string[];
+  replyTo?:number|null;
+  supersedes?:number|null;
+  pinned:boolean;
+  createdAt:number;
+};
+export type BoardPostDraftInput={
+  kind:BoardPostKind;
+  body:string;
+  mentions?:string[];
+  replyTo?:number|null;
+  supersedes?:number|null;
+  pinned?:boolean;
 };
 export type AnalysisStep={kind:string;label:string;command?:string;running:boolean;error?:string};
 export type AnalysisDetail=AnalysisStep & {key:string;index:number;summary:string};
@@ -82,6 +111,7 @@ export type RepoMessage={id?:number;clientId?:string;requirement:string;role:str
 export type RepoSnapshot={
   seq:number;stateHash?:string;cached?:boolean;repo:RepoInfo;project:{root:string};spaces:Space[];
   requirements:Requirement[];tasks:TaskRow[];messages:RepoMessage[];
+  boardPosts?:BoardPost[];boardPostsTruncated?:boolean;
   timeline:{id:number;requirement:string;task:string|null;attempt:string|null;at:number;event:{
     kind:string;text?:string;op?:string;command?:string;exit?:number|null;duration?:number|null;error?:string;
     outcome?:CommandOutcome;rawStatus?:string;rawExitCode?:number;output?:number|string;
@@ -97,6 +127,7 @@ export type RepoSnapshotDelta={
   repo?:RepoInfo;project?:{root:string};spaces?:Space[];
   requirements?:Requirement[];tasks?:TaskRow[];
   messages?:RepoMessage[];timeline?:RepoSnapshot['timeline'];
+  boardPosts?:BoardPost[];boardPostsTruncated?:boolean;
   requirement?:string;
 };
 export type RepoSnapshotResponse=RepoSnapshot|RepoSnapshotUnchanged|RepoSnapshotDelta;
@@ -107,7 +138,8 @@ export type SessionSearchHit={root:string;id:string;state:string;title:string;su
 export type SourceTarget='candidate'|'workspace';
 export type SourceReadResponse={content:string;target:SourceTarget;writable:boolean};
 export type SourceWriteResponse={ok:boolean;target:SourceTarget;candidate:string|null};
-export type RepoInspectorItem={kind:'tasks'|'diff'|'source';task?:string;file?:string};
+export type RepoInspectorTab='tasks'|'board'|'diff'|'source';
+export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;file?:string;postId?:number};
 export type DiffFileStat={path:string;added:number;removed:number;binary?:boolean};
 export type DiffOptions={file?:string;indexOnly?:boolean};
 export type DiffResponse={

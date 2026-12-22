@@ -5,8 +5,9 @@ import {
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,
   mobileGlassEdgeMask,mobileGlassIslandSurface,mobileGlassTopFadeTail,mobileGlassTopOffset,mobileTouchSize,space,spring,typeClass
 } from '../../shared/ui';
-import type {RepoStore} from '../store/repoStore';
+import type {RepoInspectorTab,RepoStore} from '../store/repoStore';
 import {isTaskDiffable} from './inspectorShared';
+import {RepoInspectorBoard} from './RepoInspectorBoard';
 import {RepoInspectorDiff} from './RepoInspectorDiff';
 import {RepoInspectorTasks,selectedInspectorTask} from './RepoInspectorTasks';
 import {SourceReader} from './SourceReader';
@@ -20,17 +21,19 @@ function rememberInspectorHeaderHeight(key:string,height:number){
   cachedInspectorHeaderHeights.set(key,height);
 }
 
-export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean;defaultTab:()=>'tasks'|'diff'|'source';canRetro?:()=>boolean;onOpenRetro?:()=>void}){
+export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean;defaultTab:()=>RepoInspectorTab;canRetro?:()=>boolean;onOpenRetro?:()=>void}){
   const r=p.repo;
   const showHistoryTabs=()=>r.canInspectTasks();
   const showSourceTab=()=>!r.mobile;
-  const tab=():'tasks'|'diff'|'source'|null=>{
+  const tab=():RepoInspectorTab|null=>{
     if(!showHistoryTabs())return showSourceTab()?'source':null;
     const cur=r.activeInspector()?.kind ?? p.defaultTab();
     if(cur==='source')return showSourceTab()?'source':'tasks';
     if(cur==='diff')return 'diff';
+    if(cur==='board')return 'board';
     return 'tasks';
   };
+  const boardAttentionDot=computed(()=>r.sessionAttention().tone??undefined);
   const hasRunning=computed(()=>(r.snapshot()?.tasks??[]).some(t=>t.requirement===r.requirement() && !!t.enabled && t.state==='running'));
   const detailTask=computed(()=>selectedInspectorTask(r));
   const inMobileTaskDetail=()=>!p.docked && tab()==='tasks' && !!detailTask();
@@ -41,6 +44,7 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
     const prev=prevItem();
     if(!prev)return '关闭检查器';
     if(prev.kind==='tasks')return prev.task?'返回任务详情':'返回任务列表';
+    if(prev.kind==='board')return '返回公告板';
     return '返回上一步';
   };
   const showMobileTasksRetro=()=>r.mobile && tab()==='tasks' && !!p.canRetro?.() && !!p.onOpenRetro;
@@ -71,7 +75,7 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
       return;
     }
     if(!current || !prev || current===prev || reduceMotion())return;
-    const rank=(k:'tasks'|'diff'|'source')=>k==='tasks'?0:k==='diff'?1:2;
+    const rank=(k:RepoInspectorTab)=>k==='tasks'?0:k==='board'?1:k==='diff'?2:3;
     const initialShift=rank(current)>rank(prev)?10:-10;
     let active=true;
     let anim:CompositeAnimation|null=null;
@@ -129,6 +133,11 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
     return <AppTabs variant="segmented" compact={!opt.glass} glass={opt.glass} align={opt.align} orientation="horizontal" accessibilityLabel="仓库检查器">
       <If when={showHistoryTabs()}>
         <AppTab label="任务记录" accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{hapticSelection();r.openInspector({kind:'tasks'});}}/>
+      </If>
+      <If when={showHistoryTabs()}>
+        <AppTab label="公告板" accessibilityLabel="公告板" selected={tab()==='board'}
+          dot={boardAttentionDot()} dotActivity={boardAttentionDot()==='warning'?'waiting':'static'}
+          onPress={()=>{hapticSelection();r.openInspector({kind:'board'});}}/>
       </If>
       <If when={showHistoryTabs()}>
         <AppTab label="代码改动" accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{
@@ -283,11 +292,15 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
         <RepoInspectorTasks repo={r} docked={p.docked} now={now}
           mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}/>
       </If>
+      <If when={tab()==='board'}>
+        <RepoInspectorBoard repo={r} docked={p.docked}
+          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}/>
+      </If>
       <If when={tab()==='source' && !!r.activeRepo()}>
         <SourceReader repo={r} root={r.activeRepo()} compact={!p.docked}/>
       </If>
     </View>
-    <If when={mobileGlass() && !keyboardOpen()}>
+    <If when={mobileGlass() && !keyboardOpen() && tab()!=='board'}>
       <View testID="mobile-inspector-bottom-mask" accessible={false}
         style={{
           position:'absolute',

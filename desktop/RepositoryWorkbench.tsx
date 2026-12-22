@@ -15,7 +15,7 @@ import {RepoTerminal} from './components/RepoTerminal';
 import {formatAgentModelShort,SessionAgentFields} from './components/SessionAgentFields';
 import {ToolbarTitle} from './components/ToolbarTitle';
 import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
-import {isRequirementActive,repoBasename,type RepoStore} from './store/repoStore';
+import {isRequirementActive,repoBasename,type RepoInspectorTab,type RepoStore} from './store/repoStore';
 
 export const TERMINAL_HEIGHT_STORAGE_KEY='terminal-height';
 export const TERMINAL_HEIGHT_MIN=160;
@@ -68,8 +68,8 @@ export function bindWorkbenchNavigationReset(
 
 export function createLastInspectorTab(repo:Pick<RepoStore,'activeRepo'|'requirement'|'activeInspector'>){
   let lastKey='';
-  let lastTab:'tasks'|'diff'|'source'='tasks';
-  return linkedSignal<'tasks'|'diff'|'source'>(()=>{
+  let lastTab:RepoInspectorTab='tasks';
+  return linkedSignal<RepoInspectorTab>(()=>{
     const key=repo.activeRepo()+'\0'+repo.requirement();
     if(key!==lastKey){
       lastKey=key;
@@ -383,6 +383,18 @@ export function RepositoryWorkbench(p:{
     return false;
   });
   const handoffWarning=()=>showHandoff() && !!mobileActions?.isHandedOff();
+  const inspectorAttentionDot=computed(()=>{
+    const att=r.sessionAttention();
+    if(!att.hasAttention || !att.tone)return undefined;
+    if(visibleInspector()?.kind==='board')return undefined;
+    return att.tone;
+  });
+  const mobileMoreDot=computed(()=>{
+    const att=inspectorAttentionDot();
+    if(att==='danger')return 'danger';
+    if(handoffWarning())return 'warning';
+    return att;
+  });
   const showCompactDesktopSource=()=>!r.mobile && !!repo();
   const showCompactDesktopRetro=()=>canRetro() && !!p.onOpenRetro;
   const hasCompactDesktopMenuItems=()=>showCompactDesktopSource() || canTerminal() || showCompactDesktopRetro();
@@ -440,11 +452,15 @@ export function RepositoryWorkbench(p:{
       placement="bottom" align="end" offset={space.xs} margin={margin} surface="glass" width={width()} padding={0}
       popupStyle={{borderRadius:mobileIslandSize()/2,transformOrigin:'100% 0%'}}
       trigger={<Action variant="ghost" centered touch icon="more" label="更多" expanded={showMore() && moreOpen()}
-        dot={handoffWarning()?'warning':undefined} dotTestID="mobile-header-more-dot"/>}>
+        dot={mobileMoreDot()} dotTestID="mobile-header-more-dot"/>}>
       <AppScroll style={{minHeight:0,maxHeight:maxHeight(),flexShrink:1}}>
         <View testID="mobile-more-menu" class="p-2">
           <If when={showInspector()}>
-            <MobileMenuItem icon="panelRight" label="检查器" hint={r.activeInspector()?'收起检查器':'打开检查器'} onPress={r.toggleTasksInspector}/>
+            <MobileMenuItem icon="panelRight" label="检查器"
+              detail={r.sessionAttention().hasAttention?r.sessionAttention().badge:undefined}
+              warning={!!inspectorAttentionDot()}
+              hint={r.activeInspector()?'收起检查器':'打开检查器（任务、公告板与改动）'}
+              onPress={r.toggleTasksInspector}/>
           </If>
           <If when={showAgentSettings()}>
             <MobileMenuItem icon="settings" label="模型与代理"
@@ -763,7 +779,8 @@ export function RepositoryWorkbench(p:{
                   </If>
                   <If when={!!rid() && r.canInspectTasks()}>
                     <IconButton size="md" icon="panelRight" label="检查器"
-                      hint={visibleInspector()?'收起检查器':'查看任务和改动'}
+                      dot={inspectorAttentionDot()}
+                      hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板和改动'}
                       selected={!!visibleInspector()} onPress={r.toggleTasksInspector}/>
                   </If>
                 </>}>
@@ -793,7 +810,8 @@ export function RepositoryWorkbench(p:{
                     </If>
                     <If when={!!rid() && r.canInspectTasks()}>
                       <IconButton size="md" touch icon="panelRight" label="检查器"
-                        hint={visibleInspector()?'收起检查器':'查看任务和改动'}
+                        dot={inspectorAttentionDot()}
+                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板和改动'}
                         selected={!!visibleInspector()} onPress={r.toggleTasksInspector}/>
                     </If>
                   </>

@@ -1,7 +1,7 @@
 import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,signal,Storage,untracked,View,type JSX} from 'nsh';
 import type {createApkUpdate} from './apkUpdate';
 import {WorkbenchApp,type WorkbenchNavigation} from '../desktop/WorkbenchApp';
-import {createRepoStore,isRequirementActive,type RepoSnapshot,type Requirement,type TaskRow} from '../desktop/store/repoStore';
+import {createRepoStore,isRequirementActive,isTaskActive,type RepoSnapshot,type Requirement,type TaskRow} from '../desktop/store/repoStore';
 import {confirmAlert,hapticNotify,hapticSelection,pushToast} from '../shared/ui';
 import {codedError,formatAccessError,isAbortError,type RequestFn,type RequestOptions} from '../shared/request';
 import {getNativeTerminalClientEngine} from '../shared/nativeEngines';
@@ -221,7 +221,7 @@ function isActiveRequirement(req:Requirement):boolean{
 }
 
 function isActiveTask(task:TaskRow):boolean{
-  return Boolean(task.enabled) && (task.state==='running' || task.state==='waiting');
+  return Boolean(task.enabled) && isTaskActive(task.state);
 }
 
 export function hasActiveRepoWork(snapshots:Record<string,RepoSnapshot>):boolean{

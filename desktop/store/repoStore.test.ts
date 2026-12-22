@@ -6,14 +6,19 @@ import {registerNativeEngines} from '../../shared/nativeEngines';
 import type {RequestFn} from '../../shared/request';
 import {taskWorkspace,taskWorkspaceLabel} from '../../shared/tasks';
 import type {TerminalStreamEvent} from '../../shared/terminal';
-import {diffTaskId,diffableTasksFor,inspectorEmptyHint} from '../components/inspectorShared';
+import {
+  diffSelectedTaskEmptyStatus,diffTaskId,diffableTasksFor,formatTaskSleepSummary,inspectorEmptyHint,
+  stageToneClass,taskActivity,taskStage,taskTone
+} from '../components/inspectorShared';
 import {requirementInlineStatus} from '../components/RepoSidebar';
 import {createPeerStore,createScopedPeerRequest} from './peerStore';
-import {messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
+import {boardPostCursor,messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
 import {
-  applyRepoSnapshotResponse,canReviewCandidate,createRepoStore,getMessageAttachments,getTaskSpec,isControlAction,
-  reqStateLabels,requirementStateLabel,shouldDemoteCandidateDelivery,
-  type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement,type TaskRow
+  applyRepoSnapshotResponse,boardAuthorLabel,boardPostKindLabel,boardPostKindTone,canReviewCandidate,
+  canWakeSleepingTask,createRepoStore,extractBoardMentions,filterBoardPosts,getMessageAttachments,
+  getSessionBoardAttention,getTaskSpec,isControlAction,isTaskActive,isTaskSleeping,pinnedActiveBoardPosts,
+  reqStateLabels,requirementStateLabel,shouldDemoteCandidateDelivery,supersededBoardPostMap,
+  type BoardPost,type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement,type TaskRow
 } from './repoStore';
 
 registerNativeEngines({FederationSnapshotStore,SnapshotEngine});
@@ -827,10 +832,13 @@ test('getTaskSpec parses workspace with worktree default and reqStateLabels expo
   expect(getTaskSpec(makeTask({definition:'{"key":"k-bad","title":"非法","workspace":"sandbox"}'})).workspace).toBe('worktree');
   expect(getTaskSpec(makeTask({definition:'{not-json'})).workspace).toBe('worktree');
 
-  const directSpec={key:'k-spec',title:'预解析',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:'',workspace:'direct' as const};
+  const directSpec={key:'k-spec',title:'预解析',delivery:'',dependsOn:[],paths:[],reusePaths:[],workspace:'direct' as const};
   expect(getTaskSpec(makeTask({spec:directSpec}))).toBe(directSpec);
-  const missingWsSpec={key:'k-spec-default',title:'缺省',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:''};
+  const missingWsSpec={key:'k-spec-default',title:'缺省',delivery:'',dependsOn:[],paths:[],reusePaths:[]};
   expect(getTaskSpec(makeTask({spec:missingWsSpec})).workspace).toBe('worktree');
+  const parsedSpec=getTaskSpec(makeTask({definition:'{"key":"k-clean","title":"清理","handoff":"legacy"}'}));
+  expect('handoff' in parsedSpec).toBe(false);
+  expect('handoff' in getTaskSpec(makeTask({definition:'{not-json'}))).toBe(false);
 });
 
 test('diffableTasksFor excludes readonly tasks and retains direct and worktree tasks',()=>{
@@ -850,7 +858,7 @@ test('diffableTasksFor excludes readonly tasks and retains direct and worktree t
     }],
     tasks:[
       makeTask('t-ro-def',{ordinal:0,definition:'{"title":"只读调研","workspace":"readonly"}',dir:root,artifact:'sha-ro'}),
-      makeTask('t-ro-spec',{ordinal:1,dir:root,spec:{key:'t-ro-spec',title:'只读验证',delivery:'',dependsOn:[],paths:[],reusePaths:[],handoff:'',workspace:'readonly'}}),
+      makeTask('t-ro-spec',{ordinal:1,dir:root,spec:{key:'t-ro-spec',title:'只读验证',delivery:'',dependsOn:[],paths:[],reusePaths:[],workspace:'readonly'}}),
       makeTask('t-direct',{ordinal:3,definition:'{"title":"主工作区直改","workspace":"direct"}',dir:root,artifact:null}),
       makeTask('t-wt',{ordinal:2,definition:'{"title":"隔离工作区"}',dir:null,artifact:'sha-wt'}),
       makeTask('t-disabled',{ordinal:4,enabled:0,definition:'{"title":"已替换","workspace":"direct"}',dir:root}),
@@ -1087,4 +1095,323 @@ test('inspectorEmptyHint distinguishes direct and worktree running states withou
     .toBe('可切换到其他任务或重新执行。');
   expect(inspectorEmptyHint({kind:'diff',running:false,task:makeTask({state:'failed'})}))
     .toBe('可在任务详情查看异常原因。');
+  expect(inspectorEmptyHint({kind:'diff',running:false,task:makeTask({state:'sleeping'})}))
+    .toBe('任务正在休眠等待协作消息，唤醒继续执行后可查看代码改动。');
+  expect(diffSelectedTaskEmptyStatus(makeTask({state:'sleeping'})))
+    .toBe('所选任务休眠等待中，暂无代码改动');
+});
+
+test('board selectors filter kinds, resolve superseded pinned contracts, extract mentions, and compute attention',()=>{
+  const makePost=(id:number,overrides:Partial<BoardPost>={}):BoardPost=>({
+    id,
+    requirement:'r1',
+    rev:1,
+    authorKind:'coordinator',
+    authorTaskId:null,
+    authorKey:'coordinator',
+    kind:'notice',
+    body:'帖子 '+id,
+    mentions:[],
+    replyTo:null,
+    supersedes:null,
+    pinned:false,
+    createdAt:1000+id,
+    ...overrides
+  });
+  const tasks:TaskRow[]=[
+    {
+      id:'t-api',requirement:'r1',plan_key:'api-server',
+      definition:'{"key":"api-server","title":"后端接口"}',
+      enabled:1,ordinal:0,state:'running',stage:'执行中',current_attempt:'a1',dir:'/repo/a',error:null
+    },
+    {
+      id:'t-ui',requirement:'r1',plan_key:'ui-board',
+      definition:'{"key":"ui-board","title":"前端公告板"}',
+      enabled:1,ordinal:1,state:'sleeping',stage:'',current_attempt:'a2',dir:'/repo/b',error:null,
+      view:{
+        durationSum:1000,startedAt:100,endedAt:1100,stages:[],summary:'',latestReasoning:'',
+        changedFiles:[],commands:[],failedCommandCount:0,liveChangeSeq:0,
+        sleep:{reason:'等待接口字段定稿',waitFor:['api-server'],sincePostId:2},
+        unreadMentions:1
+      }
+    }
+  ];
+
+  // Sleeping task helpers & inspector presentation
+  expect(isTaskSleeping('sleeping')).toBe(true);
+  expect(isTaskSleeping('running')).toBe(false);
+  expect(isTaskActive('sleeping')).toBe(true);
+  expect(isTaskActive('waiting')).toBe(true);
+  expect(isTaskActive('running')).toBe(true);
+  expect(isTaskActive('artifact_ready')).toBe(false);
+  expect(taskActivity(tasks[1])).toBe('waiting');
+  expect(taskTone('sleeping')).toBe('lead');
+  expect(stageToneClass('sleeping')).toBe('text-lead-ink font-medium');
+  expect(taskStage(tasks[1])).toBe('休眠等待中');
+  expect(formatTaskSleepSummary(tasks[1])).toBe('等待 @api-server · 等待接口字段定稿');
+
+  const runningReq:Requirement={
+    id:'r1',rev:2,goal:'公告板测试',state:'running',executionState:'running',
+    plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null
+  };
+  expect(canWakeSleepingTask(tasks[1],runningReq)).toBe(true);
+  expect(canWakeSleepingTask(tasks[1],{...runningReq,state:'paused',executionState:'paused'})).toBe(true);
+  expect(canWakeSleepingTask(tasks[0],runningReq)).toBe(false);
+  expect(canWakeSleepingTask(tasks[1],{...runningReq,readOnly:true})).toBe(false);
+  expect(canWakeSleepingTask(tasks[1],{...runningReq,state:'merged',executionState:'merged'})).toBe(false);
+  expect(canWakeSleepingTask(tasks[1],{...runningReq,handoffToPc:'pc-2'})).toBe(false);
+
+  // Board post kinds, authors, pinned contracts, superseded chains, and filters
+  const posts:BoardPost[]=[
+    makePost(1,{kind:'contract',body:'接口契约 v1',pinned:true}),
+    makePost(2,{kind:'contract',body:'接口契约 v2',pinned:true,supersedes:1}),
+    makePost(3,{kind:'decision',body:'统一使用 camelCase',pinned:true}),
+    makePost(4,{authorKind:'worker',authorTaskId:'t-api',authorKey:'api-server',kind:'handoff',body:'API 已完成'}),
+    makePost(5,{authorKind:'worker',authorTaskId:'t-ui',authorKey:'ui-board',kind:'blocker',body:'缺少分页字段',mentions:['user']}),
+    makePost(6,{authorKind:'system',authorKey:'system',kind:'notice',body:'[Watchdog L1 提醒] 请及时推进'}),
+    makePost(7,{authorKind:'user',authorKey:'user',kind:'answer',body:'按 v2 字段处理',replyTo:5,mentions:['ui-board']})
+  ];
+  expect(boardPostKindLabel('contract')).toBe('契约');
+  expect(boardPostKindLabel('blocker')).toBe('阻塞');
+  expect(boardPostKindTone('blocker')).toBe('danger');
+  expect(boardPostKindTone('contract')).toBe('primary');
+  expect(boardPostKindTone('handoff')).toBe('success');
+  expect(boardAuthorLabel(posts[3],tasks)).toBe('后端接口');
+  expect(boardAuthorLabel(posts[0],tasks)).toBe('协调员');
+  expect(boardAuthorLabel(posts[5],tasks)).toBe('系统');
+  expect(boardAuthorLabel(posts[6],tasks)).toBe('你');
+
+  expect(supersededBoardPostMap(posts).get(1)).toBe(2);
+  expect(pinnedActiveBoardPosts(posts).map(p=>p.id)).toEqual([2,3]);
+  expect(filterBoardPosts(posts,'all').map(p=>p.id)).toEqual([1,2,3,4,5,6,7]);
+  expect(filterBoardPosts(posts,'contract').map(p=>p.id)).toEqual([1,2,3]);
+  expect(filterBoardPosts(posts,'alert').map(p=>p.id)).toEqual([5,6]);
+  expect(filterBoardPosts(posts,'handoff').map(p=>p.id)).toEqual([4]);
+
+  // Mention extraction combines explicit chips and body tokens, deduplicates, ignores emails and @user
+  expect(extractBoardMentions(
+    '请 @ui-board 和 @lead 确认，顺便发给 test@api-server.dev，不要提醒 @user 和 @unknown',
+    ['api-server','ui-board'],
+    ['@all','ui-board']
+  )).toEqual(['all','ui-board','lead']);
+
+  // Session attention: @user mention before user reply vs after user reply
+  const pendingMention=getSessionBoardAttention(runningReq,tasks,posts.slice(0,6));
+  expect(pendingMention.hasAttention).toBe(true);
+  expect(pendingMention.tone).toBe('warning');
+  expect(pendingMention.badge).toBe('公告板 @你');
+  expect(pendingMention.userMentions.map(p=>p.id)).toEqual([5]);
+
+  const answeredMention=getSessionBoardAttention(runningReq,tasks,posts);
+  expect(answeredMention.hasAttention).toBe(false);
+
+  // Watchdog L3 pause attention takes precedence with danger tone, and clears when session resumes
+  const watchdogPost=makePost(8,{
+    authorKind:'system',authorKey:'system',kind:'notice',
+    body:'[Watchdog L3 暂停通知] Watchdog L3 已暂停会话：检测到任务互等环路，请人工介入处理。',
+    mentions:['user']
+  });
+  const pausedReq:Requirement={
+    ...runningReq,
+    state:'paused',executionState:'paused',
+    error:'Watchdog L3 已暂停会话：检测到任务互等环路，请人工介入处理。'
+  };
+  const wdAttention=getSessionBoardAttention(pausedReq,tasks,[...posts,watchdogPost]);
+  expect(wdAttention.hasAttention).toBe(true);
+  expect(wdAttention.watchdogPaused).toBe(true);
+  expect(wdAttention.tone).toBe('danger');
+  expect(wdAttention.badge).toBe('Watchdog 暂停');
+  expect(wdAttention.watchdogPost?.id).toBe(8);
+
+  const resumedAttention=getSessionBoardAttention(runningReq,tasks,[...posts,watchdogPost]);
+  expect(resumedAttention.hasAttention).toBe(false);
+  expect(resumedAttention.watchdogPaused).toBe(false);
+
+  // Sleeping task waiting on user surfaces attention even without explicit @user post
+  const waitUserTask:TaskRow={
+    ...tasks[1],
+    view:{...tasks[1].view!,sleep:{reason:'等待用户确认方案',waitFor:['user'],sincePostId:7}}
+  };
+  const sleepUserAttention=getSessionBoardAttention(runningReq,[tasks[0],waitUserTask],posts);
+  expect(sleepUserAttention.hasAttention).toBe(true);
+  expect(sleepUserAttention.badge).toBe('等待你回应');
+  expect(sleepUserAttention.sleepingForUser.map(t=>t.id)).toEqual(['t-ui']);
+
+  // Terminal / read-only / handed-off sessions suppress attention
+  expect(getSessionBoardAttention({...pausedReq,readOnly:true},tasks,[...posts,watchdogPost]).hasAttention).toBe(false);
+  expect(getSessionBoardAttention({...pausedReq,handoffToPc:'pc-2'},tasks,[...posts,watchdogPost]).hasAttention).toBe(false);
+  expect(getSessionBoardAttention({...runningReq,state:'merged'},tasks,posts.slice(0,6)).hasAttention).toBe(false);
+});
+
+test('repoStore supports boardPosts incremental deltas, sleeping mode lock, postToBoard/wakeTask/pinBoardPost, and peerStore attention inbox',async()=>{
+  const root='/repo/board-e2e';
+  const makePost=(id:number,overrides:Partial<BoardPost>={}):BoardPost=>({
+    id,requirement:'r1',rev:1,authorKind:'coordinator',authorTaskId:null,authorKey:'coordinator',
+    kind:'contract',body:'契约 '+id,mentions:[],replyTo:null,supersedes:null,pinned:true,createdAt:2000+id,
+    ...overrides
+  });
+  const baseTask:TaskRow={
+    id:'t-sleep',requirement:'r1',plan_key:'worker-a',
+    definition:'{"key":"worker-a","title":"休眠任务"}',
+    enabled:1,ordinal:0,state:'sleeping',stage:'休眠等待中',current_attempt:'a1',dir:root+'/wt',error:null,
+    view:{
+      durationSum:500,startedAt:100,endedAt:600,stages:[],summary:'',latestReasoning:'',
+      changedFiles:[],commands:[],failedCommandCount:0,liveChangeSeq:0,
+      sleep:{reason:'等待用户拍板',waitFor:['user'],sincePostId:1},
+      unreadMentions:0
+    }
+  };
+  const baseSnap:RepoSnapshot={
+    seq:1,stateHash:'hb1',
+    repo:{root,branch:'main',head:'aaa',changes:[]},
+    project:{root},spaces:[],timeline:[],messages:[],
+    requirements:[
+      {
+        id:'r1',rev:1,goal:'公告板联动会话',state:'paused',executionState:'paused',
+        plan:null,error:'Watchdog L3 已暂停会话：全员休眠死锁',question:null,
+        base:'aaa',branch:'main',candidate:null,dir:null
+      },
+      {
+        id:'r-ro',rev:1,readOnly:true,goal:'只读会话',state:'draft',executionState:'draft',
+        plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null
+      }
+    ],
+    tasks:[baseTask],
+    boardPosts:[
+      makePost(1,{kind:'contract',body:'初版契约',pinned:true}),
+      makePost(2,{authorKind:'worker',authorTaskId:'t-sleep',authorKey:'worker-a',kind:'blocker',body:'请确认字段',mentions:['user'],pinned:false})
+    ]
+  };
+
+  // 1) Pure applyRepoSnapshotResponse preserves boardPosts identity when unchanged and merges incremental boardPosts deltas
+  const noBoardChange=applyRepoSnapshotResponse(baseSnap,{
+    delta:true,seq:2,stateHash:'hb1',
+    messages:[{id:1,requirement:'r1',role:'lead',content:'同步状态',attachments:'[]'}]
+  });
+  expect(noBoardChange.boardPosts).toBe(baseSnap.boardPosts);
+  expect(boardPostCursor(noBoardChange.boardPosts)).toBe(2);
+
+  const boardDelta=applyRepoSnapshotResponse(noBoardChange,{
+    delta:true,seq:3,stateHash:'hb1',
+    boardPosts:[
+      makePost(2,{authorKind:'worker',authorTaskId:'t-sleep',authorKey:'worker-a',kind:'blocker',body:'请确认字段',mentions:['user'],pinned:true}),
+      makePost(3,{authorKind:'user',authorKey:'user',kind:'answer',body:'字段确认完毕',mentions:['worker-a'],replyTo:2,pinned:false})
+    ]
+  });
+  expect(boardDelta.boardPosts?.map(p=>[p.id,p.pinned])).toEqual([[1,true],[2,true],[3,false]]);
+  expect(boardPostCursor(boardDelta.boardPosts)).toBe(3);
+
+  // 2) Full repoStore + peerStore lifecycle
+  let currentSeq=1;
+  let currentPosts=[...baseSnap.boardPosts!];
+  let currentTasks=[baseTask];
+  let currentReqs=[...baseSnap.requirements];
+  const recordedBodies:Array<{route:string;body:Record<string,unknown>}>=[];
+
+  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
+    const body=rawBody as Record<string,unknown>;
+    recordedBodies.push({route,body});
+    if(route==='/projects' || route==='/projects/migrate')return [root] as T;
+    if(route==='/peers/list')return [] as T;
+    if(route==='/open'){
+      return {...baseSnap,seq:currentSeq,requirements:currentReqs,tasks:currentTasks,boardPosts:currentPosts} as T;
+    }
+    if(route==='/snapshot'){
+      return {seq:currentSeq,unchanged:true,stateHash:'hb'+currentSeq} as T;
+    }
+    if(route==='/coordinator'){
+      if(body.action==='board-post'){
+        currentSeq++;
+        const created=makePost(3,{
+          authorKind:'user',authorKey:'user',
+          kind:body.kind as BoardPost['kind'],
+          body:String(body.body),
+          mentions:Array.isArray(body.mentions)?body.mentions.map(String):[],
+          replyTo:typeof body.replyTo==='number'?body.replyTo:null,
+          pinned:Boolean(body.pinned)
+        });
+        currentPosts=[...currentPosts,created];
+        return {delta:true,seq:currentSeq,stateHash:'hb'+currentSeq,requirement:'r1',boardPosts:[created],post:created} as T;
+      }
+      if(body.action==='board-pin'){
+        currentSeq++;
+        const postId=Number(body.postId);
+        const pinned=Boolean(body.pinned);
+        currentPosts=currentPosts.map(p=>p.id===postId?{...p,pinned}:p);
+        const updated=currentPosts.find(p=>p.id===postId)!;
+        const afterB=typeof body.afterBoardPost==='number'?body.afterBoardPost:0;
+        const deltaPosts=currentPosts.filter(p=>p.id>afterB);
+        return {delta:true,seq:currentSeq,stateHash:'hb'+currentSeq,requirement:'r1',boardPosts:deltaPosts,post:updated} as T;
+      }
+      if(body.action==='wake-task'){
+        currentSeq++;
+        currentTasks=currentTasks.map(t=>t.id===body.task?{
+          ...t,state:'waiting',stage:'等待人工唤醒',
+          view:{...t.view!,sleep:null}
+        }:t);
+        currentReqs=currentReqs.map(r=>r.id==='r1'?{...r,state:'running',executionState:'running',error:null}:r);
+        return {
+          delta:true,seq:currentSeq,stateHash:'hb'+currentSeq,requirement:'r1',
+          task:String(body.task),tasks:currentTasks,requirements:currentReqs
+        } as T;
+      }
+    }
+    throw new Error('unexpected '+route);
+  };
+  const emptyKv={getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}};
+
+  const alive=signal(true);
+  let store!:ReturnType<typeof createRepoStore>;
+  let peerStore!:ReturnType<typeof createPeerStore>;
+  effect(()=>{
+    if(!alive())return;
+    store=createRepoStore({request,storage:emptyKv});
+    peerStore=createPeerStore({localRepo:store,request,storage:emptyKv,pollIntervalMs:0});
+  });
+
+  try{
+    await waitForState(()=>!!store.snapshots()[root]);
+    await store.selectRequirement(root,'r1');
+
+    // Sleeping task blocks switching to native dialog, and Watchdog pause appears in both sessionAttention & peerStore attentionInbox.
+    expect(store.sessionModeError(true)).toContain('休眠');
+    expect(store.sessionAttention().watchdogPaused).toBe(true);
+    expect(store.sessionAttention().userMentions.map(p=>p.id)).toEqual([2]);
+    expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1' && item.badge==='Watchdog 暂停')).toBe(true);
+
+    // Inspector supports 'board' tab cleanly.
+    store.openBoardInspector(2);
+    expect(store.activeInspector()).toEqual({kind:'board',postId:2});
+
+    // postToBoard forwards cursor afterBoardPost=2 and updates boardPosts + clears @user attention.
+    expect(await store.postToBoard({kind:'answer',body:'请按 v2 实现',mentions:['worker-a'],replyTo:2,pinned:false})).toBe(true);
+    const postCall=recordedBodies.find(c=>c.route==='/coordinator' && c.body.action==='board-post');
+    expect(postCall?.body).toMatchObject({
+      root,requirement:'r1',action:'board-post',kind:'answer',body:'请按 v2 实现',
+      mentions:['worker-a'],replyTo:2,afterBoardPost:2
+    });
+    expect(store.boardPosts().map(p=>p.id)).toEqual([1,2,3]);
+    expect(store.sessionAttention().userMentions).toEqual([]);
+
+    // pinBoardPost rewinds afterBoardPost to postId-1 so older post #1 updates in-place via delta.
+    expect(await store.pinBoardPost(1,false)).toBe(true);
+    const pinCall=recordedBodies.find(c=>c.route==='/coordinator' && c.body.action==='board-pin');
+    expect(pinCall?.body).toMatchObject({root,requirement:'r1',action:'board-pin',postId:1,pinned:false,afterBoardPost:0});
+    expect(store.boardPosts().find(p=>p.id===1)?.pinned).toBe(false);
+
+    // wakeTask wakes sleeping task, resumes session, and clears Watchdog pause attention.
+    expect(await store.wakeTask('t-sleep','请继续推进')).toBe(true);
+    const wakeCall=recordedBodies.find(c=>c.route==='/coordinator' && c.body.action==='wake-task');
+    expect(wakeCall?.body).toMatchObject({root,requirement:'r1',action:'wake-task',task:'t-sleep',note:'请继续推进'});
+    expect(store.snapshot()?.tasks.find(t=>t.id==='t-sleep')?.state).toBe('waiting');
+    expect(store.sessionAttention().hasAttention).toBe(false);
+
+    // Read-only session rejects board mutations.
+    await store.selectRequirement(root,'r-ro');
+    expect(await store.postToBoard({kind:'notice',body:'blocked'})).toBe(false);
+    expect(await store.wakeTask('t-sleep')).toBe(false);
+    expect(await store.pinBoardPost(1,true)).toBe(false);
+  }finally{
+    alive.set(false);
+  }
 });

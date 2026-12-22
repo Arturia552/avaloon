@@ -6,7 +6,7 @@ import type {ChatSkill} from '../../shared/skills';
 import {errorCode,formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../shared/request';
 
 import type {
-  DeliveryError,DiffOptions,DiffResponse,FederationBindings,
+  BoardPost,BoardPostDraftInput,DeliveryError,DiffOptions,DiffResponse,FederationBindings,
   PeerRole,RepoInspectorItem,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,Requirement,
   SessionSearchHit,SessionSearchQuery,StoreConfirmFn,StoreNotifyFn,TaskRow
 } from './repoTypes';
@@ -15,11 +15,12 @@ import {
   type NativeFederationSnapshotStore
 } from '../../shared/nativeEngines';
 import {
-  createDeliveryError,getMessageAttachments,getTaskSpec,
-  isControlAction,isRequirementHandedOff,parseDeliveryError
+  createDeliveryError,getMessageAttachments,getSessionBoardAttention,getTaskSpec,
+  isControlAction,isRequirementHandedOff,isTaskActive,parseDeliveryError
 } from './repoSelectors';
 import {
-  applyIngestedSnapshotDelta,applyRepoSnapshotResponse,messageCursor,messageDelta,recordMessageCursor
+  applyIngestedSnapshotDelta,applyRepoSnapshotResponse,boardPostCursor,messageCursor,messageDelta,
+  recordBoardPostCursor,recordMessageCursor
 } from './repoSnapshot';
 import {
   canonicalRepoFilePath,draftAttachmentBytes,draftAttachmentName,formatRepoFileDraftPath,isDraftImageAttachment,
@@ -478,6 +479,7 @@ export function createRepoStore(options:{
         return {
           sinceSeq:cur.seq,
           afterTimeline:cur.afterTimeline,
+          afterBoardPost:cur.afterBoardPost,
           ...(cur.afterMessage!==null && cur.afterMessage!==undefined?{afterMessage:cur.afterMessage}:{}),
           ...(!mobile?{messageUpdates:true}:{}),
           ...(cur.stateHash?{stateHash:cur.stateHash}:{}),
@@ -489,9 +491,11 @@ export function createRepoStore(options:{
     if(!snap)return {compact:mobile,includeTimeline:false};
     const afterTimeline=snap.timeline.reduce((max,item)=>item.id>max?item.id:max,0);
     const afterMessage=messageCursor(snap.messages);
+    const afterBoardPost=boardPostCursor(snap.boardPosts);
     return {
       sinceSeq:snap.seq,
       afterTimeline,
+      afterBoardPost,
       ...(afterMessage!==null?{afterMessage}:{}),
       ...(!mobile?{messageUpdates:true}:{}),
       ...(snap.stateHash?{stateHash:snap.stateHash}:{}),
@@ -516,6 +520,7 @@ export function createRepoStore(options:{
       if(!full)return prev;
       const cur=store.cursor(machineId,root);
       recordMessageCursor(full.messages,cur?.afterMessage??null);
+      if(full.boardPosts)recordBoardPostCursor(full.boardPosts,cur?.afterBoardPost??0);
       fullProjectedRoots.add(root);
       return full;
     }
@@ -629,6 +634,7 @@ export function createRepoStore(options:{
       : undefined;
     const closeHiddenInspector=!!activeNextReq?.readOnly
       && !next.tasks.some(t=>t.requirement===activeRid)
+      && !(next.boardPosts??[]).some(p=>p.requirement===activeRid)
       && !!activeInspector() && activeInspector()?.kind!=='source';
     batch(()=>{
       snapshots.set({...snapshots(),[root]:next});
@@ -991,7 +997,7 @@ export function createRepoStore(options:{
       inspectorStack.update(stack=>{
         if(options?.push && stack.length){
           const top=stack.at(-1)!;
-          if(top.kind===item.kind && top.task===item.task && top.file===item.file)return stack;
+          if(top.kind===item.kind && top.task===item.task && top.file===item.file && top.postId===item.postId)return stack;
           return [...stack,item];
         }
         if(options?.replace && stack.length){
@@ -1077,6 +1083,11 @@ export function createRepoStore(options:{
     if(!canInspectTasks())return;
     if(activeInspector())closeInspector();
     else openInspector({kind:'tasks'});
+  }
+
+  function openBoardInspector(postId?:number){
+    if(!canInspectTasks())return;
+    openInspector(postId!==undefined?{kind:'board',postId}:{kind:'board'});
   }
 
   function toggleSourceInspector(file?:string){
@@ -1335,6 +1346,7 @@ export function createRepoStore(options:{
             if(!full)continue;
             const cur=store.cursor(machineId,root);
             recordMessageCursor(full.messages,cur?.afterMessage??null);
+            if(full.boardPosts)recordBoardPostCursor(full.boardPosts,cur?.afterBoardPost??0);
             applyStopFlags(full);
             fullProjectedRoots.add(root);
             nextSnaps??={...currentSnaps};
@@ -1426,8 +1438,15 @@ export function createRepoStore(options:{
     if(!rid)return [] as TaskRow[];
     return (snapshot()?.tasks??[]).filter(t=>t.requirement===rid);
   });
+  const sessionBoardPosts=computed(()=>{
+    const rid=requirement();
+    if(!rid)return [] as BoardPost[];
+    return (snapshot()?.boardPosts??[]).filter(p=>p.requirement===rid);
+  });
   const hasSessionTasks=computed(()=>sessionTasks().length>0);
-  const canInspectTasks=computed(()=>!sessionReadOnly() || hasSessionTasks());
+  const hasSessionBoardPosts=computed(()=>sessionBoardPosts().length>0);
+  const canInspectTasks=computed(()=>!sessionReadOnly() || hasSessionTasks() || hasSessionBoardPosts());
+  const sessionAttention=computed(()=>getSessionBoardAttention(selectedRequirement(),sessionTasks(),sessionBoardPosts()));
   const modeIdleStates=new Set(['draft','paused','stopped','completed','merged','applied','artifact_ready','failed','inspect']);
   const deliveredExecStates=new Set(['merged','applied','completed']);
   const modeBlockReason=computed(()=>{
@@ -1441,8 +1460,8 @@ export function createRepoStore(options:{
     if(req.plan!=null || req.state==='ready' || exec==='ready'){
       return '当前有待确认计划，请先处理后再切换';
     }
-    if(sessionTasks().some(t=>!!t.enabled && (t.state==='running' || t.state==='waiting'))){
-      return '仍有任务在运行或等待中，请等待完成或停止后再切换';
+    if(sessionTasks().some(t=>!!t.enabled && isTaskActive(t.state))){
+      return '仍有任务在运行、等待或休眠中，请等待完成或停止后再切换';
     }
     if(req.candidateRun || !modeIdleStates.has(req.state) || !modeIdleStates.has(exec)){
       return '仅会话空闲时可切换模式';
@@ -1715,7 +1734,9 @@ export function createRepoStore(options:{
         if(visit!==navigation || activeRepo()!==current.root || requirement()!==rid)return;
         if(nextReq!==rid)diffFilePickerOpen.set(false);
         requirement.set(nextReq);
-        if(next.requirements.find(r=>r.id===nextReq)?.readOnly && !next.tasks.some(t=>t.requirement===nextReq))closeNonSourceInspector();
+        if(next.requirements.find(r=>r.id===nextReq)?.readOnly
+          && !next.tasks.some(t=>t.requirement===nextReq)
+          && !(next.boardPosts??[]).some(p=>p.requirement===nextReq))closeNonSourceInspector();
         setStatus('');
         deliveryError.set(null);
       });
@@ -1726,6 +1747,126 @@ export function createRepoStore(options:{
     },message=>{
       if(isDiscuss)batch(()=>{clearPending(key,false);setComposerError(message,key);});
       else if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  function mergeReturnedBoardPost(next:RepoSnapshot,returned:BoardPost|undefined):RepoSnapshot{
+    if(!returned)return next;
+    const existing=next.boardPosts??[];
+    const idx=existing.findIndex(p=>p.id===returned.id);
+    if(idx>=0 && existing[idx].pinned===returned.pinned && existing[idx].body===returned.body)return next;
+    const boardPosts=idx>=0
+      ? existing.map((p,i)=>i===idx?returned:p)
+      : [...existing,returned].sort((a,b)=>a.id-b.id);
+    return {...next,boardPosts};
+  }
+
+  function postToBoard(input:BoardPostDraftInput):Promise<boolean>{
+    const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
+    const body=input.body.trim();
+    if(!root || !rid || !selected || !body || readOnly() || sessionReadOnly() || isDisconnected())return Promise.resolve(false);
+    const exec=selected.executionState??selected.state;
+    if(exec==='merged' || exec==='applied')return Promise.resolve(false);
+    const key=draftKey(),visit=navigation;
+    const mentions=input.mentions?.map(m=>m.trim()).filter(Boolean)??[];
+    return runAction({action:'board-post',root,id:rid},async()=>{
+      const prev=snapshots()[root];
+      const {response,snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string;post?:BoardPost}>(
+        root,
+        {
+          root,
+          requirement:rid,
+          action:'board-post',
+          kind:input.kind,
+          body,
+          ...(mentions.length?{mentions}:{}),
+          ...(input.replyTo!=null?{replyTo:input.replyTo}:{}),
+          ...(input.supersedes!=null?{supersedes:input.supersedes}:{}),
+          ...(input.pinned?{pinned:true}:{}),
+          id:newId(),
+          ...snapshotCursor(prev,root)
+        },
+        prev
+      );
+      const merged=mergeReturnedBoardPost(next,response.post);
+      batch(()=>{
+        storeSnapshot(root,merged,merged!==next);
+        if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
+      });
+    },message=>{
+      if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  function wakeTask(task:string,note?:string):Promise<boolean>{
+    const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
+    const taskRef=task.trim();
+    if(!root || !rid || !selected || !taskRef || readOnly() || sessionReadOnly() || isDisconnected())return Promise.resolve(false);
+    const exec=selected.executionState??selected.state;
+    if(exec==='merged' || exec==='applied')return Promise.resolve(false);
+    const key=draftKey(),visit=navigation;
+    const trimmedNote=note?.trim()||'';
+    return runAction({action:'wake-task',root,id:rid,task:taskRef},async()=>{
+      const prev=snapshots()[root];
+      const {response,snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string;task?:string;post?:BoardPost}>(
+        root,
+        {
+          root,
+          requirement:rid,
+          action:'wake-task',
+          task:taskRef,
+          ...(trimmedNote?{note:trimmedNote}:{}),
+          id:newId(),
+          ...snapshotCursor(prev,root)
+        },
+        prev
+      );
+      const merged=mergeReturnedBoardPost(next,response.post);
+      batch(()=>{
+        storeSnapshot(root,merged,merged!==next);
+        if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
+      });
+      notify('已唤醒任务','success');
+    },message=>{
+      if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  function pinBoardPost(postId:number,pinned:boolean):Promise<boolean>{
+    const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
+    if(!root || !rid || !selected || !Number.isFinite(postId) || postId<=0 || readOnly() || sessionReadOnly() || isDisconnected()){
+      return Promise.resolve(false);
+    }
+    const exec=selected.executionState??selected.state;
+    if(exec==='merged' || exec==='applied')return Promise.resolve(false);
+    const key=draftKey(),visit=navigation;
+    return runAction({action:'board-pin',root,id:rid,task:String(postId)},async()=>{
+      const prev=snapshots()[root];
+      const cursor=snapshotCursor(prev,root);
+      const {response,snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string;post?:BoardPost}>(
+        root,
+        {
+          root,
+          requirement:rid,
+          action:'board-pin',
+          postId,
+          pinned,
+          id:newId(),
+          ...cursor,
+          ...('afterBoardPost' in cursor?{afterBoardPost:Math.max(0,postId-1)}:{})
+        },
+        prev
+      );
+      const merged=mergeReturnedBoardPost(next,response.post);
+      batch(()=>{
+        storeSnapshot(root,merged,merged!==next);
+        if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
+      });
+    },message=>{
+      if(key===draftKey())setStatus(message);
       else notify(message,'danger');
     });
   }
@@ -2591,7 +2732,8 @@ export function createRepoStore(options:{
     askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
     snapshot,repo,requirement,selectedRequirement,messages,activeQuestion,questionKey,
     sessionHandedOff,reclaimSession,
-    sessionReadOnly,setSessionReadOnly,sessionModeError,hasSessionTasks,canInspectTasks,
+    sessionReadOnly,setSessionReadOnly,sessionModeError,hasSessionTasks,hasSessionBoardPosts,canInspectTasks,
+    boardPosts:sessionBoardPosts,sessionAttention,
     status,setStatus,
     deliveryError,clearDeliveryError:()=>deliveryError.set(null),
     mobile,openNotification,pickStatus,cancelPick:()=>pickers()[draftKey()]?.controller.abort(),readOnly,disconnected:isDisconnected,busy,discussing,agents,setAgents,editAgentOptions,
@@ -2602,9 +2744,10 @@ export function createRepoStore(options:{
     diffFilePickerOpen,setDiffFilePickerOpen:(v:boolean)=>diffFilePickerOpen.set(v),
     openWideDiff,closeWideDiff,
     setCanDock:(fn:()=>boolean)=>{canDockInspector=fn;},
-    openInspector,closeInspector,stepBackInspector,toggleTasksInspector,toggleSourceInspector,
+    openInspector,closeInspector,stepBackInspector,toggleTasksInspector,openBoardInspector,toggleSourceInspector,
     removeRepo,toggleRepoExpanded,selectRequirement,startNewRequirement,refresh,refreshWorkspace,
-    sendCoordinator,sendDiscussion,confirmDiscussion,planDiscussion,submitFindings,setSkipVerification,reviewerEnabled,setReviewerEnabled,reviewerConfig,setReviewerConfig,manage,diff,reveal,removeWorktree,pruneWorktrees,
+    sendCoordinator,sendDiscussion,confirmDiscussion,planDiscussion,submitFindings,postToBoard,wakeTask,pinBoardPost,
+    setSkipVerification,reviewerEnabled,setReviewerEnabled,reviewerConfig,setReviewerConfig,manage,diff,reveal,removeWorktree,pruneWorktrees,
     canAppendDraftText,appendDraftText,
     draftKey,draftValue,setDraftValue,fillDraft,focusComposer,blurComposer,insertComposerNewline,bindComposer,unbindComposer,
     composerEditing,composerComposing,newRequirementSeq,clearDraftFor,restoreDraftFor,

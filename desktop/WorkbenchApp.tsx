@@ -1113,13 +1113,22 @@ export function WorkbenchApp(p:{
       });
     }
     if(rid && cur.canInspectTasks()){
+      const inBoard=cur.activeInspector()?.kind==='board';
       list.push({
         id:'toggle-inspector',
         label:hasInspector?'收起检查器':'打开检查器',
-        description:'任务记录、代码改动与源码',
+        description:'任务记录、公告板、代码改动与源码',
         icon:'panelRight',
-        keywords:['inspector','tasks','diff','右侧检查器','任务','改动'],
+        keywords:['inspector','tasks','board','diff','右侧检查器','任务','公告板','改动'],
         run:()=>{cur.toggleTasksInspector();}
+      });
+      list.push({
+        id:'toggle-board',
+        label:inBoard?'收起公告板':'打开公告板',
+        description:'查看置顶契约、阻塞告警、交接帖并 @唤醒任务',
+        icon:'chat',
+        keywords:['board','bulletin','contract','blocker','handoff','wake','公告板','契约','阻塞','交接','唤醒'],
+        run:()=>{if(inBoard)cur.closeInspector();else cur.openInspector({kind:'board'});}
       });
       if(canDockRepo()){
         list.push({

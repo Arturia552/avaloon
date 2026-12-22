@@ -19,15 +19,17 @@ import {
 import type {TerminalStreamEvent} from '../../shared/terminal';
 import {
   createRepoStore,
+  getSessionBoardAttention,
   repoBasename,
   type RepoFederationBindings,
+  type RepoSnapshot,
   type RepoStore,
   type StoreConfirmFn,
   type StoreNoticeTone,
   type StoreNotifyFn
 } from './repoStore';
 
-export type CrossPcAttentionBadge='待确认计划'|'待回答'|'待审查合并'|'需处理';
+export type CrossPcAttentionBadge='待确认计划'|'待回答'|'待审查合并'|'需处理'|'Watchdog 暂停'|'公告板 @你'|'等待你回应';
 
 export type CrossPcAttentionItem={
   key:string;
@@ -613,7 +615,53 @@ export function createPeerStore(options:{
     storeListSignal();
     snapshotVersion();
     if(closed)return [];
-    return snapshotStore.attentionInbox(machineScopes()) as CrossPcAttentionItem[];
+    const scopes=machineScopes();
+    const base=snapshotStore.attentionInbox(scopes) as CrossPcAttentionItem[];
+    const badgeRank=(badge:CrossPcAttentionBadge)=>
+      badge==='需处理' || badge==='Watchdog 暂停'?0
+        : badge==='待回答' || badge==='公告板 @你' || badge==='等待你回应'?1
+          : badge==='待确认计划'?2:3;
+    const byKey=new Map<string,{rank:number;order:number;item:CrossPcAttentionItem}>();
+    base.forEach((item,idx)=>{
+      byKey.set(item.key,{rank:badgeRank(item.badge),order:idx,item});
+    });
+    let nextOrder=base.length;
+    for(const scope of scopes){
+      for(const root of scope.roots){
+        const snap=snapshotStore.snapshot(scope.pcId,root) as RepoSnapshot|null;
+        if(!snap)continue;
+        const repoName=repoBasename(root);
+        const posts=snap.boardPosts??[];
+        for(const req of snap.requirements){
+          const attention=getSessionBoardAttention(req,snap.tasks,posts);
+          if(!attention.hasAttention || !attention.tone)continue;
+          const badge=attention.badge as CrossPcAttentionBadge;
+          const rank=badgeRank(badge);
+          const key=scope.pcId+'\0'+root+'\0'+req.id;
+          const existing=byKey.get(key);
+          if(existing && existing.rank<=rank)continue;
+          byKey.set(key,{
+            rank,
+            order:existing?.order??nextOrder++,
+            item:{
+              key,
+              pcId:scope.pcId,
+              pcName:scope.pcName??scope.pcId,
+              isLocal:Boolean(scope.isLocal),
+              root,
+              repoName,
+              requirementId:req.id,
+              title:req.goal.trim() || '未命名会话',
+              badge,
+              tone:attention.tone
+            }
+          });
+        }
+      }
+    }
+    return [...byKey.values()]
+      .sort((a,b)=>a.rank-b.rank || a.order-b.order)
+      .map(entry=>entry.item);
   });
 
   const repoSummaries=computed<NativeRepoSnapshotSummary[]>(()=>{

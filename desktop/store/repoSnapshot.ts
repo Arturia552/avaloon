@@ -3,7 +3,7 @@ import {
   type NativeSnapshotEngine,
   type NativeSnapshotIngestResult
 } from '../../shared/nativeEngines';
-import type {RepoMessage,RepoSnapshot,RepoSnapshotResponse} from './repoTypes';
+import type {BoardPost,RepoMessage,RepoSnapshot,RepoSnapshotResponse} from './repoTypes';
 
 type StoredMessageDelta={
   base:WeakRef<RepoMessage[]>;
@@ -19,6 +19,7 @@ export type MessageDelta={
 // Keep the exact delta base without retaining old message arrays.
 const messageDeltas=new WeakMap<RepoMessage[],StoredMessageDelta>();
 const messageCursors=new WeakMap<RepoMessage[],number|null>();
+const boardPostCursors=new WeakMap<BoardPost[],number>();
 
 function requireSnapshotEngine():NativeSnapshotEngine{
   const engine=getNativeSnapshotEngine();
@@ -28,6 +29,19 @@ function requireSnapshotEngine():NativeSnapshotEngine{
 
 export function recordMessageCursor(messages:RepoMessage[],cursor:number|null):void{
   messageCursors.set(messages,cursor);
+}
+
+export function recordBoardPostCursor(boardPosts:BoardPost[],cursor:number):void{
+  boardPostCursors.set(boardPosts,cursor);
+}
+
+export function boardPostCursor(boardPosts:BoardPost[]|undefined):number{
+  if(!boardPosts?.length)return 0;
+  const cached=boardPostCursors.get(boardPosts);
+  if(cached!==undefined)return cached;
+  const cursor=requireSnapshotEngine().boardPostCursor(boardPosts);
+  boardPostCursors.set(boardPosts,cursor);
+  return cursor;
 }
 
 export function recordMessageDelta(
@@ -128,7 +142,10 @@ export function applyIngestedSnapshotDelta(
   if(result.kind==='unchanged'){
     if(prev && prevFull)return prev;
     const full=fetchFull();
-    if(full)recordMessageCursor(full.messages,cursor);
+    if(full){
+      recordMessageCursor(full.messages,cursor);
+      if(full.boardPosts)recordBoardPostCursor(full.boardPosts,result.afterBoardPost);
+    }
     return full??prev;
   }
   if(prev && prevFull && 'unchanged' in response && response.unchanged){
@@ -168,12 +185,22 @@ export function applyIngestedSnapshotDelta(
       if(!full)return undefined;
       timeline=full.timeline;
     }
+    let boardPosts=prev.boardPosts;
+    if(result.boardPostsChanged){
+      const full=readFull();
+      if(!full)return undefined;
+      boardPosts=full.boardPosts??[];
+      recordBoardPostCursor(boardPosts,result.afterBoardPost);
+    }
     const stateHash=response.stateHash??prev.stateHash;
     const cached=response.cached??prev.cached;
+    const boardPostsTruncated=response.boardPostsTruncated??prev.boardPostsTruncated;
     return {
       seq:response.seq,
       ...(stateHash!==undefined?{stateHash}:{}),
       ...(cached!==undefined?{cached}:{}),
+      ...(boardPosts!==undefined?{boardPosts}:{}),
+      ...(boardPostsTruncated!==undefined?{boardPostsTruncated}:{}),
       repo:response.repo??prev.repo,
       project:response.project??prev.project,
       spaces:response.spaces??prev.spaces,
@@ -186,6 +213,7 @@ export function applyIngestedSnapshotDelta(
   const full=fetchFull();
   if(!full)return undefined;
   recordMessageCursor(full.messages,cursor);
+  if(full.boardPosts)recordBoardPostCursor(full.boardPosts,result.afterBoardPost);
   return full;
 }
 
@@ -219,6 +247,11 @@ export function applyRepoSnapshotResponse(prev:RepoSnapshot|undefined,response:R
     if(!result.timelineChanged){
       next.timeline=prev.timeline;
     }
+    if(!result.boardPostsChanged && prev.boardPosts!==undefined){
+      next.boardPosts=prev.boardPosts;
+    }else if(next.boardPosts){
+      recordBoardPostCursor(next.boardPosts,result.afterBoardPost);
+    }
     if('delta' in response && response.delta){
       if(response.requirements===undefined)next.requirements=prev.requirements;
       if(response.tasks===undefined)next.tasks=prev.tasks;
@@ -228,6 +261,7 @@ export function applyRepoSnapshotResponse(prev:RepoSnapshot|undefined,response:R
     }
   }else{
     recordMessageCursor(next.messages,cursor);
+    if(next.boardPosts)recordBoardPostCursor(next.boardPosts,result.afterBoardPost);
   }
   return next;
 }

@@ -1,7 +1,7 @@
 import {cardActionRow,CoordinatorAction,TaskActions} from './components/CoordinatorAction';
 import {CoordinatorThinking} from './components/CoordinatorThinking';
 import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
-import {TaskStatusHint,TaskWorkspaceBadge,diffTaskId,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
+import {TaskStatusHint,TaskWorkspaceBadge,diffTaskId,formatTaskSleepSummary,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
 import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
 import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef} from 'nsh';
@@ -25,7 +25,7 @@ import {sameAnalysisSteps,sameTaskDelivery} from './store/repoSnapshot';
 import {createThreadListSource,type ThreadListSource} from './store/threadListSource';
 import {
   getMessageAttachments,getPlanTasks,getTaskSpec,hasCandidateConflict,hasDiscussionPlan,
-  isRequirementActive,isTaskComplete,requirementStateLabel,shouldShowCandidate,
+  isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,shouldShowCandidate,
   type AnalysisGroup,type AnalysisStep,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
 } from './store/repoStore';
 
@@ -71,7 +71,14 @@ function sameTaskRow(a:TaskRow,b:TaskRow):boolean{
   const sx=a.spec,sy=b.spec;
   if(sx!==sy && (!sx || !sy || sx.key!==sy.key || sx.title!==sy.title || sx.delivery!==sy.delivery || sx.workspace!==sy.workspace))return false;
   const vx=a.view,vy=b.view;
-  if(vx!==vy && (!vx || !vy || vx.summary!==vy.summary || vx.durationSum!==vy.durationSum || vx.startedAt!==vy.startedAt || vx.endedAt!==vy.endedAt))return false;
+  if(vx!==vy && (
+    !vx || !vy || vx.summary!==vy.summary || vx.durationSum!==vy.durationSum
+    || vx.startedAt!==vy.startedAt || vx.endedAt!==vy.endedAt
+    || vx.unreadMentions!==vy.unreadMentions
+    || (vx.sleep?.reason??'')!==(vy.sleep?.reason??'')
+    || (vx.sleep?.sincePostId??0)!==(vy.sleep?.sincePostId??0)
+    || (vx.sleep?.waitFor.join('\0')??'')!==(vy.sleep?.waitFor.join('\0')??'')
+  ))return false;
   return true;
 }
 
@@ -526,16 +533,19 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const doneCount=computed(()=>work().filter(t=>isTaskComplete(t.state)).length);
   const runningCount=computed(()=>work().filter(t=>t.state==='running').length);
   const waitingCount=computed(()=>work().filter(t=>t.state==='waiting').length);
+  const sleepingCount=computed(()=>work().filter(t=>isTaskSleeping(t.state)).length);
   const boardState=computed<AgentState|undefined>(()=>{
     if(execution()==='building' || execution()==='delivering')return 'merge';
     if(runningCount()>1)return 'parallel';
     if(runningCount())return 'dispatch';
-    if(waitingCount())return 'waiting';
+    if(waitingCount() || sleepingCount())return 'waiting';
     if(work().length && doneCount()===work().length)return 'complete';
     if(work().some(t=>['failed','inspect','resume_failed'].includes(t.state)))return 'error';
   });
   const boardCount=()=>doneCount()+'/'+work().length;
-  const boardSummary=()=>boardCount()+' 已完成'+(runningCount()>0?' · '+runningCount()+' 项执行中':'');
+  const boardSummary=()=>boardCount()+' 已完成'
+    +(runningCount()>0?' · '+runningCount()+' 项执行中':'')
+    +(sleepingCount()>0?' · '+sleepingCount()+' 项休眠':'');
   const boardProgress=()=>Math.round(doneCount()*100/Math.max(1,work().length));
   const viewedTask=computed(()=>{
     const item=r.activeInspector();
@@ -1253,7 +1263,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     };
     const state=computed(()=>t().state);
     const isLive=()=>state()==='running';
-    const active=()=>isLive() || state()==='waiting';
+    const active=()=>isTaskActive(state());
+    const sleepSummary=computed(()=>formatTaskSleepSummary(t()));
     const failed=()=>['failed','inspect','resume_failed'].includes(state());
     const dur=()=>taskDuration(t());
     const stageOpacity=createAnimatedValue(1);
@@ -1331,7 +1342,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           <View class="flex-row items-center gap-1" style={{minWidth:0}}>
             <Text class={`${typeClass.caption} ${stageToneClass(state())}`}
               style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',...(reduceMotion()?{}:{opacity:stageOpacity,transform:[{translateY:stageLift}]})}}>
-              {taskStage(t())}
+              {sleepSummary() || taskStage(t())}
             </Text>
             <If when={dur()>0 || isLive()}>
               <Text class={captionClass} style={{...chatType.meta,...tabular,flexShrink:0,numberOfLines:1}}>{formatDuration(dur(),isLive())}</Text>
