@@ -681,7 +681,15 @@ fn row_to_cursor(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoardCursor> {
     })
 }
 
-fn extract_depends_on(definition: &str) -> Vec<String> {
+#[derive(Debug, Clone)]
+pub(super) struct ActiveTask {
+    pub(super) id: String,
+    pub(super) key: String,
+    pub(super) state: String,
+    pub(super) depends_on: Vec<String>,
+}
+
+pub(super) fn extract_depends_on(definition: &str) -> Vec<String> {
     let Ok(parsed) = serde_json::from_str::<Value>(definition) else {
         return Vec::new();
     };
@@ -700,6 +708,97 @@ fn extract_depends_on(definition: &str) -> Vec<String> {
         }
     }
     deps
+}
+
+pub(super) fn load_active_tasks(db: &Connection, requirement: &str) -> Result<Vec<ActiveTask>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id, plan_key, state, definition
+         FROM tasks
+         WHERE requirement = ?1 AND enabled = 1
+         ORDER BY ordinal, rowid",
+    )?;
+    let rows = stmt
+        .query_map([requirement], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(id, plan_key, state, definition)| {
+            let key = normalize_key(&plan_key).ok()??;
+            Some(ActiveTask {
+                id,
+                key,
+                state,
+                depends_on: extract_depends_on(&definition),
+            })
+        })
+        .collect();
+    Ok(rows)
+}
+
+pub(super) fn get_post(
+    db: &Connection,
+    requirement: &str,
+    post_id: i64,
+) -> Result<Option<BoardPost>> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {BOARD_POST_COLUMNS} FROM board_posts p WHERE p.id = ?1 AND p.requirement = ?2"
+    ))?;
+    Ok(stmt.query_row(params![post_id, requirement], row_to_post).optional()?)
+}
+
+pub(super) fn post_exists(db: &Connection, requirement: &str, post_id: i64) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2")?
+        .exists(params![post_id, requirement])?)
+}
+
+pub(super) fn validate_post_body(body: &str) -> Result<&str> {
+    let body = body.trim();
+    ensure!(!body.is_empty(), "公告板帖子内容不能为空");
+    ensure!(
+        body.chars().count() <= MAX_POST_BODY_CHARS,
+        "公告板帖子内容超过字数上限 ({MAX_POST_BODY_CHARS})"
+    );
+    Ok(body)
+}
+
+pub(super) fn validate_post_ref_ids(reply_to: Option<i64>, supersedes: Option<i64>) -> Result<()> {
+    if let Some(reply_to) = reply_to {
+        ensure!(reply_to > 0, "无效的 replyTo 帖子编号");
+    }
+    if let Some(supersedes) = supersedes {
+        ensure!(supersedes > 0, "无效的 supersedes 帖子编号");
+    }
+    Ok(())
+}
+
+pub(super) fn validate_post_refs_in_db(
+    db: &Connection,
+    requirement: &str,
+    reply_to: Option<i64>,
+    supersedes: Option<i64>,
+) -> Result<()> {
+    if let Some(reply_to) = reply_to {
+        ensure!(reply_to > 0, "无效的 replyTo 帖子编号");
+        ensure!(
+            post_exists(db, requirement, reply_to)?,
+            "回复的目标帖子不存在或不属于当前会话"
+        );
+    }
+    if let Some(supersedes) = supersedes {
+        ensure!(supersedes > 0, "无效的 supersedes 帖子编号");
+        ensure!(
+            post_exists(db, requirement, supersedes)?,
+            "替代的目标帖子不存在或不属于当前会话"
+        );
+    }
+    Ok(())
 }
 
 fn load_task_meta(
@@ -868,32 +967,9 @@ pub fn create_post(
         }
     };
 
-    let body = input.body.trim();
-    ensure!(!body.is_empty(), "公告板帖子内容不能为空");
-    ensure!(
-        body.chars().count() <= MAX_POST_BODY_CHARS,
-        "公告板帖子内容超过字数上限 ({MAX_POST_BODY_CHARS})"
-    );
-
+    let body = validate_post_body(&input.body)?;
     let mentions = normalize_mentions(&input.mentions, Some(&author_key))?;
-
-    if let Some(reply_to) = input.reply_to {
-        ensure!(reply_to > 0, "无效的 replyTo 帖子编号");
-        ensure!(
-            db.prepare_cached("SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2")?
-                .exists(params![reply_to, &input.requirement])?,
-            "回复的目标帖子不存在或不属于当前会话"
-        );
-    }
-
-    if let Some(supersedes) = input.supersedes {
-        ensure!(supersedes > 0, "无效的 supersedes 帖子编号");
-        ensure!(
-            db.prepare_cached("SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2")?
-                .exists(params![supersedes, &input.requirement])?,
-            "替代的目标帖子不存在或不属于当前会话"
-        );
-    }
+    validate_post_refs_in_db(db, &input.requirement, input.reply_to, input.supersedes)?;
 
     if input.author_kind == BoardAuthorKind::Worker {
         let task_id = author_task_id
@@ -1189,12 +1265,13 @@ fn active_upstream_handoffs(
     Ok(rows)
 }
 
-fn unread_mentions_for_task(
+fn mentions_after(
     db: &Connection,
     requirement: &str,
     task_id: &str,
     task_key: &str,
     after_post_id: i64,
+    include_all: bool,
 ) -> Result<Vec<BoardPost>> {
     let mut stmt = db.prepare_cached(&format!(
         "SELECT {BOARD_POST_COLUMNS}
@@ -1208,7 +1285,10 @@ fn unread_mentions_for_task(
                WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
            )
            AND (
-               EXISTS(SELECT 1 FROM json_each(p.mentions) m WHERE m.value = ?4)
+               EXISTS(
+                   SELECT 1 FROM json_each(p.mentions) m
+                   WHERE m.value = ?4 OR m.value = ?5
+               )
                OR (
                    p.reply_to IS NOT NULL
                    AND EXISTS(
@@ -1221,10 +1301,28 @@ fn unread_mentions_for_task(
            )
          ORDER BY p.id ASC"
     ))?;
+    let extra_mention = if include_all {
+        ALL_MENTION_KEY
+    } else {
+        task_key
+    };
     let rows = stmt
-        .query_map(params![requirement, after_post_id, task_id, task_key], row_to_post)?
+        .query_map(
+            params![requirement, after_post_id, task_id, task_key, extra_mention],
+            row_to_post,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+fn unread_mentions_for_task(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    task_key: &str,
+    after_post_id: i64,
+) -> Result<Vec<BoardPost>> {
+    mentions_after(db, requirement, task_id, task_key, after_post_id, false)
 }
 
 /// Assembles active contracts, pinned posts, upstream dependency handoffs, and unread mentions for a task.
@@ -1668,14 +1766,7 @@ pub fn set_post_pinned(
         params![i64::from(pinned), post_id, requirement],
     )?;
     ensure!(changed == 1, "公告板帖子不存在或不属于当前会话");
-    db.query_row(
-        &format!(
-            "SELECT {BOARD_POST_COLUMNS} FROM board_posts p WHERE p.id = ?1 AND p.requirement = ?2"
-        ),
-        params![post_id, requirement],
-        row_to_post,
-    )
-    .map_err(Into::into)
+    get_post(db, requirement, post_id)?.context("公告板帖子不存在或不属于当前会话")
 }
 
 /// Lists non-superseded posts strictly newer than `after_post_id` that should be pushed live to
@@ -1690,41 +1781,7 @@ pub(crate) fn live_mentions_after(
     task_key: &str,
     after_post_id: i64,
 ) -> Result<Vec<BoardPost>> {
-    let mut stmt = db.prepare_cached(&format!(
-        "SELECT {BOARD_POST_COLUMNS}
-         FROM board_posts p
-         WHERE p.requirement = ?1
-           AND p.id > ?2
-           AND (p.author_task_id IS NULL OR p.author_task_id != ?3)
-           AND p.author_key != ?4
-           AND NOT EXISTS(
-               SELECT 1 FROM board_posts newer
-               WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
-           )
-           AND (
-               EXISTS(
-                   SELECT 1 FROM json_each(p.mentions) m
-                   WHERE m.value = ?4 OR m.value = ?5
-               )
-               OR (
-                   p.reply_to IS NOT NULL
-                   AND EXISTS(
-                       SELECT 1 FROM board_posts parent
-                       WHERE parent.id = p.reply_to
-                         AND parent.requirement = p.requirement
-                         AND (parent.author_task_id = ?3 OR parent.author_key = ?4)
-                   )
-               )
-           )
-         ORDER BY p.id ASC"
-    ))?;
-    let rows = stmt
-        .query_map(
-            params![requirement, after_post_id, task_id, task_key, ALL_MENTION_KEY],
-            row_to_post,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    mentions_after(db, requirement, task_id, task_key, after_post_id, true)
 }
 
 /// Records that live board mentions up to `post_id` were appended to a running worker, advancing
@@ -1883,6 +1940,55 @@ pub(crate) fn record_manual_wake(
         .context("更新人工唤醒游标后记录缺失")
 }
 
+pub(super) enum TaskWakeResult {
+    Skipped,
+    Woken(BoardEvent),
+    Tripped(BoardBreakerReason),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_wake_task(
+    db: &Connection,
+    root: &str,
+    input: &BoardWakeInput,
+    depends_on: Option<&[String]>,
+    expected_state: &str,
+    stage: &str,
+    limits: &BoardCircuitLimits,
+) -> Result<TaskWakeResult> {
+    if let Some(deps) = depends_on
+        && !deps_ready_in_db(db, &input.requirement, deps)?
+    {
+        return Ok(TaskWakeResult::Skipped);
+    }
+    match check_and_record_wake(db, input, limits)? {
+        BoardWakeOutcome::IgnoredSelfMention => Ok(TaskWakeResult::Skipped),
+        BoardWakeOutcome::Allowed { cursor, rework, .. } => {
+            let updated = db.execute(
+                "UPDATE tasks SET state = 'waiting', stage = ?1, error = NULL
+                 WHERE id = ?2 AND state = ?3",
+                params![stage, &input.target_task_id, expected_state],
+            )?;
+            if updated == 1 {
+                if rework {
+                    invalidate_ready_downstream_tasks(db, &input.requirement, &input.target_task_id)?;
+                }
+                Ok(TaskWakeResult::Woken(BoardEvent::WakeRecorded {
+                    root: root.to_owned(),
+                    requirement: input.requirement.clone(),
+                    task_id: input.target_task_id.clone(),
+                    waker_key: input.waker_key.clone(),
+                    rework,
+                    cursor,
+                }))
+            } else {
+                Ok(TaskWakeResult::Skipped)
+            }
+        }
+        BoardWakeOutcome::Tripped { reason, .. } => Ok(TaskWakeResult::Tripped(reason)),
+    }
+}
+
 /// Wakes any `sleeping` tasks in `requirement` whose `dependsOn` are now all `artifact_ready`
 /// and whose `sleep_after_post_id` watermark already has missed relevant posts (for example,
 /// when a mention or upstream handoff arrived while the dependency was still running).
@@ -1935,39 +2041,25 @@ pub(crate) fn wake_unblocked_sleeping_tasks(
         let Some(trigger_post) = missed.last() else {
             continue;
         };
-        match check_and_record_wake(
+        match try_wake_task(
             db,
+            root,
             &BoardWakeInput {
                 requirement: requirement.to_owned(),
-                target_task_id: task_id.clone(),
+                target_task_id: task_id,
                 waker_kind: trigger_post.author_kind,
                 waker_task_id: trigger_post.author_task_id.clone(),
                 waker_key: trigger_post.author_key.clone(),
                 rework: false,
             },
+            None,
+            "sleeping",
+            "等待公告板唤醒",
             limits,
         )? {
-            BoardWakeOutcome::IgnoredSelfMention => {}
-            BoardWakeOutcome::Allowed { cursor, rework, .. } => {
-                let updated = db.execute(
-                    "UPDATE tasks SET state = 'waiting', stage = '等待公告板唤醒', error = NULL
-                     WHERE id = ?1 AND state = 'sleeping'",
-                    [&task_id],
-                )?;
-                if updated == 1 {
-                    wake_events.push(BoardEvent::WakeRecorded {
-                        root: root.to_owned(),
-                        requirement: requirement.to_owned(),
-                        task_id,
-                        waker_key: trigger_post.author_key.clone(),
-                        rework,
-                        cursor,
-                    });
-                }
-            }
-            BoardWakeOutcome::Tripped { reason, .. } => {
-                breaker_trips.push(reason);
-            }
+            TaskWakeResult::Skipped => {}
+            TaskWakeResult::Woken(ev) => wake_events.push(ev),
+            TaskWakeResult::Tripped(reason) => breaker_trips.push(reason),
         }
     }
     Ok((wake_events, breaker_trips))
@@ -2090,11 +2182,9 @@ impl BoardEventHook for RuntimeBoardRouter {
                     super::watchdog::on_transition(st, &root, &requirement);
                 }
             }
-            BoardEvent::WakeRecorded { requirement, .. }
-            | BoardEvent::SleepStateCleared { requirement, .. }
-            | BoardEvent::SleepIntentAborted { requirement, .. } => {
-                st.watchdog.note_progress(&requirement);
-            }
+            BoardEvent::WakeRecorded { .. }
+            | BoardEvent::SleepStateCleared { .. }
+            | BoardEvent::SleepIntentAborted { .. } => {}
         }
     }
 }
@@ -2170,39 +2260,7 @@ fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<(
             }));
         }
 
-        let mut task_stmt = db.prepare_cached(
-            "SELECT id, plan_key, state, definition
-             FROM tasks
-             WHERE requirement = ?1 AND enabled = 1
-             ORDER BY ordinal, rowid",
-        )?;
-        struct ActiveTask {
-            id: String,
-            key: String,
-            state: String,
-            depends_on: Vec<String>,
-        }
-        let active_tasks: Vec<ActiveTask> = task_stmt
-            .query_map([requirement], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .filter_map(|(id, plan_key, state, definition)| {
-                let key = normalize_key(&plan_key).ok()??;
-                Some(ActiveTask {
-                    id,
-                    key,
-                    state,
-                    depends_on: extract_depends_on(&definition),
-                })
-            })
-            .collect();
+        let active_tasks = load_active_tasks(db, requirement)?;
 
         let is_self_task = |t: &ActiveTask| -> bool {
             post.author_task_id.as_deref() == Some(t.id.as_str()) || post.author_key == t.key
@@ -2330,85 +2388,38 @@ fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<(
                         need_schedule = true;
                     }
                 }
-                "sleeping" if allow_sleep_wake => {
-                    if !deps_ready_in_db(db, requirement, &task.depends_on)? {
-                        continue;
-                    }
-                    let outcome = check_and_record_wake(
+                state @ ("sleeping" | "artifact_ready")
+                    if (state == "sleeping" && allow_sleep_wake)
+                        || (state == "artifact_ready" && explicit && pre_candidate) =>
+                {
+                    let rework = state == "artifact_ready";
+                    let stage = if rework {
+                        "等待公告板返工"
+                    } else {
+                        "等待公告板唤醒"
+                    };
+                    match try_wake_task(
                         db,
+                        root,
                         &BoardWakeInput {
                             requirement: requirement.clone(),
                             target_task_id: task.id.clone(),
                             waker_kind: post.author_kind,
                             waker_task_id: post.author_task_id.clone(),
                             waker_key: post.author_key.clone(),
-                            rework: false,
+                            rework,
                         },
+                        Some(&task.depends_on),
+                        state,
+                        stage,
                         &limits,
-                    )?;
-                    match outcome {
-                        BoardWakeOutcome::IgnoredSelfMention => {}
-                        BoardWakeOutcome::Allowed { cursor, rework, .. } => {
-                            let updated = db.execute(
-                                "UPDATE tasks SET state = 'waiting', stage = '等待公告板唤醒', error = NULL
-                                 WHERE id = ?1 AND state = 'sleeping'",
-                                [&task.id],
-                            )?;
-                            if updated == 1 {
-                                need_schedule = true;
-                                wake_events.push(BoardEvent::WakeRecorded {
-                                    root: root.to_owned(),
-                                    requirement: requirement.clone(),
-                                    task_id: task.id.clone(),
-                                    waker_key: post.author_key.clone(),
-                                    rework,
-                                    cursor,
-                                });
-                            }
+                    )? {
+                        TaskWakeResult::Skipped => {}
+                        TaskWakeResult::Woken(ev) => {
+                            need_schedule = true;
+                            wake_events.push(ev);
                         }
-                        BoardWakeOutcome::Tripped { reason, .. } => {
-                            breaker_trips.push(reason);
-                        }
-                    }
-                }
-                "artifact_ready" if explicit && pre_candidate => {
-                    if !deps_ready_in_db(db, requirement, &task.depends_on)? {
-                        continue;
-                    }
-                    let outcome = check_and_record_wake(
-                        db,
-                        &BoardWakeInput {
-                            requirement: requirement.clone(),
-                            target_task_id: task.id.clone(),
-                            waker_kind: post.author_kind,
-                            waker_task_id: post.author_task_id.clone(),
-                            waker_key: post.author_key.clone(),
-                            rework: true,
-                        },
-                        &limits,
-                    )?;
-                    match outcome {
-                        BoardWakeOutcome::IgnoredSelfMention => {}
-                        BoardWakeOutcome::Allowed { cursor, rework, .. } => {
-                            let updated = db.execute(
-                                "UPDATE tasks SET state = 'waiting', stage = '等待公告板返工', error = NULL
-                                 WHERE id = ?1 AND state = 'artifact_ready'",
-                                [&task.id],
-                            )?;
-                            if updated == 1 {
-                                invalidate_ready_downstream_tasks(db, requirement, &task.id)?;
-                                need_schedule = true;
-                                wake_events.push(BoardEvent::WakeRecorded {
-                                    root: root.to_owned(),
-                                    requirement: requirement.clone(),
-                                    task_id: task.id.clone(),
-                                    waker_key: post.author_key.clone(),
-                                    rework,
-                                    cursor,
-                                });
-                            }
-                        }
-                        BoardWakeOutcome::Tripped { reason, .. } => {
+                        TaskWakeResult::Tripped(reason) => {
                             breaker_trips.push(reason);
                         }
                     }

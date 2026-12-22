@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
@@ -143,6 +143,13 @@ impl WatchdogIssue {
         )
     }
 
+    const fn blocker_post_id(&self) -> Option<i64> {
+        match self {
+            Self::UnresolvedBlocker { post_id, .. } => Some(*post_id),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub(crate) fn fingerprint(&self) -> String {
         match self {
@@ -250,6 +257,28 @@ struct IncidentState {
     blocker_post_id: Option<i64>,
 }
 
+impl IncidentState {
+    fn new(
+        rev: i64,
+        issue: &WatchdogIssue,
+        level: WatchdogLevel,
+        now_ms: i64,
+        l1_woke_tasks: bool,
+        l2_escalated: bool,
+    ) -> Self {
+        Self {
+            rev,
+            fingerprint: issue.fingerprint(),
+            level,
+            last_action_at: now_ms,
+            l1_woke_tasks,
+            l2_escalated,
+            involved_task_ids: issue.involved_task_ids(),
+            blocker_post_id: issue.blocker_post_id(),
+        }
+    }
+}
+
 struct WatchdogInner {
     clock: Arc<dyn Clock>,
     config: WatchdogConfig,
@@ -308,18 +337,6 @@ impl InFlightGuard<'_> {
         inner.in_flight.remove(&self.session_id);
         self.released = true;
         false
-    }
-
-    fn release(mut self) {
-        if !self.released {
-            self.watchdog
-                .inner
-                .lock()
-                .expect("watchdog lock poisoned")
-                .in_flight
-                .remove(&self.session_id);
-            self.released = true;
-        }
     }
 }
 
@@ -397,10 +414,6 @@ impl Watchdog {
             .incidents
             .contains_key(session_id)
     }
-
-    /// Notes incremental activity on `session_id` without erasing an active L1/L2 escalation
-    /// until genuine task completion or blocker resolution is confirmed.
-    pub(crate) fn note_progress(&self, _session_id: &str) {}
 
     /// Lazily spawns the lightweight periodic scan timer if not already running.
     /// Holds only `Weak<State>` so dropping [`State`] never leaks or cycles.
@@ -561,38 +574,9 @@ pub(crate) fn scan_once(st: &Arc<State>) -> Result<Vec<(String, WatchdogAction)>
     Ok(actions)
 }
 
-#[derive(Debug, Clone)]
-struct TaskSnapshot {
-    id: String,
-    key: String,
-    state: String,
-    depends_on: Vec<String>,
-}
-
-fn extract_depends_on_json(definition: &str) -> Vec<String> {
-    let Ok(parsed) = serde_json::from_str::<Value>(definition) else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    let mut deps = Vec::new();
-    for raw in parsed["dependsOn"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        if let Ok(Some(key)) = board::normalize_key(raw)
-            && seen.insert(key.clone())
-        {
-            deps.push(key);
-        }
-    }
-    deps
-}
-
 struct SessionObservation {
     rev: i64,
-    tasks: Vec<TaskSnapshot>,
+    tasks: Vec<board::ActiveTask>,
     cursors: HashMap<String, board::BoardCursor>,
     has_sleeping: bool,
     has_worker_blocker: bool,
@@ -627,32 +611,7 @@ fn observe_session(
     }
 
     let rev = r["rev"].as_i64().context("缺少会话版本")?;
-    let mut task_stmt = db.prepare_cached(
-        "SELECT id, plan_key, state, definition
-         FROM tasks WHERE requirement = ?1 AND enabled = 1
-         ORDER BY ordinal, rowid",
-    )?;
-    let tasks: Vec<TaskSnapshot> = task_stmt
-        .query_map([session_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter_map(|(id, plan_key, state, definition)| {
-            let key = board::normalize_key(&plan_key).ok()??;
-            Some(TaskSnapshot {
-                id,
-                key,
-                state,
-                depends_on: extract_depends_on_json(&definition),
-            })
-        })
-        .collect();
+    let tasks = board::load_active_tasks(db, session_id)?;
 
     let mut cursors = HashMap::new();
     for cur in board::list_cursors(db, session_id)? {
@@ -703,7 +662,15 @@ fn observe_session(
 
     let mut issue = detect_structural_issue(&tasks, &cursors);
     if issue.is_none() && include_timed {
-        issue = detect_timed_issue(db, session_id, &tasks, &cursors, now_ms, config)?;
+        issue = detect_timed_issue(
+            db,
+            session_id,
+            &tasks,
+            &cursors,
+            now_ms,
+            config,
+            has_worker_blocker,
+        )?;
     }
 
     Ok(Some(SessionObservation {
@@ -717,13 +684,13 @@ fn observe_session(
 }
 
 fn detect_structural_issue(
-    tasks: &[TaskSnapshot],
+    tasks: &[board::ActiveTask],
     cursors: &HashMap<String, board::BoardCursor>,
 ) -> Option<WatchdogIssue> {
-    let by_key: BTreeMap<&str, &TaskSnapshot> =
+    let by_key: BTreeMap<&str, &board::ActiveTask> =
         tasks.iter().map(|t| (t.key.as_str(), t)).collect();
 
-    let sleeping: Vec<&TaskSnapshot> = tasks.iter().filter(|t| t.state == "sleeping").collect();
+    let sleeping: Vec<&board::ActiveTask> = tasks.iter().filter(|t| t.state == "sleeping").collect();
     if sleeping.is_empty() {
         return None;
     }
@@ -815,7 +782,7 @@ fn detect_structural_issue(
 }
 
 fn find_wait_cycle(
-    by_key: &BTreeMap<&str, &TaskSnapshot>,
+    by_key: &BTreeMap<&str, &board::ActiveTask>,
     cursors: &HashMap<String, board::BoardCursor>,
 ) -> Option<Vec<String>> {
     let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -856,7 +823,7 @@ fn find_wait_cycle(
     fn dfs<'a>(
         node: &'a str,
         edges: &BTreeMap<&'a str, BTreeSet<&'a str>>,
-        by_key: &BTreeMap<&'a str, &TaskSnapshot>,
+        by_key: &BTreeMap<&'a str, &board::ActiveTask>,
         colors: &mut HashMap<&'a str, Color>,
         stack: &mut Vec<&'a str>,
     ) -> Option<Vec<String>> {
@@ -910,7 +877,7 @@ fn find_wait_cycle(
 
 fn is_wait_target_alive(
     target: &str,
-    by_key: &BTreeMap<&str, &TaskSnapshot>,
+    by_key: &BTreeMap<&str, &board::ActiveTask>,
     cursors: &HashMap<String, board::BoardCursor>,
     visiting: &mut HashSet<String>,
 ) -> bool {
@@ -948,13 +915,14 @@ fn is_wait_target_alive(
 fn detect_timed_issue(
     db: &Connection,
     session_id: &str,
-    tasks: &[TaskSnapshot],
+    tasks: &[board::ActiveTask],
     cursors: &HashMap<String, board::BoardCursor>,
     now_ms: i64,
     config: &WatchdogConfig,
+    has_worker_blocker: bool,
 ) -> Result<Option<WatchdogIssue>> {
     // 4. Timed-out sleeping tasks.
-    let mut timed_out: Vec<(&TaskSnapshot, i64)> = Vec::new();
+    let mut timed_out: Vec<(&board::ActiveTask, i64)> = Vec::new();
     for task in tasks {
         if task.state != "sleeping" {
             continue;
@@ -982,6 +950,10 @@ fn detect_timed_issue(
         }));
     }
 
+    if !has_worker_blocker {
+        return Ok(None);
+    }
+
     // 5. Unresolved worker blockers exceeding blocker_timeout_ms.
     let active = board::read_posts(
         db,
@@ -992,9 +964,9 @@ fn detect_timed_issue(
             ..Default::default()
         },
     )?;
-    let task_by_id: HashMap<&str, &TaskSnapshot> =
+    let task_by_id: HashMap<&str, &board::ActiveTask> =
         tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-    for post in &active.posts {
+    for (idx, post) in active.posts.iter().enumerate() {
         if post.kind != board::BoardPostKind::Blocker
             || post.author_kind != board::BoardAuthorKind::Worker
         {
@@ -1011,8 +983,8 @@ fn detect_timed_issue(
                 Some(_) => {}
             }
         }
-        let resolved = active.posts.iter().any(|later| {
-            if later.id <= post.id || later.author_key == post.author_key {
+        let resolved = active.posts[idx + 1..].iter().any(|later| {
+            if later.author_key == post.author_key {
                 return false;
             }
             if later.reply_to == Some(post.id) {
@@ -1063,6 +1035,7 @@ fn incident_resolved(
                 blocker_timeout_ms: 0,
                 ..WatchdogConfig::default()
             },
+            obs.has_worker_blocker,
         )?
         .is_some_and(|issue| matches!(issue, WatchdogIssue::UnresolvedBlocker { post_id: id, .. } if id == post_id));
         return Ok(!still_open);
@@ -1077,6 +1050,56 @@ fn incident_resolved(
         }
     });
     Ok(any_completed_or_removed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_watchdog_post(
+    db: &Connection,
+    session_id: &str,
+    rev: i64,
+    level: WatchdogLevel,
+    issue: &WatchdogIssue,
+    fp: &str,
+    summary: &str,
+    kind: board::BoardPostKind,
+    body: String,
+    mentions: Vec<String>,
+    limits: &board::BoardCircuitLimits,
+) -> Result<i64> {
+    let post = board::create_post(
+        db,
+        &board::BoardPostInput {
+            requirement: session_id.to_owned(),
+            rev: Some(rev),
+            author_kind: board::BoardAuthorKind::System,
+            author_task_id: None,
+            author_key: String::new(),
+            author_attempt: None,
+            kind,
+            body,
+            mentions,
+            reply_to: issue.blocker_post_id(),
+            supersedes: None,
+            pinned: false,
+        },
+        limits,
+    )?;
+    log(
+        db,
+        session_id,
+        None,
+        None,
+        &json!({
+            "kind": "watchdog",
+            "level": level.as_str(),
+            "rev": rev,
+            "issue": issue.kind(),
+            "fingerprint": fp,
+            "postId": post.id,
+            "summary": summary,
+        }),
+    )?;
+    Ok(post.id)
 }
 
 /// Evaluates `session_id` deterministically and performs at most one progressive Watchdog step
@@ -1193,44 +1216,20 @@ pub(crate) fn check_session(
             let summary = issue.summary();
             match level {
                 WatchdogLevel::L1 => {
-                    let mentions = issue.involved_task_keys();
-                    let post = board::create_post(
-                        db,
-                        &board::BoardPostInput {
-                            requirement: session_id.to_owned(),
-                            rev: Some(obs.rev),
-                            author_kind: board::BoardAuthorKind::System,
-                            author_task_id: None,
-                            author_key: String::new(),
-                            author_attempt: None,
-                            kind: board::BoardPostKind::Notice,
-                            body: format!(
-                                "[Watchdog L1 轻推] {summary}。请相关任务核对公告板最新状态、打破等待或明确上报 @lead。"
-                            ),
-                            mentions,
-                            reply_to: match &issue {
-                                WatchdogIssue::UnresolvedBlocker { post_id, .. } => Some(*post_id),
-                                _ => None,
-                            },
-                            supersedes: None,
-                            pinned: false,
-                        },
-                        &limits,
-                    )?;
-                    log(
+                    let nudge_post_id = record_watchdog_post(
                         db,
                         session_id,
-                        None,
-                        None,
-                        &json!({
-                            "kind": "watchdog",
-                            "level": WatchdogLevel::L1.as_str(),
-                            "rev": obs.rev,
-                            "issue": issue.kind(),
-                            "fingerprint": fp,
-                            "postId": post.id,
-                            "summary": summary,
-                        }),
+                        obs.rev,
+                        WatchdogLevel::L1,
+                        &issue,
+                        &fp,
+                        &summary,
+                        board::BoardPostKind::Notice,
+                        format!(
+                            "[Watchdog L1 轻推] {summary}。请相关任务核对公告板最新状态、打破等待或明确上报 @lead。"
+                        ),
+                        issue.involved_task_keys(),
+                        &limits,
                     )?;
 
                     let mut woke_any = false;
@@ -1242,30 +1241,24 @@ pub(crate) fn check_session(
                         match task.state.as_str() {
                             "running" => notify_running.push(tid),
                             "sleeping" => {
-                                if !board::deps_ready_in_db(db, session_id, &task.depends_on)? {
-                                    continue;
-                                }
-                                let outcome = board::check_and_record_wake(
+                                let res = board::try_wake_task(
                                     db,
+                                    root,
                                     &board::BoardWakeInput {
                                         requirement: session_id.to_owned(),
-                                        target_task_id: tid.clone(),
+                                        target_task_id: tid,
                                         waker_kind: board::BoardAuthorKind::System,
                                         waker_task_id: None,
                                         waker_key: board::SYSTEM_KEY.to_owned(),
                                         rework: false,
                                     },
+                                    Some(&task.depends_on),
+                                    "sleeping",
+                                    "Watchdog L1 唤醒",
                                     &limits,
                                 )?;
-                                if matches!(outcome, board::BoardWakeOutcome::Allowed { .. }) {
-                                    let changed = db.execute(
-                                        "UPDATE tasks SET state = 'waiting', stage = 'Watchdog L1 唤醒', error = NULL
-                                         WHERE id = ?1 AND state = 'sleeping'",
-                                        [&tid],
-                                    )?;
-                                    if changed == 1 {
-                                        woke_any = true;
-                                    }
+                                if matches!(res, board::TaskWakeResult::Woken(_)) {
+                                    woke_any = true;
                                 }
                             }
                             _ => {}
@@ -1274,78 +1267,47 @@ pub(crate) fn check_session(
                     Ok(CommitPlan::L1 {
                         issue,
                         rev: obs.rev,
-                        nudge_post_id: post.id,
+                        nudge_post_id,
                         woke_any,
                         notify_running,
                     })
                 }
                 WatchdogLevel::L2 => {
-                    let post = board::create_post(
-                        db,
-                        &board::BoardPostInput {
-                            requirement: session_id.to_owned(),
-                            rev: Some(obs.rev),
-                            author_kind: board::BoardAuthorKind::System,
-                            author_task_id: None,
-                            author_key: String::new(),
-                            author_attempt: None,
-                            kind: board::BoardPostKind::Blocker,
-                            body: format!(
-                                "[Watchdog L2 升级裁决] {summary}。L1 公告板轻推未能恢复推进，请 @coordinator 立即裁决或调整任务。"
-                            ),
-                            mentions: vec![board::COORDINATOR_KEY.to_owned()],
-                            reply_to: match &issue {
-                                WatchdogIssue::UnresolvedBlocker { post_id, .. } => Some(*post_id),
-                                _ => None,
-                            },
-                            supersedes: None,
-                            pinned: false,
-                        },
-                        &limits,
-                    )?;
-                    log(
+                    let blocker_post_id = record_watchdog_post(
                         db,
                         session_id,
-                        None,
-                        None,
-                        &json!({
-                            "kind": "watchdog",
-                            "level": WatchdogLevel::L2.as_str(),
-                            "rev": obs.rev,
-                            "issue": issue.kind(),
-                            "fingerprint": fp,
-                            "postId": post.id,
-                            "summary": summary,
-                        }),
+                        obs.rev,
+                        WatchdogLevel::L2,
+                        &issue,
+                        &fp,
+                        &summary,
+                        board::BoardPostKind::Blocker,
+                        format!(
+                            "[Watchdog L2 升级裁决] {summary}。L1 公告板轻推未能恢复推进，请 @coordinator 立即裁决或调整任务。"
+                        ),
+                        vec![board::COORDINATOR_KEY.to_owned()],
+                        &limits,
                     )?;
                     Ok(CommitPlan::L2 {
                         issue,
                         rev: obs.rev,
-                        blocker_post_id: post.id,
+                        blocker_post_id,
                     })
                 }
                 WatchdogLevel::L3 => {
                     let pause_reason =
                         format!("Watchdog L3 已暂停会话：{summary}，请人工介入处理。");
-                    let post = board::create_post(
+                    record_watchdog_post(
                         db,
-                        &board::BoardPostInput {
-                            requirement: session_id.to_owned(),
-                            rev: Some(obs.rev),
-                            author_kind: board::BoardAuthorKind::System,
-                            author_task_id: None,
-                            author_key: String::new(),
-                            author_attempt: None,
-                            kind: board::BoardPostKind::Notice,
-                            body: format!("[Watchdog L3 暂停通知] {pause_reason}"),
-                            mentions: vec![board::USER_KEY.to_owned()],
-                            reply_to: match &issue {
-                                WatchdogIssue::UnresolvedBlocker { post_id, .. } => Some(*post_id),
-                                _ => None,
-                            },
-                            supersedes: None,
-                            pinned: false,
-                        },
+                        session_id,
+                        obs.rev,
+                        WatchdogLevel::L3,
+                        &issue,
+                        &fp,
+                        &summary,
+                        board::BoardPostKind::Notice,
+                        format!("[Watchdog L3 暂停通知] {pause_reason}"),
+                        vec![board::USER_KEY.to_owned()],
                         &limits,
                     )?;
                     db.execute(
@@ -1356,21 +1318,6 @@ pub(crate) fn check_session(
                         "UPDATE tasks SET state = 'stopped', stage = '已停止'
                          WHERE requirement = ?1 AND enabled = 1 AND state IN ('waiting', 'running')",
                         [session_id],
-                    )?;
-                    log(
-                        db,
-                        session_id,
-                        None,
-                        None,
-                        &json!({
-                            "kind": "watchdog",
-                            "level": WatchdogLevel::L3.as_str(),
-                            "rev": obs.rev,
-                            "issue": issue.kind(),
-                            "fingerprint": fp,
-                            "postId": post.id,
-                            "summary": summary,
-                        }),
                     )?;
                     Ok(CommitPlan::L3 {
                         issue,
@@ -1408,22 +1355,10 @@ pub(crate) fn check_session(
                     let mut inner = st.watchdog.inner.lock().expect("watchdog lock poisoned");
                     inner.incidents.insert(
                         session_id.to_owned(),
-                        IncidentState {
-                            rev,
-                            fingerprint: issue.fingerprint(),
-                            level: WatchdogLevel::L1,
-                            last_action_at: now_ms,
-                            l1_woke_tasks: woke_any,
-                            l2_escalated: false,
-                            involved_task_ids: issue.involved_task_ids(),
-                            blocker_post_id: match &issue {
-                                WatchdogIssue::UnresolvedBlocker { post_id, .. } => Some(*post_id),
-                                _ => None,
-                            },
-                        },
+                        IncidentState::new(rev, &issue, WatchdogLevel::L1, now_ms, woke_any, false),
                     );
                 }
-                in_flight.release();
+                drop(in_flight);
                 st.watchdog.ensure_started(st);
                 for tid in notify_running {
                     st.notify(&format!("board_mention:{tid}:{nudge_post_id}"));
@@ -1445,22 +1380,10 @@ pub(crate) fn check_session(
                     let mut inner = st.watchdog.inner.lock().expect("watchdog lock poisoned");
                     inner.incidents.insert(
                         session_id.to_owned(),
-                        IncidentState {
-                            rev,
-                            fingerprint: issue.fingerprint(),
-                            level: WatchdogLevel::L2,
-                            last_action_at: now_ms,
-                            l1_woke_tasks: false,
-                            l2_escalated: true,
-                            involved_task_ids: issue.involved_task_ids(),
-                            blocker_post_id: match &issue {
-                                WatchdogIssue::UnresolvedBlocker { post_id, .. } => Some(*post_id),
-                                _ => None,
-                            },
-                        },
+                        IncidentState::new(rev, &issue, WatchdogLevel::L2, now_ms, false, true),
                     );
                 }
-                in_flight.release();
+                drop(in_flight);
                 let escalated = super::enqueue_board_escalation(
                     st,
                     root,
@@ -1486,7 +1409,7 @@ pub(crate) fn check_session(
             }
             CommitPlan::L3 { issue, summary } => {
                 st.watchdog.reset_session(session_id);
-                in_flight.release();
+                drop(in_flight);
                 st.cancel(session_id, None);
                 st.notify("attention");
                 crate::gateway::repo_notice(

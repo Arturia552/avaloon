@@ -1156,29 +1156,30 @@ fn load_task_board_meta(
         };
 
         let unread_mentions = match by_req.get(requirement) {
-            Some(index) if !task_key.is_empty() => index
-                .posts
-                .iter()
-                .filter(|post| {
-                    if post.id <= last_read
-                        || index.superseded_ids.contains(&post.id)
-                        || post.author_task_id.as_deref() == Some(task_id)
-                        || post.author_key == task_key
-                    {
-                        return false;
-                    }
-                    if post.mentions.iter().any(|m| m == &task_key) {
-                        return true;
-                    }
-                    post.reply_to
-                        .and_then(|parent_id| index.post_idx.get(&parent_id))
-                        .and_then(|&idx| index.posts.get(idx))
-                        .is_some_and(|parent| {
-                            parent.author_task_id.as_deref() == Some(task_id)
-                                || parent.author_key == task_key
-                        })
-                })
-                .count(),
+            Some(index) if !task_key.is_empty() => {
+                let start = index.posts.partition_point(|post| post.id <= last_read);
+                index.posts[start..]
+                    .iter()
+                    .filter(|post| {
+                        if index.superseded_ids.contains(&post.id)
+                            || post.author_task_id.as_deref() == Some(task_id)
+                            || post.author_key == task_key
+                        {
+                            return false;
+                        }
+                        if post.mentions.iter().any(|m| m == &task_key) {
+                            return true;
+                        }
+                        post.reply_to
+                            .and_then(|parent_id| index.post_idx.get(&parent_id))
+                            .and_then(|&idx| index.posts.get(idx))
+                            .is_some_and(|parent| {
+                                parent.author_task_id.as_deref() == Some(task_id)
+                                    || parent.author_key == task_key
+                            })
+                    })
+                    .count()
+            }
             _ => 0,
         };
         out.push((sleep, unread_mentions));

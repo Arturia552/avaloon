@@ -319,8 +319,7 @@ fn load_board_post_by_id(
     s: &str,
     post_id: i64,
 ) -> Result<Option<board::BoardPost>> {
-    let posts = board::list_all_posts(db, s)?;
-    Ok(posts.into_iter().find(|p| p.id == post_id))
+    board::get_post(db, s, post_id)
 }
 
 fn build_coordinator_board_context(
@@ -626,29 +625,10 @@ fn wake_task_for_instruction(
             stop.push("candidate".to_owned());
             rev
         }
-        "sleeping" => {
-            board::clear_sleep_state(db, s, target)?;
-            let session_state = field(r, "state")?;
-            if session_state == "paused" {
-                db.execute(
-                    "UPDATE tasks SET state='stopped',stage='已停止',error=NULL WHERE id=?",
-                    [target],
-                )?;
-            } else {
-                db.execute(
-                    "UPDATE tasks SET state='waiting',stage='等待依赖',error=NULL WHERE id=?",
-                    [target],
-                )?;
-                if session_state != "running" {
-                    db.execute(
-                        "UPDATE sessions SET state='running',error=NULL WHERE id=?",
-                        [s],
-                    )?;
-                }
+        state @ ("sleeping" | "failed" | "stopped" | "resume_failed") => {
+            if state == "sleeping" {
+                board::clear_sleep_state(db, s, target)?;
             }
-            r["rev"].as_i64().context("缺少会话版本")?
-        }
-        state @ ("failed" | "stopped" | "resume_failed") => {
             let session_state = field(r, "state")?;
             if session_state == "paused" && state != "resume_failed" {
                 db.execute(
@@ -711,21 +691,7 @@ pub(super) fn route_escalation_task_message(
         params![s, target],
     )?;
     ensure!(task["enabled"] == 1, "目标任务已被替换");
-    ensure!(
-        !matches!(
-            r["state"].as_str(),
-            Some(
-                "delivering"
-                    | "delivery_interrupted"
-                    | "merged"
-                    | "applied"
-                    | "handed_off"
-                    | "handing_off"
-                    | "deleting"
-            )
-        ),
-        "当前会话无法继续执行任务"
-    );
+    ensure!(!session_closed_for_tasks(&r), "当前会话无法继续执行任务");
     let correction = (decision.intent == Intent::Intervene)
         .then(|| json!({"retryCount": 0, "missedAttempts": [], "sourceMessages": []}));
     let created_at = now();
@@ -823,21 +789,7 @@ pub(super) fn route_task_message(
                 params![s, target],
             )?;
             ensure!(task["enabled"] == 1, "目标任务已被替换");
-            ensure!(
-                !matches!(
-                    r["state"].as_str(),
-                    Some(
-                        "delivering"
-                            | "delivery_interrupted"
-                            | "merged"
-                            | "applied"
-                            | "handed_off"
-                            | "handing_off"
-                            | "deleting"
-                    )
-                ),
-                "当前会话无法继续执行任务"
-            );
+            ensure!(!session_closed_for_tasks(&r), "当前会话无法继续执行任务");
             let source_ids = serde_json::to_string(&sources)?;
             if from_main {
                 db.execute(
@@ -937,22 +889,7 @@ pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Res
             if r["analyzing"] == 1 {
                 return Ok(None);
             }
-            let eligible = !session_read_only(&r)
-                && r["plan"].is_null()
-                && !task_analysis_paused(&r)
-                && r["rev"] == event["rev"]
-                && !matches!(
-                    r["state"].as_str(),
-                    Some(
-                        "delivering"
-                            | "delivery_interrupted"
-                            | "merged"
-                            | "applied"
-                            | "deleting"
-                            | "handing_off"
-                            | "handed_off"
-                    )
-                );
+            let eligible = board_escalation_eligible(&r) && r["rev"] == event["rev"];
             if !eligible {
                 db.execute(
                     "UPDATE timeline SET event = json_set(event, '$.status', 'skipped') WHERE id = ?",

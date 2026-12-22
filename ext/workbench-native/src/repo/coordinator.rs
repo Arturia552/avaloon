@@ -7,12 +7,12 @@ pub(crate) mod usage;
 use super::{
     AnalysisKind, CandidateAction, Decision, DiscussionStatus, Intent, ReviewRepair,
     ScheduleDependencyConflicts, analysis_session, awaiting_merge_command, board,
-    build_coordinator_context, candidate, coordinator_skill_references, delivery,
-    insert_analysis_reply, install_with_posts, log, log_agent_event, next_pending_analysis,
-    pending_plan, prepare_attachments, publish_decision_board_posts, repair_dependencies,
-    reply_excerpt, route_escalation_task_message, route_task_message, schedule, session_read_only,
-    task_analysis_paused, validate_decision_board_posts_in_db, validate_merge_request,
-    validate_schedule,
+    board_escalation_eligible, build_coordinator_context, candidate, coordinator_skill_references,
+    delivery, insert_analysis_reply, install_with_posts, log, log_agent_event,
+    next_pending_analysis, pending_plan, prepare_attachments, publish_decision_board_posts,
+    repair_dependencies, reply_excerpt, route_escalation_task_message, route_task_message,
+    schedule, session_read_only, validate_decision_board_posts_in_db,
+    validate_merge_request, validate_schedule,
 };
 use crate::{
     AgentConfig, State, files,
@@ -85,29 +85,11 @@ fn enqueue_board_escalation_with(
         ensure!(r["root"] == root, "会话不属于此仓库");
         if let Some(pid) = post_id {
             ensure!(
-                db.prepare_cached(
-                    "SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2"
-                )?
-                .exists(params![pid, session_id])?,
+                board::post_exists(db, session_id, pid)?,
                 "升级触发的公告板帖子不存在或不属于当前会话"
             );
         }
-        if session_read_only(&r)
-            || r["plan"].is_string()
-            || task_analysis_paused(&r)
-            || matches!(
-                r["state"].as_str(),
-                Some(
-                    "delivering"
-                        | "delivery_interrupted"
-                        | "merged"
-                        | "applied"
-                        | "deleting"
-                        | "handing_off"
-                        | "handed_off"
-                )
-            )
-        {
+        if !board_escalation_eligible(&r) {
             return Ok(None);
         }
         let rev = r["rev"].as_i64().context("缺少会话版本")?;
@@ -1178,18 +1160,14 @@ impl Analysis {
                     self.clear_running_message(db)?;
                 }
                 let result = if let Some(target) = target.as_deref() {
-                    if self.kind.is_board_escalation() {
-                        let (stopped, msg_id) =
-                            route_escalation_task_message(db, s, target, &d)?;
-                        let created_posts =
-                            publish_decision_board_posts(db, s, None, &d.board_posts)?;
-                        (stopped, None, false, created_posts, Some(msg_id))
+                    let (stopped, msg_id) = if self.kind.is_board_escalation() {
+                        route_escalation_task_message(db, s, target, &d)?
                     } else {
-                        let stopped = route_task_message(db, s, self.source, target, &d)?;
-                        let created_posts =
-                            publish_decision_board_posts(db, s, None, &d.board_posts)?;
-                        (stopped, None, false, created_posts, Some(self.source))
-                    }
+                        (route_task_message(db, s, self.source, target, &d)?, self.source)
+                    };
+                    let created_posts =
+                        publish_decision_board_posts(db, s, None, &d.board_posts)?;
+                    (stopped, None, false, created_posts, Some(msg_id))
                 } else {
                     let raw_input = context["messages"]
                         .as_array()
@@ -1235,23 +1213,16 @@ impl Analysis {
         if let Some(delivery) = pending {
             delivery.start();
         }
-        if verify {
-            let res = candidate(st, root, s, CandidateAction::Verify);
-            drop(guard);
-            for post in created_posts {
-                st.emit_board_event(board::BoardEvent::PostCreated {
-                    root: root.clone(),
-                    post,
-                });
-            }
-            return res;
-        }
+        let verify_res = verify.then(|| candidate(st, root, s, CandidateAction::Verify));
         drop(guard);
         for post in created_posts {
             st.emit_board_event(board::BoardEvent::PostCreated {
                 root: root.clone(),
                 post,
             });
+        }
+        if let Some(res) = verify_res {
+            return res;
         }
         if target.is_some() && matches!(d.intent, Intent::Reply | Intent::Clarify) {
             return Ok(());

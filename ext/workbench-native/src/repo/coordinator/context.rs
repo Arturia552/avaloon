@@ -213,7 +213,8 @@ fn project_tasks(
     }
 }
 
-fn retain_latest(items: &mut Vec<Value>, mut remaining: usize) {
+fn retain_latest(items: &mut Vec<Value>, mut remaining: usize) -> usize {
+    let mut used = 0usize;
     items.reverse();
     items.retain(|item| {
         let cost = chars(item) + 1;
@@ -221,9 +222,11 @@ fn retain_latest(items: &mut Vec<Value>, mut remaining: usize) {
             return false;
         }
         remaining -= cost;
+        used = used.saturating_add(cost);
         true
     });
     items.reverse();
+    used
 }
 
 fn project_history(model: &mut Value, next: &mut ContextSnapshot, budget: &Budget) {
@@ -347,9 +350,8 @@ fn project_board_bucket(
                 .and_then(|id| sent.get(&id))
                 .is_none_or(|old| *old != digest(item))
         });
-        retain_latest(items, budget);
+        used = retain_latest(items, budget);
         for item in items.iter() {
-            used = used.saturating_add(chars(item) + 1);
             if let Some(id) = item["id"].as_i64() {
                 sent.insert(id, digest(item));
             }
@@ -402,9 +404,8 @@ fn project_board(
                 .and_then(|tid| next.board.sleeping.get(tid))
                 .is_none_or(|old| *old != digest(item))
         });
-        retain_latest(sleeping, sleeping_base);
+        sleeping_used = retain_latest(sleeping, sleeping_base);
         for item in sleeping.iter() {
-            sleeping_used = sleeping_used.saturating_add(chars(item) + 1);
             if let Some(tid) = item["taskId"].as_str() {
                 next.board.sleeping.insert(tid.to_owned(), digest(item));
             }

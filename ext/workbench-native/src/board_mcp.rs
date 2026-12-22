@@ -5,8 +5,8 @@ use crate::{
     repo::{
         TaskWorkspace,
         board::{
-            self, BoardAuthorKind, BoardCircuitBreakerError, BoardCircuitLimits, BoardPostInput,
-            BoardPostKind, BoardReadQuery, BoardSleepInput, COORDINATOR_CURSOR_ID, COORDINATOR_KEY,
+            self, BoardAuthorKind, BoardCircuitLimits, BoardPostInput, BoardPostKind,
+            BoardReadQuery, BoardSleepInput, COORDINATOR_CURSOR_ID, COORDINATOR_KEY,
             MAX_POST_BODY_CHARS, MAX_READ_LIMIT, MAX_SLEEP_REASON_CHARS,
         },
     },
@@ -224,27 +224,6 @@ impl BoardTokenSpec {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone)]
-struct BoardTokenRecord {
-    root: String,
-    requirement: String,
-    rev: Option<i64>,
-    principal: BoardPrincipal,
-    limits: BoardCircuitLimits,
-}
-
-impl BoardTokenRecord {
-    fn from_spec(spec: BoardTokenSpec) -> Self {
-        Self {
-            root: spec.root,
-            requirement: spec.requirement,
-            rev: spec.rev,
-            principal: spec.principal,
-            limits: spec.limits,
-        }
-    }
 
     fn cursor_task_id(&self) -> Option<&str> {
         match &self.principal {
@@ -380,7 +359,7 @@ struct ServerLifecycle {
 #[derive(Default)]
 pub(crate) struct BoardMcpServer {
     lifecycle: Mutex<ServerLifecycle>,
-    tokens: Mutex<HashMap<[u8; 32], Arc<BoardTokenRecord>>>,
+    tokens: Mutex<HashMap<[u8; 32], Arc<BoardTokenSpec>>>,
 }
 
 impl BoardMcpServer {
@@ -391,6 +370,7 @@ impl BoardMcpServer {
     }
 
     /// Returns the active loopback socket address if the server is currently listening.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
         self.lifecycle
@@ -424,7 +404,7 @@ impl BoardMcpServer {
             .context("生成公告板 MCP 随机令牌失败")?;
         let token = hex::encode(raw_bytes);
         let token_hash = hash_token(&token);
-        let record = Arc::new(BoardTokenRecord::from_spec(spec));
+        let record = Arc::new(spec);
 
         {
             let lifecycle = self
@@ -480,7 +460,7 @@ impl BoardMcpServer {
         Ok(addr)
     }
 
-    fn authenticate(&self, raw_token: &str) -> Option<Arc<BoardTokenRecord>> {
+    fn authenticate(&self, raw_token: &str) -> Option<Arc<BoardTokenSpec>> {
         let hash = hash_token(raw_token);
         self.tokens
             .lock()
@@ -1155,7 +1135,7 @@ fn tool_err(message: impl Into<String>) -> Value {
 
 async fn handle_mcp_post(
     st: &Arc<State>,
-    record: &Arc<BoardTokenRecord>,
+    record: &Arc<BoardTokenSpec>,
     body: &[u8],
 ) -> McpHttpReply {
     let message: Value = match serde_json::from_slice(body) {
@@ -1233,7 +1213,7 @@ async fn handle_mcp_post(
     }
 }
 
-fn handle_initialize(id: Value, params: &Value, record: &BoardTokenRecord) -> McpHttpReply {
+fn handle_initialize(id: Value, params: &Value, record: &BoardTokenSpec) -> McpHttpReply {
     let requested = params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -1259,7 +1239,8 @@ fn handle_initialize(id: Value, params: &Value, record: &BoardTokenRecord) -> Mc
     )
 }
 
-fn tool_definitions(record: &BoardTokenRecord) -> Vec<Value> {
+fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
+    let all_kinds: Vec<&str> = BoardPostKind::ALL.iter().map(|k| k.as_str()).collect();
     let mut read_props = serde_json::Map::new();
     read_props.insert(
         "afterId".into(),
@@ -1284,7 +1265,7 @@ fn tool_definitions(record: &BoardTokenRecord) -> Vec<Value> {
             "type": "array",
             "items": {
                 "type": "string",
-                "enum": ["contract", "decision", "question", "answer", "request", "handoff", "blocker", "status", "notice"]
+                "enum": all_kinds
             },
             "description": "Optional filter by post kinds."
         }),
@@ -1337,9 +1318,14 @@ fn tool_definitions(record: &BoardTokenRecord) -> Vec<Value> {
 
     if record.can_post() {
         let kinds = if record.can_post_decision() {
-            json!(["contract", "decision", "question", "answer", "request", "handoff", "blocker", "status", "notice"])
+            json!(all_kinds)
         } else {
-            json!(["contract", "question", "answer", "request", "handoff", "blocker", "status", "notice"])
+            let worker_kinds: Vec<&str> = BoardPostKind::ALL
+                .iter()
+                .filter(|k| **k != BoardPostKind::Decision)
+                .map(|k| k.as_str())
+                .collect();
+            json!(worker_kinds)
         };
         let mut post_props = serde_json::Map::new();
         post_props.insert(
@@ -1485,7 +1471,7 @@ struct BoardSleepToolArgs {
 
 async fn handle_tools_call(
     st: &Arc<State>,
-    record: &Arc<BoardTokenRecord>,
+    record: &Arc<BoardTokenSpec>,
     id: Value,
     params: Value,
 ) -> McpHttpReply {
@@ -1560,7 +1546,7 @@ async fn handle_tools_call(
     }
 }
 
-fn exec_board_read(st: &Arc<State>, record: &BoardTokenRecord, arguments: Value) -> Result<Value> {
+fn exec_board_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
     let args: BoardReadToolArgs = match serde_json::from_value(arguments) {
         Ok(args) => args,
         Err(err) => return Ok(tool_err(format!("board_read 参数无效: {err}"))),
@@ -1602,10 +1588,11 @@ fn exec_board_read(st: &Arc<State>, record: &BoardTokenRecord, arguments: Value)
     }
 }
 
-fn exec_board_post(st: &Arc<State>, record: &BoardTokenRecord, arguments: Value) -> Result<Value> {
-    if !record.can_post() {
+fn exec_board_post(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
+    else {
         return Ok(tool_err("当前令牌无公告板发帖权限"));
-    }
+    };
     let args: BoardPostToolArgs = match serde_json::from_value(arguments) {
         Ok(args) => args,
         Err(err) => return Ok(tool_err(format!("board_post 参数无效: {err}"))),
@@ -1616,10 +1603,6 @@ fn exec_board_post(st: &Arc<State>, record: &BoardTokenRecord, arguments: Value)
     if args.kind == BoardPostKind::Decision && !record.can_post_decision() {
         return Ok(tool_err("仅协调员可以发布 decision 类型帖子"));
     }
-    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
-    else {
-        return Ok(tool_err("当前令牌无公告板发帖权限"));
-    };
     let input = BoardPostInput {
         requirement: record.requirement.clone(),
         rev: record.rev,
@@ -1636,17 +1619,11 @@ fn exec_board_post(st: &Arc<State>, record: &BoardTokenRecord, arguments: Value)
     };
     match board::publish_post(st, &record.root, &input, &record.limits) {
         Ok(post) => tool_ok(json!({ "post": post })),
-        Err(err) => {
-            if let Some(breaker) = err.downcast_ref::<BoardCircuitBreakerError>() {
-                Ok(tool_err(breaker.to_string()))
-            } else {
-                Ok(tool_err(err.to_string()))
-            }
-        }
+        Err(err) => Ok(tool_err(err.to_string())),
     }
 }
 
-fn exec_board_sleep(st: &Arc<State>, record: &BoardTokenRecord, arguments: Value) -> Result<Value> {
+fn exec_board_sleep(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
     let Some(task_id) = record.worker_task_id() else {
         return Ok(tool_err("仅 worker 任务可以调用 board_sleep"));
     };

@@ -475,8 +475,10 @@ export function supersededBoardPostMap(posts:readonly BoardPost[]):Map<number,nu
   return map;
 }
 
-export function pinnedActiveBoardPosts(posts:readonly BoardPost[]):BoardPost[]{
-  const superseded=supersededBoardPostMap(posts);
+export function pinnedActiveBoardPosts(
+  posts:readonly BoardPost[],
+  superseded:ReadonlyMap<number,number>=supersededBoardPostMap(posts)
+):BoardPost[]{
   const rank=(kind:BoardPostKind)=>kind==='contract'?0:kind==='decision'?1:2;
   return posts
     .filter(post=>post.pinned && !superseded.has(post.id))
@@ -579,25 +581,26 @@ function singleLineExcerpt(text:string,maxChars=96):string{
   return chars.length>maxChars?chars.slice(0,maxChars-1).join('').trimEnd()+'…':clean;
 }
 
+const EMPTY_BOARD_ATTENTION:SessionBoardAttention={
+  watchdogPaused:false,
+  watchdogMessage:'',
+  watchdogPost:null,
+  userMentions:[],
+  latestUserMention:null,
+  sleepingForUser:[],
+  hasAttention:false,
+  tone:null,
+  badge:'',
+  summary:''
+};
+
 export function getSessionBoardAttention(
   req:Pick<Requirement,'id'|'state'|'error'|'readOnly'|'handoffToPc'>|null|undefined,
   tasks:readonly TaskRow[]=[],
   boardPosts:readonly BoardPost[]=[]
 ):SessionBoardAttention{
-  const empty:SessionBoardAttention={
-    watchdogPaused:false,
-    watchdogMessage:'',
-    watchdogPost:null,
-    userMentions:[],
-    latestUserMention:null,
-    sleepingForUser:[],
-    hasAttention:false,
-    tone:null,
-    badge:'',
-    summary:''
-  };
   if(!req || req.readOnly || isRequirementHandedOff(req) || TERMINAL_ATTENTION_STATES.has(req.state)){
-    return empty;
+    return EMPTY_BOARD_ATTENTION;
   }
   const reqPosts=boardPosts.filter(post=>post.requirement===req.id);
   const watchdogPaused=isWatchdogPausedRequirement(req,reqPosts);
@@ -627,7 +630,7 @@ export function getSessionBoardAttention(
     && (task.view?.sleep?.waitFor??[]).some(key=>key.toLowerCase()==='user')
   );
   const hasAttention=watchdogPaused || userMentions.length>0 || sleepingForUser.length>0;
-  if(!hasAttention)return empty;
+  if(!hasAttention)return EMPTY_BOARD_ATTENTION;
   const tone:'danger'|'warning'=watchdogPaused?'danger':'warning';
   const badge=watchdogPaused?'Watchdog 暂停':userMentions.length>0?'公告板 @你':'等待你回应';
   const summary=watchdogPaused

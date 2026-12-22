@@ -206,20 +206,9 @@ const MAX_DECISION_BOARD_POSTS: usize = 16;
 
 impl DecisionBoardPost {
     pub(crate) fn validate(&self) -> Result<()> {
-        let body = self.body.trim();
-        ensure!(!body.is_empty(), "公告板帖子内容不能为空");
-        ensure!(
-            body.chars().count() <= board::MAX_POST_BODY_CHARS,
-            "公告板帖子内容超过字数上限 ({})",
-            board::MAX_POST_BODY_CHARS
-        );
+        board::validate_post_body(&self.body)?;
         board::normalize_mentions(&self.mentions, Some(board::COORDINATOR_KEY))?;
-        if let Some(reply_to) = self.reply_to {
-            ensure!(reply_to > 0, "无效的 replyTo 帖子编号");
-        }
-        if let Some(supersedes) = self.supersedes {
-            ensure!(supersedes > 0, "无效的 supersedes 帖子编号");
-        }
+        board::validate_post_ref_ids(self.reply_to, self.supersedes)?;
         Ok(())
     }
 }
@@ -547,6 +536,28 @@ pub(crate) fn session_read_only(r: &Value) -> bool {
     r["read_only"] == 1
 }
 
+fn session_closed_for_tasks(r: &Value) -> bool {
+    matches!(
+        r["state"].as_str(),
+        Some(
+            "delivering"
+                | "delivery_interrupted"
+                | "merged"
+                | "applied"
+                | "deleting"
+                | "handing_off"
+                | "handed_off"
+        )
+    )
+}
+
+fn board_escalation_eligible(r: &Value) -> bool {
+    !session_read_only(r)
+        && r["plan"].is_null()
+        && !task_analysis_paused(r)
+        && !session_closed_for_tasks(r)
+}
+
 pub(crate) fn refresh_meta(st: &State, path: &str) -> Result<Value> {
     let meta = project::inspect(Path::new(path))?;
     st.repos
@@ -718,36 +729,14 @@ fn analysis_session(
             REVIEW_REPLACED
         );
         ensure!(
-            !matches!(
-                r["state"].as_str(),
-                Some(
-                    "delivering"
-                        | "merged"
-                        | "applied"
-                        | "delivery_interrupted"
-                        | "deleting"
-                        | "handing_off"
-                        | "handed_off"
-                )
-            ),
+            !session_closed_for_tasks(&r),
             "候选已进入交付或清理流程，审查问题派工已停止"
         );
     }
     if kind.is_board_escalation() {
         ensure!(r["plan"].is_null(), "当前已有待确认计划，公告板升级分析已停止");
         ensure!(
-            !matches!(
-                r["state"].as_str(),
-                Some(
-                    "delivering"
-                        | "merged"
-                        | "applied"
-                        | "delivery_interrupted"
-                        | "deleting"
-                        | "handing_off"
-                        | "handed_off"
-                )
-            ),
+            !session_closed_for_tasks(&r),
             "当前会话已进入交付或清理流程，公告板升级分析已停止"
         );
     }

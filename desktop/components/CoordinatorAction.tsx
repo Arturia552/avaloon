@@ -1,6 +1,6 @@
 import {computed,View} from 'nsh';
 import {Action,IconButton,hapticImpact,layoutSpace,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
-import {canResumeCandidate,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,isControlAction,shouldDemoteCandidateDelivery,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
+import {canResumeCandidate,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,isControlAction,isTaskActive,shouldDemoteCandidateDelivery,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
 
 const waits={
   resume:'正在继续执行',pause:'正在暂停',stop:'正在停止',start:'正在启动开发',
@@ -36,7 +36,7 @@ export function CoordinatorAction(p:{repo:RepoStore;action:keyof typeof waits;ta
 export const cardActionRow=`flex-row flex-wrap items-center ${layoutSpace.inlineGap} pt-1`;
 
 export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?:boolean;inlineCompact?:boolean}){
-  const stop=()=>['running','waiting','sleeping'].includes(p.task.state);
+  const stop=()=>isTaskActive(p.task.state);
   const wake=()=>!p.detail && !p.repo.readOnly() && !p.repo.sessionReadOnly() && canWakeSleepingTask(p.task,p.repo.selectedRequirement());
   const retry=()=>['failed','stopped'].includes(p.task.state);
   const recover=()=>p.task.state==='resume_failed';

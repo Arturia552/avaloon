@@ -589,7 +589,8 @@ export function InspectorAttentionBanner(p:{
   const r=p.repo;
   const attention=r.sessionAttention;
   const req=r.selectedRequirement;
-  const tasks=computed(()=>(r.snapshot()?.tasks??[]).filter(t=>t.requirement===r.requirement()));
+  const snapshotTasks=computed(()=>r.snapshot()?.tasks);
+  const tasks=computed(()=>(snapshotTasks()??[]).filter(t=>t.requirement===r.requirement()));
   const canResume=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canResumeRequirement(req(),tasks()));
   const singleSleepingForUser=computed(()=>
     attention().sleepingForUser.length===1 && !r.readOnly() && canWakeSleepingTask(attention().sleepingForUser[0],req())

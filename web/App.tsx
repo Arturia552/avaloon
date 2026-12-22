@@ -73,18 +73,9 @@ function webMessageCursor(messages:unknown[]):number|null{
   return max;
 }
 
-function webTimelineCursor(timeline:unknown[]):number{
+function webMaxIdCursor(items:unknown[]):number{
   let max=0;
-  for(const item of timeline){
-    const id=isRecord(item)?item.id:undefined;
-    if(typeof id==='number' && Number.isSafeInteger(id) && id>max)max=id;
-  }
-  return max;
-}
-
-function webBoardPostCursor(boardPosts:unknown[]):number{
-  let max=0;
-  for(const item of boardPosts){
+  for(const item of items){
     const id=isRecord(item)?item.id:undefined;
     if(typeof id==='number' && Number.isSafeInteger(id) && id>max)max=id;
   }
@@ -95,12 +86,9 @@ function webSnapMessageCursor(snap:Record<string,unknown>|null):number|null{
   return Array.isArray(snap?.messages)?webMessageCursor(snap.messages):0;
 }
 
-function webSnapTimelineCursor(snap:Record<string,unknown>|null):number{
-  return Array.isArray(snap?.timeline)?webTimelineCursor(snap.timeline):0;
-}
-
-function webSnapBoardPostCursor(snap:Record<string,unknown>|null):number{
-  return Array.isArray(snap?.boardPosts)?webBoardPostCursor(snap.boardPosts):0;
+function webSnapIdCursor(snap:Record<string,unknown>|null,field:'timeline'|'boardPosts'):number{
+  const items=snap?.[field];
+  return Array.isArray(items)?webMaxIdCursor(items):0;
 }
 
 function sameParsedAttachmentsForWeb(a:unknown,b:unknown):boolean{
@@ -123,9 +111,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
     attachmentsChanged:[],
     cursor:webSnapMessageCursor(prev),
     timelineChanged:false,
-    afterTimeline:webSnapTimelineCursor(prev),
+    afterTimeline:webSnapIdCursor(prev,'timeline'),
     boardPostsChanged:false,
-    afterBoardPost:webSnapBoardPostCursor(prev)
+    afterBoardPost:webSnapIdCursor(prev,'boardPosts')
   });
   const unchanged=(snap:Record<string,unknown>):NativeSnapshotApplyResult=>({
     kind:'unchanged',
@@ -135,9 +123,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
     attachmentsChanged:[],
     cursor:webSnapMessageCursor(snap),
     timelineChanged:false,
-    afterTimeline:webSnapTimelineCursor(snap),
+    afterTimeline:webSnapIdCursor(snap,'timeline'),
     boardPostsChanged:false,
-    afterBoardPost:webSnapBoardPostCursor(snap)
+    afterBoardPost:webSnapIdCursor(snap,'boardPosts')
   });
   if(!isRecord(responseRaw))return ignored();
   const prevSeq=typeof prev?.seq==='number'?prev.seq:-Infinity;
@@ -160,9 +148,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
       attachmentsChanged:[],
       cursor:webSnapMessageCursor(merged),
       timelineChanged:false,
-      afterTimeline:webSnapTimelineCursor(merged),
+      afterTimeline:webSnapIdCursor(merged,'timeline'),
       boardPostsChanged:false,
-      afterBoardPost:webSnapBoardPostCursor(merged)
+      afterBoardPost:webSnapIdCursor(merged,'boardPosts')
     };
   }
 
@@ -293,9 +281,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
       attachmentsChanged,
       cursor,
       timelineChanged,
-      afterTimeline:webTimelineCursor(timeline),
+      afterTimeline:webMaxIdCursor(timeline),
       boardPostsChanged,
-      afterBoardPost:webBoardPostCursor(boardPosts)
+      afterBoardPost:webMaxIdCursor(boardPosts)
     };
   }
 
@@ -315,9 +303,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
     attachmentsChanged:[],
     cursor:webSnapMessageCursor(next),
     timelineChanged:true,
-    afterTimeline:webSnapTimelineCursor(next),
+    afterTimeline:webSnapIdCursor(next,'timeline'),
     boardPostsChanged:true,
-    afterBoardPost:webSnapBoardPostCursor(next)
+    afterBoardPost:webSnapIdCursor(next,'boardPosts')
   };
 }
 
@@ -414,21 +402,19 @@ function webSearchSnapshotSessions(
 const webSnapshotEngine:NativeSnapshotEngine={
   applyRepoSnapshotResponse:webApplyRepoSnapshotResponse,
   messageCursor:webMessageCursor,
-  timelineCursor:webTimelineCursor,
-  boardPostCursor:webBoardPostCursor
+  timelineCursor:webMaxIdCursor,
+  boardPostCursor:webMaxIdCursor
 };
 
-type StoredWebSnapshot=RepoSnapshot & {boardPosts?:unknown[]};
-
 class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
-  private readonly machines=new Map<string,Map<string,StoredWebSnapshot>>();
+  private readonly machines=new Map<string,Map<string,RepoSnapshot>>();
   private disposed=false;
 
   private assertAlive():void{
     if(this.disposed)throw new Error('FederationSnapshotStore 已释放');
   }
 
-  private getStored(pcId:string,root:string):StoredWebSnapshot|null{
+  private getStored(pcId:string,root:string):RepoSnapshot|null{
     return this.machines.get(pcId)?.get(root)??null;
   }
 
@@ -451,7 +437,7 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
     const outcome=webApplyRepoSnapshotResponse(prev,response);
     let stored=prev;
     if(outcome.kind==='updated' && isRecord(outcome.snapshot)){
-      stored=outcome.snapshot as unknown as StoredWebSnapshot;
+      stored=outcome.snapshot as unknown as RepoSnapshot;
       let repos=this.machines.get(pcId);
       if(!repos){
         repos=new Map();
@@ -560,8 +546,8 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
       timeline:requirementId?cloneJson(stored.timeline.filter(t=>t.requirement===requirementId)):[],
       boardPosts:requirementId?cloneJson(storedBoardPosts.filter(p=>isRecord(p) && p.requirement===requirementId)):[],
       cursor:webMessageCursor(stored.messages),
-      afterTimeline:webTimelineCursor(stored.timeline),
-      afterBoardPost:webBoardPostCursor(storedBoardPosts)
+      afterTimeline:webMaxIdCursor(stored.timeline),
+      afterBoardPost:webMaxIdCursor(storedBoardPosts)
     };
   }
 
@@ -574,8 +560,8 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
       seq:stored.seq,
       stateHash:stored.stateHash??null,
       afterMessage:webMessageCursor(stored.messages),
-      afterTimeline:webTimelineCursor(stored.timeline),
-      afterBoardPost:webBoardPostCursor(storedBoardPosts)
+      afterTimeline:webMaxIdCursor(stored.timeline),
+      afterBoardPost:webMaxIdCursor(storedBoardPosts)
     };
   }
 

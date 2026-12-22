@@ -540,6 +540,66 @@ fn compact_timeline(
     slots.into_iter().flatten().collect()
 }
 
+fn evict_rows_while(
+    rows: &[Value],
+    row_sizes: &[usize],
+    keep: &mut [bool],
+    protected_last: usize,
+    current_bytes: &mut usize,
+    budget_bytes: usize,
+    mut should_evict: impl FnMut(&Value) -> bool,
+) {
+    for (idx, row) in rows.iter().enumerate() {
+        if *current_bytes <= budget_bytes {
+            break;
+        }
+        if idx != protected_last && keep[idx] && should_evict(row) {
+            keep[idx] = false;
+            *current_bytes = current_bytes.saturating_sub(row_sizes[idx]);
+        }
+    }
+}
+
+fn evict_terminal_session_rows(
+    rows: &[Value],
+    row_sizes: &[usize],
+    keep: &mut [bool],
+    protected_last: usize,
+    current_bytes: &mut usize,
+    budget_bytes: usize,
+    requirements: &[Value],
+) {
+    for req in requirements {
+        if *current_bytes <= budget_bytes {
+            break;
+        }
+        if !is_terminal_session_state(req["state"].as_str()) {
+            continue;
+        }
+        let Some(rid) = req["id"].as_str() else {
+            continue;
+        };
+        evict_rows_while(
+            rows,
+            row_sizes,
+            keep,
+            protected_last,
+            current_bytes,
+            budget_bytes,
+            |row| row["requirement"].as_str() == Some(rid),
+        );
+    }
+}
+
+fn compact_kept(rows: &mut Vec<Value>, keep: &[bool]) {
+    let mut idx = 0;
+    rows.retain(|_| {
+        let retain = keep[idx];
+        idx += 1;
+        retain
+    });
+}
+
 fn fit_remote_snapshot(
     response: &mut Value,
     requirements: &[Value],
@@ -569,44 +629,28 @@ fn fit_remote_snapshot(
         let protected_last = timeline.len().saturating_sub(1);
 
         // 1. Evict timeline rows of oldest terminal sessions first.
-        for req in requirements {
-            if current_bytes <= budget_bytes {
-                break;
-            }
-            if !is_terminal_session_state(req["state"].as_str()) {
-                continue;
-            }
-            let Some(rid) = req["id"].as_str() else {
-                continue;
-            };
-            for (idx, row) in timeline.iter().enumerate() {
-                if current_bytes <= budget_bytes {
-                    break;
-                }
-                if idx != protected_last && keep[idx] && row["requirement"].as_str() == Some(rid) {
-                    keep[idx] = false;
-                    current_bytes = current_bytes.saturating_sub(row_sizes[idx]);
-                }
-            }
-        }
+        evict_terminal_session_rows(
+            timeline,
+            &row_sizes,
+            &mut keep,
+            protected_last,
+            &mut current_bytes,
+            budget_bytes,
+            requirements,
+        );
 
         // 2. If still over budget, evict remaining timeline rows from oldest to newest.
-        for (idx, &size) in row_sizes.iter().enumerate() {
-            if current_bytes <= budget_bytes {
-                break;
-            }
-            if idx != protected_last && keep[idx] {
-                keep[idx] = false;
-                current_bytes = current_bytes.saturating_sub(size);
-            }
-        }
+        evict_rows_while(
+            timeline,
+            &row_sizes,
+            &mut keep,
+            protected_last,
+            &mut current_bytes,
+            budget_bytes,
+            |_| true,
+        );
 
-        let mut idx = 0;
-        timeline.retain(|_| {
-            let retain = keep[idx];
-            idx += 1;
-            retain
-        });
+        compact_kept(timeline, &keep);
         current_bytes = json_byte_len(response)?;
     }
 
@@ -642,72 +686,59 @@ fn fit_remote_snapshot(
         .collect();
 
     // 1. Evict superseded board posts first.
-    for (idx, row) in posts.iter().enumerate() {
-        if current_bytes <= budget_bytes {
-            break;
-        }
-        if idx != protected_last
-            && keep[idx]
-            && let (Some(rid), Some(pid)) = (row["requirement"].as_str(), row["id"].as_i64())
-            && superseded_ids.contains(&(rid.to_owned(), pid))
-        {
-            keep[idx] = false;
-            current_bytes = current_bytes.saturating_sub(row_sizes[idx]);
-        }
-    }
+    evict_rows_while(
+        posts,
+        &row_sizes,
+        &mut keep,
+        protected_last,
+        &mut current_bytes,
+        budget_bytes,
+        |row| {
+            let (Some(rid), Some(pid)) = (row["requirement"].as_str(), row["id"].as_i64()) else {
+                return false;
+            };
+            superseded_ids.contains(&(rid.to_owned(), pid))
+        },
+    );
 
     // 2. Evict board posts of oldest terminal sessions next.
-    for req in requirements {
-        if current_bytes <= budget_bytes {
-            break;
-        }
-        if !is_terminal_session_state(req["state"].as_str()) {
-            continue;
-        }
-        let Some(rid) = req["id"].as_str() else {
-            continue;
-        };
-        for (idx, row) in posts.iter().enumerate() {
-            if current_bytes <= budget_bytes {
-                break;
-            }
-            if idx != protected_last && keep[idx] && row["requirement"].as_str() == Some(rid) {
-                keep[idx] = false;
-                current_bytes = current_bytes.saturating_sub(row_sizes[idx]);
-            }
-        }
-    }
+    evict_terminal_session_rows(
+        posts,
+        &row_sizes,
+        &mut keep,
+        protected_last,
+        &mut current_bytes,
+        budget_bytes,
+        requirements,
+    );
 
     // 3. Evict non-pinned, non-contract board posts from oldest to newest.
-    for (idx, row) in posts.iter().enumerate() {
-        if current_bytes <= budget_bytes {
-            break;
-        }
-        let pinned = row["pinned"].as_bool().unwrap_or(false);
-        let is_contract = row["kind"].as_str() == Some("contract");
-        if idx != protected_last && keep[idx] && !pinned && !is_contract {
-            keep[idx] = false;
-            current_bytes = current_bytes.saturating_sub(row_sizes[idx]);
-        }
-    }
+    evict_rows_while(
+        posts,
+        &row_sizes,
+        &mut keep,
+        protected_last,
+        &mut current_bytes,
+        budget_bytes,
+        |row| {
+            let pinned = row["pinned"].as_bool().unwrap_or(false);
+            let is_contract = row["kind"].as_str() == Some("contract");
+            !pinned && !is_contract
+        },
+    );
 
     // 4. If still over budget, evict remaining oldest posts while keeping protected_last.
-    for (idx, &size) in row_sizes.iter().enumerate() {
-        if current_bytes <= budget_bytes {
-            break;
-        }
-        if idx != protected_last && keep[idx] {
-            keep[idx] = false;
-            current_bytes = current_bytes.saturating_sub(size);
-        }
-    }
+    evict_rows_while(
+        posts,
+        &row_sizes,
+        &mut keep,
+        protected_last,
+        &mut current_bytes,
+        budget_bytes,
+        |_| true,
+    );
 
-    let mut idx = 0;
-    posts.retain(|_| {
-        let retain = keep[idx];
-        idx += 1;
-        retain
-    });
+    compact_kept(posts, &keep);
     Ok(())
 }
 

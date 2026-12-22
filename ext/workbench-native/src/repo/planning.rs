@@ -173,20 +173,7 @@ pub(super) fn validate_decision_board_posts_in_db(
 ) -> Result<()> {
     for post in posts {
         post.validate()?;
-        if let Some(reply_to) = post.reply_to {
-            ensure!(
-                db.prepare_cached("SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2")?
-                    .exists(params![reply_to, s])?,
-                "回复的目标帖子不存在或不属于当前会话"
-            );
-        }
-        if let Some(supersedes) = post.supersedes {
-            ensure!(
-                db.prepare_cached("SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2")?
-                    .exists(params![supersedes, s])?,
-                "替代的目标帖子不存在或不属于当前会话"
-            );
-        }
+        board::validate_post_refs_in_db(db, s, post.reply_to, post.supersedes)?;
     }
     Ok(())
 }
@@ -291,6 +278,7 @@ pub(super) fn install_with_posts(
     Ok((stop, created_posts))
 }
 
+#[cfg(test)]
 pub(super) fn install(db: &Connection, s: &str, d: &Decision, source: i64) -> Result<Vec<String>> {
     Ok(install_with_posts(db, s, d, source)?.0)
 }

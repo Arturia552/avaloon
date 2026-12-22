@@ -10,7 +10,7 @@ import {ReportBody} from '../WorkbenchUI';
 import {
   boardAuthorLabel,boardPostKindLabel,boardPostKindTone,canWakeSleepingTask,extractBoardMentions,
   filterBoardPosts,formatBoardMentionKey,getTaskSpec,isTaskSleeping,isWatchdogPausePost,
-  pinnedActiveBoardPosts,supersededBoardPostMap,
+  matchesBoardFilter,pinnedActiveBoardPosts,supersededBoardPostMap,
   type BoardAuthorKind,type BoardFilterKind,type BoardPost,type BoardPostKind,type RepoStore,type TaskRow
 } from '../store/repoStore';
 import {InspectorAttentionBanner} from './inspectorShared';
@@ -22,17 +22,11 @@ const FILTER_OPTIONS:readonly {value:BoardFilterKind;label:string}[]=[
   {value:'handoff',label:'交接'}
 ];
 
-const COMPOSER_KIND_ITEMS:readonly {value:BoardPostKind;title:string}[]=[
-  {value:'notice',title:'通知'},
-  {value:'contract',title:'契约'},
-  {value:'decision',title:'决策'},
-  {value:'request',title:'请求'},
-  {value:'answer',title:'回复'},
-  {value:'question',title:'提问'},
-  {value:'blocker',title:'阻塞'},
-  {value:'handoff',title:'交接'},
-  {value:'status',title:'进展'}
+const COMPOSER_KIND_ORDER:readonly BoardPostKind[]=[
+  'notice','contract','decision','request','answer','question','blocker','handoff','status'
 ];
+const COMPOSER_KIND_ITEMS:readonly {value:BoardPostKind;title:string}[]=
+  COMPOSER_KIND_ORDER.map(value=>({value,title:boardPostKindLabel(value)}));
 
 function authorPillClass(kind:BoardAuthorKind):{bg:string;text:string}{
   switch(kind){
@@ -92,7 +86,8 @@ export function RepoInspectorBoard(p:{
   const composing=signal(false);
   let inputRef:InputRef|undefined;
 
-  const tasks=computed(()=>(r.snapshot()?.tasks??[]).filter(t=>t.requirement===r.requirement()));
+  const snapshotTasks=computed(()=>r.snapshot()?.tasks);
+  const tasks=computed(()=>(snapshotTasks()??[]).filter(t=>t.requirement===r.requirement()));
   const enabledTasks=computed(()=>tasks().filter(t=>!!t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
   const posts=r.boardPosts;
   const postById=computed(()=>{
@@ -101,16 +96,17 @@ export function RepoInspectorBoard(p:{
     return map;
   });
   const supersededByMap=computed(()=>supersededBoardPostMap(posts()));
-  const pinnedActive=computed(()=>pinnedActiveBoardPosts(posts()));
+  const pinnedActive=computed(()=>pinnedActiveBoardPosts(posts(),supersededByMap()));
   const filteredPosts=computed(()=>filterBoardPosts(posts(),filter()));
   const filterCounts=computed<Record<BoardFilterKind,number>>(()=>{
     const all=posts();
-    return {
-      all:all.length,
-      contract:filterBoardPosts(all,'contract').length,
-      alert:filterBoardPosts(all,'alert').length,
-      handoff:filterBoardPosts(all,'handoff').length
-    };
+    let contract=0,alert=0,handoff=0;
+    for(const post of all){
+      if(matchesBoardFilter(post,'contract'))contract++;
+      if(matchesBoardFilter(post,'alert'))alert++;
+      if(matchesBoardFilter(post,'handoff'))handoff++;
+    }
+    return {all:all.length,contract,alert,handoff};
   });
   const highlightedPostId=computed(()=>r.activeInspector()?.kind==='board'?r.activeInspector()?.postId:undefined);
 

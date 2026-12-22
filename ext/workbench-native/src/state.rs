@@ -752,6 +752,7 @@ impl State {
             .clone()
     }
     /// Replaces the runtime board event hook (used by sleep/routing/watchdog wiring and tests).
+    #[cfg(test)]
     pub(crate) fn set_board_event_hook(&self, hook: Arc<dyn crate::repo::board::BoardEventHook>) {
         *self
             .board_event_hook
@@ -789,6 +790,7 @@ impl State {
         self.board_mcp.register_token(self, spec)
     }
     /// Returns the active loopback socket address of the board MCP server, if started.
+    #[cfg(test)]
     pub(crate) fn board_mcp_addr(&self) -> Option<std::net::SocketAddr> {
         self.board_mcp.local_addr()
     }

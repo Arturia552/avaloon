@@ -448,30 +448,18 @@ async fn watch_task_signals(
                         .context("确认任务修正任务异常退出")??;
                     }
                     Some(WaitingForStop) => {
-                        let st = Arc::clone(st);
-                        let root = root.to_owned();
-                        let s = s.to_owned();
-                        let task = task.to_owned();
-                        let attempt = attempt.to_owned();
-                        tokio::task::spawn_blocking(move || {
-                            st.write(&root, |db| {
-                                db.execute(
-                                    "UPDATE tasks SET stage='等待执行者停止' WHERE requirement=? AND id=?
-                                     AND current_attempt=? AND enabled=1 AND state='running'",
-                                    params![s, task, attempt],
-                                )?;
-                                Ok(())
-                            })
-                        })
-                        .await
-                        .context("更新任务等待停止阶段任务异常退出")??;
-                        return Ok(match receipt.recv().await {
-                            Some(StopConfirmed) => Some(AttemptEnd::Retry),
-                            _ if receipt.is_cancelled() => None,
-                            _ => Some(AttemptEnd::Pause(format!(
+                        return await_stop_after_interrupt(
+                            st,
+                            root,
+                            s,
+                            task,
+                            attempt,
+                            receipt,
+                            format!(
                                 "修正 {id} 中断后未确认执行者已停止，任务已暂停。请确认原执行者停止后重试。"
-                            ))),
-                        });
+                            ),
+                        )
+                        .await;
                     }
                     _ => return Ok(None),
                 }
@@ -517,35 +505,56 @@ async fn watch_task_signals(
                     .context("更新公告板实时提及游标任务异常退出")??;
                 }
                 Some(WaitingForStop) => {
-                    let st = Arc::clone(st);
-                    let root = root.to_owned();
-                    let s = s.to_owned();
-                    let task = task.to_owned();
-                    let attempt = attempt.to_owned();
-                    tokio::task::spawn_blocking(move || {
-                        st.write(&root, |db| {
-                            db.execute(
-                                "UPDATE tasks SET stage='等待执行者停止' WHERE requirement=? AND id=?
-                                 AND current_attempt=? AND enabled=1 AND state='running'",
-                                params![s, task, attempt],
-                            )?;
-                            Ok(())
-                        })
-                    })
-                    .await
-                    .context("更新任务等待停止阶段任务异常退出")??;
-                    return Ok(match receipt.recv().await {
-                        Some(StopConfirmed) => Some(AttemptEnd::Retry),
-                        _ if receipt.is_cancelled() => None,
-                        _ => Some(AttemptEnd::Pause(format!(
+                    return await_stop_after_interrupt(
+                        st,
+                        root,
+                        s,
+                        task,
+                        attempt,
+                        receipt,
+                        format!(
                             "公告板实时提及 #{max_id} 中断后未确认执行者已停止，任务已暂停。请确认原执行者停止后重试。"
-                        ))),
-                    });
+                        ),
+                    )
+                    .await;
                 }
                 _ => return Ok(None),
             }
         }
     }
+}
+
+async fn await_stop_after_interrupt(
+    st: &Arc<State>,
+    root: &str,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    mut receipt: process::TaskReceipt,
+    pause_reason: String,
+) -> Result<Option<AttemptEnd>> {
+    let st = Arc::clone(st);
+    let root = root.to_owned();
+    let s = s.to_owned();
+    let task = task.to_owned();
+    let attempt = attempt.to_owned();
+    tokio::task::spawn_blocking(move || {
+        st.write(&root, |db| {
+            db.execute(
+                "UPDATE tasks SET stage='等待执行者停止' WHERE requirement=? AND id=?
+                 AND current_attempt=? AND enabled=1 AND state='running'",
+                params![s, task, attempt],
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .context("更新任务等待停止阶段任务异常退出")??;
+    Ok(match receipt.recv().await {
+        Some(process::TaskControlEvent::StopConfirmed) => Some(AttemptEnd::Retry),
+        _ if receipt.is_cancelled() => None,
+        _ => Some(AttemptEnd::Pause(pause_reason)),
+    })
 }
 
 fn check_reports(
@@ -614,6 +623,14 @@ fn finish_task_attempt_detailed(
     let mut notice = None;
     let mut auto_handoff = None;
     let mut clear_expected_head = false;
+    let has_pending_messages = || -> Result<bool> {
+        Ok(db
+            .prepare_cached(
+                "SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
+                 AND (delivery_status='queuedForNextRun' OR (correction IS NOT NULL AND correction->'$.result' IS NULL))",
+            )?
+            .exists(params![s, task])?)
+    };
     let (state, stage, sha, error) = match result {
         Ok(AttemptEnd::Retry) => ("waiting", "等待修正续跑".to_owned(), None, None),
         Ok(AttemptEnd::Pause(reason)) => {
@@ -623,10 +640,7 @@ fn finish_task_attempt_detailed(
         }
         Ok(AttemptEnd::Sleeping) => {
             clear_expected_head = true;
-            let pending = db.prepare("SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
-                AND (delivery_status='queuedForNextRun' OR (correction IS NOT NULL AND correction->'$.result' IS NULL))")?
-                .exists(params![s, task])?;
-            if pending {
+            if has_pending_messages()? {
                 board::clear_sleep_state(db, s, task)?;
                 ("waiting", "等待依赖".to_owned(), None, None)
             } else {
@@ -654,10 +668,7 @@ fn finish_task_attempt_detailed(
             }
         }
         Ok(AttemptEnd::Completed(sha)) => {
-            let pending = db.prepare("SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
-                AND (delivery_status='queuedForNextRun' OR (correction IS NOT NULL AND correction->'$.result' IS NULL))")?
-                .exists(params![s, task])?;
-            if pending {
+            if has_pending_messages()? {
                 ("waiting", "等待依赖".to_owned(), sha, None)
             } else {
                 board::clear_sleep_state(db, s, task)?;

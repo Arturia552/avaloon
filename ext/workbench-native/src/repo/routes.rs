@@ -1330,44 +1330,35 @@ pub(crate) fn request_for(
                     }
                 };
                 match task_state {
-                    "sleeping" => {
+                    "sleeping" | "artifact_ready" | "waiting" => {
+                        if task_state == "artifact_ready" {
+                            ensure!(
+                                r["candidate"].is_null() && !st.is_busy(&s, "candidate"),
+                                "候选已进入合成阶段，请通过对话发起返修"
+                            );
+                        }
                         board::record_manual_wake(db, &s, &task_id)?;
-                        db.execute(
-                            "UPDATE tasks SET state='waiting',stage='等待人工唤醒',error=NULL WHERE id=?",
-                            [&task_id],
-                        )?;
-                        db.execute(
-                            "UPDATE sessions SET state='running',error=NULL WHERE id=?",
-                            [&s],
-                        )?;
-                        schedule_next = true;
-                        reset_watchdog = true;
-                        board_events.push(board::BoardEvent::SleepStateCleared {
-                            root: root.clone(),
-                            requirement: s.clone(),
-                            task_id: task_id.clone(),
-                        });
-                    }
-                    "artifact_ready" => {
-                        ensure!(
-                            r["candidate"].is_null() && !st.is_busy(&s, "candidate"),
-                            "候选已进入合成阶段，请通过对话发起返修"
-                        );
-                        board::record_manual_wake(db, &s, &task_id)?;
-                        db.execute(
-                            "UPDATE tasks SET state='waiting',stage='等待人工返工',error=NULL WHERE id=?",
-                            [&task_id],
-                        )?;
-                        board::invalidate_ready_downstream_tasks(db, &s, &task_id)?;
-                        db.execute(
-                            "UPDATE sessions SET state='running',error=NULL WHERE id=?",
-                            [&s],
-                        )?;
-                        schedule_next = true;
-                        reset_watchdog = true;
-                    }
-                    "waiting" => {
-                        board::record_manual_wake(db, &s, &task_id)?;
+                        match task_state {
+                            "sleeping" => {
+                                db.execute(
+                                    "UPDATE tasks SET state='waiting',stage='等待人工唤醒',error=NULL WHERE id=?",
+                                    [&task_id],
+                                )?;
+                                board_events.push(board::BoardEvent::SleepStateCleared {
+                                    root: root.clone(),
+                                    requirement: s.clone(),
+                                    task_id: task_id.clone(),
+                                });
+                            }
+                            "artifact_ready" => {
+                                db.execute(
+                                    "UPDATE tasks SET state='waiting',stage='等待人工返工',error=NULL WHERE id=?",
+                                    [&task_id],
+                                )?;
+                                board::invalidate_ready_downstream_tasks(db, &s, &task_id)?;
+                            }
+                            _ => {}
+                        }
                         db.execute(
                             "UPDATE sessions SET state='running',error=NULL WHERE id=?",
                             [&s],

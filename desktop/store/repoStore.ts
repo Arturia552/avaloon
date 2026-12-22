@@ -1433,15 +1433,17 @@ export function createRepoStore(options:{
   });
   const savedMessages=computed(()=>selectedMessages().rows);
   const messages=computed(()=>pending()[draftKey()]??savedMessages());
+  const snapshotTasks=computed(()=>snapshot()?.tasks);
+  const snapshotBoardPosts=computed(()=>snapshot()?.boardPosts);
   const sessionTasks=computed(()=>{
     const rid=requirement();
     if(!rid)return [] as TaskRow[];
-    return (snapshot()?.tasks??[]).filter(t=>t.requirement===rid);
+    return (snapshotTasks()??[]).filter(t=>t.requirement===rid);
   });
   const sessionBoardPosts=computed(()=>{
     const rid=requirement();
     if(!rid)return [] as BoardPost[];
-    return (snapshot()?.boardPosts??[]).filter(p=>p.requirement===rid);
+    return (snapshotBoardPosts()??[]).filter(p=>p.requirement===rid);
   });
   const hasSessionTasks=computed(()=>sessionTasks().length>0);
   const hasSessionBoardPosts=computed(()=>sessionBoardPosts().length>0);
@@ -1762,64 +1764,33 @@ export function createRepoStore(options:{
     return {...next,boardPosts};
   }
 
-  function postToBoard(input:BoardPostDraftInput):Promise<boolean>{
+  function runBoardAction(
+    action:'board-post'|'wake-task'|'board-pin',
+    payload:Record<string,unknown>,
+    opts?:{
+      task?:string;
+      overrideCursor?:(cursor:ReturnType<typeof snapshotCursor>)=>Record<string,unknown>;
+      onSuccess?:()=>void;
+    }
+  ):Promise<boolean>{
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
-    const body=input.body.trim();
-    if(!root || !rid || !selected || !body || readOnly() || sessionReadOnly() || isDisconnected())return Promise.resolve(false);
+    if(!root || !rid || !selected || readOnly() || sessionReadOnly() || isDisconnected())return Promise.resolve(false);
     const exec=selected.executionState??selected.state;
     if(exec==='merged' || exec==='applied')return Promise.resolve(false);
     const key=draftKey(),visit=navigation;
-    const mentions=input.mentions?.map(m=>m.trim()).filter(Boolean)??[];
-    return runAction({action:'board-post',root,id:rid},async()=>{
+    return runAction({action,root,id:rid,...(opts?.task?{task:opts.task}:{})},async()=>{
       const prev=snapshots()[root];
-      const {response,snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string;post?:BoardPost}>(
-        root,
-        {
-          root,
-          requirement:rid,
-          action:'board-post',
-          kind:input.kind,
-          body,
-          ...(mentions.length?{mentions}:{}),
-          ...(input.replyTo!=null?{replyTo:input.replyTo}:{}),
-          ...(input.supersedes!=null?{supersedes:input.supersedes}:{}),
-          ...(input.pinned?{pinned:true}:{}),
-          id:newId(),
-          ...snapshotCursor(prev,root)
-        },
-        prev
-      );
-      const merged=mergeReturnedBoardPost(next,response.post);
-      batch(()=>{
-        storeSnapshot(root,merged,merged!==next);
-        if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
-      });
-    },message=>{
-      if(key===draftKey())setStatus(message);
-      else notify(message,'danger');
-    });
-  }
-
-  function wakeTask(task:string,note?:string):Promise<boolean>{
-    const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
-    const taskRef=task.trim();
-    if(!root || !rid || !selected || !taskRef || readOnly() || sessionReadOnly() || isDisconnected())return Promise.resolve(false);
-    const exec=selected.executionState??selected.state;
-    if(exec==='merged' || exec==='applied')return Promise.resolve(false);
-    const key=draftKey(),visit=navigation;
-    const trimmedNote=note?.trim()||'';
-    return runAction({action:'wake-task',root,id:rid,task:taskRef},async()=>{
-      const prev=snapshots()[root];
+      const cursor=snapshotCursor(prev,root);
       const {response,snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string;task?:string;post?:BoardPost}>(
         root,
         {
           root,
           requirement:rid,
-          action:'wake-task',
-          task:taskRef,
-          ...(trimmedNote?{note:trimmedNote}:{}),
+          action,
+          ...payload,
           id:newId(),
-          ...snapshotCursor(prev,root)
+          ...cursor,
+          ...(opts?.overrideCursor?opts.overrideCursor(cursor):{})
         },
         prev
       );
@@ -1828,47 +1799,48 @@ export function createRepoStore(options:{
         storeSnapshot(root,merged,merged!==next);
         if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
       });
-      notify('已唤醒任务','success');
+      opts?.onSuccess?.();
     },message=>{
       if(key===draftKey())setStatus(message);
       else notify(message,'danger');
     });
   }
 
-  function pinBoardPost(postId:number,pinned:boolean):Promise<boolean>{
-    const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
-    if(!root || !rid || !selected || !Number.isFinite(postId) || postId<=0 || readOnly() || sessionReadOnly() || isDisconnected()){
-      return Promise.resolve(false);
-    }
-    const exec=selected.executionState??selected.state;
-    if(exec==='merged' || exec==='applied')return Promise.resolve(false);
-    const key=draftKey(),visit=navigation;
-    return runAction({action:'board-pin',root,id:rid,task:String(postId)},async()=>{
-      const prev=snapshots()[root];
-      const cursor=snapshotCursor(prev,root);
-      const {response,snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string;post?:BoardPost}>(
-        root,
-        {
-          root,
-          requirement:rid,
-          action:'board-pin',
-          postId,
-          pinned,
-          id:newId(),
-          ...cursor,
-          ...('afterBoardPost' in cursor?{afterBoardPost:Math.max(0,postId-1)}:{})
-        },
-        prev
-      );
-      const merged=mergeReturnedBoardPost(next,response.post);
-      batch(()=>{
-        storeSnapshot(root,merged,merged!==next);
-        if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
-      });
-    },message=>{
-      if(key===draftKey())setStatus(message);
-      else notify(message,'danger');
+  function postToBoard(input:BoardPostDraftInput):Promise<boolean>{
+    const body=input.body.trim();
+    if(!body)return Promise.resolve(false);
+    const mentions=input.mentions?.map(m=>m.trim()).filter(Boolean)??[];
+    return runBoardAction('board-post',{
+      kind:input.kind,
+      body,
+      ...(mentions.length?{mentions}:{}),
+      ...(input.replyTo!=null?{replyTo:input.replyTo}:{}),
+      ...(input.supersedes!=null?{supersedes:input.supersedes}:{}),
+      ...(input.pinned?{pinned:true}:{})
     });
+  }
+
+  function wakeTask(task:string,note?:string):Promise<boolean>{
+    const taskRef=task.trim();
+    if(!taskRef)return Promise.resolve(false);
+    const trimmedNote=note?.trim()||'';
+    return runBoardAction(
+      'wake-task',
+      {task:taskRef,...(trimmedNote?{note:trimmedNote}:{})},
+      {task:taskRef,onSuccess:()=>notify('已唤醒任务','success')}
+    );
+  }
+
+  function pinBoardPost(postId:number,pinned:boolean):Promise<boolean>{
+    if(!Number.isFinite(postId) || postId<=0)return Promise.resolve(false);
+    return runBoardAction(
+      'board-pin',
+      {postId,pinned},
+      {
+        task:String(postId),
+        overrideCursor:cursor=>'afterBoardPost' in cursor?{afterBoardPost:Math.max(0,postId-1)}:{}
+      }
+    );
   }
 
   function setSessionReadOnly(enabled:boolean){

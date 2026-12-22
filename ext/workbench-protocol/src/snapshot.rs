@@ -315,11 +315,9 @@ pub fn message_cursor(messages: &[Value]) -> Option<i64> {
     Some(max)
 }
 
-/// Computes the monotonic max numeric timeline event ID (`0` when empty).
-#[must_use]
-pub fn timeline_cursor(timeline: &[Value]) -> i64 {
+fn max_numeric_id(items: &[Value]) -> i64 {
     let mut max = 0i64;
-    for item in timeline {
+    for item in items {
         if let Some(id) = item.get("id").and_then(json_i64_id)
             && id > max
         {
@@ -329,18 +327,16 @@ pub fn timeline_cursor(timeline: &[Value]) -> i64 {
     max
 }
 
+/// Computes the monotonic max numeric timeline event ID (`0` when empty).
+#[must_use]
+pub fn timeline_cursor(timeline: &[Value]) -> i64 {
+    max_numeric_id(timeline)
+}
+
 /// Computes the monotonic max numeric board post ID (`0` when empty).
 #[must_use]
 pub fn board_post_cursor(board_posts: &[Value]) -> i64 {
-    let mut max = 0i64;
-    for item in board_posts {
-        if let Some(id) = item.get("id").and_then(json_i64_id)
-            && id > max
-        {
-            max = id;
-        }
-    }
-    max
+    max_numeric_id(board_posts)
 }
 
 /// Applies an incoming `RepoSnapshotResponse` (`unchanged`, `delta`, or full snapshot) onto `prev`.
@@ -1518,20 +1514,20 @@ fn snapshot_message_cursor(snapshot: &Value) -> Option<i64> {
     message_cursor(messages)
 }
 
-fn snapshot_timeline_cursor(snapshot: &Value) -> i64 {
-    let timeline = snapshot
-        .get("timeline")
+fn snapshot_numeric_cursor(snapshot: &Value, field: &str) -> i64 {
+    let items = snapshot
+        .get(field)
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    timeline_cursor(timeline)
+    max_numeric_id(items)
+}
+
+fn snapshot_timeline_cursor(snapshot: &Value) -> i64 {
+    snapshot_numeric_cursor(snapshot, "timeline")
 }
 
 fn snapshot_board_post_cursor(snapshot: &Value) -> i64 {
-    let posts = snapshot
-        .get("boardPosts")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    board_post_cursor(posts)
+    snapshot_numeric_cursor(snapshot, "boardPosts")
 }
 
 fn coalesce_field(
