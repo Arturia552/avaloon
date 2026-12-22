@@ -15,10 +15,12 @@ import {AuthLoginModal} from './components/AuthLoginModal';
 import {ComposerPredictSettings} from './components/ComposerPredictSettings';
 import {RepoSidebar} from './components/RepoSidebar';
 import {RepoDialogs} from './components/RepoDialogs';
+import {RepoMemoryDialog,type RepoMemoryDialogRequest,type RepoMemorySourceTarget} from './components/RepoMemoryDialog';
 import {CommandPaletteDialog,type PaletteAction} from './components/CommandPaletteDialog';
 import {RetrospectiveDialog,type RetroTarget} from './components/RetrospectiveDialog';
 import {createAuthStore,type AuthTarget} from './store/authStore';
-import {createRepoStore,isRequirementActive,type LayoutStorage,type RepoStore} from './store/repoStore';
+import type {RepoMemoryTab} from './store/repoMemoryStore';
+import {boardAuthorLabel,createRepoStore,isRequirementActive,type BoardPost,type LayoutStorage,type RepoStore} from './store/repoStore';
 import {createPeerStore,type PeerStore} from './store/peerStore';
 import {createQuotaStore,type QuotaStore,type QuotaTarget} from './store/quotaStore';
 
@@ -300,6 +302,7 @@ export function WorkbenchApp(p:{
     initialMethod?:AuthLoginMethod;
   }|null>(null);
   const retroTarget=signal<RetroTarget|null>(null);
+  const memoryDialog=signal<RepoMemoryDialogRequest|null>(null);
 
   let closed=false;
   let foldedEdited=false;
@@ -713,7 +716,7 @@ export function WorkbenchApp(p:{
     return false;
   });
   const mobileStageDepth=mobile?createMobileStageDepth():undefined;
-  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || mobileAgentSheetOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!peerStore?.handoffDialog();
+  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || mobileAgentSheetOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!peerStore?.handoffDialog();
   // The handoff item uses session visibility even while its menu is open.
   const sessionVisible=computed(()=>!otherModalOpen() && !(drawer() && compact()) && !terminalOpen());
   const mobileMoreOpen=linkedSignal(()=>{
@@ -840,6 +843,7 @@ export function WorkbenchApp(p:{
       else if(mobileAgentSheetOpen())mobileAgentSheetOpen.set(false);
       else if(mobileMoreOpen())mobileMoreOpen.set(false);
       else if(searchOpen())searchOpen.set(false);
+      else if(memoryDialog())memoryDialog.set(null);
       else if(retroTarget())retroTarget.set(null);
       else if(peerStore?.handoffDialog())peerStore.closeHandoffDialog();
       else if(cur.addRepoOpen())cur.setAddRepoOpen(false);
@@ -873,6 +877,7 @@ export function WorkbenchApp(p:{
         searchOpen.set(false);
         closeSettings();
         retroTarget.set(null);
+        memoryDialog.set(null);
         peerStore?.closeHandoffDialog();
         cur.setAddRepoOpen(false);
         cur.closeWorkspaces();
@@ -1060,6 +1065,36 @@ export function WorkbenchApp(p:{
     </>;
   };
 
+  function openRepoMemory(store:RepoStore,opts?:{tab?:RepoMemoryTab;promotePost?:BoardPost}){
+    const root=store.activeRepo();
+    if(!root)return;
+    const pending=Math.max(0,Math.trunc(store.snapshot()?.pendingMemoryCount??0));
+    const tab=opts?.tab??(pending>0?'proposed':'active');
+    const promote=opts?.promotePost
+      ? {
+        requirement:opts.promotePost.requirement || store.requirement(),
+        post:opts.promotePost,
+        authorName:boardAuthorLabel(opts.promotePost,store.snapshot()?.tasks)
+      }
+      : undefined;
+    batch(()=>{
+      drawer.set(false);
+      memoryDialog.set({root,initialTab:tab,...(promote?{promotePost:promote}:{})});
+    });
+  }
+
+  function openMemorySource(target:RepoMemorySourceTarget){
+    const cur=activeStore();
+    memoryDialog.set(null);
+    if(!target.root || !target.sessionId)return;
+    void cur.selectRequirement(target.root,target.sessionId).then(()=>{
+      if(closed)return;
+      if(target.postId!=null && cur.activeRepo()===target.root && cur.requirement()===target.sessionId){
+        cur.openBoardInspector(target.postId);
+      }
+    });
+  }
+
   const paletteActions=computed<PaletteAction[]>(()=>{
     const cur=activeStore();
     const req=cur.selectedRequirement();
@@ -1140,6 +1175,17 @@ export function WorkbenchApp(p:{
           run:()=>{inWideDiff?cur.closeWideDiff():cur.openWideDiff(cur.activeInspector()?.file,cur.activeInspector()?.task);}
         });
       }
+    }
+    if(root && !!cur.repo()){
+      const pendingMem=Math.max(0,Math.trunc(snap?.pendingMemoryCount??0));
+      list.push({
+        id:'repo-memory',
+        label:pendingMem>0?`仓库记忆 (${pendingMem} 条待审核)`:'仓库记忆',
+        description:'查看、管理仓库长期记忆与审核协调员提议',
+        icon:'skill',
+        keywords:['memory','repo memory','rule','knowledge','仓库记忆','长期记忆','规则','提议','复盘'],
+        run:()=>openRepoMemory(cur)
+      });
     }
     if(canRetro){
       list.push({
@@ -1224,6 +1270,9 @@ export function WorkbenchApp(p:{
     autoFocusBlocked={()=>autoFocusBlocked() || !!p.openingRequirement?.()}
     onToggleRail={commands.toggleRail.run}
     onOpenRetro={()=>{if(store.requirement())retroTarget.set({kind:'repo',id:store.requirement(),root:store.activeRepo()});}}
+    onOpenRepoMemory={opts=>openRepoMemory(store,opts)}
+    onPromoteToMemory={post=>openRepoMemory(store,{tab:'active',promotePost:post})}
+    repoMemoryOpen={()=>!!memoryDialog() && memoryDialog()!.root===store.activeRepo()}
     remoteStatus={p.remoteStatus} onRemoteSettings={openRemote}
     sessionToolbarAction={p.sessionToolbarAction}
     gutter={gutter}/>;
@@ -1305,7 +1354,23 @@ export function WorkbenchApp(p:{
       {store=><RepoDialogs repo={store()} peerStore={peerStore} width={width} compact={compact}/>}
     </Each>
     <RetrospectiveDialog target={retroTarget} request={activeStore().request} compact={compact} viewportWidth={width}
+      readOnly={()=>activeStore().readOnly() || activeStore().disconnected()}
+      onMemorySaved={mem=>{void activeStore().refresh(mem.root);}}
+      onOpenRepoMemory={(root,tab)=>{
+        batch(()=>{
+          retroTarget.set(null);
+          memoryDialog.set({root,initialTab:tab??'active'});
+        });
+      }}
       onClose={()=>retroTarget.set(null)}/>
+    <RepoMemoryDialog
+      request={memoryDialog}
+      repo={activeStore}
+      compact={compact}
+      viewportWidth={width}
+      onOpenSource={openMemorySource}
+      onMutated={root=>{void activeStore().refresh(root);}}
+      onClose={()=>memoryDialog.set(null)}/>
     <If when={!mobile}>
       <CommandPaletteDialog open={searchOpen} onClose={()=>searchOpen.set(false)}
         repo={activeStore} peerStore={peerStore} actions={paletteActions} width={width}/>

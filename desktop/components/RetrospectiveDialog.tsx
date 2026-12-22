@@ -1,11 +1,16 @@
-import {Clipboard,computed,linkedSignal,reduceMotion,resource,signal,Text,View,type ViewStyle} from 'nsh';
+import {batch,cleanup,Clipboard,computed,linkedSignal,reduceMotion,resource,signal,Text,View,type ViewStyle} from 'nsh';
 import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type ColorScale,type PlotMotion} from 'nsh/base/plot';
 import {formatAccessError,type RequestFn} from '../../shared/request';
+import {
+  MAX_MEMORY_BODY_CHARS,MAX_MEMORY_TITLE_CHARS,REPO_MEMORY_KINDS,REPO_MEMORY_ROUTES,
+  buildRetroRuleDraft,formatMemoryTagsInput,normalizeRepoMemory,parseMemoryTagsInput,
+  repoMemoryKindLabel,type RepoMemory,type RepoMemoryKind,type RepoMemoryTab
+} from '../store/repoMemoryStore';
 import {TokenAnalysis,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenRole} from './TokenAnalysis';
 import {
-  Action,AppDialog,AppProgress,AppScroll,AppSheet,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
-  captionClass,chatType,codeFont,color,dialogStyles,elevatedShadow,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,withAlpha,type SemanticTone
+  Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
+  captionClass,chatType,codeFont,color,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,withAlpha,type SemanticTone
 } from '../../shared/ui';
 
 export type RetroTarget={kind:'repo';id:string;root:string};
@@ -585,15 +590,32 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
   </View>;
 }
 
+const RETRO_RULE_KIND_ITEMS:readonly {value:RepoMemoryKind;title:string}[]=
+  REPO_MEMORY_KINDS.map(value=>({value,title:repoMemoryKindLabel(value)}));
+
 /** Modal dialog/sheet presenting session retrospective metrics, timelines, and command hotspots. */
 export function RetrospectiveDialog(p:{
   target:()=>RetroTarget|null;
   request:RequestFn;
   compact:()=>boolean;
   viewportWidth:()=>number;
+  readOnly?:()=>boolean;
+  onMemorySaved?:(memory:RepoMemory)=>void;
+  onOpenRepoMemory?:(root:string,tab?:RepoMemoryTab)=>void;
   onClose:()=>void;
 }){
   const tab=linkedSignal<'overview'|'commands'>(()=>{void p.target();return 'overview';});
+  const ruleOpen=linkedSignal(()=>{void p.target();return false;});
+  const ruleKind=signal<RepoMemoryKind>('workflow');
+  const ruleTitle=signal('');
+  const ruleBody=signal('');
+  const ruleTags=signal('');
+  const rulePinned=signal(false);
+  const ruleError=signal('');
+  const ruleSaving=signal(false);
+  const savedRule=linkedSignal<RepoMemory|null>(()=>{void p.target();return null;});
+  let disposed=false;
+  cleanup(()=>{disposed=true;});
 
   const fetched=resource(
     ()=>{
@@ -607,6 +629,8 @@ export function RetrospectiveDialog(p:{
   );
 
   const data=()=>fetched()??null;
+  const memoryRoot=()=>p.target()?.root || data()?.root || '';
+  const canSaveRule=()=>Boolean(data() && memoryRoot() && !p.readOnly?.());
 
   const copying=signal(false);
   async function copyMarkdown(){
@@ -618,6 +642,76 @@ export function RetrospectiveDialog(p:{
       pushToast('已复制 Markdown 报告','success');
     }catch(e){pushToast('复制复盘报告失败：'+formatAccessError(e),'danger');}
     finally{copying.set(false);}
+  }
+
+  function openRuleEditor(){
+    const d=data();
+    if(!d || !canSaveRule())return;
+    hapticSelection();
+    const draft=buildRetroRuleDraft(d);
+    batch(()=>{
+      ruleKind.set(draft.kind);
+      ruleTitle.set(draft.title);
+      ruleBody.set(draft.body);
+      ruleTags.set(formatMemoryTagsInput(draft.tags));
+      rulePinned.set(draft.pinned);
+      ruleError.set('');
+      ruleOpen.set(true);
+    });
+  }
+
+  async function saveRetroRule(){
+    const d=data();
+    const root=memoryRoot();
+    if(!d || !root || ruleSaving() || p.readOnly?.())return;
+    const title=ruleTitle().replace(/\s+/g,' ').trim();
+    const body=ruleBody().trim();
+    if(!title){
+      ruleError.set('请输入复盘规则标题');
+      return;
+    }
+    if(Array.from(title).length>MAX_MEMORY_TITLE_CHARS){
+      ruleError.set(`标题不能超过 ${MAX_MEMORY_TITLE_CHARS} 个字符`);
+      return;
+    }
+    if(!body){
+      ruleError.set('请输入复盘规则内容');
+      return;
+    }
+    if(Array.from(body).length>MAX_MEMORY_BODY_CHARS){
+      ruleError.set(`内容不能超过 ${MAX_MEMORY_BODY_CHARS} 个字符`);
+      return;
+    }
+    const tags=parseMemoryTagsInput(ruleTags());
+    ruleError.set('');
+    ruleSaving.set(true);
+    try{
+      const raw=await p.request<unknown>(REPO_MEMORY_ROUTES.create,{
+        root,
+        kind:ruleKind(),
+        title,
+        body,
+        ...(tags.length?{tags}:{}),
+        pinned:rulePinned(),
+        status:'active',
+        sourceSessionId:d.id
+      });
+      const created=normalizeRepoMemory(raw);
+      if(!created)throw new Error('保存复盘规则响应无效');
+      if(disposed)return;
+      hapticImpact('light');
+      batch(()=>{
+        savedRule.set(created);
+        ruleOpen.set(false);
+        ruleError.set('');
+      });
+      p.onMemorySaved?.(created);
+      pushToast('已保存为仓库复盘规则','success');
+    }catch(err){
+      if(!disposed)ruleError.set(formatAccessError(err,'保存复盘规则失败'));
+    }finally{
+      if(!disposed)ruleSaving.set(false);
+    }
   }
 
   const cardWidth=()=>Math.min(960,Math.max(320,p.viewportWidth()-40));
@@ -643,9 +737,16 @@ export function RetrospectiveDialog(p:{
             </If>
           </View>
           <Toolbar axis="horizontal" accessibilityLabel="复盘操作" style={{...dialogStyles.actions,paddingTop:0}}>
+            <If when={canSaveRule()}>
+              <Action variant="tonal" size="sm" leadingIcon="skill"
+                label={ruleOpen()?'收起规则':'保存为复盘规则'}
+                hint="将本次复盘结论沉淀为仓库长期记忆"
+                disabled={ruleSaving()}
+                onPress={()=>ruleOpen()?ruleOpen.set(false):openRuleEditor()}/>
+            </If>
             <IconButton size="sm" icon="copy" disabled={!data()} busy={copying()}
               label="复制 Markdown" hint="复制 Markdown 报告" onPress={copyMarkdown}/>
-            <IconButton size="sm" icon="close" label="关闭复盘" onPress={p.onClose}/>
+            <IconButton size="sm" icon="close" disabled={ruleSaving()} label="关闭复盘" onPress={p.onClose}/>
           </Toolbar>
         </View>
       }>
@@ -663,9 +764,14 @@ export function RetrospectiveDialog(p:{
               </If>
             </View>
             <Toolbar axis="horizontal" accessibilityLabel="复盘操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
+              <If when={canSaveRule()}>
+                <IconButton size="md" touch icon="skill" tone="primary" selected={ruleOpen()} disabled={ruleSaving()}
+                  label="保存为复盘规则" hint="将复盘结论保存为仓库记忆规则"
+                  onPress={()=>ruleOpen()?ruleOpen.set(false):openRuleEditor()}/>
+              </If>
               <IconButton size="md" touch icon="copy" disabled={!data()} busy={copying()}
                 label="复制 Markdown" hint="复制 Markdown 报告" onPress={copyMarkdown}/>
-              <IconButton size="md" touch icon="close" label="关闭复盘" onPress={p.onClose}/>
+              <IconButton size="md" touch icon="close" disabled={ruleSaving()} label="关闭复盘" onPress={p.onClose}/>
             </Toolbar>
           </View>
         </View>
@@ -681,6 +787,94 @@ export function RetrospectiveDialog(p:{
 
       <AppScroll class="flex-1">
         <View class={p.compact()?`px-4 pt-2 pb-5 ${layoutSpace.sectionGapMobile}`:'pt-2 pb-5'} style={p.compact()?undefined:dialogStyles.body}>
+          <If when={p.compact() && canSaveRule() && !ruleOpen()}>
+            <View class="flex-row items-center justify-between gap-2">
+              <Action variant="tonal" size="sm" touch leadingIcon="skill" label="保存为复盘规则"
+                onPress={openRuleEditor}/>
+            </View>
+          </If>
+
+          <If when={savedRule() && !ruleOpen()}>
+            {saved=><View testID="retro-rule-saved-banner"
+              class={cardClass(p.compact(),'flex-row flex-wrap items-center justify-between gap-2')}
+              style={cardStyle(p.compact())}>
+              <View class="flex-1 flex-row items-center gap-2" style={{minWidth:180}}>
+                <View style={{flexShrink:0}}><StatusDot tone="success"/></View>
+                <Text class={`flex-1 ${typeClass.caption} text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {'已保存为复盘规则: '+saved().title}
+                </Text>
+              </View>
+              <If when={!!p.onOpenRepoMemory && !!memoryRoot()}>
+                <Action variant="subtle" size="sm" compact touch={p.compact()} label="查看仓库记忆"
+                  onPress={()=>p.onOpenRepoMemory?.(memoryRoot(),'active')}/>
+              </If>
+            </View>}
+          </If>
+
+          <If when={ruleOpen() && canSaveRule()}>
+            <View testID="retro-save-rule-card" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
+              <View class="flex-row items-center justify-between gap-2">
+                <Text role="header" accessibilityLevel={3} class={`${typeClass.heading} text-foreground`}>
+                  保存为复盘规则
+                </Text>
+                <IconButton size="sm" compact icon="close" label="收起保存表单" disabled={ruleSaving()} onPress={()=>ruleOpen.set(false)}/>
+              </View>
+              <Text class={captionClass}>
+                规则将写入当前仓库记忆并关联本会话，后续协调员分析会自动引用。
+              </Text>
+              <View class="flex-row flex-wrap items-center gap-3">
+                <View class="gap-1">
+                  <Text class="text-foreground" style={dialogStyles.label}>记忆分类</Text>
+                  <AppSelect compact accessibilityLabel="复盘规则分类"
+                    items={[...RETRO_RULE_KIND_ITEMS]}
+                    value={ruleKind()}
+                    minWidth={136}
+                    onChange={e=>{
+                      const val=String(e.value??'workflow') as RepoMemoryKind;
+                      ruleKind.set(val);
+                    }}/>
+                </View>
+                <View class="flex-1 gap-1" style={{minWidth:160}}>
+                  <Text class="text-foreground" style={dialogStyles.label}>标签（可选）</Text>
+                  <AppInput accessibilityLabel="复盘规则标签" placeholder="例如 retrospective, pitfall"
+                    readonly={ruleSaving()}
+                    value={ruleTags()} onChange={e=>ruleTags.set(e.value)}/>
+                </View>
+              </View>
+              <View class="gap-1">
+                <Text class="text-foreground" style={dialogStyles.label}>规则标题</Text>
+                <AppInput accessibilityLabel="复盘规则标题" placeholder="简明概括本次复盘沉淀的经验或约束"
+                  readonly={ruleSaving()}
+                  value={ruleTitle()} onChange={e=>ruleTitle.set(e.value)}/>
+              </View>
+              <View class="gap-1">
+                <Text class="text-foreground" style={dialogStyles.label}>规则内容</Text>
+                <AppInput multiline accessibilityLabel="复盘规则内容" placeholder="记录根因、约束和后续预防措施…"
+                  readonly={ruleSaving()}
+                  value={ruleBody()} onChange={e=>ruleBody.set(e.value)}
+                  style={{minHeight:120,maxHeight:240}}/>
+              </View>
+              <View class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}>
+                <AppSwitch accessibilityLabel="置顶复盘规则" checked={rulePinned()} disabled={ruleSaving()} onChange={e=>rulePinned.set(e.checked)}>
+                  <Text class={`flex-1 ${typeClass.label} text-foreground`} style={{minWidth:0}}>
+                    置顶规则（自动注入子任务上下文）
+                  </Text>
+                </AppSwitch>
+              </View>
+              <If when={!!ruleError()}>
+                <Text testID="retro-save-rule-error" accessibilityLiveRegion="polite" class={`${typeClass.caption} text-destructive`}>
+                  {ruleError()}
+                </Text>
+              </If>
+              <View style={dialogStyles.actions}>
+                <Action variant="ghost" size="sm" touch={p.compact()} label="取消" disabled={ruleSaving()} onPress={()=>ruleOpen.set(false)}/>
+                <Action variant="primary" size="sm" touch={p.compact()} label="保存规则"
+                  busy={ruleSaving()} busyLabel="保存中" disabled={ruleSaving()}
+                  onPress={()=>void saveRetroRule()}/>
+              </View>
+            </View>
+          </If>
+
           <If when={fetched.loading() && !data()}>
             <View class="py-10 items-center gap-2">
               <StatusHint label="正在汇总会话指标" trigger={
@@ -708,13 +902,15 @@ export function RetrospectiveDialog(p:{
 
   return <If when={p.compact()} else={
     <AppDialog open={!!p.target()} accessibilityLabel="会话复盘" padding={space.xl}
-      onOpenChange={e=>{if(!e.open)p.onClose();}}
+      closeOnEscape={!ruleSaving()} closeOnBackdropPress={!ruleSaving()}
+      onOpenChange={e=>{if(!e.open && !ruleSaving())p.onClose();}}
       cardStyle={{width:cardWidth(),maxWidth:'100%',height:'84%',maxHeight:740,overflow:'hidden',flexDirection:'column'}}>
       {body()}
     </AppDialog>
   }>
     <AppSheet side="right" fullScreen surface="canvas" open={!!p.target()} accessibilityLabel="会话复盘"
-      onOpenChange={e=>{if(!e.open)p.onClose();}}>
+      closeOnEscape={!ruleSaving()} closeOnBackdropPress={!ruleSaving()}
+      onOpenChange={e=>{if(!e.open && !ruleSaving())p.onClose();}}>
       {body()}
     </AppSheet>
   </If>;

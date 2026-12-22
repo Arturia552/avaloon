@@ -5,7 +5,7 @@ import {
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,
   mobileGlassEdgeMask,mobileGlassIslandSurface,mobileGlassTopFadeTail,mobileGlassTopOffset,mobileTouchSize,space,spring,typeClass
 } from '../../shared/ui';
-import type {RepoInspectorTab,RepoStore} from '../store/repoStore';
+import type {BoardPost,RepoInspectorTab,RepoStore} from '../store/repoStore';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {isTaskDiffable} from './inspectorShared';
 import {RepoInspectorBoard} from './RepoInspectorBoard';
@@ -22,8 +22,22 @@ function rememberInspectorHeaderHeight(key:string,height:number){
   cachedInspectorHeaderHeights.set(key,height);
 }
 
-export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean;defaultTab:()=>RepoInspectorTab;canRetro?:()=>boolean;onOpenRetro?:()=>void;onOpenPreview?:OpenPreviewFn}){
+export function RepoInspector(p:{
+  repo:RepoStore;
+  docked:boolean;
+  expanded?:boolean;
+  defaultTab:()=>RepoInspectorTab;
+  canRetro?:()=>boolean;
+  onOpenRetro?:()=>void;
+  onOpenPreview?:OpenPreviewFn;
+  pendingMemoryCount?:()=>number;
+  onOpenRepoMemory?:()=>void;
+  onPromoteToMemory?:(post:BoardPost)=>void;
+}){
   const r=p.repo;
+  const pendingMemoryCount=()=>p.pendingMemoryCount
+    ? p.pendingMemoryCount()
+    : Math.max(0,Math.trunc(r.snapshot()?.pendingMemoryCount??0));
   const showHistoryTabs=()=>r.canInspectTasks();
   const showSourceTab=()=>!r.mobile;
   const tab=():RepoInspectorTab|null=>{
@@ -296,7 +310,10 @@ export function RepoInspector(p:{repo:RepoStore;docked:boolean;expanded?:boolean
       <If when={tab()==='board'}>
         <RepoInspectorBoard repo={r} docked={p.docked}
           mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}
-          onOpenPreview={p.onOpenPreview}/>
+          onOpenPreview={p.onOpenPreview}
+          pendingMemoryCount={pendingMemoryCount}
+          onOpenRepoMemory={p.onOpenRepoMemory}
+          onPromoteToMemory={p.onPromoteToMemory}/>
       </If>
       <If when={tab()==='source' && !!r.activeRepo()}>
         <SourceReader repo={r} root={r.activeRepo()} compact={!p.docked}/>

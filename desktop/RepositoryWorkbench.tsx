@@ -15,7 +15,8 @@ import {RepoTerminal} from './components/RepoTerminal';
 import {formatAgentModelShort,SessionAgentFields} from './components/SessionAgentFields';
 import {ToolbarTitle} from './components/ToolbarTitle';
 import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
-import {isRequirementActive,repoBasename,type RepoInspectorTab,type RepoStore} from './store/repoStore';
+import {isRequirementActive,repoBasename,type BoardPost,type RepoInspectorTab,type RepoStore} from './store/repoStore';
+import type {RepoMemoryTab} from './store/repoMemoryStore';
 
 export const TERMINAL_HEIGHT_STORAGE_KEY='terminal-height';
 export const TERMINAL_HEIGHT_MIN=160;
@@ -111,6 +112,9 @@ export function RepositoryWorkbench(p:{
   autoFocusBlocked?:()=>boolean;
   onToggleRail:()=>void;
   onOpenRetro?:()=>void;
+  onOpenRepoMemory?:(opts?:{tab?:RepoMemoryTab})=>void;
+  onPromoteToMemory?:(post:BoardPost)=>void;
+  repoMemoryOpen?:()=>boolean;
   remoteStatus?:()=>{name:string;status:string;tone:SemanticTone};
   onRemoteSettings?:()=>void;
   sessionToolbarAction?:()=>JSX.Element;
@@ -367,9 +371,20 @@ export function RepositoryWorkbench(p:{
   const reviewerBusy=computed(()=>r.actionBusy('set-reviewer-config',r.activeRepo(),rid()));
   const reviewerDisabled=computed(()=>isDelivered() || r.readOnly() || r.disconnected() || reviewerBusy());
   const showInspector=()=>!!rid() && r.canInspectTasks() && !terminalOpen();
+  const pendingMemoryCount=computed(()=>Math.max(0,Math.trunc(r.snapshot()?.pendingMemoryCount??0)));
+  const pendingMemoryBadge=computed(()=>{
+    const count=pendingMemoryCount();
+    if(count<=0)return undefined;
+    return count>99?'99+':count;
+  });
+  const showDesktopRepoMemory=()=>!r.mobile && !!repo() && !!p.onOpenRepoMemory;
+  const showMobileRepoMemory=()=>!terminalOpen() && !!repo() && !!p.onOpenRepoMemory;
+  const openRepoMemoryAuto=()=>{
+    p.onOpenRepoMemory?.({tab:pendingMemoryCount()>0?'proposed':'active'});
+  };
   const showHandoff=()=>!terminalOpen() && !!mobileActions?.canHandoff();
   const hasHeavyMobileMenuItems=()=>canTerminal() || showHandoff();
-  const showMore=computed(()=>showAgentSettings() || showInspector() || hasHeavyMobileMenuItems());
+  const showMore=computed(()=>showAgentSettings() || showInspector() || showMobileRepoMemory() || hasHeavyMobileMenuItems());
   const moreOpen=p.mobileMoreOpen??linkedSignal(()=>{
     void r.activeRepo();void rid();void r.newRequirementSeq();void showMore();
     return false;
@@ -392,7 +407,7 @@ export function RepositoryWorkbench(p:{
   const mobileMoreDot=computed(()=>{
     const att=inspectorAttentionDot();
     if(att==='danger')return 'danger';
-    if(handoffWarning())return 'warning';
+    if(handoffWarning() || pendingMemoryCount()>0)return 'warning';
     return att;
   });
   const showCompactDesktopSource=()=>!r.mobile && !!repo();
@@ -469,7 +484,14 @@ export function RepositoryWorkbench(p:{
               disabled={r.busy() || r.disconnected()}
               onPress={()=>agentSheetOpen.set(true)}/>
           </If>
-          <If when={(showInspector() || showAgentSettings()) && hasHeavyMobileMenuItems()}>
+          <If when={showMobileRepoMemory()}>
+            <MobileMenuItem icon="skill" label="仓库记忆"
+              detail={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审`:undefined}
+              warning={pendingMemoryCount()>0}
+              hint="查看和管理当前仓库的长期记忆与待审提议"
+              onPress={openRepoMemoryAuto}/>
+          </If>
+          <If when={(showInspector() || showAgentSettings() || showMobileRepoMemory()) && hasHeavyMobileMenuItems()}>
             <View accessible={false} class="my-1 mx-3 border-t border-border"/>
           </If>
           <If when={canTerminal()}>
@@ -669,6 +691,23 @@ export function RepositoryWorkbench(p:{
                 <If when={!hasMobileSessionMeta()}>
                   <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
                 </If>
+                <If when={showMobileRepoMemory() && pendingMemoryCount()>0}>
+                  <View testID="mobile-header-pending-memory-island" class="items-center justify-center rounded-full overflow-hidden"
+                    style={{minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
+                    <Button
+                      accessibilityLabel={`仓库记忆，${pendingMemoryCount()} 条提议待审核`}
+                      accessibilityHint="直达待审核仓库记忆提议"
+                      onPress={()=>p.onOpenRepoMemory?.({tab:'proposed'})}
+                      class={`flex-row items-center gap-1 px-3 rounded-full hover:bg-muted/60 active:bg-muted/80 ${focusRingClass}`}
+                      activeStyle={pressScale()}
+                      style={{minHeight:mobileIslandSize(),...pressTransition()}}>
+                      <Glyph name="skill" size={16} tone="warning"/>
+                      <Text class={`${typeClass.caption} font-semibold text-warning`} style={tabular}>
+                        {String(pendingMemoryBadge())}
+                      </Text>
+                    </Button>
+                  </View>
+                </If>
                 <If when={showMore()}>
                   <View testID="mobile-header-actions-island" class="flex-row items-center rounded-full overflow-hidden"
                     style={{minHeight:mobileIslandSize(),minWidth:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
@@ -766,6 +805,17 @@ export function RepositoryWorkbench(p:{
                       selected={r.activeInspector()?.kind==='source'}
                       onPress={()=>r.toggleSourceInspector()}/>
                   </If>
+                  <If when={showDesktopRepoMemory()}>
+                    <View testID="desktop-header-repo-memory">
+                      <IconButton size="md" icon="skill"
+                        label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审核)`:'仓库记忆'}
+                        hint={pendingMemoryCount()>0?`仓库记忆 · ${pendingMemoryCount()} 条协调员提议待审核`:'查看和管理仓库长期记忆'}
+                        badge={pendingMemoryBadge()}
+                        tone={pendingMemoryCount()>0?'warning':undefined}
+                        selected={!!p.repoMemoryOpen?.()}
+                        onPress={openRepoMemoryAuto}/>
+                    </View>
+                  </If>
                   <If when={canTerminal()}>
                     <IconButton size="md" icon="terminal"
                       label="终端" hint={(desktopTerminalOpen()?'收起终端，后台继续运行':'展开终端')+' ('+keymap.label('ctrl+`')+')'}
@@ -787,6 +837,17 @@ export function RepositoryWorkbench(p:{
                   <>
                     <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
                     {p.sessionToolbarAction?.()}
+                    <If when={showDesktopRepoMemory()}>
+                      <View testID="desktop-compact-header-repo-memory">
+                        <IconButton size="md" touch icon="skill"
+                          label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审核)`:'仓库记忆'}
+                          hint={pendingMemoryCount()>0?`仓库记忆 · ${pendingMemoryCount()} 条协调员提议待审核`:'查看和管理仓库长期记忆'}
+                          badge={pendingMemoryBadge()}
+                          tone={pendingMemoryCount()>0?'warning':undefined}
+                          selected={!!p.repoMemoryOpen?.()}
+                          onPress={openRepoMemoryAuto}/>
+                      </View>
+                    </If>
                     <If when={showCompactDesktopMore() && hasCompactDesktopMenuItems()}>
                       <AppMenu open={desktopMoreOpen()} onOpenChange={e=>desktopMoreOpen.set(e.open)}
                         placement="bottom" align="end" minWidth={204}
@@ -895,7 +956,8 @@ export function RepositoryWorkbench(p:{
             <If when={!mobileTerminalOpen() && isWideDiff()}>
               <View class="flex-1" style={{minHeight:0,flexDirection:'column',paddingTop:headerHeight()}}>
                 <View class="flex-1" style={{minHeight:0,paddingHorizontal:gutter(),paddingTop:space.sm,paddingBottom:space.xs}}>
-                  <RepoInspector repo={r} docked expanded defaultTab={lastInspectorTab} onOpenPreview={openPreview}/>
+                  <RepoInspector repo={r} docked expanded defaultTab={lastInspectorTab} onOpenPreview={openPreview}
+                    pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
                 </View>
                 <WideDiffComposer/>
               </View>
@@ -941,7 +1003,8 @@ export function RepositoryWorkbench(p:{
       <If when={dockContentMounted()}>
         <View class="flex-1" style={{minHeight:0,overflow:'hidden',...(reduceMotion()?{}:{opacity:dockOpacity,transform:[{translateX:dockShift}]})}}>
           <View class="flex-1" style={{minHeight:0,minWidth:dockExpanded()?undefined:inspectorWidth()}}>
-            <RepoInspector repo={r} docked defaultTab={lastInspectorTab} onOpenPreview={openPreview}/>
+            <RepoInspector repo={r} docked defaultTab={lastInspectorTab} onOpenPreview={openPreview}
+              pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
           </View>
         </View>
       </If>
@@ -1018,7 +1081,8 @@ export function RepositoryWorkbench(p:{
             if(e.open)return;
             r.closeInspector();
           }} accessibilityLabel="检查器">
-          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}/>
+          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
+            pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
         </AppSheet>
       }>
         <MobileEdgeDrawer side="right"
@@ -1039,7 +1103,8 @@ export function RepositoryWorkbench(p:{
           canStepBack={()=>!!r.previousInspector()}
           onStepBack={()=>{r.stepBackInspector();}}
           escapeBlocked={()=>!!p.mobileModalOpen?.() || r.diffFilePickerOpen() || !!previewRequest()}>
-          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}/>
+          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
+            pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
         </MobileEdgeDrawer>
       </If>
       <If when={r.mobile && showAgentSettings()}>

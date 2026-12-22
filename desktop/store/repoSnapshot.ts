@@ -195,12 +195,16 @@ export function applyIngestedSnapshotDelta(
     const stateHash=response.stateHash??prev.stateHash;
     const cached=response.cached??prev.cached;
     const boardPostsTruncated=response.boardPostsTruncated??prev.boardPostsTruncated;
+    const pendingMemoryCount=response.pendingMemoryCount??prev.pendingMemoryCount;
+    const activeMemoryCount=response.activeMemoryCount??prev.activeMemoryCount;
     return {
       seq:response.seq,
       ...(stateHash!==undefined?{stateHash}:{}),
       ...(cached!==undefined?{cached}:{}),
       ...(boardPosts!==undefined?{boardPosts}:{}),
       ...(boardPostsTruncated!==undefined?{boardPostsTruncated}:{}),
+      ...(pendingMemoryCount!==undefined?{pendingMemoryCount}:{}),
+      ...(activeMemoryCount!==undefined?{activeMemoryCount}:{}),
       repo:response.repo??prev.repo,
       project:response.project??prev.project,
       spaces:response.spaces??prev.spaces,
