@@ -26,6 +26,7 @@ mod delivery;
 pub(crate) mod diff;
 mod discussion;
 pub mod memory;
+pub(crate) mod memory_routes;
 pub(crate) mod merge;
 mod planning;
 pub(crate) mod predict;

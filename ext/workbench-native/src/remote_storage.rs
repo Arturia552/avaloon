@@ -303,6 +303,32 @@ fn authorized_preview_path(
     Ok(path)
 }
 
+fn authorize_reused_repo_file(
+    db: &Connection,
+    root: &str,
+    requirement: Option<&str>,
+    fid: &str,
+) -> Result<()> {
+    ensure!(!fid.is_empty(), "复用附件标识无效");
+    let target_session = requirement.context("复用附件仅限当前会话")?;
+    let (file_session, file_root): (String, String) = db
+        .query_row(
+            "SELECT s.id,s.root FROM message_files f
+             JOIN messages m ON m.id=f.message
+             JOIN sessions s ON s.id=m.requirement
+             JOIN listed_projects USING(root)
+             WHERE f.id=?",
+            [fid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .context("无权复用仓库附件")?;
+    ensure!(
+        file_root == root && file_session == target_session,
+        "无权复用仓库附件"
+    );
+    Ok(())
+}
+
 fn authorize_discuss_attachments(
     db: &Connection,
     root: &str,
@@ -318,23 +344,44 @@ fn authorize_discuss_attachments(
         let Some(fid) = raw.strip_prefix(crate::uploads::REPO_FILE_PREFIX) else {
             continue;
         };
-        ensure!(!fid.is_empty(), "复用附件标识无效");
-        let target_session = requirement.context("复用附件仅限当前会话")?;
-        let (file_session, file_root): (String, String) = db
-            .query_row(
-                "SELECT s.id,s.root FROM message_files f
-                 JOIN messages m ON m.id=f.message
-                 JOIN sessions s ON s.id=m.requirement
-                 JOIN listed_projects USING(root)
-                 WHERE f.id=?",
-                [fid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .context("无权复用仓库附件")?;
-        ensure!(
-            file_root == root && file_session == target_session,
-            "无权复用仓库附件"
-        );
+        authorize_reused_repo_file(db, root, requirement, fid)?;
+    }
+    Ok(())
+}
+
+fn authorize_board_post_attachments(
+    db: &Connection,
+    root: &str,
+    requirement: Option<&str>,
+    body: &Value,
+) -> Result<()> {
+    let Some(items) = body.get("attachments").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let items = items.as_array().context("附件句柄列表无效")?;
+    for item in items {
+        let raw = item.as_str().context("上传句柄无效")?;
+        if let Some(fid) = raw.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX) {
+            ensure!(!fid.is_empty(), "复用公告板附件标识无效");
+            let target_session = requirement.context("复用公告板附件仅限当前会话")?;
+            let (file_session, file_root): (String, String) = db
+                .query_row(
+                    "SELECT s.id, s.root FROM board_post_files f
+                     JOIN board_posts p ON p.id = f.post_id
+                     JOIN sessions s ON s.id = p.requirement
+                     JOIN listed_projects USING(root)
+                     WHERE f.id = ?",
+                    [fid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .context("无权复用公告板附件")?;
+            ensure!(
+                file_root == root && file_session == target_session,
+                "无权复用公告板附件"
+            );
+        } else if let Some(fid) = raw.strip_prefix(crate::uploads::REPO_FILE_PREFIX) {
+            authorize_reused_repo_file(db, root, requirement, fid)?;
+        }
     }
     Ok(())
 }
@@ -484,6 +531,9 @@ pub fn request_response_with_conn(
                                 | "rebase"
                                 | "resolve"
                                 | "diff"
+                                | "board-post"
+                                | "board-pin"
+                                | "wake-task"
                         ),
                         "此操作仅限桌面"
                     );
@@ -500,6 +550,8 @@ pub fn request_response_with_conn(
                     }
                     if action == "discuss" {
                         authorize_discuss_attachments(db, root_str, rid, &body)?;
+                    } else if action == "board-post" {
+                        authorize_board_post_attachments(db, root_str, rid, &body)?;
                     }
                 }
             }
@@ -576,6 +628,32 @@ pub fn request_response_with_conn(
                 body["root"] = json!(canonical);
                 let rid = field(&body, "requirement")?;
                 authorize_session(db, &canonical, rid)?;
+            }
+            route if crate::repo::memory_routes::is_route(route) => {
+                let canonical = authorized_root(db, field(&body, "root")?)?;
+                body["root"] = json!(canonical);
+                if route == crate::repo::memory_routes::PROMOTE_BOARD_POST_ROUTE {
+                    let rid = body
+                        .get("requirement")
+                        .filter(|v| !v.is_null())
+                        .or_else(|| body.get("sessionId").filter(|v| !v.is_null()))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .context("缺少字段 requirement")?;
+                    authorize_session(db, &canonical, rid)?;
+                } else if matches!(
+                    route,
+                    crate::repo::memory_routes::CREATE_ROUTE
+                        | crate::repo::memory_routes::SUPERSEDE_ROUTE
+                ) && let Some(rid) = body
+                    .get("sourceSessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    authorize_session(db, &canonical, rid)?;
+                }
             }
             "/apk/start" | "/apk/status" | "/apk/chunk" | "/apk/received" => {}
             "/attachments/upload" | "/attachments/cancel" => {}
@@ -1207,6 +1285,330 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(revoked_err.to_string(), "无权读取公告板附件");
+        Ok(())
+    }
+
+    #[test]
+    fn remote_board_post_attachments_rollback_pin_and_memory_routes_enforce_auth() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        let root_a = "/repo/listed-a";
+        let root_b = "/repo/listed-b";
+        let root_unlisted = "/repo/unlisted";
+        {
+            let mut repos = st.repos.lock().expect("repos lock");
+            repos.insert(root_a.into(), json!({"root": root_a, "branch": "main"}));
+            repos.insert(root_b.into(), json!({"root": root_b, "branch": "main"}));
+        }
+
+        let mut png_bytes = Cursor::new(Vec::new());
+        RgbImage::from_pixel(6, 4, Rgb([40, 150, 240]))
+            .write_to(&mut png_bytes, ImageFormat::Png)?;
+        let png_bytes = png_bytes.into_inner();
+
+        st.write_silent(|db| {
+            db.execute_batch(
+                "INSERT INTO projects(root) VALUES('/repo/listed-a'),('/repo/listed-b'),('/repo/unlisted');
+                 INSERT INTO listed_projects(root) VALUES('/repo/listed-a'),('/repo/listed-b');
+                 INSERT INTO sessions(id,root,goal,state,rev,branch,base) VALUES
+                   ('sa1','/repo/listed-a','A1','running',1,'main','base'),
+                   ('sa2','/repo/listed-a','A2','running',1,'main','base'),
+                   ('sb1','/repo/listed-b','B1','running',1,'main','base'),
+                   ('su1','/repo/unlisted','U1','running',1,'main','base');
+                 INSERT INTO messages(id,requirement,role,content) VALUES(10,'sa1','user','m');
+                 INSERT INTO message_files(id,message,name,mime,content) VALUES('mf-1',10,'msg.txt','text/plain','from-msg');
+                 INSERT INTO remote_devices(id,name,public_key,kind,created_at,last_seen_at) VALUES
+                   ('phone','Phone','pk-phone','mobile',1,1),
+                   ('owner','Owner PC','pk-owner','owner_pc',1,1);",
+            )?;
+            Ok(())
+        })?;
+
+        let mobile = Device {
+            id: "phone",
+            public_key: "pk-phone",
+        };
+        let owner = Device {
+            id: "owner",
+            public_key: "pk-owner",
+        };
+        let stranger = Device {
+            id: "stranger",
+            public_key: "pk-stranger",
+        };
+
+        // 1. Mobile uploads image + text, posts to board, and consumes staged files.
+        let up_png = request(
+            &st,
+            &mobile,
+            "/attachments/upload",
+            json!({"name": "mob.png", "mime": "image/png", "data": STANDARD.encode(&png_bytes)}),
+        )?;
+        let h_png = field(&up_png, "handle")?.to_owned();
+        let staged_png = st.dir.join("uploaded-files").join(&h_png);
+        assert!(staged_png.is_file());
+
+        let up_txt = request(
+            &st,
+            &mobile,
+            "/attachments/upload",
+            json!({"name": "mob.txt", "mime": "text/plain", "data": STANDARD.encode("hello mobile")}),
+        )?;
+        let h_txt = field(&up_txt, "handle")?.to_owned();
+
+        let posted = request(
+            &st,
+            &mobile,
+            "/coordinator",
+            json!({
+                "root": root_a,
+                "requirement": "sa1",
+                "action": "board-post",
+                "kind": "contract",
+                "body": "移动端上传附件发帖",
+                "attachments": [&h_png, &h_txt],
+                "pinned": false
+            }),
+        )?;
+        assert!(!staged_png.exists());
+        let post_id = posted["post"]["id"].as_i64().context("post.id")?;
+        let post_atts = posted["post"]["attachments"].as_array().context("atts")?;
+        assert_eq!(post_atts.len(), 2);
+        let bf_png = field(&post_atts[0], "path")?.to_owned();
+        assert!(bf_png.starts_with(crate::repo::board::BOARD_FILE_PREFIX));
+        assert_eq!(post_atts[0]["mime"], "image/png");
+        assert_eq!(post_atts[1]["name"], "mob.txt");
+        assert_eq!(post_atts[1]["bytes"], 12);
+
+        // 2. Owner PC mixes a fresh upload with reused board-file + repo-file in sa1.
+        let up_owner = request(
+            &st,
+            &owner,
+            "/attachments/upload",
+            json!({"name": "owner.txt", "mime": "text/plain", "data": STANDARD.encode("owner")}),
+        )?;
+        let h_owner = field(&up_owner, "handle")?.to_owned();
+        let mixed = request(
+            &st,
+            &owner,
+            "/coordinator",
+            json!({
+                "root": root_a,
+                "requirement": "sa1",
+                "action": "board-post",
+                "kind": "notice",
+                "body": "混发复用",
+                "attachments": [&bf_png, &h_owner, "repo-file:mf-1"]
+            }),
+        )?;
+        let mixed_atts = mixed["post"]["attachments"].as_array().unwrap();
+        assert_eq!(mixed_atts.len(), 3);
+        assert_ne!(field(&mixed_atts[0], "path")?, bf_png.as_str());
+        assert_eq!(mixed_atts[1]["name"], "owner.txt");
+        assert_eq!(mixed_atts[2]["name"], "msg.txt");
+
+        // 3. Partial failure rolls back staged upload without unlinking file on disk.
+        let up_rb = request(
+            &st,
+            &mobile,
+            "/attachments/upload",
+            json!({"name": "keep.txt", "mime": "text/plain", "data": STANDARD.encode("keep")}),
+        )?;
+        let h_rb = field(&up_rb, "handle")?.to_owned();
+        let staged_rb = st.dir.join("uploaded-files").join(&h_rb);
+        assert!(
+            request(
+                &st,
+                &mobile,
+                "/coordinator",
+                json!({
+                    "root": root_a,
+                    "requirement": "sa1",
+                    "action": "board-post",
+                    "kind": "notice",
+                    "body": "should rollback",
+                    "attachments": [&h_rb, "board-file:missing"]
+                }),
+            )
+            .is_err()
+        );
+        assert!(staged_rb.is_file());
+        request(&st, &mobile, "/attachments/cancel", json!({"handle": h_rb}))?;
+        assert!(!staged_rb.exists());
+
+        // Cross-session and cross-repo board-file reuse must fail.
+        assert!(
+            request(
+                &st,
+                &mobile,
+                "/coordinator",
+                json!({
+                    "root": root_a,
+                    "requirement": "sa2",
+                    "action": "board-post",
+                    "kind": "notice",
+                    "body": "cross session",
+                    "attachments": [&bf_png]
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            request(
+                &st,
+                &mobile,
+                "/coordinator",
+                json!({
+                    "root": root_b,
+                    "requirement": "sb1",
+                    "action": "board-post",
+                    "kind": "notice",
+                    "body": "cross repo",
+                    "attachments": [&bf_png]
+                }),
+            )
+            .is_err()
+        );
+
+        // Remote board-pin works for authorized devices.
+        let pinned = request(
+            &st,
+            &mobile,
+            "/coordinator",
+            json!({
+                "root": root_a,
+                "requirement": "sa1",
+                "action": "board-pin",
+                "postId": post_id,
+                "pinned": true
+            }),
+        )?;
+        assert_eq!(pinned["post"]["pinned"], true);
+
+        // 4. All /memory/* routes enforce device grant, listed_projects, and session ownership.
+        let unauth = request(&st, &stranger, "/memory/list", json!({"root": root_a})).unwrap_err();
+        assert_eq!(unauth.to_string(), "设备尚未授权");
+
+        let unlisted =
+            request(&st, &mobile, "/memory/list", json!({"root": root_unlisted})).unwrap_err();
+        assert_eq!(unlisted.to_string(), "仓库不在桌面列表中");
+
+        // Cross-repo sourceSessionId and promote-board-post requirement are rejected.
+        let cross_src = request(
+            &st,
+            &mobile,
+            "/memory/create",
+            json!({
+                "root": root_a,
+                "kind": "decision",
+                "title": "cross",
+                "body": "body",
+                "sourceSessionId": "sb1"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(cross_src.to_string(), "会话不属于此仓库");
+
+        let cross_promote = request(
+            &st,
+            &mobile,
+            "/memory/promote-board-post",
+            json!({"root": root_b, "requirement": "sa1", "postId": post_id}),
+        )
+        .unwrap_err();
+        assert_eq!(cross_promote.to_string(), "会话不属于此仓库");
+
+        // Full /memory/* workflow over remote_storage succeeds for mobile and owner_pc.
+        let mem = request(
+            &st,
+            &mobile,
+            "/memory/create",
+            json!({
+                "root": root_a,
+                "kind": "convention",
+                "title": "远端创建记忆",
+                "body": "初始正文",
+                "status": "proposed",
+                "tags": ["mobile"]
+            }),
+        )?;
+        let mem_id = field(&mem, "id")?.to_owned();
+        assert_eq!(mem["status"], "proposed");
+
+        let activated = request(
+            &st,
+            &owner,
+            "/memory/set-status",
+            json!({"root": root_a, "id": mem_id, "status": "active"}),
+        )?;
+        assert_eq!(activated["status"], "active");
+
+        let edited = request(
+            &st,
+            &mobile,
+            "/memory/update",
+            json!({"root": root_a, "id": mem_id, "body": "修订正文"}),
+        )?;
+        assert_eq!(edited["body"], "修订正文");
+
+        let pinned_mem = request(
+            &st,
+            &mobile,
+            "/memory/pin",
+            json!({"root": root_a, "id": mem_id, "pinned": true}),
+        )?;
+        assert_eq!(pinned_mem["pinned"], true);
+
+        let sup = request(
+            &st,
+            &owner,
+            "/memory/supersede",
+            json!({
+                "root": root_a,
+                "id": mem_id,
+                "title": "远端创建记忆 v2",
+                "body": "新版正文"
+            }),
+        )?;
+        assert_eq!(sup["superseded"]["status"], "superseded");
+        assert_eq!(sup["replacement"]["supersedesId"], mem_id);
+
+        let promoted = request(
+            &st,
+            &mobile,
+            "/memory/promote-board-post",
+            json!({
+                "root": root_a,
+                "requirement": "sa1",
+                "postId": post_id
+            }),
+        )?;
+        assert_eq!(promoted["sourcePostId"], post_id);
+
+        let list = request(
+            &st,
+            &mobile,
+            "/memory/list",
+            json!({"root": root_a, "statuses": ["active"]}),
+        )?;
+        assert_eq!(list.as_array().unwrap().len(), 2);
+
+        let md = request(
+            &st,
+            &mobile,
+            "/memory/export-markdown",
+            json!({"root": root_a, "scope": "active_only"}),
+        )?;
+        assert!(field(&md, "markdown")?.contains("远端创建记忆 v2"));
+
+        // Removing root_a from listed_projects immediately revokes /memory/* access.
+        projects(&st, "/projects/remove", &json!({"root": root_a}))?;
+        let revoked = request(&st, &mobile, "/memory/list", json!({"root": root_a})).unwrap_err();
+        assert_eq!(revoked.to_string(), "仓库不在桌面列表中");
         Ok(())
     }
 }

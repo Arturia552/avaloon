@@ -907,6 +907,16 @@ fn export_session_package(
             [requirement],
         )?;
         let board_posts = repo::board::list_all_posts(db, requirement)?;
+        let board_post_files = repo::board::attachments::load_session_files(db, requirement)?;
+        let repo_memories = repo::memory::list(
+            db,
+            root,
+            &repo::memory::RepoMemoryQuery {
+                statuses: vec![repo::memory::RepoMemoryStatus::Active],
+                limit: Some(repo::memory::MAX_LIST_LIMIT),
+                ..Default::default()
+            },
+        )?;
 
         // Map task.source old message ID to messageIndex so foreign keys remap cleanly.
         let mapped_tasks: Vec<Value> = tasks
@@ -941,6 +951,8 @@ fn export_session_package(
             "timeline": timeline,
             "candidateReviews": candidate_reviews,
             "boardPosts": board_posts,
+            "boardPostFiles": board_post_files,
+            "repoMemories": repo_memories,
         });
         Ok((pkg, wants, prev_state))
     })
@@ -1555,12 +1567,13 @@ pub(crate) fn receive_session(
             }
         }
 
+        let mut board_post_ids: HashMap<i64, i64> = HashMap::new();
         if let Some(raw_posts) = pkg.get("boardPosts").filter(|v| !v.is_null()) {
             let mut posts: Vec<repo::board::BoardPost> =
                 serde_json::from_value(raw_posts.clone())
                     .context("迁移会话中的 boardPosts 格式无效")?;
             posts.sort_by_key(|post| post.id);
-            let mut board_post_ids: HashMap<i64, i64> = HashMap::with_capacity(posts.len());
+            board_post_ids.reserve(posts.len());
             let mut pending_links: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
             {
                 let mut stmt = db.prepare_cached(
@@ -1627,6 +1640,42 @@ pub(crate) fn receive_session(
                     update_stmt.execute(params![mapped_reply, mapped_sup, new_id])?;
                 }
             }
+        }
+
+        if let Some(raw_files) = pkg.get("boardPostFiles").filter(|v| !v.is_null()) {
+            let files: Vec<repo::board::BoardPostFile> =
+                serde_json::from_value(raw_files.clone())
+                    .context("迁移会话中的 boardPostFiles 格式无效")?;
+            let mut files_by_post: HashMap<i64, Vec<repo::board::BoardPostFile>> = HashMap::new();
+            for file in files {
+                if let Some(&new_post_id) = board_post_ids.get(&file.post_id) {
+                    files_by_post.entry(new_post_id).or_default().push(file);
+                }
+            }
+            let mut post_ids: Vec<i64> = files_by_post.keys().copied().collect();
+            post_ids.sort_unstable();
+            for new_post_id in post_ids {
+                if let Some(post_files) = files_by_post.remove(&new_post_id) {
+                    repo::board::attachments::import_post_files(db, new_post_id, &post_files)?;
+                }
+            }
+        }
+
+        if let Some(raw_memories) = pkg.get("repoMemories").filter(|v| !v.is_null()) {
+            let mut memories: Vec<repo::memory::RepoMemory> =
+                serde_json::from_value(raw_memories.clone())
+                    .context("迁移会话中的 repoMemories 格式无效")?;
+            memories.retain(|mem| mem.status == repo::memory::RepoMemoryStatus::Active);
+            for mem in &mut memories {
+                if mem.source_session_id.as_deref() == Some(requirement) {
+                    mem.source_post_id = mem
+                        .source_post_id
+                        .and_then(|old_pid| board_post_ids.get(&old_pid).copied());
+                } else {
+                    mem.source_post_id = None;
+                }
+            }
+            let _ = repo::memory::merge_handoff_memories(db, target_root, &memories)?;
         }
 
         if let Some((ref wid, ref dir)) = cand_worktree {
@@ -2094,6 +2143,318 @@ mod tests {
                     json!({"content": "协调员回复", "created_at": 1_700_000_002_500_i64, "analysis_duration_ms": 1500}),
                 ]
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn handoff_exports_and_restores_board_post_files_and_merges_active_repo_memories() -> Result<()>
+    {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let tmp = tempfile::tempdir()?;
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        for dir in [&repo_a, &repo_b] {
+            fs::create_dir(dir)?;
+            git(dir, &["init", "-b", "main"])?;
+            git(dir, &["config", "user.name", "Test"])?;
+            git(dir, &["config", "user.email", "test@example.com"])?;
+        }
+        fs::write(repo_a.join("a.txt"), "base\n")?;
+        git(&repo_a, &["add", "."])?;
+        git(&repo_a, &["commit", "-m", "base"])?;
+        let base = git(&repo_a, &["rev-parse", "HEAD"])?;
+        let root_a = git(&repo_a, &["rev-parse", "--show-toplevel"])?;
+        let root_b = git(&repo_b, &["rev-parse", "--show-toplevel"])?;
+        let bundle = create_incremental_bundle(&repo_a, std::slice::from_ref(&base), &[])?;
+
+        let st_a = State::open(&tmp.path().join("state-a"))?;
+        let st_b = State::open(&tmp.path().join("state-b"))?;
+
+        let mut png_buf = Cursor::new(Vec::new());
+        RgbImage::from_pixel(5, 4, Rgb([90, 180, 70])).write_to(&mut png_buf, ImageFormat::Png)?;
+        let png_bytes = png_buf.into_inner();
+        let png_att = repo::board::attachments::validate_attachment_bytes(
+            "wireframe.png",
+            "",
+            png_bytes.clone(),
+        )?;
+        let txt_att = repo::board::attachments::validate_attachment_bytes(
+            "api.md",
+            "",
+            b"GET /memory/list".to_vec(),
+        )?;
+
+        let limits = repo::board::BoardCircuitLimits::default();
+        let (old_img_path, active_mem_id, newer_local_id, lww_id) = st_a.write(&root_a, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root_a])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+                 VALUES('s-handoff',?,'带附件与记忆迁移','draft',1,'main',?),
+                       ('s-other-a',?,'另一会话','draft',1,'main',?)",
+                params![&root_a, &base, &root_a, &base],
+            )?;
+            let post = repo::board::create_post_with_attachments(
+                db,
+                &repo::board::BoardPostInput {
+                    requirement: "s-handoff".into(),
+                    rev: Some(1),
+                    author_kind: repo::board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: repo::board::BoardPostKind::Contract,
+                    body: "前端契约附设计图".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: true,
+                },
+                &[png_att, txt_att],
+                &limits,
+            )?;
+            let other_post = repo::board::create_post(
+                db,
+                &repo::board::BoardPostInput {
+                    requirement: "s-other-a".into(),
+                    rev: Some(1),
+                    author_kind: repo::board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: repo::board::BoardPostKind::Notice,
+                    body: "其他会话帖".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &limits,
+            )?;
+
+            // Promoted active memory linked to s-handoff post -> source_post_id should remap cleanly.
+            let promoted = repo::memory::promote_board_post(
+                db,
+                &root_a,
+                "s-handoff",
+                post.id,
+                &repo::memory::PromoteBoardPostInput {
+                    tags: vec!["ui".into()],
+                    ..Default::default()
+                },
+            )?;
+            // Active memory promoted from another session -> source_post_id must not dangle/collide on PC B.
+            let from_other = repo::memory::promote_board_post(
+                db,
+                &root_a,
+                "s-other-a",
+                other_post.id,
+                &repo::memory::PromoteBoardPostInput::default(),
+            )?;
+            // Active memory that will be older than PC B's local version.
+            let stale_on_a = repo::memory::create(
+                db,
+                &root_a,
+                &repo::memory::CreateRepoMemoryInput {
+                    kind: repo::memory::RepoMemoryKind::Convention,
+                    title: "本地更新优先".into(),
+                    body: "PC A 旧版本".into(),
+                    tags: vec![],
+                    pinned: false,
+                    status: Some(repo::memory::RepoMemoryStatus::Active),
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            db.execute(
+                "UPDATE repo_memories SET created_at = 100, updated_at = 100 WHERE id = ?1",
+                [&stale_on_a.id],
+            )?;
+            // Active memory that will be newer than PC B's local version (LWW updates PC B).
+            let newer_on_a = repo::memory::create(
+                db,
+                &root_a,
+                &repo::memory::CreateRepoMemoryInput {
+                    kind: repo::memory::RepoMemoryKind::Architecture,
+                    title: "远端更新覆盖".into(),
+                    body: "PC A 新版本".into(),
+                    tags: vec!["sync".into()],
+                    pinned: true,
+                    status: Some(repo::memory::RepoMemoryStatus::Active),
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            db.execute(
+                "UPDATE repo_memories SET created_at = 100, updated_at = 500 WHERE id = ?1",
+                [&newer_on_a.id],
+            )?;
+            // Non-active memories (proposed & archived) must NOT be exported.
+            let _proposed = repo::memory::propose_memory(
+                db,
+                &root_a,
+                &repo::memory::ProposeRepoMemoryInput {
+                    kind: repo::memory::RepoMemoryKind::Pitfall,
+                    title: "未审批提议".into(),
+                    body: "不应随迁移同步".into(),
+                    tags: vec![],
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: repo::board::BoardAuthorKind::Worker,
+                    author_key: "worker-1".into(),
+                },
+            )?;
+            let _archived = repo::memory::create(
+                db,
+                &root_a,
+                &repo::memory::CreateRepoMemoryInput {
+                    kind: repo::memory::RepoMemoryKind::Workflow,
+                    title: "已归档记忆".into(),
+                    body: "不应随迁移同步".into(),
+                    tags: vec![],
+                    pinned: false,
+                    status: Some(repo::memory::RepoMemoryStatus::Archived),
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            let _ = from_other;
+            Ok((
+                post.attachments[0].path.clone(),
+                promoted.id,
+                stale_on_a.id,
+                newer_on_a.id,
+            ))
+        })?;
+
+        // Seed PC B with shifting board_posts + two conflicting memory IDs (one newer, one older).
+        st_b.write(&root_b, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root_b])?;
+            db.execute("INSERT INTO listed_projects VALUES(?)", [&root_b])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+                 VALUES('s-noise-b',?,'占位','running',1,'main',?),
+                       ('s-other-a',?,'同名他会话','running',1,'main',?)",
+                params![&root_b, &base, &root_b, &base],
+            )?;
+            db.execute(
+                "INSERT INTO board_posts(id,requirement,rev,author_kind,author_key,kind,body,mentions,pinned,created_at)
+                 VALUES(80,'s-noise-b',1,'coordinator','coordinator','notice','noise','[]',0,10)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO repo_memories(id,root,kind,status,title,body,tags,pinned,author_kind,author_key,created_at,updated_at)
+                 VALUES(?1,?2,'convention','active','本地更新优先','PC B 新版本','[]',0,'user','user',100,900),
+                       (?3,?2,'architecture','active','远端更新覆盖','PC B 旧版本','[]',0,'user','user',100,200)",
+                params![&newer_local_id, &root_b, &lww_id],
+            )?;
+            Ok(())
+        })?;
+
+        let (pkg, _, _) = export_session_package(&st_a, &root_a, "s-handoff")?;
+        assert_eq!(pkg["boardPostFiles"].as_array().unwrap().len(), 2);
+        let exported_memories = pkg["repoMemories"].as_array().unwrap();
+        assert_eq!(exported_memories.len(), 4);
+        assert!(
+            exported_memories
+                .iter()
+                .all(|m| m["status"] == "active")
+        );
+
+        receive_session(
+            &st_b,
+            &json!({
+                "sourcePcId": "pc-a",
+                "targetRoot": root_b,
+                "package": pkg.clone(),
+            }),
+            Some(bundle.clone()),
+        )?;
+
+        let new_img_path = st_b.read(|db| {
+            assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+
+            let posts = repo::board::list_all_posts(db, "s-handoff")?;
+            assert_eq!(posts.len(), 1);
+            assert!(posts[0].id > 80);
+            assert_eq!(posts[0].attachments.len(), 2);
+            assert_ne!(posts[0].attachments[0].path, old_img_path);
+            assert_eq!(posts[0].attachments[0].name, "wireframe.png");
+            assert_eq!(posts[0].attachments[0].mime, "image/png");
+            assert_eq!(posts[0].attachments[1].name, "api.md");
+
+            let files = repo::board::attachments::load_session_files(db, "s-handoff")?;
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].post_id, posts[0].id);
+            assert_eq!(files[0].decode_bytes()?, png_bytes);
+            assert_eq!(files[1].content, "GET /memory/list");
+
+            // Check merged memories: 4 active total, LWW preserved PC B's newer edit & updated PC B's older edit.
+            let mems = repo::memory::list(db, &root_b, &repo::memory::RepoMemoryQuery::default())?;
+            assert_eq!(mems.len(), 4);
+
+            let promoted_b = repo::memory::get(db, &root_b, &active_mem_id)?.expect("promoted");
+            assert_eq!(promoted_b.source_session_id.as_deref(), Some("s-handoff"));
+            assert_eq!(promoted_b.source_post_id, Some(posts[0].id));
+
+            let kept_local = repo::memory::get(db, &root_b, &newer_local_id)?.expect("local newer");
+            assert_eq!(kept_local.body, "PC B 新版本");
+
+            let updated_remote = repo::memory::get(db, &root_b, &lww_id)?.expect("remote newer");
+            assert_eq!(updated_remote.body, "PC A 新版本");
+            assert!(updated_remote.pinned);
+
+            let from_other_b = mems
+                .iter()
+                .find(|m| m.body == "其他会话帖")
+                .expect("from_other");
+            assert_eq!(from_other_b.source_post_id, None);
+
+            Ok(posts[0].attachments[0].path.clone())
+        })?;
+
+        // Target PC can immediately preview restored board-file:<new_id> attachment.
+        let preview = crate::files::attachment(
+            &st_b,
+            "/attachments/preview",
+            &json!({"path": new_img_path}),
+        )?;
+        assert_eq!(preview["mime"], "image/png");
+
+        // Re-importing the exact same package is idempotent (no duplicate memories or orphaned board files).
+        receive_session(
+            &st_b,
+            &json!({
+                "sourcePcId": "pc-a",
+                "targetRoot": root_b,
+                "package": pkg,
+            }),
+            Some(bundle),
+        )?;
+        st_b.read(|db| {
+            assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            let mems = repo::memory::list(db, &root_b, &repo::memory::RepoMemoryQuery::default())?;
+            assert_eq!(mems.len(), 4);
+            let posts = repo::board::list_all_posts(db, "s-handoff")?;
+            assert_eq!(posts.len(), 1);
+            assert!(posts[0].id > 80);
+            assert_eq!(posts[0].attachments.len(), 2);
+            assert_ne!(posts[0].attachments[0].path, new_img_path);
+            let files = repo::board::attachments::load_session_files(db, "s-handoff")?;
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].post_id, posts[0].id);
             Ok(())
         })
     }

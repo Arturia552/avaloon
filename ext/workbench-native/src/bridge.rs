@@ -285,6 +285,9 @@ pub(crate) fn dispatch_with_conn(
         "/quota" => crate::quota::request(st, body),
         route if crate::auth::is_route(route) => crate::auth::request(st, route, body, device),
         route if repo::predict::is_route(route) => repo::predict::request(st, route, body),
+        route if repo::memory_routes::is_route(route) => {
+            repo::memory_routes::handle_route(st, route, body)
+        }
         "/source/question" => {
             let question = field(body, "question")?;
             let reference = field(&body["reference"], "text")?;

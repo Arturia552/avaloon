@@ -529,7 +529,15 @@ fn merge_delta_snapshot(prev: Option<Value>, response: Value) -> SnapshotApplyOu
     if let Some(seq) = resp_obj.remove("seq") {
         out.insert("seq".to_owned(), seq);
     }
-    for key in ["stateHash", "cached", "repo", "project", "spaces"] {
+    for key in [
+        "stateHash",
+        "cached",
+        "repo",
+        "project",
+        "spaces",
+        "pendingMemoryCount",
+        "activeMemoryCount",
+    ] {
         if let Some(val) = coalesce_field(&mut resp_obj, &mut prev_obj, key) {
             out.insert(key.to_owned(), val);
         }
@@ -976,6 +984,8 @@ impl FederationSnapshotStore {
             "repo",
             "project",
             "requirements",
+            "pendingMemoryCount",
+            "activeMemoryCount",
         ] {
             if let Some(val) = obj.get(key) {
                 out.insert(key.to_owned(), val.clone());
@@ -2156,5 +2166,108 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    #[test]
+    fn delta_and_federation_store_preserve_board_attachments_and_memory_counts() {
+        let root = "D:/repo-memory";
+        let att1 = json!({
+            "path": "board-file:f1",
+            "name": "shot.png",
+            "mime": "image/png",
+            "bytes": 128
+        });
+        let att2 = json!({
+            "path": "board-file:f2",
+            "name": "spec.md",
+            "mime": "text/plain",
+            "bytes": 42
+        });
+
+        let mut base = make_snapshot(
+            root,
+            1,
+            json!([make_req("r1", "会话一", "running")]),
+            json!([]),
+            json!([]),
+        );
+        base["pendingMemoryCount"] = json!(2);
+        base["activeMemoryCount"] = json!(3);
+        let mut p1 = make_board_post(10, "r1", "contract", "契约附截图", true);
+        p1["attachments"] = json!([att1]);
+        base["boardPosts"] = json!([p1.clone()]);
+
+        let mut store = FederationSnapshotStore::new();
+        let ing1 = store.ingest_response("local", root, base);
+        assert_eq!(ing1.kind, SnapshotMergeKind::Updated);
+        let snap1 = store.snapshot("local", root).unwrap();
+        assert_eq!(snap1["pendingMemoryCount"], 2);
+        assert_eq!(snap1["activeMemoryCount"], 3);
+        assert_eq!(snap1["boardPosts"][0]["attachments"], json!([att1]));
+
+        // Unchanged keeps memory counts and boardPost attachments intact.
+        let unchanged = store.ingest_response(
+            "local",
+            root,
+            json!({"seq": 1, "unchanged": true, "stateHash": "h1"}),
+        );
+        assert_eq!(unchanged.kind, SnapshotMergeKind::Unchanged);
+        assert_eq!(store.snapshot("local", root).unwrap()["pendingMemoryCount"], 2);
+
+        // Delta updating pendingMemoryCount -> 0, activeMemoryCount -> 4, and adding attachment on new post + updating existing post.
+        let mut p1_updated = p1;
+        p1_updated["attachments"] = json!([att1, att2]);
+        let mut p2 = make_board_post(11, "r1", "notice", "增量附件帖", false);
+        p2["attachments"] = json!([att2]);
+        let ing2 = store.ingest_response(
+            "local",
+            root,
+            json!({
+                "delta": true,
+                "seq": 2,
+                "stateHash": "h2",
+                "pendingMemoryCount": 0,
+                "activeMemoryCount": 4,
+                "boardPosts": [p1_updated, p2]
+            }),
+        );
+        assert_eq!(ing2.kind, SnapshotMergeKind::Updated);
+        assert!(ing2.board_posts_changed);
+        assert_eq!(ing2.after_board_post, 11);
+
+        let snap2 = store.snapshot("local", root).unwrap();
+        assert_eq!(snap2["pendingMemoryCount"], 0);
+        assert_eq!(snap2["activeMemoryCount"], 4);
+        assert_eq!(snap2["boardPosts"][0]["attachments"], json!([att1, att2]));
+        assert_eq!(snap2["boardPosts"][1]["attachments"], json!([att2]));
+
+        // Delta omitting memory counts preserves prior counts.
+        let ing3 = store.ingest_response(
+            "local",
+            root,
+            json!({
+                "delta": true,
+                "seq": 3,
+                "messages": [],
+                "timeline": [],
+                "boardPosts": []
+            }),
+        );
+        assert_eq!(ing3.kind, SnapshotMergeKind::Updated);
+        assert!(!ing3.board_posts_changed);
+        let snap3 = store.snapshot("local", root).unwrap();
+        assert_eq!(snap3["pendingMemoryCount"], 0);
+        assert_eq!(snap3["activeMemoryCount"], 4);
+
+        // lightweight_snapshot preserves top-level memory counts, active_session_slice preserves attachments.
+        let light = store.lightweight_snapshot("local", root).unwrap();
+        assert_eq!(light["pendingMemoryCount"], 0);
+        assert_eq!(light["activeMemoryCount"], 4);
+        assert_eq!(light["boardPosts"], json!([]));
+
+        let slice = store.active_session_slice("local", root, "r1").unwrap();
+        assert_eq!(slice.board_posts.len(), 2);
+        assert_eq!(slice.board_posts[0]["attachments"], json!([att1, att2]));
+        assert_eq!(slice.board_posts[1]["attachments"], json!([att2]));
     }
 }

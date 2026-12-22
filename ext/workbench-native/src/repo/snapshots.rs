@@ -11,6 +11,8 @@ struct SnapshotState<'a> {
     requirements: &'a [Value],
     spaces: &'a [Value],
     tasks: &'a [Value],
+    pending_memory_count: usize,
+    active_memory_count: usize,
 }
 
 const SNAPSHOT_MESSAGES: &str = "SELECT m.id,m.requirement,m.role,m.content,m.attachments,
@@ -24,8 +26,24 @@ const SNAPSHOT_MESSAGES: &str = "SELECT m.id,m.requirement,m.role,m.content,m.at
 const SNAPSHOT_BOARD_POSTS: &str = "SELECT p.id,p.requirement,p.rev,
     p.author_kind AS authorKind,p.author_task_id AS authorTaskId,p.author_key AS authorKey,
     p.kind,p.body,p.mentions AS 'mentions:json',p.reply_to AS replyTo,
-    p.supersedes,p.pinned,p.created_at AS createdAt
+    p.supersedes,p.pinned,p.created_at AS createdAt,p.attachments AS 'attachments:json'
     FROM board_posts p JOIN sessions s ON s.id=p.requirement WHERE s.root=?";
+
+fn snapshot_memory_counts(db: &Connection, root: &str) -> Result<(usize, usize)> {
+    let (pending, active): (i64, i64) = db.query_row(
+        "SELECT
+             coalesce(sum(CASE WHEN status = 'proposed' THEN 1 ELSE 0 END), 0),
+             coalesce(sum(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0)
+         FROM repo_memories
+         WHERE root = ?1",
+        [root],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((
+        usize::try_from(pending).unwrap_or(0),
+        usize::try_from(active).unwrap_or(0),
+    ))
+}
 
 fn snapshot_board_posts(
     db: &Connection,
@@ -213,11 +231,14 @@ pub(crate) fn snapshot_response(
         )?;
         viewmodel::attach_snapshot_views(&st.snapshot_views, db, root, seq, &mut requirements, &mut tasks)?;
         let spaces = query_spaces(db, st, root, None)?;
+        let (pending_memory_count, active_memory_count) = snapshot_memory_counts(db, root)?;
         let state_hash = crate::state::json_hash(&SnapshotState {
             repo: &meta,
             requirements: &requirements,
             spaces: &spaces,
             tasks: &tasks,
+            pending_memory_count,
+            active_memory_count,
         })?;
         let state_same = client_state_hash == Some(state_hash.as_str());
 
@@ -290,7 +311,13 @@ pub(crate) fn snapshot_response(
             if compact && include_timeline {
                 timeline = compact_timeline(timeline, &requirements, &tasks, true);
             }
-            let mut response = json!({"delta": true, "seq": seq, "stateHash": state_hash});
+            let mut response = json!({
+                "delta": true,
+                "seq": seq,
+                "stateHash": state_hash,
+                "pendingMemoryCount": pending_memory_count,
+                "activeMemoryCount": active_memory_count,
+            });
             response["timeline"] = Value::Array(timeline);
             response["messages"] = Value::Array(messages);
             response["boardPosts"] = Value::Array(board_posts);
@@ -336,6 +363,8 @@ pub(crate) fn snapshot_response(
             "stateHash": state_hash,
             "project": one(db, "SELECT root FROM projects WHERE root=?", [root])?,
             "requirements": requirements,
+            "pendingMemoryCount": pending_memory_count,
+            "activeMemoryCount": active_memory_count,
         });
         response["repo"] = meta;
         response["messages"] = Value::Array(messages);

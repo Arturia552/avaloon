@@ -461,3 +461,232 @@ fn fit_remote_snapshot_trims_board_posts_by_priority_and_preserves_latest_cursor
     assert_eq!(kept_ids, vec![4, 5]);
     Ok(())
 }
+
+#[test]
+fn snapshot_includes_board_post_attachments_and_repo_memory_counts_across_full_and_delta()
+-> Result<()> {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let dir = tempfile::tempdir()?;
+    let st = State::open(dir.path())?;
+    {
+        let mut repos = st.repos.lock().expect("repos lock");
+        repos.insert("root".into(), json!({"root": "root", "branch": "main"}));
+        repos.insert("other".into(), json!({"root": "other", "branch": "main"}));
+    }
+
+    let mut png = Cursor::new(Vec::new());
+    RgbImage::from_pixel(3, 3, Rgb([1, 2, 3])).write_to(&mut png, ImageFormat::Png)?;
+    let png_att = board::attachments::validate_attachment_bytes("ui.png", "", png.into_inner())?;
+    let txt_att =
+        board::attachments::validate_attachment_bytes("notes.txt", "", b"abc".to_vec())?;
+    let limits = board::BoardCircuitLimits::default();
+
+    let (p1_id, m_pending_id) = st.write("root", |db| {
+        db.execute_batch(
+            "INSERT INTO projects VALUES('root'),('other');
+             INSERT INTO sessions(id,root,goal,state,rev,branch,base) VALUES
+               ('s1','root','主会话','running',1,'main','base'),
+               ('s2','other','他仓','running',1,'main','base');",
+        )?;
+        let p1 = board::create_post_with_attachments(
+            db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: Some(1),
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Contract,
+                body: "带截图的契约".into(),
+                mentions: Vec::new(),
+                reply_to: None,
+                supersedes: None,
+                pinned: true,
+            },
+            &[png_att.clone()],
+            &limits,
+        )?;
+        // Root memories: 1 active, 2 proposed, 1 archived, 1 rejected -> active=1, pending=2.
+        memory::create(
+            db,
+            "root",
+            &memory::CreateRepoMemoryInput {
+                kind: memory::RepoMemoryKind::Architecture,
+                title: "生效记忆".into(),
+                body: "正文".into(),
+                tags: Vec::new(),
+                pinned: true,
+                status: Some(memory::RepoMemoryStatus::Active),
+                source_session_id: None,
+                source_post_id: None,
+                supersedes_id: None,
+                author_kind: None,
+                author_key: None,
+            },
+        )?;
+        let m_pending = memory::propose_memory(
+            db,
+            "root",
+            &memory::ProposeRepoMemoryInput {
+                kind: memory::RepoMemoryKind::Pitfall,
+                title: "待审一".into(),
+                body: "待审正文一".into(),
+                tags: Vec::new(),
+                source_session_id: None,
+                source_post_id: None,
+                supersedes_id: None,
+                author_kind: board::BoardAuthorKind::Worker,
+                author_key: "worker-a".into(),
+            },
+        )?;
+        memory::propose_memory(
+            db,
+            "root",
+            &memory::ProposeRepoMemoryInput {
+                kind: memory::RepoMemoryKind::Convention,
+                title: "待审二".into(),
+                body: "待审正文二".into(),
+                tags: Vec::new(),
+                source_session_id: None,
+                source_post_id: None,
+                supersedes_id: None,
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_key: "coordinator".into(),
+            },
+        )?;
+        memory::create(
+            db,
+            "root",
+            &memory::CreateRepoMemoryInput {
+                kind: memory::RepoMemoryKind::Workflow,
+                title: "已归档".into(),
+                body: "不计数".into(),
+                tags: Vec::new(),
+                pinned: false,
+                status: Some(memory::RepoMemoryStatus::Archived),
+                source_session_id: None,
+                source_post_id: None,
+                supersedes_id: None,
+                author_kind: None,
+                author_key: None,
+            },
+        )?;
+        memory::create(
+            db,
+            "other",
+            &memory::CreateRepoMemoryInput {
+                kind: memory::RepoMemoryKind::Decision,
+                title: "他仓记忆".into(),
+                body: "不得泄漏到 root 计数".into(),
+                tags: Vec::new(),
+                pinned: false,
+                status: Some(memory::RepoMemoryStatus::Active),
+                source_session_id: None,
+                source_post_id: None,
+                supersedes_id: None,
+                author_kind: None,
+                author_key: None,
+            },
+        )?;
+        Ok((p1.id, m_pending.id))
+    })?;
+
+    // Full snapshot includes boardPosts[].attachments and top-level memory counts.
+    let full = snapshot_response(&st, "root", &json!({}), false)?;
+    assert_eq!(full["pendingMemoryCount"], 2);
+    assert_eq!(full["activeMemoryCount"], 1);
+    let posts = full["boardPosts"].as_array().context("boardPosts")?;
+    assert_eq!(posts.len(), 1);
+    let p1_atts = posts[0]["attachments"].as_array().context("attachments")?;
+    assert_eq!(p1_atts.len(), 1);
+    assert!(
+        p1_atts[0]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with(board::BOARD_FILE_PREFIX)
+    );
+    assert_eq!(p1_atts[0]["name"], "ui.png");
+    assert_eq!(p1_atts[0]["mime"], "image/png");
+    assert_eq!(p1_atts[0]["bytes"], png_att.bytes);
+
+    // Accepting a pending proposal + posting a new attachment updates counts, stateHash, and delta boardPosts[].attachments.
+    let seq1 = full["seq"].as_i64().unwrap();
+    let hash1 = full["stateHash"].as_str().unwrap().to_owned();
+    let p2_id = st.write("root", |db| {
+        memory::set_status(db, "root", &m_pending_id, memory::RepoMemoryStatus::Active)?;
+        let p2 = board::create_post_with_attachments(
+            db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: Some(1),
+                author_kind: board::BoardAuthorKind::User,
+                author_task_id: None,
+                author_key: "user".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Notice,
+                body: "增量文本附件".into(),
+                mentions: Vec::new(),
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &[txt_att],
+            &limits,
+        )?;
+        Ok(p2.id)
+    })?;
+
+    let delta = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq1,
+            "stateHash": hash1,
+            "afterTimeline": 0,
+            "afterMessage": 0,
+            "afterBoardPost": p1_id,
+            "includeTimeline": false
+        }),
+        false,
+    )?;
+    assert_eq!(delta["delta"], json!(true));
+    assert_ne!(delta["stateHash"], hash1);
+    assert_eq!(delta["pendingMemoryCount"], 1);
+    assert_eq!(delta["activeMemoryCount"], 2);
+    let delta_posts = delta["boardPosts"].as_array().context("delta boardPosts")?;
+    assert_eq!(delta_posts.len(), 1);
+    assert_eq!(delta_posts[0]["id"], p2_id);
+    assert_eq!(delta_posts[0]["attachments"][0]["name"], "notes.txt");
+    assert_eq!(delta_posts[0]["attachments"][0]["mime"], "text/plain");
+    assert_eq!(delta_posts[0]["attachments"][0]["bytes"], 3);
+
+    // Memory-only status change (no new posts) still invalidates stateHash and updates counts via delta.
+    let seq2 = delta["seq"].as_i64().unwrap();
+    let hash2 = delta["stateHash"].as_str().unwrap().to_owned();
+    st.write("root", |db| {
+        memory::set_status(db, "root", &m_pending_id, memory::RepoMemoryStatus::Archived)?;
+        Ok(())
+    })?;
+    let delta_mem_only = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq2,
+            "stateHash": hash2,
+            "afterTimeline": 0,
+            "afterMessage": 0,
+            "afterBoardPost": p2_id,
+            "includeTimeline": false
+        }),
+        false,
+    )?;
+    assert_eq!(delta_mem_only["delta"], json!(true));
+    assert_ne!(delta_mem_only["stateHash"], hash2);
+    assert_eq!(delta_mem_only["pendingMemoryCount"], 1);
+    assert_eq!(delta_mem_only["activeMemoryCount"], 1);
+    assert_eq!(delta_mem_only["boardPosts"], json!([]));
+    Ok(())
+}
