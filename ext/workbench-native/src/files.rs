@@ -554,6 +554,23 @@ pub(crate) fn image_response(
         "mime": mime, "dataUrl": format!("data:{mime};base64,{}", STANDARD.encode(bytes))
     })))
 }
+fn preview_stored_image(
+    data: &str,
+    mime: &str,
+    b: &Value,
+    binary: bool,
+    want_binary: bool,
+    max_dimension: u32,
+) -> Result<crate::remote_storage::Response> {
+    ensure!(mime.starts_with("image/"), "文件不是图片");
+    if max_dimension == 0 && !want_binary {
+        return Ok(crate::remote_storage::Response::Json(
+            json!({"mime": mime, "dataUrl": format!("data:{mime};base64,{data}")}),
+        ));
+    }
+    image_response(mime, &STANDARD.decode(data)?, b, binary)
+}
+
 pub(crate) fn preview_response(
     st: &State,
     b: &Value,
@@ -562,7 +579,7 @@ pub(crate) fn preview_response(
     let path = field(b, "path")?;
     let want_binary = binary && b["binary"] == true;
     let max_dimension = parse_max_dimension(b);
-    if let Some(id) = path.strip_prefix("repo-file:") {
+    if let Some(id) = path.strip_prefix(crate::uploads::REPO_FILE_PREFIX) {
         let (data, mime) = st.read_snapshot(|db| {
             Ok(db.query_row(
                 "SELECT content,mime FROM message_files WHERE id=?",
@@ -570,13 +587,21 @@ pub(crate) fn preview_response(
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )?)
         })?;
-        ensure!(mime.starts_with("image/"), "文件不是图片");
-        if max_dimension == 0 && !want_binary {
-            return Ok(crate::remote_storage::Response::Json(
-                json!({"mime":mime,"dataUrl":format!("data:{mime};base64,{data}")}),
-            ));
-        }
-        return image_response(&mime, &STANDARD.decode(&data)?, b, binary);
+        return preview_stored_image(&data, &mime, b, binary, want_binary, max_dimension);
+    }
+    if let Some(id) = path.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX) {
+        ensure!(!id.is_empty(), "公告板附件标识无效");
+        let file = st
+            .read_snapshot(|db| crate::repo::board::attachments::load_file(db, id))?
+            .context("公告板附件不存在")?;
+        return preview_stored_image(
+            &file.content,
+            &file.mime,
+            b,
+            binary,
+            want_binary,
+            max_dimension,
+        );
     }
     let p = Path::new(path);
     if !want_binary && max_dimension == 0 {
@@ -649,40 +674,64 @@ pub(crate) fn check_attachments(st: &State, b: &Value) -> Result<Value> {
         .filter(|s| !s.is_empty());
     let mut parsed_paths = Vec::with_capacity(paths.len());
     let mut repo_ids = Vec::new();
+    let mut board_ids = Vec::new();
     for item in paths {
         let raw = item.as_str().context("附件路径无效")?;
         if let Some(fid) = raw.strip_prefix(crate::uploads::REPO_FILE_PREFIX)
             && !fid.is_empty()
         {
             repo_ids.push(fid);
+        } else if let Some(fid) = raw.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX)
+            && !fid.is_empty()
+        {
+            board_ids.push(fid);
         }
         parsed_paths.push(raw);
     }
-    let existing_repo_ids: std::collections::HashSet<String> = if repo_ids.is_empty() {
-        std::collections::HashSet::new()
+    let (existing_repo_ids, existing_board_ids): (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) = if repo_ids.is_empty() && board_ids.is_empty() {
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        )
     } else {
         st.read_snapshot(|db| {
-            let mut stmt = db.prepare(
-                "SELECT EXISTS(
-                    SELECT 1 FROM message_files f
-                    JOIN messages m ON m.id = f.message
-                    JOIN sessions s ON s.id = m.requirement
-                    WHERE f.id = ?
-                      AND (? IS NULL OR s.root = ?)
-                      AND (? IS NULL OR m.requirement = ?)
-                )",
-            )?;
-            let mut found = std::collections::HashSet::with_capacity(repo_ids.len());
-            for fid in repo_ids {
-                let exists: bool = stmt.query_row(
-                    rusqlite::params![fid, root, root, requirement, requirement],
-                    |r| r.get(0),
+            let mut found_repo = std::collections::HashSet::with_capacity(repo_ids.len());
+            if !repo_ids.is_empty() {
+                let mut stmt = db.prepare(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM message_files f
+                        JOIN messages m ON m.id = f.message
+                        JOIN sessions s ON s.id = m.requirement
+                        WHERE f.id = ?
+                          AND (? IS NULL OR s.root = ?)
+                          AND (? IS NULL OR m.requirement = ?)
+                    )",
                 )?;
-                if exists {
-                    found.insert(fid.to_owned());
+                for fid in repo_ids {
+                    let exists: bool = stmt.query_row(
+                        rusqlite::params![fid, root, root, requirement, requirement],
+                        |r| r.get(0),
+                    )?;
+                    if exists {
+                        found_repo.insert(fid.to_owned());
+                    }
                 }
             }
-            Ok(found)
+            let mut found_board = std::collections::HashSet::with_capacity(board_ids.len());
+            for fid in board_ids {
+                if crate::repo::board::attachments::file_exists_in_scope(
+                    db,
+                    fid,
+                    root,
+                    requirement,
+                )? {
+                    found_board.insert(fid.to_owned());
+                }
+            }
+            Ok((found_repo, found_board))
         })?
     };
     let results: Vec<Value> = parsed_paths
@@ -694,6 +743,12 @@ pub(crate) fn check_attachments(st: &State, b: &Value) -> Result<Value> {
                         (true, None)
                     } else {
                         (false, Some("仓库附件不存在"))
+                    }
+                } else if let Some(fid) = raw.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX) {
+                    if !fid.is_empty() && existing_board_ids.contains(fid) {
+                        (true, None)
+                    } else {
+                        (false, Some("公告板附件不存在"))
                     }
                 } else {
                     check_local_attachment(Path::new(raw))
@@ -963,4 +1018,131 @@ pub(crate) fn resolve_skill_body(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::board::{
+        self, BoardAuthorKind, BoardCircuitLimits, BoardPostInput, BoardPostKind,
+    };
+
+    fn sample_png(width: u32, height: u32) -> Vec<u8> {
+        let img = RgbImage::from_pixel(width, height, Rgb([20, 140, 200]));
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, ImageFormat::Png)
+            .expect("encode test png");
+        out.into_inner()
+    }
+
+    #[test]
+    fn board_file_preview_supports_original_thumbnail_binary_and_check_scope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        let png_bytes = sample_png(320, 200);
+        let png_att =
+            board::attachments::validate_attachment_bytes("preview.png", "", png_bytes.clone())?;
+        let txt_att =
+            board::attachments::validate_attachment_bytes("log.txt", "", b"hello".to_vec())?;
+
+        let post = st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES('/repo-preview')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+                 VALUES('s1', '/repo-preview', 'preview', 'running', 1, 'main', 'base')",
+                [],
+            )?;
+            board::create_post_with_attachments(
+                db,
+                &BoardPostInput {
+                    requirement: "s1".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Notice,
+                    body: "preview test".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &[png_att, txt_att],
+                &BoardCircuitLimits::default(),
+            )
+        })?;
+        let img_handle = &post.attachments[0].path;
+        let txt_handle = &post.attachments[1].path;
+
+        // Original JSON preview returns exact PNG payload.
+        let orig = attachment(&st, "/attachments/preview", &json!({ "path": img_handle }))?;
+        assert_eq!(orig["mime"], "image/png");
+        assert_eq!(
+            orig["dataUrl"],
+            format!("data:image/png;base64,{}", STANDARD.encode(&png_bytes))
+        );
+
+        // Thumbnail JSON preview resizes down to maxDimension.
+        let thumb = attachment(
+            &st,
+            "/attachments/preview",
+            &json!({ "path": img_handle, "maxDimension": 120 }),
+        )?;
+        let thumb_url = thumb["dataUrl"].as_str().expect("thumb dataUrl");
+        let (_, thumb_b64) = thumb_url.split_once(";base64,").expect("dataUrl base64");
+        let thumb_decoded = image::load_from_memory(&STANDARD.decode(thumb_b64)?)?;
+        assert!(thumb_decoded.width() <= 120 && thumb_decoded.height() <= 120);
+
+        // Binary thumbnail preview frames [mime_len][mime][bytes].
+        let crate::remote_storage::Response::Binary(packed) = preview_response(
+            &st,
+            &json!({ "path": img_handle, "maxDimension": 96, "binary": true }),
+            true,
+        )?
+        else {
+            panic!("expected binary thumbnail response");
+        };
+        let mime_len = usize::from(packed[0]);
+        let packed_mime = std::str::from_utf8(&packed[1..1 + mime_len])?;
+        assert!(packed_mime.starts_with("image/"));
+        let packed_img = image::load_from_memory(&packed[1 + mime_len..])?;
+        assert!(packed_img.width() <= 96 && packed_img.height() <= 96);
+
+        // Non-image, empty ID, and missing ID are rejected.
+        assert!(attachment(&st, "/attachments/preview", &json!({ "path": txt_handle })).is_err());
+        assert!(attachment(&st, "/attachments/preview", &json!({ "path": "board-file:" })).is_err());
+        assert!(
+            attachment(
+                &st,
+                "/attachments/preview",
+                &json!({ "path": "board-file:missing" })
+            )
+            .is_err()
+        );
+
+        // check_attachments validates board-file:<id> existence and root/requirement scoping.
+        let checked = check_attachments(
+            &st,
+            &json!({
+                "root": "/repo-preview",
+                "requirement": "s1",
+                "paths": [img_handle, txt_handle, "board-file:missing"]
+            }),
+        )?;
+        assert_eq!(checked["results"][0]["available"], true);
+        assert_eq!(checked["results"][1]["available"], true);
+        assert_eq!(checked["results"][2]["available"], false);
+
+        let wrong_scope = check_attachments(
+            &st,
+            &json!({
+                "root": "/repo-preview",
+                "requirement": "s-other",
+                "paths": [img_handle]
+            }),
+        )?;
+        assert_eq!(wrong_scope["results"][0]["available"], false);
+        Ok(())
+    }
 }

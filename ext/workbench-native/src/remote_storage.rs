@@ -256,6 +256,12 @@ fn authorized_preview_path(
     db: &Connection,
     handle: &str,
 ) -> Result<Option<String>> {
+    if let Some(board_id) = handle.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX) {
+        ensure!(!board_id.is_empty(), "无效的公告板附件标识");
+        crate::repo::board::attachments::load_file_for_listed_project(db, board_id)?
+            .context("无权读取公告板附件")?;
+        return Ok(None);
+    }
     let id = handle
         .strip_prefix("repo-file:")
         .context("需要仓库附件标识")?;
@@ -1016,6 +1022,191 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn remote_board_file_preview_enforces_device_and_listed_project_auth_for_original_and_thumbnail()
+    -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use crate::repo::board::{
+            self, BoardAuthorKind, BoardCircuitLimits, BoardPostInput, BoardPostKind,
+        };
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+
+        let mut png_bytes = Cursor::new(Vec::new());
+        RgbImage::from_pixel(300, 180, Rgb([10, 200, 110]))
+            .write_to(&mut png_bytes, ImageFormat::Png)?;
+        let png_bytes = png_bytes.into_inner();
+        let png_att =
+            board::attachments::validate_attachment_bytes("shot.png", "", png_bytes.clone())?;
+        let txt_att =
+            board::attachments::validate_attachment_bytes("note.txt", "", b"plain".to_vec())?;
+
+        let (listed_img, listed_txt, unlisted_img) = st.write_silent(|db| {
+            db.execute_batch(
+                "INSERT INTO projects(root) VALUES('/repo/listed'),('/repo/unlisted');
+                 INSERT INTO listed_projects(root) VALUES('/repo/listed');
+                 INSERT INTO sessions(id,root,goal,state,rev,branch,base) VALUES
+                   ('s-listed','/repo/listed','listed','running',1,'main','base'),
+                   ('s-unlisted','/repo/unlisted','unlisted','running',1,'main','base');
+                 INSERT INTO remote_devices(id,name,public_key,kind,created_at,last_seen_at) VALUES
+                   ('phone','Phone','pk-phone','mobile',1,1),
+                   ('owner','Owner PC','pk-owner','owner_pc',1,1);",
+            )?;
+            let p_listed = board::create_post_with_attachments(
+                db,
+                &BoardPostInput {
+                    requirement: "s-listed".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Notice,
+                    body: "listed shot".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &[png_att.clone(), txt_att],
+                &BoardCircuitLimits::default(),
+            )?;
+            let p_unlisted = board::create_post_with_attachments(
+                db,
+                &BoardPostInput {
+                    requirement: "s-unlisted".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Notice,
+                    body: "unlisted shot".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &[png_att],
+                &BoardCircuitLimits::default(),
+            )?;
+            Ok((
+                p_listed.attachments[0].path.clone(),
+                p_listed.attachments[1].path.clone(),
+                p_unlisted.attachments[0].path.clone(),
+            ))
+        })?;
+
+        let mobile = Device {
+            id: "phone",
+            public_key: "pk-phone",
+        };
+        let owner = Device {
+            id: "owner",
+            public_key: "pk-owner",
+        };
+        let unpaired = Device {
+            id: "stranger",
+            public_key: "pk-stranger",
+        };
+
+        // Unpaired device rejected.
+        let unauth_err = request(
+            &st,
+            &unpaired,
+            "/attachments/preview",
+            json!({"path": listed_img}),
+        )
+        .unwrap_err();
+        assert_eq!(unauth_err.to_string(), "设备尚未授权");
+
+        for device in [mobile, owner] {
+            // Original JSON preview allowed for listed repo.
+            let orig = request(
+                &st,
+                &device,
+                "/attachments/preview",
+                json!({"path": listed_img}),
+            )?;
+            assert_eq!(orig["mime"], "image/png");
+            assert_eq!(
+                orig["dataUrl"],
+                format!("data:image/png;base64,{}", STANDARD.encode(&png_bytes))
+            );
+
+            // Binary thumbnail preview allowed and bounded by maxDimension.
+            let Response::Binary(packed) = request_response(
+                &st,
+                &device,
+                "/attachments/preview",
+                json!({"path": listed_img, "maxDimension": 100, "binary": true}),
+                true,
+            )?
+            else {
+                panic!("expected binary thumbnail response");
+            };
+            let mime_len = usize::from(packed[0]);
+            let decoded = image::load_from_memory(&packed[1 + mime_len..])?;
+            assert!(decoded.width() <= 100 && decoded.height() <= 100);
+
+            // Non-image board-file rejected.
+            assert!(
+                request(
+                    &st,
+                    &device,
+                    "/attachments/preview",
+                    json!({"path": listed_txt}),
+                )
+                .is_err()
+            );
+
+            // Unlisted repo board-file rejected.
+            let err = request(
+                &st,
+                &device,
+                "/attachments/preview",
+                json!({"path": unlisted_img}),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "无权读取公告板附件");
+
+            // Empty board-file handle and local path rejected.
+            assert!(
+                request(
+                    &st,
+                    &device,
+                    "/attachments/preview",
+                    json!({"path": "board-file:"}),
+                )
+                .is_err()
+            );
+            assert!(
+                request(
+                    &st,
+                    &device,
+                    "/attachments/preview",
+                    json!({"path": "/etc/passwd"}),
+                )
+                .is_err()
+            );
+        }
+
+        // Removing the repo from listed_projects immediately revokes board-file preview.
+        projects(&st, "/projects/remove", &json!({"root": "/repo/listed"}))?;
+        let revoked_err = request(
+            &st,
+            &mobile,
+            "/attachments/preview",
+            json!({"path": listed_img}),
+        )
+        .unwrap_err();
+        assert_eq!(revoked_err.to_string(), "无权读取公告板附件");
         Ok(())
     }
 }

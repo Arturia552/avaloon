@@ -25,6 +25,7 @@ pub(crate) mod corrections;
 mod delivery;
 pub(crate) mod diff;
 mod discussion;
+pub mod memory;
 pub(crate) mod merge;
 mod planning;
 pub(crate) mod predict;

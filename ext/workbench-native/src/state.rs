@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 129;
+pub const SCHEMA: i64 = 130;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -411,7 +411,7 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=128)
+                    matches!(version, 120..=129)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
@@ -587,6 +587,46 @@ impl State {
                          CREATE INDEX IF NOT EXISTS board_cursors_sleeping ON board_cursors(requirement,task_id) WHERE sleep_after_post_id IS NOT NULL;
                          UPDATE tasks SET definition=json_remove(definition,'$.handoff') WHERE json_valid(definition);
                          UPDATE sessions SET plan=NULL WHERE plan IS NOT NULL;",
+                    )?;
+                }
+                if version < 130 {
+                    if !tx.column_exists(None, "board_posts", "attachments")? {
+                        tx.execute_batch(
+                            "ALTER TABLE board_posts ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(attachments) AND json_type(attachments)='array');",
+                        )?;
+                    }
+                    tx.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS board_post_files(
+                            id TEXT PRIMARY KEY,
+                            post_id INTEGER NOT NULL REFERENCES board_posts(id) ON DELETE CASCADE,
+                            name TEXT NOT NULL CHECK(length(name)>0),
+                            mime TEXT NOT NULL CHECK(length(mime)>0),
+                            bytes INTEGER NOT NULL DEFAULT 0 CHECK(bytes>=0),
+                            content TEXT NOT NULL,
+                            created_at INTEGER NOT NULL DEFAULT 0
+                         ) STRICT;
+                         CREATE INDEX IF NOT EXISTS board_post_files_post ON board_post_files(post_id);
+                         CREATE TABLE IF NOT EXISTS repo_memories(
+                            id TEXT PRIMARY KEY,
+                            root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+                            kind TEXT NOT NULL CHECK(kind IN ('architecture','contract','decision','convention','pitfall','workflow')),
+                            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('proposed','active','superseded','archived','rejected')),
+                            title TEXT NOT NULL CHECK(length(title)>0),
+                            body TEXT NOT NULL CHECK(length(body)>0),
+                            tags TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(tags) AND json_type(tags)='array'),
+                            pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+                            source_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+                            source_post_id INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
+                            supersedes_id TEXT REFERENCES repo_memories(id) ON DELETE SET NULL,
+                            author_kind TEXT NOT NULL DEFAULT 'user' CHECK(author_kind IN ('coordinator','worker','user','system')),
+                            author_key TEXT NOT NULL DEFAULT 'user' CHECK(length(author_key)>0),
+                            created_at INTEGER NOT NULL,
+                            updated_at INTEGER NOT NULL
+                         ) STRICT;
+                         CREATE INDEX IF NOT EXISTS repo_memories_root_status ON repo_memories(root,status,pinned DESC,updated_at DESC);
+                         CREATE INDEX IF NOT EXISTS repo_memories_root_kind ON repo_memories(root,kind,updated_at DESC);
+                         CREATE INDEX IF NOT EXISTS repo_memories_supersedes ON repo_memories(root,supersedes_id) WHERE supersedes_id IS NOT NULL;
+                         CREATE INDEX IF NOT EXISTS repo_memories_source_post ON repo_memories(source_post_id) WHERE source_post_id IS NOT NULL;",
                     )?;
                 }
                 ensure!(
@@ -1432,7 +1472,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 129);
+                assert_eq!(SCHEMA, 130);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -1494,7 +1534,9 @@ mod tests {
                         "remote_devices",
                         "remote_peers",
                         "board_posts",
+                        "board_post_files",
                         "board_cursors",
+                        "repo_memories",
                     ] {
                         assert_eq!(
                             table_columns(db, table)?,
@@ -1648,10 +1690,15 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 129);
+            assert_eq!(SCHEMA, 130);
             assert_fk_clean(db)?;
 
-            for table in ["board_posts", "board_cursors"] {
+            for table in [
+                "board_posts",
+                "board_post_files",
+                "board_cursors",
+                "repo_memories",
+            ] {
                 let exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
                     [table],
@@ -1832,7 +1879,9 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         let db = Connection::open(&db_path)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(
-            "DROP TABLE board_cursors;
+            "DROP TABLE repo_memories;
+             DROP TABLE board_post_files;
+             DROP TABLE board_cursors;
              DROP TABLE board_posts;
              INSERT INTO projects(root) VALUES('/repo');
              INSERT INTO sessions(id, root, goal, state, rev, plan, branch, base) VALUES
@@ -1858,7 +1907,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         let board_indexes = |conn: &Connection| -> Result<Vec<String>> {
             let mut stmt = conn.prepare(
                 "SELECT name FROM sqlite_schema
-                 WHERE type='index' AND tbl_name IN ('board_posts','board_cursors') AND sql IS NOT NULL
+                 WHERE type='index' AND tbl_name IN ('board_posts','board_post_files','board_cursors','repo_memories') AND sql IS NOT NULL
                  ORDER BY name",
             )?;
             let names = stmt
@@ -1900,11 +1949,16 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
             }
 
             fresh_st.read(|fresh_db| {
-                for table in ["board_posts", "board_cursors"] {
+                for table in [
+                    "board_posts",
+                    "board_post_files",
+                    "board_cursors",
+                    "repo_memories",
+                ] {
                     assert_eq!(
                         table_columns(db, table)?,
                         table_columns(fresh_db, table)?,
-                        "column mismatch on {table} after 128->129 upgrade"
+                        "column mismatch on {table} after 128->130 upgrade"
                     );
                 }
                 assert_eq!(board_indexes(db)?, board_indexes(fresh_db)?);
@@ -1999,6 +2053,137 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
             assert_eq!(cur.sleep_after_post_id, Some(0));
             assert_eq!(cur.sleep_reason.as_deref(), Some("等待协调员确认契约"));
             assert_eq!(cur.sleep_wait_for, vec!["coordinator"]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn schema_upgrades_129_to_130_is_idempotent_and_matches_fresh_schema() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fresh_dir = tempfile::tempdir()?;
+        let fresh_st = State::open(fresh_dir.path())?;
+
+        // Build a faithful schema-129 database (board_posts without attachments, no board_post_files or repo_memories).
+        drop(State::open(dir.path())?);
+        let db_path = dir.path().join("workbench.sqlite");
+        let db = Connection::open(&db_path)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.execute_batch(
+            "DROP TABLE repo_memories;
+             DROP TABLE board_post_files;
+             DROP TABLE board_posts;
+             CREATE TABLE board_posts(
+               id INTEGER PRIMARY KEY,
+               requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               rev INTEGER NOT NULL DEFAULT 0 CHECK(rev>=0),
+               author_kind TEXT NOT NULL CHECK(author_kind IN ('coordinator','worker','user','system')),
+               author_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+               author_key TEXT NOT NULL CHECK(length(author_key)>0),
+               author_attempt TEXT,
+               kind TEXT NOT NULL CHECK(kind IN ('contract','decision','question','answer','request','handoff','blocker','status','notice')),
+               body TEXT NOT NULL CHECK(length(body)>0),
+               mentions TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(mentions) AND json_type(mentions)='array'),
+               reply_to INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
+               supersedes INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
+               pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+               created_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE INDEX board_posts_session ON board_posts(requirement,id);
+             CREATE INDEX board_posts_kind ON board_posts(requirement,kind,id);
+             CREATE INDEX board_posts_author_task ON board_posts(requirement,author_task_id,id) WHERE author_task_id IS NOT NULL;
+             CREATE INDEX board_posts_pinned ON board_posts(requirement,id) WHERE pinned=1;
+             CREATE INDEX board_posts_supersedes ON board_posts(requirement,supersedes) WHERE supersedes IS NOT NULL;
+             CREATE INDEX board_posts_reply_to ON board_posts(requirement,reply_to) WHERE reply_to IS NOT NULL;
+             INSERT INTO projects(root) VALUES('/repo');
+             INSERT INTO sessions(id, root, goal, state, rev, plan, branch, base)
+               VALUES('s129', '/repo', 'schema 129 session', 'running', 1, '{\"intent\":\"plan\",\"tasks\":[]}', 'main', 'base1');
+             INSERT INTO board_posts(
+               requirement, rev, author_kind, author_task_id, author_key, author_attempt,
+               kind, body, mentions, reply_to, supersedes, pinned, created_at
+             ) VALUES('s129', 1, 'coordinator', NULL, 'coordinator', NULL, 'contract', 'legacy v129 post', '[]', NULL, NULL, 1, 1000);",
+        )?;
+        db.pragma_update(None, "user_version", 129)?;
+        drop(db);
+
+        let table_columns = |conn: &Connection, table: &str| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(cols)
+        };
+        let schema130_indexes = |conn: &Connection| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_schema
+                 WHERE type='index'
+                   AND tbl_name IN ('board_posts','board_post_files','board_cursors','repo_memories')
+                   AND sql IS NOT NULL
+                 ORDER BY name",
+            )?;
+            let names = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(names)
+        };
+
+        let st = State::open(dir.path())?;
+        st.read(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_fk_clean(db)?;
+
+            // Schema 129 pending plan and board posts must be preserved intact.
+            let plan: Option<String> = db.query_row(
+                "SELECT plan FROM sessions WHERE id='s129'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(plan.as_deref(), Some("{\"intent\":\"plan\",\"tasks\":[]}"));
+
+            let (body, attachments): (String, String) = db.query_row(
+                "SELECT body, attachments FROM board_posts WHERE requirement='s129'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(body, "legacy v129 post");
+            assert_eq!(attachments, "[]");
+
+            fresh_st.read(|fresh_db| {
+                for table in [
+                    "board_posts",
+                    "board_post_files",
+                    "board_cursors",
+                    "repo_memories",
+                ] {
+                    assert_eq!(
+                        table_columns(db, table)?,
+                        table_columns(fresh_db, table)?,
+                        "column mismatch on {table} after 129->130 upgrade"
+                    );
+                }
+                assert_eq!(schema130_indexes(db)?, schema130_indexes(fresh_db)?);
+                Ok(())
+            })
+        })?;
+        drop(st);
+        drop(fresh_st);
+
+        // Simulate a repeated 129->130 migration run to prove idempotency.
+        let db = Connection::open(&db_path)?;
+        db.pragma_update(None, "user_version", 129)?;
+        drop(db);
+
+        let reopened = State::open(dir.path())?;
+        reopened.read(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_fk_clean(db)?;
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM board_posts WHERE requirement='s129'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(count, 1);
             Ok(())
         })
     }

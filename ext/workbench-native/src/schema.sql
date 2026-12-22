@@ -84,7 +84,8 @@ CREATE TABLE board_posts(
     reply_to INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
     supersedes INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
     pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    attachments TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(attachments) AND json_type(attachments)='array')
 ) STRICT;
 CREATE INDEX board_posts_session ON board_posts(requirement,id);
 CREATE INDEX board_posts_kind ON board_posts(requirement,kind,id);
@@ -92,6 +93,17 @@ CREATE INDEX board_posts_author_task ON board_posts(requirement,author_task_id,i
 CREATE INDEX board_posts_pinned ON board_posts(requirement,id) WHERE pinned=1;
 CREATE INDEX board_posts_supersedes ON board_posts(requirement,supersedes) WHERE supersedes IS NOT NULL;
 CREATE INDEX board_posts_reply_to ON board_posts(requirement,reply_to) WHERE reply_to IS NOT NULL;
+
+CREATE TABLE board_post_files(
+    id TEXT PRIMARY KEY,
+    post_id INTEGER NOT NULL REFERENCES board_posts(id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK(length(name)>0),
+    mime TEXT NOT NULL CHECK(length(mime)>0),
+    bytes INTEGER NOT NULL DEFAULT 0 CHECK(bytes>=0),
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX board_post_files_post ON board_post_files(post_id);
 
 CREATE TABLE board_cursors(
     requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -108,3 +120,25 @@ CREATE TABLE board_cursors(
     PRIMARY KEY(requirement,task_id)
 ) STRICT;
 CREATE INDEX board_cursors_sleeping ON board_cursors(requirement,task_id) WHERE sleep_after_post_id IS NOT NULL;
+
+CREATE TABLE repo_memories(
+    id TEXT PRIMARY KEY,
+    root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('architecture','contract','decision','convention','pitfall','workflow')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('proposed','active','superseded','archived','rejected')),
+    title TEXT NOT NULL CHECK(length(title)>0),
+    body TEXT NOT NULL CHECK(length(body)>0),
+    tags TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(tags) AND json_type(tags)='array'),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+    source_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    source_post_id INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
+    supersedes_id TEXT REFERENCES repo_memories(id) ON DELETE SET NULL,
+    author_kind TEXT NOT NULL DEFAULT 'user' CHECK(author_kind IN ('coordinator','worker','user','system')),
+    author_key TEXT NOT NULL DEFAULT 'user' CHECK(length(author_key)>0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX repo_memories_root_status ON repo_memories(root,status,pinned DESC,updated_at DESC);
+CREATE INDEX repo_memories_root_kind ON repo_memories(root,kind,updated_at DESC);
+CREATE INDEX repo_memories_supersedes ON repo_memories(root,supersedes_id) WHERE supersedes_id IS NOT NULL;
+CREATE INDEX repo_memories_source_post ON repo_memories(source_post_id) WHERE source_post_id IS NOT NULL;

@@ -2203,6 +2203,7 @@ mod tests {
             supersedes: None,
             pinned: true,
             created_at: 1,
+            attachments: Vec::new(),
         };
         let pinned_notice = BoardPost {
             id: 2,
@@ -2219,6 +2220,7 @@ mod tests {
             supersedes: None,
             pinned: true,
             created_at: 2,
+            attachments: Vec::new(),
         };
         let upstream_handoff = BoardPost {
             id: 3,
@@ -2235,6 +2237,7 @@ mod tests {
             supersedes: None,
             pinned: false,
             created_at: 3,
+            attachments: Vec::new(),
         };
         let mention_answer = BoardPost {
             id: 4,
@@ -2251,6 +2254,7 @@ mod tests {
             supersedes: None,
             pinned: false,
             created_at: 4,
+            attachments: Vec::new(),
         };
         let board_ctx = WorkerBoardContext {
             requirement: "s1".into(),
