@@ -1601,7 +1601,7 @@ mod tests {
             (fork, "missing-parent", "派生"),
             (fork, "wrong-dir", "工作目录"),
         ] {
-            let mut request = policy.request(&RoleConfig::default(), &args, mode, None)?;
+            let mut request = policy.request(&RoleConfig::default(), &args, mode, None, None)?;
             request.thread["model"] = json!(case);
             let error = manager
                 .execute(
@@ -1659,7 +1659,7 @@ mod tests {
             schema: None,
             images: &[],
         };
-        let request = policy.request(&RoleConfig::default(), &args, AgentSession::New, None)?;
+        let request = policy.request(&RoleConfig::default(), &args, AgentSession::New, None, None)?;
         Ok((policy, request))
     }
 
@@ -1958,6 +1958,275 @@ mod tests {
                 .any(|e| e["kind"] == "turn_status" && e["status"] == "unknown"),
             "{events:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn board_mcp_injected_across_start_resume_fork_while_reusing_app_server_pool()
+    -> anyhow::Result<()> {
+        use crate::process::{AgentSession, BoardMcpEndpoint, Invocation, RoleConfig, Subagents};
+
+        let config = server(
+            r#"
+            const firstId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            const forkedId = '57aa4bf8-c7c5-453d-8017-8b504ba87113';
+            saved ??= { seq: 0, threads: new Map() };
+            if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork') {
+                const board = params.config?.mcp_servers?.workbench_board;
+                assert.ok(board, `missing workbench_board in ${method}`);
+                assert.equal(board.enabled, true);
+                assert.equal(board.required, true);
+                assert.ok(board.url.endsWith('/mcp'));
+                const auth = board.http_headers?.Authorization;
+                assert.ok(auth && auth.startsWith('Bearer '), `bad auth header: ${auth}`);
+                const threadId = method === 'thread/fork'
+                    ? forkedId
+                    : (method === 'thread/resume' ? params.threadId : firstId);
+                saved.threads.set(threadId, `${process.pid}:${method}:${auth}`);
+                const thread = { id: threadId, cwd: params.cwd, ephemeral: false };
+                if (method === 'thread/fork') thread.forkedFromId = params.threadId;
+                const result = { cwd: params.cwd, thread };
+                if (params.sandbox === 'read-only') {
+                    result.approvalPolicy = 'never';
+                    result.sandbox = { type: 'readOnly', networkAccess: false };
+                }
+                return send({ id, result });
+            }
+            if (method === 'turn/start') {
+                saved.seq += 1;
+                const turnId = `turn-${saved.seq}`;
+                const summary = saved.threads.get(params.threadId);
+                const turn = { id: turnId, status: 'inProgress', error: null };
+                send({ id, result: { threadId: params.threadId, turn } });
+                send({ method: 'turn/started', params: { threadId: params.threadId, turn } });
+                send({
+                    method: 'item/completed',
+                    params: {
+                        threadId: params.threadId,
+                        turnId,
+                        item: { id: `msg-${saved.seq}`, type: 'agentMessage', phase: 'final_answer', text: summary },
+                    },
+                });
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId: params.threadId,
+                        turnId,
+                        turn: { id: turnId, status: 'completed', error: null, items: [] },
+                    },
+                });
+            }
+            if (method === 'thread/unsubscribe') {
+                return send({ id, result: {} });
+            }
+            "#,
+        );
+        let manager = Manager::default();
+        let args = Invocation {
+            dir: &config.cwd,
+            system_prompt: None,
+            prompt: "go",
+            schema: None,
+            images: &[],
+        };
+        let ep1 = BoardMcpEndpoint::new("http://127.0.0.1:40001/mcp", "tok-worker-1");
+        let ep2 = BoardMcpEndpoint::new("http://127.0.0.1:40001/mcp", "tok-worker-2");
+        let ep3 = BoardMcpEndpoint::new("http://127.0.0.1:40001/mcp", "tok-worker-3");
+        let thread_id = "283efe9a-38da-4fa6-91df-caf472044b13";
+
+        // Worker start, resume, and fork with distinct tokens all reuse one app-server process.
+        let worker_policy = CodexPolicy::Worker(Subagents::Disabled);
+        let r_start = manager
+            .execute(
+                config.clone(),
+                worker_policy,
+                worker_policy.request(
+                    &RoleConfig::default(),
+                    &args,
+                    AgentSession::New,
+                    None,
+                    Some(&ep1),
+                )?,
+                None,
+                &Cancellation::default(),
+                |_| {},
+            )
+            .await?;
+        let r_resume = manager
+            .execute(
+                config.clone(),
+                worker_policy,
+                worker_policy.request(
+                    &RoleConfig::default(),
+                    &args,
+                    AgentSession::Resume {
+                        thread: thread_id,
+                        session_model: None,
+                        model_override: false,
+                        effort_override: false,
+                    },
+                    None,
+                    Some(&ep2),
+                )?,
+                None,
+                &Cancellation::default(),
+                |_| {},
+            )
+            .await?;
+        let r_fork = manager
+            .execute(
+                config.clone(),
+                worker_policy,
+                worker_policy.request(
+                    &RoleConfig::default(),
+                    &args,
+                    AgentSession::Fork {
+                        thread: thread_id,
+                        session_model: None,
+                        model_override: false,
+                        effort_override: false,
+                    },
+                    None,
+                    Some(&ep3),
+                )?,
+                None,
+                &Cancellation::default(),
+                |_| {},
+            )
+            .await?;
+
+        let pid_start = r_start.split(':').next().unwrap();
+        let pid_resume = r_resume.split(':').next().unwrap();
+        let pid_fork = r_fork.split(':').next().unwrap();
+        assert_eq!(pid_start, pid_resume);
+        assert_eq!(pid_resume, pid_fork);
+        assert!(r_start.ends_with(":thread/start:Bearer tok-worker-1"), "{r_start}");
+        assert!(r_resume.ends_with(":thread/resume:Bearer tok-worker-2"), "{r_resume}");
+        assert!(r_fork.ends_with(":thread/fork:Bearer tok-worker-3"), "{r_fork}");
+
+        // ReadOnly policy also injects workbench_board and reuses its own pooled app-server across tokens.
+        let ro_policy = CodexPolicy::ReadOnly;
+        let ro_ep1 = BoardMcpEndpoint::new("http://127.0.0.1:40001/mcp", "tok-ro-1");
+        let ro_ep2 = BoardMcpEndpoint::new("http://127.0.0.1:40001/mcp", "tok-ro-2");
+        let ro1 = manager
+            .execute(
+                config.clone(),
+                ro_policy,
+                ro_policy.request(
+                    &RoleConfig::default(),
+                    &args,
+                    AgentSession::New,
+                    None,
+                    Some(&ro_ep1),
+                )?,
+                None,
+                &Cancellation::default(),
+                |_| {},
+            )
+            .await?;
+        let ro2_request = ro_policy.request(
+            &RoleConfig::default(),
+            &args,
+            AgentSession::New,
+            None,
+            Some(&ro_ep2),
+        )?;
+        let ro2 = manager
+            .execute(
+                config,
+                ro_policy,
+                ro2_request,
+                None,
+                &Cancellation::default(),
+                |_| {},
+            )
+            .await?;
+        assert_eq!(ro1.split(':').next().unwrap(), ro2.split(':').next().unwrap());
+        assert!(ro1.ends_with(":thread/start:Bearer tok-ro-1"), "{ro1}");
+        assert!(ro2.ends_with(":thread/start:Bearer tok-ro-2"), "{ro2}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restricted_codex_policies_disable_board_mcp_even_when_endpoint_supplied()
+    -> anyhow::Result<()> {
+        use crate::process::{AgentSession, BoardMcpEndpoint, Invocation, RoleConfig};
+
+        let config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            if (method === 'config/read') {
+                return send({ id, result: { config: { mcp_servers: { workbench_board: { url: 'http://127.0.0.1:1/mcp' }, docs: {} } } } });
+            }
+            if (method === 'thread/start') {
+                assert.deepEqual(params.config.mcp_servers, {
+                    workbench_board: { enabled: false },
+                    docs: { enabled: false },
+                });
+                return send({
+                    id,
+                    result: {
+                        cwd: params.cwd,
+                        approvalPolicy: 'never',
+                        sandbox: { type: 'readOnly', networkAccess: false },
+                        thread: { id: threadId, cwd: params.cwd, ephemeral: true },
+                    },
+                });
+            }
+            if (method === 'turn/start') {
+                const turn = { id: 'turn-1', status: 'inProgress', error: null };
+                send({ id, result: { threadId, turn } });
+                send({ method: 'turn/started', params: { threadId, turn } });
+                send({
+                    method: 'item/completed',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        item: { id: 'msg-1', type: 'agentMessage', phase: 'final_answer', text: 'isolated' },
+                    },
+                });
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        turn: { id: 'turn-1', status: 'completed', error: null, items: [] },
+                    },
+                });
+            }
+            if (method === 'thread/unsubscribe') {
+                return send({ id, result: {} });
+            }
+            "#,
+        );
+        let manager = Manager::default();
+        let args = Invocation {
+            dir: &config.cwd,
+            system_prompt: None,
+            prompt: "question",
+            schema: None,
+            images: &[],
+        };
+        let ep = BoardMcpEndpoint::new("http://127.0.0.1:40001/mcp", "tok-blocked");
+        for policy in [CodexPolicy::SourceQuestion, CodexPolicy::ComposerPredict] {
+            let reply = manager
+                .execute(
+                    config.clone(),
+                    policy,
+                    policy.request(
+                        &RoleConfig::default(),
+                        &args,
+                        AgentSession::Ephemeral,
+                        None,
+                        Some(&ep),
+                    )?,
+                    None,
+                    &Cancellation::default(),
+                    |_| {},
+                )
+                .await?;
+            assert_eq!(reply, "isolated");
+        }
         Ok(())
     }
 }

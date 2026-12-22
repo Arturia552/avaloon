@@ -8,6 +8,7 @@ mod codex_events;
 mod codex_policy;
 mod command_event;
 mod models;
+pub(crate) use crate::board_mcp::BoardMcpEndpoint;
 pub(crate) use codex_policy::{CodexPolicy, Subagents};
 use std::{
     collections::{HashMap, VecDeque},
@@ -2005,6 +2006,7 @@ impl Agent {
                     &args,
                     AgentSession::Ephemeral,
                     None,
+                    None,
                 )?;
                 let server = codex::Config::from_command(&self.server_dir, cmd);
                 self.servers
@@ -2028,6 +2030,7 @@ impl Agent {
                         &config,
                         AgentSession::Ephemeral,
                         CodexPolicy::ComposerPredict,
+                        None,
                         None,
                         None,
                         cancel,
@@ -2253,6 +2256,29 @@ impl Agent {
         cancel: &Cancellation,
         event: impl FnMut(Value) + Send,
     ) -> Result<String> {
+        self.run_session_with_board_async(
+            stored, args, session, commands, None, purpose, fork_turn, control, cancel, event,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends run_session_async with an optional board MCP endpoint without breaking existing callers"
+    )]
+    pub(crate) async fn run_session_with_board_async(
+        &self,
+        stored: crate::AgentConfig,
+        args: Invocation<'_>,
+        session: AgentSession<'_>,
+        commands: Option<&crate::validation::WorkerCommands>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        purpose: impl Into<SessionPurpose>,
+        fork_turn: Option<&str>,
+        control: Option<TaskControl>,
+        cancel: &Cancellation,
+        event: impl FnMut(Value) + Send,
+    ) -> Result<String> {
         ensure!(!cancel.is_cancelled(), "已停止");
         let config = RoleConfig::try_from(stored)?;
         if config.cli == Cli::Codex {
@@ -2277,7 +2303,7 @@ impl Agent {
         match config.cli {
             Cli::Codex => {
                 let policy = purpose.codex_policy();
-                let mut request = policy.request(&config, &args, session, commands)?;
+                let mut request = policy.request(&config, &args, session, commands, board_mcp)?;
                 if let Some(turn) = fork_turn {
                     request.thread["lastTurnId"] = json!(turn);
                 }
@@ -2296,6 +2322,7 @@ impl Agent {
                         &config,
                         session,
                         purpose,
+                        board_mcp,
                         fork_turn,
                         control,
                         cancel,

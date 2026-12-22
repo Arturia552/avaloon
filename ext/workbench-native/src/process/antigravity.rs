@@ -1,7 +1,7 @@
 use super::{
-    AgentSession, COMMAND_ERROR_TAIL_CHARS, Cancellation, CodexPolicy, ExecutionTimeouts,
-    FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, SessionPurpose, TaskControl,
-    TaskControlEvent, TaskInstruction, TimeoutKind, command_error_tail,
+    AgentSession, BoardMcpEndpoint, COMMAND_ERROR_TAIL_CHARS, Cancellation, CodexPolicy,
+    ExecutionTimeouts, FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, SessionPurpose,
+    TaskControl, TaskControlEvent, TaskInstruction, TimeoutKind, command_error_tail,
     command_event::{CommandEvent, CommandOutcome},
     encode_image,
 };
@@ -992,6 +992,7 @@ pub struct AntigravityCapabilities {
     pub steer: bool,
     pub image: bool,
     pub auto_review: bool,
+    pub mcp_http: bool,
 }
 
 impl AntigravityCapabilities {
@@ -1023,12 +1024,36 @@ impl AntigravityCapabilities {
             .and_then(|caps| caps.get("image"))
             .and_then(Value::as_bool)
             == Some(true);
+        let mcp_http = agent_capabilities(hello)
+            .and_then(|caps| {
+                caps.get("mcpCapabilities")
+                    .or_else(|| caps.get("mcp_capabilities"))
+            })
+            .and_then(|caps| caps.get("http"))
+            .and_then(Value::as_bool)
+            == Some(true);
         Self {
             system_prompt_append,
             steer,
             image,
             auto_review,
+            mcp_http,
         }
+    }
+}
+
+fn acp_mcp_servers(board_mcp: Option<&BoardMcpEndpoint>) -> Value {
+    match board_mcp {
+        Some(endpoint) => json!([{
+            "type": "http",
+            "name": endpoint.server_name(),
+            "url": endpoint.url(),
+            "headers": [{
+                "name": "Authorization",
+                "value": endpoint.bearer_header_value(),
+            }],
+        }]),
+        None => json!([]),
     }
 }
 
@@ -1183,6 +1208,7 @@ impl OpenedSession {
     fn into_runner<'a, E>(
         self,
         lease: &'a SessionLease,
+        board_mcp: Option<BoardMcpEndpoint>,
         cancel: &'a Cancellation,
         control: Option<&'a mut TurnControl>,
         emit: E,
@@ -1191,6 +1217,7 @@ impl OpenedSession {
             lease,
             id: self.id,
             sub: self.sub,
+            board_mcp,
             cancel,
             control,
             watchdog: PromptWatchdog::disabled(),
@@ -1590,10 +1617,11 @@ async fn open_new_session(
     lease: &SessionLease,
     cwd: &Path,
     system_prompt_append: Option<&str>,
+    board_mcp: Option<&BoardMcpEndpoint>,
     cancel: &Cancellation,
     on_ephemeral: &Option<EphemeralCleanup>,
 ) -> Result<OpenedSession> {
-    let mut params = json!({"cwd": cwd, "mcpServers": []});
+    let mut params = json!({"cwd": cwd, "mcpServers": acp_mcp_servers(board_mcp)});
     if let Some(append) = system_prompt_append.filter(|s| !s.is_empty()) {
         params["_meta"] = json!({
             "antigravity": {
@@ -1603,7 +1631,9 @@ async fn open_new_session(
             }
         });
     }
-    let mut sub = lease.client().subscribe_opening();
+    let mut sub = lease
+        .client()
+        .subscribe_opening_with_board_mcp(board_mcp.is_some());
     let result = send_cancellable_open(
         lease,
         "session/new",
@@ -1634,18 +1664,21 @@ async fn open_fork_session(
     cwd: &Path,
     source_id: &str,
     message_id: &str,
+    board_mcp: Option<&BoardMcpEndpoint>,
     cancel: &Cancellation,
     on_ephemeral: &Option<EphemeralCleanup>,
 ) -> Result<OpenedSession> {
     let source =
         uuid::Uuid::parse_str(source_id).map_err(|_| anyhow!("Antigravity 任务会话 ID 无效"))?;
-    let mut sub = lease.client().subscribe_opening();
+    let mut sub = lease
+        .client()
+        .subscribe_opening_with_board_mcp(board_mcp.is_some());
     let result = send_cancellable_open(
         lease,
         "session/fork",
         json!({
             "cwd": cwd,
-            "mcpServers": [],
+            "mcpServers": acp_mcp_servers(board_mcp),
             "sessionId": source_id,
             "_meta": {"jetbrains": {"air": {"fork": {"version": 1, "messageId": message_id}}}}
         }),
@@ -1681,15 +1714,18 @@ async fn open_restore_session(
     method: &'static str,
     cwd: &Path,
     id: &str,
+    board_mcp: Option<&BoardMcpEndpoint>,
     cancel: &Cancellation,
 ) -> Result<OpenedSession> {
     ensure!(!cancel.is_cancelled(), "已停止");
-    let mut sub = lease.client().subscribe_session(id);
+    let mut sub = lease
+        .client()
+        .subscribe_session_with_board_mcp(id, board_mcp.is_some());
     let (mut pending, frame) = lease
         .client()
         .prepare(
             method,
-            json!({"cwd": cwd, "mcpServers": [], "sessionId": id}),
+            json!({"cwd": cwd, "mcpServers": acp_mcp_servers(board_mcp), "sessionId": id}),
         )
         .map_err(|err| map_request_error(method, err))?;
     let mut early = EarlySessionUpdates::default();
@@ -1750,6 +1786,7 @@ async fn open_session(
     lease: &SessionLease,
     cwd: &Path,
     session: AgentSession<'_>,
+    board_mcp: Option<&BoardMcpEndpoint>,
     fork_turn: Option<&str>,
     needs_image: bool,
     prompt: &Prompt,
@@ -1761,13 +1798,17 @@ async fn open_session(
         !needs_image || caps.antigravity.image,
         "Antigravity ACP 不支持图片"
     );
+    ensure!(
+        board_mcp.is_none() || caps.antigravity.mcp_http,
+        "Antigravity ACP 不支持 HTTP MCP（缺少 mcpCapabilities.http），请升级 Antigravity CLI"
+    );
     match session {
         AgentSession::Resume { thread: id, .. } => {
             ensure!(
                 uuid::Uuid::parse_str(id).is_ok(),
                 "Antigravity 任务会话 ID 无效"
             );
-            open_restore_session(lease, caps.restore_method(), cwd, id, cancel).await
+            open_restore_session(lease, caps.restore_method(), cwd, id, board_mcp, cancel).await
         }
         AgentSession::Fork { thread: id, .. } => {
             ensure!(caps.fork, "Antigravity ACP 不支持 session/fork");
@@ -1775,15 +1816,31 @@ async fn open_session(
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .context("Antigravity 缺少回复 messageId，无法精确派生任务会话")?;
-            open_fork_session(lease, cwd, id, message_id, cancel, on_ephemeral).await
+            open_fork_session(
+                lease,
+                cwd,
+                id,
+                message_id,
+                board_mcp,
+                cancel,
+                on_ephemeral,
+            )
+            .await
         }
         AgentSession::New | AgentSession::Ephemeral => {
             let injected = caps.antigravity.system_prompt_append;
             let append = injected
                 .then(|| prompt.session_new_system_prompt())
                 .flatten();
-            let mut opened =
-                open_new_session(lease, cwd, append.as_deref(), cancel, on_ephemeral).await?;
+            let mut opened = open_new_session(
+                lease,
+                cwd,
+                append.as_deref(),
+                board_mcp,
+                cancel,
+                on_ephemeral,
+            )
+            .await?;
             opened.system_prompt_injected = injected;
             Ok(opened)
         }
@@ -1902,6 +1959,7 @@ struct SessionRunner<'a, E> {
     lease: &'a SessionLease,
     id: String,
     sub: Subscription,
+    board_mcp: Option<BoardMcpEndpoint>,
     cancel: &'a Cancellation,
     control: Option<&'a mut TurnControl>,
     watchdog: PromptWatchdog,
@@ -2116,7 +2174,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         let result = self
             .request_options(
                 method,
-                json!({"cwd": cwd, "mcpServers": [], "sessionId": self.id}),
+                json!({
+                    "cwd": cwd,
+                    "mcpServers": acp_mcp_servers(self.board_mcp.as_ref()),
+                    "sessionId": self.id
+                }),
             )
             .await?;
         ensure!(
@@ -2214,11 +2276,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         let mut probe = if resumed
             && (reset_model || reset_effort || missing_model || missing_effort)
         {
-            match open_new_session(self.lease, cwd, None, self.cancel, on_ephemeral).await {
+            match open_new_session(self.lease, cwd, None, None, self.cancel, on_ephemeral).await {
                 Ok(opened) => {
                     push_unique(ephemeral, opened.id.clone());
                     let (runner, options, _, _) =
-                        opened.into_runner(self.lease, self.cancel, None, |_| {});
+                        opened.into_runner(self.lease, None, self.cancel, None, |_| {});
                     Some((runner, options))
                 }
                 Err(error) if is_rpc_error(&error) && !reset_model && !reset_effort => None,
@@ -2746,7 +2808,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
 impl Manager {
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors process::Agent::run_session_async parameters for acp-runtime-wiring"
+        reason = "mirrors process::Agent::run_session_with_board_async parameters for acp-runtime-wiring"
     )]
     pub(crate) async fn execute(
         &self,
@@ -2755,6 +2817,7 @@ impl Manager {
         config: &RoleConfig,
         session: AgentSession<'_>,
         purpose: impl Into<SessionPurpose>,
+        board_mcp: Option<&BoardMcpEndpoint>,
         fork_turn: Option<&str>,
         control: Option<TaskControl>,
         cancel: &Cancellation,
@@ -2769,6 +2832,7 @@ impl Manager {
             config,
             session,
             purpose.codex_policy(),
+            board_mcp,
             fork_turn,
             control,
             cancel,
@@ -2791,6 +2855,7 @@ impl Manager {
         config: &RoleConfig,
         session: AgentSession<'_>,
         policy: CodexPolicy,
+        board_mcp: Option<&BoardMcpEndpoint>,
         fork_turn: Option<&str>,
         control: Option<TaskControl>,
         cancel: &Cancellation,
@@ -2799,6 +2864,7 @@ impl Manager {
         watchdog: PromptWatchdog,
         event: impl FnMut(Value) + Send,
     ) -> (Result<String>, Vec<String>) {
+        let effective_board_mcp = (!policy.restricts_mcp()).then_some(board_mcp).flatten();
         let mut ephemeral = Vec::new();
         let mut control = control.map(|channel| TurnControl {
             channel,
@@ -2835,6 +2901,7 @@ impl Manager {
                 &lease,
                 &cwd,
                 session,
+                effective_board_mcp,
                 fork_turn,
                 !args.images.is_empty(),
                 &prompt,
@@ -2853,8 +2920,14 @@ impl Manager {
                 }
                 bail!("已停止");
             }
-            let (mut runner, mut options, early_usages, system_prompt_injected) =
-                opened.into_runner(&lease, cancel, control.as_mut(), event);
+            let (mut runner, mut options, early_usages, system_prompt_injected) = opened
+                .into_runner(
+                    &lease,
+                    effective_board_mcp.cloned(),
+                    cancel,
+                    control.as_mut(),
+                    event,
+                );
             runner.watchdog = watchdog;
             let turn_result: Result<String> = async {
                 if !matches!(session, AgentSession::Ephemeral) {
@@ -2963,7 +3036,7 @@ impl Manager {
     ) -> Result<(std::path::PathBuf, SessionLease, OpenedSession)> {
         let cwd = std::path::absolute(dir)?;
         let lease = connect_session_cancellable(self, server, cancel).await?;
-        let opened = open_new_session(&lease, &cwd, None, cancel, on_ephemeral).await?;
+        let opened = open_new_session(&lease, &cwd, None, None, cancel, on_ephemeral).await?;
         push_unique(ephemeral, opened.id.clone());
         Ok((cwd, lease, opened))
     }
@@ -2994,7 +3067,7 @@ impl Manager {
                 .open_ephemeral_session(server, dir, &cancel, &on_ephemeral, &mut ephemeral)
                 .await?;
             let (mut runner, mut options, _, _) =
-                opened.into_runner(&lease, &cancel, None, |_| {});
+                opened.into_runner(&lease, None, &cancel, None, |_| {});
             let outcome = runner
                 .select_model(&cwd, &mut options, model)
                 .await
@@ -3020,7 +3093,7 @@ impl Manager {
             let (_cwd, lease, opened) = self
                 .open_ephemeral_session(server, dir, &cancel, &on_ephemeral, &mut ephemeral)
                 .await?;
-            let (mut runner, _, _, _) = opened.into_runner(&lease, &cancel, None, |_| {});
+            let (mut runner, _, _, _) = opened.into_runner(&lease, None, &cancel, None, |_| {});
             let outcome = async {
                 runner.wait_for_usage_command().await?;
                 runner.query_usage(OPTIONS_TIMEOUT).await

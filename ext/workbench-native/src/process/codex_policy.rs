@@ -1,4 +1,4 @@
-use super::{AgentSession, Invocation, RoleConfig, combined_prompt};
+use super::{AgentSession, BoardMcpEndpoint, Invocation, RoleConfig, combined_prompt};
 use crate::validation::WorkerCommands;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -104,6 +104,7 @@ impl CodexPolicy {
         args: &Invocation<'_>,
         session: AgentSession<'_>,
         commands: Option<&WorkerCommands>,
+        board_mcp: Option<&BoardMcpEndpoint>,
     ) -> Result<CodexRequest> {
         let mut config = json!({});
         if let Some(enabled) = self.subagent_override() {
@@ -126,6 +127,17 @@ impl CodexPolicy {
             for feature in self.disabled_features() {
                 config[format!("features.{feature}")] = json!(false);
             }
+        } else if let Some(endpoint) = board_mcp {
+            config["mcp_servers"] = json!({
+                endpoint.server_name(): {
+                    "url": endpoint.url(),
+                    "http_headers": {
+                        "Authorization": endpoint.bearer_header_value(),
+                    },
+                    "enabled": true,
+                    "required": true,
+                }
+            });
         }
 
         let mut thread = json!({"cwd": cwd, "config": config});
@@ -224,6 +236,7 @@ mod tests {
             &invocation(),
             AgentSession::New,
             None,
+            None,
         )?;
         let config = &request.thread["config"];
         assert!(config.get("mcp_servers").is_none());
@@ -258,6 +271,7 @@ mod tests {
                 &RoleConfig::default(),
                 &invocation(),
                 AgentSession::Ephemeral,
+                None,
                 None,
             )?;
             assert_eq!(request.method, "thread/start");
@@ -305,6 +319,84 @@ mod tests {
                 assert!(!policy.restricts_mcp());
                 assert!(request.thread["config"].get("mcp_servers").is_none());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn board_mcp_injects_into_allowed_policies_across_start_resume_fork_and_blocks_restricted()
+    -> Result<()> {
+        let endpoint = BoardMcpEndpoint::new("http://127.0.0.1:41234/mcp", "tok-secret-123");
+        let expected_entry = json!({
+            "url": "http://127.0.0.1:41234/mcp",
+            "http_headers": {
+                "Authorization": "Bearer tok-secret-123"
+            },
+            "enabled": true,
+            "required": true
+        });
+        let thread_id = "283efe9a-38da-4fa6-91df-caf472044b13";
+        let sessions = [
+            (AgentSession::New, "thread/start"),
+            (
+                AgentSession::Resume {
+                    thread: thread_id,
+                    session_model: None,
+                    model_override: false,
+                    effort_override: false,
+                },
+                "thread/resume",
+            ),
+            (
+                AgentSession::Fork {
+                    thread: thread_id,
+                    session_model: None,
+                    model_override: false,
+                    effort_override: false,
+                },
+                "thread/fork",
+            ),
+        ];
+
+        for policy in [
+            CodexPolicy::ReadOnly,
+            CodexPolicy::Coordinator,
+            CodexPolicy::NativeDirect,
+            CodexPolicy::Worker(Subagents::Disabled),
+            CodexPolicy::Worker(Subagents::Enabled),
+        ] {
+            for (session, expected_method) in sessions {
+                let request = policy.request(
+                    &RoleConfig::default(),
+                    &invocation(),
+                    session,
+                    None,
+                    Some(&endpoint),
+                )?;
+                assert_eq!(request.method, expected_method);
+                assert_eq!(
+                    request.thread["config"]["mcp_servers"]["workbench_board"], expected_entry,
+                    "policy={policy:?} method={expected_method}"
+                );
+            }
+        }
+
+        for policy in [CodexPolicy::SourceQuestion, CodexPolicy::ComposerPredict] {
+            let mut request = policy.request(
+                &RoleConfig::default(),
+                &invocation(),
+                AgentSession::Ephemeral,
+                None,
+                Some(&endpoint),
+            )?;
+            assert_eq!(request.thread["config"]["mcp_servers"], json!({}));
+            request.disable_inherited_mcp(
+                &json!({"config":{"mcp_servers":{"workbench_board":{},"docs":{}}}}),
+            )?;
+            assert_eq!(
+                request.thread["config"]["mcp_servers"],
+                json!({"workbench_board":{"enabled":false},"docs":{"enabled":false}})
+            );
         }
         Ok(())
     }

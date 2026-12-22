@@ -1,6 +1,7 @@
 //! Native services for Avalonz.
 mod apk;
 mod auth;
+pub(crate) mod board_mcp;
 mod bridge;
 mod files;
 mod gateway;

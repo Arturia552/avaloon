@@ -365,6 +365,7 @@ pub struct State {
     pub(crate) repos: Mutex<std::collections::HashMap<String, Value>>,
     pub(crate) app_servers: Arc<crate::app_server::Manager>,
     pub(crate) acp_servers: Arc<crate::process::antigravity::Manager>,
+    pub(crate) board_mcp: Arc<crate::board_mcp::BoardMcpServer>,
     pub(crate) agent: crate::process::Agent,
     pub(crate) antigravity_quota: Arc<crate::quota::AntigravityCache>,
     pub(crate) dir: PathBuf,
@@ -652,6 +653,7 @@ impl State {
             ),
             app_servers,
             acp_servers,
+            board_mcp: Arc::new(crate::board_mcp::BoardMcpServer::new()),
             antigravity_quota,
             dir,
             db: Mutex::new(db),
@@ -756,6 +758,20 @@ impl State {
     pub(crate) fn emit_board_event(self: &Arc<Self>, event: crate::repo::board::BoardEvent) {
         let hook = self.board_event_hook();
         hook.on_board_event(self, event);
+    }
+    /// Starts the process-local board MCP server on demand and issues a scoped RAII Bearer token.
+    pub(crate) fn register_board_token(
+        self: &Arc<Self>,
+        spec: crate::board_mcp::BoardTokenSpec,
+    ) -> Result<(
+        crate::board_mcp::BoardMcpEndpoint,
+        crate::board_mcp::BoardTokenGuard,
+    )> {
+        self.board_mcp.register_token(self, spec)
+    }
+    /// Returns the active loopback socket address of the board MCP server, if started.
+    pub(crate) fn board_mcp_addr(&self) -> Option<std::net::SocketAddr> {
+        self.board_mcp.local_addr()
     }
     pub(crate) fn ensure_local_identity_in(
         db: &Connection,
@@ -1178,6 +1194,7 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         self.cancel_all_predicts();
+        self.board_mcp.shutdown();
         self.acp_servers.close_all();
         self.app_servers.close_all();
         self.terminals.close_all();

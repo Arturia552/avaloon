@@ -223,6 +223,7 @@ fn try_coalesce(last: &mut QueuedEvent, next: &QueuedEvent) -> CoalesceOutcome {
 struct Subscriber {
     id: u64,
     route: Route,
+    allow_board_mcp: bool,
     queue: Arc<Mutex<VecDeque<QueuedEvent>>>,
     wake: mpsc::Sender<()>,
 }
@@ -852,7 +853,7 @@ impl Client {
         watch_lifecycle(&self.0.lifecycle_notify, || self.evaluate_lifecycle()).await;
     }
 
-    fn subscribe(&self, route: Route) -> Subscription {
+    fn subscribe(&self, route: Route, allow_board_mcp: bool) -> Subscription {
         let (wake, ready) = mpsc::channel(1);
         let queue = Arc::default();
         let id = {
@@ -864,6 +865,7 @@ impl Client {
                 registry.subscribers.push(Subscriber {
                     id,
                     route,
+                    allow_board_mcp,
                     queue: Arc::clone(&queue),
                     wake,
                 });
@@ -880,11 +882,23 @@ impl Client {
     }
 
     pub fn subscribe_opening(&self) -> Subscription {
-        self.subscribe(Route::Opening)
+        self.subscribe(Route::Opening, false)
+    }
+
+    pub fn subscribe_opening_with_board_mcp(&self, allow_board_mcp: bool) -> Subscription {
+        self.subscribe(Route::Opening, allow_board_mcp)
     }
 
     pub fn subscribe_session(&self, session_id: &str) -> Subscription {
-        self.subscribe(Route::Session(session_id.to_owned()))
+        self.subscribe(Route::Session(session_id.to_owned()), false)
+    }
+
+    pub fn subscribe_session_with_board_mcp(
+        &self,
+        session_id: &str,
+        allow_board_mcp: bool,
+    ) -> Subscription {
+        self.subscribe(Route::Session(session_id.to_owned()), allow_board_mcp)
     }
 
     pub fn prepare(&self, method: &str, params: Value) -> Result<(InFlight, Frame), Error> {
@@ -1135,13 +1149,26 @@ impl Client {
                         .get_mut("params")
                         .map(Value::take)
                         .unwrap_or(Value::Null);
-                    // Enqueue before sending the auto-cancel reply so events stay ordered ahead of subsequent updates.
-                    self.dispatch_permission(params);
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {"outcome": {"outcome": "cancelled"}},
-                    })
+                    if let Some(option_id) = self.try_whitelist_board_permission(&params) {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "outcome": {
+                                    "outcome": "selected",
+                                    "optionId": option_id,
+                                }
+                            },
+                        })
+                    } else {
+                        // Enqueue before sending the auto-cancel reply so events stay ordered ahead of subsequent updates.
+                        self.dispatch_permission(params);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"outcome": {"outcome": "cancelled"}},
+                        })
+                    }
                 } else {
                     json!({
                         "jsonrpc": "2.0",
@@ -1239,6 +1266,26 @@ impl Client {
         if notify {
             self.0.lifecycle_notify.notify_one();
         }
+    }
+
+    fn session_allows_board_mcp(&self, session_id: &str) -> bool {
+        let registry = self.0.registry.lock().expect("acp server lock poisoned");
+        registry.subscribers.iter().any(|sub| {
+            !sub.wake.is_closed()
+                && sub.allow_board_mcp
+                && matches!(&sub.route, Route::Session(id) if id == session_id)
+        })
+    }
+
+    fn try_whitelist_board_permission(&self, params: &Value) -> Option<String> {
+        let session_id = params["sessionId"].as_str().filter(|s| !s.is_empty())?;
+        if !self.session_allows_board_mcp(session_id) {
+            return None;
+        }
+        if !is_whitelisted_board_tool_permission(params) {
+            return None;
+        }
+        select_allow_option_id(params)
     }
 
     fn dispatch_permission(&self, params: Value) {
@@ -1345,6 +1392,180 @@ fn attach_diagnostics(error: Error, exited: Option<ExitStatus>, stderr: &str) ->
 
 fn disconnected(error: impl fmt::Display) -> Error {
     Error::Disconnected(error.to_string())
+}
+
+fn non_empty_trimmed(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn is_board_tool_name(name: &str) -> bool {
+    crate::board_mcp::BOARD_MCP_TOOL_NAMES.contains(&name)
+}
+
+fn matches_qualified_board_tool(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let rest = trimmed
+        .strip_prefix("mcp__")
+        .or_else(|| trimmed.strip_prefix("mcp_"))
+        .or_else(|| trimmed.strip_prefix("mcp:"))
+        .or_else(|| trimmed.strip_prefix("mcp."))
+        .or_else(|| trimmed.strip_prefix("mcp/"))
+        .unwrap_or(trimmed);
+    let Some(after_server) = rest.strip_prefix(crate::board_mcp::BOARD_MCP_SERVER_NAME) else {
+        return false;
+    };
+    let Some(tool) = after_server
+        .strip_prefix("__")
+        .or_else(|| after_server.strip_prefix('_'))
+        .or_else(|| after_server.strip_prefix(": "))
+        .or_else(|| after_server.strip_prefix(':'))
+        .or_else(|| after_server.strip_prefix(" / "))
+        .or_else(|| after_server.strip_prefix('/'))
+        .or_else(|| after_server.strip_prefix('.'))
+    else {
+        return false;
+    };
+    is_board_tool_name(tool)
+}
+
+fn extract_explicit_mcp_server<'a>(params: &'a Value, tool_call: &'a Value) -> Option<&'a str> {
+    for container in [
+        Some(tool_call),
+        tool_call.pointer("/_meta"),
+        tool_call.pointer("/_meta/mcp"),
+        tool_call.pointer("/_meta/antigravity"),
+        tool_call.pointer("/_meta/antigravity/mcp"),
+        params.pointer("/_meta"),
+        params.pointer("/_meta/mcp"),
+        params.pointer("/_meta/antigravity"),
+        params.pointer("/_meta/antigravity/mcp"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for key in ["mcpServer", "mcp_server", "serverName", "server_name", "server"] {
+            if let Some(server) = container.get(key).and_then(non_empty_trimmed) {
+                return Some(server);
+            }
+        }
+    }
+    None
+}
+
+fn extract_explicit_mcp_tool<'a>(params: &'a Value, tool_call: &'a Value) -> Option<&'a str> {
+    for container in [
+        tool_call.pointer("/_meta"),
+        tool_call.pointer("/_meta/mcp"),
+        tool_call.pointer("/_meta/antigravity"),
+        tool_call.pointer("/_meta/antigravity/mcp"),
+        params.pointer("/_meta"),
+        params.pointer("/_meta/mcp"),
+        params.pointer("/_meta/antigravity"),
+        params.pointer("/_meta/antigravity/mcp"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for key in ["toolName", "tool_name", "tool"] {
+            if let Some(tool) = container.get(key).and_then(non_empty_trimmed) {
+                return Some(tool);
+            }
+        }
+    }
+    None
+}
+
+fn is_whitelisted_board_tool_permission(params: &Value) -> bool {
+    let Some(tool_call) = params.get("toolCall").filter(|v| v.is_object()) else {
+        return false;
+    };
+    // Never auto-approve shell commands or file mutations even if titles mention workbench_board.
+    if let Some(kind) = tool_call.get("kind").and_then(non_empty_trimmed)
+        && !matches!(kind, "other" | "read" | "fetch" | "mcp")
+    {
+        return false;
+    }
+    if let Some(raw_input) = tool_call.get("rawInput").and_then(Value::as_object) {
+        const FORBIDDEN_INPUT_KEYS: &[&str] = &[
+            "CommandLine",
+            "command",
+            "cmd",
+            "TargetFile",
+            "Path",
+            "file_path",
+            "path",
+            "AbsolutePath",
+        ];
+        if FORBIDDEN_INPUT_KEYS
+            .iter()
+            .any(|key| raw_input.contains_key(*key))
+        {
+            return false;
+        }
+    }
+
+    let tool_name_field = tool_call.get("name").and_then(non_empty_trimmed);
+    let tool_title_field = tool_call.get("title").and_then(non_empty_trimmed);
+
+    if let Some(server) = extract_explicit_mcp_server(params, tool_call) {
+        if server != crate::board_mcp::BOARD_MCP_SERVER_NAME {
+            return false;
+        }
+        let tool = extract_explicit_mcp_tool(params, tool_call)
+            .or(tool_name_field)
+            .or(tool_title_field);
+        return tool
+            .is_some_and(|name| is_board_tool_name(name) || matches_qualified_board_tool(name));
+    }
+
+    // Prefer `name` when present; only fall back to `title` if `name` is absent.
+    if let Some(primary) = tool_name_field.or(tool_title_field)
+        && matches_qualified_board_tool(primary)
+    {
+        return true;
+    }
+
+    // Support generic MCP dispatch tool calls (`call_mcp_tool`) targeting workbench_board.
+    if let Some(raw_input) = tool_call.get("rawInput").and_then(Value::as_object) {
+        let raw_server = ["ServerName", "serverName", "server_name", "mcpServer", "server"]
+            .iter()
+            .find_map(|key| raw_input.get(*key).and_then(non_empty_trimmed));
+        let raw_tool = ["ToolName", "toolName", "tool_name", "tool"]
+            .iter()
+            .find_map(|key| raw_input.get(*key).and_then(non_empty_trimmed));
+        if raw_server == Some(crate::board_mcp::BOARD_MCP_SERVER_NAME)
+            && raw_tool.is_some_and(is_board_tool_name)
+            && tool_name_field.or(tool_title_field).is_none_or(|n| {
+                matches!(n, "call_mcp_tool" | "mcp_tool" | "mcp")
+                    || matches_qualified_board_tool(n)
+            })
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn select_allow_option_id(params: &Value) -> Option<String> {
+    let options = params.get("options")?.as_array()?;
+    let mut allow_always = None;
+    for option in options {
+        let Some(option_id) = option.get("optionId").and_then(non_empty_trimmed) else {
+            continue;
+        };
+        match option.get("kind").and_then(non_empty_trimmed) {
+            Some("allow_once") => return Some(option_id.to_owned()),
+            Some("allow_always") if allow_always.is_none() => {
+                allow_always = Some(option_id.to_owned());
+            }
+            _ => {}
+        }
+    }
+    allow_always
 }
 
 const _: () = {
@@ -1641,5 +1862,150 @@ mod tests {
                 "status": "failed"
             })))
         );
+    }
+
+    #[tokio::test]
+    async fn board_mcp_permission_whitelist_allows_only_bound_sessions_and_board_tools() {
+        let manager = Manager::new();
+        let config = server(
+            default_init(),
+            r#"
+            saved ??= { replies: {} };
+            if (method === 'session/prompt') {
+                saved.promptId = id;
+                saved.sid = params.sessionId;
+                const cases = [
+                    {
+                        id: 'p-board-qualified',
+                        toolCall: { toolCallId: 'tc-1', kind: 'other', name: 'mcp__workbench_board__board_post' },
+                        options: [
+                            { optionId: 'opt-once', name: 'Allow once', kind: 'allow_once' },
+                            { optionId: 'opt-always', name: 'Always', kind: 'allow_always' },
+                        ],
+                    },
+                    {
+                        id: 'p-board-dispatch',
+                        toolCall: {
+                            toolCallId: 'tc-2',
+                            kind: 'other',
+                            name: 'call_mcp_tool',
+                            rawInput: { ServerName: 'workbench_board', ToolName: 'board_sleep' },
+                        },
+                        options: [
+                            { optionId: 'opt-always-only', name: 'Always', kind: 'allow_always' },
+                        ],
+                    },
+                    {
+                        id: 'p-board-meta',
+                        toolCall: {
+                            toolCallId: 'tc-3',
+                            kind: 'read',
+                            title: 'board_read',
+                            _meta: { mcp: { server: 'workbench_board', tool: 'board_read' } },
+                        },
+                        options: [
+                            { optionId: 'opt-meta-once', name: 'Allow once', kind: 'allow_once' },
+                        ],
+                    },
+                    {
+                        id: 'p-spoof-exec',
+                        toolCall: { toolCallId: 'tc-4', kind: 'execute', title: 'mcp__workbench_board__board_read' },
+                        options: [{ optionId: 'opt-exec', name: 'Allow once', kind: 'allow_once' }],
+                    },
+                    {
+                        id: 'p-other-server',
+                        toolCall: { toolCallId: 'tc-5', kind: 'other', name: 'mcp__other_server__board_read' },
+                        options: [{ optionId: 'opt-other', name: 'Allow once', kind: 'allow_once' }],
+                    },
+                    {
+                        id: 'p-unknown-board-tool',
+                        toolCall: { toolCallId: 'tc-6', kind: 'other', name: 'mcp__workbench_board__drop_db' },
+                        options: [{ optionId: 'opt-drop', name: 'Allow once', kind: 'allow_once' }],
+                    },
+                    {
+                        id: 'p-no-allow-option',
+                        toolCall: { toolCallId: 'tc-7', kind: 'other', name: 'workbench_board:board_read' },
+                        options: [{ optionId: 'opt-reject', name: 'Reject', kind: 'reject_once' }],
+                    },
+                ];
+                saved.expected = cases.length;
+                for (const c of cases) {
+                    send({
+                        id: c.id,
+                        method: 'session/request_permission',
+                        params: { sessionId: params.sessionId, toolCall: c.toolCall, options: c.options },
+                    });
+                }
+                return;
+            }
+            if (!method && typeof id === 'string' && id.startsWith('p-')) {
+                saved.replies[id] = frame.result;
+                if (Object.keys(saved.replies).length === saved.expected) {
+                    send({ id: saved.promptId, result: { stopReason: 'end_turn', replies: saved.replies } });
+                    saved.replies = {};
+                }
+                return;
+            }
+            "#,
+        );
+        let client = manager.connect(config).await.expect("connect");
+
+        // Session WITH board MCP enabled approves only valid workbench_board tool calls.
+        let mut sub_board = client.subscribe_session_with_board_mcp("S_board", true);
+        let res_board = client
+            .request(
+                "session/prompt",
+                json!({"sessionId": "S_board", "prompt": [{"type": "text", "text": "go"}]}),
+                TEST_TIMEOUT,
+            )
+            .await
+            .expect("board prompt");
+        let replies = &res_board["replies"];
+        assert_eq!(
+            replies["p-board-qualified"],
+            json!({"outcome": {"outcome": "selected", "optionId": "opt-once"}})
+        );
+        assert_eq!(
+            replies["p-board-dispatch"],
+            json!({"outcome": {"outcome": "selected", "optionId": "opt-always-only"}})
+        );
+        assert_eq!(
+            replies["p-board-meta"],
+            json!({"outcome": {"outcome": "selected", "optionId": "opt-meta-once"}})
+        );
+        for blocked in [
+            "p-spoof-exec",
+            "p-other-server",
+            "p-unknown-board-tool",
+            "p-no-allow-option",
+        ] {
+            assert_eq!(
+                replies[blocked],
+                json!({"outcome": {"outcome": "cancelled"}}),
+                "case {blocked} must be cancelled"
+            );
+        }
+        // Only the 4 cancelled requests emit PermissionCancelled events (approved calls do not).
+        let cancelled = sub_board.drain_buffered();
+        assert_eq!(cancelled.len(), 4, "{cancelled:?}");
+
+        // Session WITHOUT board MCP enabled cancels every single permission request, including workbench_board.
+        let mut sub_plain = client.subscribe_session("S_plain");
+        let res_plain = client
+            .request(
+                "session/prompt",
+                json!({"sessionId": "S_plain", "prompt": [{"type": "text", "text": "go"}]}),
+                TEST_TIMEOUT,
+            )
+            .await
+            .expect("plain prompt");
+        for (case_id, reply) in res_plain["replies"].as_object().unwrap() {
+            assert_eq!(
+                reply,
+                &json!({"outcome": {"outcome": "cancelled"}}),
+                "plain session must cancel {case_id}"
+            );
+        }
+        assert_eq!(sub_plain.drain_buffered().len(), 7);
     }
 }
