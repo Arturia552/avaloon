@@ -1236,7 +1236,6 @@ fn parse_task_spec(definition: Option<&str>, plan_key: &str) -> Value {
             "dependsOn": [],
             "paths": [],
             "reusePaths": [],
-            "handoff": "",
         });
     };
     if !map
@@ -1264,9 +1263,6 @@ fn parse_task_spec(definition: Option<&str>, plan_key: &str) -> Value {
     }
     if !map.get("reusePaths").is_some_and(Value::is_array) {
         map.insert("reusePaths".into(), json!([]));
-    }
-    if !map.get("handoff").is_some_and(Value::is_string) {
-        map.insert("handoff".into(), json!(""));
     }
     Value::Object(map)
 }

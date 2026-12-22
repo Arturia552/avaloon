@@ -1,4 +1,4 @@
-use super::{TaskSpec, log, rows};
+use super::{TaskSpec, board, log, rows};
 use crate::{
     AgentConfig, State,
     process::{self, Cancellation},
@@ -167,10 +167,27 @@ impl Merge<'_> {
     }
 }
 
+const MERGE_BOARD_CONTRACTS_TOTAL_CHARS: usize = 6_000;
+
+fn board_contract_entry(post: &board::BoardPost, body: &str) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("boardPostId".into(), json!(post.id));
+    map.insert("kind".into(), json!(post.kind));
+    map.insert("authorKey".into(), json!(post.author_key));
+    map.insert("body".into(), json!(body));
+    if !post.mentions.is_empty() {
+        map.insert("mentions".into(), json!(post.mentions));
+    }
+    if post.pinned {
+        map.insert("pinned".into(), json!(true));
+    }
+    Value::Object(map)
+}
+
 pub(crate) fn task_contract(task: &TaskSpec) -> Value {
     json!({
         "key": task.key, "title": task.title, "delivery": task.delivery,
-        "dependsOn": task.depends_on, "paths": task.paths, "handoff": task.handoff,
+        "dependsOn": task.depends_on, "paths": task.paths,
         "workspace": task.workspace
     })
 }
@@ -188,12 +205,12 @@ pub(crate) fn contracts(
     let consumers = task
         .filter(|t| !t.depends_on.is_empty() && inputs.len() == t.depends_on.len())
         .map(|t| json!(t.depends_on));
-    let mut contracts = st.read_snapshot(|db| {
-        rows(
+    let (mut contracts, enabled_task_ids, board_posts) = st.read_snapshot(|db| {
+        let task_rows = rows(
             db,
             "WITH inputs AS (SELECT value FROM json_each(?2))
              SELECT plan_key AS key, definition->>'$.title' AS title,
-                    definition->>'$.delivery' AS delivery, definition->>'$.handoff' AS handoff,
+                    definition->>'$.delivery' AS delivery,
                     definition->'$.dependsOn' AS 'dependsOn:json', definition->'$.paths' AS 'paths:json',
                     coalesce(definition->>'$.workspace', 'worktree') AS workspace
              FROM tasks t WHERE requirement=?1 AND (
@@ -202,7 +219,26 @@ pub(crate) fn contracts(
                 OR id IN (SELECT task FROM task_runs WHERE expected_head IN inputs)
              ) ORDER BY ordinal,rowid",
             params![session, json!(inputs), task.is_none(), consumers],
-        )
+        )?;
+        let enabled_ids: HashSet<String> = db
+            .prepare_cached("SELECT id FROM tasks WHERE requirement=?1 AND enabled=1")?
+            .query_map([session], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let board_read = board::read_posts(
+            db,
+            session,
+            &board::BoardReadQuery {
+                kinds: vec![
+                    board::BoardPostKind::Contract,
+                    board::BoardPostKind::Decision,
+                    board::BoardPostKind::Handoff,
+                ],
+                include_superseded: false,
+                limit: Some(board::MAX_READ_LIMIT),
+                ..Default::default()
+            },
+        )?;
+        Ok((task_rows, enabled_ids, board_read.posts))
     })?;
     if let Some(task) = task {
         let current = task_contract(task);
@@ -210,6 +246,58 @@ pub(crate) fn contracts(
             contracts.push(current);
         }
     }
+    let mut task_keys = HashSet::new();
+    for row in &contracts {
+        if let Some(key) = row["key"].as_str()
+            && let Ok(Some(norm)) = board::normalize_key(key)
+        {
+            task_keys.insert(norm);
+        }
+    }
+    if let Some(task) = task {
+        if let Ok(Some(norm)) = board::normalize_key(&task.key) {
+            task_keys.insert(norm);
+        }
+        for dep in &task.depends_on {
+            if let Ok(Some(norm)) = board::normalize_key(dep) {
+                task_keys.insert(norm);
+            }
+        }
+    }
+    let relevant_posts: Vec<_> = board_posts
+        .into_iter()
+        .filter(|post| match post.kind {
+            board::BoardPostKind::Contract | board::BoardPostKind::Decision => true,
+            board::BoardPostKind::Handoff => {
+                let enabled_author = post
+                    .author_task_id
+                    .as_deref()
+                    .is_none_or(|tid| enabled_task_ids.contains(tid));
+                enabled_author && (task.is_none() || task_keys.contains(post.author_key.as_str()))
+            }
+            _ => false,
+        })
+        .collect();
+    let mut remaining = MERGE_BOARD_CONTRACTS_TOTAL_CHARS;
+    let mut kept_rev = Vec::with_capacity(relevant_posts.len());
+    for post in relevant_posts.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let body = post.body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let cap = prompts::BOARD_POST_ITEM_MAX_CHARS.min(remaining);
+        let (clipped, used) = prompts::truncate_head_tail_counted(body, cap);
+        if used == 0 {
+            continue;
+        }
+        remaining = remaining.saturating_sub(used);
+        kept_rev.push(board_contract_entry(post, &clipped));
+    }
+    kept_rev.reverse();
+    contracts.extend(kept_rev);
     Ok(contracts)
 }
 
@@ -1768,7 +1856,7 @@ mod tests {
                 provider: "antigravity".into(),
                 ..Default::default()
             },
-            contracts: &[json!({"delivery":"接口","handoff":"约束"})],
+            contracts: &[json!({"delivery":"接口","boardPostId":1,"kind":"contract","body":"约束"})],
             candidate: None,
             stage: &|_| Ok(()),
             event: &|_| {},
@@ -2011,7 +2099,7 @@ mod tests {
     }
 
     #[test]
-    fn task_contract_and_contracts_preserve_workspace_with_legacy_fallback() -> Result<()> {
+    fn task_contract_and_contracts_include_active_board_posts_without_handoff() -> Result<()> {
         use super::super::TaskWorkspace;
 
         let spec = TaskSpec {
@@ -2022,7 +2110,6 @@ mod tests {
             paths: vec!["src/lib.rs".into()],
             reuse_paths: vec![],
             reuse_attempt: None,
-            handoff: "保持接口稳定".into(),
             skills: vec![],
             workspace: TaskWorkspace::Direct,
         };
@@ -2034,48 +2121,221 @@ mod tests {
                 "delivery": "在主工作区修改",
                 "dependsOn": ["audit"],
                 "paths": ["src/lib.rs"],
-                "handoff": "保持接口稳定",
                 "workspace": "direct"
             })
         );
 
         let tmp = tempfile::tempdir()?;
         let st = State::open(&tmp.path().join("state"))?;
-        st.write_silent(|db| {
-            db.execute("INSERT INTO projects VALUES('root')", [])?;
-            db.execute(
-                "INSERT INTO sessions(id,root,goal,branch,base) VALUES('s','root','','main','base')",
-                [],
-            )?;
-            db.execute(
-                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,enabled) VALUES
-                 ('t-legacy','s','legacy',?1,0,1),
-                 ('t-direct','s','direct-task',?2,1,1)",
-                params![
-                    json!({
-                        "key": "legacy",
-                        "title": "旧任务",
-                        "delivery": "无 workspace 字段",
-                        "dependsOn": [],
-                        "paths": [],
-                        "handoff": ""
-                    })
-                    .to_string(),
-                    serde_json::to_string(&spec)?
-                ],
-            )?;
-            Ok(())
-        })?;
+        let limits = board::BoardCircuitLimits::default();
+        let (contract_v2_id, decision_id, audit_handoff_id, other_handoff_id) =
+            st.write_silent(|db| {
+                db.execute("INSERT INTO projects VALUES('root')", [])?;
+                db.execute(
+                    "INSERT INTO sessions(id,root,goal,branch,base) VALUES('s','root','','main','base')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,enabled) VALUES
+                     ('t-legacy','s','legacy',?1,0,1),
+                     ('t-direct','s','direct-task',?2,1,1),
+                     ('t-audit','s','audit',?3,2,1),
+                     ('t-other','s','other',?4,3,1),
+                     ('t-disabled','s','old-audit',?5,4,0)",
+                    params![
+                        json!({
+                            "key": "legacy",
+                            "title": "旧任务",
+                            "delivery": "无 workspace 字段",
+                            "dependsOn": [],
+                            "paths": []
+                        })
+                        .to_string(),
+                        serde_json::to_string(&spec)?,
+                        json!({
+                            "key": "audit",
+                            "title": "调研",
+                            "delivery": "调研结论",
+                            "dependsOn": [],
+                            "paths": [],
+                            "workspace": "readonly"
+                        })
+                        .to_string(),
+                        json!({
+                            "key": "other",
+                            "title": "无关并行任务",
+                            "delivery": "无关",
+                            "dependsOn": [],
+                            "paths": [],
+                            "workspace": "worktree"
+                        })
+                        .to_string(),
+                        json!({
+                            "key": "old-audit",
+                            "title": "已禁用任务",
+                            "delivery": "已替换",
+                            "dependsOn": [],
+                            "paths": [],
+                            "workspace": "readonly"
+                        })
+                        .to_string(),
+                    ],
+                )?;
+
+                let c1 = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Coordinator,
+                        author_task_id: None,
+                        author_key: String::new(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Contract,
+                        body: "旧契约 v1".into(),
+                        mentions: vec![],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: true,
+                    },
+                    &limits,
+                )?;
+                let c2 = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Coordinator,
+                        author_task_id: None,
+                        author_key: String::new(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Contract,
+                        body: "有效契约 v2".into(),
+                        mentions: vec!["direct-task".into()],
+                        reply_to: None,
+                        supersedes: Some(c1.id),
+                        pinned: true,
+                    },
+                    &limits,
+                )?;
+                let dec = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Coordinator,
+                        author_task_id: None,
+                        author_key: String::new(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Decision,
+                        body: "保留两方新增字段".into(),
+                        mentions: vec![],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: false,
+                    },
+                    &limits,
+                )?;
+                let h_audit = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Worker,
+                        author_task_id: Some("t-audit".into()),
+                        author_key: "audit".into(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Handoff,
+                        body: "audit 交接说明".into(),
+                        mentions: vec!["direct-task".into()],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: false,
+                    },
+                    &limits,
+                )?;
+                let h_other = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Worker,
+                        author_task_id: Some("t-other".into()),
+                        author_key: "other".into(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Handoff,
+                        body: "other 交接说明".into(),
+                        mentions: vec![],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: false,
+                    },
+                    &limits,
+                )?;
+                let _h_disabled = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Worker,
+                        author_task_id: Some("t-disabled".into()),
+                        author_key: "old-audit".into(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Handoff,
+                        body: "已禁用任务的过期交接".into(),
+                        mentions: vec![],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: false,
+                    },
+                    &limits,
+                )?;
+                let _noise = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Worker,
+                        author_task_id: Some("t-audit".into()),
+                        author_key: "audit".into(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Status,
+                        body: "普通进度帖不应进入合并契约".into(),
+                        mentions: vec![],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: false,
+                    },
+                    &limits,
+                )?;
+                Ok((c2.id, dec.id, h_audit.id, h_other.id))
+            })?;
 
         let all = contracts(&st, "s", &[], None)?;
-        assert_eq!(all.len(), 2);
         assert_eq!(all[0]["key"], "legacy");
         assert_eq!(all[0]["workspace"], "worktree");
+        assert!(all[0].get("handoff").is_none());
         assert_eq!(all[1], task_contract(&spec));
+        let all_board_ids: Vec<i64> = all
+            .iter()
+            .filter_map(|v| v["boardPostId"].as_i64())
+            .collect();
+        assert_eq!(
+            all_board_ids,
+            vec![contract_v2_id, decision_id, audit_handoff_id, other_handoff_id]
+        );
 
-        // Passing Some(&spec) does not duplicate a matching DB contract.
+        // Passing Some(&spec) includes session contract/decision + dependent audit handoff, excludes unrelated other handoff.
         let scoped = contracts(&st, "s", &["sha-audit".into()], Some(&spec))?;
-        assert_eq!(scoped, vec![task_contract(&spec)]);
+        assert_eq!(scoped[0], task_contract(&spec));
+        let scoped_board_ids: Vec<i64> = scoped
+            .iter()
+            .filter_map(|v| v["boardPostId"].as_i64())
+            .collect();
+        assert_eq!(
+            scoped_board_ids,
+            vec![contract_v2_id, decision_id, audit_handoff_id]
+        );
         Ok(())
     }
 }

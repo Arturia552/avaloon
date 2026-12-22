@@ -1064,13 +1064,24 @@ impl Delivery {
             }
         };
         let reschedule = repair.is_some();
-        st.write(&self.root,|db| {
-            self.event(db,json!({"kind":"delivery_finished","state":state}))?;
-            if let Some((failure,reason))=repair {return dispatch_verification_repair(db,&self.session,&failure,reason);}
-            db.execute("UPDATE sessions SET state=?,error=?,question=coalesce(?,question) WHERE id=? AND candidate_run=?",params![state,error,question,self.session,self.token])?;
-            if let Some(error)=&error { self.event(db,json!({"kind":"error","error":error}))?; }
-            if question.is_some() {db.execute("INSERT INTO messages(requirement,role,content,created_at) VALUES(?,'lead',?,?)",params![self.session,MISSING_MERGE_TEST,now()])?;}
-            Ok(())
+        let repair_post = st.write(&self.root, |db| {
+            self.event(db, json!({"kind":"delivery_finished","state":state}))?;
+            if let Some((failure, reason)) = repair {
+                return Ok(Some(dispatch_verification_repair(
+                    db,
+                    &self.session,
+                    &failure,
+                    reason,
+                )?));
+            }
+            db.execute("UPDATE sessions SET state=?,error=?,question=coalesce(?,question) WHERE id=? AND candidate_run=?", params![state, error, question, self.session, self.token])?;
+            if let Some(error) = &error {
+                self.event(db, json!({"kind":"error","error":error}))?;
+            }
+            if question.is_some() {
+                db.execute("INSERT INTO messages(requirement,role,content,created_at) VALUES(?,'lead',?,?)", params![self.session, MISSING_MERGE_TEST, now()])?;
+            }
+            Ok(None)
         })?;
         if state == "merged" {
             cleanup_delivery(st, &self.root, &self.session, Some(&self.token))?;
@@ -1078,6 +1089,12 @@ impl Delivery {
             st.notify(&self.root);
         }
         drop(guard);
+        if let Some(post) = repair_post {
+            st.emit_board_event(board::BoardEvent::PostCreated {
+                root: self.root.clone(),
+                post,
+            });
+        }
         if reschedule {
             schedule(st, &self.root, &self.session)?;
         }

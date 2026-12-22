@@ -259,3 +259,79 @@ fn merge_requires_a_direct_request_for_the_same_candidate() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn dispatch_verification_repair_writes_board_repair_post_without_static_handoff() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let st = State::open(tmp.path())?;
+    st.write_silent(|db| {
+        db.execute("INSERT INTO projects VALUES('/repo')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,candidate)
+             VALUES('s_rep','/repo','验证返修','building',1,'main','base-sha','cand-sha')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state)
+             VALUES('t_orig','s_rep','impl',?1,0,'artifact_ready')",
+            [json!({
+                "key": "impl",
+                "title": "主实现",
+                "delivery": "实现逻辑",
+                "dependsOn": [],
+                "paths": ["src/lib.rs"],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "workspace": "worktree"
+            })
+            .to_string()],
+        )?;
+        let failure = json!({
+            "rev": 1,
+            "candidate": "cand-sha",
+            "scope": "build:1",
+            "command": "cargo test --lib",
+            "complete": true,
+            "full": false,
+            "firstFailedCase": "repo::tests::check_board",
+            "error": "assertion failed"
+        });
+        let repair_post = dispatch_verification_repair(
+            db,
+            "s_rep",
+            &failure,
+            "修复 check_board 断言失败".into(),
+        )?;
+        assert_eq!(repair_post.rev, 2);
+        assert_eq!(repair_post.author_kind, board::BoardAuthorKind::System);
+        assert_eq!(repair_post.kind, board::BoardPostKind::Request);
+        assert!(repair_post.body.contains("修复 check_board 断言失败"));
+        assert!(repair_post.body.contains("cargo test --lib"));
+        assert!(repair_post.body.contains("repo::tests::check_board"));
+        assert_eq!(repair_post.mentions.len(), 1);
+
+        let repair_key = &repair_post.mentions[0];
+        let repair_task = one(
+            db,
+            "SELECT id, definition FROM tasks WHERE requirement='s_rep' AND plan_key=?1 AND enabled=1",
+            [repair_key],
+        )?;
+        let raw_def = field(&repair_task, "definition")?;
+        let def_val: Value = serde_json::from_str(raw_def)?;
+        assert!(def_val.get("handoff").is_none(), "repair task must not contain handoff");
+        let parsed: TaskSpec = serde_json::from_str(raw_def)?;
+        assert_eq!(parsed.depends_on, vec!["impl"]);
+
+        let worker_ctx =
+            board::worker_board_context(db, "s_rep", field(&repair_task, "id")?)?;
+        assert_eq!(
+            worker_ctx
+                .unread_mentions
+                .iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>(),
+            vec![repair_post.id]
+        );
+        Ok(())
+    })
+}

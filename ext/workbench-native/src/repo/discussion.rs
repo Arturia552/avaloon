@@ -291,6 +291,111 @@ fn project_coordinator_session(r: &Value) -> Value {
     })
 }
 
+fn compact_board_post(post: &board::BoardPost) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), json!(post.id));
+    map.insert("rev".into(), json!(post.rev));
+    map.insert("authorKind".into(), json!(post.author_kind));
+    map.insert("authorKey".into(), json!(post.author_key));
+    map.insert("kind".into(), json!(post.kind));
+    map.insert("body".into(), json!(post.body));
+    if !post.mentions.is_empty() {
+        map.insert("mentions".into(), json!(post.mentions));
+    }
+    if let Some(reply_to) = post.reply_to {
+        map.insert("replyTo".into(), json!(reply_to));
+    }
+    if let Some(supersedes) = post.supersedes {
+        map.insert("supersedes".into(), json!(supersedes));
+    }
+    if post.pinned {
+        map.insert("pinned".into(), json!(true));
+    }
+    Value::Object(map)
+}
+
+fn load_board_post_by_id(
+    db: &Connection,
+    s: &str,
+    post_id: i64,
+) -> Result<Option<board::BoardPost>> {
+    let posts = board::list_all_posts(db, s)?;
+    Ok(posts.into_iter().find(|p| p.id == post_id))
+}
+
+fn build_coordinator_board_context(
+    db: &Connection,
+    s: &str,
+    escalation_post_id: Option<i64>,
+) -> Result<Option<Value>> {
+    const COORDINATOR_RECENT_BOARD_POSTS_LIMIT: usize = 40;
+
+    let latest_post_id = board::latest_post_id(db, s)?;
+    let sleeping_tasks = rows(
+        db,
+        "SELECT c.task_id AS taskId,
+                t.plan_key AS taskKey,
+                c.sleep_after_post_id AS sleepAfterPostId,
+                c.sleep_reason AS sleepReason,
+                c.sleep_wait_for AS 'sleepWaitFor:json',
+                c.wake_count AS wakeCount,
+                c.rework_wake_count AS reworkWakeCount,
+                c.ping_pong_count AS pingPongCount
+         FROM board_cursors c
+         LEFT JOIN tasks t ON t.id = c.task_id AND t.requirement = c.requirement
+         WHERE c.requirement = ?1 AND c.sleep_after_post_id IS NOT NULL
+         ORDER BY c.task_id ASC",
+        [s],
+    )?;
+    if latest_post_id == 0 && sleeping_tasks.is_empty() {
+        return Ok(None);
+    }
+    let active = board::read_posts(
+        db,
+        s,
+        &board::BoardReadQuery {
+            include_superseded: false,
+            limit: Some(board::MAX_READ_LIMIT),
+            ..Default::default()
+        },
+    )?;
+    let mut active_contracts = Vec::new();
+    let mut blockers = Vec::new();
+    let mut other_posts = Vec::new();
+    for post in active.posts {
+        match post.kind {
+            board::BoardPostKind::Contract => active_contracts.push(compact_board_post(&post)),
+            board::BoardPostKind::Blocker => blockers.push(compact_board_post(&post)),
+            _ => other_posts.push(post),
+        }
+    }
+    if other_posts.len() > COORDINATOR_RECENT_BOARD_POSTS_LIMIT {
+        let keep_from = other_posts.len() - COORDINATOR_RECENT_BOARD_POSTS_LIMIT;
+        let pinned_escalation = escalation_post_id.and_then(|pid| {
+            other_posts[..keep_from]
+                .iter()
+                .find(|p| p.id == pid)
+                .cloned()
+        });
+        let mut trimmed = Vec::with_capacity(
+            COORDINATOR_RECENT_BOARD_POSTS_LIMIT + usize::from(pinned_escalation.is_some()),
+        );
+        if let Some(post) = pinned_escalation {
+            trimmed.push(post);
+        }
+        trimmed.extend(other_posts.into_iter().skip(keep_from));
+        other_posts = trimmed;
+    }
+    let posts: Vec<Value> = other_posts.iter().map(compact_board_post).collect();
+    Ok(Some(json!({
+        "latestPostId": latest_post_id,
+        "activeContracts": active_contracts,
+        "blockers": blockers,
+        "posts": posts,
+        "sleepingTasks": sleeping_tasks,
+    })))
+}
+
 pub(super) fn build_coordinator_context(
     db: &Connection,
     s: &str,
@@ -299,7 +404,7 @@ pub(super) fn build_coordinator_context(
     kind: &AnalysisKind,
 ) -> Result<Value> {
     let previous: Option<Value> = match kind {
-        AnalysisKind::ReviewFindings(_) => None,
+        AnalysisKind::ReviewFindings(_) | AnalysisKind::BoardEscalation { .. } => None,
         AnalysisKind::Normal => db
             .query_row(
                 "SELECT discussion FROM messages WHERE requirement=? AND id<? AND target_task_id IS NULL
@@ -319,13 +424,13 @@ pub(super) fn build_coordinator_context(
             .optional()?
             .flatten(),
     };
-    let message_limit = if matches!(kind, AnalysisKind::ReviewFindings(_)) {
-        1
-    } else {
-        8
+    let message_limit = match kind {
+        AnalysisKind::ReviewFindings(_) => 1,
+        AnalysisKind::BoardEscalation { .. } => 6,
+        AnalysisKind::Normal | AnalysisKind::PlanFromDiscussion => 8,
     };
     let history_sql_cap = (crate::prompts::HISTORY_MESSAGE_MAX_CHARS + 1) as i64;
-    let latest_lead_id: Option<i64> = if message_limit > 1 {
+    let latest_lead_id: Option<i64> = if message_limit > 1 && source > 0 {
         db.query_row(
             "SELECT id FROM messages
              WHERE requirement=? AND id<? AND role!='user'
@@ -338,27 +443,32 @@ pub(super) fn build_coordinator_context(
     } else {
         None
     };
-    let mut messages = rows(
-        db,
-        "SELECT id,role,content,attachments AS 'attachments:json',target_task_id AS targetTaskId
-         FROM (SELECT id,role,CASE WHEN id=? OR id=? THEN content ELSE substr(content,1,?) END AS content,attachments,target_task_id
-               FROM messages WHERE requirement=? AND id<=? AND
-                    (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
-               ORDER BY id DESC LIMIT ?)
-         ORDER BY id",
-        params![
-            source,
-            latest_lead_id,
-            history_sql_cap,
-            s,
-            source,
-            source,
-            message_limit
-        ],
-    )?;
+    let mut messages = if source > 0 {
+        rows(
+            db,
+            "SELECT id,role,content,attachments AS 'attachments:json',target_task_id AS targetTaskId
+             FROM (SELECT id,role,CASE WHEN id=? OR id=? THEN content ELSE substr(content,1,?) END AS content,attachments,target_task_id
+                   FROM messages WHERE requirement=? AND id<=? AND
+                        (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
+                   ORDER BY id DESC LIMIT ?)
+             ORDER BY id",
+            params![
+                source,
+                latest_lead_id,
+                history_sql_cap,
+                s,
+                source,
+                source,
+                message_limit
+            ],
+        )?
+    } else {
+        Vec::new()
+    };
+    let current_id = (!kind.is_board_escalation() && source > 0).then_some(source);
     crate::prompts::truncate_history_messages(
         &mut messages,
-        Some(source),
+        current_id,
         crate::prompts::HISTORY_MESSAGE_MAX_CHARS,
         crate::prompts::LATEST_LEAD_MESSAGE_MAX_CHARS,
         crate::prompts::HISTORY_MESSAGES_TOTAL_CHARS,
@@ -402,7 +512,9 @@ pub(super) fn build_coordinator_context(
          ORDER BY t.ordinal,t.rowid",
         params![s, source],
     )?;
-    let target = if let Some(id) = messages.last().and_then(|m| m["targetTaskId"].as_str()) {
+    let target = if !kind.is_board_escalation()
+        && let Some(id) = messages.last().and_then(|m| m["targetTaskId"].as_str())
+    {
         let index = tasks
             .iter()
             .position(|task| task["id"] == id)
@@ -418,6 +530,27 @@ pub(super) fn build_coordinator_context(
     context["messages"] = Value::Array(messages);
     context["verification"] = Value::Array(verification);
     context["tasks"] = Value::Array(tasks);
+    let escalation_post_id = match kind {
+        AnalysisKind::BoardEscalation { post_id, .. } => *post_id,
+        _ => None,
+    };
+    if let Some(board_ctx) = build_coordinator_board_context(db, s, escalation_post_id)? {
+        context["board"] = board_ctx;
+    }
+    if let AnalysisKind::BoardEscalation {
+        trigger, post_id, ..
+    } = kind
+    {
+        let trigger_post = match post_id {
+            Some(pid) => load_board_post_by_id(db, s, *pid)?,
+            None => None,
+        };
+        context["escalation"] = json!({
+            "trigger": trigger,
+            "postId": post_id,
+            "post": trigger_post.as_ref().map(compact_board_post),
+        });
+    }
     Ok(context)
 }
 
@@ -440,6 +573,192 @@ pub(super) fn insert_analysis_reply(
         params![s, message, discussion, target, created_at, duration_ms, steps],
     )?;
     Ok(())
+}
+
+fn wake_task_for_instruction(
+    db: &Connection,
+    s: &str,
+    r: &Value,
+    target: &str,
+    task: &Value,
+    decision: &Decision,
+) -> Result<Vec<String>> {
+    let mut stop = Vec::new();
+    let rev = match field(task, "state")? {
+        "artifact_ready" => {
+            let (task_state, stage, session_state) = match field(r, "state")? {
+                state @ ("paused" | "stopped") => ("stopped", "已停止", state),
+                _ => ("waiting", "等待依赖", "running"),
+            };
+            db.execute(
+                "UPDATE tasks SET state=?,stage=? WHERE id=?",
+                params![task_state, stage, target],
+            )?;
+            for dep in repair_dependencies(db, s, &[target.to_owned()])? {
+                if dep["downstream"] != 1 {
+                    continue;
+                }
+                let dep_id = field(&dep, "id")?;
+                let retained = db.execute(
+                    "UPDATE tasks SET state=?,stage=?,error=NULL WHERE id=? AND fresh_session=0
+                     AND EXISTS(SELECT 1 FROM task_runs WHERE attempt=tasks.current_attempt AND provider='codex')",
+                    params![task_state, stage, dep_id],
+                )? == 1;
+                let changed = retained || db.execute(
+                    "UPDATE tasks SET state=?,stage=?,current_attempt=NULL,artifact=NULL,dir=NULL,error=NULL,
+                        fresh_session=1,definition=json_set(definition,'$.reuseAttempt',NULL,'$.reusePaths',json('[]'))
+                     WHERE id=? AND (current_attempt IS NOT NULL OR artifact IS NOT NULL
+                        OR definition->>'$.reuseAttempt' IS NOT NULL)",
+                    params![task_state, stage, dep_id],
+                )? == 1;
+                if changed && let Some(attempt) = dep["current_attempt"].as_str() {
+                    stop.push(attempt.to_owned());
+                }
+            }
+            let rev = db.query_row(
+                "UPDATE sessions SET rev=rev+1,state=?,candidate=NULL,candidate_run=NULL,dir=NULL,error=NULL,
+                    question=CASE WHEN question->>'$.mergeCandidate'=candidate THEN NULL ELSE question END
+                 WHERE id=? RETURNING rev",
+                params![session_state, s],
+                |row| row.get(0),
+            )?;
+            inherit_simplification(db, s, rev)?;
+            stop.push("candidate".to_owned());
+            rev
+        }
+        "sleeping" => {
+            board::clear_sleep_state(db, s, target)?;
+            let session_state = field(r, "state")?;
+            if session_state == "paused" {
+                db.execute(
+                    "UPDATE tasks SET state='stopped',stage='已停止',error=NULL WHERE id=?",
+                    [target],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE tasks SET state='waiting',stage='等待依赖',error=NULL WHERE id=?",
+                    [target],
+                )?;
+                if session_state != "running" {
+                    db.execute(
+                        "UPDATE sessions SET state='running',error=NULL WHERE id=?",
+                        [s],
+                    )?;
+                }
+            }
+            r["rev"].as_i64().context("缺少会话版本")?
+        }
+        state @ ("failed" | "stopped" | "resume_failed") => {
+            let session_state = field(r, "state")?;
+            if session_state == "paused" && state != "resume_failed" {
+                db.execute(
+                    "UPDATE tasks SET state='stopped',stage='已停止',error=NULL WHERE id=?",
+                    [target],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE tasks SET state='waiting',stage='等待依赖',error=NULL WHERE id=?",
+                    [target],
+                )?;
+                if session_state != "running" {
+                    db.execute(
+                        "UPDATE sessions SET state='running',error=NULL WHERE id=?",
+                        [s],
+                    )?;
+                }
+            }
+            r["rev"].as_i64().context("缺少会话版本")?
+        }
+        "waiting" => {
+            if matches!(field(r, "state")?, "failed" | "stopped") {
+                db.execute(
+                    "UPDATE sessions SET state='running',error=NULL WHERE id=?",
+                    [s],
+                )?;
+            }
+            r["rev"].as_i64().context("缺少会话版本")?
+        }
+        _ => r["rev"].as_i64().context("缺少会话版本")?,
+    };
+    record_verification_requests(db, s, decision, rev)?;
+    Ok(stop)
+}
+
+pub(super) fn route_escalation_task_message(
+    db: &Connection,
+    s: &str,
+    target: &str,
+    decision: &Decision,
+) -> Result<(Vec<String>, i64)> {
+    ensure!(
+        !decision.changes_tasks() && decision.discussion.is_none(),
+        "指定任务指令不能派发、撤回任务或确认讨论摘要"
+    );
+    decision.validate_payload()?;
+    ensure!(
+        matches!(decision.intent, Intent::Supplement | Intent::Intervene),
+        "公告板升级定向指令只支持 supplement 或 intervene"
+    );
+    ensure!(
+        decision.target_task_id.as_deref() == Some(target),
+        "目标任务不匹配"
+    );
+    let r = session(db, s)?;
+    ensure!(!session_read_only(&r), "原生对话会话不支持指定任务");
+    let task = one(
+        db,
+        "SELECT state,enabled FROM tasks WHERE requirement=? AND id=?",
+        params![s, target],
+    )?;
+    ensure!(task["enabled"] == 1, "目标任务已被替换");
+    ensure!(
+        !matches!(
+            r["state"].as_str(),
+            Some(
+                "delivering"
+                    | "delivery_interrupted"
+                    | "merged"
+                    | "applied"
+                    | "handed_off"
+                    | "handing_off"
+                    | "deleting"
+            )
+        ),
+        "当前会话无法继续执行任务"
+    );
+    let correction = (decision.intent == Intent::Intervene)
+        .then(|| json!({"retryCount": 0, "missedAttempts": [], "sourceMessages": []}));
+    let created_at = now();
+    let duration_ms = r["analysis_started_at"]
+        .as_i64()
+        .map(|started_at| created_at.saturating_sub(started_at).max(0));
+    let steps = viewmodel::completed_analysis_steps(db, s, r["analysis"].as_str())?;
+    db.execute(
+        "INSERT INTO messages(
+            requirement, role, content, target_task_id, delivery_status,
+            task_instruction, correction, delivery_seq, created_at,
+            analysis_duration_ms, analysis_steps
+         ) VALUES (
+            ?1, 'lead', ?2, ?3, 'queuedForNextRun',
+            ?2, ?4, (SELECT n+1 FROM sequence), ?5, ?6, ?7
+         )",
+        params![
+            s,
+            decision.message,
+            target,
+            correction,
+            created_at,
+            duration_ms,
+            steps,
+        ],
+    )?;
+    let msg_id = db.last_insert_rowid();
+    let stop = wake_task_for_instruction(db, s, &r, target, &task, decision)?;
+    db.execute(
+        "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
+        [s],
+    )?;
+    Ok((stop, msg_id))
 }
 
 pub(super) fn route_task_message(
@@ -545,77 +864,7 @@ pub(super) fn route_task_message(
             if answered_question {
                 db.execute("UPDATE sessions SET question=NULL WHERE id=?", [s])?;
             }
-            let rev = match field(&task, "state")? {
-                "artifact_ready" => {
-                    let (task_state, stage, session_state) = match field(&r, "state")? {
-                        state @ ("paused" | "stopped") => ("stopped", "已停止", state),
-                        _ => ("waiting", "等待依赖", "running"),
-                    };
-                    db.execute(
-                        "UPDATE tasks SET state=?,stage=? WHERE id=?",
-                        params![task_state, stage, target],
-                    )?;
-                    for dep in repair_dependencies(db, s, &[target.to_owned()])? {
-                        if dep["downstream"] != 1 {
-                            continue;
-                        }
-                        let dep_id = field(&dep, "id")?;
-                        let retained = db.execute(
-                            "UPDATE tasks SET state=?,stage=?,error=NULL WHERE id=? AND fresh_session=0
-                             AND EXISTS(SELECT 1 FROM task_runs WHERE attempt=tasks.current_attempt AND provider='codex')",
-                            params![task_state, stage, dep_id],
-                        )? == 1;
-                        let changed = retained || db.execute(
-                            "UPDATE tasks SET state=?,stage=?,current_attempt=NULL,artifact=NULL,dir=NULL,error=NULL,
-                                fresh_session=1,definition=json_set(definition,'$.reuseAttempt',NULL,'$.reusePaths',json('[]'))
-                             WHERE id=? AND (current_attempt IS NOT NULL OR artifact IS NOT NULL
-                                OR definition->>'$.reuseAttempt' IS NOT NULL)",
-                            params![task_state, stage, dep_id],
-                        )? == 1;
-                        if changed && let Some(attempt) = dep["current_attempt"].as_str() {
-                            stop.push(attempt.to_owned());
-                        }
-                    }
-                    let rev = db.query_row("UPDATE sessions SET rev=rev+1,state=?,candidate=NULL,candidate_run=NULL,dir=NULL,error=NULL,
-                        question=CASE WHEN question->>'$.mergeCandidate'=candidate THEN NULL ELSE question END
-                        WHERE id=? RETURNING rev", params![session_state, s], |row| row.get(0))?;
-                    inherit_simplification(db, s, rev)?;
-                    stop.push("candidate".to_owned());
-                    rev
-                }
-                state @ ("failed" | "stopped" | "resume_failed") => {
-                    let session_state = field(&r, "state")?;
-                    if session_state == "paused" && state != "resume_failed" {
-                        db.execute(
-                            "UPDATE tasks SET state='stopped',stage='已停止',error=NULL WHERE id=?",
-                            [target],
-                        )?;
-                    } else {
-                        db.execute(
-                            "UPDATE tasks SET state='waiting',stage='等待依赖',error=NULL WHERE id=?",
-                            [target],
-                        )?;
-                        if session_state != "running" {
-                            db.execute(
-                                "UPDATE sessions SET state='running',error=NULL WHERE id=?",
-                                [s],
-                            )?;
-                        }
-                    }
-                    r["rev"].as_i64().context("缺少会话版本")?
-                }
-                "waiting" => {
-                    if matches!(field(&r, "state")?, "failed" | "stopped") {
-                        db.execute(
-                            "UPDATE sessions SET state='running',error=NULL WHERE id=?",
-                            [s],
-                        )?;
-                    }
-                    r["rev"].as_i64().context("缺少会话版本")?
-                }
-                _ => r["rev"].as_i64().context("缺少会话版本")?,
-            };
-            record_verification_requests(db, s, decision, rev)?;
+            stop = wake_task_for_instruction(db, s, &r, target, &task, decision)?;
         }
         _ => bail!("指定任务消息需要回复、澄清或补充要求"),
     }
@@ -635,7 +884,7 @@ pub(super) fn route_task_message(
 pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Result<()> {
     let gate = st.gate("session", s);
     let _guard = gate.lock().expect("session lock poisoned");
-    let pending = st.read(|db| {
+    let pending_message = st.read(|db| {
         let pending = db.query_row("SELECT m.id FROM messages m JOIN sessions s ON s.id=m.requirement
             WHERE m.requirement=? AND m.analysis_state='queued' AND s.analyzing=0
             AND s.state NOT IN ('deleting','handed_off','handing_off','delivering') ORDER BY m.id LIMIT 1",
@@ -645,7 +894,7 @@ pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Res
         }
         Ok(None)
     })?;
-    if let Some(source) = pending {
+    if let Some(source) = pending_message {
         let runtime = process::runtime()?;
         let token = id();
         st.write(root, |db| {
@@ -662,6 +911,97 @@ pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Res
             source,
             AnalysisKind::Normal,
         );
+        return Ok(());
+    }
+
+    let pending_escalation = st.read(|db| {
+        db.query_row(
+            "SELECT e.id, e.event FROM timeline e
+             JOIN sessions s ON s.id = e.requirement
+             WHERE e.requirement = ?1 AND e.task IS NULL
+               AND s.analyzing = 0
+               AND json_extract(e.event, '$.kind') = 'board_escalation'
+               AND json_extract(e.event, '$.status') = 'queued'
+             ORDER BY e.id ASC LIMIT 1",
+            [s],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Value>(1)?)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
+    })?;
+    if let Some((event_id, event)) = pending_escalation {
+        let runtime = process::runtime()?;
+        let token = id();
+        let started = st.write(root, |db| {
+            let r = session(db, s)?;
+            if r["analyzing"] == 1 {
+                return Ok(None);
+            }
+            let eligible = !session_read_only(&r)
+                && r["plan"].is_null()
+                && !task_analysis_paused(&r)
+                && r["rev"] == event["rev"]
+                && !matches!(
+                    r["state"].as_str(),
+                    Some(
+                        "delivering"
+                            | "delivery_interrupted"
+                            | "merged"
+                            | "applied"
+                            | "deleting"
+                            | "handing_off"
+                            | "handed_off"
+                    )
+                );
+            if !eligible {
+                db.execute(
+                    "UPDATE timeline SET event = json_set(event, '$.status', 'skipped') WHERE id = ?",
+                    [event_id],
+                )?;
+                return Ok(None);
+            }
+            let trigger = event["trigger"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("board_escalation")
+                .to_owned();
+            let post_id = event["postId"].as_i64();
+            let source: i64 = db.query_row(
+                "SELECT coalesce(max(id), 0) FROM messages WHERE requirement = ?",
+                [s],
+                |row| row.get(0),
+            )?;
+            let updated = db.execute(
+                "UPDATE sessions SET analyzing=1,analysis=?1,analysis_started_at=?2,error=NULL
+                 WHERE id=?3 AND analyzing=0",
+                params![token, now(), s],
+            )?;
+            if updated == 0 {
+                return Ok(None);
+            }
+            db.execute(
+                "UPDATE timeline SET attempt=?1, event=json_set(event, '$.status', 'running', '$.token', ?1)
+                 WHERE id=?2",
+                params![token, event_id],
+            )?;
+            Ok(Some((source, trigger, post_id)))
+        })?;
+        if let Some((source, trigger, post_id)) = started {
+            coordinator::analyze(
+                st,
+                &runtime,
+                s.to_owned(),
+                root.to_owned(),
+                token,
+                source,
+                AnalysisKind::BoardEscalation {
+                    trigger,
+                    post_id,
+                    event_id,
+                },
+            );
+        }
     }
     Ok(())
 }

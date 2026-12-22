@@ -988,62 +988,6 @@ fn has_concurrent_direct_activity(
     st.read(|db| has_concurrent_direct_activity_in(db, root, tid, attempt, start_snapshot_id))
 }
 
-fn load_upstream_summaries(
-    db: &Connection,
-    s: &str,
-    depends_on: &[String],
-) -> Result<Vec<Value>> {
-    if depends_on.is_empty() {
-        return Ok(Vec::new());
-    }
-    let upstream_rows = rows(
-        db,
-        "SELECT t.plan_key,
-                t.definition->>'$.title' AS title,
-                coalesce(t.definition->>'$.workspace', 'worktree') AS workspace,
-                (SELECT json_extract(e.event, '$.text')
-                 FROM timeline e
-                 WHERE e.requirement = t.requirement
-                   AND e.task = t.id
-                   AND json_extract(e.event, '$.kind') = 'summary'
-                 ORDER BY e.id DESC
-                 LIMIT 1) AS summary
-         FROM tasks t
-         WHERE t.requirement = ?1
-           AND t.enabled = 1
-           AND t.plan_key IN (SELECT value FROM json_each(?2))",
-        params![s, json!(depends_on)],
-    )?;
-    let by_key: HashMap<&str, &Value> = upstream_rows
-        .iter()
-        .filter_map(|row| Some((row["plan_key"].as_str()?, row)))
-        .collect();
-    let mut seen = HashSet::new();
-    let mut summaries = Vec::new();
-    for key in depends_on {
-        if !seen.insert(key.as_str()) {
-            continue;
-        }
-        let Some(row) = by_key.get(key.as_str()) else {
-            continue;
-        };
-        let Some(summary) = row["summary"]
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        else {
-            continue;
-        };
-        summaries.push(json!({
-            "key": key,
-            "title": row["title"].as_str().unwrap_or(""),
-            "workspace": row["workspace"].as_str().unwrap_or("worktree"),
-            "summary": summary,
-        }));
-    }
-    Ok(summaries)
-}
-
 fn wake_repo_direct_waiters(st: &Arc<State>, root: &str, exclude_session: Option<&str>) {
     let Ok(sessions) = st.read(|db| {
         let mut stmt = db.prepare(
@@ -1653,16 +1597,14 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     let tid = tid.clone();
                     let attempt = attempt.clone();
                     let spec_skills = spec.skills.clone();
-                    let spec_depends_on = spec.depends_on.clone();
                     let repair = repair;
                     tokio::task::spawn_blocking(move || -> Result<_> {
-                        let (mut message, additions, previous_inputs, allowed_user_skills, upstream_summaries, has_handoff_from) = st.write_silent(|db| {
+                        let (mut message, additions, previous_inputs, allowed_user_skills, has_handoff_from) = st.write_silent(|db| {
                             let sess = session(db, &s)?;
                             let has_handoff_from = sess["handoff_from_pc"].is_string();
                             let message = one(db, "SELECT m.id,m.content,m.attachments AS 'attachments:json' FROM tasks t JOIN messages m ON m.id=t.source WHERE t.id=?", [&tid])?;
                             let additions = claim_task_inputs(db, &s, &tid, &attempt)?;
                             let previous_inputs = received_task_inputs(db, &s, &tid, !is_fresh)?;
-                            let upstream_summaries = load_upstream_summaries(db, &s, &spec_depends_on)?;
                             let texts: Vec<String> = db
                                 .prepare("SELECT content FROM messages WHERE requirement=? AND role='user'
                                     AND (target_task_id IS NULL OR target_task_id=?) ORDER BY id")?
@@ -1676,7 +1618,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     }
                                 }
                             }
-                            Ok((message, additions, previous_inputs, allowed, upstream_summaries, has_handoff_from))
+                            Ok((message, additions, previous_inputs, allowed, has_handoff_from))
                         })?;
                         let mut source_mentions = message["content"]
                             .as_str()
@@ -1694,9 +1636,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         }
                         append_task_inputs(&st, &mut message, "priorTaskInputs", previous_inputs, image_dir.path(), &mut source_mentions)?;
                         append_task_inputs(&st, &mut message, "taskInputs", additions, image_dir.path(), &mut source_mentions)?;
-                        if !upstream_summaries.is_empty() {
-                            message["upstreamSummaries"] = Value::Array(upstream_summaries);
-                        }
                         let effective_skills =
                             effective_task_skills(&spec_skills, &source_mentions, &allowed_user_skills);
                         if let Some(repair) = repair {
@@ -2023,6 +1962,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     let st = Arc::clone(&st);
                     let root = root.clone();
                     let s = s.clone();
+                    let tid = tid.clone();
                     let dir = dir.clone();
                     let image_path = image_dir.as_ref().expect("image dir").path().to_path_buf();
                     let effective_skills = effective_skills.clone();
@@ -2052,6 +1992,8 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         } else {
                             String::new()
                         };
+                        let board_context =
+                            st.read(|db| board::worker_board_context(db, &s, &tid))?;
                         let task_spec_json = serde_json::to_string(&spec)?;
                         let (system_prompt, prompt) = crate::prompts::worker_invocation_prompt(
                             &provider,
@@ -2065,6 +2007,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 nsh_restrictions,
                                 skills: &skill_refs,
                                 handoff_section: &handoff_section,
+                                board_context: Some(&board_context),
                                 source_message: &message,
                                 task_spec_json: &task_spec_json,
                             },

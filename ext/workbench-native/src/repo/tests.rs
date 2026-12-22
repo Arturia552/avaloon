@@ -18,7 +18,7 @@ fn rejected_decisions_preserve_the_candidate_tasks_and_question() -> Result<()> 
         let ctx: Value =
             serde_json::from_str(invocation.prompt.lines().last().context("context")?)?;
         let mut decision = json!({
-            "intent":"clarify","title":"","message":"确认范围","tasks":[],"cancelTasks":[],
+            "intent":"clarify","title":"","message":"确认范围","tasks":[],"cancelTasks":[],"boardPosts":[],
             "fullTest":false,"reviewTests":false,
             "question":{"mode":"single","prompt":"范围","options":["全部","部分"],"recommendedIndex":null,"recommendation":null}
         });
@@ -26,7 +26,7 @@ fn rejected_decisions_preserve_the_candidate_tasks_and_question() -> Result<()> 
             "add" => {
                 decision["tasks"] = json!([{
                     "key":"new","title":"新增","delivery":"新增功能",
-                    "dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":""
+                    "dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null
                 }])
             }
             "cancel" => decision["cancelTasks"] = json!(["cancel"]),
@@ -38,6 +38,7 @@ fn rejected_decisions_preserve_the_candidate_tasks_and_question() -> Result<()> 
             "merge" => {
                 decision["intent"] = json!("merge");
                 decision["question"] = Value::Null;
+                decision["boardPosts"] = json!([]);
             }
             other => bail!("unexpected session {other}"),
         }
@@ -63,7 +64,7 @@ fn rejected_decisions_preserve_the_candidate_tasks_and_question() -> Result<()> 
                 "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,artifact)
                      VALUES(?1,?1,'old',?2,0,'artifact_ready','old-sha')",
                 params![sid, json!({"key":"old","title":"原任务","delivery":"保留",
-                    "dependsOn":[],"paths":[],"reusePaths":[],"handoff":""})],
+                    "dependsOn":[],"paths":[],"reusePaths":[]})],
             )?;
             db.execute(
                 "INSERT INTO messages(requirement,role,content,discussion) VALUES(?,'lead','共识',?)",
@@ -512,8 +513,7 @@ fn seed_merge_review_session(
         "dependsOn": [],
         "paths": ["change.txt"],
         "reusePaths": [],
-        "reuseAttempt": null,
-        "handoff": ""
+        "reuseAttempt": null
     });
     st.write(root, |db| {
         db.execute(
@@ -1932,6 +1932,7 @@ fn review_decision(intent: &str) -> Value {
             "fullTest": false,
             "reviewTests": false,
             "cancelTasks": [],
+            "boardPosts": [],
             "tasks": [{
                 "key": "fix",
                 "title": "修复审查问题",
@@ -1939,8 +1940,7 @@ fn review_decision(intent: &str) -> Value {
                 "dependsOn": [],
                 "paths": ["fix.txt"],
                 "reusePaths": [],
-                "reuseAttempt": null,
-                "handoff": ""
+                "reuseAttempt": null
             }]
         }),
         "clarify" => json!({
@@ -1957,6 +1957,7 @@ fn review_decision(intent: &str) -> Value {
             "fullTest": false,
             "reviewTests": false,
             "cancelTasks": [],
+            "boardPosts": [],
             "tasks": []
         }),
         "reply" => json!({
@@ -1967,6 +1968,7 @@ fn review_decision(intent: &str) -> Value {
             "fullTest": false,
             "reviewTests": false,
             "cancelTasks": [],
+            "boardPosts": [],
             "tasks": []
         }),
         other => unreachable!("unsupported review decision intent {other}"),
@@ -2459,7 +2461,6 @@ fn diff_and_delete_handle_readonly_and_direct_snapshots() -> Result<()> {
         "paths": [],
         "reusePaths": [],
         "reuseAttempt": null,
-        "handoff": "",
         "workspace": "readonly"
     });
     let direct_spec = json!({
@@ -2470,7 +2471,6 @@ fn diff_and_delete_handle_readonly_and_direct_snapshots() -> Result<()> {
         "paths": ["tracked.txt", "live.txt"],
         "reusePaths": [],
         "reuseAttempt": null,
-        "handoff": "",
         "workspace": "direct"
     });
     let other_snap = project::snapshot_working_tree(&repo)?;
@@ -2647,7 +2647,6 @@ fn candidate_task_inputs_ignores_non_worktree_dependents_and_keeps_retained_chec
                 "paths": [],
                 "reusePaths": [],
                 "reuseAttempt": null,
-                "handoff": "",
                 "workspace": ws
             });
             db.execute(
@@ -2699,7 +2698,6 @@ fn candidate_task_inputs_ignores_non_worktree_dependents_and_keeps_retained_chec
             "paths": [],
             "reusePaths": [],
             "reuseAttempt": null,
-            "handoff": "",
             "workspace": "readonly"
         });
         db.execute(
@@ -2761,6 +2759,8 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                 { "reasoningEffort": "low", "description": "Low" }
             ]
         }]));
+        let state_slot = Arc::new(std::sync::OnceLock::<std::sync::Weak<State>>::new());
+        let state_for_mock = Arc::clone(&state_slot);
         runner.mock = Some(Box::new(move |_, invocation, _| {
             if let Some(schema) = invocation.schema {
                 if schema.contains("\"suggestion\"") {
@@ -2800,6 +2800,16 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                         "question": null,
                         "fullTest": false,
                         "reviewTests": false,
+                        "boardPosts": [
+                            {
+                                "kind": "contract",
+                                "body": "共享契约：app.txt 保留 v1 并追加 patched",
+                                "mentions": ["audit", "patch"],
+                                "replyTo": null,
+                                "supersedes": null,
+                                "pinned": true
+                            }
+                        ],
                         "tasks": [
                             {
                                 "key": "audit",
@@ -2807,7 +2817,6 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                                 "delivery": "只读排查 app.txt",
                                 "dependsOn": [],
                                 "paths": ["app.txt"],
-                                "handoff": "给出修改建议",
                                 "workspace": "readonly"
                             },
                             {
@@ -2816,7 +2825,6 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                                 "delivery": "原地更新 app.txt",
                                 "dependsOn": ["audit"],
                                 "paths": ["app.txt"],
-                                "handoff": "基于调研结论原地修改",
                                 "workspace": "direct"
                             }
                         ]
@@ -2833,6 +2841,7 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                         "fullTest": false,
                         "reviewTests": false,
                         "cancelTasks": [],
+                        "boardPosts": [],
                         "tasks": []
                     })
                     .to_string());
@@ -2847,6 +2856,7 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                         "fullTest": false,
                         "reviewTests": false,
                         "cancelTasks": [],
+                        "boardPosts": [],
                         "tasks": [
                             {
                                 "key": "recheck",
@@ -2856,7 +2866,6 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                                 "paths": ["app.txt"],
                                 "reusePaths": [],
                                 "reuseAttempt": null,
-                                "handoff": "",
                                 "workspace": "readonly"
                             }
                         ]
@@ -2871,12 +2880,58 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                     invocation.prompt.lines().last().context("worker task spec")?,
                 )?;
                 return match field(&spec, "key")? {
-                    "audit" => Ok("只读调研结论：确认 app.txt 需要追加 patched".into()),
+                    "audit" => {
+                        ensure!(
+                            invocation.prompt.contains("共享契约：app.txt 保留 v1 并追加 patched"),
+                            "audit worker missing seeded board contract: {}",
+                            invocation.prompt
+                        );
+                        let st_ref = state_for_mock
+                            .get()
+                            .and_then(std::sync::Weak::upgrade)
+                            .context("missing test state")?;
+                        st_ref.write_silent(|db| {
+                            let (req_id, tid): (String, String) = db.query_row(
+                                "SELECT requirement, id FROM tasks WHERE plan_key='audit' AND enabled=1 ORDER BY rowid DESC LIMIT 1",
+                                [],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )?;
+                            board::create_post(
+                                db,
+                                &board::BoardPostInput {
+                                    requirement: req_id,
+                                    rev: None,
+                                    author_kind: board::BoardAuthorKind::Worker,
+                                    author_task_id: Some(tid),
+                                    author_key: "audit".into(),
+                                    author_attempt: None,
+                                    kind: board::BoardPostKind::Handoff,
+                                    body: "只读调研结论：确认 app.txt 需要追加 patched".into(),
+                                    mentions: vec!["patch".into()],
+                                    reply_to: None,
+                                    supersedes: None,
+                                    pinned: false,
+                                },
+                                &board::BoardCircuitLimits::default(),
+                            )?;
+                            Ok(())
+                        })?;
+                        Ok("只读调研结论：确认 app.txt 需要追加 patched".into())
+                    }
                     "patch" => {
                         ensure!(
-                            invocation.prompt.contains("只读调研结论"),
-                            "direct worker missing upstream summary: {}",
+                            invocation.prompt.contains("共享契约：app.txt 保留 v1 并追加 patched"),
+                            "direct worker missing seeded board contract: {}",
                             invocation.prompt
+                        );
+                        ensure!(
+                            invocation.prompt.contains("只读调研结论：确认 app.txt 需要追加 patched"),
+                            "direct worker missing board handoff: {}",
+                            invocation.prompt
+                        );
+                        ensure!(
+                            !invocation.prompt.contains("upstreamSummaries"),
+                            "direct worker must not receive legacy upstreamSummaries"
                         );
                         fs::write(invocation.dir.join("app.txt"), "v1\npatched\n")?;
                         Ok("原地修改完成：已在 app.txt 追加 patched".into())
@@ -2904,6 +2959,7 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
                 bail!("unexpected native prompt: {}", invocation.prompt);
             }
         }));
+        let _ = state_slot.set(Arc::downgrade(&st));
     }
 
     request(&st, "/open", &json!({"path": root}))?;
@@ -3076,7 +3132,7 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
         let thread = uuid::Uuid::new_v4().to_string();
         db.execute(
             "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
-             VALUES(?1,'codex',NULL,?2,5,1,'{}',1)",
+             VALUES(?1,'codex',NULL,?2,6,1,'{}',1)",
             params![sid, thread],
         )?;
         db.execute(
@@ -3150,7 +3206,6 @@ fn set_read_only_enforces_idle_and_candidate_guards() -> Result<()> {
         "paths": [],
         "reusePaths": [],
         "reuseAttempt": null,
-        "handoff": "",
         "workspace": "readonly"
     })
     .to_string();
@@ -3454,7 +3509,6 @@ fn concurrent_direct_diff_isolates_full_index_and_single_file_queries() -> Resul
         "paths": ["./dir_a\\"],
         "reusePaths": [],
         "reuseAttempt": null,
-        "handoff": "",
         "workspace": "direct"
     });
     let spec_b = json!({
@@ -3465,7 +3519,6 @@ fn concurrent_direct_diff_isolates_full_index_and_single_file_queries() -> Resul
         "paths": ["dir_b/"],
         "reusePaths": [],
         "reuseAttempt": null,
-        "handoff": "",
         "workspace": "direct"
     });
     st.write(&root, |db| {

@@ -70,12 +70,12 @@ fn until(mut check: impl FnMut() -> Result<bool>) -> Result<()> {
     }
 }
 fn spec(key: &str) -> Value {
-    json!({"key":key,"title":key,"delivery":key,"dependsOn":[],"paths":[],"handoff":""})
+    json!({"key":key,"title":key,"delivery":key,"dependsOn":[],"paths":[]})
 }
 
 fn decision(intent: &str, tasks: Value) -> Value {
     json!({"intent":intent,"fullTest":matches!(intent,"plan" | "execute"),"reviewTests":false,
-        "message":"已记录","title":"仓库讨论","tasks":tasks,
+        "message":"已记录","title":"仓库讨论","tasks":tasks,"boardPosts":[],
         "question":if intent=="clarify"{json!({"mode":"single","prompt":"选择目标","options":["甲","乙"],"recommendedIndex":null,"recommendation":null})}else{Value::Null}})
 }
 

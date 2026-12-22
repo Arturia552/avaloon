@@ -108,7 +108,7 @@ fn rerun_rebuilds_dependents_in_order_and_keeps_the_simplified_candidate() -> Re
             ("c", json!(["b"]), "running"), ("independent", json!([]), "artifact_ready"),
         ] {
             let spec = json!({"key":key,"title":key,"delivery":key,"dependsOn":deps,"paths":[],
-                "reusePaths":[],"reuseAttempt":null,"handoff":""});
+                "reusePaths":[],"reuseAttempt":null});
             db.execute("INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,current_attempt,artifact)
                     VALUES(?1,'s',?2,?1,?3,0,?4,?5,?6)",
                 params![key, source, spec, state, format!("old-{key}"), (state=="artifact_ready").then_some(&base)])?;
@@ -116,7 +116,7 @@ fn rerun_rebuilds_dependents_in_order_and_keeps_the_simplified_candidate() -> Re
         db.execute("INSERT INTO worktrees(id,requirement,dir,base,task) VALUES('old-c','s','old-dir',?,'c')", [&base])?;
         db.execute("INSERT INTO messages(requirement,role,content,target_task_id,delivery_status)
                 VALUES('s','user','更新接口','a','coordinatorReceived')", [])?;
-        let decision = serde_json::from_value(json!({"intent":"execute","title":"导出","message":"更新接口","tasks":[],"cancelTasks":[]}))?;
+        let decision = serde_json::from_value(json!({"intent":"execute","title":"导出","message":"更新接口","tasks":[],"cancelTasks":[],"boardPosts":[]}))?;
         let stopped = route_task_message(db, "s", db.last_insert_rowid(), "a", &decision)?;
         assert!(stopped.contains(&"old-c".to_owned()));
         assert!(stopped.contains(&"candidate".to_owned()));
@@ -228,7 +228,8 @@ fn targeted_supplement_and_intervention_wake_and_schedule_non_ready_tasks() -> R
                     "message": content,
                     "question": null,
                     "cancelTasks": [],
-                    "tasks": []
+                    "tasks": [],
+                    "boardPosts": []
                 })
             };
             return Ok(decision.to_string());
@@ -304,8 +305,7 @@ fn targeted_supplement_and_intervention_wake_and_schedule_non_ready_tasks() -> R
             "dependsOn": [],
             "paths": [],
             "reusePaths": [],
-            "reuseAttempt": null,
-            "handoff": ""
+            "reuseAttempt": null
         });
         st.write(&root, |db| {
             db.execute(
@@ -598,7 +598,8 @@ fn route_task_message_respects_manual_pause_and_wakes_waiting_sessions() -> Resu
             "title": "导出",
             "message": "按新要求处理",
             "tasks": [],
-            "cancelTasks": []
+            "cancelTasks": [],
+            "boardPosts": []
         });
         if case.from_main {
             decision_json["targetTaskId"] = json!(tid);
@@ -671,8 +672,7 @@ fn seed_running_session(
             "dependsOn": deps,
             "paths": [],
             "reusePaths": [],
-            "reuseAttempt": null,
-            "handoff": ""
+            "reuseAttempt": null
         });
         db.execute(
             "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
@@ -744,8 +744,7 @@ fn critical_path_priority_ranks_depth_then_dedup_descendants_then_ordinal_with_c
                 "dependsOn": deps,
                 "paths": [],
                 "reusePaths": [],
-                "reuseAttempt": null,
-                "handoff": ""
+                "reuseAttempt": null
             }).to_string()
         })
     };
@@ -1107,7 +1106,6 @@ fn seed_workspace_session(
             paths: paths.iter().map(|s| (*s).to_owned()).collect(),
             reuse_paths: Vec::new(),
             reuse_attempt: None,
-            handoff: String::new(),
             skills: Vec::new(),
             workspace: *workspace,
         };
@@ -1610,14 +1608,16 @@ fn direct_concurrency_runs_disjoint_paths_in_parallel_and_serializes_overlapping
 }
 
 #[test]
-fn mixed_three_mode_session_passes_upstream_summaries_and_synthesizes_only_worktree_commits()
+fn mixed_three_mode_session_injects_board_context_and_synthesizes_only_worktree_commits()
 -> Result<()> {
     let (_tmp, repo, root, base, mut st) = init_worker_test_repo()?;
     let root_path = PathBuf::from(&root);
     let prompts_seen = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    let state_slot = Arc::new(std::sync::OnceLock::<std::sync::Weak<State>>::new());
     {
         let root_path = root_path.clone();
         let prompts_seen = Arc::clone(&prompts_seen);
+        let state_slot = Arc::clone(&state_slot);
         Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
             let spec: Value =
                 serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
@@ -1626,19 +1626,57 @@ fn mixed_three_mode_session_passes_upstream_summaries_and_synthesizes_only_workt
                 .lock()
                 .unwrap()
                 .insert(key.clone(), invocation.prompt.to_owned());
+            let post_handoff = |task_key: &str, body: &str, mentions: Vec<String>| -> Result<()> {
+                let st_ref = state_slot
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .context("missing test state")?;
+                st_ref.write_silent(|db| {
+                    board::create_post(
+                        db,
+                        &board::BoardPostInput {
+                            requirement: "s_mix".into(),
+                            rev: None,
+                            author_kind: board::BoardAuthorKind::Worker,
+                            author_task_id: Some(format!("s_mix-{task_key}")),
+                            author_key: task_key.to_owned(),
+                            author_attempt: None,
+                            kind: board::BoardPostKind::Handoff,
+                            body: body.to_owned(),
+                            mentions,
+                            reply_to: None,
+                            supersedes: None,
+                            pinned: false,
+                        },
+                        &board::BoardCircuitLimits::default(),
+                    )?;
+                    Ok(())
+                })
+            };
             match key.as_str() {
                 "audit" => {
                     ensure!(invocation.dir == root_path.as_path());
+                    post_handoff(
+                        "audit",
+                        "调研结论：需要在 feature.txt 中增加校验",
+                        vec!["work".into()],
+                    )?;
                     Ok("调研结论：需要在 feature.txt 中增加校验".into())
                 }
                 "work" => {
                     ensure!(invocation.dir != root_path.as_path());
                     fs::write(invocation.dir.join("feature.txt"), "validated\n")?;
+                    post_handoff("work", "已实现 feature.txt", vec!["patch".into()])?;
                     Ok("已实现 feature.txt\n---COMMIT---\n新增特性校验文件".into())
                 }
                 "patch" => {
                     ensure!(invocation.dir == root_path.as_path());
                     fs::write(invocation.dir.join("local_note.txt"), "direct-only\n")?;
+                    post_handoff(
+                        "patch",
+                        "已在主工作区补充 local_note.txt",
+                        vec!["verify_ro".into()],
+                    )?;
                     Ok("已在主工作区补充 local_note.txt".into())
                 }
                 "verify_ro" => {
@@ -1649,6 +1687,7 @@ fn mixed_three_mode_session_passes_upstream_summaries_and_synthesizes_only_workt
             }
         }));
     }
+    let _ = state_slot.set(Arc::downgrade(&st));
     refresh_meta(&st, &root)?;
     st.write(&root, |db| {
         seed_workspace_session(
@@ -1667,19 +1706,46 @@ fn mixed_three_mode_session_passes_upstream_summaries_and_synthesizes_only_workt
                     &[],
                 ),
             ],
-        )
+        )?;
+        board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s_mix".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: String::new(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Contract,
+                body: "全局契约：feature.txt 写入 validated".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: true,
+            },
+            &board::BoardCircuitLimits::default(),
+        )?;
+        Ok(())
     })?;
 
     schedule(&st, &root, "s_mix")?;
     st.drain("s_mix");
 
     let prompts = prompts_seen.lock().unwrap();
-    assert!(prompts["work"].contains("[audit | readonly]"));
+    for key in ["audit", "work", "patch", "verify_ro"] {
+        assert!(prompts[key].contains("全局契约：feature.txt 写入 validated"), "{key}");
+        assert!(prompts[key].contains("board_read"), "{key}");
+        assert!(prompts[key].contains("board_post"), "{key}");
+        assert!(prompts[key].contains("board_sleep"), "{key}");
+        assert!(!prompts[key].contains("上游任务摘要"), "{key}");
+        assert!(!prompts[key].contains("upstreamSummaries"), "{key}");
+    }
+    assert!(prompts["work"].contains("handoff | by audit"));
     assert!(prompts["work"].contains("调研结论：需要在 feature.txt 中增加校验"));
-    assert!(prompts["patch"].contains("[work | worktree]"));
+    assert!(prompts["patch"].contains("handoff | by work"));
     assert!(prompts["patch"].contains("已实现 feature.txt"));
-    assert!(prompts["verify_ro"].contains("[work | worktree]"));
-    assert!(prompts["verify_ro"].contains("[patch | direct]"));
+    assert!(prompts["verify_ro"].contains("handoff | by work"));
+    assert!(prompts["verify_ro"].contains("handoff | by patch"));
     assert!(prompts["verify_ro"].contains("已在主工作区补充 local_note.txt"));
 
     st.read(|db| {
@@ -1779,7 +1845,6 @@ fn non_worktree_fresh_run_rejects_reuse_paths_and_unresolved_reuse_attempt() -> 
         paths: Vec::new(),
         reuse_paths: reuse_paths.into_iter().map(str::to_owned).collect(),
         reuse_attempt: reuse_attempt.map(str::to_owned),
-        handoff: String::new(),
         skills: Vec::new(),
         workspace,
     };

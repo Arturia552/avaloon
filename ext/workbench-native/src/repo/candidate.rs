@@ -165,7 +165,7 @@ pub(super) fn dispatch_verification_repair(
     s: &str,
     failure: &Value,
     reason: String,
-) -> Result<()> {
+) -> Result<board::BoardPost> {
     let scope = field(failure, "scope")?;
     ensure!(!scope.trim().is_empty(), "缺少验证 scope");
     ensure!(
@@ -179,6 +179,29 @@ pub(super) fn dispatch_verification_repair(
         [s],
     )?;
     let key = format!("repair-{}", id());
+    let mut repair_body = format!(
+        "候选验证失败返修（scope: {scope}）：{reason}\n交接要求：修复失败原因并保留原验证要求，工作台会重新执行原命令。"
+    );
+    if let Some(cmd) = failure["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        repair_body.push_str(&format!("\n验证命令：{cmd}"));
+    }
+    if let Some(case) = failure["firstFailedCase"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        repair_body.push_str(&format!("\n首个失败用例：{case}"));
+    }
+    let repair_body = crate::prompts::truncate_head_tail_counted(
+        &repair_body,
+        board::MAX_POST_BODY_CHARS,
+    )
+    .0
+    .into_owned();
     let spec = TaskSpec {
         key: key.clone(),
         title: "修复候选验证失败".into(),
@@ -190,7 +213,6 @@ pub(super) fn dispatch_verification_repair(
         paths: vec![],
         reuse_paths: vec![],
         reuse_attempt: None,
-        handoff: "修复失败原因并保留原验证要求，工作台会重新执行原命令。".into(),
         skills: vec![],
         workspace: TaskWorkspace::Worktree,
     };
@@ -203,6 +225,24 @@ pub(super) fn dispatch_verification_repair(
         db,
         "SELECT id FROM tasks WHERE requirement=? AND plan_key=? AND enabled=1",
         params![s, key],
+    )?;
+    let repair_post = board::create_post(
+        db,
+        &board::BoardPostInput {
+            requirement: s.to_owned(),
+            rev: Some(rev),
+            author_kind: board::BoardAuthorKind::System,
+            author_task_id: None,
+            author_key: String::new(),
+            author_attempt: None,
+            kind: board::BoardPostKind::Request,
+            body: repair_body,
+            mentions: vec![key],
+            reply_to: None,
+            supersedes: None,
+            pinned: false,
+        },
+        &board::BoardCircuitLimits::default(),
     )?;
     log(
         db,
@@ -232,7 +272,7 @@ pub(super) fn dispatch_verification_repair(
             &json!({"kind":"full_test_requested","rev":rev}),
         )?;
     }
-    Ok(())
+    Ok(repair_post)
 }
 
 pub(super) const MISSING_MERGE_TEST: &str =
@@ -1217,8 +1257,12 @@ pub(super) fn candidate(
                     dispatch_verification_repair(db, &s, &failure, reason)
                 });
                 match dispatched {
-                    Ok(()) => {
+                    Ok(repair_post) => {
                         drop(_guard);
+                        st.emit_board_event(board::BoardEvent::PostCreated {
+                            root: root.clone(),
+                            post: repair_post,
+                        });
                         let _ = schedule(&st, &root, &s);
                         return;
                     }

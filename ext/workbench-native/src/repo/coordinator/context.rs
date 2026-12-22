@@ -1,15 +1,38 @@
 use super::{
-    COORDINATOR_VERIFICATION_ITEM_MAX_CHARS, CoordinatorMode, CoordinatorPrompt,
-    HISTORY_MESSAGE_MAX_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS, PLAN_TASKS_TOTAL_CHARS,
-    VERIFICATION_LOG_MAX_CHARS, budget_discussion, budget_history, budget_plan, budget_question,
-    budget_task, budget_tasks, cap_field, is_non_user_message, truncate_head_tail_counted,
-    truncate_verification_log, truncate_verification_logs,
+    BOARD_POST_ITEM_MAX_CHARS, COORDINATOR_VERIFICATION_ITEM_MAX_CHARS, CoordinatorMode,
+    CoordinatorPrompt, HISTORY_MESSAGE_MAX_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
+    PLAN_TASKS_TOTAL_CHARS, VERIFICATION_LOG_MAX_CHARS, budget_discussion, budget_history,
+    budget_plan, budget_question, budget_task, budget_tasks, cap_field, is_non_user_message,
+    truncate_head_tail_counted, truncate_verification_log, truncate_verification_logs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 type Fields = BTreeMap<String, String>;
+
+const BOARD_CONTEXT_MAX_CHARS: usize = 8_000;
+const BOARD_ESCALATION_CONTEXT_MAX_CHARS: usize = 12_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BoardSnapshot {
+    latest_post_id: i64,
+    contracts: BTreeMap<i64, String>,
+    blockers: BTreeMap<i64, String>,
+    posts: BTreeMap<i64, String>,
+    sleeping: BTreeMap<String, String>,
+}
+
+impl BoardSnapshot {
+    fn is_empty(&self) -> bool {
+        self.latest_post_id == 0
+            && self.contracts.is_empty()
+            && self.blockers.is_empty()
+            && self.posts.is_empty()
+            && self.sleeping.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -19,6 +42,7 @@ pub(crate) struct ContextSnapshot {
     target: Option<String>,
     messages: BTreeMap<i64, usize>,
     verification: BTreeMap<i64, String>,
+    board: BoardSnapshot,
     discussion: String,
     handoff: String,
 }
@@ -58,6 +82,7 @@ struct Budget {
     plan: usize,
     discussion: usize,
     verification: usize,
+    board: usize,
     handoff: usize,
 }
 
@@ -65,11 +90,14 @@ impl Budget {
     fn new(input: &CoordinatorPrompt<'_>, available: usize) -> Self {
         let targeted = input.context["targetTask"].is_object();
         let review = input.mode == CoordinatorMode::ReviewFindings;
+        let escalation = input.mode == CoordinatorMode::BoardEscalation;
         let planning = input.mode == CoordinatorMode::PlanFromDiscussion || input.grill_active;
         let share = |percent: usize| available * percent / 100;
         Self {
             history: if review {
                 0
+            } else if escalation {
+                share(10)
             } else {
                 share(if targeted { 12 } else { 20 })
             },
@@ -77,13 +105,22 @@ impl Budget {
                 18
             } else if targeted {
                 24
+            } else if escalation {
+                26
             } else {
-                34
+                32
             }),
             target: share(6).clamp(256, 3_000),
             plan: share(if planning { 18 } else { 10 }).clamp(256, PLAN_TASKS_TOTAL_CHARS),
             discussion: share(if planning { 32 } else { 12 }).max(700),
             verification: share(if review { 22 } else { 8 }),
+            board: if escalation {
+                share(32).clamp(1_000, BOARD_ESCALATION_CONTEXT_MAX_CHARS)
+            } else if review {
+                share(10).clamp(512, 4_000)
+            } else {
+                share(16).clamp(512, BOARD_CONTEXT_MAX_CHARS)
+            },
             handoff: share(6).min(super::HANDOFF_MAX_CHARS),
         }
     }
@@ -287,6 +324,166 @@ fn project_session(model: &mut Value, next: &mut ContextSnapshot, budget: &Budge
     }
 }
 
+fn project_board_bucket(
+    board: &mut Value,
+    field: &str,
+    sent: &mut BTreeMap<i64, String>,
+    budget: usize,
+    per_post: usize,
+    removed: &mut Vec<i64>,
+) -> usize {
+    let mut present = HashSet::new();
+    let mut used = 0usize;
+    if let Some(Value::Array(items)) = board.get_mut(field) {
+        for item in items.iter_mut() {
+            if let Some(id) = item["id"].as_i64() {
+                present.insert(id);
+            }
+            cap_field(item, "body", per_post);
+        }
+        items.retain(|item| {
+            item["id"]
+                .as_i64()
+                .and_then(|id| sent.get(&id))
+                .is_none_or(|old| *old != digest(item))
+        });
+        retain_latest(items, budget);
+        for item in items.iter() {
+            used = used.saturating_add(chars(item) + 1);
+            if let Some(id) = item["id"].as_i64() {
+                sent.insert(id, digest(item));
+            }
+        }
+    }
+    for (id, _) in sent.extract_if(.., |id, _| !present.contains(id)) {
+        removed.push(id);
+    }
+    used
+}
+
+fn project_board(
+    model: &mut Value,
+    next: &mut ContextSnapshot,
+    budget: &Budget,
+    incremental: bool,
+) {
+    let has_board = model.get("board").is_some_and(Value::is_object);
+    if !has_board {
+        if !next.board.is_empty() {
+            if incremental {
+                model["board"] = Value::Null;
+            }
+            next.board = BoardSnapshot::default();
+        } else if incremental && let Some(fields) = model.as_object_mut() {
+            fields.remove("board");
+        }
+        return;
+    }
+
+    let board = model.get_mut("board").expect("board object checked");
+    let latest_post_id = board["latestPostId"].as_i64().unwrap_or(0);
+    let latest_changed = !incremental || latest_post_id != next.board.latest_post_id;
+    next.board.latest_post_id = latest_post_id;
+
+    let total = budget.board;
+    let sleeping_base = total * 10 / 100;
+    let mut present_sleeping = HashSet::new();
+    let mut sleeping_used = 0usize;
+    if let Some(Value::Array(sleeping)) = board.get_mut("sleepingTasks") {
+        for item in sleeping.iter_mut() {
+            if let Some(tid) = item["taskId"].as_str() {
+                present_sleeping.insert(tid.to_owned());
+            }
+            cap_field(item, "sleepReason", 300);
+        }
+        sleeping.retain(|item| {
+            item["taskId"]
+                .as_str()
+                .and_then(|tid| next.board.sleeping.get(tid))
+                .is_none_or(|old| *old != digest(item))
+        });
+        retain_latest(sleeping, sleeping_base);
+        for item in sleeping.iter() {
+            sleeping_used = sleeping_used.saturating_add(chars(item) + 1);
+            if let Some(tid) = item["taskId"].as_str() {
+                next.board.sleeping.insert(tid.to_owned(), digest(item));
+            }
+        }
+    }
+    let woken: Vec<Value> = next
+        .board
+        .sleeping
+        .extract_if(.., |tid, _| !present_sleeping.contains(tid))
+        .map(|(tid, _)| Value::String(tid))
+        .collect();
+    if !woken.is_empty() {
+        board["wokenTaskIds"] = Value::Array(woken);
+    }
+
+    let mut superseded = Vec::new();
+    // Derive per-post body cap from the stable total board budget so unchanged posts
+    // keep identical digests across incremental turns when sibling buckets are elided.
+    let per_post = BOARD_POST_ITEM_MAX_CHARS.min((total / 3).max(256));
+    let blockers_budget =
+        (total * 25 / 100).saturating_add(sleeping_base.saturating_sub(sleeping_used));
+    let blockers_used = project_board_bucket(
+        board,
+        "blockers",
+        &mut next.board.blockers,
+        blockers_budget,
+        per_post,
+        &mut superseded,
+    );
+    let contracts_budget =
+        (total * 35 / 100).saturating_add(blockers_budget.saturating_sub(blockers_used));
+    let contracts_used = project_board_bucket(
+        board,
+        "activeContracts",
+        &mut next.board.contracts,
+        contracts_budget,
+        per_post,
+        &mut superseded,
+    );
+    let posts_budget = total
+        .saturating_sub(sleeping_used)
+        .saturating_sub(blockers_used)
+        .saturating_sub(contracts_used);
+    project_board_bucket(
+        board,
+        "posts",
+        &mut next.board.posts,
+        posts_budget,
+        per_post,
+        &mut superseded,
+    );
+
+    if !superseded.is_empty() {
+        superseded.sort_unstable();
+        superseded.dedup();
+        board["supersededPostIds"] = json!(superseded);
+    }
+
+    if let Some(fields) = board.as_object_mut() {
+        if incremental && !latest_changed {
+            fields.remove("latestPostId");
+        }
+        fields.retain(|key, value| match key.as_str() {
+            "activeContracts" | "blockers" | "posts" | "sleepingTasks" | "supersededPostIds"
+            | "wokenTaskIds" => !value.as_array().is_some_and(Vec::is_empty),
+            _ => true,
+        });
+    }
+
+    if incremental
+        && model["board"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        && let Some(fields) = model.as_object_mut()
+    {
+        fields.remove("board");
+    }
+}
+
 pub(crate) fn coordinator_model_context(
     input: &CoordinatorPrompt<'_>,
     confirmed: Option<ContextSnapshot>,
@@ -335,6 +532,10 @@ pub(crate) fn coordinator_model_context(
         &budget,
         incremental,
     );
+    project_board(&mut payload, &mut snapshot, &budget, incremental);
+    if let Some(post) = payload.pointer_mut("/escalation/post") {
+        cap_field(post, "body", BOARD_POST_ITEM_MAX_CHARS);
+    }
 
     let summary = input
         .handoff_section
@@ -697,5 +898,109 @@ mod tests {
             delta.payload["tasks"],
             json!([{"id": "t2", "definition": {"key": "b", "delivery": "原地改代码", "workspace": "worktree"}}])
         );
+    }
+
+    #[test]
+    fn incremental_board_context_tracks_contracts_blockers_posts_supersedes_and_sleep_budget() {
+        let long_body = labeled("BOARD_HEAD:", 'k', ":BOARD_TAIL", 3_000);
+        let mut context = json!({
+            "session": {"id": "s", "rev": 1},
+            "previousDiscussion": null,
+            "messages": [{"id": 1, "role": "user", "content": "开始"}],
+            "verification": [],
+            "tasks": [],
+            "targetTask": null,
+            "board": {
+                "latestPostId": 3,
+                "activeContracts": [
+                    {"id": 1, "rev": 1, "authorKind": "coordinator", "authorKey": "coordinator", "kind": "contract", "body": long_body, "pinned": true}
+                ],
+                "blockers": [
+                    {"id": 2, "rev": 1, "authorKind": "worker", "authorKey": "w1", "kind": "blocker", "body": "等待接口字段确认", "mentions": ["coordinator"]}
+                ],
+                "posts": [
+                    {"id": 3, "rev": 1, "authorKind": "worker", "authorKey": "w1", "kind": "handoff", "body": "已输出初步协议"}
+                ],
+                "sleepingTasks": [
+                    {"taskId": "t1", "taskKey": "w1", "sleepAfterPostId": 3, "sleepReason": "等待协调员裁决", "sleepWaitFor": ["coordinator"], "wakeCount": 0, "reworkWakeCount": 0, "pingPongCount": 0}
+                ]
+            }
+        });
+
+        let full = coordinator_model_context(&input(&context), None, ContextWindow::default());
+        assert_eq!(full.payload["board"]["latestPostId"], 3);
+        let contract_body = full.payload["board"]["activeContracts"][0]["body"]
+            .as_str()
+            .unwrap();
+        assert!(contract_body.starts_with("BOARD_HEAD:"));
+        assert!(contract_body.contains("\n...[已截断]...\n"));
+        assert!(contract_body.ends_with(":BOARD_TAIL"));
+        assert_eq!(full.payload["board"]["blockers"][0]["id"], 2);
+        assert_eq!(full.payload["board"]["posts"][0]["id"], 3);
+        assert_eq!(full.payload["board"]["sleepingTasks"][0]["taskId"], "t1");
+
+        // Next turn with unchanged board omits "board" entirely from incremental payload.
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 2, "role": "user", "content": "继续"}));
+        let unchanged = coordinator_model_context(
+            &input(&context),
+            Some(full.snapshot),
+            ContextWindow::default(),
+        );
+        assert!(unchanged.payload.get("board").is_none());
+
+        // Superseding contract #1 with #4, waking t1, and adding a new post #5 emits only deltas.
+        context["board"] = json!({
+            "latestPostId": 5,
+            "activeContracts": [
+                {"id": 4, "rev": 1, "authorKind": "coordinator", "authorKey": "coordinator", "kind": "contract", "body": "v2 契约", "supersedes": 1, "pinned": true}
+            ],
+            "blockers": [
+                {"id": 2, "rev": 1, "authorKind": "worker", "authorKey": "w1", "kind": "blocker", "body": "等待接口字段确认", "mentions": ["coordinator"]}
+            ],
+            "posts": [
+                {"id": 3, "rev": 1, "authorKind": "worker", "authorKey": "w1", "kind": "handoff", "body": "已输出初步协议"},
+                {"id": 5, "rev": 1, "authorKind": "worker", "authorKey": "w2", "kind": "status", "body": "已按 v2 契约实现"}
+            ],
+            "sleepingTasks": []
+        });
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 3, "role": "user", "content": "检查进展"}));
+        let delta = coordinator_model_context(
+            &input(&context),
+            Some(unchanged.snapshot),
+            ContextWindow::default(),
+        );
+        assert_eq!(
+            delta.payload["board"],
+            json!({
+                "latestPostId": 5,
+                "activeContracts": [
+                    {"id": 4, "rev": 1, "authorKind": "coordinator", "authorKey": "coordinator", "kind": "contract", "body": "v2 契约", "supersedes": 1, "pinned": true}
+                ],
+                "posts": [
+                    {"id": 5, "rev": 1, "authorKind": "worker", "authorKey": "w2", "kind": "status", "body": "已按 v2 契约实现"}
+                ],
+                "supersededPostIds": [1],
+                "wokenTaskIds": ["t1"]
+            })
+        );
+
+        // Removing board clears snapshot explicitly.
+        context.as_object_mut().unwrap().remove("board");
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 4, "role": "user", "content": "收尾"}));
+        let cleared = coordinator_model_context(
+            &input(&context),
+            Some(delta.snapshot),
+            ContextWindow::default(),
+        );
+        assert_eq!(cleared.payload["board"], Value::Null);
     }
 }

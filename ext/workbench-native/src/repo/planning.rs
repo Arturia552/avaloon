@@ -166,7 +166,68 @@ pub(super) fn pending_plan(db: &Connection, session: &Value) -> Result<(Decision
     Ok((decision, source))
 }
 
-pub(super) fn install(db: &Connection, s: &str, d: &Decision, source: i64) -> Result<Vec<String>> {
+pub(super) fn validate_decision_board_posts_in_db(
+    db: &Connection,
+    s: &str,
+    posts: &[DecisionBoardPost],
+) -> Result<()> {
+    for post in posts {
+        post.validate()?;
+        if let Some(reply_to) = post.reply_to {
+            ensure!(
+                db.prepare_cached("SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2")?
+                    .exists(params![reply_to, s])?,
+                "回复的目标帖子不存在或不属于当前会话"
+            );
+        }
+        if let Some(supersedes) = post.supersedes {
+            ensure!(
+                db.prepare_cached("SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2")?
+                    .exists(params![supersedes, s])?,
+                "替代的目标帖子不存在或不属于当前会话"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn publish_decision_board_posts(
+    db: &Connection,
+    s: &str,
+    rev: Option<i64>,
+    posts: &[DecisionBoardPost],
+) -> Result<Vec<board::BoardPost>> {
+    if posts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limits = board::BoardCircuitLimits::default();
+    let mut created = Vec::with_capacity(posts.len());
+    for post in posts {
+        let input = board::BoardPostInput {
+            requirement: s.to_owned(),
+            rev,
+            author_kind: board::BoardAuthorKind::Coordinator,
+            author_task_id: None,
+            author_key: String::new(),
+            author_attempt: None,
+            kind: post.kind.into(),
+            body: post.body.clone(),
+            mentions: post.mentions.clone(),
+            reply_to: post.reply_to,
+            supersedes: post.supersedes,
+            pinned: post.pinned,
+        };
+        created.push(board::create_post(db, &input, &limits)?);
+    }
+    Ok(created)
+}
+
+pub(super) fn install_with_posts(
+    db: &Connection,
+    s: &str,
+    d: &Decision,
+    source: i64,
+) -> Result<(Vec<String>, Vec<board::BoardPost>)> {
     const NEED_COMMIT: &str = "请先在目标分支创建提交，再开始执行";
     let session = session(db, s)?;
     ensure!(!session_read_only(&session), "原生对话会话不支持创建任务");
@@ -199,6 +260,7 @@ pub(super) fn install(db: &Connection, s: &str, d: &Decision, source: i64) -> Re
         }
     }
     validate_schedule(db, s, d)?;
+    validate_decision_board_posts_in_db(db, s, &d.board_posts)?;
     let active = rows(
         db,
         "SELECT id,current_attempt FROM tasks WHERE requirement=? AND enabled=1",
@@ -224,8 +286,13 @@ pub(super) fn install(db: &Connection, s: &str, d: &Decision, source: i64) -> Re
         stop.push("candidate".to_owned());
         append_task_revision(db, s, &d.tasks, &d.cancel_tasks, source)?
     };
+    let created_posts = publish_decision_board_posts(db, s, Some(rev), &d.board_posts)?;
     record_verification_requests(db, s, d, rev)?;
-    Ok(stop)
+    Ok((stop, created_posts))
+}
+
+pub(super) fn install(db: &Connection, s: &str, d: &Decision, source: i64) -> Result<Vec<String>> {
+    Ok(install_with_posts(db, s, d, source)?.0)
 }
 
 pub(super) fn record_verification_requests(
@@ -305,7 +372,6 @@ mod tests {
             paths: vec![],
             reuse_paths,
             reuse_attempt: None,
-            handoff: String::new(),
             skills: vec![],
             workspace,
         }
@@ -323,6 +389,7 @@ mod tests {
             discussion: None,
             cancel_tasks: vec![],
             tasks,
+            board_posts: vec![],
         }
     }
 
@@ -404,6 +471,89 @@ mod tests {
             let head = git(&repo, &["rev-parse", "HEAD"])?;
             install(db, "unborn", &mixed_worktree, 1)?;
             assert_eq!(field(&session(db, "unborn")?, "base")?, head);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn install_with_posts_publishes_seed_board_posts_and_validates_references() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let st = State::open(&tmp.path().join("state"))?;
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects VALUES('/repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base) VALUES('s','/repo','','main','')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(id,requirement,role,content) VALUES(1,'s','user','拆分实现')",
+                [],
+            )?;
+
+            let mut first = execute_decision(vec![task("api", TaskWorkspace::Readonly, vec![])]);
+            first.board_posts = vec![
+                DecisionBoardPost {
+                    kind: DecisionBoardPostKind::Contract,
+                    body: "接口契约 v1".into(),
+                    mentions: vec!["@api".into()],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: true,
+                },
+                DecisionBoardPost {
+                    kind: DecisionBoardPostKind::Decision,
+                    body: "使用 UTC 毫秒时间戳".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+            ];
+            let (_, created) = install_with_posts(db, "s", &first, 1)?;
+            assert_eq!(created.len(), 2);
+            assert_eq!(created[0].rev, 1);
+            assert_eq!(created[0].kind, board::BoardPostKind::Contract);
+            assert_eq!(created[0].mentions, vec!["api"]);
+            assert!(created[0].pinned);
+            assert_eq!(created[1].kind, board::BoardPostKind::Decision);
+
+            // Second revision can supersede an existing contract post.
+            let mut second = execute_decision(vec![task("ui", TaskWorkspace::Readonly, vec![])]);
+            second.board_posts = vec![DecisionBoardPost {
+                kind: DecisionBoardPostKind::Contract,
+                body: "接口契约 v2".into(),
+                mentions: vec!["api".into(), "ui".into()],
+                reply_to: None,
+                supersedes: Some(created[0].id),
+                pinned: true,
+            }];
+            let (_, updated) = install_with_posts(db, "s", &second, 1)?;
+            assert_eq!(updated.len(), 1);
+            assert_eq!(updated[0].rev, 2);
+            assert_eq!(updated[0].supersedes, Some(created[0].id));
+            let active = board::active_contracts(db, "s")?;
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].id, updated[0].id);
+
+            // Invalid supersedes ID is rejected before inserting tasks.
+            let mut bad = execute_decision(vec![task("broken", TaskWorkspace::Readonly, vec![])]);
+            bad.board_posts = vec![DecisionBoardPost {
+                kind: DecisionBoardPostKind::Notice,
+                body: "引用不存在帖子".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: Some(999_999),
+                pinned: false,
+            }];
+            assert!(install_with_posts(db, "s", &bad, 1).is_err());
+            assert!(
+                rows(
+                    db,
+                    "SELECT id FROM tasks WHERE requirement='s' AND plan_key='broken'",
+                    []
+                )?
+                .is_empty()
+            );
             Ok(())
         })
     }

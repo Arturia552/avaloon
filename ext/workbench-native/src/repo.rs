@@ -47,6 +47,10 @@ use candidate::*;
 pub(crate) use candidate::{
     cleanup_delivery, stop_candidate, trigger_verify, validate_merge_request,
 };
+#[allow(unused_imports)]
+pub(crate) use coordinator::{
+    BOARD_ESCALATION_COOLDOWN_MS, BOARD_ESCALATION_MAX_PER_REV, enqueue_board_escalation,
+};
 use discussion::*;
 use planning::*;
 #[cfg(test)]
@@ -151,14 +155,75 @@ pub(crate) struct TaskSpec {
     pub(crate) reuse_paths: Vec<String>,
     /// 返修复用原任务时的原 current_attempt 标识；无需复用时填 null。
     pub(crate) reuse_attempt: Option<String>,
-    /// 与上下游任务约定的共享接口、约束与交接说明。
-    pub(crate) handoff: String,
     /// 本会话用户通过 $技能名 显式指定且适用于本任务的技能名称列表。
     #[serde(default)]
     pub(crate) skills: Vec<String>,
     /// 任务工作区执行模式，省略时默认 worktree。
     #[serde(default)]
     pub(crate) workspace: TaskWorkspace,
+}
+
+/// 协调员通过 Decision 在会话公告板发布的帖子类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DecisionBoardPostKind {
+    Contract,
+    Decision,
+    Answer,
+    Request,
+    Notice,
+}
+
+impl From<DecisionBoardPostKind> for board::BoardPostKind {
+    fn from(kind: DecisionBoardPostKind) -> Self {
+        match kind {
+            DecisionBoardPostKind::Contract => Self::Contract,
+            DecisionBoardPostKind::Decision => Self::Decision,
+            DecisionBoardPostKind::Answer => Self::Answer,
+            DecisionBoardPostKind::Request => Self::Request,
+            DecisionBoardPostKind::Notice => Self::Notice,
+        }
+    }
+}
+
+/// 协调员在 Decision 中发布的会话级公告板帖子（契约、裁决、答复、要求或更新通知）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct DecisionBoardPost {
+    /// 帖子类别：contract、decision、answer、request 或 notice。
+    pub(crate) kind: DecisionBoardPostKind,
+    /// 帖子正文。
+    pub(crate) body: String,
+    /// 需要 @提及 的任务 key 列表，无定向提及时填空数组。
+    pub(crate) mentions: Vec<String>,
+    /// 回复的目标帖子 ID，无回复时填 null。
+    pub(crate) reply_to: Option<i64>,
+    /// 替代（更新）的既有帖子 ID，新建帖填 null。
+    pub(crate) supersedes: Option<i64>,
+    /// 是否置顶。
+    pub(crate) pinned: bool,
+}
+
+const MAX_DECISION_BOARD_POSTS: usize = 16;
+
+impl DecisionBoardPost {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let body = self.body.trim();
+        ensure!(!body.is_empty(), "公告板帖子内容不能为空");
+        ensure!(
+            body.chars().count() <= board::MAX_POST_BODY_CHARS,
+            "公告板帖子内容超过字数上限 ({})",
+            board::MAX_POST_BODY_CHARS
+        );
+        board::normalize_mentions(&self.mentions, Some(board::COORDINATOR_KEY))?;
+        if let Some(reply_to) = self.reply_to {
+            ensure!(reply_to > 0, "无效的 replyTo 帖子编号");
+        }
+        if let Some(supersedes) = self.supersedes {
+            ensure!(supersedes > 0, "无效的 supersedes 帖子编号");
+        }
+        Ok(())
+    }
 }
 
 impl TaskSpec {
@@ -278,6 +343,9 @@ struct Decision {
     cancel_tasks: Vec<String>,
     /// 本轮新增或替换派发的子任务定义列表。
     tasks: Vec<TaskSpec>,
+    /// 本轮同步发布到会话公告板的契约、裁决、答复或更新帖列表；无需发帖时填空数组。
+    #[serde(rename = "boardPosts")]
+    board_posts: Vec<DecisionBoardPost>,
 }
 
 impl Decision {
@@ -286,6 +354,13 @@ impl Decision {
     }
 
     fn validate_payload(&self) -> Result<()> {
+        ensure!(
+            self.board_posts.len() <= MAX_DECISION_BOARD_POSTS,
+            "单轮发布的公告板帖子数量超过上限 ({MAX_DECISION_BOARD_POSTS})"
+        );
+        for post in &self.board_posts {
+            post.validate()?;
+        }
         if matches!(self.intent, Intent::Intervene | Intent::Supplement) {
             ensure!(!self.message.trim().is_empty(), "缺少任务指令");
             ensure!(!self.changes_tasks(), "任务指令不能增撤任务");
@@ -296,6 +371,7 @@ impl Decision {
             let question = self.question.as_ref().context("缺少选择题")?;
             if self.intent == Intent::ClarifyTarget {
                 ensure!(!self.changes_tasks(), "目标不明确时不能增撤任务");
+                ensure!(self.board_posts.is_empty(), "目标不明确时不能发布公告板帖子");
                 ensure!(question.mode == ChoiceMode::Single, "请选择唯一目标任务");
             }
             question.validate()?;
@@ -303,6 +379,9 @@ impl Decision {
             ensure!(self.question.is_none(), "只有澄清时可以提交选择题");
             if matches!(self.intent, Intent::Reply | Intent::Merge) {
                 ensure!(!self.changes_tasks(), "回复或合并不能派发或撤回任务");
+            }
+            if self.intent == Intent::Merge {
+                ensure!(self.board_posts.is_empty(), "合并候选时不能发布公告板帖子");
             }
         }
         for task in &self.tasks {
@@ -334,6 +413,20 @@ impl Decision {
                         "协调员未安排返修任务: {}",
                         self.message
                     );
+                }
+            }
+            AnalysisKind::BoardEscalation { .. } => {
+                ensure!(self.discussion.is_none(), "公告板升级处理不能包含讨论摘要");
+                ensure!(
+                    self.intent != Intent::Merge,
+                    "公告板升级处理严禁自动合并候选"
+                );
+                ensure!(
+                    self.intent != Intent::ClarifyTarget,
+                    "公告板升级处理不支持目标消歧，请直接指定任务或转问用户"
+                );
+                if self.intent == Intent::Execute && !changes && !self.board_posts.is_empty() {
+                    self.intent = Intent::Reply;
                 }
             }
             AnalysisKind::Normal if grill_active => {
@@ -569,18 +662,23 @@ const CURRENT_REVIEW: &str = "SELECT cr.status,cr.findings,cr.submission FROM ca
     JOIN sessions s ON s.id=cr.requirement AND s.rev=cr.rev AND s.base=cr.base AND s.candidate=cr.candidate
     WHERE s.id=? AND cr.version=?";
 
-#[derive(Clone, Debug)]
-enum AnalysisKind {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AnalysisKind {
     Normal,
     ReviewFindings(String),
     PlanFromDiscussion,
+    BoardEscalation {
+        trigger: String,
+        post_id: Option<i64>,
+        event_id: i64,
+    },
 }
 
 impl AnalysisKind {
     fn review_version(&self) -> Option<&str> {
         match self {
             Self::ReviewFindings(version) => Some(version.as_str()),
-            Self::Normal | Self::PlanFromDiscussion => None,
+            Self::Normal | Self::PlanFromDiscussion | Self::BoardEscalation { .. } => None,
         }
     }
 
@@ -589,6 +687,18 @@ impl AnalysisKind {
             Self::Normal => crate::prompts::CoordinatorMode::Normal,
             Self::ReviewFindings(_) => crate::prompts::CoordinatorMode::ReviewFindings,
             Self::PlanFromDiscussion => crate::prompts::CoordinatorMode::PlanFromDiscussion,
+            Self::BoardEscalation { .. } => crate::prompts::CoordinatorMode::BoardEscalation,
+        }
+    }
+
+    fn is_board_escalation(&self) -> bool {
+        matches!(self, Self::BoardEscalation { .. })
+    }
+
+    fn escalation_event_id(&self) -> Option<i64> {
+        match self {
+            Self::BoardEscalation { event_id, .. } => Some(*event_id),
+            Self::Normal | Self::ReviewFindings(_) | Self::PlanFromDiscussion => None,
         }
     }
 }
@@ -625,6 +735,24 @@ fn analysis_session(
             "候选已进入交付或清理流程，审查问题派工已停止"
         );
     }
+    if kind.is_board_escalation() {
+        ensure!(r["plan"].is_null(), "当前已有待确认计划，公告板升级分析已停止");
+        ensure!(
+            !matches!(
+                r["state"].as_str(),
+                Some(
+                    "delivering"
+                        | "merged"
+                        | "applied"
+                        | "delivery_interrupted"
+                        | "deleting"
+                        | "handing_off"
+                        | "handed_off"
+                )
+            ),
+            "当前会话已进入交付或清理流程，公告板升级分析已停止"
+        );
+    }
     Ok(r)
 }
 
@@ -641,7 +769,6 @@ mod task_spec_tests {
             paths: Vec::new(),
             reuse_paths: reuse_paths.into_iter().map(str::to_owned).collect(),
             reuse_attempt: reuse_attempt.map(str::to_owned),
-            handoff: String::new(),
             skills: Vec::new(),
             workspace,
         }

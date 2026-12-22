@@ -823,7 +823,6 @@ mod tests {
             "paths": ["app.txt"],
             "reusePaths": [],
             "reuseAttempt": null,
-            "handoff": "",
             "workspace": "direct"
         });
         st.write_silent(|db| {

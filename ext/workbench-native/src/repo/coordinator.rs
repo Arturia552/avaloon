@@ -6,10 +6,12 @@ pub(crate) mod usage;
 
 use super::{
     AnalysisKind, CandidateAction, Decision, DiscussionStatus, Intent, ReviewRepair,
-    ScheduleDependencyConflicts, analysis_session, awaiting_merge_command, build_coordinator_context,
-    candidate, coordinator_skill_references, delivery, insert_analysis_reply, install,
-    log_agent_event, next_pending_analysis, pending_plan, prepare_attachments, repair_dependencies,
-    reply_excerpt, route_task_message, schedule, session_read_only, validate_merge_request,
+    ScheduleDependencyConflicts, analysis_session, awaiting_merge_command, board,
+    build_coordinator_context, candidate, coordinator_skill_references, delivery,
+    insert_analysis_reply, install_with_posts, log, log_agent_event, next_pending_analysis,
+    pending_plan, prepare_attachments, publish_decision_board_posts, repair_dependencies,
+    reply_excerpt, route_escalation_task_message, route_task_message, schedule, session_read_only,
+    task_analysis_paused, validate_decision_board_posts_in_db, validate_merge_request,
     validate_schedule,
 };
 use crate::{
@@ -21,7 +23,7 @@ use crate::{
         context::{ContextSnapshot, ContextWindow},
         coordinator_model_context, truncate_chars_counted, truncate_history_messages,
     },
-    state::{one, rows},
+    state::{id, now, one, rows},
 };
 use anyhow::{Context, Result, ensure};
 use protocol::DecisionProtocol;
@@ -42,6 +44,225 @@ const NATIVE_COMPACT_MESSAGE_MAX_CHARS: usize = HISTORY_MESSAGE_MAX_CHARS / 2;
 const NATIVE_COMPACT_HISTORY_TOTAL_CHARS: usize = HISTORY_MESSAGES_TOTAL_CHARS / 4;
 const NATIVE_COMPACT_LATEST_LEAD_MAX_CHARS: usize = NATIVE_COMPACT_HISTORY_TOTAL_CHARS * 3 / 4;
 const NATIVE_TITLE_MAX_CHARS: usize = 80;
+
+/// Minimum cooldown interval between board escalations within the same session revision.
+pub(crate) const BOARD_ESCALATION_COOLDOWN_MS: i64 = 15_000;
+/// Maximum number of board escalations accepted within a single session revision.
+pub(crate) const BOARD_ESCALATION_MAX_PER_REV: usize = 3;
+const BOARD_ESCALATION_TRIGGER_MAX_CHARS: usize = 256;
+
+enum EscalationEnqueue {
+    Queued,
+    Start {
+        token: String,
+        source: i64,
+        event_id: i64,
+    },
+}
+
+fn enqueue_board_escalation_with(
+    st: &Arc<State>,
+    root: &str,
+    session_id: &str,
+    trigger: &str,
+    post_id: Option<i64>,
+    cooldown_ms: i64,
+    max_per_rev: usize,
+) -> Result<bool> {
+    let trigger = trigger.trim();
+    ensure!(
+        !trigger.is_empty() && trigger.chars().count() <= BOARD_ESCALATION_TRIGGER_MAX_CHARS,
+        "无效的公告板升级触发原因"
+    );
+    if let Some(pid) = post_id {
+        ensure!(pid > 0, "无效的公告板帖子 ID");
+    }
+    let runtime = crate::process::runtime()?;
+    let gate = st.gate("session", session_id);
+    let _guard = gate.lock().expect("session lock poisoned");
+    let action = st.write(root, |db| {
+        let r = super::session(db, session_id)?;
+        ensure!(r["root"] == root, "会话不属于此仓库");
+        if let Some(pid) = post_id {
+            ensure!(
+                db.prepare_cached(
+                    "SELECT 1 FROM board_posts WHERE id = ?1 AND requirement = ?2"
+                )?
+                .exists(params![pid, session_id])?,
+                "升级触发的公告板帖子不存在或不属于当前会话"
+            );
+        }
+        if session_read_only(&r)
+            || r["plan"].is_string()
+            || task_analysis_paused(&r)
+            || matches!(
+                r["state"].as_str(),
+                Some(
+                    "delivering"
+                        | "delivery_interrupted"
+                        | "merged"
+                        | "applied"
+                        | "deleting"
+                        | "handing_off"
+                        | "handed_off"
+                )
+            )
+        {
+            return Ok(None);
+        }
+        let rev = r["rev"].as_i64().context("缺少会话版本")?;
+        if let Some(pid) = post_id {
+            let duplicate: bool = db.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM timeline
+                     WHERE requirement = ?1 AND task IS NULL
+                       AND json_extract(event, '$.kind') = 'board_escalation'
+                       AND json_extract(event, '$.rev') = ?2
+                       AND json_extract(event, '$.postId') = ?3
+                       AND json_extract(event, '$.status') IN ('queued', 'running', 'completed')
+                 )",
+                params![session_id, rev, pid],
+                |row| row.get(0),
+            )?;
+            if duplicate {
+                return Ok(None);
+            }
+        }
+        let (count, last_at): (i64, Option<i64>) = db.query_row(
+            "SELECT count(*), max(at) FROM timeline
+             WHERE requirement = ?1 AND task IS NULL
+               AND json_extract(event, '$.kind') = 'board_escalation'
+               AND json_extract(event, '$.rev') = ?2
+               AND json_extract(event, '$.status') IN ('queued', 'running', 'completed', 'failed')",
+            params![session_id, rev],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if count >= max_per_rev as i64 {
+            return Ok(None);
+        }
+        let current_at = now();
+        if let Some(prev_at) = last_at
+            && cooldown_ms > 0
+            && current_at.saturating_sub(prev_at) < cooldown_ms
+        {
+            return Ok(None);
+        }
+        if r["analyzing"] == 1 {
+            let already_queued: bool = db.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM timeline
+                     WHERE requirement = ?1 AND task IS NULL
+                       AND json_extract(event, '$.kind') = 'board_escalation'
+                       AND json_extract(event, '$.rev') = ?2
+                       AND json_extract(event, '$.status') = 'queued'
+                 )",
+                params![session_id, rev],
+                |row| row.get(0),
+            )?;
+            if already_queued {
+                return Ok(None);
+            }
+            log(
+                db,
+                session_id,
+                None,
+                None,
+                &json!({
+                    "kind": "board_escalation",
+                    "rev": rev,
+                    "trigger": trigger,
+                    "postId": post_id,
+                    "status": "queued",
+                }),
+            )?;
+            return Ok(Some(EscalationEnqueue::Queued));
+        }
+        let token = id();
+        let source: i64 = db.query_row(
+            "SELECT coalesce(max(id), 0) FROM messages WHERE requirement = ?",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        let updated = db.execute(
+            "UPDATE sessions SET analyzing=1,analysis=?1,analysis_started_at=?2,error=NULL
+             WHERE id=?3 AND analyzing=0",
+            params![token, current_at, session_id],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        log(
+            db,
+            session_id,
+            None,
+            Some(&token),
+            &json!({
+                "kind": "board_escalation",
+                "rev": rev,
+                "trigger": trigger,
+                "postId": post_id,
+                "status": "running",
+                "token": token,
+            }),
+        )?;
+        let event_id = db.last_insert_rowid();
+        Ok(Some(EscalationEnqueue::Start {
+            token,
+            source,
+            event_id,
+        }))
+    })?;
+    match action {
+        None => Ok(false),
+        Some(EscalationEnqueue::Queued) => Ok(true),
+        Some(EscalationEnqueue::Start {
+            token,
+            source,
+            event_id,
+        }) => {
+            analyze(
+                st,
+                &runtime,
+                session_id.to_owned(),
+                root.to_owned(),
+                token,
+                source,
+                AnalysisKind::BoardEscalation {
+                    trigger: trigger.to_owned(),
+                    post_id,
+                    event_id,
+                },
+            );
+            Ok(true)
+        }
+    }
+}
+
+/// Enqueues or immediately starts a controlled read-only [`AnalysisKind::BoardEscalation`] turn
+/// for `@coordinator` mentions or Watchdog L2 escalations, enforcing per-revision cooldown and cap.
+///
+/// Returns `Ok(true)` when the escalation was started or queued, and `Ok(false)` when suppressed
+/// by cooldown, per-revision cap, duplicate post, or session ineligibility.
+///
+/// # Errors
+/// Returns an error if `trigger` or `post_id` is invalid, the session/post does not exist, or DB fails.
+pub(crate) fn enqueue_board_escalation(
+    st: &Arc<State>,
+    root: &str,
+    session: &str,
+    trigger: &str,
+    post_id: Option<i64>,
+) -> Result<bool> {
+    enqueue_board_escalation_with(
+        st,
+        root,
+        session,
+        trigger,
+        post_id,
+        BOARD_ESCALATION_COOLDOWN_MS,
+        BOARD_ESCALATION_MAX_PER_REV,
+    )
+}
 
 struct Analysis {
     st: Arc<State>,
@@ -672,7 +893,7 @@ impl Analysis {
         };
         let (lead, mut session, confirmed) = st.read(|db| {
             let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
-            if recovery.is_some() {
+            if recovery.is_some() || self.kind.is_board_escalation() {
                 return Ok((lead, Session::default(), None));
             }
             let (session, confirmed) = Session::load(db, s, source, &lead)?;
@@ -722,6 +943,9 @@ impl Analysis {
         let removed = st.write_silent(|db| {
             self.current(db)?;
             ensure!(!self.cancel.is_cancelled(), "已停止");
+            if self.kind.is_board_escalation() {
+                return Ok(None);
+            }
             if session.thread.is_some() {
                 // A resumed turn mutates the provider even if the decision rolls back.
                 ensure!(storage::invalidate(db, s, &self.token)?, "分析已被替换");
@@ -743,7 +967,11 @@ impl Analysis {
         prompt: &str,
         schema: Option<&str>,
     ) -> Result<provider::Outcome> {
-        let mode = self.provider_session.mode();
+        let mode = if self.kind.is_board_escalation() {
+            AgentSession::Ephemeral
+        } else {
+            self.provider_session.mode()
+        };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let writer_st = Arc::clone(&self.st);
         let writer_root = self.root.clone();
@@ -841,11 +1069,13 @@ impl Analysis {
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("协调员事件写入任务异常退出: {e}")));
         if let Some(thread) = outcome.thread.take() {
-            if !registered? {
-                cleanup(&self.st, Some((prepared.lead.provider.clone(), thread)));
-                anyhow::bail!("分析已被替换");
+            if !self.kind.is_board_escalation() {
+                if !registered? {
+                    cleanup(&self.st, Some((prepared.lead.provider.clone(), thread)));
+                    anyhow::bail!("分析已被替换");
+                }
+                self.provider_session.thread = Some(thread);
             }
-            self.provider_session.thread = Some(thread);
         }
         if let Some(model) = outcome.session_model.take() {
             self.provider_session.observed_session_model = Some(model);
@@ -938,30 +1168,58 @@ impl Analysis {
             .map(str::to_owned);
         let gate = st.gate("session", s);
         let guard = gate.lock().expect("session lock poisoned");
-        let (stopped, pending, verify) = st.write(root, |db| {
-            let r = self.current(db)?;
-            ensure!(!self.cancel.is_cancelled(), "已停止");
-            self.provider_session
-                .commit(db, self, &prepared.lead, &coord.snapshot)?;
-            self.clear_running_message(db)?;
-            if let Some(target) = target.as_deref() {
-                let stopped = route_task_message(db, s, self.source, target, &d)?;
-                return Ok((stopped, None, false));
-            }
-            let input = context["messages"]
-                .as_array()
-                .and_then(|m| m.last())
-                .and_then(|m| m["content"].as_str())
-                .context("缺少用户消息")?;
-            let (stopped, pending) = self.apply(db, &r, context, input, &mut d)?;
-            let verify = matches!(d.intent, Intent::Execute) && d.verify_existing(&r);
-            Ok((stopped, pending, verify))
-        })?;
+        let (stopped, pending, verify, created_posts, intervention_msg_id) =
+            st.write(root, |db| {
+                let r = self.current(db)?;
+                ensure!(!self.cancel.is_cancelled(), "已停止");
+                if !self.kind.is_board_escalation() {
+                    self.provider_session
+                        .commit(db, self, &prepared.lead, &coord.snapshot)?;
+                    self.clear_running_message(db)?;
+                }
+                let result = if let Some(target) = target.as_deref() {
+                    if self.kind.is_board_escalation() {
+                        let (stopped, msg_id) =
+                            route_escalation_task_message(db, s, target, &d)?;
+                        let created_posts =
+                            publish_decision_board_posts(db, s, None, &d.board_posts)?;
+                        (stopped, None, false, created_posts, Some(msg_id))
+                    } else {
+                        let stopped = route_task_message(db, s, self.source, target, &d)?;
+                        let created_posts =
+                            publish_decision_board_posts(db, s, None, &d.board_posts)?;
+                        (stopped, None, false, created_posts, Some(self.source))
+                    }
+                } else {
+                    let raw_input = context["messages"]
+                        .as_array()
+                        .and_then(|m| m.last())
+                        .and_then(|m| m["content"].as_str());
+                    let input = if self.kind.is_board_escalation() {
+                        raw_input.unwrap_or("")
+                    } else {
+                        raw_input.context("缺少用户消息")?
+                    };
+                    let (stopped, pending, created_posts) =
+                        self.apply(db, &r, context, input, &mut d)?;
+                    let verify = !self.kind.is_board_escalation()
+                        && matches!(d.intent, Intent::Execute)
+                        && d.verify_existing(&r);
+                    (stopped, pending, verify, created_posts, None)
+                };
+                if let Some(event_id) = self.kind.escalation_event_id() {
+                    db.execute(
+                        "UPDATE timeline SET event = json_set(event, '$.status', 'completed') WHERE id = ?",
+                        [event_id],
+                    )?;
+                }
+                Ok(result)
+            })?;
         self.repair_conflicts = None;
         if d.intent == Intent::Intervene
-            && let Some(task) = &target
+            && let (Some(task), Some(msg_id)) = (&target, intervention_msg_id)
         {
-            st.notify(&format!("intervention:{task}:{}", self.source));
+            st.notify(&format!("intervention:{task}:{msg_id}"));
         }
         if matches!(d.intent, Intent::Clarify | Intent::ClarifyTarget) {
             st.notify("attention");
@@ -978,9 +1236,23 @@ impl Analysis {
             delivery.start();
         }
         if verify {
-            return candidate(st, root, s, CandidateAction::Verify);
+            let res = candidate(st, root, s, CandidateAction::Verify);
+            drop(guard);
+            for post in created_posts {
+                st.emit_board_event(board::BoardEvent::PostCreated {
+                    root: root.clone(),
+                    post,
+                });
+            }
+            return res;
         }
         drop(guard);
+        for post in created_posts {
+            st.emit_board_event(board::BoardEvent::PostCreated {
+                root: root.clone(),
+                post,
+            });
+        }
         if target.is_some() && matches!(d.intent, Intent::Reply | Intent::Clarify) {
             return Ok(());
         }
@@ -994,7 +1266,7 @@ impl Analysis {
         context: &Value,
         input: &str,
         d: &mut Decision,
-    ) -> Result<(Vec<String>, Option<delivery::Pending>)> {
+    ) -> Result<(Vec<String>, Option<delivery::Pending>, Vec<board::BoardPost>)> {
         let s = &self.session;
         let mut pending = None;
         match d.intent {
@@ -1004,6 +1276,7 @@ impl Analysis {
             }
             _ => {}
         }
+        let mut reply_inserted = false;
         let source = if let Some(round) = d.discussion.as_ref().filter(|r| r.started == Some(true))
         {
             let (mut plan, plan_source) = pending_plan(db, r)?;
@@ -1019,12 +1292,18 @@ impl Analysis {
             plan.intent = Intent::Execute;
             plan.message = std::mem::take(&mut d.message);
             plan.discussion = d.discussion.take();
+            plan.board_posts.extend(std::mem::take(&mut d.board_posts));
             *d = plan;
             plan_source
+        } else if self.kind.is_board_escalation() && matches!(d.intent, Intent::Execute | Intent::Plan) {
+            insert_analysis_reply(db, r, &d.message, None, None)?;
+            reply_inserted = true;
+            db.last_insert_rowid()
         } else {
             self.source
         };
         let mut stopped = vec![];
+        let mut created_posts = vec![];
         if r["plan"].is_string()
             && !matches!(d.intent, Intent::Plan)
             && d.discussion
@@ -1034,7 +1313,9 @@ impl Analysis {
             db.execute("UPDATE sessions SET plan=NULL WHERE id=? AND (? OR json_type(plan,'$.discussion')='object')", params![s, d.discussion.is_some()])?;
         }
         match d.intent {
-            Intent::Reply => {}
+            Intent::Reply => {
+                created_posts = publish_decision_board_posts(db, s, None, &d.board_posts)?;
+            }
             Intent::Intervene | Intent::Supplement => anyhow::bail!("缺少目标任务"),
             Intent::Merge => {
                 pending = Some(delivery::reserve(
@@ -1048,11 +1329,16 @@ impl Analysis {
             }
             Intent::Clarify | Intent::ClarifyTarget => {
                 if d.changes_tasks() {
-                    stopped = install(db, s, d, source)?;
+                    let (stop, posts) = install_with_posts(db, s, d, source)?;
+                    stopped = stop;
+                    created_posts = posts;
+                } else {
+                    created_posts = publish_decision_board_posts(db, s, None, &d.board_posts)?;
                 }
             }
             Intent::Plan => {
                 validate_schedule(db, s, d)?;
+                validate_decision_board_posts_in_db(db, s, &d.board_posts)?;
                 let mut plan = serde_json::to_value(&*d)?;
                 plan["sourceMessage"] = json!(source);
                 db.execute("UPDATE sessions SET plan=? WHERE id=?", params![plan, s])?;
@@ -1061,7 +1347,9 @@ impl Analysis {
                 if matches!(*self.kind, AnalysisKind::Normal) && d.verify_existing(r) {
                     super::review::require_processed(db, r)?;
                 }
-                stopped = install(db, s, d, source)?;
+                let (stop, posts) = install_with_posts(db, s, d, source)?;
+                stopped = stop;
+                created_posts = posts;
             }
         }
         if awaiting_merge_command(r)
@@ -1078,8 +1366,8 @@ impl Analysis {
         } else {
             &d.message
         };
-        self.record_reply(db, r, source, d, message)?;
-        Ok((stopped, pending))
+        self.record_reply(db, r, source, d, message, !reply_inserted)?;
+        Ok((stopped, pending, created_posts))
     }
 
     fn record_reply(
@@ -1089,6 +1377,7 @@ impl Analysis {
         source: i64,
         d: &Decision,
         message: &str,
+        insert_message: bool,
     ) -> Result<()> {
         let s = &self.session;
         let mut question = d.question.as_ref().map(|q| json!(q));
@@ -1107,14 +1396,16 @@ impl Analysis {
             "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL,goal=CASE WHEN goal IN ('','新仓库会话') THEN coalesce(nullif(?,''),goal) ELSE goal END,question=CASE WHEN ? THEN question ELSE ? END WHERE id=?",
             params![d.title.trim(), (awaiting_merge_command(r) && matches!(d.intent, Intent::Reply)), question, s],
         )?;
-        let discussion = d.discussion.as_ref().map(|round| {
-            let mut value = json!(round);
-            if let Some(question) = &d.question {
-                value["question"] = json!(question.prompt);
-            }
-            value
-        });
-        insert_analysis_reply(db, r, message, discussion, None)?;
+        if insert_message {
+            let discussion = d.discussion.as_ref().map(|round| {
+                let mut value = json!(round);
+                if let Some(question) = &d.question {
+                    value["question"] = json!(question.prompt);
+                }
+                value
+            });
+            insert_analysis_reply(db, r, message, discussion, None)?;
+        }
         if let Some(version) = self.kind.review_version() {
             if matches!(d.intent, Intent::Reply) {
                 db.execute(
@@ -1157,18 +1448,30 @@ impl Analysis {
             }
         } else if matches!(*self.kind, AnalysisKind::ReviewFindings(_)) {
             format!("协调员未完成审查问题处理\n{e}")
+        } else if self.kind.is_board_escalation() {
+            format!("公告板升级处理失败\n{e}")
         } else {
             e.to_string()
         };
         let gate = self.st.gate("session", s);
         let _guard = gate.lock().expect("session lock poisoned");
         let changed = self.st.write(root, |db| {
-            let removed = storage::discard_unconfirmed(db, s, &self.token)?;
+            let removed = if self.kind.is_board_escalation() {
+                None
+            } else {
+                storage::discard_unconfirmed(db, s, &self.token)?
+            };
             let changed = db.execute(
                 "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL,error=?
                  WHERE id=? AND analysis=?",
                 params![error, s, self.token],
             )?;
+            if let Some(event_id) = self.kind.escalation_event_id() {
+                db.execute(
+                    "UPDATE timeline SET event = json_set(event, '$.status', 'failed') WHERE id = ?",
+                    [event_id],
+                )?;
+            }
             if changed == 0 {
                 return Ok(None);
             }
@@ -1176,7 +1479,9 @@ impl Analysis {
                 db.execute("UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed')
                     WHERE version=? AND json_extract(submission,'$.sourceMessage')=? AND json_extract(submission,'$.status')='pending'", params![version, self.source])?;
             }
-            self.clear_running_message(db)?;
+            if !self.kind.is_board_escalation() {
+                self.clear_running_message(db)?;
+            }
             Ok(Some(removed))
         });
         if let Ok(Some(removed)) = changed {
@@ -1362,11 +1667,11 @@ mod tests {
             )?;
             let source = db.last_insert_rowid();
 
-            let ro_def = json!({"key":"audit","title":"只读调研","delivery":"调研","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"readonly"});
-            let direct_def = json!({"key":"patch","title":"原地修复","delivery":"修改","dependsOn":["audit"],"paths":["a.rs"],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"direct"});
-            let old_def = json!({"key":"superseded","title":"旧任务","delivery":"旧","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"direct"});
-            let failed_def = json!({"key":"broken","title":"失败任务","delivery":"失败","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"direct"});
-            let blank_def = json!({"key":"blank","title":"空摘要","delivery":"空","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":"","workspace":"readonly"});
+            let ro_def = json!({"key":"audit","title":"只读调研","delivery":"调研","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"workspace":"readonly"});
+            let direct_def = json!({"key":"patch","title":"原地修复","delivery":"修改","dependsOn":["audit"],"paths":["a.rs"],"reusePaths":[],"reuseAttempt":null,"workspace":"direct"});
+            let old_def = json!({"key":"superseded","title":"旧任务","delivery":"旧","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"workspace":"direct"});
+            let failed_def = json!({"key":"broken","title":"失败任务","delivery":"失败","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"workspace":"direct"});
+            let blank_def = json!({"key":"blank","title":"空摘要","delivery":"空","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"workspace":"readonly"});
 
             db.execute(
                 "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
@@ -1482,6 +1787,513 @@ mod tests {
         };
         assert_eq!(resumed_mode, "resume");
         assert_eq!(resumed_prompt, "切回原生对话后总结一下");
+        Ok(())
+    }
+
+    struct CaptureBoardHook {
+        events: Arc<std::sync::Mutex<Vec<board::BoardEvent>>>,
+    }
+
+    impl board::BoardEventHook for CaptureBoardHook {
+        fn on_board_event(&self, _st: &Arc<State>, event: board::BoardEvent) {
+            self.events
+                .lock()
+                .expect("board events lock poisoned")
+                .push(event);
+        }
+    }
+
+    #[test]
+    fn enqueue_board_escalation_enforces_cooldown_cap_dedup_queueing_and_ephemeral_thread()
+    -> Result<()> {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_string_lossy().into_owned();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_ctxs = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let mut st = State::open(&tmp.path().join("state"))?;
+        {
+            let calls = Arc::clone(&calls);
+            let seen_ctxs = Arc::clone(&seen_ctxs);
+            Arc::get_mut(&mut st)
+                .expect("fresh state is unique")
+                .agent
+                .mock = Some(Box::new(move |_, invocation, _| {
+                let ctx: Value = serde_json::from_str(
+                    invocation.prompt.lines().last().context("context")?,
+                )?;
+                seen_ctxs.lock().unwrap().push(ctx.clone());
+                let idx = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let trigger_post_id = ctx["escalation"]["postId"].as_i64();
+                Ok(json!({
+                    "intent": "reply",
+                    "title": "升级裁决",
+                    "message": format!("第 {idx} 次裁决已发布"),
+                    "question": null,
+                    "targetTaskId": null,
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "cancelTasks": [],
+                    "tasks": [],
+                    "boardPosts": [{
+                        "kind": "decision",
+                        "body": format!("裁决 #{idx}"),
+                        "mentions": ["worker-a"],
+                        "replyTo": trigger_post_id,
+                        "supersedes": null,
+                        "pinned": false
+                    }]
+                })
+                .to_string())
+            }));
+        }
+
+        let captured_events = Arc::new(Mutex::new(Vec::new()));
+        st.set_board_event_hook(Arc::new(CaptureBoardHook {
+            events: Arc::clone(&captured_events),
+        }));
+
+        let (p1_id, p2_id, p3_id, p4_id, p5_id, saved_thread) = st.write(&root, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+                 VALUES('s_esc',?,'测试升级','running',1,'main','')",
+                [&root],
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
+                 VALUES('s_ro',?,'原生','draft',0,'main','',1)",
+                [&root],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state)
+                 VALUES('t_a','s_esc','worker-a',?1,0,'running')",
+                [json!({
+                    "key": "worker-a",
+                    "title": "任务A",
+                    "delivery": "交付A",
+                    "dependsOn": [],
+                    "paths": [],
+                    "reusePaths": [],
+                    "reuseAttempt": null,
+                    "workspace": "readonly"
+                })
+                .to_string()],
+            )?;
+            let thread = uuid::Uuid::new_v4().to_string();
+            db.execute(
+                "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+                 VALUES('s_esc','codex',NULL,?1,?2,0,'{}',1)",
+                params![thread, PROTOCOL_VERSION],
+            )?;
+            let limits = board::BoardCircuitLimits::default();
+            let mut ids = Vec::new();
+            for i in 1..=5 {
+                let post = board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s_esc".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Worker,
+                        author_task_id: Some("t_a".into()),
+                        author_key: "worker-a".into(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Question,
+                        body: format!("需要裁决 #{i}"),
+                        mentions: vec!["coordinator".into()],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: false,
+                    },
+                    &limits,
+                )?;
+                ids.push(post.id);
+            }
+            Ok((ids[0], ids[1], ids[2], ids[3], ids[4], thread))
+        })?;
+
+        // Invalid inputs fail with Err; read-only session returns Ok(false).
+        assert!(enqueue_board_escalation(&st, &root, "s_esc", "   ", None).is_err());
+        assert!(enqueue_board_escalation(&st, &root, "s_esc", "mention", Some(999_999)).is_err());
+        assert!(!enqueue_board_escalation(&st, &root, "s_ro", "mention", None)?);
+
+        // 1st escalation starts immediately, emits BoardEvent::PostCreated, and preserves coordinator_threads.
+        assert!(enqueue_board_escalation(
+            &st,
+            &root,
+            "s_esc",
+            "mention",
+            Some(p1_id),
+        )?);
+        st.drain("s_esc");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen_ctxs.lock().unwrap()[0]["escalation"]["trigger"],
+            "mention"
+        );
+        assert_eq!(seen_ctxs.lock().unwrap()[0]["escalation"]["postId"], p1_id);
+        assert_eq!(
+            captured_events.lock().unwrap().len(),
+            1,
+            "expected BoardEvent::PostCreated from coordinator escalation"
+        );
+        st.read(|db| {
+            let preserved = storage::load(db, "s_esc")?.context("coordinator thread lost")?;
+            assert_eq!(preserved.thread, saved_thread);
+            assert!(preserved.valid);
+            Ok(())
+        })?;
+
+        // Duplicate post_id in same rev is suppressed; immediate second escalation is suppressed by cooldown.
+        assert!(!enqueue_board_escalation(
+            &st,
+            &root,
+            "s_esc",
+            "mention",
+            Some(p1_id),
+        )?);
+        assert!(!enqueue_board_escalation(
+            &st,
+            &root,
+            "s_esc",
+            "mention",
+            Some(p2_id),
+        )?);
+
+        // Backdate timeline timestamps to expire cooldown, then run 2nd and 3rd escalations up to cap.
+        let expire_cooldown = || -> Result<()> {
+            st.write_silent(|db| {
+                db.execute(
+                    "UPDATE timeline SET at = at - ?1
+                     WHERE requirement = 's_esc' AND json_extract(event,'$.kind') = 'board_escalation'",
+                    [BOARD_ESCALATION_COOLDOWN_MS + 1_000],
+                )?;
+                Ok(())
+            })
+        };
+        expire_cooldown()?;
+        assert!(enqueue_board_escalation(
+            &st,
+            &root,
+            "s_esc",
+            "watchdog_l2",
+            Some(p2_id),
+        )?);
+        st.drain("s_esc");
+        expire_cooldown()?;
+        assert!(enqueue_board_escalation(
+            &st,
+            &root,
+            "s_esc",
+            "mention",
+            Some(p3_id),
+        )?);
+        st.drain("s_esc");
+        assert_eq!(calls.load(Ordering::SeqCst), BOARD_ESCALATION_MAX_PER_REV);
+
+        // 4th escalation in same rev hits per-rev cap even after cooldown expires.
+        expire_cooldown()?;
+        assert!(!enqueue_board_escalation(
+            &st,
+            &root,
+            "s_esc",
+            "mention",
+            Some(p4_id),
+        )?);
+
+        // Bumping rev resets cap & cooldown; busy session queues one escalation and drains via next_pending_analysis.
+        st.write_silent(|db| {
+            db.execute(
+                "UPDATE sessions SET rev=2, analyzing=1, analysis='busy-tok' WHERE id='s_esc'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert!(enqueue_board_escalation(
+            &st,
+            &root,
+            "s_esc",
+            "mention",
+            Some(p4_id),
+        )?);
+        // Second queued escalation in same busy window is deduplicated/suppressed.
+        assert!(!enqueue_board_escalation(
+            &st,
+            &root,
+            "s_esc",
+            "watchdog_l2",
+            Some(p5_id),
+        )?);
+        assert_eq!(calls.load(Ordering::SeqCst), BOARD_ESCALATION_MAX_PER_REV);
+
+        // Releasing analyzing and invoking next_pending_analysis executes the queued escalation.
+        st.write_silent(|db| {
+            db.execute(
+                "UPDATE sessions SET analyzing=0, analysis=NULL WHERE id='s_esc'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        next_pending_analysis(&st, "s_esc", &root)?;
+        st.drain("s_esc");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            BOARD_ESCALATION_MAX_PER_REV + 1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn board_escalation_supports_intervene_task_change_clarify_and_forbids_merge() -> Result<()> {
+        use std::sync::Mutex;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_string_lossy().into_owned();
+        let scripted = Arc::new(Mutex::new(std::collections::VecDeque::<Value>::new()));
+        let mut st = State::open(&tmp.path().join("state"))?;
+        {
+            let scripted = Arc::clone(&scripted);
+            Arc::get_mut(&mut st)
+                .expect("fresh state is unique")
+                .agent
+                .mock = Some(Box::new(move |_, invocation, _| {
+                if invocation.schema.is_some() {
+                    let answer = scripted
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .context("missing scripted escalation answer")?;
+                    return Ok(answer.to_string());
+                }
+                let source_line = invocation
+                    .prompt
+                    .lines()
+                    .rev()
+                    .nth(1)
+                    .and_then(|line| line.strip_prefix("派工来源 "));
+                if let Some(source_line) = source_line
+                    && let Ok(source) = serde_json::from_str::<Value>(source_line)
+                    && let Some(ids) = source["correctionIds"].as_array()
+                    && !ids.is_empty()
+                {
+                    let reports: Vec<_> = ids
+                        .iter()
+                        .map(|id| {
+                            json!({"id": id, "status": "applied", "summary": "已按升级指令处理"})
+                        })
+                        .collect();
+                    return Ok(format!(
+                        "worker 已收到升级指令并完成\n---CORRECTIONS---\n{}",
+                        Value::Array(reports)
+                    ));
+                }
+                Ok("worker 已收到升级指令并完成".into())
+            }));
+        }
+
+        st.write(&root, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,candidate)
+                 VALUES('s_act',?,'升级动作测试','running',1,'main','','cand-sha')",
+                [&root],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s_act','user','初始需求')",
+                [],
+            )?;
+            let src = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+                 VALUES('t_sleep','s_act',?1,'sleeper',?2,0,'sleeping')",
+                params![
+                    src,
+                    json!({
+                        "key": "sleeper",
+                        "title": "休眠任务",
+                        "delivery": "等待裁决",
+                        "dependsOn": [],
+                        "paths": [],
+                        "reusePaths": [],
+                        "reuseAttempt": null,
+                        "workspace": "readonly"
+                    })
+                    .to_string()
+                ],
+            )?;
+            board::record_sleep_intent(
+                db,
+                &board::BoardSleepInput {
+                    requirement: "s_act".into(),
+                    task_id: "t_sleep".into(),
+                    after_post_id: Some(0),
+                    reason: "等待协调员决定".into(),
+                    wait_for: vec!["coordinator".into()],
+                },
+            )?;
+            Ok(())
+        })?;
+
+        let expire_cooldown = |st: &Arc<State>| -> Result<()> {
+            st.write_silent(|db| {
+                db.execute(
+                    "UPDATE timeline SET at = at - ?1
+                     WHERE requirement = 's_act' AND json_extract(event,'$.kind') = 'board_escalation'",
+                    [BOARD_ESCALATION_COOLDOWN_MS + 1_000],
+                )?;
+                Ok(())
+            })
+        };
+
+        // 1. Intervene wakes sleeping task, clears sleep cursor, leaves user message intact, and publishes board decision.
+        scripted.lock().unwrap().push_back(json!({
+            "intent": "intervene",
+            "targetTaskId": "t_sleep",
+            "title": "唤醒任务",
+            "message": "按新协议继续执行",
+            "question": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "tasks": [],
+            "boardPosts": [{
+                "kind": "contract",
+                "body": "升级后契约",
+                "mentions": ["sleeper"],
+                "replyTo": null,
+                "supersedes": null,
+                "pinned": true
+            }]
+        }));
+        assert!(enqueue_board_escalation(&st, &root, "s_act", "watchdog_l2", None)?);
+        st.drain("s_act");
+        st.read(|db| {
+            let cursor = board::cursor(db, "s_act", "t_sleep")?;
+            assert!(cursor.is_none_or(|c| !c.is_sleeping()));
+            let user_msg = one(
+                db,
+                "SELECT target_task_id, delivery_status FROM messages WHERE requirement='s_act' AND role='user' LIMIT 1",
+                [],
+            )?;
+            assert!(user_msg["target_task_id"].is_null());
+            assert!(user_msg["delivery_status"].is_null());
+            assert_eq!(board::active_contracts(db, "s_act")?.len(), 1);
+            let task = one(db, "SELECT state FROM tasks WHERE id='t_sleep'", [])?;
+            assert_eq!(task["state"], "artifact_ready");
+            Ok(())
+        })?;
+
+        // 2. Execute adds a new task and cancels an old one with valid FK source.
+        expire_cooldown(&st)?;
+        scripted.lock().unwrap().push_back(json!({
+            "intent": "execute",
+            "targetTaskId": null,
+            "title": "增撤任务",
+            "message": "替换为新任务",
+            "question": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": ["t_sleep"],
+            "tasks": [{
+                "key": "replacement",
+                "title": "替代任务",
+                "delivery": "完成剩余核查",
+                "dependsOn": [],
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "workspace": "readonly"
+            }],
+            "boardPosts": []
+        }));
+        assert!(enqueue_board_escalation(&st, &root, "s_act", "watchdog_l2", None)?);
+        st.drain("s_act");
+        st.read(|db| {
+            let old = one(db, "SELECT enabled,state FROM tasks WHERE id='t_sleep'", [])?;
+            assert_eq!(old["enabled"], 0);
+            assert_eq!(old["state"], "superseded");
+            let added = one(
+                db,
+                "SELECT state,source FROM tasks WHERE requirement='s_act' AND plan_key='replacement'",
+                [],
+            )?;
+            assert_eq!(added["state"], "artifact_ready");
+            assert!(added["source"].as_i64().is_some_and(|id| id > 0));
+            Ok(())
+        })?;
+
+        // 3. Clarify escalates to human user and sets session question.
+        expire_cooldown(&st)?;
+        scripted.lock().unwrap().push_back(json!({
+            "intent": "clarify",
+            "targetTaskId": null,
+            "title": "请用户确认",
+            "message": "需要确认兼容策略",
+            "question": {
+                "mode": "single",
+                "prompt": "请选择协议版本",
+                "options": ["仅支持 v6", "先暂停"],
+                "recommendedIndex": 0,
+                "recommendation": "与当前重构一致"
+            },
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "tasks": [],
+            "boardPosts": [{
+                "kind": "notice",
+                "body": "已转问用户确认协议版本",
+                "mentions": [],
+                "replyTo": null,
+                "supersedes": null,
+                "pinned": false
+            }]
+        }));
+        assert!(enqueue_board_escalation(&st, &root, "s_act", "mention", None)?);
+        st.drain("s_act");
+        st.read(|db| {
+            let sess = crate::repo::session(db, "s_act")?;
+            assert_eq!(sess["question"]["prompt"], "请选择协议版本");
+            Ok(())
+        })?;
+
+        // 4. Attempting merge in BoardEscalation is strictly rejected.
+        expire_cooldown(&st)?;
+        st.write_silent(|db| {
+            db.execute(
+                "UPDATE sessions SET state='artifact_ready', question=NULL WHERE id='s_act'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        scripted.lock().unwrap().push_back(json!({
+            "intent": "merge",
+            "targetTaskId": null,
+            "title": "禁止自动合并",
+            "message": "尝试自动合并",
+            "question": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "tasks": [],
+            "boardPosts": []
+        }));
+        assert!(enqueue_board_escalation(&st, &root, "s_act", "watchdog_l2", None)?);
+        st.drain("s_act");
+        st.read(|db| {
+            let sess = crate::repo::session(db, "s_act")?;
+            assert_eq!(sess["state"], "artifact_ready");
+            assert!(
+                sess["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("公告板升级处理失败"))
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 }

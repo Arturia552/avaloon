@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde_json::{Value, json};
 
-pub(crate) const PROTOCOL_VERSION: i64 = 5;
+pub(crate) const PROTOCOL_VERSION: i64 = 6;
 
 pub(super) struct DecisionProtocol {
     pub(super) schema: String,
@@ -52,20 +52,19 @@ impl DecisionProtocol {
             TargetTask => json!(["reply", "clarify", "execute", "intervene"]),
             CandidateDelivery => json!(["reply", "clarify", "merge"]),
             Grill | PlanFromDiscussion => json!(["reply", "clarify", "plan"]),
-            ReviewFindings | Planning => json!(["reply", "clarify", "plan", "execute"]),
+            ReviewFindings | Planning | BoardEscalation => {
+                json!(["reply", "clarify", "plan", "execute"])
+            }
             Full => json!(["reply", "clarify", "plan", "execute", "merge"]),
         };
         let tasks = input.routable_tasks(scene);
         let route_by_id = !tasks.is_empty();
         if route_by_id {
-            doc["$defs"]["Intent"]["enum"]
-                .as_array_mut()
-                .unwrap()
-                .extend([
-                    json!("intervene"),
-                    json!("supplement"),
-                    json!("clarifyTarget"),
-                ]);
+            let intents = doc["$defs"]["Intent"]["enum"].as_array_mut().unwrap();
+            intents.extend([json!("intervene"), json!("supplement")]);
+            if scene != BoardEscalation {
+                intents.push(json!("clarifyTarget"));
+            }
             let mut ids = vec![Value::Null];
             ids.extend(
                 tasks
@@ -108,6 +107,12 @@ impl DecisionProtocol {
                 omit(&mut doc["$defs"]["TaskSpec"], &["skills"]);
             }
         }
+        if !scene.allows_board_posts() {
+            omit(&mut doc, &["boardPosts"]);
+            let defs = doc["$defs"].as_object_mut().unwrap();
+            defs.remove("DecisionBoardPost");
+            defs.remove("DecisionBoardPostKind");
+        }
         Ok(Self {
             schema: doc.to_string(),
             validator: jsonschema::validator_for(&doc)?,
@@ -146,6 +151,7 @@ impl DecisionProtocol {
         // Only fill fields excluded by this scene, after validating the wire object.
         let object = value.as_object_mut().unwrap();
         object.entry("cancelTasks").or_insert_with(|| json!([]));
+        object.entry("boardPosts").or_insert_with(|| json!([]));
         let tasks = object.entry("tasks").or_insert_with(|| json!([]));
         for task in tasks.as_array_mut().unwrap() {
             task.as_object_mut()
@@ -187,7 +193,7 @@ mod tests {
         let protocol = DecisionProtocol::new(&input(&json!({"tasks":[]})))?;
         let mut decision = json!({
             "intent":"clarify","title":"范围","message":"确认范围",
-            "fullTest":false,"reviewTests":false,"tasks":[],
+            "fullTest":false,"reviewTests":false,"tasks":[],"boardPosts":[],
             "question":{"mode":"single","prompt":"范围","options":["全部","部分"],"recommendation":null}
         });
         assert!(protocol.parse(&decision.to_string()).is_err());
@@ -223,7 +229,7 @@ mod tests {
         let protocol = DecisionProtocol::new(&input(&context))?;
         let mut decision = json!({
             "intent":"intervene","title":"导出","message":"保留列名","question":null,
-            "fullTest":false,"reviewTests":false,"tasks":[],"cancelTasks":[]
+            "fullTest":false,"reviewTests":false,"tasks":[],"cancelTasks":[],"boardPosts":[]
         });
         assert!(protocol.parse(&decision.to_string()).is_err());
         decision["targetTaskId"] = json!("foreign");
@@ -237,6 +243,7 @@ mod tests {
         let object = decision.as_object_mut().unwrap();
         object.remove("tasks");
         object.remove("cancelTasks");
+        object.remove("boardPosts");
         assert!(targeted.parse(&decision.to_string()).is_err());
         decision.as_object_mut().unwrap().remove("targetTaskId");
         targeted.parse(&decision.to_string())?;
@@ -247,7 +254,7 @@ mod tests {
     fn task_workspace_schema_legacy_fallback_and_readonly_reuse_validation() -> Result<()> {
         use crate::repo::{TaskSpec, TaskWorkspace};
 
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
 
         let planning = DecisionProtocol::new(&input(&json!({"tasks":[]})))?;
         let schema: Value = serde_json::from_str(&planning.schema)?;
@@ -258,6 +265,12 @@ mod tests {
         assert_eq!(
             schema["$defs"]["TaskSpec"]["properties"]["workspace"],
             json!({"$ref":"#/$defs/TaskWorkspace"})
+        );
+        assert!(
+            schema["$defs"]["TaskSpec"]["properties"]
+                .get("handoff")
+                .is_none(),
+            "TaskSpec must not expose removed handoff field"
         );
         assert!(
             schema["$defs"]["TaskSpec"]["required"]
@@ -271,16 +284,17 @@ mod tests {
         )?;
         assert!(targeted_schema["$defs"].get("TaskSpec").is_none());
         assert!(targeted_schema["$defs"].get("TaskWorkspace").is_none());
+        assert!(targeted_schema["$defs"].get("DecisionBoardPost").is_none());
 
         // Explicit modes and legacy omission default to worktree.
         let decision = json!({
             "intent":"execute","title":"混用任务","message":"已拆分为只读、直改和隔离任务",
-            "question":null,"fullTest":false,"reviewTests":false,
+            "question":null,"fullTest":false,"reviewTests":false,"boardPosts":[],
             "tasks":[
-                {"key":"audit","title":"调研","delivery":"只读排查","dependsOn":[],"paths":["src/a.rs"],"handoff":"","workspace":"readonly"},
-                {"key":"patch","title":"直改","delivery":"主目录修改","dependsOn":["audit"],"paths":["src/a.rs"],"handoff":"","workspace":"direct"},
-                {"key":"iso","title":"隔离","delivery":"隔离实现","dependsOn":["audit"],"paths":["src/b.rs"],"handoff":"","workspace":"worktree"},
-                {"key":"legacy","title":"旧格式","delivery":"兼容缺省","dependsOn":[],"paths":[],"handoff":""}
+                {"key":"audit","title":"调研","delivery":"只读排查","dependsOn":[],"paths":["src/a.rs"],"workspace":"readonly"},
+                {"key":"patch","title":"直改","delivery":"主目录修改","dependsOn":["audit"],"paths":["src/a.rs"],"workspace":"direct"},
+                {"key":"iso","title":"隔离","delivery":"隔离实现","dependsOn":["audit"],"paths":["src/b.rs"],"workspace":"worktree"},
+                {"key":"legacy","title":"旧格式","delivery":"兼容缺省","dependsOn":[],"paths":[]}
             ]
         });
         let parsed = planning.parse(&decision.to_string())?;
@@ -307,9 +321,21 @@ mod tests {
             json!("worktree")
         );
 
-        // Direct TaskSpec deserialization also defaults missing workspace to worktree.
+        // Legacy TaskSpec.handoff is strictly rejected by both JSON Schema and serde.
+        let mut with_handoff = decision.clone();
+        with_handoff["tasks"][0]["handoff"] = json!("legacy");
+        assert!(planning.parse(&with_handoff.to_string()).is_err());
+        assert!(
+            serde_json::from_value::<TaskSpec>(json!({
+                "key":"old","title":"旧任务","delivery":"兼容","dependsOn":[],"paths":[],
+                "reusePaths":[],"reuseAttempt":null,"handoff":""
+            }))
+            .is_err()
+        );
+
+        // Direct TaskSpec deserialization without handoff defaults missing workspace to worktree.
         let legacy_spec: TaskSpec = serde_json::from_value(json!({
-            "key":"old","title":"旧任务","delivery":"兼容","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null,"handoff":""
+            "key":"old","title":"旧任务","delivery":"兼容","dependsOn":[],"paths":[],"reusePaths":[],"reuseAttempt":null
         }))?;
         assert_eq!(legacy_spec.workspace, TaskWorkspace::Worktree);
 
@@ -324,11 +350,11 @@ mod tests {
         let with_history = DecisionProtocol::new(&input(&json!({"tasks":[{"id":"t1"}]})))?;
         let mut history_decision = json!({
             "intent":"execute","title":"返修","message":"检查复用路径",
-            "question":null,"targetTaskId":null,"fullTest":false,"reviewTests":false,"cancelTasks":[],
+            "question":null,"targetTaskId":null,"fullTest":false,"reviewTests":false,"cancelTasks":[],"boardPosts":[],
             "tasks":[{
                 "key":"audit","title":"调研","delivery":"只读排查","dependsOn":[],
                 "paths":["src/a.rs"],"reusePaths":["src/a.rs"],"reuseAttempt":"a1",
-                "handoff":"","workspace":"readonly"
+                "workspace":"readonly"
             }]
         });
         let err = with_history
@@ -352,6 +378,109 @@ mod tests {
         history_decision["tasks"][0]["reusePaths"] = json!(["src/a.rs"]);
         history_decision["tasks"][0]["workspace"] = json!("worktree");
         with_history.parse(&history_decision.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn board_posts_schema_and_board_escalation_protocol_constraints() -> Result<()> {
+        use crate::repo::DecisionBoardPostKind;
+
+        let planning = DecisionProtocol::new(&input(&json!({"tasks":[]})))?;
+        let schema: Value = serde_json::from_str(&planning.schema)?;
+        assert_eq!(
+            schema["$defs"]["DecisionBoardPostKind"],
+            json!({"type":"string","enum":["contract","decision","answer","request","notice"]})
+        );
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("boardPosts"))
+        );
+
+        let seeded = json!({
+            "intent":"execute","title":"契约派工","message":"已发布契约并派发任务",
+            "question":null,"fullTest":false,"reviewTests":false,
+            "tasks":[{"key":"api","title":"接口","delivery":"实现 DTO","dependsOn":[],"paths":["src/api.rs"],"workspace":"worktree"}],
+            "boardPosts":[
+                {
+                    "kind":"contract",
+                    "body":"DTO 统一使用 camelCase 字段",
+                    "mentions":["@api"],
+                    "replyTo":null,
+                    "supersedes":null,
+                    "pinned":true
+                },
+                {
+                    "kind":"notice",
+                    "body":"已完成初始化约定",
+                    "mentions":[],
+                    "replyTo":null,
+                    "supersedes":null,
+                    "pinned":false
+                }
+            ]
+        });
+        let parsed = planning.parse(&seeded.to_string())?;
+        assert_eq!(parsed.board_posts.len(), 2);
+        assert_eq!(parsed.board_posts[0].kind, DecisionBoardPostKind::Contract);
+        assert!(parsed.board_posts[0].pinned);
+
+        // Invalid board post payloads are rejected.
+        let mut bad_body = seeded.clone();
+        bad_body["boardPosts"][0]["body"] = json!("   ");
+        assert!(planning.parse(&bad_body.to_string()).is_err());
+
+        let mut bad_mention = seeded.clone();
+        bad_mention["boardPosts"][0]["mentions"] = json!(["bad key"]);
+        assert!(planning.parse(&bad_mention.to_string()).is_err());
+
+        let mut bad_supersedes = seeded.clone();
+        bad_supersedes["boardPosts"][0]["supersedes"] = json!(0);
+        assert!(planning.parse(&bad_supersedes.to_string()).is_err());
+
+        // BoardEscalation forbids merge and clarifyTarget, allows boardPosts, tasks, supplement, intervene, clarify.
+        let escalation_ctx = json!({"session":{"candidate":"abc"},"tasks":[{"id":"t1"}]});
+        let escalation_input = CoordinatorPrompt {
+            mode: CoordinatorMode::BoardEscalation,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &escalation_ctx,
+        };
+        let escalation = DecisionProtocol::new(&escalation_input)?;
+        let esc_schema: Value = serde_json::from_str(&escalation.schema)?;
+        let intents = esc_schema["$defs"]["Intent"]["enum"].as_array().unwrap();
+        assert!(!intents.contains(&json!("merge")));
+        assert!(!intents.contains(&json!("clarifyTarget")));
+        for allowed in ["reply", "clarify", "plan", "execute", "intervene", "supplement"] {
+            assert!(intents.contains(&json!(allowed)), "missing {allowed}");
+        }
+
+        let esc_reply = json!({
+            "intent":"reply","title":"升级裁决","message":"已统一时间单位为毫秒",
+            "question":null,"targetTaskId":null,"fullTest":false,"reviewTests":false,
+            "tasks":[],"cancelTasks":[],
+            "boardPosts":[{
+                "kind":"decision",
+                "body":"所有时间戳统一为毫秒 i64",
+                "mentions":["worker-a"],
+                "replyTo":12,
+                "supersedes":3,
+                "pinned":true
+            }]
+        });
+        let parsed_esc = escalation.parse(&esc_reply.to_string())?;
+        assert_eq!(parsed_esc.intent, Intent::Reply);
+        assert_eq!(parsed_esc.board_posts.len(), 1);
+        assert_eq!(parsed_esc.board_posts[0].reply_to, Some(12));
+        assert_eq!(parsed_esc.board_posts[0].supersedes, Some(3));
+
+        let mut esc_merge = esc_reply.clone();
+        esc_merge["intent"] = json!("merge");
+        esc_merge["boardPosts"] = json!([]);
+        assert!(escalation.parse(&esc_merge.to_string()).is_err());
         Ok(())
     }
 }
