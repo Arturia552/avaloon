@@ -46,6 +46,10 @@ pub struct SnapshotApplyOutcome {
     pub timeline_changed: bool,
     /// Monotonic max numeric timeline event ID (`0` when empty).
     pub after_timeline: i64,
+    /// Whether `boardPosts` changed relative to `prev`.
+    pub board_posts_changed: bool,
+    /// Monotonic max numeric board post ID (`0` when empty).
+    pub after_board_post: i64,
 }
 
 /// Incremental polling cursor derived from a stored repository snapshot.
@@ -60,6 +64,8 @@ pub struct SnapshotCursor {
     pub after_message: Option<i64>,
     /// Monotonic max numeric timeline event ID.
     pub after_timeline: i64,
+    /// Monotonic max numeric board post ID.
+    pub after_board_post: i64,
 }
 
 /// Outcome returned by [`FederationSnapshotStore::ingest_response`].
@@ -86,6 +92,10 @@ pub struct FederationIngestOutcome {
     pub timeline_changed: bool,
     /// Monotonic max numeric timeline event ID across the stored snapshot.
     pub after_timeline: i64,
+    /// Whether `boardPosts` changed relative to the prior stored snapshot.
+    pub board_posts_changed: bool,
+    /// Monotonic max numeric board post ID across the stored snapshot.
+    pub after_board_post: i64,
     /// Updated message objects aligned 1-to-1 with `updated` when `can_track_delta` is true.
     pub updated_messages: Vec<Value>,
     /// Newly appended message objects after `prev.messages.len()` when `can_track_delta` is true.
@@ -244,10 +254,14 @@ pub struct ActiveSessionSlice {
     pub messages: Vec<Value>,
     /// Timeline events belonging to `requirement_id`.
     pub timeline: Vec<Value>,
+    /// Board posts belonging to `requirement_id`.
+    pub board_posts: Vec<Value>,
     /// Full-repo monotonic message cursor.
     pub cursor: Option<i64>,
     /// Full-repo monotonic timeline cursor.
     pub after_timeline: i64,
+    /// Full-repo monotonic board post cursor.
+    pub after_board_post: i64,
 }
 
 /// Canonical JSON identifier key for message and timeline deduplication.
@@ -274,11 +288,18 @@ struct TimelineMergeOutput {
     after_timeline: i64,
 }
 
+struct BoardPostsMergeOutput {
+    board_posts: Vec<Value>,
+    changed: bool,
+    after_board_post: i64,
+}
+
 #[derive(Debug, Clone)]
 struct StoredRepoSnapshot {
     snapshot: Value,
     cursor: Option<i64>,
     after_timeline: i64,
+    after_board_post: i64,
 }
 
 /// Computes the monotonic max numeric message ID (`Some(0)` when empty, `None` if any message lacks a numeric ID).
@@ -299,6 +320,20 @@ pub fn message_cursor(messages: &[Value]) -> Option<i64> {
 pub fn timeline_cursor(timeline: &[Value]) -> i64 {
     let mut max = 0i64;
     for item in timeline {
+        if let Some(id) = item.get("id").and_then(json_i64_id)
+            && id > max
+        {
+            max = id;
+        }
+    }
+    max
+}
+
+/// Computes the monotonic max numeric board post ID (`0` when empty).
+#[must_use]
+pub fn board_post_cursor(board_posts: &[Value]) -> i64 {
+    let mut max = 0i64;
+    for item in board_posts {
         if let Some(id) = item.get("id").and_then(json_i64_id)
             && id > max
         {
@@ -342,6 +377,7 @@ pub fn apply_repo_snapshot_response(prev: Option<Value>, response: Value) -> Sna
     }
     let cursor = snapshot_message_cursor(&response);
     let after_timeline = snapshot_timeline_cursor(&response);
+    let after_board_post = snapshot_board_post_cursor(&response);
     SnapshotApplyOutcome {
         kind: SnapshotMergeKind::Updated,
         snapshot: Some(response),
@@ -352,12 +388,15 @@ pub fn apply_repo_snapshot_response(prev: Option<Value>, response: Value) -> Sna
         cursor,
         timeline_changed: true,
         after_timeline,
+        board_posts_changed: true,
+        after_board_post,
     }
 }
 
 fn ignored_outcome(prev: Option<Value>) -> SnapshotApplyOutcome {
     let cursor = prev.as_ref().and_then(snapshot_message_cursor);
     let after_timeline = prev.as_ref().map_or(0, snapshot_timeline_cursor);
+    let after_board_post = prev.as_ref().map_or(0, snapshot_board_post_cursor);
     SnapshotApplyOutcome {
         kind: SnapshotMergeKind::Ignored,
         snapshot: prev,
@@ -368,12 +407,15 @@ fn ignored_outcome(prev: Option<Value>) -> SnapshotApplyOutcome {
         cursor,
         timeline_changed: false,
         after_timeline,
+        board_posts_changed: false,
+        after_board_post,
     }
 }
 
 fn unchanged_outcome(prev: Value) -> SnapshotApplyOutcome {
     let cursor = snapshot_message_cursor(&prev);
     let after_timeline = snapshot_timeline_cursor(&prev);
+    let after_board_post = snapshot_board_post_cursor(&prev);
     SnapshotApplyOutcome {
         kind: SnapshotMergeKind::Unchanged,
         snapshot: Some(prev),
@@ -384,6 +426,8 @@ fn unchanged_outcome(prev: Value) -> SnapshotApplyOutcome {
         cursor,
         timeline_changed: false,
         after_timeline,
+        board_posts_changed: false,
+        after_board_post,
     }
 }
 
@@ -419,6 +463,7 @@ fn merge_unchanged_snapshot(prev: Option<Value>, mut response: Value) -> Snapsho
     let merged = Value::Object(obj);
     let cursor = snapshot_message_cursor(&merged);
     let after_timeline = snapshot_timeline_cursor(&merged);
+    let after_board_post = snapshot_board_post_cursor(&merged);
     SnapshotApplyOutcome {
         kind: SnapshotMergeKind::Updated,
         snapshot: Some(merged),
@@ -429,6 +474,8 @@ fn merge_unchanged_snapshot(prev: Option<Value>, mut response: Value) -> Snapsho
         cursor,
         timeline_changed: false,
         after_timeline,
+        board_posts_changed: false,
+        after_board_post,
     }
 }
 
@@ -476,6 +523,11 @@ fn merge_delta_snapshot(prev: Option<Value>, response: Value) -> SnapshotApplyOu
         resp_obj.remove("timeline"),
         live_reqs.as_ref(),
     );
+    let board_merge = merge_delta_board_posts(
+        prev_obj.remove("boardPosts"),
+        resp_obj.remove("boardPosts"),
+        live_reqs.as_ref(),
+    );
 
     let mut out = Map::new();
     if let Some(seq) = resp_obj.remove("seq") {
@@ -492,6 +544,10 @@ fn merge_delta_snapshot(prev: Option<Value>, response: Value) -> SnapshotApplyOu
     }
     out.insert("messages".to_owned(), Value::Array(msg_merge.messages));
     out.insert("timeline".to_owned(), Value::Array(timeline_merge.timeline));
+    out.insert(
+        "boardPosts".to_owned(),
+        Value::Array(board_merge.board_posts),
+    );
 
     SnapshotApplyOutcome {
         kind: SnapshotMergeKind::Updated,
@@ -503,6 +559,8 @@ fn merge_delta_snapshot(prev: Option<Value>, response: Value) -> SnapshotApplyOu
         cursor: msg_merge.cursor,
         timeline_changed: timeline_merge.changed,
         after_timeline: timeline_merge.after_timeline,
+        board_posts_changed: board_merge.changed,
+        after_board_post: board_merge.after_board_post,
     }
 }
 
@@ -703,6 +761,63 @@ fn merge_delta_timeline(
     }
 }
 
+fn merge_delta_board_posts(
+    prev: Option<Value>,
+    incoming: Option<Value>,
+    live_reqs: Option<&HashSet<String>>,
+) -> BoardPostsMergeOutput {
+    let mut changed = false;
+    let mut board_posts = match prev {
+        Some(Value::Array(mut arr)) => {
+            if live_reqs.is_some() {
+                let before = arr.len();
+                arr.retain(|item| requirement_is_live(item, live_reqs));
+                changed = arr.len() < before;
+            }
+            arr
+        }
+        _ => Vec::new(),
+    };
+
+    if let Some(Value::Array(incoming_arr)) = incoming
+        && !incoming_arr.is_empty()
+    {
+        let mut indexes: HashMap<IdKey, usize> = HashMap::with_capacity(board_posts.len());
+        for (idx, item) in board_posts.iter().enumerate() {
+            if let Some(key) = id_key(item.get("id")) {
+                indexes.insert(key, idx);
+            }
+        }
+        for item in incoming_arr {
+            if !requirement_is_live(&item, live_reqs) {
+                continue;
+            }
+            if let Some(key) = id_key(item.get("id")) {
+                if let Some(&idx) = indexes.get(&key) {
+                    if board_posts[idx] != item {
+                        board_posts[idx] = item;
+                        changed = true;
+                    }
+                } else {
+                    indexes.insert(key, board_posts.len());
+                    board_posts.push(item);
+                    changed = true;
+                }
+            } else {
+                board_posts.push(item);
+                changed = true;
+            }
+        }
+    }
+
+    let after_board_post = board_post_cursor(&board_posts);
+    BoardPostsMergeOutput {
+        board_posts,
+        changed,
+        after_board_post,
+    }
+}
+
 /// Stateful multi-PC repository snapshot store maintaining full snapshots per `(pc_id, root)`.
 ///
 /// Provides incremental delta ingestion, cross-PC attention inbox aggregation, offline cross-PC
@@ -794,6 +909,7 @@ impl FederationSnapshotStore {
                     snapshot,
                     cursor: outcome.cursor,
                     after_timeline: outcome.after_timeline,
+                    after_board_post: outcome.after_board_post,
                 },
             );
         } else if self
@@ -815,6 +931,8 @@ impl FederationSnapshotStore {
             cursor: outcome.cursor,
             timeline_changed: outcome.timeline_changed,
             after_timeline: outcome.after_timeline,
+            board_posts_changed: outcome.board_posts_changed,
+            after_board_post: outcome.after_board_post,
             updated_messages,
             appended_messages,
         }
@@ -870,6 +988,7 @@ impl FederationSnapshotStore {
         out.insert("spaces".to_owned(), Value::Array(Vec::new()));
         out.insert("messages".to_owned(), Value::Array(Vec::new()));
         out.insert("timeline".to_owned(), Value::Array(Vec::new()));
+        out.insert("boardPosts".to_owned(), Value::Array(Vec::new()));
         let tasks = obj
             .get("tasks")
             .and_then(Value::as_array)
@@ -914,6 +1033,7 @@ impl FederationSnapshotStore {
         let tasks = filter_by_requirement(snap.get("tasks"), requirement_id);
         let messages = filter_by_requirement(snap.get("messages"), requirement_id);
         let timeline = filter_by_requirement(snap.get("timeline"), requirement_id);
+        let board_posts = filter_by_requirement(snap.get("boardPosts"), requirement_id);
         Some(ActiveSessionSlice {
             seq,
             state_hash,
@@ -924,8 +1044,10 @@ impl FederationSnapshotStore {
             tasks,
             messages,
             timeline,
+            board_posts,
             cursor: entry.cursor,
             after_timeline: entry.after_timeline,
+            after_board_post: entry.after_board_post,
         })
     }
 
@@ -944,6 +1066,7 @@ impl FederationSnapshotStore {
             state_hash,
             after_message: entry.cursor,
             after_timeline: entry.after_timeline,
+            after_board_post: entry.after_board_post,
         })
     }
 
@@ -1403,6 +1526,14 @@ fn snapshot_timeline_cursor(snapshot: &Value) -> i64 {
     timeline_cursor(timeline)
 }
 
+fn snapshot_board_post_cursor(snapshot: &Value) -> i64 {
+    let posts = snapshot
+        .get("boardPosts")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    board_post_cursor(posts)
+}
+
 fn coalesce_field(
     resp: &mut Map<String, Value>,
     prev: &mut Map<String, Value>,
@@ -1822,6 +1953,212 @@ mod tests {
         assert_eq!(
             store.snapshot("local", root).unwrap()["requirements"][0]["stopping"],
             json!(true)
+        );
+    }
+
+    fn make_board_post(id: i64, req: &str, kind: &str, body: &str, pinned: bool) -> Value {
+        json!({
+            "id": id,
+            "requirement": req,
+            "rev": 1,
+            "authorKind": "coordinator",
+            "authorTaskId": null,
+            "authorKey": "coordinator",
+            "kind": kind,
+            "body": body,
+            "mentions": [],
+            "replyTo": null,
+            "supersedes": null,
+            "pinned": pinned,
+            "createdAt": 1_700_000_000_000_i64 + id
+        })
+    }
+
+    #[test]
+    fn board_posts_delta_merge_pruning_compact_and_federation_store() {
+        assert_eq!(board_post_cursor(&[]), 0);
+        assert_eq!(
+            board_post_cursor(&[
+                json!({"id": 7}),
+                json!({"id": "non-numeric"}),
+                json!({"id": 15}),
+                json!({"id": 11}),
+            ]),
+            15
+        );
+
+        let root = "D:/repo-board";
+        let mut base = make_snapshot(
+            root,
+            1,
+            json!([
+                make_req("r1", "会话一", "running"),
+                make_req("r2", "会话二", "running")
+            ]),
+            json!([]),
+            json!([]),
+        );
+        base["boardPosts"] = json!([
+            make_board_post(10, "r1", "contract", "契约 v1", false),
+            make_board_post(11, "r2", "handoff", "旧会话交接", false)
+        ]);
+
+        // Full snapshot computes after_board_post and marks board_posts_changed.
+        let initial = apply_repo_snapshot_response(None, base.clone());
+        assert_eq!(initial.kind, SnapshotMergeKind::Updated);
+        assert!(initial.board_posts_changed);
+        assert_eq!(initial.after_board_post, 11);
+
+        // Unchanged response preserves boardPosts and after_board_post.
+        let unchanged = apply_repo_snapshot_response(
+            initial.snapshot.clone(),
+            json!({"seq": 1, "unchanged": true, "stateHash": "h1"}),
+        );
+        assert_eq!(unchanged.kind, SnapshotMergeKind::Unchanged);
+        assert!(!unchanged.board_posts_changed);
+        assert_eq!(unchanged.after_board_post, 11);
+
+        // Compact delta without boardPosts field preserves prior boardPosts without marking changed.
+        let compact_noop = apply_repo_snapshot_response(
+            initial.snapshot.clone(),
+            json!({"delta": true, "seq": 2, "messages": [], "timeline": []}),
+        );
+        assert_eq!(compact_noop.kind, SnapshotMergeKind::Updated);
+        assert!(!compact_noop.board_posts_changed);
+        assert_eq!(compact_noop.after_board_post, 11);
+        assert_eq!(
+            compact_noop.snapshot.as_ref().unwrap()["boardPosts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Identical duplicate post in delta is a no-op; updated field updates in place; new ID appends.
+        let dup_only = apply_repo_snapshot_response(
+            compact_noop.snapshot.clone(),
+            json!({
+                "delta": true,
+                "seq": 3,
+                "boardPosts": [make_board_post(10, "r1", "contract", "契约 v1", false)]
+            }),
+        );
+        assert!(!dup_only.board_posts_changed);
+        assert_eq!(dup_only.after_board_post, 11);
+
+        let updated_and_appended = apply_repo_snapshot_response(
+            dup_only.snapshot.clone(),
+            json!({
+                "delta": true,
+                "seq": 4,
+                "boardPosts": [
+                    make_board_post(10, "r1", "contract", "契约 v1", true),
+                    make_board_post(12, "r1", "decision", "接口定稿", false)
+                ]
+            }),
+        );
+        assert!(updated_and_appended.board_posts_changed);
+        assert_eq!(updated_and_appended.after_board_post, 12);
+        let snap4 = updated_and_appended.snapshot.unwrap();
+        assert_eq!(snap4["boardPosts"][0]["pinned"], json!(true));
+        let ids4: Vec<i64> = snap4["boardPosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids4, vec![10, 11, 12]);
+
+        // Pruning removed requirement drops its existing and incoming boardPosts.
+        let pruned = apply_repo_snapshot_response(
+            Some(snap4),
+            json!({
+                "delta": true,
+                "seq": 5,
+                "requirements": [make_req("r1", "会话一", "running")],
+                "boardPosts": [
+                    make_board_post(13, "r2", "status", "已删会话帖", false),
+                    make_board_post(14, "r1", "handoff", "r1 交接", false)
+                ]
+            }),
+        );
+        assert!(pruned.board_posts_changed);
+        assert_eq!(pruned.after_board_post, 14);
+        let snap5 = pruned.snapshot.unwrap();
+        let ids5: Vec<i64> = snap5["boardPosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids5, vec![10, 12, 14]);
+
+        // Compact base snapshot lacking boardPosts initializes cleanly on delta.
+        let compact_base = make_snapshot(
+            root,
+            1,
+            json!([make_req("r1", "紧凑基线", "running")]),
+            json!([]),
+            json!([]),
+        );
+        let compact_delta = apply_repo_snapshot_response(
+            Some(compact_base),
+            json!({
+                "delta": true,
+                "seq": 2,
+                "boardPosts": [make_board_post(20, "r1", "contract", "首次增量", true)]
+            }),
+        );
+        assert!(compact_delta.board_posts_changed);
+        assert_eq!(compact_delta.after_board_post, 20);
+        assert_eq!(
+            compact_delta.snapshot.as_ref().unwrap()["boardPosts"][0]["id"],
+            20
+        );
+
+        // FederationSnapshotStore tracks afterBoardPost, filters active_session_slice, and strips lightweight_snapshot.
+        let mut store = FederationSnapshotStore::new();
+        let ing1 = store.ingest_response("local", root, base);
+        assert_eq!(ing1.kind, SnapshotMergeKind::Updated);
+        assert!(ing1.board_posts_changed);
+        assert_eq!(ing1.after_board_post, 11);
+        assert_eq!(store.cursor("local", root).unwrap().after_board_post, 11);
+
+        let ing2 = store.ingest_response(
+            "local",
+            root,
+            json!({
+                "delta": true,
+                "seq": 2,
+                "boardPosts": [make_board_post(15, "r1", "handoff", "增量交接", false)]
+            }),
+        );
+        assert!(ing2.board_posts_changed);
+        assert_eq!(ing2.after_board_post, 15);
+        assert_eq!(store.cursor("local", root).unwrap().after_board_post, 15);
+
+        let slice_r1 = store.active_session_slice("local", root, "r1").unwrap();
+        assert_eq!(slice_r1.after_board_post, 15);
+        let slice_r1_ids: Vec<i64> = slice_r1
+            .board_posts
+            .iter()
+            .map(|p| p["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(slice_r1_ids, vec![10, 15]);
+
+        let slice_r2 = store.active_session_slice("local", root, "r2").unwrap();
+        assert_eq!(slice_r2.after_board_post, 15);
+        assert_eq!(slice_r2.board_posts.len(), 1);
+        assert_eq!(slice_r2.board_posts[0]["id"], 11);
+
+        let light = store.lightweight_snapshot("local", root).unwrap();
+        assert_eq!(light["boardPosts"], json!([]));
+        assert_eq!(
+            store.snapshot("local", root).unwrap()["boardPosts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
         );
     }
 }

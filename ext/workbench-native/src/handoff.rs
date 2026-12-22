@@ -11,11 +11,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+const MAX_HYDRATION_POST_CHARS: usize = 2_000;
+
+fn truncate_hydration_body(body: &str, max_chars: usize) -> Cow<'_, str> {
+    let trimmed = body.trim();
+    match trimmed.char_indices().nth(max_chars) {
+        Some((idx, _)) => Cow::Owned(format!("{}...", trimmed[..idx].trim_end())),
+        None => Cow::Borrowed(trimmed),
+    }
+}
 
 /// Decoupled transport interface for peer-to-peer JSON RPCs, binary transfers, and gateway queries.
 pub trait PeerTransport: Send + Sync {
@@ -578,17 +589,59 @@ fn build_hydration_prompt_section(
         };
         let summaries = rows(
             db,
-            "SELECT t.plan_key,t.state,t.artifact,
+            "SELECT t.id,t.plan_key,t.state,t.artifact,
                     (SELECT json_extract(e.event,'$.text') FROM timeline e
                      WHERE e.requirement=t.requirement AND e.task=t.id AND json_extract(e.event,'$.kind')='summary'
                      ORDER BY e.id DESC LIMIT 1) AS summary
              FROM tasks t WHERE t.requirement=? AND t.enabled=1 ORDER BY t.ordinal,t.rowid",
             [s],
         )?;
-        Ok(Some((from_pc, goal, base, candidate, msgs, summaries)))
+        let enabled_task_ids: HashSet<&str> = summaries
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        let active_contracts = repo::board::active_contracts(db, s)?;
+        let active_handoffs: Vec<repo::board::BoardPost> = repo::board::read_posts(
+            db,
+            s,
+            &repo::board::BoardReadQuery {
+                kinds: vec![repo::board::BoardPostKind::Handoff],
+                include_superseded: false,
+                limit: Some(repo::board::MAX_READ_LIMIT),
+                ..Default::default()
+            },
+        )?
+        .posts
+        .into_iter()
+        .filter(|post| {
+            post.author_task_id
+                .as_deref()
+                .is_none_or(|tid| enabled_task_ids.contains(tid))
+        })
+        .collect();
+        Ok(Some((
+            from_pc,
+            goal,
+            base,
+            candidate,
+            msgs,
+            summaries,
+            active_contracts,
+            active_handoffs,
+        )))
     })?;
 
-    let Some((from_pc, goal, base, candidate, messages, task_summaries)) = loaded else {
+    let Some((
+        from_pc,
+        goal,
+        base,
+        candidate,
+        messages,
+        task_summaries,
+        active_contracts,
+        active_handoffs,
+    )) = loaded
+    else {
         return Ok(String::new());
     };
 
@@ -615,6 +668,20 @@ fn build_hydration_prompt_section(
             let state = t["state"].as_str().unwrap_or("");
             let summary = t["summary"].as_str().unwrap_or("无摘要");
             out.push_str(&format!("- `{key}` ({state}): {summary}\n"));
+        }
+    }
+    if !active_contracts.is_empty() {
+        out.push_str("活跃公告板契约：\n");
+        for post in &active_contracts {
+            let body = truncate_hydration_body(&post.body, MAX_HYDRATION_POST_CHARS);
+            out.push_str(&format!("- [#{} {}]: {body}\n", post.id, post.author_key));
+        }
+    }
+    if !active_handoffs.is_empty() {
+        out.push_str("活跃公告板交接帖：\n");
+        for post in &active_handoffs {
+            let body = truncate_hydration_body(&post.body, MAX_HYDRATION_POST_CHARS);
+            out.push_str(&format!("- [#{} {}]: {body}\n", post.id, post.author_key));
         }
     }
     if !messages.is_empty() {
@@ -839,6 +906,7 @@ fn export_session_package(
              FROM candidate_reviews WHERE requirement=?",
             [requirement],
         )?;
+        let board_posts = repo::board::list_all_posts(db, requirement)?;
 
         // Map task.source old message ID to messageIndex so foreign keys remap cleanly.
         let mapped_tasks: Vec<Value> = tasks
@@ -872,6 +940,7 @@ fn export_session_package(
             "tasks": mapped_tasks,
             "timeline": timeline,
             "candidateReviews": candidate_reviews,
+            "boardPosts": board_posts,
         });
         Ok((pkg, wants, prev_state))
     })
@@ -1057,6 +1126,10 @@ fn finalize_transfer_session(
                 "targetPcId": prepared.target_pc_id,
                 "targetRoot": target_root,
             }),
+        )?;
+        db.execute(
+            "DELETE FROM board_cursors WHERE requirement=?",
+            [&prepared.requirement],
         )?;
         repo::coordinator::storage::reset_for_handoff(db, &prepared.requirement)
     })?;
@@ -1362,6 +1435,8 @@ pub(crate) fn receive_session(
             ],
         )?;
 
+        db.execute("DELETE FROM board_cursors WHERE requirement=?", [requirement])?;
+        db.execute("DELETE FROM board_posts WHERE requirement=?", [requirement])?;
         db.execute("DELETE FROM worktrees WHERE requirement=?", [requirement])?;
         db.execute("DELETE FROM tasks WHERE requirement=?", [requirement])?;
         db.execute("DELETE FROM messages WHERE requirement=?", [requirement])?;
@@ -1445,6 +1520,7 @@ pub(crate) fn receive_session(
             }
         }
 
+        let mut imported_task_ids = HashSet::new();
         {
             let mut stmt = db.prepare_cached(
                 "INSERT INTO tasks(
@@ -1453,15 +1529,16 @@ pub(crate) fn receive_session(
                  ) VALUES(?,?,?,?,?,?,?,?,?,NULL,?,NULL,?,?,1)",
             )?;
             for t in pkg["tasks"].as_array().into_iter().flatten() {
+                let task_id = field(t, "id")?;
                 let mapped_source = t["sourceIndex"]
                     .as_u64()
                     .and_then(|idx| inserted_msg_ids.get(idx as usize).copied());
                 let task_state = match t["state"].as_str().unwrap_or("stopped") {
-                    "running" | "waiting" => "stopped",
+                    "running" | "waiting" | "sleeping" => "stopped",
                     other => other,
                 };
                 stmt.execute(params![
-                    field(t, "id")?,
+                    task_id,
                     requirement,
                     mapped_source,
                     field(t, "plan_key")?,
@@ -1474,6 +1551,81 @@ pub(crate) fn receive_session(
                     t.get("error").and_then(Value::as_str),
                     t["created_at"].as_i64().unwrap_or_else(now),
                 ])?;
+                imported_task_ids.insert(task_id.to_owned());
+            }
+        }
+
+        if let Some(raw_posts) = pkg.get("boardPosts").filter(|v| !v.is_null()) {
+            let mut posts: Vec<repo::board::BoardPost> =
+                serde_json::from_value(raw_posts.clone())
+                    .context("迁移会话中的 boardPosts 格式无效")?;
+            posts.sort_by_key(|post| post.id);
+            let mut board_post_ids: HashMap<i64, i64> = HashMap::with_capacity(posts.len());
+            let mut pending_links: Vec<(i64, Option<i64>, Option<i64>)> = Vec::new();
+            {
+                let mut stmt = db.prepare_cached(
+                    "INSERT INTO board_posts(
+                        requirement, rev, author_kind, author_task_id, author_key, author_attempt,
+                        kind, body, mentions, reply_to, supersedes, pinned, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     RETURNING id",
+                )?;
+                for post in posts {
+                    let author_key = post.author_key.trim();
+                    ensure!(!author_key.is_empty(), "迁移公告板帖子缺少 authorKey");
+                    let body = post.body.trim();
+                    ensure!(!body.is_empty(), "迁移公告板帖子内容不能为空");
+                    let author_task_id = post
+                        .author_task_id
+                        .as_deref()
+                        .filter(|tid| imported_task_ids.contains(*tid));
+                    let mapped_reply = post
+                        .reply_to
+                        .and_then(|old| board_post_ids.get(&old).copied());
+                    let mapped_supersedes = post
+                        .supersedes
+                        .and_then(|old| board_post_ids.get(&old).copied());
+                    let mentions_json = serde_json::to_string(&post.mentions)?;
+                    let new_id: i64 = stmt.query_row(
+                        params![
+                            requirement,
+                            post.rev.max(0),
+                            post.author_kind.as_str(),
+                            author_task_id,
+                            author_key,
+                            post.author_attempt.as_deref(),
+                            post.kind.as_str(),
+                            body,
+                            mentions_json,
+                            mapped_reply,
+                            mapped_supersedes,
+                            i64::from(post.pinned),
+                            post.created_at,
+                        ],
+                        |r| r.get(0),
+                    )?;
+                    board_post_ids.insert(post.id, new_id);
+                    let needs_reply_fixup = post.reply_to.is_some() && mapped_reply.is_none();
+                    let needs_sup_fixup =
+                        post.supersedes.is_some() && mapped_supersedes.is_none();
+                    if needs_reply_fixup || needs_sup_fixup {
+                        pending_links.push((new_id, post.reply_to, post.supersedes));
+                    }
+                }
+            }
+            if !pending_links.is_empty() {
+                let mut update_stmt = db.prepare_cached(
+                    "UPDATE board_posts SET reply_to = ?1, supersedes = ?2 WHERE id = ?3",
+                )?;
+                for (new_id, old_reply, old_sup) in pending_links {
+                    let mapped_reply = old_reply
+                        .and_then(|old| board_post_ids.get(&old).copied())
+                        .filter(|&mapped| mapped != new_id);
+                    let mapped_sup = old_sup
+                        .and_then(|old| board_post_ids.get(&old).copied())
+                        .filter(|&mapped| mapped != new_id);
+                    update_stmt.execute(params![mapped_reply, mapped_sup, new_id])?;
+                }
             }
         }
 

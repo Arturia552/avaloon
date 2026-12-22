@@ -1,4 +1,4 @@
-use super::{COMPACT_TIMELINE_FILTER, reply_excerpt};
+use super::{COMPACT_TIMELINE_FILTER, board, reply_excerpt};
 use anyhow::Result;
 use dashmap::DashMap;
 use regex::Regex;
@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -84,6 +84,14 @@ struct TaskCommand {
     auto_review: Option<TaskAutoReview>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskSleepView {
+    reason: String,
+    wait_for: Vec<String>,
+    since_post_id: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskView<'a> {
@@ -101,6 +109,8 @@ struct TaskView<'a> {
     live_change_seq: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_usage: Option<ContextUsage>,
+    sleep: Option<TaskSleepView>,
+    unread_mentions: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -640,7 +650,7 @@ impl TaskViewAcc {
         }
     }
 
-    fn finish(&self) -> TaskView<'_> {
+    fn finish(&self, sleep: Option<TaskSleepView>, unread_mentions: usize) -> TaskView<'_> {
         let failed_command_count = self.commands.iter().filter(|c| c.failed).count();
         TaskView {
             duration_sum: self.duration_sum,
@@ -655,6 +665,8 @@ impl TaskViewAcc {
             failed_command_count,
             live_change_seq: self.live_change_seq,
             context_usage: self.context_usage,
+            sleep,
+            unread_mentions,
         }
     }
 }
@@ -681,8 +693,8 @@ impl TaskAcc {
         }
     }
 
-    fn finish(&self) -> TaskView<'_> {
-        self.current.finish()
+    fn finish(&self, sleep: Option<TaskSleepView>, unread_mentions: usize) -> TaskView<'_> {
+        self.current.finish(sleep, unread_mentions)
     }
 }
 
@@ -1018,6 +1030,162 @@ struct SnapshotViews {
     tasks: Vec<TaskAcc>,
 }
 
+struct TaskBoardCursorRow {
+    last_read_post_id: i64,
+    sleep_after_post_id: Option<i64>,
+    sleep_reason: Option<String>,
+    sleep_wait_for: Vec<String>,
+}
+
+struct BoardPostMeta {
+    id: i64,
+    author_task_id: Option<String>,
+    author_key: String,
+    mentions: Vec<String>,
+    reply_to: Option<i64>,
+}
+
+struct ReqBoardIndex {
+    posts: Vec<BoardPostMeta>,
+    superseded_ids: HashSet<i64>,
+    post_idx: HashMap<i64, usize>,
+}
+
+fn load_task_board_meta(
+    db: &Connection,
+    root: &str,
+    tasks: &[Value],
+) -> Result<Vec<(Option<TaskSleepView>, usize)>> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut cursors: HashMap<(String, String), TaskBoardCursorRow> = HashMap::new();
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT c.requirement, c.task_id, c.last_read_post_id,
+                    c.sleep_after_post_id, c.sleep_reason, c.sleep_wait_for
+             FROM board_cursors c
+             JOIN sessions s ON s.id = c.requirement
+             WHERE s.root = ?",
+        )?;
+        let mut rows = stmt.query([root])?;
+        while let Some(row) = rows.next()? {
+            let requirement: String = row.get(0)?;
+            let task_id: String = row.get(1)?;
+            let wait_for_raw: String = row.get(5)?;
+            let sleep_wait_for = serde_json::from_str(&wait_for_raw).unwrap_or_default();
+            cursors.insert(
+                (requirement, task_id),
+                TaskBoardCursorRow {
+                    last_read_post_id: row.get(2)?,
+                    sleep_after_post_id: row.get(3)?,
+                    sleep_reason: row.get(4)?,
+                    sleep_wait_for,
+                },
+            );
+        }
+    }
+
+    let mut by_req: HashMap<String, ReqBoardIndex> = HashMap::new();
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT p.id, p.requirement, p.author_task_id, p.author_key,
+                    p.mentions, p.reply_to, p.supersedes
+             FROM board_posts p
+             JOIN sessions s ON s.id = p.requirement
+             WHERE s.root = ?
+             ORDER BY p.id ASC",
+        )?;
+        let mut rows = stmt.query([root])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let requirement: String = row.get(1)?;
+            let author_task_id: Option<String> = row.get(2)?;
+            let author_key: String = row.get(3)?;
+            let mentions_raw: String = row.get(4)?;
+            let mentions: Vec<String> = serde_json::from_str(&mentions_raw).unwrap_or_default();
+            let reply_to: Option<i64> = row.get(5)?;
+            let supersedes: Option<i64> = row.get(6)?;
+            let entry = by_req.entry(requirement).or_insert_with(|| ReqBoardIndex {
+                posts: Vec::new(),
+                superseded_ids: HashSet::new(),
+                post_idx: HashMap::new(),
+            });
+            if let Some(sup) = supersedes {
+                entry.superseded_ids.insert(sup);
+            }
+            let idx = entry.posts.len();
+            entry.post_idx.insert(id, idx);
+            entry.posts.push(BoardPostMeta {
+                id,
+                author_task_id,
+                author_key,
+                mentions,
+                reply_to,
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        if task["enabled"].as_i64().unwrap_or(1) == 0 {
+            out.push((None, 0));
+            continue;
+        }
+        let requirement = task["requirement"].as_str().unwrap_or_default();
+        let task_id = task["id"].as_str().unwrap_or_default();
+        let plan_key = task["plan_key"].as_str().unwrap_or_default();
+        let task_key = board::normalize_key(plan_key)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| plan_key.trim().to_owned());
+        let cursor = cursors.remove(&(requirement.to_owned(), task_id.to_owned()));
+        let last_read = cursor.as_ref().map_or(0, |c| c.last_read_post_id);
+        let sleep = if task["state"].as_str() == Some("sleeping") {
+            cursor.and_then(|c| {
+                let since_post_id = c.sleep_after_post_id?;
+                Some(TaskSleepView {
+                    reason: c.sleep_reason.unwrap_or_default(),
+                    wait_for: c.sleep_wait_for,
+                    since_post_id,
+                })
+            })
+        } else {
+            None
+        };
+
+        let unread_mentions = match by_req.get(requirement) {
+            Some(index) if !task_key.is_empty() => index
+                .posts
+                .iter()
+                .filter(|post| {
+                    if post.id <= last_read
+                        || index.superseded_ids.contains(&post.id)
+                        || post.author_task_id.as_deref() == Some(task_id)
+                        || post.author_key == task_key
+                    {
+                        return false;
+                    }
+                    if post.mentions.iter().any(|m| m == &task_key) {
+                        return true;
+                    }
+                    post.reply_to
+                        .and_then(|parent_id| index.post_idx.get(&parent_id))
+                        .and_then(|&idx| index.posts.get(idx))
+                        .is_some_and(|parent| {
+                            parent.author_task_id.as_deref() == Some(task_id)
+                                || parent.author_key == task_key
+                        })
+                })
+                .count(),
+            _ => 0,
+        };
+        out.push((sleep, unread_mentions));
+    }
+    Ok(out)
+}
+
 fn row_indexes(rows: &[Value]) -> HashMap<String, usize> {
     rows.iter()
         .enumerate()
@@ -1144,8 +1312,11 @@ pub(super) fn attach_snapshot_views(
         }
     }
 
-    for (task, acc) in tasks.iter_mut().zip(&views.tasks) {
-        task["view"] = serde_json::to_value(acc.finish())?;
+    let board_meta = load_task_board_meta(db, root, tasks)?;
+    for ((task, acc), (sleep, unread_mentions)) in
+        tasks.iter_mut().zip(&views.tasks).zip(board_meta)
+    {
+        task["view"] = serde_json::to_value(acc.finish(sleep, unread_mentions))?;
     }
     for (req, acc) in requirements.iter_mut().zip(&views.requirements) {
         req["analysisSteps"] = serde_json::to_value(&acc.analysis_acc.steps)?;

@@ -499,7 +499,7 @@ test('repoStore guards FederationSnapshotStore against out-of-order full snapsho
     expect(desktopStore.snapshots()[root].seq).toBe(10);
     expect(desktopStore.snapshots()[root].messages.map(m=>m.id)).toEqual([1,2,3]);
     expect(desktopStore.snapshotStore()!.cursor('local',root)).toEqual({
-      seq:10,stateHash:'h10',afterMessage:3,afterTimeline:20
+      seq:10,stateHash:'h10',afterMessage:3,afterTimeline:20,afterBoardPost:0
     });
 
     snapshotResponse={

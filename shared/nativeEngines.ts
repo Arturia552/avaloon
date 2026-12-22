@@ -380,6 +380,8 @@ export type NativeSnapshotApplyResult={
   cursor?:number|null;
   timelineChanged:boolean;
   afterTimeline:number;
+  boardPostsChanged:boolean;
+  afterBoardPost:number;
 };
 
 export type NativeSnapshotIngestResult={
@@ -393,6 +395,8 @@ export type NativeSnapshotIngestResult={
   cursor?:number|null;
   timelineChanged:boolean;
   afterTimeline:number;
+  boardPostsChanged:boolean;
+  afterBoardPost:number;
   updatedMessages:unknown[];
   appendedMessages:unknown[];
 };
@@ -402,6 +406,7 @@ export type NativeSnapshotCursor={
   stateHash?:string|null;
   afterMessage?:number|null;
   afterTimeline:number;
+  afterBoardPost:number;
 };
 
 export type NativeFederationMachineScope={
@@ -476,14 +481,17 @@ export type NativeActiveSessionSlice={
   tasks:unknown[];
   messages:unknown[];
   timeline:unknown[];
+  boardPosts:unknown[];
   cursor?:number|null;
   afterTimeline:number;
+  afterBoardPost:number;
 };
 
 export interface NativeSnapshotEngine{
   applyRepoSnapshotResponse(prev:unknown|null,response:unknown):NativeSnapshotApplyResult;
   messageCursor(messages:unknown[]):number|null;
   timelineCursor(timeline:unknown[]):number;
+  boardPostCursor(boardPosts:unknown[]):number;
 }
 
 export interface NativeFederationSnapshotStore{
@@ -573,7 +581,8 @@ function isSnapshotEngine(value:NativeSnapshotEngine|null|undefined):value is Na
   return !!value
     && typeof value.applyRepoSnapshotResponse==='function'
     && typeof value.messageCursor==='function'
-    && typeof value.timelineCursor==='function';
+    && typeof value.timelineCursor==='function'
+    && typeof value.boardPostCursor==='function';
 }
 
 export function registerNativeEngines(engines:NativeEngines|null):void{

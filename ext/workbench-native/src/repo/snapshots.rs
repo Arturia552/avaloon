@@ -21,14 +21,44 @@ const SNAPSHOT_MESSAGES: &str = "SELECT m.id,m.requirement,m.role,m.content,m.at
     m.analysis_steps AS 'analysisSteps:json'
     FROM messages m JOIN sessions s ON s.id=m.requirement WHERE s.root=?";
 
+const SNAPSHOT_BOARD_POSTS: &str = "SELECT p.id,p.requirement,p.rev,
+    p.author_kind AS authorKind,p.author_task_id AS authorTaskId,p.author_key AS authorKey,
+    p.kind,p.body,p.mentions AS 'mentions:json',p.reply_to AS replyTo,
+    p.supersedes,p.pinned,p.created_at AS createdAt
+    FROM board_posts p JOIN sessions s ON s.id=p.requirement WHERE s.root=?";
+
+fn snapshot_board_posts(
+    db: &Connection,
+    root: &str,
+    after_board_post: Option<i64>,
+) -> Result<Vec<Value>> {
+    let mut posts = match after_board_post {
+        Some(after_id) => rows(
+            db,
+            &format!("{SNAPSHOT_BOARD_POSTS} AND p.id>? ORDER BY p.id ASC"),
+            params![root, after_id],
+        )?,
+        None => rows(
+            db,
+            &format!("{SNAPSHOT_BOARD_POSTS} ORDER BY p.id ASC"),
+            [root],
+        )?,
+    };
+    for post in &mut posts {
+        post["pinned"] = json!(post["pinned"] == 1);
+    }
+    Ok(posts)
+}
+
 fn snapshot_cursors_valid(
     db: &Connection,
     root: &str,
     compact: bool,
     timeline: i64,
     message: i64,
+    board_post: i64,
 ) -> Result<bool> {
-    if timeline < 0 || message < 0 {
+    if timeline < 0 || message < 0 || board_post < 0 {
         return Ok(false);
     }
     // Compaction can remove the exact cursor row while newer rows still exist.
@@ -39,6 +69,16 @@ fn snapshot_cursors_valid(
                  WHERE s.root=? AND m.id>=? LIMIT 1",
             )?
             .exists(params![root, message])?
+    {
+        return Ok(false);
+    }
+    if board_post > 0
+        && !db
+            .prepare_cached(
+                "SELECT 1 FROM board_posts p JOIN sessions s ON s.id=p.requirement
+                 WHERE s.root=? AND p.id>=? LIMIT 1",
+            )?
+            .exists(params![root, board_post])?
     {
         return Ok(false);
     }
@@ -128,6 +168,10 @@ pub(crate) fn snapshot_response(
     let since_seq = body.get("sinceSeq").and_then(Value::as_i64);
     let after_timeline = body.get("afterTimeline").and_then(Value::as_i64);
     let after_message = body.get("afterMessage").and_then(Value::as_i64);
+    let after_board_post = match body.get("afterBoardPost") {
+        None | Some(Value::Null) => Some(0),
+        Some(v) => v.as_i64(),
+    };
     let client_state_hash = body
         .get("stateHash")
         .and_then(Value::as_str)
@@ -178,12 +222,14 @@ pub(crate) fn snapshot_response(
         let state_same = client_state_hash == Some(state_hash.as_str());
 
         let cursors_in_bounds = since_seq.is_some_and(|since| since >= 0 && since <= seq)
+            && after_board_post.is_some()
             && snapshot_cursors_valid(
                 db,
                 root,
                 compact,
                 after_timeline.unwrap_or(0),
                 after_message.unwrap_or(0),
+                after_board_post.unwrap_or(0),
             )?;
         let effective_after_timeline = if include_timeline {
             after_timeline
@@ -202,9 +248,12 @@ pub(crate) fn snapshot_response(
             }));
         }
 
-        if let (Some(since), Some(after_t), Some(after_m)) =
-            (since_seq, effective_after_timeline, after_message)
-            && cursors_in_bounds
+        if let (Some(since), Some(after_t), Some(after_m), Some(after_b)) = (
+            since_seq,
+            effective_after_timeline,
+            after_message,
+            after_board_post,
+        ) && cursors_in_bounds
             && (body["messageUpdates"] == true || !db.prepare("SELECT 1 FROM messages m JOIN sessions s ON s.id=m.requirement
                 WHERE s.root=? AND m.id<=? AND m.delivery_seq>? LIMIT 1")?
                 .exists(params![root, after_m, since])?)
@@ -224,6 +273,7 @@ pub(crate) fn snapshot_response(
                 params![root, after_m],
             )?);
             viewmodel::attach_message_views(&mut messages);
+            let board_posts = snapshot_board_posts(db, root, Some(after_b))?;
             let (mut timeline, truncated) = if !include_timeline {
                 (Vec::new(), false)
             } else if !remote {
@@ -243,6 +293,7 @@ pub(crate) fn snapshot_response(
             let mut response = json!({"delta": true, "seq": seq, "stateHash": state_hash});
             response["timeline"] = Value::Array(timeline);
             response["messages"] = Value::Array(messages);
+            response["boardPosts"] = Value::Array(board_posts);
             if !state_same {
                 response["repo"] = meta;
                 response["project"] = one(db, "SELECT root FROM projects WHERE root=?", [root])?;
@@ -253,9 +304,7 @@ pub(crate) fn snapshot_response(
             if truncated {
                 response["timelineTruncated"] = json!(true);
             }
-            if include_timeline {
-                fit_remote_snapshot(&mut response, &requirements, REMOTE_PAYLOAD_BYTES)?;
-            }
+            fit_remote_snapshot(&mut response, &requirements, REMOTE_PAYLOAD_BYTES)?;
             return Ok(response);
         }
 
@@ -265,6 +314,7 @@ pub(crate) fn snapshot_response(
             [root],
         )?;
         viewmodel::attach_message_views(&mut messages);
+        let board_posts = snapshot_board_posts(db, root, None)?;
         let (mut timeline, truncated) = if !include_timeline {
             (Vec::new(), false)
         } else if !remote {
@@ -292,12 +342,11 @@ pub(crate) fn snapshot_response(
         response["tasks"] = Value::Array(tasks);
         response["spaces"] = Value::Array(spaces);
         response["timeline"] = Value::Array(timeline);
+        response["boardPosts"] = Value::Array(board_posts);
         if truncated {
             response["timelineTruncated"] = json!(true);
         }
-        if include_timeline {
-            fit_remote_snapshot(&mut response, &requirements, REMOTE_PAYLOAD_BYTES)?;
-        }
+        fit_remote_snapshot(&mut response, &requirements, REMOTE_PAYLOAD_BYTES)?;
         Ok(response)
     })
 }
@@ -496,28 +545,118 @@ fn fit_remote_snapshot(
     requirements: &[Value],
     budget_bytes: usize,
 ) -> Result<()> {
-    if json_byte_len(response)? <= budget_bytes
-        || response["timeline"]
+    let mut current_bytes = json_byte_len(response)?;
+    if current_bytes <= budget_bytes {
+        return Ok(());
+    }
+
+    if response["timeline"]
+        .as_array()
+        .is_some_and(|rows| rows.len() >= 2)
+    {
+        response["timelineTruncated"] = json!(true);
+        current_bytes = json_byte_len(response)?;
+        let timeline = response["timeline"]
+            .as_array_mut()
+            .expect("checked timeline");
+        let row_sizes: Vec<usize> = timeline
+            .iter()
+            .map(|row| json_byte_len(row).map(|n| n + 1))
+            .collect::<Result<_>>()?;
+        let mut keep = vec![true; timeline.len()];
+
+        // Preserve the last row so the client's afterTimeline cursor stays at the latest ID.
+        let protected_last = timeline.len().saturating_sub(1);
+
+        // 1. Evict timeline rows of oldest terminal sessions first.
+        for req in requirements {
+            if current_bytes <= budget_bytes {
+                break;
+            }
+            if !is_terminal_session_state(req["state"].as_str()) {
+                continue;
+            }
+            let Some(rid) = req["id"].as_str() else {
+                continue;
+            };
+            for (idx, row) in timeline.iter().enumerate() {
+                if current_bytes <= budget_bytes {
+                    break;
+                }
+                if idx != protected_last && keep[idx] && row["requirement"].as_str() == Some(rid) {
+                    keep[idx] = false;
+                    current_bytes = current_bytes.saturating_sub(row_sizes[idx]);
+                }
+            }
+        }
+
+        // 2. If still over budget, evict remaining timeline rows from oldest to newest.
+        for (idx, &size) in row_sizes.iter().enumerate() {
+            if current_bytes <= budget_bytes {
+                break;
+            }
+            if idx != protected_last && keep[idx] {
+                keep[idx] = false;
+                current_bytes = current_bytes.saturating_sub(size);
+            }
+        }
+
+        let mut idx = 0;
+        timeline.retain(|_| {
+            let retain = keep[idx];
+            idx += 1;
+            retain
+        });
+        current_bytes = json_byte_len(response)?;
+    }
+
+    if current_bytes <= budget_bytes
+        || response["boardPosts"]
             .as_array()
             .is_none_or(|rows| rows.len() < 2)
     {
         return Ok(());
     }
-    response["timelineTruncated"] = json!(true);
-    let mut current_bytes = json_byte_len(response)?;
-    let timeline = response["timeline"]
+
+    response["boardPostsTruncated"] = json!(true);
+    current_bytes = json_byte_len(response)?;
+    let posts = response["boardPosts"]
         .as_array_mut()
-        .expect("checked timeline");
-    let row_sizes: Vec<usize> = timeline
+        .expect("checked boardPosts");
+    let row_sizes: Vec<usize> = posts
         .iter()
         .map(|row| json_byte_len(row).map(|n| n + 1))
         .collect::<Result<_>>()?;
-    let mut keep = vec![true; timeline.len()];
+    let mut keep = vec![true; posts.len()];
 
-    // Preserve the last row so the client's afterTimeline cursor stays at the latest ID.
-    let protected_last = timeline.len().saturating_sub(1);
+    // Preserve the last row so the client's afterBoardPost cursor stays at the latest ID.
+    let protected_last = posts.len().saturating_sub(1);
 
-    // 1. Evict timeline rows of oldest terminal sessions first.
+    let superseded_ids: HashSet<(String, i64)> = posts
+        .iter()
+        .filter_map(|row| {
+            let rid = row["requirement"].as_str()?;
+            let superseded = row["supersedes"].as_i64()?;
+            Some((rid.to_owned(), superseded))
+        })
+        .collect();
+
+    // 1. Evict superseded board posts first.
+    for (idx, row) in posts.iter().enumerate() {
+        if current_bytes <= budget_bytes {
+            break;
+        }
+        if idx != protected_last
+            && keep[idx]
+            && let (Some(rid), Some(pid)) = (row["requirement"].as_str(), row["id"].as_i64())
+            && superseded_ids.contains(&(rid.to_owned(), pid))
+        {
+            keep[idx] = false;
+            current_bytes = current_bytes.saturating_sub(row_sizes[idx]);
+        }
+    }
+
+    // 2. Evict board posts of oldest terminal sessions next.
     for req in requirements {
         if current_bytes <= budget_bytes {
             break;
@@ -528,7 +667,7 @@ fn fit_remote_snapshot(
         let Some(rid) = req["id"].as_str() else {
             continue;
         };
-        for (idx, row) in timeline.iter().enumerate() {
+        for (idx, row) in posts.iter().enumerate() {
             if current_bytes <= budget_bytes {
                 break;
             }
@@ -539,7 +678,20 @@ fn fit_remote_snapshot(
         }
     }
 
-    // 2. If still over budget, evict remaining timeline rows from oldest to newest.
+    // 3. Evict non-pinned, non-contract board posts from oldest to newest.
+    for (idx, row) in posts.iter().enumerate() {
+        if current_bytes <= budget_bytes {
+            break;
+        }
+        let pinned = row["pinned"].as_bool().unwrap_or(false);
+        let is_contract = row["kind"].as_str() == Some("contract");
+        if idx != protected_last && keep[idx] && !pinned && !is_contract {
+            keep[idx] = false;
+            current_bytes = current_bytes.saturating_sub(row_sizes[idx]);
+        }
+    }
+
+    // 4. If still over budget, evict remaining oldest posts while keeping protected_last.
     for (idx, &size) in row_sizes.iter().enumerate() {
         if current_bytes <= budget_bytes {
             break;
@@ -551,7 +703,7 @@ fn fit_remote_snapshot(
     }
 
     let mut idx = 0;
-    timeline.retain(|_| {
+    posts.retain(|_| {
         let retain = keep[idx];
         idx += 1;
         retain

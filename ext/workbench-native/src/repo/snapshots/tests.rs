@@ -13,16 +13,451 @@ fn snapshot_cursors_respect_root_visibility_and_gaps() -> Result<()> {
                        (3,'s','user','a'),(6,'o','user','b');
                    INSERT INTO timeline(id,requirement,at,event) VALUES
                        (3,'s',0,'{"kind":"stage"}'),(4,'s',0,'{"kind":"usage"}'),
-                       (5,'s',0,'{"kind":"acp"}'),(6,'o',0,'{"kind":"stage"}');"#,
+                       (5,'s',0,'{"kind":"acp"}'),(6,'o',0,'{"kind":"stage"}');
+                   INSERT INTO board_posts(id,requirement,rev,author_kind,author_key,kind,body,mentions,pinned,created_at) VALUES
+                       (4,'s',1,'coordinator','coordinator','contract','v1','[]',1,100),
+                       (8,'o',1,'coordinator','coordinator','contract','other','[]',0,200);"#,
         )?;
-        assert!(snapshot_cursors_valid(db, "root", true, 2, 2)?);
-        assert!(snapshot_cursors_valid(db, "root", true, 3, 3)?);
-        assert!(!snapshot_cursors_valid(db, "root", true, 4, 3)?);
-        assert!(snapshot_cursors_valid(db, "root", false, 4, 3)?);
-        assert!(!snapshot_cursors_valid(db, "root", false, 5, 0)?);
-        assert!(!snapshot_cursors_valid(db, "root", false, 0, 4)?);
-        assert!(!snapshot_cursors_valid(db, "root", false, -1, 0)?);
-        assert!(!snapshot_cursors_valid(db, "root", false, 0, -1)?);
+        assert!(snapshot_cursors_valid(db, "root", true, 2, 2, 0)?);
+        assert!(snapshot_cursors_valid(db, "root", true, 3, 3, 4)?);
+        assert!(snapshot_cursors_valid(db, "root", true, 3, 3, 2)?);
+        assert!(!snapshot_cursors_valid(db, "root", true, 4, 3, 4)?);
+        assert!(snapshot_cursors_valid(db, "root", false, 4, 3, 4)?);
+        assert!(!snapshot_cursors_valid(db, "root", false, 5, 0, 0)?);
+        assert!(!snapshot_cursors_valid(db, "root", false, 0, 4, 0)?);
+        assert!(!snapshot_cursors_valid(db, "root", false, 0, 0, 5)?);
+        assert!(!snapshot_cursors_valid(db, "root", false, 0, 0, 8)?);
+        assert!(!snapshot_cursors_valid(db, "root", false, -1, 0, 0)?);
+        assert!(!snapshot_cursors_valid(db, "root", false, 0, -1, 0)?);
+        assert!(!snapshot_cursors_valid(db, "root", false, 0, 0, -1)?);
         Ok(())
     })
+}
+
+fn seed_task(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    key: &str,
+    state: &str,
+    enabled: i64,
+    ordinal: i64,
+) -> Result<()> {
+    let def = json!({
+        "key": key,
+        "title": key,
+        "delivery": key,
+        "dependsOn": [],
+        "paths": [],
+        "reusePaths": [],
+        "reuseAttempt": null,
+        "workspace": "worktree"
+    })
+    .to_string();
+    db.execute(
+        "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![task_id, requirement, key, def, ordinal, state, enabled],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn snapshot_delivers_incremental_board_posts_and_task_sleep_mentions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let st = State::open(dir.path())?;
+    st.repos
+        .lock()
+        .expect("repos lock poisoned")
+        .insert("root".into(), json!({"root": "root", "branch": "main"}));
+    st.repos
+        .lock()
+        .expect("repos lock poisoned")
+        .insert("other".into(), json!({"root": "other", "branch": "main"}));
+
+    let limits = board::BoardCircuitLimits::default();
+    let (p1_id, p2_id, p3_id, p4_id, p5_id) = st.write("root", |db| {
+        db.execute_batch(
+            "INSERT INTO projects VALUES('root'),('other');
+             INSERT INTO sessions(id,root,goal,state,rev,branch,base) VALUES
+                 ('s1','root','主会话','running',2,'main','base'),
+                 ('s_other','other','外部仓库','running',1,'main','base');",
+        )?;
+        seed_task(db, "s1", "t-api", "api", "running", 1, 0)?;
+        seed_task(db, "s1", "t-ui", "ui", "sleeping", 1, 1)?;
+        seed_task(db, "s1", "t-ui-old", "ui", "sleeping", 0, 2)?;
+
+        let p1 = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: String::new(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Contract,
+                body: "初版接口契约".into(),
+                mentions: vec!["ui".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: true,
+            },
+            &limits,
+        )?;
+        // Advance ui read cursor past p1, then record sleep intent at watermark p1.
+        board::read_posts(
+            db,
+            "s1",
+            &board::BoardReadQuery {
+                cursor_task_id: Some("t-ui".into()),
+                advance_cursor: true,
+                ..Default::default()
+            },
+        )?;
+        let sleep_outcome = board::record_sleep_intent(
+            db,
+            &board::BoardSleepInput {
+                requirement: "s1".into(),
+                task_id: "t-ui".into(),
+                after_post_id: Some(p1.id),
+                reason: "等待 api 定稿".into(),
+                wait_for: vec!["@api".into()],
+            },
+        )?;
+        assert!(matches!(sleep_outcome, board::BoardSleepOutcome::Sleeping { .. }));
+
+        // p2 authored by ui itself (should not count as unread mention for ui).
+        let p2 = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Worker,
+                author_task_id: Some("t-ui".into()),
+                author_key: "ui".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Question,
+                body: "请问返回字段名".into(),
+                mentions: vec!["api".into()],
+                reply_to: Some(p1.id),
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        // p3 replies to ui's p2 without explicit @ui -> counts as unread mention for ui, until superseded by p4.
+        let p3 = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Worker,
+                author_task_id: Some("t-api".into()),
+                author_key: "api".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Answer,
+                body: "旧回复".into(),
+                mentions: vec![],
+                reply_to: Some(p2.id),
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        // p4 supersedes p3 and replies to ui's p2 -> counts as 1 unread mention for ui (p3 excluded).
+        let p4 = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Worker,
+                author_task_id: Some("t-api".into()),
+                author_key: "api".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Answer,
+                body: "最终回复".into(),
+                mentions: vec![],
+                reply_to: Some(p2.id),
+                supersedes: Some(p3.id),
+                pinned: false,
+            },
+            &limits,
+        )?;
+        // p5 explicitly mentions ui -> counts as 2nd unread mention for ui.
+        let p5 = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Notice,
+                body: "请 @ui 核对".into(),
+                mentions: vec!["ui".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        // Post in another repo root must never leak into "root" snapshot.
+        board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s_other".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Notice,
+                body: "other root".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        Ok((p1.id, p2.id, p3.id, p4.id, p5.id))
+    })?;
+
+    let full = snapshot_response(&st, "root", &json!({}), false)?;
+    let posts = full["boardPosts"].as_array().context("missing boardPosts")?;
+    let ids: Vec<i64> = posts.iter().map(|p| p["id"].as_i64().unwrap()).collect();
+    assert_eq!(ids, vec![p1_id, p2_id, p3_id, p4_id, p5_id]);
+
+    // Verify exact camelCase schema on boardPosts entries.
+    assert_eq!(posts[0]["requirement"], "s1");
+    assert_eq!(posts[0]["rev"], 2);
+    assert_eq!(posts[0]["authorKind"], "coordinator");
+    assert!(posts[0]["authorTaskId"].is_null());
+    assert_eq!(posts[0]["authorKey"], "coordinator");
+    assert_eq!(posts[0]["kind"], "contract");
+    assert_eq!(posts[0]["body"], "初版接口契约");
+    assert_eq!(posts[0]["mentions"], json!(["ui"]));
+    assert!(posts[0]["replyTo"].is_null());
+    assert!(posts[0]["supersedes"].is_null());
+    assert_eq!(posts[0]["pinned"], json!(true));
+    assert!(posts[0]["createdAt"].is_i64());
+
+    assert_eq!(posts[3]["authorKind"], "worker");
+    assert_eq!(posts[3]["authorTaskId"], "t-api");
+    assert_eq!(posts[3]["replyTo"], p2_id);
+    assert_eq!(posts[3]["supersedes"], p3_id);
+    assert_eq!(posts[3]["pinned"], json!(false));
+
+    // Verify TaskView.sleep and TaskView.unreadMentions.
+    let tasks = full["tasks"].as_array().context("missing tasks")?;
+    let find_task = |tid: &str| {
+        tasks
+            .iter()
+            .find(|t| t["id"].as_str() == Some(tid))
+            .expect("task exists")
+    };
+    let ui_view = &find_task("t-ui")["view"];
+    assert_eq!(
+        ui_view["sleep"],
+        json!({
+            "reason": "等待 api 定稿",
+            "waitFor": ["api"],
+            "sincePostId": p1_id
+        })
+    );
+    assert_eq!(ui_view["unreadMentions"], 2);
+
+    let api_view = &find_task("t-api")["view"];
+    assert!(api_view["sleep"].is_null());
+    assert_eq!(api_view["unreadMentions"], 1);
+
+    let disabled_ui_view = &find_task("t-ui-old")["view"];
+    assert!(disabled_ui_view["sleep"].is_null());
+    assert_eq!(disabled_ui_view["unreadMentions"], 0);
+
+    // Matching seq/stateHash/cursors returns unchanged.
+    let seq1 = full["seq"].as_i64().unwrap();
+    let hash1 = full["stateHash"].as_str().unwrap().to_owned();
+    let unchanged = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq1,
+            "stateHash": hash1,
+            "afterTimeline": 0,
+            "afterMessage": 0,
+            "afterBoardPost": p5_id,
+            "compact": true,
+            "includeTimeline": false
+        }),
+        true,
+    )?;
+    assert_eq!(unchanged["unchanged"], json!(true));
+
+    // New post with no mentions keeps stateHash identical and streams only the new board post in delta.
+    let p6_id = st.write("root", |db| {
+        Ok(board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::System,
+                author_task_id: None,
+                author_key: "system".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Status,
+                body: "心跳正常".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?
+        .id)
+    })?;
+
+    let delta = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq1,
+            "stateHash": hash1,
+            "afterTimeline": 0,
+            "afterMessage": 0,
+            "afterBoardPost": p5_id,
+            "compact": true,
+            "includeTimeline": false
+        }),
+        true,
+    )?;
+    assert_eq!(delta["delta"], json!(true));
+    assert!(delta.get("tasks").is_none());
+    let delta_posts = delta["boardPosts"].as_array().context("delta boardPosts")?;
+    assert_eq!(delta_posts.len(), 1);
+    assert_eq!(delta_posts[0]["id"], p6_id);
+
+    // Out-of-bounds afterBoardPost falls back to a full snapshot.
+    let fallback = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": delta["seq"],
+            "stateHash": delta["stateHash"],
+            "afterTimeline": 0,
+            "afterMessage": 0,
+            "afterBoardPost": p6_id + 100
+        }),
+        false,
+    )?;
+    assert!(fallback.get("delta").is_none());
+    assert!(fallback.get("unchanged").is_none());
+    assert_eq!(fallback["boardPosts"].as_array().unwrap().len(), 6);
+
+    // Advancing read cursor and clearing sleep state refreshes TaskView even without new timeline rows.
+    let seq2 = delta["seq"].as_i64().unwrap();
+    let hash2 = delta["stateHash"].as_str().unwrap().to_owned();
+    st.write("root", |db| {
+        board::read_posts(
+            db,
+            "s1",
+            &board::BoardReadQuery {
+                cursor_task_id: Some("t-ui".into()),
+                advance_cursor: true,
+                ..Default::default()
+            },
+        )?;
+        board::clear_sleep_state(db, "s1", "t-ui")?;
+        db.execute("UPDATE tasks SET state='running' WHERE id='t-ui'", [])?;
+        Ok(())
+    })?;
+    let after_wake = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq2,
+            "stateHash": hash2,
+            "afterTimeline": 0,
+            "afterMessage": 0,
+            "afterBoardPost": p6_id,
+            "includeTimeline": false
+        }),
+        false,
+    )?;
+    assert_eq!(after_wake["delta"], json!(true));
+    assert_ne!(after_wake["stateHash"], hash2);
+    let updated_ui = after_wake["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "t-ui")
+        .unwrap();
+    assert!(updated_ui["view"]["sleep"].is_null());
+    assert_eq!(updated_ui["view"]["unreadMentions"], 0);
+    Ok(())
+}
+
+#[test]
+fn fit_remote_snapshot_trims_board_posts_by_priority_and_preserves_latest_cursor() -> Result<()> {
+    let requirements = vec![
+        json!({"id": "s_done", "state": "merged"}),
+        json!({"id": "s_active", "state": "running"}),
+    ];
+    let pad = "x".repeat(400);
+    let post = |id: i64, req: &str, kind: &str, pinned: bool, supersedes: Option<i64>| {
+        json!({
+            "id": id,
+            "requirement": req,
+            "rev": 1,
+            "authorKind": "coordinator",
+            "authorTaskId": null,
+            "authorKey": "coordinator",
+            "kind": kind,
+            "body": format!("post-{id}-{pad}"),
+            "mentions": [],
+            "replyTo": null,
+            "supersedes": supersedes,
+            "pinned": pinned,
+            "createdAt": 1000 + id
+        })
+    };
+
+    let mut response = json!({
+        "seq": 1,
+        "timeline": [],
+        "boardPosts": [
+            post(1, "s_active", "contract", true, None),
+            post(2, "s_done", "contract", true, None),
+            post(3, "s_active", "status", false, None),
+            post(4, "s_active", "contract", true, Some(1)),
+            post(5, "s_active", "status", false, None),
+        ]
+    });
+
+    // Budget sized to keep roughly two posts (the active pinned contract #4 and protected last #5).
+    let two_post_budget = json_byte_len(&json!({
+        "seq": 1,
+        "timeline": [],
+        "boardPostsTruncated": true,
+        "boardPosts": [
+            post(4, "s_active", "contract", true, Some(1)),
+            post(5, "s_active", "status", false, None),
+        ]
+    }))?;
+
+    fit_remote_snapshot(&mut response, &requirements, two_post_budget)?;
+    assert_eq!(response["boardPostsTruncated"], json!(true));
+    assert!(json_byte_len(&response)? <= two_post_budget);
+    let kept_ids: Vec<i64> = response["boardPosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_i64().unwrap())
+        .collect();
+    // Superseded #1, terminal #2, and non-pinned status #3 are evicted before active pinned contract #4;
+    // latest #5 is always preserved so afterBoardPost never regresses.
+    assert_eq!(kept_ids, vec![4, 5]);
+    Ok(())
 }

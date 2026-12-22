@@ -82,12 +82,25 @@ function webTimelineCursor(timeline:unknown[]):number{
   return max;
 }
 
+function webBoardPostCursor(boardPosts:unknown[]):number{
+  let max=0;
+  for(const item of boardPosts){
+    const id=isRecord(item)?item.id:undefined;
+    if(typeof id==='number' && Number.isSafeInteger(id) && id>max)max=id;
+  }
+  return max;
+}
+
 function webSnapMessageCursor(snap:Record<string,unknown>|null):number|null{
   return Array.isArray(snap?.messages)?webMessageCursor(snap.messages):0;
 }
 
 function webSnapTimelineCursor(snap:Record<string,unknown>|null):number{
   return Array.isArray(snap?.timeline)?webTimelineCursor(snap.timeline):0;
+}
+
+function webSnapBoardPostCursor(snap:Record<string,unknown>|null):number{
+  return Array.isArray(snap?.boardPosts)?webBoardPostCursor(snap.boardPosts):0;
 }
 
 function sameParsedAttachmentsForWeb(a:unknown,b:unknown):boolean{
@@ -110,7 +123,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
     attachmentsChanged:[],
     cursor:webSnapMessageCursor(prev),
     timelineChanged:false,
-    afterTimeline:webSnapTimelineCursor(prev)
+    afterTimeline:webSnapTimelineCursor(prev),
+    boardPostsChanged:false,
+    afterBoardPost:webSnapBoardPostCursor(prev)
   });
   const unchanged=(snap:Record<string,unknown>):NativeSnapshotApplyResult=>({
     kind:'unchanged',
@@ -120,7 +135,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
     attachmentsChanged:[],
     cursor:webSnapMessageCursor(snap),
     timelineChanged:false,
-    afterTimeline:webSnapTimelineCursor(snap)
+    afterTimeline:webSnapTimelineCursor(snap),
+    boardPostsChanged:false,
+    afterBoardPost:webSnapBoardPostCursor(snap)
   });
   if(!isRecord(responseRaw))return ignored();
   const prevSeq=typeof prev?.seq==='number'?prev.seq:-Infinity;
@@ -143,7 +160,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
       attachmentsChanged:[],
       cursor:webSnapMessageCursor(merged),
       timelineChanged:false,
-      afterTimeline:webSnapTimelineCursor(merged)
+      afterTimeline:webSnapTimelineCursor(merged),
+      boardPostsChanged:false,
+      afterBoardPost:webSnapBoardPostCursor(merged)
     };
   }
 
@@ -222,6 +241,38 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
       }
     }
 
+    const prevBoardPosts=Array.isArray(prev.boardPosts)?cloneJson(prev.boardPosts as unknown[]):[];
+    const boardPosts=liveReqs?prevBoardPosts.filter(isLive):prevBoardPosts;
+    let boardPostsChanged=boardPosts.length<prevBoardPosts.length;
+    if(Array.isArray(responseRaw.boardPosts) && responseRaw.boardPosts.length){
+      const byId=new Map<number|string,number>();
+      boardPosts.forEach((p,i)=>{
+        const id=isRecord(p)?p.id:undefined;
+        if(typeof id==='number' || typeof id==='string')byId.set(id,i);
+      });
+      for(const rawItem of responseRaw.boardPosts){
+        if(!isLive(rawItem))continue;
+        const item=cloneJson(rawItem);
+        const id=isRecord(item) && (typeof item.id==='number' || typeof item.id==='string')?item.id:undefined;
+        if(id!==undefined){
+          const idx=byId.get(id);
+          if(idx!==undefined){
+            if(JSON.stringify(boardPosts[idx])!==JSON.stringify(item)){
+              boardPosts[idx]=item;
+              boardPostsChanged=true;
+            }
+          }else{
+            byId.set(id,boardPosts.length);
+            boardPosts.push(item);
+            boardPostsChanged=true;
+          }
+        }else{
+          boardPosts.push(item);
+          boardPostsChanged=true;
+        }
+      }
+    }
+
     const out:Record<string,unknown>={seq:respSeq};
     for(const key of ['stateHash','cached','repo','project','spaces'] as const){
       const val=responseRaw[key]!==undefined && responseRaw[key]!==null?responseRaw[key]:prev[key];
@@ -232,6 +283,7 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
     if(tasks!==undefined)out.tasks=cloneJson(tasks);
     out.messages=messages;
     out.timeline=timeline;
+    out.boardPosts=boardPosts;
     return {
       kind:'updated',
       snapshot:out,
@@ -241,7 +293,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
       attachmentsChanged,
       cursor,
       timelineChanged,
-      afterTimeline:webTimelineCursor(timeline)
+      afterTimeline:webTimelineCursor(timeline),
+      boardPostsChanged,
+      afterBoardPost:webBoardPostCursor(boardPosts)
     };
   }
 
@@ -261,7 +315,9 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
     attachmentsChanged:[],
     cursor:webSnapMessageCursor(next),
     timelineChanged:true,
-    afterTimeline:webSnapTimelineCursor(next)
+    afterTimeline:webSnapTimelineCursor(next),
+    boardPostsChanged:true,
+    afterBoardPost:webSnapBoardPostCursor(next)
   };
 }
 
@@ -358,18 +414,21 @@ function webSearchSnapshotSessions(
 const webSnapshotEngine:NativeSnapshotEngine={
   applyRepoSnapshotResponse:webApplyRepoSnapshotResponse,
   messageCursor:webMessageCursor,
-  timelineCursor:webTimelineCursor
+  timelineCursor:webTimelineCursor,
+  boardPostCursor:webBoardPostCursor
 };
 
+type StoredWebSnapshot=RepoSnapshot & {boardPosts?:unknown[]};
+
 class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
-  private readonly machines=new Map<string,Map<string,RepoSnapshot>>();
+  private readonly machines=new Map<string,Map<string,StoredWebSnapshot>>();
   private disposed=false;
 
   private assertAlive():void{
     if(this.disposed)throw new Error('FederationSnapshotStore 已释放');
   }
 
-  private getStored(pcId:string,root:string):RepoSnapshot|null{
+  private getStored(pcId:string,root:string):StoredWebSnapshot|null{
     return this.machines.get(pcId)?.get(root)??null;
   }
 
@@ -392,7 +451,7 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
     const outcome=webApplyRepoSnapshotResponse(prev,response);
     let stored=prev;
     if(outcome.kind==='updated' && isRecord(outcome.snapshot)){
-      stored=outcome.snapshot as unknown as RepoSnapshot;
+      stored=outcome.snapshot as unknown as StoredWebSnapshot;
       let repos=this.machines.get(pcId);
       if(!repos){
         repos=new Map();
@@ -418,6 +477,8 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
       cursor:outcome.cursor??null,
       timelineChanged:outcome.timelineChanged,
       afterTimeline:outcome.afterTimeline,
+      boardPostsChanged:outcome.boardPostsChanged,
+      afterBoardPost:outcome.afterBoardPost,
       updatedMessages,
       appendedMessages
     };
@@ -476,6 +537,7 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
       spaces:[],
       messages:[],
       timeline:[],
+      boardPosts:[],
       tasks
     };
   }
@@ -485,6 +547,7 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
     const stored=this.getStored(pcId,root);
     if(!stored)return null;
     const req=requirementId?stored.requirements.find(r=>r.id===requirementId):undefined;
+    const storedBoardPosts=Array.isArray(stored.boardPosts)?stored.boardPosts:[];
     return {
       seq:stored.seq,
       stateHash:stored.stateHash??null,
@@ -495,8 +558,10 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
       tasks:requirementId?cloneJson(stored.tasks.filter(t=>t.requirement===requirementId)):[],
       messages:requirementId?cloneJson(stored.messages.filter(m=>m.requirement===requirementId)):[],
       timeline:requirementId?cloneJson(stored.timeline.filter(t=>t.requirement===requirementId)):[],
+      boardPosts:requirementId?cloneJson(storedBoardPosts.filter(p=>isRecord(p) && p.requirement===requirementId)):[],
       cursor:webMessageCursor(stored.messages),
-      afterTimeline:webTimelineCursor(stored.timeline)
+      afterTimeline:webTimelineCursor(stored.timeline),
+      afterBoardPost:webBoardPostCursor(storedBoardPosts)
     };
   }
 
@@ -504,11 +569,13 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
     this.assertAlive();
     const stored=this.getStored(pcId,root);
     if(!stored)return null;
+    const storedBoardPosts=Array.isArray(stored.boardPosts)?stored.boardPosts:[];
     return {
       seq:stored.seq,
       stateHash:stored.stateHash??null,
       afterMessage:webMessageCursor(stored.messages),
-      afterTimeline:webTimelineCursor(stored.timeline)
+      afterTimeline:webTimelineCursor(stored.timeline),
+      afterBoardPost:webBoardPostCursor(storedBoardPosts)
     };
   }
 

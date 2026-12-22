@@ -2053,6 +2053,10 @@ macro_rules! define_nsh_snapshot_engine {
             pub timeline_changed: bool,
             /// Monotonic max numeric timeline event ID.
             pub after_timeline: i64,
+            /// Whether `boardPosts` changed relative to `prev`.
+            pub board_posts_changed: bool,
+            /// Monotonic max numeric board post ID.
+            pub after_board_post: i64,
         }
 
         impl From<snapshot_engine::SnapshotApplyOutcome> for SnapshotApplyResult {
@@ -2072,6 +2076,8 @@ macro_rules! define_nsh_snapshot_engine {
                     cursor: outcome.cursor,
                     timeline_changed: outcome.timeline_changed,
                     after_timeline: outcome.after_timeline,
+                    board_posts_changed: outcome.board_posts_changed,
+                    after_board_post: outcome.after_board_post,
                 }
             }
         }
@@ -2103,6 +2109,10 @@ macro_rules! define_nsh_snapshot_engine {
             pub timeline_changed: bool,
             /// Monotonic max numeric timeline event ID.
             pub after_timeline: i64,
+            /// Whether `boardPosts` changed relative to the prior stored snapshot.
+            pub board_posts_changed: bool,
+            /// Monotonic max numeric board post ID.
+            pub after_board_post: i64,
             /// Updated message objects aligned 1-to-1 with `updated` when `can_track_delta` is true.
             pub updated_messages: Vec<Value>,
             /// Newly appended message objects when `can_track_delta` is true.
@@ -2122,6 +2132,8 @@ macro_rules! define_nsh_snapshot_engine {
                     cursor: outcome.cursor,
                     timeline_changed: outcome.timeline_changed,
                     after_timeline: outcome.after_timeline,
+                    board_posts_changed: outcome.board_posts_changed,
+                    after_board_post: outcome.after_board_post,
                     updated_messages: outcome.updated_messages,
                     appended_messages: outcome.appended_messages,
                 }
@@ -2142,6 +2154,8 @@ macro_rules! define_nsh_snapshot_engine {
             pub after_message: Option<i64>,
             /// Monotonic max numeric timeline event ID.
             pub after_timeline: i64,
+            /// Monotonic max numeric board post ID.
+            pub after_board_post: i64,
         }
 
         impl From<snapshot_engine::SnapshotCursor> for SnapshotCursor {
@@ -2151,6 +2165,7 @@ macro_rules! define_nsh_snapshot_engine {
                     state_hash: cursor.state_hash,
                     after_message: cursor.after_message,
                     after_timeline: cursor.after_timeline,
+                    after_board_post: cursor.after_board_post,
                 }
             }
         }
@@ -2470,11 +2485,15 @@ macro_rules! define_nsh_snapshot_engine {
             pub messages: Vec<Value>,
             /// Timeline events belonging to `requirement_id`.
             pub timeline: Vec<Value>,
+            /// Board posts belonging to `requirement_id`.
+            pub board_posts: Vec<Value>,
             /// Full-repo monotonic message cursor.
             #[prop(skip_none)]
             pub cursor: Option<i64>,
             /// Full-repo monotonic timeline cursor.
             pub after_timeline: i64,
+            /// Full-repo monotonic board post cursor.
+            pub after_board_post: i64,
         }
 
         impl From<snapshot_engine::ActiveSessionSlice> for ActiveSessionSlice {
@@ -2489,8 +2508,10 @@ macro_rules! define_nsh_snapshot_engine {
                     tasks: slice.tasks,
                     messages: slice.messages,
                     timeline: slice.timeline,
+                    board_posts: slice.board_posts,
                     cursor: slice.cursor,
                     after_timeline: slice.after_timeline,
+                    after_board_post: slice.after_board_post,
                 }
             }
         }
@@ -2520,6 +2541,11 @@ macro_rules! define_nsh_snapshot_engine {
             /// Computes the monotonic max numeric timeline event ID (`0` for empty).
             pub fn timeline_cursor(timeline: Vec<Value>) -> i64 {
                 snapshot_engine::timeline_cursor(&timeline)
+            }
+
+            /// Computes the monotonic max numeric board post ID (`0` for empty).
+            pub fn board_post_cursor(board_posts: Vec<Value>) -> i64 {
+                snapshot_engine::board_post_cursor(&board_posts)
             }
         }
 
