@@ -69,3 +69,42 @@ CREATE TABLE composer_predict_config(
     model_config TEXT
 ) STRICT;
 INSERT INTO composer_predict_config(id,enabled,model_config) VALUES(1,1,NULL);
+
+CREATE TABLE board_posts(
+    id INTEGER PRIMARY KEY,
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    rev INTEGER NOT NULL DEFAULT 0 CHECK(rev>=0),
+    author_kind TEXT NOT NULL CHECK(author_kind IN ('coordinator','worker','user','system')),
+    author_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    author_key TEXT NOT NULL CHECK(length(author_key)>0),
+    author_attempt TEXT,
+    kind TEXT NOT NULL CHECK(kind IN ('contract','decision','question','answer','request','handoff','blocker','status','notice')),
+    body TEXT NOT NULL CHECK(length(body)>0),
+    mentions TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(mentions) AND json_type(mentions)='array'),
+    reply_to INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
+    supersedes INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX board_posts_session ON board_posts(requirement,id);
+CREATE INDEX board_posts_kind ON board_posts(requirement,kind,id);
+CREATE INDEX board_posts_author_task ON board_posts(requirement,author_task_id,id) WHERE author_task_id IS NOT NULL;
+CREATE INDEX board_posts_pinned ON board_posts(requirement,id) WHERE pinned=1;
+CREATE INDEX board_posts_supersedes ON board_posts(requirement,supersedes) WHERE supersedes IS NOT NULL;
+CREATE INDEX board_posts_reply_to ON board_posts(requirement,reply_to) WHERE reply_to IS NOT NULL;
+
+CREATE TABLE board_cursors(
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL CHECK(length(task_id)>0),
+    last_read_post_id INTEGER NOT NULL DEFAULT 0 CHECK(last_read_post_id>=0),
+    sleep_after_post_id INTEGER CHECK(sleep_after_post_id IS NULL OR sleep_after_post_id>=0),
+    sleep_reason TEXT,
+    sleep_wait_for TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(sleep_wait_for) AND json_type(sleep_wait_for)='array'),
+    wake_count INTEGER NOT NULL DEFAULT 0 CHECK(wake_count>=0),
+    rework_wake_count INTEGER NOT NULL DEFAULT 0 CHECK(rework_wake_count>=0),
+    last_waker_key TEXT,
+    ping_pong_count INTEGER NOT NULL DEFAULT 0 CHECK(ping_pong_count>=0),
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(requirement,task_id)
+) STRICT;
+CREATE INDEX board_cursors_sleeping ON board_cursors(requirement,task_id) WHERE sleep_after_post_id IS NOT NULL;

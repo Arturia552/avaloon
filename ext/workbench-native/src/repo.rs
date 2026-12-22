@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+pub(crate) mod board;
 mod candidate;
 pub(crate) mod commit;
 pub(crate) mod coordinator;

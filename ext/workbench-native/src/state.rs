@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 128;
+pub const SCHEMA: i64 = 129;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -382,6 +382,7 @@ pub struct State {
     gates: GateRegistry<Mutex<()>>,
     worktrees: GateRegistry<tokio::sync::Mutex<()>>,
     peer_transport: Mutex<Arc<dyn crate::handoff::PeerTransport>>,
+    board_event_hook: Mutex<Arc<dyn crate::repo::board::BoardEventHook>>,
 }
 impl State {
     /// Accepts grouped account quota from ACP /usage.
@@ -407,7 +408,7 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=127)
+                    matches!(version, 120..=128)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
@@ -542,6 +543,49 @@ impl State {
                      ) STRICT;
                      INSERT OR IGNORE INTO composer_predict_config(id) VALUES(1);",
                 )?;
+                if version < 129 {
+                    tx.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS board_posts(
+                            id INTEGER PRIMARY KEY,
+                            requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                            rev INTEGER NOT NULL DEFAULT 0 CHECK(rev>=0),
+                            author_kind TEXT NOT NULL CHECK(author_kind IN ('coordinator','worker','user','system')),
+                            author_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                            author_key TEXT NOT NULL CHECK(length(author_key)>0),
+                            author_attempt TEXT,
+                            kind TEXT NOT NULL CHECK(kind IN ('contract','decision','question','answer','request','handoff','blocker','status','notice')),
+                            body TEXT NOT NULL CHECK(length(body)>0),
+                            mentions TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(mentions) AND json_type(mentions)='array'),
+                            reply_to INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
+                            supersedes INTEGER REFERENCES board_posts(id) ON DELETE SET NULL,
+                            pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+                            created_at INTEGER NOT NULL
+                         ) STRICT;
+                         CREATE INDEX IF NOT EXISTS board_posts_session ON board_posts(requirement,id);
+                         CREATE INDEX IF NOT EXISTS board_posts_kind ON board_posts(requirement,kind,id);
+                         CREATE INDEX IF NOT EXISTS board_posts_author_task ON board_posts(requirement,author_task_id,id) WHERE author_task_id IS NOT NULL;
+                         CREATE INDEX IF NOT EXISTS board_posts_pinned ON board_posts(requirement,id) WHERE pinned=1;
+                         CREATE INDEX IF NOT EXISTS board_posts_supersedes ON board_posts(requirement,supersedes) WHERE supersedes IS NOT NULL;
+                         CREATE INDEX IF NOT EXISTS board_posts_reply_to ON board_posts(requirement,reply_to) WHERE reply_to IS NOT NULL;
+                         CREATE TABLE IF NOT EXISTS board_cursors(
+                            requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                            task_id TEXT NOT NULL CHECK(length(task_id)>0),
+                            last_read_post_id INTEGER NOT NULL DEFAULT 0 CHECK(last_read_post_id>=0),
+                            sleep_after_post_id INTEGER CHECK(sleep_after_post_id IS NULL OR sleep_after_post_id>=0),
+                            sleep_reason TEXT,
+                            sleep_wait_for TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(sleep_wait_for) AND json_type(sleep_wait_for)='array'),
+                            wake_count INTEGER NOT NULL DEFAULT 0 CHECK(wake_count>=0),
+                            rework_wake_count INTEGER NOT NULL DEFAULT 0 CHECK(rework_wake_count>=0),
+                            last_waker_key TEXT,
+                            ping_pong_count INTEGER NOT NULL DEFAULT 0 CHECK(ping_pong_count>=0),
+                            updated_at INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY(requirement,task_id)
+                         ) STRICT;
+                         CREATE INDEX IF NOT EXISTS board_cursors_sleeping ON board_cursors(requirement,task_id) WHERE sleep_after_post_id IS NOT NULL;
+                         UPDATE tasks SET definition=json_remove(definition,'$.handoff') WHERE json_valid(definition);
+                         UPDATE sessions SET plan=NULL WHERE plan IS NOT NULL;",
+                    )?;
+                }
                 ensure!(
                     !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
                     "数据库迁移外键完整性校验失败"
@@ -624,6 +668,7 @@ impl State {
             gates: Mutex::default(),
             worktrees: Mutex::default(),
             peer_transport: Mutex::new(Arc::new(crate::handoff::OfflinePeerTransport)),
+            board_event_hook: Mutex::new(Arc::new(crate::repo::board::NoopBoardEventHook)),
         }))
     }
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -692,6 +737,25 @@ impl State {
             .peer_transport
             .lock()
             .expect("peer transport lock poisoned") = transport;
+    }
+    /// Returns the active runtime board event hook configured on this state.
+    pub(crate) fn board_event_hook(&self) -> Arc<dyn crate::repo::board::BoardEventHook> {
+        self.board_event_hook
+            .lock()
+            .expect("board event hook lock poisoned")
+            .clone()
+    }
+    /// Replaces the runtime board event hook (used by sleep/routing/watchdog wiring and tests).
+    pub(crate) fn set_board_event_hook(&self, hook: Arc<dyn crate::repo::board::BoardEventHook>) {
+        *self
+            .board_event_hook
+            .lock()
+            .expect("board event hook lock poisoned") = hook;
+    }
+    /// Dispatches a board lifecycle event to the registered hook after releasing internal locks.
+    pub(crate) fn emit_board_event(self: &Arc<Self>, event: crate::repo::board::BoardEvent) {
+        let hook = self.board_event_hook();
+        hook.on_board_event(self, event);
     }
     pub(crate) fn ensure_local_identity_in(
         db: &Connection,
@@ -1329,7 +1393,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 128);
+                assert_eq!(SCHEMA, 129);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -1390,6 +1454,8 @@ mod tests {
                         "remote_config",
                         "remote_devices",
                         "remote_peers",
+                        "board_posts",
+                        "board_cursors",
                     ] {
                         assert_eq!(
                             table_columns(db, table)?,
@@ -1543,8 +1609,17 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 128);
+            assert_eq!(SCHEMA, 129);
             assert_fk_clean(db)?;
+
+            for table in ["board_posts", "board_cursors"] {
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+                    [table],
+                    |r| r.get(0),
+                )?;
+                assert!(exists, "fresh db should create {table}");
+            }
 
             let build_objects: i64 = db.query_row(
                 "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'build_%'",
@@ -1704,5 +1779,188 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         drop(slot3);
         assert_eq!(st.active_worker_slots(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn schema_upgrades_128_to_129_cleans_handoff_and_pending_plan_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fresh_dir = tempfile::tempdir()?;
+        let fresh_st = State::open(fresh_dir.path())?;
+
+        // Build a faithful schema-128 database (without board tables) containing legacy handoff and pending plan.
+        drop(State::open(dir.path())?);
+        let db_path = dir.path().join("workbench.sqlite");
+        let db = Connection::open(&db_path)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.execute_batch(
+            "DROP TABLE board_cursors;
+             DROP TABLE board_posts;
+             INSERT INTO projects(root) VALUES('/repo');
+             INSERT INTO sessions(id, root, goal, state, rev, plan, branch, base) VALUES
+               ('s-plan', '/repo', 'legacy plan', 'draft', 0, '{\"intent\":\"plan\",\"tasks\":[{\"key\":\"k1\",\"handoff\":\"old\"}]}', 'main', 'base1'),
+               ('s-tasks', '/repo', 'legacy tasks', 'artifact_ready', 1, NULL, 'main', 'base1');
+             INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state) VALUES
+               ('t1', 's-tasks', 'k1', '{\"key\":\"k1\",\"title\":\"A\",\"delivery\":\"d1\",\"dependsOn\":[],\"paths\":[\"a.rs\"],\"handoff\":\"old handoff\",\"workspace\":\"worktree\"}', 0, 'artifact_ready'),
+               ('t2', 's-tasks', 'k2', '{\"key\":\"k2\",\"title\":\"B\",\"delivery\":\"d2\",\"dependsOn\":[\"k1\"],\"paths\":[],\"handoff\":\"\"}', 1, 'artifact_ready'),
+               ('t3', 's-tasks', 'k3', '{\"key\":\"k3\",\"title\":\"C\",\"delivery\":\"d3\",\"dependsOn\":[],\"paths\":[],\"handoff\":null}', 2, 'artifact_ready'),
+               ('t4', 's-tasks', 'k4', '{\"key\":\"k4\",\"title\":\"D\",\"delivery\":\"d4\",\"dependsOn\":[],\"paths\":[]}', 3, 'artifact_ready');",
+        )?;
+        db.pragma_update(None, "user_version", 128)?;
+        drop(db);
+
+        let st = State::open(dir.path())?;
+        let table_columns = |conn: &Connection, table: &str| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(cols)
+        };
+        let board_indexes = |conn: &Connection| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_schema
+                 WHERE type='index' AND tbl_name IN ('board_posts','board_cursors') AND sql IS NOT NULL
+                 ORDER BY name",
+            )?;
+            let names = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(names)
+        };
+
+        st.read(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_fk_clean(db)?;
+
+            let pending_plan: Option<String> = db.query_row(
+                "SELECT plan FROM sessions WHERE id='s-plan'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(pending_plan, None, "old unconfirmed plan must be cleared");
+
+            for (id, expected_key, expected_title) in [
+                ("t1", "k1", "A"),
+                ("t2", "k2", "B"),
+                ("t3", "k3", "C"),
+                ("t4", "k4", "D"),
+            ] {
+                let raw: String = db.query_row(
+                    "SELECT definition FROM tasks WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                let def: Value = serde_json::from_str(&raw)?;
+                assert!(
+                    def.get("handoff").is_none(),
+                    "task {id} still has $.handoff: {raw}"
+                );
+                assert_eq!(def["key"], expected_key);
+                assert_eq!(def["title"], expected_title);
+            }
+
+            fresh_st.read(|fresh_db| {
+                for table in ["board_posts", "board_cursors"] {
+                    assert_eq!(
+                        table_columns(db, table)?,
+                        table_columns(fresh_db, table)?,
+                        "column mismatch on {table} after 128->129 upgrade"
+                    );
+                }
+                assert_eq!(board_indexes(db)?, board_indexes(fresh_db)?);
+                Ok(())
+            })
+        })?;
+
+        // Reopening at schema 129 must be idempotent and NOT clear a newly stored v129 plan.
+        st.write_silent(|db| {
+            db.execute(
+                "UPDATE sessions SET plan='{\"intent\":\"plan\",\"tasks\":[]}' WHERE id='s-plan'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        drop(st);
+        drop(fresh_st);
+
+        let reopened = State::open(dir.path())?;
+        reopened.read(|db| {
+            assert_fk_clean(db)?;
+            let plan: Option<String> = db.query_row(
+                "SELECT plan FROM sessions WHERE id='s-plan'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(plan.as_deref(), Some("{\"intent\":\"plan\",\"tasks\":[]}"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn startup_recovery_preserves_sleeping_tasks_and_board_cursors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+                 VALUES('s-sleep', '/repo', 'sleep recovery', 'running', 1, 'main', 'base1')",
+                [],
+            )?;
+            for (id, key, state, stage, ordinal) in [
+                ("t-run", "k-run", "running", "执行中", 0),
+                ("t-wait", "k-wait", "waiting", "等待依赖", 1),
+                ("t-sleep", "k-sleep", "sleeping", "等待公告板回复", 2),
+                ("t-done", "k-done", "artifact_ready", "已完成", 3),
+            ] {
+                db.execute(
+                    "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, stage)
+                     VALUES(?1, 's-sleep', ?2, '{}', ?3, ?4, ?5)",
+                    params![id, key, ordinal, state, stage],
+                )?;
+            }
+            let outcome = crate::repo::board::record_sleep_intent(
+                db,
+                &crate::repo::board::BoardSleepInput {
+                    requirement: "s-sleep".into(),
+                    task_id: "t-sleep".into(),
+                    after_post_id: Some(0),
+                    reason: "等待协调员确认契约".into(),
+                    wait_for: vec!["coordinator".into()],
+                },
+            )?;
+            assert!(matches!(
+                outcome,
+                crate::repo::board::BoardSleepOutcome::Sleeping { .. }
+            ));
+            Ok(())
+        })?;
+        drop(st);
+
+        let restarted = State::open(dir.path())?;
+        restarted.read(|db| {
+            assert_fk_clean(db)?;
+            let states: Vec<(String, String, String)> = db
+                .prepare("SELECT id, state, stage FROM tasks WHERE requirement='s-sleep' ORDER BY ordinal")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                states,
+                vec![
+                    ("t-run".into(), "stopped".into(), "已停止".into()),
+                    ("t-wait".into(), "stopped".into(), "已停止".into()),
+                    ("t-sleep".into(), "sleeping".into(), "等待公告板回复".into()),
+                    ("t-done".into(), "artifact_ready".into(), "已完成".into()),
+                ]
+            );
+            let cur = crate::repo::board::cursor(db, "s-sleep", "t-sleep")?
+                .expect("sleeping task cursor preserved across restart");
+            assert!(cur.is_sleeping());
+            assert_eq!(cur.sleep_after_post_id, Some(0));
+            assert_eq!(cur.sleep_reason.as_deref(), Some("等待协调员确认契约"));
+            assert_eq!(cur.sleep_wait_for, vec!["coordinator"]);
+            Ok(())
+        })
     }
 }
