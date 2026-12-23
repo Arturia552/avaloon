@@ -531,6 +531,7 @@ pub(crate) fn on_auth_changed(st: &State, provider: AuthProvider) {
         }
         AuthProvider::Antigravity => {
             st.antigravity_quota.invalidate();
+            st.agent.clear_agy_options_cache();
             if st.active() == 0 {
                 st.acp_servers.close_all();
             }

@@ -29,7 +29,7 @@ export function isAgentOptions(value:unknown,provider?:string):value is AgentCat
 }
 
 export function agentOptions(request:RequestFn,root:string,provider:DynamicProvider,model:string|null,signal?:AbortSignal,forceRefresh=false){
-  const body=provider==='codex'?{root,provider,forceRefresh}:{root,provider,model};
+  const body=provider==='codex'?{root,provider,forceRefresh}:{root,provider,model,forceRefresh};
   return request<AgentCatalog>('/agent-options',body,{signal,forceRefresh});
 }
 

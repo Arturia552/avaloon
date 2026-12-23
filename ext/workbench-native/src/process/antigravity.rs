@@ -1156,7 +1156,7 @@ fn merge_eager_mcp_meta(params: &mut Value, board_mcp: Option<&BoardMcpEndpoint>
 
 use server::{Client, InFlight, SessionEvent, SessionLease, Subscription};
 
-pub(crate) use server::{Config, Error, Manager};
+pub(crate) use server::{Config, Error, Manager, ProcessMode};
 pub(crate) type EphemeralCleanup = Arc<dyn Fn(String) + Send + Sync>;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1574,13 +1574,13 @@ fn is_rpc_error(err: &anyhow::Error) -> bool {
         .any(|cause| matches!(cause.downcast_ref::<Error>(), Some(Error::Rpc(_))))
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Choice {
     id: String,
     label: String,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct SessionOptions {
     models: Vec<Choice>,
     efforts: Vec<Choice>,
@@ -1596,6 +1596,149 @@ pub(crate) struct SessionOptions {
     has_models: bool,
     #[serde(skip)]
     has_efforts: bool,
+}
+
+const DEFAULT_OPTIONS_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OptionsCachePolicy {
+    UseCache,
+    Bypass,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DefaultOptionsKey {
+    server: Config,
+    cwd: std::path::PathBuf,
+}
+
+impl DefaultOptionsKey {
+    fn new(server: &Config, cwd: &Path) -> Self {
+        Self {
+            server: server.normalized_for_options_cache(),
+            cwd: cwd.to_owned(),
+        }
+    }
+}
+
+struct DefaultOptionsState {
+    generation: u64,
+    ttl: Duration,
+    entries: HashMap<DefaultOptionsKey, (Instant, SessionOptions)>,
+}
+
+impl Default for DefaultOptionsState {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            ttl: DEFAULT_OPTIONS_TTL,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DefaultOptionsCache {
+    state: std::sync::Mutex<DefaultOptionsState>,
+}
+
+impl DefaultOptionsCache {
+    fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("acp default options cache lock poisoned")
+            .generation
+    }
+
+    fn get(&self, key: &DefaultOptionsKey) -> Option<SessionOptions> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("acp default options cache lock poisoned");
+        let ttl = state.ttl;
+        state.entries.retain(|_, (at, _)| at.elapsed() < ttl);
+        state.entries.get(key).map(|(_, options)| options.clone())
+    }
+
+    fn put_if_current(&self, generation: u64, key: DefaultOptionsKey, options: &SessionOptions) {
+        if !options.is_cacheable_default_snapshot() {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .expect("acp default options cache lock poisoned");
+        if state.generation != generation {
+            return;
+        }
+        let ttl = state.ttl;
+        state.entries.retain(|_, (at, _)| at.elapsed() < ttl);
+        state.entries.insert(key, (Instant::now(), options.clone()));
+    }
+
+    fn remove(&self, key: &DefaultOptionsKey) {
+        self.state
+            .lock()
+            .expect("acp default options cache lock poisoned")
+            .entries
+            .remove(key);
+    }
+
+    pub(super) fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("acp default options cache lock poisoned");
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ttl(&self, ttl: Duration) {
+        self.state
+            .lock()
+            .expect("acp default options cache lock poisoned")
+            .ttl = ttl;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelSelectOutcome {
+    Unchanged,
+    Switched { refreshed_config: bool },
+}
+
+fn ignore_event(_: Value) {}
+
+fn snapshot_matches_target(defaults: &SessionOptions, target: Option<&str>) -> bool {
+    match target {
+        Some(model) => defaults.current_model.as_deref() == Some(model),
+        None => defaults.models.is_empty(),
+    }
+}
+
+async fn open_probe_session<'a>(
+    lease: &'a SessionLease,
+    cwd: &Path,
+    cancel: &'a Cancellation,
+    ephemeral: &mut Vec<String>,
+    on_ephemeral: &Option<EphemeralCleanup>,
+    allow_rpc_fallback: bool,
+) -> Result<Option<(SessionRunner<'a, fn(Value)>, SessionOptions)>> {
+    let cache = lease.client().default_options_cache();
+    let cache_key = DefaultOptionsKey::new(lease.client().options_cache_server(), cwd);
+    let generation = cache.generation();
+    match open_new_session(lease, cwd, None, None, cancel, on_ephemeral).await {
+        Ok(opened) => {
+            push_unique(ephemeral, opened.id.clone());
+            let (runner, defaults, _, _) =
+                opened.into_runner(lease, None, cancel, None, ignore_event as fn(Value));
+            cache.put_if_current(generation, cache_key, &defaults);
+            Ok(Some((runner, defaults)))
+        }
+        Err(error) if is_rpc_error(&error) && allow_rpc_fallback => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn choices(items: &Value, key: &str) -> Vec<Choice> {
@@ -1658,6 +1801,13 @@ impl SessionOptions {
                 _ => {}
             }
         }
+    }
+
+    fn is_cacheable_default_snapshot(&self) -> bool {
+        self.has_models
+            || self.has_efforts
+            || self.current_model.is_some()
+            || self.current_effort.is_some()
     }
 
     pub(crate) fn validate(&self, config: &RoleConfig) -> Result<()> {
@@ -2490,14 +2640,16 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         cwd: &Path,
         options: &mut SessionOptions,
         model: Option<&str>,
-    ) -> Result<()> {
-        let Some(model) = model else { return Ok(()) };
+    ) -> Result<ModelSelectOutcome> {
+        let Some(model) = model else {
+            return Ok(ModelSelectOutcome::Unchanged);
+        };
         if options.has_models && !options.models.iter().any(|item| item.id == model) {
             options.efforts.clear();
-            return Ok(());
+            return Ok(ModelSelectOutcome::Unchanged);
         }
         if options.current_model.as_deref() == Some(model) {
-            return Ok(());
+            return Ok(ModelSelectOutcome::Unchanged);
         }
         let (method, params) = match &options.model_config {
             Some(key) => (
@@ -2510,13 +2662,14 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             ),
         };
         let result = self.request_options(method, params).await?;
+        let refreshed_config = result["configOptions"].is_array();
         options.current_effort = None;
         options.update(&result);
-        if !result["configOptions"].is_array() {
+        if !refreshed_config {
             self.refresh_options(cwd, options).await?;
         }
         options.current_model = Some(model.to_owned());
-        Ok(())
+        Ok(ModelSelectOutcome::Switched { refreshed_config })
     }
 
     async fn configure(
@@ -2528,6 +2681,8 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         ephemeral: &mut Vec<String>,
         on_ephemeral: &Option<EphemeralCleanup>,
     ) -> Result<()> {
+        let lease = self.lease;
+        let cancel = self.cancel;
         let resumed = matches!(
             session,
             AgentSession::Resume { .. } | AgentSession::Fork { .. }
@@ -2552,30 +2707,37 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             AgentSession::Ephemeral | AgentSession::New => (false, false, None),
         };
         let missing_model = config.model().is_some() && !options.has_models;
-        let missing_effort = config.effort().is_some() && !options.has_efforts;
         if options.has_models {
             options.validate_model(config.model())?;
         }
-        let mut probe = if resumed
-            && (reset_model || reset_effort || missing_model || missing_effort)
-        {
-            match open_new_session(self.lease, cwd, None, None, self.cancel, on_ephemeral).await {
-                Ok(opened) => {
-                    push_unique(ephemeral, opened.id.clone());
-                    let (runner, options, _, _) =
-                        opened.into_runner(self.lease, None, self.cancel, None, |_| {});
-                    Some((runner, options))
-                }
-                Err(error) if is_rpc_error(&error) && !reset_model && !reset_effort => None,
-                Err(error) => return Err(error),
-            }
+        let cache = lease.client().default_options_cache();
+        let cache_key = DefaultOptionsKey::new(lease.client().options_cache_server(), cwd);
+        if !resumed {
+            cache.put_if_current(cache.generation(), cache_key.clone(), options);
+        }
+        let mut cached_defaults = resumed.then(|| cache.get(&cache_key)).flatten();
+        let allow_rpc_fallback = !reset_model && !reset_effort;
+        let mut probe = if resumed && (reset_model || missing_model) && cached_defaults.is_none() {
+            open_probe_session(
+                lease,
+                cwd,
+                cancel,
+                ephemeral,
+                on_ephemeral,
+                allow_rpc_fallback,
+            )
+            .await?
         } else {
             None
         };
         let result = async {
             let mut model = config.model().map(str::to_owned);
             let mut effort = config.effort().map(str::to_owned);
-            if let Some((_, defaults)) = &probe {
+            let initial_defaults = probe
+                .as_ref()
+                .map(|(_, defaults)| defaults)
+                .or(cached_defaults.as_ref());
+            if let Some(defaults) = initial_defaults {
                 if reset_model {
                     model = Some(
                         defaults
@@ -2591,49 +2753,109 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                     options.has_models = defaults.has_models;
                 }
             }
-            self.select_model(cwd, options, model.as_deref()).await?;
+            let model_before_select = options
+                .current_model
+                .clone()
+                .or_else(|| previous_model.map(str::to_owned));
+            let select_outcome = self.select_model(cwd, options, model.as_deref()).await?;
             if options.has_models || !resumed {
                 options.validate_model(model.as_deref())?;
             }
             if options.current_model.is_none() {
                 options.current_model = previous_model.map(str::to_owned);
             }
-            if reset_effort && options.current_model.is_none() {
+            let effort_reset_by_model_switch = matches!(
+                select_outcome,
+                ModelSelectOutcome::Switched {
+                    refreshed_config: true
+                }
+            ) && options.current_effort.is_some()
+                && model
+                    .as_deref()
+                    .is_some_and(|target| model_before_select.as_deref() != Some(target));
+            if reset_effort && !effort_reset_by_model_switch && options.current_model.is_none() {
                 self.refresh_options(cwd, options).await?;
             }
-            let need_default_effort =
-                reset_effort && (!options.has_efforts || !options.efforts.is_empty());
-            if let Some((probe_runner, defaults)) = &mut probe
-                && (need_default_effort || (effort.is_some() && !options.has_efforts))
-            {
-                let single_model = match defaults.models.as_slice() {
-                    [only] => Some(only.id.clone()),
-                    _ => None,
-                };
-                let target = options.current_model.as_deref().or(single_model.as_deref());
-                if defaults.has_models {
-                    defaults.validate_model(target)?;
+            let need_default_effort = reset_effort
+                && !effort_reset_by_model_switch
+                && (!options.has_efforts || !options.efforts.is_empty());
+            let need_missing_effort = effort.is_some() && !options.has_efforts;
+            if resumed && (need_default_effort || need_missing_effort) {
+                let mut resolved_from_cache = false;
+                if probe.is_none()
+                    && let Some(defaults) = cached_defaults.take()
+                {
+                    let single_model = match defaults.models.as_slice() {
+                        [only] => Some(only.id.as_str()),
+                        _ => None,
+                    };
+                    let target = options.current_model.as_deref().or(single_model);
+                    if snapshot_matches_target(&defaults, target) {
+                        if defaults.has_models {
+                            defaults.validate_model(target)?;
+                        }
+                        if need_default_effort {
+                            effort = defaults.current_effort.clone();
+                            ensure!(
+                                effort.is_some()
+                                    || (defaults.has_efforts
+                                        && defaults.efforts.is_empty()
+                                        && options.efforts.is_empty()),
+                                "Antigravity 未返回所选模型的默认推理强度"
+                            );
+                        }
+                        if !options.has_efforts {
+                            options.efforts = defaults.efforts;
+                            options.effort_config = defaults.effort_config;
+                            options.has_efforts = defaults.has_efforts
+                                && (target.is_some() || defaults.models.is_empty());
+                        }
+                        resolved_from_cache = true;
+                    }
                 }
-                probe_runner.select_model(cwd, defaults, target).await?;
-                if reset_effort {
-                    ensure!(
-                        target.is_some() || defaults.models.is_empty(),
-                        "Antigravity 未确认原会话的模型，无法确定默认推理强度"
-                    );
-                    effort = defaults.current_effort.clone();
-                    ensure!(
-                        effort.is_some()
-                            || (defaults.has_efforts
-                                && defaults.efforts.is_empty()
-                                && options.efforts.is_empty()),
-                        "Antigravity 未返回所选模型的默认推理强度"
-                    );
-                }
-                if !options.has_efforts {
-                    options.efforts = std::mem::take(&mut defaults.efforts);
-                    options.effort_config = defaults.effort_config.take();
-                    options.has_efforts =
-                        defaults.has_efforts && (target.is_some() || defaults.models.is_empty());
+                if !resolved_from_cache {
+                    if probe.is_none() {
+                        probe = open_probe_session(
+                            lease,
+                            cwd,
+                            cancel,
+                            ephemeral,
+                            on_ephemeral,
+                            allow_rpc_fallback,
+                        )
+                        .await?;
+                    }
+                    if let Some((probe_runner, defaults)) = &mut probe {
+                        let single_model = match defaults.models.as_slice() {
+                            [only] => Some(only.id.clone()),
+                            _ => None,
+                        };
+                        let target = options.current_model.as_deref().or(single_model.as_deref());
+                        if defaults.has_models {
+                            defaults.validate_model(target)?;
+                        }
+                        probe_runner.select_model(cwd, defaults, target).await?;
+                        if need_default_effort {
+                            ensure!(
+                                target.is_some() || defaults.models.is_empty(),
+                                "Antigravity 未确认原会话的模型，无法确定默认推理强度"
+                            );
+                            effort = defaults.current_effort.clone();
+                            ensure!(
+                                effort.is_some()
+                                    || (defaults.has_efforts
+                                        && defaults.efforts.is_empty()
+                                        && options.efforts.is_empty()),
+                                "Antigravity 未返回所选模型的默认推理强度"
+                            );
+                        }
+                        if !options.has_efforts {
+                            options.efforts = std::mem::take(&mut defaults.efforts);
+                            options.effort_config = defaults.effort_config.take();
+                            options.has_efforts = defaults.has_efforts
+                                && (target.is_some() || defaults.models.is_empty());
+                        }
+                    }
                 }
             }
             if options.has_efforts || !resumed {
@@ -3324,6 +3546,15 @@ impl Manager {
         Ok((cwd, lease, opened))
     }
 
+    pub(crate) fn clear_default_options_cache(&self) {
+        self.default_options_cache().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_default_options_ttl(&self, ttl: Duration) {
+        self.default_options_cache().set_ttl(ttl);
+    }
+
     pub(crate) async fn options(
         &self,
         server: Config,
@@ -3331,8 +3562,34 @@ impl Manager {
         model: Option<&str>,
         on_ephemeral: Option<EphemeralCleanup>,
     ) -> (Result<SessionOptions>, Vec<String>) {
-        self.options_with_timeout(server, dir, model, OPTIONS_TIMEOUT, on_ephemeral)
-            .await
+        self.options_with_timeout_and_policy(
+            server,
+            dir,
+            model,
+            OPTIONS_TIMEOUT,
+            OptionsCachePolicy::UseCache,
+            on_ephemeral,
+        )
+        .await
+    }
+
+    pub(crate) async fn options_with_policy(
+        &self,
+        server: Config,
+        dir: &Path,
+        model: Option<&str>,
+        cache_policy: OptionsCachePolicy,
+        on_ephemeral: Option<EphemeralCleanup>,
+    ) -> (Result<SessionOptions>, Vec<String>) {
+        self.options_with_timeout_and_policy(
+            server,
+            dir,
+            model,
+            OPTIONS_TIMEOUT,
+            cache_policy,
+            on_ephemeral,
+        )
+        .await
     }
 
     pub(crate) async fn options_with_timeout(
@@ -3343,18 +3600,61 @@ impl Manager {
         limit: Duration,
         on_ephemeral: Option<EphemeralCleanup>,
     ) -> (Result<SessionOptions>, Vec<String>) {
+        self.options_with_timeout_and_policy(
+            server,
+            dir,
+            model,
+            limit,
+            OptionsCachePolicy::UseCache,
+            on_ephemeral,
+        )
+        .await
+    }
+
+    async fn options_with_timeout_and_policy(
+        &self,
+        server: Config,
+        dir: &Path,
+        model: Option<&str>,
+        limit: Duration,
+        cache_policy: OptionsCachePolicy,
+        on_ephemeral: Option<EphemeralCleanup>,
+    ) -> (Result<SessionOptions>, Vec<String>) {
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "default");
+        let cwd = match std::path::absolute(dir) {
+            Ok(cwd) => cwd,
+            Err(err) => return (Err(err.into()), Vec::new()),
+        };
+        let cache = self.default_options_cache();
+        let cache_key = DefaultOptionsKey::new(&server, &cwd);
+        match cache_policy {
+            OptionsCachePolicy::UseCache => {
+                if let Some(cached) = cache.get(&cache_key)
+                    && (model.is_none() || cached.current_model.as_deref() == model)
+                {
+                    return (Ok(cached), Vec::new());
+                }
+            }
+            OptionsCachePolicy::Bypass => {
+                cache.remove(&cache_key);
+            }
+        }
+        let generation = cache.generation();
         let mut ephemeral = Vec::new();
         let cancel = Cancellation::default();
         let result = run_with_timeout(limit, "读取 Antigravity 会话选项超时", &cancel, async {
             let (cwd, lease, opened) = self
-                .open_ephemeral_session(server, dir, &cancel, &on_ephemeral, &mut ephemeral)
+                .open_ephemeral_session(server, &cwd, &cancel, &on_ephemeral, &mut ephemeral)
                 .await?;
             let (mut runner, mut options, _, _) =
                 opened.into_runner(&lease, None, &cancel, None, |_| {});
+            cache.put_if_current(generation, cache_key, &options);
             let outcome = runner
                 .select_model(&cwd, &mut options, model)
                 .await
-                .map(|()| options);
+                .map(|_| options);
             let _ = runner.close().await;
             drop(lease);
             outcome
@@ -3372,11 +3672,23 @@ impl Manager {
     ) -> (Result<Value>, Vec<String>) {
         let mut ephemeral = Vec::new();
         let cancel = Cancellation::default();
+        let cache = self.default_options_cache();
+        let generation = cache.generation();
+        let server_identity = server.normalized_for_options_cache();
         let result = run_with_timeout(limit, "Antigravity 额度查询超时", &cancel, async {
-            let (_cwd, lease, opened) = self
+            let (cwd, lease, opened) = self
                 .open_ephemeral_session(server, dir, &cancel, &on_ephemeral, &mut ephemeral)
                 .await?;
-            let (mut runner, _, _, _) = opened.into_runner(&lease, None, &cancel, None, |_| {});
+            let (mut runner, options, _, _) =
+                opened.into_runner(&lease, None, &cancel, None, |_| {});
+            cache.put_if_current(
+                generation,
+                DefaultOptionsKey {
+                    server: server_identity,
+                    cwd,
+                },
+                &options,
+            );
             let outcome = async {
                 runner.wait_for_usage_command().await?;
                 runner.query_usage(OPTIONS_TIMEOUT).await

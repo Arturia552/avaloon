@@ -280,10 +280,11 @@ pub(crate) fn dispatch_with_conn(
             let dir = agent_options_dir(st, body)?;
             match field(body, "provider")? {
                 "codex" => st.agent.codex_options(dir, body["forceRefresh"] == true),
-                "antigravity" => Ok(json!(
-                    st.agent
-                        .agy_options(dir, body["model"].as_str().filter(|m| *m != "default"),)?
-                )),
+                "antigravity" => Ok(json!(st.agent.agy_options(
+                    dir,
+                    body["model"].as_str().filter(|m| *m != "default"),
+                    body["forceRefresh"] == true,
+                )?)),
                 provider => anyhow::bail!("不支持查询 {provider} 的模型目录"),
             }
         }

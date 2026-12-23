@@ -30,6 +30,13 @@ const MAX_REVERSE_REQUESTS: usize = 128;
 const EVENT_CAPACITY: usize = 512;
 const OUTBOUND_CAPACITY: usize = 128;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProcessMode {
+    #[default]
+    ProcessPerSession,
+    SingleProcess,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Config {
@@ -37,6 +44,7 @@ pub struct Config {
     pub cwd: PathBuf,
     pub args: Vec<OsString>,
     pub env: BTreeMap<OsString, Option<OsString>>,
+    pub process_mode: ProcessMode,
 }
 
 impl Config {
@@ -50,7 +58,24 @@ impl Config {
             cwd: cwd.to_owned(),
             args: cmd.get_args().map(OsString::from).collect(),
             env,
+            process_mode: ProcessMode::ProcessPerSession,
         }
+    }
+
+    #[must_use]
+    pub fn with_process_mode(mut self, mode: ProcessMode) -> Self {
+        self.process_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_single_process(self) -> Self {
+        self.with_process_mode(ProcessMode::SingleProcess)
+    }
+
+    pub(super) fn normalized_for_options_cache(&self) -> Self {
+        self.clone()
+            .with_process_mode(ProcessMode::ProcessPerSession)
     }
 
     pub fn command(&self) -> Command {
@@ -58,7 +83,15 @@ impl Config {
         if !self.cwd.as_os_str().is_empty() {
             cmd.current_dir(&self.cwd);
         }
-        cmd.args(&self.args).args(["acp", "--process-per-session"]);
+        cmd.args(&self.args);
+        match self.process_mode {
+            ProcessMode::ProcessPerSession => {
+                cmd.args(["acp", "--process-per-session"]);
+            }
+            ProcessMode::SingleProcess => {
+                cmd.arg("acp");
+            }
+        }
         for (key, value) in &self.env {
             if let Some(value) = value {
                 cmd.env(key, value);
@@ -437,6 +470,8 @@ struct Connection {
     lifecycle: LifecyclePolicy,
     created_at: Instant,
     lifecycle_notify: Notify,
+    server_identity: Config,
+    default_options: Arc<super::DefaultOptionsCache>,
 }
 
 #[derive(Clone)]
@@ -503,6 +538,7 @@ struct Pool {
 pub struct Manager {
     clients: Mutex<Pool>,
     lifecycle: LifecyclePolicy,
+    default_options: Arc<super::DefaultOptionsCache>,
 }
 
 impl Default for Manager {
@@ -521,7 +557,12 @@ impl Manager {
         Self {
             clients: Mutex::default(),
             lifecycle,
+            default_options: Arc::default(),
         }
+    }
+
+    pub(super) fn default_options_cache(&self) -> &super::DefaultOptionsCache {
+        &self.default_options
     }
 
     fn acquire_client(
@@ -566,7 +607,11 @@ impl Manager {
             }
             Entry::Vacant(vacant) => vacant.into_key(),
         };
-        let (client, rx) = Client::new(self.lifecycle);
+        let (client, rx) = Client::new(
+            self.lifecycle,
+            config.normalized_for_options_cache(),
+            Arc::clone(&self.default_options),
+        );
         if track_session {
             let mut registry = client.0.registry.lock().expect("acp server lock poisoned");
             registry.active_sessions = 1;
@@ -601,6 +646,7 @@ impl Manager {
     }
 
     pub fn close_all(&self) {
+        self.default_options.clear();
         let (active, draining) = {
             let mut pool = self.clients.lock().expect("acp server lock poisoned");
             let active: Vec<Client> = pool.active.drain().map(|(_, client)| client).collect();
@@ -750,7 +796,19 @@ impl Client {
             .text()
     }
 
-    fn new(lifecycle: LifecyclePolicy) -> (Self, mpsc::Receiver<Frame>) {
+    pub(super) fn default_options_cache(&self) -> &super::DefaultOptionsCache {
+        &self.0.default_options
+    }
+
+    pub(super) fn options_cache_server(&self) -> &Config {
+        &self.0.server_identity
+    }
+
+    fn new(
+        lifecycle: LifecyclePolicy,
+        server_identity: Config,
+        default_options: Arc<super::DefaultOptionsCache>,
+    ) -> (Self, mpsc::Receiver<Frame>) {
         let now = Instant::now();
         let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let client = Self(Arc::new(Connection {
@@ -763,6 +821,8 @@ impl Client {
             lifecycle,
             created_at: now,
             lifecycle_notify: Notify::new(),
+            server_identity,
+            default_options,
         }));
         (client, rx)
     }
@@ -1571,6 +1631,8 @@ fn select_allow_option_id(params: &Value) -> Option<String> {
 const _: () = {
     const fn assert_send<T: Send>() {}
     const fn assert_sync<T: Sync>() {}
+    assert_send::<ProcessMode>();
+    assert_sync::<ProcessMode>();
     assert_send::<Config>();
     assert_sync::<Config>();
     assert_send::<Error>();
@@ -1641,6 +1703,7 @@ mod tests {
             args: vec!["-e".into(), script.into()],
             cwd: std::env::current_dir().expect("current dir"),
             env: BTreeMap::new(),
+            process_mode: ProcessMode::ProcessPerSession,
         }
     }
 
@@ -2007,5 +2070,86 @@ mod tests {
             );
         }
         assert_eq!(sub_plain.drain_buffered().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn config_process_mode_builds_expected_args_and_isolates_heavy_and_light_pools() {
+        let mut base_cmd = Command::new("agy");
+        base_cmd.arg("--flag");
+        let heavy = Config::from_command(Path::new("."), base_cmd);
+        assert_eq!(heavy.process_mode, ProcessMode::ProcessPerSession);
+        let heavy_args: Vec<String> = heavy
+            .command()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(heavy_args, vec!["--flag", "acp", "--process-per-session"]);
+
+        let light = heavy.clone().with_single_process();
+        assert_eq!(light.process_mode, ProcessMode::SingleProcess);
+        assert_eq!(
+            light,
+            heavy.clone().with_process_mode(ProcessMode::SingleProcess)
+        );
+        assert_ne!(heavy, light);
+        let light_args: Vec<String> = light
+            .command()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(light_args, vec!["--flag", "acp"]);
+
+        let script = r#"
+            const assert = require('node:assert/strict');
+            const send = frame => console.log(JSON.stringify({ jsonrpc: '2.0', ...frame }));
+            const args = process.argv.slice(1);
+            assert.equal(args[0], 'acp');
+            assert.ok(args.length === 1 || (args.length === 2 && args[1] === '--process-per-session'));
+            require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+                const { id, method } = JSON.parse(line);
+                if (method === 'initialize') {
+                    return send({ id, result: { protocolVersion: 1 } });
+                }
+                if (method === 'whoami') {
+                    return send({ id, result: { pid: process.pid, args } });
+                }
+            });
+        "#;
+        let mut cmd = Command::new("node");
+        cmd.args(["-e", script]);
+        let heavy_cfg = Config::from_command(&std::env::current_dir().expect("cwd"), cmd);
+        let light_cfg = heavy_cfg.clone().with_single_process();
+
+        let manager = Manager::new();
+        let heavy_client_1 = manager.connect(heavy_cfg.clone()).await.expect("heavy 1");
+        let light_client_1 = manager.connect(light_cfg.clone()).await.expect("light 1");
+        let heavy_client_2 = manager.connect(heavy_cfg).await.expect("heavy 2");
+        let light_client_2 = manager.connect(light_cfg).await.expect("light 2");
+
+        let heavy_info_1 = heavy_client_1
+            .request("whoami", json!({}), TEST_TIMEOUT)
+            .await
+            .expect("heavy whoami 1");
+        let light_info_1 = light_client_1
+            .request("whoami", json!({}), TEST_TIMEOUT)
+            .await
+            .expect("light whoami 1");
+        let heavy_info_2 = heavy_client_2
+            .request("whoami", json!({}), TEST_TIMEOUT)
+            .await
+            .expect("heavy whoami 2");
+        let light_info_2 = light_client_2
+            .request("whoami", json!({}), TEST_TIMEOUT)
+            .await
+            .expect("light whoami 2");
+
+        assert_eq!(
+            heavy_info_1["args"],
+            json!(["acp", "--process-per-session"])
+        );
+        assert_eq!(light_info_1["args"], json!(["acp"]));
+        assert_ne!(heavy_info_1["pid"], light_info_1["pid"]);
+        assert_eq!(heavy_info_1["pid"], heavy_info_2["pid"]);
+        assert_eq!(light_info_1["pid"], light_info_2["pid"]);
     }
 }

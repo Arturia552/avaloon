@@ -15,7 +15,10 @@ use std::{
     future::Future,
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -1700,7 +1703,8 @@ pub(crate) type MockSessionAgent = Box<
 #[cfg(test)]
 type MockReview = Box<dyn Fn(&Path, &str, &Cancellation) -> Result<String> + Send + Sync>;
 
-const AGY_LOWEST_EFFORT_TTL: Duration = Duration::from_secs(300);
+const AGY_OPTIONS_TTL: Duration = Duration::from_secs(300);
+const AGY_LOWEST_EFFORT_TTL: Duration = AGY_OPTIONS_TTL;
 const PREDICT_EFFORT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn normalize_agy_model_key(model: Option<&str>) -> Option<String> {
@@ -1716,6 +1720,77 @@ fn extract_agy_lowest_effort(options: &antigravity::SessionOptions) -> Option<St
     models::lowest_effort(efforts.iter().filter_map(|item| item["id"].as_str()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AgyOptionsKey {
+    server: antigravity::Config,
+    cwd: std::path::PathBuf,
+    model: Option<String>,
+}
+
+type AgyOptionsEntry = std::sync::Arc<
+    tokio::sync::Mutex<Option<(std::time::Instant, antigravity::SessionOptions)>>,
+>;
+
+struct AgyOptionsCacheState {
+    ttl: Duration,
+    entries: HashMap<AgyOptionsKey, AgyOptionsEntry>,
+}
+
+impl Default for AgyOptionsCacheState {
+    fn default() -> Self {
+        Self {
+            ttl: AGY_OPTIONS_TTL,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AgyOptionsCache {
+    generation: AtomicU64,
+    state: Mutex<AgyOptionsCacheState>,
+}
+
+impl AgyOptionsCache {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn entry(&self, key: AgyOptionsKey) -> (u64, Duration, AgyOptionsEntry) {
+        let mut state = self.state.lock().expect("agy options cache lock poisoned");
+        let ttl = state.ttl;
+        state.entries.retain(|_, entry| {
+            std::sync::Arc::strong_count(entry) > 1
+                || entry.try_lock().is_ok_and(|saved| {
+                    saved
+                        .as_ref()
+                        .is_some_and(|(at, _)| at.elapsed() < ttl)
+                })
+        });
+        let entry = state.entries.entry(key).or_default().clone();
+        (self.generation.load(Ordering::Acquire), ttl, entry)
+    }
+
+    fn evict_model(&self, model: Option<&str>) {
+        let mut state = self.state.lock().expect("agy options cache lock poisoned");
+        state.entries.retain(|key, _| key.model.as_deref() != model);
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.lock().expect("agy options cache lock poisoned");
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        state.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn set_ttl(&self, ttl: Duration) {
+        self.state
+            .lock()
+            .expect("agy options cache lock poisoned")
+            .ttl = ttl;
+    }
+}
+
 #[derive(Default)]
 pub struct Agent {
     servers: std::sync::Arc<codex::Manager>,
@@ -1724,7 +1799,10 @@ pub struct Agent {
     agy_quota: Option<std::sync::Arc<crate::quota::AntigravityCache>>,
     server_dir: std::path::PathBuf,
     models: models::Cache,
+    agy_options: AgyOptionsCache,
     agy_lowest_efforts: Mutex<HashMap<Option<String>, (std::time::Instant, Option<String>)>>,
+    #[cfg(test)]
+    skip_agy_cleanup_override: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) mock_models: Option<serde_json::Value>,
     #[cfg(test)]
@@ -1748,7 +1826,10 @@ impl Agent {
             worker_guard: crate::validation::SharedWorkerGuard::default(),
             agy_quota: Some(agy_quota),
             server_dir: dir,
+            agy_options: AgyOptionsCache::default(),
             agy_lowest_efforts: Mutex::default(),
+            #[cfg(test)]
+            skip_agy_cleanup_override: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             mock_models: None,
             #[cfg(test)]
@@ -1762,7 +1843,9 @@ impl Agent {
 
     #[cfg(test)]
     fn skip_agy_cleanup(&self) -> bool {
-        self.mock.is_some() || self.mock_session.is_some()
+        self.mock.is_some()
+            || self.mock_session.is_some()
+            || self.skip_agy_cleanup_override.load(Ordering::Relaxed)
     }
 
     #[cfg(not(test))]
@@ -1786,6 +1869,17 @@ impl Agent {
         }))
     }
 
+    fn acp_base_config(
+        &self,
+        mut cmd: Command,
+        mode: antigravity::ProcessMode,
+    ) -> antigravity::Config {
+        if cfg!(windows) {
+            cmd.envs(git_safe_directory_wildcard(&cmd));
+        }
+        antigravity::Config::from_command(&self.server_dir, cmd).with_process_mode(mode)
+    }
+
     fn acp_config(
         &self,
         mut cmd: Command,
@@ -1803,14 +1897,27 @@ impl Agent {
         } else {
             None
         };
-        if cfg!(windows) {
-            cmd.envs(git_safe_directory_wildcard(&cmd));
-        }
-        Ok((antigravity::Config::from_command(&self.server_dir, cmd), lease))
+        Ok((
+            self.acp_base_config(cmd, antigravity::ProcessMode::ProcessPerSession),
+            lease,
+        ))
+    }
+
+    fn acp_probe_config(&self, cmd: Command) -> antigravity::Config {
+        self.acp_base_config(cmd, antigravity::ProcessMode::SingleProcess)
     }
 
     pub(crate) fn clean_agy_conversations(&self, ids: &[String]) {
         let _ = self.spawn_agy_cleanup(ids);
+    }
+
+    pub(crate) fn clear_agy_options_cache(&self) {
+        self.agy_options.clear();
+        self.agy_lowest_efforts
+            .lock()
+            .expect("agy lowest effort cache lock poisoned")
+            .clear();
+        self.acp_servers.clear_default_options_cache();
     }
 
     pub(crate) async fn agy_usage_async(
@@ -1819,7 +1926,7 @@ impl Agent {
         timeout: std::time::Duration,
     ) -> Result<Value> {
         let cmd = self.command(Cli::Antigravity);
-        let (server, _lease) = self.acp_config(cmd, None)?;
+        let server = self.acp_probe_config(cmd);
         let (result, ephemeral) = self
             .acp_servers
             .usage(server, dir, timeout, self.agy_ephemeral_cleanup())
@@ -1832,29 +1939,85 @@ impl Agent {
         &self,
         dir: &Path,
         model: Option<&str>,
+        force_refresh: bool,
     ) -> Result<antigravity::SessionOptions> {
-        let cmd = self.command(Cli::Antigravity);
-        let (server, _lease) = self.acp_config(cmd, None)?;
-        let (result, ephemeral) = runtime()?.block_on(self.acp_servers.options(
-            server,
-            dir,
-            model,
-            self.agy_ephemeral_cleanup(),
-        ));
-        self.clean_agy_conversations(&ephemeral);
-        if let Ok(options) = &result {
-            self.record_agy_lowest_effort(model, options);
-        }
-        result
+        runtime()?.block_on(self.agy_options_async(dir, model, force_refresh))
     }
 
-    fn record_agy_lowest_effort(&self, model: Option<&str>, options: &antigravity::SessionOptions) {
+    pub(crate) async fn agy_options_async(
+        &self,
+        dir: &Path,
+        model: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<antigravity::SessionOptions> {
+        let cmd = self.command(Cli::Antigravity);
+        let server = self.acp_probe_config(cmd);
+        self.agy_options_with_server_async(server, dir, model, force_refresh)
+            .await
+    }
+
+    async fn agy_options_with_server_async(
+        &self,
+        server: antigravity::Config,
+        dir: &Path,
+        model: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<antigravity::SessionOptions> {
+        let cwd = std::path::absolute(dir)?;
+        let normalized_model = normalize_agy_model_key(model);
+        let requested = std::time::Instant::now();
+        let (generation, ttl, entry) = self.agy_options.entry(AgyOptionsKey {
+            server: server.clone(),
+            cwd: cwd.clone(),
+            model: normalized_model.clone(),
+        });
+        let mut saved = entry.lock().await;
+        if let Some((at, options)) = &*saved
+            && (!force_refresh || *at >= requested)
+            && at.elapsed() < ttl
+        {
+            return Ok(options.clone());
+        }
+        let cache_policy = if force_refresh {
+            antigravity::OptionsCachePolicy::Bypass
+        } else {
+            antigravity::OptionsCachePolicy::UseCache
+        };
+        let (result, ephemeral) = self
+            .acp_servers
+            .options_with_policy(
+                server,
+                &cwd,
+                normalized_model.as_deref(),
+                cache_policy,
+                self.agy_ephemeral_cleanup(),
+            )
+            .await;
+        self.clean_agy_conversations(&ephemeral);
+        let options = result?;
+        *saved = Some((std::time::Instant::now(), options.clone()));
+        self.record_agy_lowest_effort_if_current(generation, normalized_model.as_deref(), &options);
+        Ok(options)
+    }
+
+    fn record_agy_lowest_effort_if_current(
+        &self,
+        generation: u64,
+        model: Option<&str>,
+        options: &antigravity::SessionOptions,
+    ) {
+        if self.agy_options.generation() != generation {
+            return;
+        }
         let lowest = extract_agy_lowest_effort(options);
         let key = normalize_agy_model_key(model);
         let mut cache = self
             .agy_lowest_efforts
             .lock()
             .expect("agy lowest effort cache lock poisoned");
+        if self.agy_options.generation() != generation {
+            return;
+        }
         cache.retain(|_, (at, _)| at.elapsed() < AGY_LOWEST_EFFORT_TTL);
         cache.insert(key, (std::time::Instant::now(), lowest));
     }
@@ -1875,6 +2038,8 @@ impl Agent {
             .lock()
             .expect("agy lowest effort cache lock poisoned")
             .remove(&key);
+        self.agy_options.evict_model(key.as_deref());
+        self.acp_servers.clear_default_options_cache();
     }
 
     pub(crate) async fn agy_lowest_effort_async(
@@ -1895,10 +2060,11 @@ impl Agent {
         if let Some(cached) = self.cached_agy_lowest_effort(model) {
             return Ok(cached);
         }
+        let generation = self.agy_options.generation();
         let cmd = tokio::task::spawn_blocking(|| Cli::Antigravity.command())
             .await
             .context("解析 CLI 命令任务异常退出")?;
-        let (server, _lease) = self.acp_config(cmd, None)?;
+        let server = self.acp_probe_config(cmd);
         let acp_servers = std::sync::Arc::clone(&self.acp_servers);
         let dir = dir.to_owned();
         let model_owned = model.map(str::to_owned);
@@ -1920,7 +2086,7 @@ impl Agent {
             res = done_rx => res.context("读取 Antigravity 会话选项任务异常退出")??,
         };
         let lowest = extract_agy_lowest_effort(&options);
-        self.record_agy_lowest_effort(model, &options);
+        self.record_agy_lowest_effort_if_current(generation, model, &options);
         Ok(lowest)
     }
 
@@ -2041,7 +2207,7 @@ impl Agent {
                     .await
             }
             Cli::Antigravity => {
-                let (server, _guard_lease) = self.acp_config(cmd, None)?;
+                let server = self.acp_probe_config(cmd);
                 let (result, ephemeral) = self
                     .acp_servers
                     .execute(
@@ -2084,7 +2250,7 @@ impl Agent {
                 let entry = agy.entry(role.model().map(str::to_owned));
                 let options = match entry {
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(self.agy_options(dir, role.model())?)
+                        entry.insert(self.agy_options(dir, role.model(), false)?)
                     }
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 };
@@ -2771,6 +2937,203 @@ mod predict_effort_tests {
             .expect("captured effort lock poisoned")
             .clone();
         assert_eq!(seen, vec![None, Some("low".to_owned())]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod agy_probe_pool_tests {
+    use super::*;
+
+    #[test]
+    fn acp_config_separates_heavy_and_lightweight_process_modes() -> Result<()> {
+        let agent = Agent::default();
+        let (heavy, _lease) = agent.acp_config(Command::new("agy"), None)?;
+        let light = agent.acp_probe_config(Command::new("agy"));
+
+        assert_eq!(
+            heavy.process_mode,
+            antigravity::ProcessMode::ProcessPerSession
+        );
+        assert_eq!(light.process_mode, antigravity::ProcessMode::SingleProcess);
+        assert_ne!(heavy, light);
+
+        let heavy_args: Vec<String> = heavy
+            .command()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let light_args: Vec<String> = light
+            .command()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(heavy_args, vec!["acp", "--process-per-session"]);
+        assert_eq!(light_args, vec!["acp"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agy_options_ttl_cache_force_refresh_and_auth_invalidation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let st = crate::state::State::open(tmp.path())?;
+        st.agent
+            .skip_agy_cleanup_override
+            .store(true, Ordering::Relaxed);
+
+        let counter_path = tmp.path().join("agy-probe-counter.txt");
+        let script = r#"
+            const assert = require('node:assert/strict');
+            const fs = require('node:fs');
+            assert.deepEqual(process.argv.slice(1), ['acp']);
+            const counterFile = process.env.ACP_COUNTER_FILE;
+            const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
+            const uuids = [
+                '11111111-1111-4111-8111-111111111111',
+                '22222222-2222-4222-8222-222222222222',
+                '33333333-3333-4333-8333-333333333333',
+                '44444444-4444-4444-8444-444444444444',
+                '55555555-5555-4555-8555-555555555555',
+                '66666666-6666-4666-8666-666666666666',
+            ];
+            require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+                const { id, method } = JSON.parse(line);
+                if (method === 'initialize') {
+                    return send({
+                        id,
+                        result: {
+                            protocolVersion: 1,
+                            agentCapabilities: { sessionCapabilities: { close: {} } },
+                        },
+                    });
+                }
+                if (method === 'session/new') {
+                    const prev = fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0;
+                    const next = prev + 1;
+                    fs.writeFileSync(counterFile, String(next));
+                    const efforts = next % 2 === 1
+                        ? [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }]
+                        : [{ value: 'minimal', name: 'Minimal' }, { value: 'high', name: 'High' }];
+                    return send({
+                        id,
+                        result: {
+                            sessionId: uuids[(next - 1) % uuids.length],
+                            configOptions: [
+                                {
+                                    id: 'model',
+                                    category: 'model',
+                                    currentValue: `model-v${next}`,
+                                    options: [{ value: `model-v${next}`, name: `Model v${next}` }],
+                                },
+                                {
+                                    id: 'thought_level',
+                                    category: 'thought_level',
+                                    currentValue: efforts[0].value,
+                                    options: efforts,
+                                },
+                            ],
+                        },
+                    });
+                }
+                if (method === 'session/close') {
+                    return send({ id, result: {} });
+                }
+                assert.fail(`unexpected method ${method}`);
+            });
+        "#;
+        let mut cmd = Command::new("node");
+        cmd.args(["-e", script])
+            .env("ACP_COUNTER_FILE", &counter_path);
+        let server = st.agent.acp_probe_config(cmd);
+        assert_eq!(server.process_mode, antigravity::ProcessMode::SingleProcess);
+
+        let read_count = || -> usize {
+            std::fs::read_to_string(&counter_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse().ok())
+                .unwrap_or(0)
+        };
+
+        // 1. Cold query populates cache and lowest effort cache.
+        let opts_1 = st
+            .agent
+            .agy_options_with_server_async(server.clone(), tmp.path(), None, false)
+            .await?;
+        assert_eq!(read_count(), 1);
+        assert_eq!(
+            serde_json::to_value(&opts_1)?["models"][0]["id"],
+            "model-v1"
+        );
+        assert_eq!(
+            st.agent.cached_agy_lowest_effort(None),
+            Some(Some("low".to_owned()))
+        );
+
+        // 2. Repeated query hits TTL cache without opening another probe session.
+        let opts_1_cached = st
+            .agent
+            .agy_options_with_server_async(server.clone(), tmp.path(), None, false)
+            .await?;
+        assert_eq!(read_count(), 1);
+        assert_eq!(opts_1_cached, opts_1);
+
+        // 3. force_refresh bypasses both Agent and Manager caches.
+        let opts_2 = st
+            .agent
+            .agy_options_with_server_async(server.clone(), tmp.path(), None, true)
+            .await?;
+        assert_eq!(read_count(), 2);
+        assert_eq!(
+            serde_json::to_value(&opts_2)?["models"][0]["id"],
+            "model-v2"
+        );
+        assert_eq!(
+            st.agent.cached_agy_lowest_effort(None),
+            Some(Some("minimal".to_owned()))
+        );
+
+        // 4. TTL expiration triggers fresh probe.
+        st.agent.agy_options.set_ttl(Duration::ZERO);
+        st.acp_servers.set_default_options_ttl(Duration::ZERO);
+        let opts_3 = st
+            .agent
+            .agy_options_with_server_async(server.clone(), tmp.path(), None, false)
+            .await?;
+        assert_eq!(read_count(), 3);
+        assert_eq!(
+            serde_json::to_value(&opts_3)?["models"][0]["id"],
+            "model-v3"
+        );
+        st.agent.agy_options.set_ttl(AGY_OPTIONS_TTL);
+        st.acp_servers.set_default_options_ttl(AGY_OPTIONS_TTL);
+
+        // 5. Explicit clear_agy_options_cache clears options, lowest effort, and manager snapshot.
+        st.agent.clear_agy_options_cache();
+        assert_eq!(st.agent.cached_agy_lowest_effort(None), None);
+        let opts_4 = st
+            .agent
+            .agy_options_with_server_async(server.clone(), tmp.path(), None, false)
+            .await?;
+        assert_eq!(read_count(), 4);
+        assert_eq!(
+            serde_json::to_value(&opts_4)?["models"][0]["id"],
+            "model-v4"
+        );
+
+        // 6. Auth change invalidates caches and restarts idle ACP pool.
+        crate::auth::on_auth_changed(&st, crate::auth::AuthProvider::Antigravity);
+        assert_eq!(st.agent.cached_agy_lowest_effort(None), None);
+        let opts_5 = st
+            .agent
+            .agy_options_with_server_async(server, tmp.path(), None, false)
+            .await?;
+        assert_eq!(read_count(), 5);
+        assert_eq!(
+            serde_json::to_value(&opts_5)?["models"][0]["id"],
+            "model-v5"
+        );
+
+        st.acp_servers.close_all();
         Ok(())
     }
 }
