@@ -134,7 +134,7 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
       const item:CandidateButton={action:active,label,disabled:true};
       return {lead:active,leadItem:item,secondary:[],items:[item]};
     }
-    if(exec==='stopped' && canResumeCandidate(current,p.repo.snapshot()?.tasks??[])){
+    if(exec==='stopped' && canResumeCandidate(current,p.repo.enabledSessionTasks())){
       const item:CandidateButton={
         action:'resume',label:current.candidate?'继续处理候选':'继续生成候选',
         disabled:!!current.stopping || p.repo.disconnected() || p.repo.discussing()

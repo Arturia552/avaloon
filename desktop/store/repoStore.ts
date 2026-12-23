@@ -40,6 +40,24 @@ export {applyRepoSnapshotResponse} from './repoSnapshot';
 export type AddCodeRefResult={status:'added'|'duplicate'|'limit_reached';id:string};
 export const MAX_CODE_REFS=12;
 
+export type CandidateCardUiState={detailsExpanded:boolean;deliveryDetailError:DeliveryError|null};
+export type CandidateReviewUiState={editedFindings:string[];lastSubmittedCount:number};
+
+const EMPTY_TASKS:TaskRow[]=[];
+const EMPTY_TASK_MAP:ReadonlyMap<string,TaskRow>=new Map();
+const EMPTY_CANDIDATE_CARD_UI:CandidateCardUiState={detailsExpanded:false,deliveryDetailError:null};
+const EMPTY_CANDIDATE_REVIEW_UI:CandidateReviewUiState={editedFindings:[],lastSubmittedCount:0};
+const MAX_CANDIDATE_UI_ENTRIES=64;
+
+function sameTaskArray(a:readonly TaskRow[]|undefined,b:readonly TaskRow[]):boolean{
+  if(a===b)return true;
+  if(!a || a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++){
+    if(a[i]!==b[i])return false;
+  }
+  return true;
+}
+
 type SourceEntry={name:string;path:string;kind:'directory'|'file'};
 
 function awaitingTaskDelivery(m:RepoMessage){
@@ -419,6 +437,82 @@ export function createRepoStore(options:{
   const messagePreviewSeq=new Map<string,number>();
   const messagePathsByRoot=new Map<string,Map<string,number>>();
   const messagePathRootCounts=new Map<string,number>();
+  const fullPreviewReleases=new Set<()=>void>();
+  const candidateCardStates=signal<Record<string,CandidateCardUiState>>({});
+  const candidateReviewStates=signal<Record<string,CandidateReviewUiState>>({});
+  const candidateCardState=(key:string)=>candidateCardStates()[key]??EMPTY_CANDIDATE_CARD_UI;
+  const candidateReviewState=(key:string)=>candidateReviewStates()[key]??EMPTY_CANDIDATE_REVIEW_UI;
+  function setCandidateCardState(key:string,patch:Partial<CandidateCardUiState>){
+    if(!key || closed)return;
+    const prevMap=untracked(candidateCardStates);
+    const prev=prevMap[key]??EMPTY_CANDIDATE_CARD_UI;
+    const next:CandidateCardUiState={
+      detailsExpanded:patch.detailsExpanded??prev.detailsExpanded,
+      deliveryDetailError:patch.deliveryDetailError!==undefined?patch.deliveryDetailError:prev.deliveryDetailError
+    };
+    if(next.detailsExpanded===prev.detailsExpanded && next.deliveryDetailError===prev.deliveryDetailError)return;
+    const updated={...prevMap};
+    const sep=key.indexOf('\0');
+    if(sep>0){
+      const prefix=key.slice(0,sep+1);
+      for(const existing of Object.keys(updated)){
+        if(existing!==key && existing.startsWith(prefix))delete updated[existing];
+      }
+    }
+    if(!next.detailsExpanded && !next.deliveryDetailError){
+      delete updated[key];
+    }else{
+      delete updated[key];
+      updated[key]=next;
+      const keys=Object.keys(updated);
+      if(keys.length>MAX_CANDIDATE_UI_ENTRIES)delete updated[keys[0]];
+    }
+    candidateCardStates.set(updated);
+  }
+  function setCandidateReviewState(key:string,patch:Partial<CandidateReviewUiState>){
+    if(!key || closed)return;
+    const prevMap=untracked(candidateReviewStates);
+    const prev=prevMap[key]??EMPTY_CANDIDATE_REVIEW_UI;
+    const next:CandidateReviewUiState={
+      editedFindings:patch.editedFindings??prev.editedFindings,
+      lastSubmittedCount:patch.lastSubmittedCount??prev.lastSubmittedCount
+    };
+    if(next.editedFindings===prev.editedFindings && next.lastSubmittedCount===prev.lastSubmittedCount)return;
+    const updated={...prevMap};
+    const sep=key.indexOf('\0');
+    if(sep>0){
+      const prefix=key.slice(0,sep+1);
+      for(const existing of Object.keys(updated)){
+        if(existing!==key && existing.startsWith(prefix))delete updated[existing];
+      }
+    }
+    if(!next.editedFindings.length && next.lastSubmittedCount===0){
+      delete updated[key];
+    }else{
+      delete updated[key];
+      updated[key]=next;
+      const keys=Object.keys(updated);
+      if(keys.length>MAX_CANDIDATE_UI_ENTRIES)delete updated[keys[0]];
+    }
+    candidateReviewStates.set(updated);
+  }
+  function pruneCandidateUiStates(removedRequirementIds:Iterable<string>){
+    const prefixes=Array.from(removedRequirementIds,id=>id+'\0');
+    if(!prefixes.length)return;
+    const matches=(key:string)=>prefixes.some(prefix=>key.startsWith(prefix));
+    const cards=untracked(candidateCardStates);
+    if(Object.keys(cards).some(matches)){
+      const next:Record<string,CandidateCardUiState>={};
+      for(const [k,v] of Object.entries(cards))if(!matches(k))next[k]=v;
+      candidateCardStates.set(next);
+    }
+    const reviews=untracked(candidateReviewStates);
+    if(Object.keys(reviews).some(matches)){
+      const next:Record<string,CandidateReviewUiState>={};
+      for(const [k,v] of Object.entries(reviews))if(!matches(k))next[k]=v;
+      candidateReviewStates.set(next);
+    }
+  }
   let skillsLoadedAt=0;
   let skillsLoadedRoot='';
   const skillsTrigger=signal<{root:string;refresh:boolean}|false>(false);
@@ -623,8 +717,13 @@ export function createRepoStore(options:{
     }
     applyStopFlags(next);
     let remainingAnswers:Record<string,string>|undefined;
+    let removedReqIds:string[]|undefined;
     for(const r of prev?.requirements??[]){
       if(r.candidateRun && !next.requirements.some(row=>row.candidateRun===r.candidateRun))acceptedStops.delete(r.candidateRun);
+      if(!next.requirements.some(row=>row.id===r.id)){
+        removedReqIds??=[];
+        removedReqIds.push(r.id);
+      }
       if(!r.question || prev?.requirements===next.requirements)continue;
       const key=JSON.stringify([root,r.id]);
       if(answeredQuestions()[key] && !next.requirements.some(row=>row.id===r.id && row.question)){
@@ -644,6 +743,7 @@ export function createRepoStore(options:{
       snapshots.set({...snapshots(),[root]:next});
       if(closeHiddenInspector)closeInspector();
       if(remainingAnswers)answeredQuestions.set(remainingAnswers);
+      if(removedReqIds)pruneCandidateUiStates(removedReqIds);
       if(mobile && prev?.messages!==next.messages)updateMessagePreviewPaths(root,prev?.messages,next.messages);
     });
   }
@@ -817,8 +917,13 @@ export function createRepoStore(options:{
     if(mobile && reposChanged)pruneDrafts(nextList);
     let nextSnapshots:Record<string,RepoSnapshot>|undefined;
     let nextExpanded:Record<string,boolean>|undefined;
+    let removedReqIds:string[]|undefined;
     const removedRoots=reposChanged?prevRepos.filter(root=>!nextList.includes(root)):[];
     for(const root of removedRoots){
+      for(const req of prevSnapshots[root]?.requirements??[]){
+        removedReqIds??=[];
+        removedReqIds.push(req.id);
+      }
       if(root in prevSnapshots){
         nextSnapshots??={...prevSnapshots};
         delete nextSnapshots[root];
@@ -861,6 +966,7 @@ export function createRepoStore(options:{
         if(nextSnapshots)snapshots.set(nextSnapshots);
         if(nextExpanded)expandedRepos.set(nextExpanded);
         if(removedRoots.length){
+          if(removedReqIds)pruneCandidateUiStates(removedReqIds);
           if(mobile){
             for(const root of removedRoots)updateMessagePreviewPaths(root);
           }else pruneMessagePreviews();
@@ -1314,6 +1420,10 @@ export function createRepoStore(options:{
     for(const picker of Object.values(untracked(pickers)))picker.controller.abort();
     Object.values(untracked(imagePreviews)).forEach(releaseDraftPreview);
     Object.values(untracked(messagePreviews)).forEach(releasePreviewUrl);
+    for(const release of Array.from(fullPreviewReleases))release();
+    fullPreviewReleases.clear();
+    candidateCardStates.set({});
+    candidateReviewStates.set({});
     unsubscribe?.();
     fullProjectedRoots.clear();
     if(ownedSnapshotStore){
@@ -1440,10 +1550,37 @@ export function createRepoStore(options:{
   const messages=computed(()=>pending()[draftKey()]??savedMessages());
   const snapshotTasks=computed(()=>snapshot()?.tasks);
   const snapshotBoardPosts=computed(()=>snapshot()?.boardPosts);
-  const sessionTasks=computed(()=>{
+  const sessionTasks=computed<TaskRow[]>((previous:TaskRow[]|undefined)=>{
     const rid=requirement();
-    if(!rid)return [] as TaskRow[];
-    return (snapshotTasks()??[]).filter(t=>t.requirement===rid);
+    if(!rid)return EMPTY_TASKS;
+    const all=snapshotTasks();
+    if(!all?.length)return EMPTY_TASKS;
+    const next=all.filter(t=>t.requirement===rid);
+    if(!next.length)return EMPTY_TASKS;
+    return previous && sameTaskArray(previous,next)?previous:next;
+  });
+  const enabledSessionTasks=computed<TaskRow[]>((previous:TaskRow[]|undefined)=>{
+    const list=sessionTasks();
+    if(!list.length)return EMPTY_TASKS;
+    let next:TaskRow[]|undefined;
+    for(let i=0;i<list.length;i++){
+      if(!list[i].enabled){
+        next=list.slice(0,i);
+        for(let j=i+1;j<list.length;j++){
+          if(list[j].enabled)next.push(list[j]);
+        }
+        break;
+      }
+    }
+    const result=next?(next.length?next:EMPTY_TASKS):list;
+    return previous && sameTaskArray(previous,result)?previous:result;
+  });
+  const sessionTasksById=computed<ReadonlyMap<string,TaskRow>>(()=>{
+    const list=sessionTasks();
+    if(!list.length)return EMPTY_TASK_MAP;
+    const map=new Map<string,TaskRow>();
+    for(const task of list)map.set(task.id,task);
+    return map;
   });
   const sessionBoardPosts=computed(()=>{
     const rid=requirement();
@@ -1467,7 +1604,7 @@ export function createRepoStore(options:{
     if(req.plan!=null || req.state==='ready' || exec==='ready'){
       return '当前有待确认计划，请先处理后再切换';
     }
-    if(sessionTasks().some(t=>!!t.enabled && isTaskActive(t.state))){
+    if(enabledSessionTasks().some(t=>isTaskActive(t.state))){
       return '仍有任务在运行、等待或休眠中，请等待完成或停止后再切换';
     }
     if(req.candidateRun || !modeIdleStates.has(req.state) || !modeIdleStates.has(exec)){
@@ -1570,7 +1707,7 @@ export function createRepoStore(options:{
   }
   function sendDiscussion(text:string,attachments:string[],questionTaskId?:string|null){
     if(!sessionReadOnly() && questionTaskId && draftTasks()[draftKey()]?.id!==questionTaskId){
-      const task=snapshot()?.tasks.find(t=>t.requirement===requirement() && t.id===questionTaskId);
+      const task=sessionTasksById().get(questionTaskId);
       setDraftTask(questionTaskId,task?getTaskSpec(task).title:questionTaskId);
     }
     return coordinatorAction('discuss',text,{attachments});
@@ -1638,7 +1775,7 @@ export function createRepoStore(options:{
         ...(actionName==='test-and-merge'?{candidate:selected?.question?.mergeCandidate,command:text}:{}),
         ...(['simplify','review'].includes(actionName)?{candidate:selected?.candidate}:{}),
         ...(['merge','apply'].includes(actionName) && (selected?.candidate || selected?.question?.mergeCandidate)?{candidate:selected?.candidate || selected?.question?.mergeCandidate}:{}),
-        ...(['stop-task','retry','new-task-session'].includes(actionName)?{attempt:snap?.tasks.find(row=>row.id===task)?.current_attempt}:{}),
+        ...(['stop-task','retry','new-task-session'].includes(actionName)?{attempt:(task?(sessionTasksById().get(task)??snap?.tasks.find(row=>row.id===task)):undefined)?.current_attempt}:{}),
         ...(wireAgents?{agents:wireAgents}:{}),
         ...(rid && agentDraft?{expectedAgents:agentDraft.expectedAgents}:{}),
         ...(isDiscuss && (readOnlyMode || snapReq?.readOnly!==undefined)?{readOnly:readOnlyMode}:{}),
@@ -2648,13 +2785,38 @@ export function createRepoStore(options:{
     if(mobile && !requestPath.startsWith(repoFilePrefix) && !isBoardFilePath(requestPath) && !filePath.startsWith(mobileUploadPrefix))return null;
     const local=untracked(imagePreviews)[filePath];
     if(pickedOriginals.has(local))return local;
-    const res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath},signal?{signal}:undefined);
-    if(closed || signal?.aborted){
-      releasePreviewUrl(res.dataUrl);
+    const reqSignal=signal?AbortSignal.any([signal,optionsLifetime.signal]):optionsLifetime.signal;
+    let res:{mime:string;dataUrl:string}|undefined;
+    try{
+      res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath},{signal:reqSignal});
+    }catch(err){
+      if(closed || signal?.aborted || reqSignal.aborted)return null;
+      throw err;
+    }
+    const dataUrl=res?.dataUrl??'';
+    if(closed || signal?.aborted || reqSignal.aborted){
+      releasePreviewUrl(dataUrl);
       return null;
     }
-    if(res.dataUrl?.startsWith('blob:'))signal?.addEventListener('abort',()=>releasePreviewUrl(res.dataUrl),{once:true});
-    return res.dataUrl || null;
+    if(dataUrl.startsWith('blob:')){
+      let released=false;
+      const release=()=>{
+        if(released)return;
+        released=true;
+        fullPreviewReleases.delete(release);
+        signal?.removeEventListener('abort',release);
+        releasePreviewUrl(dataUrl);
+      };
+      fullPreviewReleases.add(release);
+      if(signal){
+        if(signal.aborted){
+          release();
+          return null;
+        }
+        signal.addEventListener('abort',release,{once:true});
+      }
+    }
+    return dataUrl || null;
   }
   const boardAttachments=createBoardAttachmentController({
     request,
@@ -2742,6 +2904,8 @@ export function createRepoStore(options:{
     },
     askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
     snapshot,repo,requirement,selectedRequirement,messages,activeQuestion,questionKey,
+    sessionTasks,enabledSessionTasks,sessionTasksById,
+    candidateCardState,setCandidateCardState,candidateReviewState,setCandidateReviewState,
     sessionHandedOff,reclaimSession,
     sessionReadOnly,setSessionReadOnly,sessionModeError,hasSessionTasks,hasSessionBoardPosts,canInspectTasks,
     boardPosts:sessionBoardPosts,boardAttachments,sessionAttention,

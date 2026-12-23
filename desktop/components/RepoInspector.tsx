@@ -49,7 +49,7 @@ export function RepoInspector(p:{
     return 'tasks';
   };
   const boardAttentionDot=computed(()=>r.sessionAttention().tone??undefined);
-  const hasRunning=computed(()=>(r.snapshot()?.tasks??[]).some(t=>t.requirement===r.requirement() && !!t.enabled && t.state==='running'));
+  const hasRunning=computed(()=>r.enabledSessionTasks().some(t=>t.state==='running'));
   const detailTask=computed(()=>selectedInspectorTask(r));
   const inMobileTaskDetail=()=>!p.docked && tab()==='tasks' && !!detailTask();
   const prevItem=r.previousInspector;
@@ -138,9 +138,8 @@ export function RepoInspector(p:{
 
   const diffTabTask=()=>{
     const tid=r.activeInspector()?.task;
-    const rid=r.requirement();
-    if(!tid || !rid)return undefined;
-    const task=(r.snapshot()?.tasks??[]).find(t=>t.requirement===rid && t.id===tid);
+    if(!tid)return undefined;
+    const task=r.sessionTasksById().get(tid);
     return task && !!task.enabled && isTaskDiffable(task)?tid:undefined;
   };
 

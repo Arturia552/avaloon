@@ -153,7 +153,7 @@ function PopoverSettingSwitch(p:{
 
 export function createSessionSettingsControls(r:RepoStore){
   const base=createSessionSettingsState(r);
-  const canResume=computed(()=>!r.mobile && !r.sessionReadOnly() && canResumeRequirement(r.selectedRequirement(),r.snapshot()?.tasks??[]));
+  const canResume=computed(()=>!r.mobile && !r.sessionReadOnly() && canResumeRequirement(r.selectedRequirement(),r.enabledSessionTasks()));
   const executionDisabled=()=>r.readOnly() || r.disconnected() || r.discussing() ||
     !!r.selectedRequirement()?.stopping || r.actionBusy('stop') || r.actionBusy('stop-analysis');
   const modeError=()=>r.sessionModeError(!r.sessionReadOnly());

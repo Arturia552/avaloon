@@ -15,6 +15,7 @@ export * from '../shared/ui';
 const markdownOptions={math:false,html:false} as const;
 const streamingOptions={...markdownOptions,streaming:true} as const;
 const smallBody={fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight} as const;
+const metaTabular={...chatType.meta,...tabular} as const;
 const codeBlockActions=[{id:'copy'}];
 const markdownStyleCache=new Map<string,TextViewStyles>();
 
@@ -146,7 +147,7 @@ function SendingSpinnerFade(p:{active:boolean;rowKey?:string;onHidden:()=>void})
       }
     };
   });
-  return <View testID={p.rowKey?'message-sending-spinner-'+p.rowKey:'message-sending-spinner'} style={{flexShrink:0,...fade.style}}>
+  return <View testID={p.rowKey?'message-sending-spinner-'+p.rowKey:'message-sending-spinner'} class="shrink-0" style={fade.style}>
     <StatusHint label="正在发送消息" trigger={<View class="py-1"><Spinner size={14} tone="muted"/></View>}/>
   </View>;
 }
@@ -374,10 +375,9 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
   }
 
   function actionBar(){
-    return <View class="flex-row items-center gap-1"
+    return <View class="shrink-0 flex-row items-center gap-1"
       classList={{'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100':!keepActionsVisible()}}
       style={{
-        flexShrink:0,
         minHeight:reuseTouchDim()??24,
         ...(reduceMotion()?{}:{transitionProperty:'opacity',transitionDuration:motion.instant,transitionTimingFunction:easeOutCurve})}}>
       <View style={reduceMotion()?undefined:{transform:[{scale:copyPop}]}}>
@@ -434,7 +434,7 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
       <If when={hasOutgoingSkills()}>
         <Collapsible open={!!activeSkill()} reveal revealSpring={spring.fluid} content={
           <If when={detailSkill()}>
-            {skill=><View style={{paddingTop:space.sm}}>
+            {skill=><View class="pt-2">
               <SkillDetailCard id={p.rowKey} skill={skill()} compact={compactBadge()}/>
             </View>}
           </If>
@@ -444,7 +444,7 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
   }
 
   return <If when={p.outgoing} else={
-    <View class="group gap-1" style={{alignSelf:'stretch',maxWidth:'100%',minWidth:0,...(reduceMotion()?{}:{opacity:enterOpacity,transform:[{translateY:enterLift}]})}}>
+    <View class="group self-stretch gap-1" style={{maxWidth:'100%',minWidth:0,...(reduceMotion()?{}:{opacity:enterOpacity,transform:[{translateY:enterLift}]})}}>
       <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
         <View style={{flexShrink:1,minWidth:0,maxWidth:p.meta?'52%':'78%'}}>
           <Text class="text-foreground" tooltip={displayRole().length>10?tooltip(displayRole()):undefined}
@@ -453,9 +453,8 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
           </Text>
         </View>
         <If when={p.badge}>
-          {badge=><View class="px-2 rounded"
-            classList={{'bg-task-avatar/80':!!p.task,'bg-lead-avatar/80':!p.task}}
-            style={{flexShrink:0}}>
+          {badge=><View class="shrink-0 px-2 rounded"
+            classList={{'bg-task-avatar/80':!!p.task,'bg-lead-avatar/80':!p.task}}>
             <Text class={`${typeClass.micro} font-medium`}
               classList={{'text-task-ink':!!p.task,'text-lead-ink':!p.task}}
               style={tabular}>{badge()}</Text>
@@ -468,16 +467,16 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
       </View>
       <ReportBody body={p.body} streaming={p.streaming} search={search}/>
       {p.attachments?.()}
-      <View testID={tid('message-incoming-footer')} class="flex-row flex-wrap items-center justify-between gap-2" style={{alignSelf:'stretch',minWidth:0}}>
+      <View testID={tid('message-incoming-footer')} class="self-stretch flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
         {actionBar()}
         <If when={!!p.footerEnd}>
-          <View style={{flexShrink:0}}>{p.footerEnd?.()}</View>
+          <View class="shrink-0">{p.footerEnd?.()}</View>
         </If>
       </View>
     </View>
   }>
-    <View class="group gap-1 items-end" style={{alignSelf:'stretch',maxWidth:'100%',minWidth:0,...(reduceMotion()?{}:{opacity:enterOpacity,transform:[{translateY:enterLift}]})}}>
-      <View class="flex-row items-center justify-end gap-2" style={{alignSelf:'stretch',maxWidth:'100%',minWidth:0}}>
+    <View class="group self-stretch gap-1 items-end" style={{maxWidth:'100%',minWidth:0,...(reduceMotion()?{}:{opacity:enterOpacity,transform:[{translateY:enterLift}]})}}>
+      <View class="self-stretch flex-row items-center justify-end gap-2" style={{maxWidth:'100%',minWidth:0}}>
         <SendingSpinner active={!!p.sending} rowKey={p.rowKey}/>
         <View style={{flexShrink:1,maxWidth:'76%',minWidth:0}}>
           <If when={!!p.mobile} else={
@@ -558,9 +557,9 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
         <View testID={tid('message-outgoing-footer')} class="flex-row flex-wrap items-center justify-end gap-2" style={{maxWidth:'100%',minWidth:0,minHeight:p.mobile?16:24}}>
           <If when={!p.mobile}>{actionBar()}</If>
           <If when={p.meta}>{meta=><Text class="text-muted-foreground" style={{...chatType.meta,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{meta()}</Text>}</If>
-          <If when={p.time}>{time=><Text testID={tid('message-outgoing-time')} class="text-muted-foreground" style={{...chatType.meta,...tabular,flexShrink:0}}>{time()}</Text>}</If>
+          <If when={p.time}>{time=><Text testID={tid('message-outgoing-time')} class="shrink-0 text-muted-foreground" style={metaTabular}>{time()}</Text>}</If>
           <If when={!!p.footerEnd}>
-            <View style={{flexShrink:0}}>{p.footerEnd?.()}</View>
+            <View class="shrink-0">{p.footerEnd?.()}</View>
           </If>
         </View>
       </If>

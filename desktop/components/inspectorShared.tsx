@@ -32,9 +32,16 @@ export function isTaskDiffable(task:TaskRow):boolean{
   return taskWorkspace(getTaskSpec(task).workspace)!=='readonly' && (!!task.dir || !!task.artifact);
 }
 
-export function diffableTasksFor(repo:{snapshot:()=>RepoSnapshot|null;requirement:()=>string}){
-  return (repo.snapshot()?.tasks??[])
-    .filter(t=>t.requirement===repo.requirement() && !!t.enabled && isTaskDiffable(t))
+export function diffableTasksFor(repo:{
+  snapshot:()=>RepoSnapshot|null;
+  requirement:()=>string;
+  enabledSessionTasks?:()=>TaskRow[];
+}){
+  const enabled=repo.enabledSessionTasks
+    ? repo.enabledSessionTasks()
+    : (repo.snapshot()?.tasks??[]).filter(t=>t.requirement===repo.requirement() && !!t.enabled);
+  return enabled
+    .filter(isTaskDiffable)
     .sort((a,b)=>a.ordinal-b.ordinal);
 }
 
@@ -81,6 +88,7 @@ export function diffTaskId(
   repo:{
     snapshot:()=>RepoSnapshot|null;
     requirement:()=>string;
+    enabledSessionTasks?:()=>TaskRow[];
     activeInspector:()=>RepoInspectorItem|null;
     selectedRequirement:()=>Requirement|undefined;
   },
@@ -167,7 +175,7 @@ function ExecutionTaskMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
         if(!shouldLoop)return;
         phase.set(0);
         animation=Animated.loop(Animated.sequence([
-          Animated.timing(phase,{toValue:1,duration:mode==='waiting'?auroraMotion.waiting:auroraMotion.running,easing:'linear'}),
+          Animated.timing(phase,{toValue:1,duration:mode==='waiting'?auroraMotion.waiting:auroraMotion.running,easing:'linear',frameRate:30}),
           Animated.timing(phase,{toValue:0,duration:0})
         ]));
         void animation.start();
@@ -279,7 +287,7 @@ function TaskStatusMark(p:{task:TaskRow;muted?:boolean;current?:boolean}){
       phaseAnimating=true;
       animation=finish?Animated.timing(phase,{toValue:1,duration:420,easing:'easeOut'}):
         Animated.loop(Animated.sequence([
-          Animated.timing(phase,{toValue:1,duration:current==='waiting'?4400:auroraMotion.running,easing:'linear'}),
+          Animated.timing(phase,{toValue:1,duration:current==='waiting'?4400:auroraMotion.running,easing:'linear',frameRate:30}),
           Animated.timing(phase,{toValue:0,duration:0})
         ]));
       void animation.start(res=>{
@@ -589,9 +597,8 @@ export function InspectorAttentionBanner(p:{
   const r=p.repo;
   const attention=r.sessionAttention;
   const req=r.selectedRequirement;
-  const snapshotTasks=computed(()=>r.snapshot()?.tasks);
-  const tasks=computed(()=>(snapshotTasks()??[]).filter(t=>t.requirement===r.requirement()));
-  const canResume=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canResumeRequirement(req(),tasks()));
+  const tasks=r.sessionTasks;
+  const canResume=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canResumeRequirement(req(),r.enabledSessionTasks()));
   const singleSleepingForUser=computed(()=>
     attention().sleepingForUser.length===1 && !r.readOnly() && canWakeSleepingTask(attention().sleepingForUser[0],req())
       ? attention().sleepingForUser[0]

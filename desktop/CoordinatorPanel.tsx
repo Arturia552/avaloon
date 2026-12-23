@@ -4,7 +4,7 @@ import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
 import {TaskStatusHint,TaskWorkspaceBadge,diffTaskId,formatTaskSleepSummary,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
 import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
-import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,effect,Image,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef} from 'nsh';
 import {activityTitle,hasNonWorktreeWorkspace,isAgentOperation,taskWorkspace,type TaskSpec} from '../shared/tasks';
 import {Button} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
@@ -16,7 +16,7 @@ import {
 } from '../shared/ui';
 import {Message} from './WorkbenchUI';
 import {DiscussionModal,type DiscussionDetail} from './components/DiscussionModal';
-import {MessageAttachments} from './components/MessageAttachments';
+import {isMessageImageAttachment,MEDIA_GRID_MAX_VISIBLE,MessageAttachments} from './components/MessageAttachments';
 import {DiscussionSummary,discussionLabels,QuestionOptions} from './components/QuestionOptions';
 import {RepoComposer} from './components/RepoComposer';
 import type {OpenPreviewFn} from './components/AttachmentPreviewDialog';
@@ -306,7 +306,14 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const lastMessage=computed(()=>messages().at(-1));
   const currentDiscussion=computed(()=>lastMessage()?.discussion);
   const discussionPlan=computed(()=>hasDiscussionPlan(req()));
-  const work=computed(()=>(snap()?.tasks??[]).filter(t=>t.requirement===rid() && t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
+  const work=computed(()=>{
+    const list=r.enabledSessionTasks();
+    if(list.length<=1)return list;
+    for(let i=1;i<list.length;i++){
+      if(list[i-1].ordinal>list[i].ordinal)return list.slice().sort((a,b)=>a.ordinal-b.ordinal);
+    }
+    return list;
+  });
   const unread=linkedSignal<number>(()=>{
     const key=r.draftKey(),list=messages(),count=list.length;
     if(key!==lastReqKey){
@@ -627,7 +634,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     (showLiveStatus() && analysisStartedAt()!=null)
     || execution()==='building'
     || req()?.candidateReview?.status==='running'
-    || (snap()?.tasks??[]).some(t=>t.requirement===rid() && t.enabled && t.state==='running')
+    || r.enabledSessionTasks().some(t=>t.state==='running')
   );
   const now=linkedSignal(()=>{
     void hasLiveTimer();
@@ -891,8 +898,11 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     });
     const skills=computed(()=>names().size?selectSkills(names(),r.skills()??[]):undefined);
     const targetTask=computed(()=>{
-      const id=m().targetTaskId;
-      return id?snap()?.tasks.find(t=>t.requirement===m().requirement && t.id===id):undefined;
+      const msg=m();
+      const id=msg.targetTaskId;
+      if(!id)return undefined;
+      const task=r.sessionTasksById().get(id);
+      return task && task.requirement===msg.requirement?task:undefined;
     });
     const taskTitle=computed(()=>{
       const task=targetTask();
@@ -1012,7 +1022,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({tone:'default',radius:16,shadow:false}):{})}}>
       <If when={!!delivery().trim()} else={
         <View class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'':'rounded-[9px] '}${layoutSpace.rowPad}`} style={{minWidth:0}}>
-          <Text class="text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16,flexShrink:0}}>
+          <Text class="shrink-0 text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16}}>
             {(idx()+1)+'.'}
           </Text>
           <View class="flex-1 flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
@@ -1038,7 +1048,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               'bg-transparent hover:bg-muted/50 active:bg-muted/75':!open()
             }}
           style={{minWidth:0,...(p.compact()?{minHeight:mobileTouchSize()??40}:undefined),...pressTransition()}}>
-          <Text class="text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16,flexShrink:0}}>
+          <Text class="shrink-0 text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16}}>
             {(idx()+1)+'.'}
           </Text>
           <View class="flex-1 gap-1" style={{minWidth:0}}>
@@ -1053,8 +1063,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
                 style={{numberOfLines:2,textOverflow:'ellipsis'}}>{delivery()}</Text>
             </If>
           </View>
-          <View style={{
-            flexShrink:0,height:scaledLineHeight(typeScale.label),justifyContent:'center',opacity:open()?0.85:0.55,
+          <View class="shrink-0 justify-center" style={{
+            height:scaledLineHeight(typeScale.label),opacity:open()?0.85:0.55,
             transform:[{rotate:open()?'90deg':'0deg'}],
             transitionProperty:'transform',
             transitionDuration:reduceMotion()?0:open()?motion.reveal:motion.dismiss,
@@ -1098,7 +1108,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       <If when={kind()==='empty'}>
         <View class="py-10 items-center">
           <AgentWelcome size={72}/>
-          <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground`} style={{textAlign:'center'}}>
+          <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground text-center`}>
             {emptyTitle()}
           </Text>
         </View>
@@ -1118,7 +1128,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <AgentStatus state="waiting" size={16}/>
               <Text class={headingClass} style={{minWidth:0,maxWidth:'100%',flexShrink:1,userSelect:'text'}}>{q().prompt}</Text>
-              <If when={!q().mergeCandidate}><Text class={`px-2 rounded bg-muted/80 ${typeClass.caption} font-medium text-muted-foreground`} style={{flexShrink:0}}>
+              <If when={!q().mergeCandidate}><Text class={`shrink-0 px-2 rounded bg-muted/80 ${typeClass.caption} font-medium text-muted-foreground`}>
                 {q().mode==='multiple'?'多选':'单选'}
               </Text></If>
               <If when={!!q().mergeCandidate && skipFullVerification()}>
@@ -1179,12 +1189,12 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             onPress={()=>{boardManualToggle.set(!isBoardCollapsed());}}
             class={'flex-1 flex-row items-center gap-2 pl-3 py-2 hover:bg-muted/60 '+focusRingClass}
             style={{minWidth:0,minHeight:p.compact()?mobileTouchSize()??44:undefined}}>
-            <View style={{flexShrink:0,transform:[{rotate:isBoardCollapsed()?'0deg':'90deg'}],transitionProperty:'transform',
+            <View class="shrink-0" style={{transform:[{rotate:isBoardCollapsed()?'0deg':'90deg'}],transitionProperty:'transform',
               transitionDuration:reduceMotion()?0:isBoardCollapsed()?motion.dismiss:motion.reveal,transitionTimingFunction:easeOutCurve}}>
               <Glyph name="chevronRight" size={14} tone="muted"/>
             </View>
             <If when={boardState()}>{state=><AgentStatus state={state()} size={16} active={!showLiveStatus()}/>}</If>
-            <Text class="text-foreground" style={{...chatType.role,flexShrink:0}}>{boardTitle}</Text>
+            <Text class="shrink-0 text-foreground" style={chatType.role}>{boardTitle}</Text>
             <Text class={'flex-1 '+captionClass} style={{...tabular,minWidth:0,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
               {r.mobile?boardCount():boardSummary()}
             </Text>
@@ -1243,7 +1253,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     });
     function CorrectionProgress(){
       return <If when={progress()}>{label=>
-        <Text class={`${typeClass.caption} ${stageToneClass(state())}`} style={{width:'100%'}}>{label()}</Text>
+        <Text class={`w-full ${typeClass.caption} ${stageToneClass(state())}`}>{label()}</Text>
       }</If>;
     }
     const openDetail=()=>r.openInspector({kind:'tasks',task:t().id});
@@ -1346,7 +1356,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               {sleepSummary() || taskStage(t())}
             </Text>
             <If when={dur()>0 || isLive()}>
-              <Text class={captionClass} style={{...chatType.meta,...tabular,flexShrink:0,numberOfLines:1}}>{formatDuration(dur(),isLive())}</Text>
+              <Text class={`shrink-0 ${captionClass}`} style={{...chatType.meta,...tabular,numberOfLines:1}}>{formatDuration(dur(),isLive())}</Text>
             </If>
           </View>
         </View>
@@ -1376,7 +1386,60 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     };
     jumpToEnd=jump;
     const active=()=>jumpToEnd===jump && r.draftKey()===session;
-    cleanup(()=>{if(jumpToEnd===jump)jumpToEnd=undefined;});
+    const prefetchedPaths=new Set<string>();
+    const prefetchedUrls=new Set<string>();
+    let threadDisposed=false;
+    cleanup(()=>{
+      threadDisposed=true;
+      prefetchedPaths.clear();
+      prefetchedUrls.clear();
+      if(jumpToEnd===jump)jumpToEnd=undefined;
+    });
+    function prefetchRange({first,last}:{first:number;last:number}){
+      if(threadDisposed || !active() || untracked(r.disconnected))return;
+      const source=untracked(rowSource);
+      if(!source.length)return;
+      const start=Math.max(0,Math.floor(first));
+      const end=Math.min(source.length-1,Math.floor(last));
+      if(start>end)return;
+      const rows=untracked(messageRows);
+      const msgPreviews=untracked(r.messagePreviews);
+      const draftPreviews=untracked(r.imagePreviews);
+      const toLoad:string[]=[];
+      for(let i=start;i<=end;i++){
+        const key=source.at(i);
+        if(!key || !key.startsWith('message:'))continue;
+        const row=rows.get(key);
+        if(!row || row.kind!=='message')continue;
+        const attachments=r.messageAttachments(row.message);
+        if(!attachments.length)continue;
+        let imageCount=0;
+        for(const att of attachments){
+          if(!isMessageImageAttachment(att))continue;
+          if(++imageCount>MEDIA_GRID_MAX_VISIBLE)break;
+          const path=att.path;
+          if(!path)continue;
+          const readyUrl=msgPreviews[path]??draftPreviews[path];
+          if(readyUrl){
+            if(typeof Image.prefetch==='function' && !prefetchedUrls.has(readyUrl)){
+              if(prefetchedUrls.size>=256)prefetchedUrls.clear();
+              prefetchedUrls.add(readyUrl);
+              void Image.prefetch(readyUrl).catch(()=>{});
+            }
+            continue;
+          }
+          if(prefetchedPaths.has(path))continue;
+          if(prefetchedPaths.size>=256)prefetchedPaths.clear();
+          prefetchedPaths.add(path);
+          toLoad.push(path);
+        }
+      }
+      if(toLoad.length){
+        batch(()=>{
+          for(const path of toLoad)r.loadMessagePreview(path);
+        });
+      }
+    }
     function revealSearchMatch(view:ListRef|undefined,target:string|undefined){
       if(!target || !view || !active())return;
       const index=untracked(messageKeys).indexOf(target);
@@ -1443,14 +1506,15 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       onScrollDragStart={e=>{jumping=false;offset=e.offset.y;revision++;}}
       onScrollEnd={e=>onJumpEnd(e.offset.y)}
       onContentSizeChange={e=>onSize(e.size.height)}
-      onScroll={e=>onScroll(e.offset.y,e.contentSize.height,e.size.height)}>
+      onScroll={e=>onScroll(e.offset.y,e.contentSize.height,e.size.height)}
+      onPrefetch={prefetchRange}>
       {key=><View testID={'thread-row-'+key()} style={{minWidth:0,paddingBottom:key().startsWith('message:')?(r.mobile?space.sm:space.lg):space.xs}}>
         {renderRow(key)}
       </View>}
     </List>;
   }
 
-  return <View class="flex-1 bg-background" style={{minHeight:0,flexDirection:'column',position:'relative'}}
+  return <View class="flex-1 flex-col relative bg-background" style={{minHeight:0}}
     onLayout={e=>{
       const w=e.bounds.size.width;
       if(w>0 && Math.abs(w-panelWidth())>0.5)panelWidth.set(w);
@@ -1469,7 +1533,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             {'会话已迁移至 '+r.resolvePeerName(req()?.handoffToPc || '其他 PC')+'。当前 PC 只读。'}
           </Text>
         </View>
-        <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+        <View class="shrink-0 flex-row items-center gap-2">
           <If when={req()?.handoffToPc}>
             {targetId=><Action variant="secondary" size="sm" centered label="前往目标 PC"
               onPress={()=>r.jumpToPeer(targetId())}/>}
@@ -1485,26 +1549,25 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     <If when={isDesktopEmpty()} else={
       <>
         <If when={isMobileEmpty()} else={
-        <View class="flex-1" style={{minHeight:0,position:'relative',flexDirection:'column'}}>
+        <View class="flex-1 flex-col relative" style={{minHeight:0}}>
           <Each of={[r.draftKey()]} key={session=>session}>{session=>renderThread(session())}</Each>
         </View>
         }>
-          <View class="flex-1 items-center justify-center px-6"
-            style={{minHeight:0,overflow:'hidden',paddingTop:topOffset(),paddingBottom:composerDockHeight()}}>
+          <View class="flex-1 items-center justify-center px-6 overflow-hidden"
+            style={{minHeight:0,paddingTop:topOffset(),paddingBottom:composerDockHeight()}}>
             <If when={windowSize().height-topOffset()-composerDockHeight()>156}><AgentWelcome size={76}/></If>
-            <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground`} style={{textAlign:'center'}}>
+            <Text role="header" accessibilityLevel={2} class={`${typeClass.body} font-medium text-muted-foreground text-center`}>
               {emptyTitle()}
             </Text>
           </View>
         </If>
-        <View testID="floating-composer-dock" {...drop.refs}
+        <View testID="floating-composer-dock" class="absolute" {...drop.refs}
           onLayout={e=>{
             const h=e.bounds.size.height;
             if(h>0 && Math.abs(h-measuredComposerHeight())>0.5)measuredComposerHeight.set(h);
           }}
-          style={{position:'absolute',left:0,right:0,bottom:0,zIndex:16,pointerEvents:'box-none'}}>
-          <View accessible={false} style={{
-            position:'absolute',
+          style={{left:0,right:0,bottom:0,zIndex:16,pointerEvents:'box-none'}}>
+          <View accessible={false} class="absolute" style={{
             top:-floatingBottomFadeTail,
             left:0,
             right:0,
@@ -1537,7 +1600,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             onSending={handleSending}/>
         </View>
         <If when={!isMobileEmpty() && showScrollPill()}>
-          <View testID="thread-scroll-pill" class="items-center" style={{position:'absolute',left:0,right:0,bottom:composerDockHeight()+space.md,zIndex:18,pointerEvents:'box-none'}}>
+          <View testID="thread-scroll-pill" class="absolute items-center" style={{left:0,right:0,bottom:composerDockHeight()+space.md,zIndex:18,pointerEvents:'box-none'}}>
             <View style={reduceMotion()?undefined:{opacity:pillOpacity,transform:[{translateY:pillLift},{scale:pillScale}]}}>
               <If when={unread()>0} else={
                 <IconButton round elevated size="md" touch={p.compact()} icon="down" tone="default"

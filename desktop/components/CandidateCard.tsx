@@ -1,4 +1,4 @@
-import {colorScheme,computed,linkedSignal,reduceMotion,Text,View,type AnimatedValue,type ViewStyle} from 'nsh';
+import {colorScheme,computed,reduceMotion,Text,View,type AnimatedValue,type ViewStyle} from 'nsh';
 import {Button} from 'nsh/base';
 import {activityTitle,isAgentOperation} from '../../shared/tasks';
 import {
@@ -82,16 +82,21 @@ export function CandidateCard(p:CandidateCardProps){
   const req=r.selectedRequirement;
   const snap=r.snapshot;
   const rid=r.requirement;
-  const candidateId=computed(()=>req()?.candidate??'');
-  const detailsExpanded=linkedSignal(()=>{
-    void r.activeRepo();
-    void rid();
-    void candidateId();
-    return false;
+  const cardKey=computed(()=>{
+    const id=rid();
+    if(!id)return '';
+    const current=req();
+    return `${id}\u0000${current?.candidate || current?.candidateRun || current?.candidateReview?.version || ''}`;
   });
-  const showDeliveryDetail=linkedSignal(()=>{void r.deliveryError();return false;});
+  const detailsExpanded=computed(()=>r.candidateCardState(cardKey()).detailsExpanded);
+  const setDetailsExpanded=(open:boolean)=>r.setCandidateCardState(cardKey(),{detailsExpanded:open});
+  const showDeliveryDetail=computed(()=>{
+    const err=r.deliveryError();
+    return !!err && r.candidateCardState(cardKey()).deliveryDetailError===err;
+  });
+  const setShowDeliveryDetail=(open:boolean)=>r.setCandidateCardState(cardKey(),{deliveryDetailError:open?r.deliveryError():null});
 
-  const work=computed(()=>(snap()?.tasks??[]).filter(t=>t.requirement===rid() && !!t.enabled));
+  const work=r.enabledSessionTasks;
   const execution=computed(()=>req()?.executionState??req()?.state);
   const review=()=>req()?.candidateReview??null;
   const isDelivered=computed(()=>execution()==='merged' || execution()==='applied');
@@ -333,7 +338,7 @@ export function CandidateCard(p:CandidateCardProps){
                     trailingIcon={expanded()?'chevronUp':'chevronDown'}
                     label={expanded()?'收起':'详情'}
                     hint={expanded()?'收起候选详情与次要操作':'展开候选详情与次要操作'}
-                    onPress={()=>detailsExpanded.set(!expanded())}/>
+                    onPress={()=>setDetailsExpanded(!expanded())}/>
                 </If>
               </View>
             </If>
@@ -369,7 +374,7 @@ export function CandidateCard(p:CandidateCardProps){
                 <If when={notice().expandLabel}>{label=>
                   <View style={{flexShrink:0}}>
                     <Action variant={notice().expandVariant??(notice().tone==='muted'?'chip':'tonal')} size="sm" compact centered touch={touch()}
-                      label={label()} onPress={()=>detailsExpanded.set(true)}/>
+                      label={label()} onPress={()=>setDetailsExpanded(true)}/>
                   </View>
                 }</If>
               }>
@@ -503,7 +508,7 @@ export function CandidateCard(p:CandidateCardProps){
                   }>
                     <InlineAction id="toggle-delivery-error-detail" size={12} expanded={showDeliveryDetail()}
                       label={showDeliveryDetail()?'收起日志':'查看日志'}
-                      onPress={()=>showDeliveryDetail.set(!showDeliveryDetail())}/>
+                      onPress={()=>setShowDeliveryDetail(!showDeliveryDetail())}/>
                   </Collapsible>
                 </View>
               </If>
@@ -541,7 +546,7 @@ export function CandidateCard(p:CandidateCardProps){
                     trailingIcon={expanded()?'chevronUp':'chevronDown'}
                     label={expanded()?'收起':'审查'}
                     hint={expanded()?'收起审查记录':'展开查看审查记录'}
-                    onPress={()=>detailsExpanded.set(!expanded())}/>
+                    onPress={()=>setDetailsExpanded(!expanded())}/>
                 </If>
               </View>
             </If>

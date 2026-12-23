@@ -445,8 +445,8 @@ function TaskDeliverySummary(p:{raw:()=>string;compact:boolean;title:string;stre
                   class={idx()>0?'border-t border-border/60 py-2 gap-1':'pb-2 gap-1'} style={{minWidth:0}}>
                   <Each of={record().fields} key="index">{field=><View class="flex-row items-start gap-3" style={{minWidth:0}}>
                     <If when={!!field().label}>
-                      <Text class={`${typeClass.caption} font-medium text-muted-foreground`}
-                        style={{minWidth:60,maxWidth:104,flexShrink:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+                      <Text class={`shrink-0 ${typeClass.caption} font-medium text-muted-foreground`}
+                        style={{minWidth:60,maxWidth:104,numberOfLines:2,textOverflow:'ellipsis'}}>
                         {field().label}
                       </Text>
                     </If>
@@ -469,9 +469,7 @@ export const parseTaskSpec=getTaskSpec;
 export function selectedInspectorTask(repo:RepoStore):TaskRow|undefined{
   const item=repo.activeInspector();
   if(item?.kind!=='tasks' || !item.task)return undefined;
-  const rid=repo.requirement();
-  if(!rid)return undefined;
-  return (repo.snapshot()?.tasks??[]).find(t=>t.requirement===rid && t.id===item.task);
+  return repo.sessionTasksById().get(item.task);
 }
 
 function taskEventsFor(repo:RepoStore,task:TaskRow):TimelineRow[]{
@@ -515,7 +513,7 @@ function buildStepLines(rows:TimelineRow[]):{id:number;text:string;kind:'stage'|
 
 function ProgressLine(p:{text:string;active?:boolean;failed?:boolean;note?:boolean}){
   return <View class="flex-row items-start gap-2" style={{minWidth:0}}>
-    <View style={{flexShrink:0,marginTop:space.xs}}>
+    <View class="shrink-0 mt-1">
       <StatusDot tone={p.failed?'danger':p.active?'warning':'muted'}/>
     </View>
     <Text class={`flex-1 ${typeClass.caption} `+(p.failed?'text-destructive':p.active?'text-warning font-medium':p.note?'text-muted-foreground':'text-foreground')}
@@ -577,7 +575,7 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
             {taskStage(t())}
           </Text>
           <If when={unreadMentions()>0}>
-            <View testID={'inspector-task-unread-'+t().id} class="px-2 rounded bg-action-soft" style={{flexShrink:0}}>
+            <View testID={'inspector-task-unread-'+t().id} class="shrink-0 px-2 rounded bg-action-soft">
               <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={tabular}>
                 {'@提及 '+unreadMentions()}
               </Text>
@@ -599,7 +597,7 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
       </View>
     </View>
     <If when={canWake()}>
-      <View testID={'inspector-wake-task-'+t().id} style={{flexShrink:0}}>
+      <View testID={'inspector-wake-task-'+t().id} class="shrink-0">
         <Action variant="tonal" size="sm" compact touch={p.compact} label="唤醒"
           busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),t().id)}
           busyLabel="唤醒中"
@@ -768,9 +766,9 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
     <If when={p.docked}>
       <View class={`flex-row items-center justify-between gap-2 ${layoutSpace.rowPad} bg-sidebar/40 border-b border-border/60`} style={{minHeight:38}}>
         <Button accessibilityLabel="返回任务列表" onPress={()=>r.openInspector({kind:'tasks'})}
-          class={'flex-row items-center gap-1 px-2 py-1 rounded-[7px] hover:bg-muted/75 active:bg-accent '+focusRingClass}
+          class={'shrink-0 flex-row items-center gap-1 px-2 py-1 rounded-[7px] hover:bg-muted/75 active:bg-accent '+focusRingClass}
           activeStyle={pressScale()}
-          style={{minHeight:28,marginLeft:-space.sm,flexShrink:0,...pressTransition()}}>
+          style={{minHeight:28,marginLeft:-space.sm,...pressTransition()}}>
           <Glyph name="back" size={14} tone="muted"/>
           <Text class={`${typeClass.caption} font-medium text-foreground`}>任务列表</Text>
         </Button>
@@ -829,7 +827,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 </If>
               </View>
               <If when={canViewDiff() || showStopIcon()}>
-                <View class="flex-row items-center gap-3" style={{flexShrink:0}}>
+                <View class="shrink-0 flex-row items-center gap-3">
                   <If when={canViewDiff()}>
                     <IconButton size="sm" compact touch icon="fileDiff" label="查看改动"
                       onPress={()=>r.openInspector({kind:'diff',task:t().id},{push:true})}/>
@@ -858,7 +856,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
               : (workspaceMode()==='direct'
                 ? {borderWidth:1,borderColor:color.tintWarningBorder}
                 : undefined)}>
-            <View style={{flexShrink:0,marginTop:space.xs}}>
+            <View class="shrink-0 mt-1">
               <StatusDot tone={workspaceMode()==='direct'?'warning':'muted'}/>
             </View>
             <Text class={`flex-1 ${typeClass.caption} `+(workspaceMode()==='direct'?'text-foreground/90':'text-muted-foreground')}
@@ -880,7 +878,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           <View testID="inspector-tasks-readonly-hint"
             class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
             style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
-            <View style={{flexShrink:0}}><StatusDot tone="lead"/></View>
+            <View class="shrink-0"><StatusDot tone="lead"/></View>
             <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
               原生对话模式下历史任务记录仅只读查看
             </Text>
@@ -903,7 +901,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 : {borderWidth:1,borderColor:color.tintAccentBorder})}>
             <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
               <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-                <View style={{flexShrink:0}}>
+                <View class="shrink-0">
                   <StatusDot tone={waitingOnUser()?'warning':'lead'} activity="waiting"/>
                 </View>
                 <Text class={`flex-1 ${typeClass.caption} font-semibold `+(waitingOnUser()?'text-warning':'text-lead-ink')} style={{minWidth:0}}>
@@ -911,7 +909,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 </Text>
               </View>
               <If when={unreadMentions()>0}>
-                <View class="px-2 rounded bg-action-soft" style={{flexShrink:0}}>
+                <View class="shrink-0 px-2 rounded bg-action-soft">
                   <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={tabular}>
                     {'未读 @提及 '+unreadMentions()}
                   </Text>
@@ -1003,7 +1001,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 class={'flex-row items-center justify-between gap-2 p-2 rounded-lg hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
                 style={{marginHorizontal:-space.sm,minHeight:compact()?(mobileTouchSize()??44):32,...pressTransition()}}>
                 <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>当前进展</Text>
-                <View style={{flexShrink:0,transform:[{rotate:showProgress()?'180deg':'0deg'}],transitionProperty:'transform',
+                <View class="shrink-0" style={{transform:[{rotate:showProgress()?'180deg':'0deg'}],transitionProperty:'transform',
                   transitionDuration:reduceMotion()?0:motion.reveal,transitionTimingFunction:easeOutCurve}}>
                   <Glyph name="chevronDown" size={12} tone="muted"/>
                 </View>
@@ -1033,7 +1031,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   class={'flex-row items-center gap-2 p-2 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
                   activeStyle={pressScale()}
                   style={{minWidth:0,minHeight:compact()?(mobileTouchSize()??44):32,...pressTransition()}}>
-                  <View style={{flexShrink:0}}><Glyph name="file" size={12} tone="muted"/></View>
+                  <View class="shrink-0"><Glyph name="file" size={12} tone="muted"/></View>
                   <If when={compact()} else={
                     <>
                       <Text class={`${typeClass.caption} text-foreground`} style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{parts().name}</Text>
@@ -1050,7 +1048,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                       </If>
                     </View>
                   </If>
-                  <Text class={`${typeClass.caption} font-medium ${meta().cls}`} style={{flexShrink:0}}>{meta().label}</Text>
+                  <Text class={`shrink-0 ${typeClass.caption} font-medium ${meta().cls}`}>{meta().label}</Text>
                 </Button>;
               }}</Each>
             </View>
@@ -1069,7 +1067,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   <Text class={`${typeClass.caption} text-destructive font-medium`} style={tabular}>{failedCmdCount()+' 项异常'}</Text>
                 </If>
               </View>
-              <View style={{flexShrink:0,transform:[{rotate:showCmds()?'180deg':'0deg'}],transitionProperty:'transform',
+              <View class="shrink-0" style={{transform:[{rotate:showCmds()?'180deg':'0deg'}],transitionProperty:'transform',
                 transitionDuration:reduceMotion()?0:motion.reveal,transitionTimingFunction:easeOutCurve}}>
                 <Glyph name="chevronDown" size={12} tone="muted"/>
               </View>
@@ -1080,7 +1078,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
                   <Each of={commands()} key={c=>c.key}>{cmd=><View class="gap-1">
                     <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-                      <View style={{flexShrink:0}}>
+                      <View class="shrink-0">
                         <StatusDot tone={commandState(cmd()).tone} activity={isLive() && cmd().running?'running':'static'}/>
                       </View>
                       <Text class={`flex-1 ${typeClass.caption} text-foreground`} tooltip={tooltip(cmd().raw)}
@@ -1143,8 +1141,8 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   const showReplaced=linkedSignal(()=>{void r.requirement();return false;});
   const listUserToggled=linkedSignal(()=>{void r.requirement();return false;});
 
-  const tasks=computed(()=>(r.snapshot()?.tasks??[]).filter(t=>t.requirement===r.requirement()));
-  const activeTasks=computed(()=>tasks().filter(t=>!!t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
+  const tasks=r.sessionTasks;
+  const activeTasks=computed(()=>r.enabledSessionTasks().slice().sort((a,b)=>a.ordinal-b.ordinal));
   const replacedTasks=computed(()=>tasks().filter(t=>!t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
   const mixedWorkspace=computed(()=>tasks().some(t=>taskWorkspace(getTaskSpec(t).workspace)!=='worktree'));
   const selectedTask=computed(()=>selectedInspectorTask(r));
@@ -1184,7 +1182,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
           <View testID="inspector-tasks-readonly-hint"
             class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
             style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
-            <View style={{flexShrink:0}}><StatusDot tone="lead"/></View>
+            <View class="shrink-0"><StatusDot tone="lead"/></View>
             <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
               原生对话模式下历史任务记录仅只读查看
             </Text>

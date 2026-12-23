@@ -109,7 +109,7 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
   const items=()=>evidence().items;
   const posts=()=>evidence().posts;
   const latestPost=computed(()=>posts()[0]??null);
-  const tasks=computed(()=>(r.snapshot()?.tasks??[]).filter(t=>t.requirement===r.requirement()));
+  const tasks=r.sessionTasks;
   const touch=()=>p.compact || r.mobile;
   const thumbSize=()=>touch()?60:56;
   const maxVisible=()=>touch()?4:6;

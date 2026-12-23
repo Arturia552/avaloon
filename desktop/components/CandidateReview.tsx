@@ -1,4 +1,4 @@
-import {batch,computed,signal,Text,View,type ViewStyle} from 'nsh';
+import {computed,Text,View,type ViewStyle} from 'nsh';
 import type {CandidateReviewTarget} from '../../shared/request';
 import {
   Action,AppCheckbox,Glyph,StatusDot,captionClass,chatType,codeFont,color,
@@ -8,6 +8,13 @@ import {cardActionRow,CoordinatorAction} from './CoordinatorAction';
 import {canReviewCandidate,candidateReviewLabel,type RepoStore,type Requirement} from '../store/repoStore';
 
 export type CandidateReviewRecord=NonNullable<Requirement['candidateReview']>;
+
+export function candidateReviewStateKey(
+  target:Pick<CandidateReviewTarget,'requirement'|'candidate'|'candidateVersion'>
+):string{
+  const candidateKey=[target.candidate||'',target.candidateVersion||''].filter(Boolean).join(':');
+  return `${target.requirement}\u0000${candidateKey}`;
+}
 
 function findingLocation(item:{path:string;startLine:number;endLine:number}):string{
   return item.path+':'+item.startLine+(item.endLine>item.startLine?'-'+item.endLine:'');
@@ -78,8 +85,9 @@ function CandidateReview(p:ReviewCardProps & {
   repo:RepoStore;
 }){
   const r=p.repo;
+  const reviewKey=computed(()=>candidateReviewStateKey(p.target));
   const submission=()=>p.review.submission??null;
-  const editedFindings=signal<string[]>([]);
+  const editedFindings=computed(()=>r.candidateReviewState(reviewKey()).editedFindings);
   const selectedFindings=computed(()=>submission()?.findingIds??editedFindings());
   const selectedFindingSet=computed(()=>new Set(selectedFindings()));
   const findings=computed(()=>p.review.status==='succeeded'?p.review.findings:[]);
@@ -89,7 +97,7 @@ function CandidateReview(p:ReviewCardProps & {
   const canSelect=()=>r.selectedRequirement()?.state==='artifact_ready' && !r.sessionReadOnly() && findings().length>0;
   const unavailable=()=>r.busy() || !canSelect() || !!r.selectedRequirement()?.plan;
   const totalSelected=computed(()=>selectedFindings().length);
-  const lastSubmittedCount=signal(0);
+  const lastSubmittedCount=computed(()=>r.candidateReviewState(reviewKey()).lastSubmittedCount);
   const submittedTotal=computed(()=>{
     const result=submission();
     if(!result)return lastSubmittedCount();
@@ -128,13 +136,11 @@ function CandidateReview(p:ReviewCardProps & {
   async function submit(){
     const count=totalSelected();
     if(unavailable() || count===0)return;
-    lastSubmittedCount.set(0);
+    const key=reviewKey();
+    r.setCandidateReviewState(key,{lastSubmittedCount:0});
     const ok=await r.submitFindings(p.target,selectedFindings());
     if(ok){
-      batch(()=>{
-        lastSubmittedCount.set(count);
-        editedFindings.set([]);
-      });
+      r.setCandidateReviewState(key,{lastSubmittedCount:count,editedFindings:[]});
     }
   }
 
@@ -165,7 +171,9 @@ function CandidateReview(p:ReviewCardProps & {
                   onChange={e=>{
                     const id=item().id;
                     const current=selectedFindings();
-                    editedFindings.set(e.checked?(selectedFindingSet().has(id)?current:[...current,id]):current.filter(v=>v!==id));
+                    r.setCandidateReviewState(reviewKey(),{
+                      editedFindings:e.checked?(selectedFindingSet().has(id)?current:[...current,id]):current.filter(v=>v!==id)
+                    });
                   }}
                   class="py-2"
                   style={p.compact?undefined:{minHeight:38}}>

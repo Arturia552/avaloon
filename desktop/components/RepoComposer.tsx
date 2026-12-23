@@ -242,7 +242,7 @@ export function RepoComposer(p:{
     skipBusy,skipDisabled
   }=createSessionSettingsState(r);
   const hasSessionSettings=computed(()=>!!r.repo());
-  const canSelectTask=computed(()=>!r.readOnly() && !r.sessionReadOnly() && !!r.snapshot()?.tasks.some(t=>t.requirement===r.requirement() && t.enabled));
+  const canSelectTask=computed(()=>!r.readOnly() && !r.sessionReadOnly() && r.enabledSessionTasks().length>0);
   const canAddContent=computed(()=>!r.picking() && !r.busy() && !r.disconnected());
   const canOpenAddMenu=computed(()=>(!r.mobile || lifecycle()==='active') &&
     !r.picking() && (canAddContent() || hasSessionSettings() || canSelectTask()));
