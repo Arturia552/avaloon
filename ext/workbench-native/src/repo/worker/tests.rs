@@ -1219,6 +1219,98 @@ fn important_board_post_during_commit_keeps_checkpoint_until_received() -> Resul
 }
 
 #[test]
+fn startup_evidence_controls_retry_and_unresolved_append_blocks_delivery() -> Result<()> {
+    use process::TaskRunError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for error in [
+        Some(TaskRunError::NotStarted),
+        None,
+        Some(TaskRunError::RecheckStop),
+    ] {
+        let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+        let state = Arc::new(std::sync::OnceLock::<std::sync::Weak<State>>::new());
+        let shared = state.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, inv, _| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                if error != Some(TaskRunError::RecheckStop) {
+                    shared.get().unwrap().upgrade().unwrap().write_silent(|db| {
+                        db.execute(
+                            "INSERT INTO messages(id,requirement,role,content,target_task_id,delivery_status,correction)
+                             VALUES(90,'s','user','新的修正','s-t','queuedForNextRun','{\"retryCount\":0,\"missedAttempts\":[]}')", [],
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                let cause = anyhow::anyhow!("任务轮次未启动");
+                return Err(match error {
+                    Some(kind) => cause.context(kind),
+                    None => cause,
+                });
+            }
+            ensure!(inv.prompt.contains("新的修正"));
+            Ok("已完成\n---CORRECTIONS---\n[{\"id\":90,\"status\":\"applied\",\"summary\":\"已应用\"}]".into())
+        }));
+        state.set(Arc::downgrade(&st)).unwrap();
+        refresh_meta(&st, &root)?;
+        st.write(&root, |db| {
+            seed_workspace_session(
+                db,
+                &root,
+                &base,
+                "s",
+                &[("t", TaskWorkspace::Readonly, &[], &[])],
+            )
+        })?;
+        schedule(&st, &root, "s")?;
+        assert!(st.drain_timeout("s", std::time::Duration::from_secs(15)));
+        st.read(|db| {
+            let task = one(db, "SELECT state,stage,error FROM tasks WHERE id='s-t'", [])?;
+            if error == Some(TaskRunError::NotStarted) {
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert_eq!(task["state"], "artifact_ready", "{task}");
+            } else {
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(task["state"], "resume_failed", "{task}");
+                assert_eq!(task["stage"], "停止核验暂停");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_check_separates_bad_targets_from_database_errors() -> Result<()> {
+    let (_tmp, _repo, root, base, st) = init_worker_test_repo()?;
+    st.write(&root, |db| {
+        seed_running_session(db, &root, &base, "s", &[("work", &[])])?;
+        db.execute("UPDATE tasks SET state='running',stage='自动核验执行者停止',current_attempt='a'", [])?;
+        let check = || stop_check(db, "s", "s-work", "a");
+        assert!(matches!(check()?, Some(StopCheck::Missing)));
+        db.execute("INSERT INTO task_stop_targets(task,attempt,provider,target) VALUES('s-work','a','codex','{')", [])?;
+        assert!(matches!(check()?, Some(StopCheck::Missing)));
+        db.execute("UPDATE task_stop_targets SET target=?", [json!({"thread":"t"}).to_string()])?;
+        assert!(matches!(check()?, Some(StopCheck::Missing)));
+        db.execute("UPDATE task_stop_targets SET confirmed=1", [])?;
+        assert!(matches!(check()?, Some(StopCheck::Missing)));
+        db.execute("UPDATE task_stop_targets SET confirmed=0,target=?", [json!({"thread":"t","turn_id":"turn"}).to_string()])?;
+        assert!(matches!(check()?, Some(StopCheck::Pending(process::Cli::Codex, _))));
+        db.execute("UPDATE task_stop_targets SET provider='antigravity',target=?", [json!({"thread":"t","instance":"invalid"}).to_string()])?;
+        assert!(matches!(check()?, Some(StopCheck::Missing)));
+        let nonce = uuid::Uuid::new_v4();
+        let instance = if cfg!(windows) { format!("job:{nonce}") } else { format!("pg:42:{nonce}") };
+        db.execute("UPDATE task_stop_targets SET target=?", [json!({"thread":"session","instance":instance}).to_string()])?;
+        assert!(matches!(check()?, Some(StopCheck::Pending(process::Cli::Antigravity, _))));
+        db.execute("ALTER TABLE task_stop_targets RENAME TO unavailable", [])?;
+        assert!(check().is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn restart_preserves_stop_target_and_manual_stop_overrides_recovery() -> Result<()> {
     use TaskWorkspace::Readonly;
     let (tmp, _repo, root, base, st) = init_worker_test_repo()?;
@@ -1237,9 +1329,16 @@ fn restart_preserves_stop_target_and_manual_stop_overrides_recovery() -> Result<
                 ("up", Readonly, &["blocked"], &[]),
                 ("blocked", Readonly, &[], &[]),
                 ("cancelled", Readonly, &[], &[]),
+                ("legacy", Readonly, &[], &[]),
+                ("no-attempt", Readonly, &[], &[]),
             ],
         )?;
         db.execute("UPDATE tasks SET state='running',current_attempt=id", [])?;
+        db.execute("UPDATE tasks SET stage='等待执行者停止' WHERE id='s-legacy'", [])?;
+        db.execute(
+            "UPDATE tasks SET stage='等待执行者停止',current_attempt=NULL WHERE id='s-no-attempt'",
+            [],
+        )?;
         for id in ["s-up", "s-cancelled"] {
             record_stop_target(
                 db,
@@ -1278,7 +1377,10 @@ fn restart_preserves_stop_target_and_manual_stop_overrides_recovery() -> Result<
         assert_eq!(row["provider"],"codex");
         assert_eq!(serde_json::from_str::<process::StopTarget>(field(&row,"target")?)?,target);
         assert_eq!(one(db,"SELECT state FROM tasks WHERE id='s-cancelled'",[])?["state"],"stopped");
-        assert!(!retry_after_stop(db,"s","s-cancelled","s-cancelled")?);
+        assert!(!finish_stop_check(db,"s","s-cancelled","s-cancelled",true)?);
+        for id in ["s-legacy", "s-no-attempt"] {
+            assert_eq!(one(db, "SELECT state FROM tasks WHERE id=?", [id])?["state"], "resume_failed");
+        }
         Ok(())
     })
 }
@@ -1323,7 +1425,7 @@ fn confirmed_stop_requeues_once_while_unrelated_tasks_can_run() -> Result<()> {
             Some(process::TaskControlEvent::StopConfirmed),
         )?;
         finish_task_attempt(db, "s", "s-up", "run", false, Ok(AttemptEnd::RecheckStop))?;
-        assert!(!retry_after_stop(db, "s", "s-up", "stale")?);
+        assert!(!finish_stop_check(db, "s", "s-up", "stale", true)?);
         Ok(())
     })?;
     schedule(&st, &root, "s")?;
@@ -1331,7 +1433,7 @@ fn confirmed_stop_requeues_once_while_unrelated_tasks_can_run() -> Result<()> {
     assert!(st.drain_timeout("s", std::time::Duration::from_secs(15)));
     assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["up", "down"]);
     st.read(|db| {
-        assert!(!retry_after_stop(db, "s", "s-up", "run")?);
+        assert!(!finish_stop_check(db, "s", "s-up", "run", true)?);
         assert_eq!(
             one(db, "SELECT stage FROM tasks WHERE id='s-paused'", [])?["stage"],
             "提交文本待修正"
@@ -1518,6 +1620,158 @@ fn pure_readonly_session_runs_in_root_without_worktree_resumes_in_place_and_comp
         assert_eq!(thread, "th-ro-1");
         Ok(())
     })?;
+    Ok(())
+}
+
+#[test]
+fn direct_retry_reserves_paths_until_the_original_writer_is_safe() -> Result<()> {
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(|_, _, _| Ok("完成".into())));
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(db, &root, &base, "s", &[
+            ("owner", TaskWorkspace::Direct, &[], &["shared"]),
+        ])?;
+        seed_workspace_session(db, &root, &base, "peer", &[
+            ("conflict", TaskWorkspace::Direct, &[], &["shared/a"]),
+            ("other", TaskWorkspace::Direct, &[], &["other"]),
+        ])?;
+        db.execute("UPDATE tasks SET stage='等待公告板新帖续跑',current_attempt='first' WHERE id='s-owner'", [])?;
+        db.execute("UPDATE tasks SET enabled=0 WHERE id='peer-other'", [])?;
+        Ok(())
+    })?;
+    schedule(&st, &root, "peer")?;
+    st.write(&root, |db| {
+        db.execute("UPDATE tasks SET enabled=1 WHERE id='peer-other'", [])?;
+        assert_eq!(
+            one(db, "SELECT stage FROM tasks WHERE id='peer-conflict'", [])?["stage"],
+            "等待主工作区释放"
+        );
+        db.execute(
+            "UPDATE tasks SET state='resume_failed',stage='停止核验暂停' WHERE id='s-owner'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    schedule(&st, &root, "peer")?;
+    assert!(st.drain_timeout("peer", std::time::Duration::from_secs(15)));
+    st.read(|db| {
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='peer-other'", [])?["state"],
+            "artifact_ready"
+        );
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='peer-conflict'", [])?["state"],
+            "waiting"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn direct_board_retries_keep_scoped_diff_when_last_attempt_edits_nothing() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, repo, root, base, mut st) = init_worker_test_repo()?;
+    let initial = project::snapshot_working_tree(&repo)?;
+    let state = Arc::new(std::sync::OnceLock::<std::sync::Weak<State>>::new());
+    let shared = state.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    Arc::get_mut(&mut st).unwrap().agent.mock_session =
+        Some(Box::new(move |_, inv, _, _, _, _, emit| {
+            let round = counter.fetch_add(1, Ordering::SeqCst);
+            emit(json!({"kind":"turn_received"}));
+            if round > 0 {
+                ensure!(inv.prompt.contains(&format!("更新要求 {round}")));
+            }
+            if round == 2 {
+                return Ok("收尾无新增修改".into());
+            }
+            ensure!(round < 2);
+            fs::write(inv.dir.join(format!("own{round}.txt")), "ours\n")?;
+            let st = shared.get().unwrap().upgrade().unwrap();
+            st.write_silent(|db| {
+                if round == 0 {
+                    fs::write(inv.dir.join("peer.txt"), "theirs\n")?;
+                    log(
+                        db,
+                        "s",
+                        Some("peer"),
+                        Some("peer-run"),
+                        &json!({"kind":"direct_snapshot"}),
+                    )?;
+                }
+                board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Coordinator,
+                        author_task_id: None,
+                        author_key: "coordinator".into(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Request,
+                        body: format!("更新要求 {}", round + 1),
+                        mentions: vec!["work".into()],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: false,
+                    },
+                    &st.board_limits(),
+                )?;
+                Ok(())
+            })?;
+            Ok("准备完成".into())
+        }));
+    state.set(Arc::downgrade(&st)).unwrap();
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s",
+            &[(
+                "work",
+                TaskWorkspace::Direct,
+                &[],
+                &["own0.txt", "own1.txt"],
+            )],
+        )
+    })?;
+    schedule(&st, &root, "s")?;
+    assert!(st.drain_timeout("s", std::time::Duration::from_secs(20)));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    st.read(|db| {
+        let task = one(db, "SELECT state,current_attempt FROM tasks WHERE id='s-work'", [])?;
+        assert_eq!(task["state"], "artifact_ready");
+        let attempt = field(&task, "current_attempt")?;
+        let event = |kind: &str| -> Result<Value> {
+            Ok(db.query_row("SELECT event FROM timeline WHERE task='s-work' AND attempt=? AND event->>'$.kind'=?",
+                params![attempt,kind], |r| r.get(0))?)
+        };
+        let snapshot = event("direct_snapshot")?;
+        assert_eq!(snapshot["beforeTree"], initial);
+        assert_eq!(snapshot["paths"], json!(["own0.txt","own1.txt"]));
+        assert_eq!(git(&repo, &["rev-parse", &direct_snapshot_ref(attempt,"before")])?, initial);
+        assert_eq!(event("files")?["files"], json!([
+            {"path":"own0.txt","kind":"add"}, {"path":"own1.txt","kind":"add"}
+        ]));
+        assert_eq!(board::cursor(db, "s", "s-work")?.unwrap().last_read_post_id, 0);
+        assert!(!board::pending_important(db, "s", "s-work")?);
+        Ok(())
+    })?;
+    let diff = request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root":root, "requirement":"s", "action":"diff", "task":"s-work"
+        }),
+    )?;
+    let patch = field(&diff, "diff")?;
+    assert!(patch.contains("own0.txt") && patch.contains("own1.txt"));
+    assert!(!patch.contains("peer.txt"));
     Ok(())
 }
 

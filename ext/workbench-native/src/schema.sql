@@ -117,6 +117,7 @@ CREATE TABLE board_cursors(
     last_waker_key TEXT,
     ping_pong_count INTEGER NOT NULL DEFAULT 0 CHECK(ping_pong_count>=0),
     updated_at INTEGER NOT NULL DEFAULT 0,
+    last_delivered_post_id INTEGER NOT NULL DEFAULT 0 CHECK(last_delivered_post_id>=0),
     PRIMARY KEY(requirement,task_id)
 ) STRICT;
 CREATE INDEX board_cursors_sleeping ON board_cursors(requirement,task_id) WHERE sleep_after_post_id IS NOT NULL;

@@ -514,6 +514,16 @@ fn active_upstream_handoffs(
     Ok(rows)
 }
 
+// Shared with sleep checks. ?3 is the task ID, ?4 its key and ?5 the broadcast key.
+pub(super) const LIVE_MENTION_SQL: &str = "(
+    EXISTS(SELECT 1 FROM json_each(p.mentions) m WHERE m.value IN (?4,?5))
+    OR (json_array_length(p.mentions)=0 AND p.reply_to IS NULL
+        AND (p.pinned=1 OR p.kind IN ('contract','decision')))
+    OR EXISTS(SELECT 1 FROM board_posts parent
+              WHERE parent.id=p.reply_to AND parent.requirement=p.requirement
+                AND (parent.author_task_id=?3 OR parent.author_key=?4))
+)";
+
 pub(crate) fn live_mentions_after(
     db: &Connection,
     requirement: &str,
@@ -526,7 +536,7 @@ pub(crate) fn live_mentions_after(
          FROM board_posts p
          WHERE p.requirement = ?1
            AND p.id > ?2
-           AND p.id > coalesce((SELECT last_read_post_id FROM board_cursors
+           AND p.id > coalesce((SELECT max(last_read_post_id,last_delivered_post_id) FROM board_cursors
                                 WHERE requirement=?1 AND task_id=?3),0)
            AND (p.author_task_id IS NULL OR p.author_task_id != ?3)
            AND p.author_key != ?4
@@ -534,23 +544,7 @@ pub(crate) fn live_mentions_after(
                SELECT 1 FROM board_posts newer
                WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
            )
-           AND (
-               EXISTS(
-                   SELECT 1 FROM json_each(p.mentions) m
-                   WHERE m.value = ?4 OR m.value = ?5
-               )
-               OR (json_array_length(p.mentions)=0 AND p.reply_to IS NULL
-                   AND (p.pinned=1 OR p.kind IN ('contract','decision')))
-               OR (
-                   p.reply_to IS NOT NULL
-                   AND EXISTS(
-                       SELECT 1 FROM board_posts parent
-                       WHERE parent.id = p.reply_to
-                         AND parent.requirement = p.requirement
-                         AND (parent.author_task_id = ?3 OR parent.author_key = ?4)
-                   )
-               )
-           )
+           AND {LIVE_MENTION_SQL}
          ORDER BY p.id ASC"
     ))?;
     let rows = stmt
@@ -629,8 +623,7 @@ pub fn worker_board_context(
     })
 }
 
-/// Records that live board mentions up to `post_id` were appended to a running worker, advancing
-/// its read watermark and clearing any older sleep intent superseded by `post_id`.
+/// Acknowledge only the filtered delivery stream. A board read may still need earlier posts.
 ///
 /// # Errors
 /// Returns an error if SQLite upsert fails.
@@ -648,30 +641,30 @@ pub(crate) fn mark_live_mentions_delivered(
     }
     let updated_at = now();
     db.execute(
-        "INSERT INTO board_cursors(requirement, task_id, last_read_post_id, updated_at)
+        "INSERT INTO board_cursors(requirement, task_id, last_delivered_post_id, updated_at)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(requirement, task_id) DO UPDATE SET
-             last_read_post_id = max(board_cursors.last_read_post_id, excluded.last_read_post_id),
+             last_delivered_post_id = max(board_cursors.last_delivered_post_id, excluded.last_delivered_post_id),
              sleep_after_post_id = CASE
                  WHEN board_cursors.sleep_after_post_id IS NOT NULL
-                      AND board_cursors.sleep_after_post_id < excluded.last_read_post_id
+                      AND board_cursors.sleep_after_post_id < excluded.last_delivered_post_id
                  THEN NULL
                  ELSE board_cursors.sleep_after_post_id
              END,
              sleep_reason = CASE
                  WHEN board_cursors.sleep_after_post_id IS NOT NULL
-                      AND board_cursors.sleep_after_post_id < excluded.last_read_post_id
+                      AND board_cursors.sleep_after_post_id < excluded.last_delivered_post_id
                  THEN NULL
                  ELSE board_cursors.sleep_reason
              END,
              sleep_wait_for = CASE
                  WHEN board_cursors.sleep_after_post_id IS NOT NULL
-                      AND board_cursors.sleep_after_post_id < excluded.last_read_post_id
+                      AND board_cursors.sleep_after_post_id < excluded.last_delivered_post_id
                  THEN '[]'
                  ELSE board_cursors.sleep_wait_for
              END,
              updated_at = excluded.updated_at
-         WHERE board_cursors.last_read_post_id < excluded.last_read_post_id",
+         WHERE board_cursors.last_delivered_post_id < excluded.last_delivered_post_id",
         params![requirement, task_id, post_id, updated_at],
     )?;
     Ok(())

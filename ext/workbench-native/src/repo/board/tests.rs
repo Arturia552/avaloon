@@ -596,6 +596,82 @@ fn deferred_board_context_batches_and_acknowledges_only_the_active_attempt() -> 
 }
 
 #[test]
+fn delivered_mention_does_not_hide_an_earlier_wake_after_restart() -> Result<()> {
+    let (dir, st) = setup_state()?;
+    let limits = BoardCircuitLimits::default();
+    let sleep = BoardSleepInput {
+        requirement: "s1".into(),
+        task_id: "t".into(),
+        after_post_id: None,
+        reason: "等待答复".into(),
+        wait_for: vec!["peer".into()],
+    };
+    let (answer, mention) = st.write_silent(|db| {
+        insert_task(db, "s1", "t", "worker", &[], "running", 1, Some("run"))?;
+        insert_task(db, "s1", "p", "peer", &[], "running", 1, Some("peer-run"))?;
+        assert!(matches!(
+            record_sleep_intent(db, &sleep)?,
+            BoardSleepOutcome::Sleeping { .. }
+        ));
+        let reply = post_input(
+            "s1",
+            BoardAuthorKind::Worker,
+            Some("p"),
+            "peer",
+            BoardPostKind::Answer,
+            "早到的答复",
+        );
+        let answer = create_post(db, &reply, &limits)?;
+        let mut input = post_input(
+            "s1",
+            BoardAuthorKind::Coordinator,
+            None,
+            "coordinator",
+            BoardPostKind::Request,
+            "定向更新",
+        );
+        input.mentions.push("worker".into());
+        let mention = create_post(db, &input, &limits)?;
+        let ctx = worker_board_context(db, "s1", "t")?;
+        assert_eq!(ctx.unread_mentions.len(), 1);
+        mark_live_mentions_delivered(db, "s1", "t", "run", ctx.unread_mentions[0].id)?;
+        assert!(!cursor(db, "s1", "t")?.unwrap().is_sleeping());
+        Ok((answer.id, mention.id))
+    })?;
+    drop(st);
+    let st = State::open(dir.path())?;
+    st.write_silent(|db| {
+        assert!(!pending_important(db, "s1", "t")?);
+        assert!(
+            worker_board_context(db, "s1", "t")?
+                .unread_mentions
+                .is_empty()
+        );
+        let BoardSleepOutcome::AbortedNewPosts { new_posts, .. } = record_sleep_intent(db, &sleep)?
+        else {
+            panic!("missed an undelivered reply");
+        };
+        assert_eq!(new_posts.iter().map(|p| p.id).collect::<Vec<_>>(), [answer]);
+        let read = read_posts(
+            db,
+            "s1",
+            &BoardReadQuery {
+                cursor_task_id: Some("t".into()),
+                advance_cursor: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(read.posts[0].id, answer);
+        assert_eq!(read.cursor_post_id, Some(mention));
+        assert!(matches!(
+            record_sleep_intent(db, &sleep)?,
+            BoardSleepOutcome::Sleeping { .. }
+        ));
+        Ok(())
+    })
+}
+
+#[test]
 fn sleep_intent_watermark_prevents_lost_wakeups_and_ignores_unrelated_noise() -> Result<()> {
     let (_dir, st) = setup_state()?;
     let limits = BoardCircuitLimits::default();

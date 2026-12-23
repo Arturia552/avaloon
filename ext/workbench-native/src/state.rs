@@ -636,6 +636,11 @@ impl State {
             }
             tx.pragma_update(None, "user_version", SCHEMA)?;
         }
+        if !tx.column_exists(None, "board_cursors", "last_delivered_post_id")? {
+            tx.execute_batch(
+                "ALTER TABLE board_cursors ADD COLUMN last_delivered_post_id INTEGER NOT NULL DEFAULT 0 CHECK(last_delivered_post_id>=0)",
+            )?;
+        }
         tx.execute_batch(
             "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects; DROP TABLE IF EXISTS retrospectives;",
         )?;
@@ -661,10 +666,14 @@ impl State {
           UPDATE candidate_reviews SET status='failed',finished_at=unixepoch('subsec')*1000,error='应用退出，候选审查中断' WHERE status='running';
           UPDATE tasks SET stage='自动核验执行者停止' WHERE enabled=1 AND state='running'
             AND stage='等待执行者停止' AND requirement IN (SELECT id FROM sessions WHERE state='running');
+          UPDATE tasks SET state='resume_failed',stage='停止核验暂停',error='缺少原任务轮次，无法核验执行者是否已停止。请核对工作区后重试。'
+            WHERE enabled=1 AND state='running' AND stage='自动核验执行者停止' AND current_attempt IS NULL
+            AND requirement IN (SELECT id FROM sessions WHERE state='running');
           CREATE TEMP TABLE recovering_sessions AS
-            SELECT DISTINCT requirement FROM tasks WHERE enabled=1 AND current_attempt IS NOT NULL
+            SELECT DISTINCT requirement FROM tasks WHERE enabled=1
             AND ((state='running' AND stage='自动核验执行者停止')
-              OR (state='waiting' AND stage IN ('等待修正续跑','等待公告板新帖续跑')))
+              OR (state='resume_failed' AND stage='停止核验暂停')
+              OR (state='waiting' AND current_attempt IS NOT NULL AND stage IN ('等待修正续跑','等待公告板新帖续跑')))
             AND requirement IN (SELECT id FROM sessions WHERE state='running');
           UPDATE tasks SET state='stopped',stage='已停止' WHERE
             (state='running' AND NOT (stage='自动核验执行者停止' AND enabled=1 AND requirement IN (SELECT requirement FROM recovering_sessions)))
@@ -2093,7 +2102,8 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         let db = Connection::open(&db_path)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(
-            "DROP TABLE repo_memories;
+            "ALTER TABLE board_cursors DROP COLUMN last_delivered_post_id;
+             DROP TABLE repo_memories;
              DROP TABLE board_post_files;
              DROP TABLE board_posts;
              CREATE TABLE board_posts(

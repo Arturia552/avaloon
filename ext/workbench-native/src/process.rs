@@ -176,6 +176,23 @@ impl Cancellation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskRunError {
+    NotStarted,
+    RecheckStop,
+}
+
+impl std::fmt::Display for TaskRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotStarted => "任务轮次未启动",
+            Self::RecheckStop => "执行者仍需停止核验",
+        })
+    }
+}
+
+impl std::error::Error for TaskRunError {}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct StopTarget {
     pub(crate) thread: String,
@@ -385,13 +402,15 @@ mod platform {
         format!("Global\\Workbench-{id}\0").encode_utf16().collect()
     }
 
+    pub fn parse_instance(instance: &str) -> Option<&str> {
+        let id = instance.strip_prefix("job:")?;
+        (uuid::Uuid::parse_str(id).ok()?.to_string() == id).then_some(id)
+    }
+
     pub fn stopped(instance: &str) -> bool {
-        let Some(id) = instance.strip_prefix("job:") else {
+        let Some(id) = parse_instance(instance) else {
             return false;
         };
-        if uuid::Uuid::parse_str(id).is_err() {
-            return false;
-        }
         const JOB_OBJECT_QUERY: u32 = 4;
         // SAFETY: The job name is NUL terminated and the query writes into a sized buffer.
         unsafe {
@@ -490,17 +509,16 @@ mod platform {
 
     pub struct Tree(Option<i32>, uuid::Uuid);
 
+    pub fn parse_instance(instance: &str) -> Option<i32> {
+        let (group, nonce) = instance.strip_prefix("pg:")?.split_once(':')?;
+        let group = group.parse::<i32>().ok()?;
+        (group > 1 && uuid::Uuid::parse_str(nonce).ok()?.to_string() == nonce).then_some(group)
+    }
+
     pub fn stopped(instance: &str) -> bool {
-        let Some((group, nonce)) = instance.strip_prefix("pg:").and_then(|s| s.split_once(':'))
-        else {
+        let Some(group) = parse_instance(instance) else {
             return false;
         };
-        let Ok(group) = group.parse::<i32>() else {
-            return false;
-        };
-        if group <= 1 || uuid::Uuid::parse_str(nonce).is_err() {
-            return false;
-        }
         // A reused group can only delay confirmation. Never signal a recovered process.
         // SAFETY: Signal zero only probes the entire original group for existence.
         unsafe {
@@ -544,6 +562,26 @@ pub(crate) struct Pipes {
     pub(crate) stdin: Option<tokio::process::ChildStdin>,
     pub(crate) stdout: tokio::process::ChildStdout,
     pub(crate) stderr: tokio::process::ChildStderr,
+}
+
+impl StopTarget {
+    pub(crate) fn valid_for_stop(&self, provider: Cli, confirmed: bool) -> bool {
+        !self.thread.trim().is_empty()
+            && match provider {
+                Cli::Codex => self
+                    .turn_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty()),
+                Cli::Antigravity => {
+                    confirmed
+                        || self
+                            .instance
+                            .as_deref()
+                            .and_then(platform::parse_instance)
+                            .is_some()
+                }
+            }
+    }
 }
 
 pub(crate) fn instance_stopped(instance: &str) -> bool {
@@ -2581,11 +2619,18 @@ impl Agent {
         mut event: impl FnMut(Value) + Send,
     ) -> Result<String> {
         ensure!(!cancel.is_cancelled(), "已停止");
-        let config = RoleConfig::try_from(stored)?;
+        let not_started = |error: anyhow::Error| {
+            if control.is_some() {
+                error.context(TaskRunError::NotStarted)
+            } else {
+                error
+            }
+        };
+        let config = RoleConfig::try_from(stored).map_err(not_started)?;
         if config.cli == Cli::Codex {
             tokio::select! {
                 _ = cancel.cancelled() => bail!("已停止"),
-                result = self.validate_codex(args.dir, &config, !args.images.is_empty()) => result?,
+                result = self.validate_codex(args.dir, &config, !args.images.is_empty()) => result.map_err(not_started)?,
             }
         }
         #[cfg(test)]
@@ -2625,12 +2670,15 @@ impl Agent {
         let cli = config.cli;
         let cmd = tokio::task::spawn_blocking(move || cli.command())
             .await
-            .context("解析 CLI 命令任务异常退出")?;
+            .context("解析 CLI 命令任务异常退出")
+            .map_err(not_started)?;
         let purpose = purpose.into();
         match config.cli {
             Cli::Codex => {
                 let policy = purpose.codex_policy();
-                let mut request = policy.request(&config, &args, session, commands, board_mcp)?;
+                let mut request = policy
+                    .request(&config, &args, session, commands, board_mcp)
+                    .map_err(not_started)?;
                 if let Some(turn) = fork_turn {
                     request.thread["lastTurnId"] = json!(turn);
                 }
@@ -2640,7 +2688,7 @@ impl Agent {
                     .await
             }
             Cli::Antigravity => {
-                let (server, guard_lease) = self.acp_config(cmd, commands)?;
+                let (server, guard_lease) = self.acp_config(cmd, commands).map_err(not_started)?;
                 let (result, ephemeral) = self
                     .acp_servers
                     .execute(

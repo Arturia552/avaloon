@@ -1063,7 +1063,7 @@ fn load_task_board_meta(
     let mut cursors: HashMap<(String, String), TaskBoardCursorRow> = HashMap::new();
     {
         let mut stmt = db.prepare_cached(
-            "SELECT c.requirement, c.task_id, c.last_read_post_id,
+            "SELECT c.requirement, c.task_id, max(c.last_read_post_id,c.last_delivered_post_id),
                     c.sleep_after_post_id, c.sleep_reason, c.sleep_wait_for
              FROM board_cursors c
              JOIN sessions s ON s.id = c.requirement

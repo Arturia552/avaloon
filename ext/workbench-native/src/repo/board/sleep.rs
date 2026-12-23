@@ -1,7 +1,7 @@
 //! Board read cursors, watermark-guarded sleep intents, wake circuit breakers, and runtime mention routing.
 
 use super::{
-    posts::{create_post, latest_post_id},
+    posts::{LIVE_MENTION_SQL, create_post, latest_post_id},
     types::{
         ALL_MENTION_KEY, ActiveTask, BOARD_CURSOR_COLUMNS, BOARD_POST_COLUMNS, BoardAuthorKind,
         BoardBreakerReason, BoardCircuitBreakerError, BoardCircuitLimits, BoardCursor, BoardEvent,
@@ -78,25 +78,22 @@ fn relevant_posts_after_watermark(
     let mut sql = format!(
         "SELECT {BOARD_POST_COLUMNS}
          FROM board_posts p
-         WHERE p.requirement = ?
-           AND p.id > ?
-           AND (p.author_task_id IS NULL OR p.author_task_id != ?)
-           AND p.author_key != ?
+         WHERE p.requirement = ?1
+           AND p.id > ?2
+           AND (p.author_task_id IS NULL OR p.author_task_id != ?3)
+           AND p.author_key != ?4
            AND NOT EXISTS(
                SELECT 1 FROM board_posts newer
                WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
            )
+           AND (p.id > coalesce((SELECT last_delivered_post_id FROM board_cursors
+                                 WHERE requirement=?1 AND task_id=?3),0)
+                OR NOT {LIVE_MENTION_SQL})
            AND (
-               EXISTS(SELECT 1 FROM json_each(p.mentions) m WHERE m.value = ?)
-               OR (
-                   p.reply_to IS NOT NULL
-                   AND EXISTS(
-                       SELECT 1 FROM board_posts parent
-                       WHERE parent.id = p.reply_to
-                         AND parent.requirement = p.requirement
-                         AND (parent.author_task_id = ? OR parent.author_key = ?)
-                   )
-               )
+               EXISTS(SELECT 1 FROM json_each(p.mentions) m WHERE m.value = ?4)
+               OR EXISTS(SELECT 1 FROM board_posts parent
+                         WHERE parent.id=p.reply_to AND parent.requirement=p.requirement
+                           AND (parent.author_task_id=?3 OR parent.author_key=?4))
                OR p.kind IN ('contract', 'decision')
                OR p.pinned = 1"
     );
@@ -105,9 +102,7 @@ fn relevant_posts_after_watermark(
         SqlValue::Integer(watermark),
         SqlValue::Text(task_id.to_owned()),
         SqlValue::Text(task_key.to_owned()),
-        SqlValue::Text(task_key.to_owned()),
-        SqlValue::Text(task_id.to_owned()),
-        SqlValue::Text(task_key.to_owned()),
+        SqlValue::Text(ALL_MENTION_KEY.to_owned()),
     ];
 
     if !wait_for.is_empty() {

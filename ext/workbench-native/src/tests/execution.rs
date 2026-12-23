@@ -787,7 +787,18 @@ mod board_lifecycle_tests {
                 "completed"
             );
             let cur = board::cursor(db, "s_live", "s_live-runner")?.context("runner cursor")?;
-            assert!(cur.last_read_post_id >= direct_id);
+            assert_eq!(cur.last_read_post_id, 0);
+            let ctx = board::worker_board_context(db, "s_live", "s_live-runner")?;
+            assert!(ctx.unread_mentions.is_empty());
+            let read = board::read_posts(
+                db,
+                "s_live",
+                &board::BoardReadQuery {
+                    cursor_task_id: Some("s_live-runner".into()),
+                    ..Default::default()
+                },
+            )?;
+            assert!(read.posts.iter().any(|p| p.id == direct_id));
             Ok(())
         })
     }

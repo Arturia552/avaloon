@@ -1205,22 +1205,40 @@ struct TaskScopePaths {
     paths: Vec<String>,
 }
 
-fn running_direct_paths(db: &Connection, root: &str) -> Result<Vec<Vec<String>>> {
-    let running = rows(
+#[derive(Default)]
+struct DirectScopes {
+    running: Vec<Vec<String>>,
+    retrying: Vec<Vec<String>>,
+    paused_here: Vec<Vec<String>>,
+}
+
+fn direct_scopes(db: &Connection, root: &str, session: &str) -> Result<DirectScopes> {
+    let tasks = rows(
         db,
-        "SELECT t.definition
-         FROM tasks t
-         JOIN sessions s ON s.id = t.requirement
-         WHERE s.root = ?1
-           AND t.enabled = 1
-           AND t.state = 'running'
-           AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'",
+        "SELECT t.definition,t.state,t.requirement
+         FROM tasks t JOIN sessions s ON s.id=t.requirement
+         WHERE s.root=?1 AND t.enabled=1
+           AND (t.state='running'
+                OR (t.state='resume_failed' AND t.stage='停止核验暂停')
+                OR (s.state='running' AND t.state='waiting' AND t.stage IN ('等待公告板新帖续跑','等待修正续跑')
+                    AND NOT EXISTS(
+                        SELECT 1 FROM json_each(t.definition,'$.dependsOn') dep
+                        WHERE NOT EXISTS(SELECT 1 FROM tasks upstream
+                            WHERE upstream.requirement=t.requirement AND upstream.enabled=1
+                              AND upstream.plan_key=dep.value AND upstream.state='artifact_ready'))))
+           AND json_extract(t.definition,'$.workspace')='direct'",
         [root],
     )?;
-    let mut scopes = Vec::with_capacity(running.len());
-    for row in running {
-        let scope: TaskScopePaths = serde_json::from_str(field(&row, "definition")?)?;
-        scopes.push(scope.paths);
+    let mut scopes = DirectScopes::default();
+    for task in tasks {
+        let scope: TaskScopePaths = serde_json::from_str(field(&task, "definition")?)?;
+        match task["state"].as_str() {
+            Some("waiting") => scopes.retrying.push(scope.paths),
+            Some("resume_failed") if task["requirement"] == session => {
+                scopes.paused_here.push(scope.paths)
+            }
+            _ => scopes.running.push(scope.paths),
+        }
     }
     Ok(scopes)
 }
@@ -1238,7 +1256,7 @@ pub(super) fn has_concurrent_direct_activity_in(
              JOIN sessions s ON s.id = t.requirement
              WHERE s.root = ?1
                AND t.enabled = 1
-               AND t.state = 'running'
+               AND (t.state='running' OR (t.state='resume_failed' AND t.stage='停止核验暂停'))
                AND t.id != ?2
                AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'
          ) OR EXISTS(
@@ -1294,11 +1312,7 @@ fn wake_repo_direct_waiters(st: &Arc<State>, root: &str, exclude_session: Option
 
 enum WorkerWorkspace {
     Readonly,
-    Direct {
-        before_tree: String,
-        start_snapshot_id: i64,
-        other_running_at_start: bool,
-    },
+    Direct(DirectBaseline),
     Worktree {
         commands: crate::validation::WorkerCommands,
         before: String,
@@ -1494,6 +1508,12 @@ fn spawn_wake_waiting_sessions(st: Arc<State>) {
     }
 }
 
+struct DirectBaseline {
+    snapshot_id: i64,
+    before_tree: String,
+    paths: Option<Vec<String>>,
+}
+
 struct ScheduledTask {
     tid: String,
     attempt: String,
@@ -1504,6 +1524,7 @@ struct ScheduledTask {
     repair: Option<Value>,
     session_plan: TaskSessionPlan,
     checkpoint: Option<String>,
+    direct_baseline: Option<DirectBaseline>,
     worker: crate::AgentConfig,
     slot: ActiveWorkerSlot,
 }
@@ -1555,9 +1576,10 @@ pub(crate) fn recover_task_sessions(st: &Arc<State>) -> Result<()> {
         rows(
             db,
             "SELECT DISTINCT s.root,s.id FROM sessions s JOIN tasks t ON t.requirement=s.id
-              WHERE s.state='running' AND t.enabled=1 AND t.current_attempt IS NOT NULL
+              WHERE s.state='running' AND t.enabled=1
               AND ((t.state='running' AND t.stage='自动核验执行者停止')
-                OR (t.state='waiting' AND t.stage IN ('等待修正续跑','等待公告板新帖续跑')))",
+                OR (t.state='resume_failed' AND t.stage='停止核验暂停')
+                OR (t.state='waiting' AND t.current_attempt IS NOT NULL AND t.stage IN ('等待修正续跑','等待公告板新帖续跑')))",
             [],
         )
     })?;
@@ -1574,22 +1596,83 @@ pub(crate) fn recover_task_sessions(st: &Arc<State>) -> Result<()> {
     Ok(())
 }
 
-fn retry_after_stop(db: &Connection, s: &str, task: &str, attempt: &str) -> Result<bool> {
+enum StopCheck {
+    Confirmed,
+    Missing,
+    Pending(process::Cli, process::StopTarget),
+}
+
+fn stop_check(db: &Connection, s: &str, task: &str, attempt: &str) -> Result<Option<StopCheck>> {
+    Ok(db
+        .query_row(
+            "SELECT r.provider,r.target,r.confirmed FROM tasks t
+             JOIN sessions s ON s.id=t.requirement
+             LEFT JOIN task_stop_targets r ON r.task=t.id AND r.attempt=t.current_attempt
+             WHERE t.requirement=? AND t.id=? AND t.current_attempt=? AND t.enabled=1
+               AND t.state='running' AND t.stage='自动核验执行者停止' AND s.state='running'",
+            params![s, task, attempt],
+            |row| {
+                let provider = row.get::<_, Option<String>>(0)?;
+                let target = row.get::<_, Option<String>>(1)?;
+                let confirmed = row.get::<_, Option<i64>>(2)?;
+                let Some(cli) = provider
+                    .as_deref()
+                    .and_then(|p| process::Cli::try_from(p).ok())
+                else {
+                    return Ok(StopCheck::Missing);
+                };
+                let Some(target) = target
+                    .as_deref()
+                    .and_then(|t| serde_json::from_str::<process::StopTarget>(t).ok())
+                else {
+                    return Ok(StopCheck::Missing);
+                };
+                if !target.valid_for_stop(cli, confirmed == Some(1)) {
+                    return Ok(StopCheck::Missing);
+                }
+                Ok(match confirmed {
+                    Some(1) => StopCheck::Confirmed,
+                    Some(0) => StopCheck::Pending(cli, target),
+                    _ => StopCheck::Missing,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn finish_stop_check(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    confirmed: bool,
+) -> Result<bool> {
+    let (state, stage, error) = if confirmed {
+        ("waiting", "等待修正续跑", None)
+    } else {
+        (
+            "resume_failed",
+            "停止核验暂停",
+            Some("停止凭据缺失或损坏，无法确认原执行者已停止。请核对原执行者和工作区后重试。"),
+        )
+    };
     let updated = db.execute(
-        "UPDATE tasks SET state='waiting',stage='等待修正续跑',error=NULL
+        "UPDATE tasks SET state=?4,stage=?5,error=?6
          WHERE requirement=?1 AND id=?2 AND current_attempt=?3 AND enabled=1
            AND state='running' AND stage='自动核验执行者停止'
            AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND state='running')",
-        params![s, task, attempt],
+        params![s, task, attempt, state, stage, error],
     )?;
     if updated == 0 {
         return Ok(false);
     }
     board::clear_sleep_state(db, s, task)?;
-    db.execute(
-        "UPDATE task_runs SET expected_head=NULL WHERE attempt=?",
-        [attempt],
-    )?;
+    if confirmed {
+        db.execute(
+            "UPDATE task_runs SET expected_head=NULL WHERE attempt=?",
+            [attempt],
+        )?;
+    }
     Ok(true)
 }
 
@@ -1614,40 +1697,18 @@ async fn recheck_stop(
     };
     let mut delay = Duration::from_secs(1);
     loop {
-        let current = st.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT r.provider,r.target,r.confirmed FROM tasks t
-                 JOIN sessions s ON s.id=t.requirement
-                 LEFT JOIN task_stop_targets r ON r.task=t.id AND r.attempt=t.current_attempt
-                 WHERE t.requirement=? AND t.id=? AND t.current_attempt=? AND t.enabled=1
-                   AND t.state='running' AND t.stage='自动核验执行者停止' AND s.state='running'",
-                    params![s, task, attempt],
-                    |r| {
-                        Ok((
-                            r.get::<_, Option<String>>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, Option<bool>>(2)?,
-                        ))
-                    },
-                )
-                .optional()?)
-        });
-        let confirmed = match current {
+        let outcome = match st.read(|db| stop_check(db, &s, &task, &attempt)) {
             Ok(None) => return,
-            Ok(Some((Some(provider), Some(target), Some(confirmed)))) => {
-                match (process::Cli::try_from(provider.as_str()), serde_json::from_str(&target)) {
-                    (Ok(cli), Ok(target)) => confirmed || tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return,
-                        proof = tokio::time::timeout(Duration::from_secs(30), st.agent.recheck_stop(cli, &target)) => proof.unwrap_or(false),
-                    },
-                    _ => false,
-                }
-            }
-            Ok(Some(_)) | Err(_) => false,
+            Ok(Some(StopCheck::Confirmed)) => Some(true),
+            Ok(Some(StopCheck::Missing)) => Some(false),
+            Ok(Some(StopCheck::Pending(cli, target))) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                proof = tokio::time::timeout(Duration::from_secs(30), st.agent.recheck_stop(cli, &target)) => proof.ok().filter(|stopped| *stopped),
+            },
+            Err(_) => None,
         };
-        if confirmed {
+        if let Some(confirmed) = outcome {
             drop(tree_guard.take());
             let st = Arc::clone(&st);
             let root = root.clone();
@@ -1659,11 +1720,14 @@ async fn recheck_stop(
                 let gate = st.gate("session", &s);
                 let guard = gate.lock().expect("session lock poisoned");
                 if cancel.is_cancelled()
-                    || !st.write(&root, |db| retry_after_stop(db, &s, &task, &attempt))?
+                    || !st.write(&root, |db| finish_stop_check(db, &s, &task, &attempt, confirmed))?
                 {
                     return Ok(());
                 }
                 drop(guard);
+                if !confirmed {
+                    st.notify("attention");
+                }
                 schedule(&st, &root, &s)?;
                 wake_repo_direct_waiters(&st, &root, Some(&s));
                 Ok(())
@@ -1743,7 +1807,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         let mut released_unused_slot = false;
         if session_slots > 0 {
             let priorities = task_priorities(&tasks);
-            let mut active_direct_paths = running_direct_paths(db, root)?;
+            let mut scopes = direct_scopes(db, root, s)?;
             let mut ready = Vec::new();
             for (idx, task) in tasks
                 .iter()
@@ -1776,13 +1840,19 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 if picked.len() >= session_slots {
                     break;
                 }
+                let retry_direct = def.workspace == TaskWorkspace::Direct
+                    && matches!(task["stage"].as_str(), Some("等待公告板新帖续跑" | "等待修正续跑"));
+                let overlaps = |paths: &Vec<String>| direct_paths_conflict(&def.paths, paths);
+                if def.workspace == TaskWorkspace::Direct && scopes.paused_here.iter().any(overlaps) {
+                    continue;
+                }
+                // Keep competing writers out between snapshots, including across sessions.
                 if def.workspace == TaskWorkspace::Direct
-                    && active_direct_paths
-                        .iter()
-                        .any(|running| direct_paths_conflict(&def.paths, running))
+                    && (scopes.running.iter().any(overlaps)
+                        || (!retry_direct && scopes.retrying.iter().any(overlaps)))
                 {
                     blocked_by_direct = true;
-                    if task["stage"] != "等待主工作区释放" {
+                    if !retry_direct && task["stage"] != "等待主工作区释放" {
                         db.execute(
                             "UPDATE tasks SET stage='等待主工作区释放' WHERE id=? AND state='waiting'",
                             [field(task, "id")?],
@@ -1947,6 +2017,23 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 } else {
                     (PathBuf::from(root), TaskSessionPlan::New)
                 };
+                let direct_baseline = if retry_direct {
+                    db.query_row(
+                        "SELECT id,event FROM timeline
+                         WHERE requirement=? AND task=? AND attempt=? AND event->>'$.kind'='direct_snapshot'
+                         ORDER BY id DESC LIMIT 1",
+                        params![s, tid, task["current_attempt"].as_str()],
+                        |row| Ok((row.get(0)?, row.get::<_, Value>(1)?)),
+                    ).optional()?.map(|(snapshot_id, event)| -> Result<_> {
+                        Ok(DirectBaseline {
+                            snapshot_id,
+                            before_tree: field(&event, "beforeTree")?.to_owned(),
+                            paths: serde_json::from_value(event["paths"].clone())?,
+                        })
+                    }).transpose()?
+                } else {
+                    None
+                };
                 let initial_stage = match def.workspace {
                     TaskWorkspace::Readonly => "只读分析中",
                     TaskWorkspace::Direct => "捕获主工作区快照",
@@ -1957,7 +2044,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     params![initial_stage, attempt, dir.to_str(), tid],
                 )?;
                 if def.workspace == TaskWorkspace::Direct {
-                    active_direct_paths.push(def.paths.clone());
+                    scopes.running.push(def.paths.clone());
                 }
                 let checkpoint = task["artifact"].as_str().map(str::to_owned);
                 picked.push(ScheduledTask {
@@ -1970,6 +2057,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     repair,
                     session_plan,
                     checkpoint,
+                    direct_baseline,
                     worker: worker.clone(),
                     slot: active_slot,
                 });
@@ -2056,6 +2144,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
         repair,
         session_plan,
         checkpoint,
+        direct_baseline,
         worker,
         slot: mut active_slot,
     } in selected
@@ -2185,7 +2274,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     TaskWorkspace::Direct => {
                         set_task_stage_async(&st, &root, &s, &tid, &attempt, "捕获主工作区快照")
                             .await?;
-                        let (before_tree, start_snapshot_id, other_running_at_start) = {
+                        let baseline = {
                             let st = Arc::clone(&st);
                             let root = root.clone();
                             let s = s.clone();
@@ -2206,54 +2295,41 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     .expect("direct snapshot lock poisoned");
                                 ensure!(!cancel.is_cancelled(), "任务已停止");
                                 let repo_root = Path::new(&root);
-                                let before_tree = project::snapshot_working_tree(repo_root)?;
+                                let (before_tree, prior_id, mut paths) = match direct_baseline {
+                                    Some(baseline) => (baseline.before_tree, baseline.snapshot_id, baseline.paths),
+                                    None => (project::snapshot_working_tree(repo_root)?, i64::MAX, None),
+                                };
                                 let before_ref = direct_snapshot_ref(&attempt, "before");
                                 project::git(
                                     repo_root,
                                     &["update-ref", &before_ref, &before_tree],
                                 )?;
-                                let scope_paths = project::normalize_scope_paths(&spec_paths);
-                                let (start_snapshot_id, other_running_at_start) =
-                                    st.write(&root, |db| {
-                                        ensure!(!cancel.is_cancelled(), "任务已停止");
-                                        let other_running: bool = db.query_row(
-                                            "SELECT EXISTS(
-                                                 SELECT 1 FROM tasks t
-                                                 JOIN sessions s ON s.id = t.requirement
-                                                 WHERE s.root = ?1
-                                                   AND t.enabled = 1
-                                                   AND t.state = 'running'
-                                                   AND t.id != ?2
-                                                   AND coalesce(json_extract(t.definition, '$.workspace'), 'worktree') = 'direct'
-                                             )",
-                                            params![root, tid],
-                                            |r| r.get(0),
-                                        )?;
-                                        let mut event = json!({
-                                            "kind": "direct_snapshot",
-                                            "beforeTree": before_tree,
-                                            "afterTree": Value::Null,
-                                        });
-                                        if other_running
-                                            && let Some(paths) = &scope_paths
-                                        {
-                                            event["paths"] = json!(paths);
-                                        }
-                                        log(db, &s, Some(&tid), Some(&attempt), &event)?;
-                                        let snapshot_id = db.last_insert_rowid();
-                                        set_task_stage(db, &s, &tid, &attempt, stage_label)?;
-                                        Ok((snapshot_id, other_running))
-                                    })?;
-                                Ok((before_tree, start_snapshot_id, other_running_at_start))
+                                let snapshot_id = st.write(&root, |db| {
+                                    ensure!(!cancel.is_cancelled(), "任务已停止");
+                                    if paths.is_none() && has_concurrent_direct_activity_in(
+                                        db, &root, &tid, &attempt, prior_id,
+                                    )? {
+                                        paths = project::normalize_scope_paths(&spec_paths);
+                                    }
+                                    let mut event = json!({
+                                        "kind": "direct_snapshot",
+                                        "beforeTree": before_tree,
+                                        "afterTree": Value::Null,
+                                    });
+                                    if let Some(paths) = &paths {
+                                        event["paths"] = json!(paths);
+                                    }
+                                    log(db, &s, Some(&tid), Some(&attempt), &event)?;
+                                    let snapshot_id = db.last_insert_rowid();
+                                    set_task_stage(db, &s, &tid, &attempt, stage_label)?;
+                                    Ok(snapshot_id)
+                                })?;
+                                Ok(DirectBaseline { before_tree, snapshot_id, paths })
                             })
                             .await
                             .context("捕获主工作区基线快照任务异常退出")??
                         };
-                        WorkerWorkspace::Direct {
-                            before_tree,
-                            start_snapshot_id,
-                            other_running_at_start,
-                        }
+                        WorkerWorkspace::Direct(baseline)
                     }
                     TaskWorkspace::Worktree => {
                         let mut fresh_inputs = inputs.clone();
@@ -2464,7 +2540,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     let provider = worker.provider.clone();
                     let nsh_restrictions = match &workspace {
                         WorkerWorkspace::Worktree { commands, .. } => commands.nsh_restrictions,
-                        WorkerWorkspace::Readonly | WorkerWorkspace::Direct { .. } => false,
+                        WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => false,
                     };
                     tokio::task::spawn_blocking(move || -> Result<_> {
                         let images = prepare_attachments(&st, &mut message, &image_path, true)?;
@@ -2548,7 +2624,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 let save_attempt = attempt.clone();
                 let save_before = match &workspace {
                     WorkerWorkspace::Worktree { before, .. } => before.clone(),
-                    WorkerWorkspace::Readonly | WorkerWorkspace::Direct { .. } => String::new(),
+                    WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => String::new(),
                 };
                 let save_provider = provider.clone();
                 let save_is_resume = matches!(session_plan, TaskSessionPlan::Resume(_));
@@ -2684,7 +2760,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             };
                             let worker_commands = match &workspace {
                                 WorkerWorkspace::Worktree { commands, .. } => Some(commands),
-                                WorkerWorkspace::Readonly | WorkerWorkspace::Direct { .. } => None,
+                                WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => None,
                             };
                             st.agent.run_session_with_board_async(
                                 worker.clone(),
@@ -2727,8 +2803,16 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     )
                 );
                 drop(board_token_guard);
-                write_result?;
                 ensure!(!cancel.is_cancelled(), "任务已停止");
+                let run_error = reply
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<process::TaskRunError>())
+                    .copied();
+                if run_error == Some(process::TaskRunError::RecheckStop) {
+                    return Ok(AttemptEnd::RecheckStop);
+                }
+                write_result?;
                 if let Some(end) = intervention? {
                     return Ok(end);
                 }
@@ -2755,7 +2839,14 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             .context("检查排队修正任务异常退出")??
                         };
                         if has_queued_correction {
-                            return Ok(AttemptEnd::RecheckStop);
+                            return Ok(if run_error == Some(process::TaskRunError::NotStarted) {
+                                AttemptEnd::Retry
+                            } else {
+                                AttemptEnd::RecheckStop
+                            });
+                        }
+                        if run_error == Some(process::TaskRunError::NotStarted) {
+                            bail!("{local_err:#}");
                         }
                         return Err(local_err);
                     }
@@ -2833,11 +2924,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         }
                         Ok(AttemptEnd::Completed(None))
                     }
-                    WorkerWorkspace::Direct {
-                        before_tree,
-                        start_snapshot_id,
-                        other_running_at_start,
-                    } => {
+                    WorkerWorkspace::Direct(DirectBaseline { before_tree, snapshot_id, paths }) => {
                         let summary = reply.replace("\r\n", "\n").trim().to_owned();
                         {
                             let st = Arc::clone(&st);
@@ -2861,17 +2948,13 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     repo_root,
                                     &["update-ref", &after_ref, &after_tree],
                                 )?;
-                                let concurrent_during_run = other_running_at_start
-                                    || has_concurrent_direct_activity(
-                                        &st,
-                                        &root,
-                                        &tid,
-                                        &attempt,
-                                        start_snapshot_id,
-                                    )?;
-                                let scope_paths = concurrent_during_run
-                                    .then(|| project::normalize_scope_paths(&spec_paths))
-                                    .flatten();
+                                let scope_paths = if paths.is_none() && has_concurrent_direct_activity(
+                                    &st, &root, &tid, &attempt, snapshot_id,
+                                )? {
+                                    project::normalize_scope_paths(&spec_paths)
+                                } else {
+                                    paths
+                                };
                                 let changed_files = project::diff_trees_name_status(
                                     repo_root,
                                     &before_tree,
