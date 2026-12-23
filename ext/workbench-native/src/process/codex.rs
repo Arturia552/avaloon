@@ -1,7 +1,7 @@
 use super::{
     Cancellation, CodexPolicy, ExecutionTimeouts, FRAME_LIMIT, IdleLifecycleDecision,
-    JsonRpcReadError, LifecycleAction, ProcessTree, SessionPurpose, TaskControl, TaskControlEvent,
-    TaskInstruction, TimeoutKind, codex_command,
+    JsonRpcReadError, LifecycleAction, ProcessTree, SessionPurpose, StopTarget, TaskControl,
+    TaskControlEvent, TaskInstruction, TimeoutKind, codex_command,
     codex_events::{CodexTurn, consistent_ids, resolve_validator, turn_failure},
     codex_policy::CodexRequest,
     parse_jsonrpc_response, read_jsonrpc_frame, watch_lifecycle, write_frame,
@@ -15,7 +15,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use tokio::{
@@ -64,6 +64,37 @@ fn is_turn_activity(params: &Value, thread: &str, turn: &str) -> bool {
     consistent_ids(params, thread, turn)
         && params["threadId"] == thread
         && (params["turnId"] == turn || params["turn"]["id"] == turn)
+}
+
+fn terminal_status(turn: &Value, thread: &str, id: &str) -> Option<&'static str> {
+    if turn["id"] != id || !consistent_ids(turn, thread, id) {
+        return None;
+    }
+    match turn["status"].as_str()? {
+        "interrupted" => Some("interrupted"),
+        "completed" => Some("completed"),
+        "failed" => Some("failed"),
+        _ => None,
+    }
+}
+
+fn read_terminal_status(reply: &Value, thread: &str, id: &str) -> Option<&'static str> {
+    let snapshot = &reply["thread"];
+    if snapshot["id"] != thread
+        || !consistent_ids(reply, thread, id)
+        || snapshot["status"]["type"] == "active"
+    {
+        return None;
+    }
+    let mut matches = snapshot["turns"]
+        .as_array()?
+        .iter()
+        .filter(|turn| turn["id"] == id);
+    let turn = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    terminal_status(turn, thread, id)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -373,6 +404,7 @@ enum AcquireMode {
 
 struct Connection {
     status: watch::Sender<Status>,
+    instance: OnceLock<String>,
     registry: Mutex<Registry>,
     tx: mpsc::Sender<Frame>,
     stop: Cancellation,
@@ -432,6 +464,50 @@ impl Manager {
 
     pub async fn connect(&self, config: Config) -> Result<Client, Error> {
         self.connect_with_policy(config, None).await
+    }
+
+    pub(crate) async fn recheck_stop(&self, target: &StopTarget) -> bool {
+        let Some(id) = target.turn_id.as_deref().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        if target.thread.is_empty() {
+            return false;
+        }
+        let check = async {
+            let original = if let Some(instance) = target.instance.as_deref() {
+                if super::instance_stopped(instance) {
+                    return true;
+                }
+                let pool = self.clients.lock().expect("app server lock poisoned");
+                pool.active
+                    .values()
+                    .cloned()
+                    .chain(
+                        pool.draining
+                            .iter()
+                            .filter_map(|(_, weak)| weak.upgrade().map(Client)),
+                    )
+                    .find(|client| {
+                        !client.0.stop.is_cancelled()
+                            && client
+                                .0
+                                .instance
+                                .get()
+                                .is_some_and(|value| value == instance)
+                    })
+            } else {
+                None
+            };
+            let client = match original {
+                Some(client) => client,
+                None => match self.connect(Config::new(Path::new(""))).await {
+                    Ok(client) => client,
+                    Err(_) => return false,
+                },
+            };
+            client.read_terminal(&target.thread, id).await.is_some()
+        };
+        timeout(IO_TIMEOUT, check).await.unwrap_or(false)
     }
 
     pub(crate) async fn connect_with_policy(
@@ -848,6 +924,7 @@ impl Client {
         let now = Instant::now();
         let client = Self(Arc::new(Connection {
             status: watch::channel(Status::Starting).0,
+            instance: OnceLock::new(),
             registry: Mutex::new(Registry::new(now)),
             tx,
             stop: Cancellation::default(),
@@ -1023,6 +1100,18 @@ impl Client {
             .await;
     }
 
+    async fn read_terminal(&self, thread: &str, id: &str) -> Option<&'static str> {
+        let reply = self
+            .request(
+                "thread/read",
+                json!({"threadId":thread,"includeTurns":true}),
+                IO_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        read_terminal_status(&reply, thread, id)
+    }
+
     async fn run_turn(
         &self,
         thread: &str,
@@ -1066,6 +1155,13 @@ impl Client {
             Err(error) => return Err(error.into()),
         };
         let id = id.as_str();
+        if let Some(control) = &mut control {
+            control.set_stop_target(StopTarget {
+                thread: thread.to_owned(),
+                turn_id: Some(id.to_owned()),
+                instance: self.0.instance.get().cloned(),
+            });
+        }
         let mut turn = CodexTurn::new(thread, id, validator);
         turn.received(emit);
         let turn_start = Instant::now();
@@ -1097,7 +1193,7 @@ impl Client {
             .and_then(|limit| turn_start.checked_add(limit))
             .is_some();
 
-        let stop_reason = loop {
+        let mut stop_reason = loop {
             let event = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break TurnStopReason::Cancelled,
@@ -1110,7 +1206,12 @@ impl Client {
                     let control = control.as_mut()?;
                     Some((control.recv().await?, control))
                 } => {
-                    if let TaskInstruction::Append { prompt, images } = instruction {
+                    let append = match instruction {
+                        TaskInstruction::Append { prompt, images } => Some((prompt, images, false)),
+                        TaskInstruction::AppendBoard { prompt } => Some((prompt, Vec::new(), true)),
+                        TaskInstruction::Interrupt => None,
+                    };
+                    if let Some((prompt, images, board)) = append {
                         let params = json!({
                             "threadId":thread, "expectedTurnId":id,
                             "input":CodexRequest::input(&cwd, &prompt, &images),
@@ -1136,6 +1237,10 @@ impl Client {
                             }
                             continue;
                         }
+                        if board {
+                            control.report(TaskControlEvent::Deferred);
+                            continue;
+                        }
                     }
                     control.report(TaskControlEvent::WaitingForStop);
                     break TurnStopReason::Intervened(control);
@@ -1144,7 +1249,7 @@ impl Client {
                     Some(event) => event,
                     None => {
                         turn.finish("unknown", emit);
-                        let _ = self.request("turn/interrupt", json!({"threadId":thread,"turnId":id}), IO_TIMEOUT).await;
+                        let _ = timeout(watchdog.stop_confirm, self.wait_for_exit()).await;
                         bail!("Codex 事件流已断开，轮次未完成");
                     }
                 },
@@ -1183,12 +1288,44 @@ impl Client {
                 }
             }
         };
-        // Start the stop-confirmation deadline immediately on entering the interrupt phase,
-        // without waiting on `cancel.cancelled()` so user interventions and watchdogs are bounded.
-        let status = tokio::select! {
-            status = self.interrupt(thread, id, &mut events, &mut turn, emit) => status,
-            _ = tokio::time::sleep(watchdog.stop_confirm) => None,
+        let status = {
+            let interrupt = self.interrupt(thread, id, &mut events, &mut turn, emit);
+            tokio::pin!(interrupt);
+            let first = timeout(watchdog.stop_confirm, &mut interrupt).await;
+            if !matches!(first, Ok(Some(_)))
+                && let TurnStopReason::Intervened(control) = &mut stop_reason
+            {
+                control.report(TaskControlEvent::StopUnconfirmed);
+            }
+            match first {
+                Ok(status) => status,
+                Err(_) => {
+                    // Keep the original RPC and event stream alive during the recheck.
+                    let poll = async {
+                        loop {
+                            if let Some(status) = self.read_terminal(thread, id).await {
+                                return Some(status);
+                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    };
+                    tokio::select! {
+                        status = &mut interrupt => status,
+                        status = poll => status,
+                        _ = tokio::time::sleep(watchdog.stop_confirm) => None,
+                    }
+                }
+            }
         };
+        if status.is_none() {
+            // The lifecycle watcher only retires this server after all other users leave.
+            self.0
+                .registry
+                .lock()
+                .expect("app server lock poisoned")
+                .draining = true;
+            self.0.lifecycle_notify.notify_one();
+        }
         turn.finish(status.unwrap_or("unknown"), emit);
         match stop_reason {
             TurnStopReason::Cancelled => {
@@ -1196,12 +1333,8 @@ impl Client {
                 bail!("已停止");
             }
             TurnStopReason::Intervened(control) => {
-                control.report(if status.is_some() {
-                    TaskControlEvent::StopConfirmed
-                } else {
-                    TaskControlEvent::StopUnconfirmed
-                });
                 ensure!(status.is_some(), "未能确认 Codex 轮次已停止");
+                control.report(TaskControlEvent::StopConfirmed);
                 bail!("已停止");
             }
             TurnStopReason::TimedOut(kind) => {
@@ -1212,6 +1345,14 @@ impl Client {
                 bail!("{detail}，且未能确认 Codex 轮次已停止");
             }
         }
+    }
+
+    async fn wait_for_exit(&self) -> Option<&'static str> {
+        let instance = self.0.instance.get()?;
+        while !super::instance_stopped(instance) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Some("interrupted")
     }
 
     async fn interrupt(
@@ -1230,14 +1371,17 @@ impl Client {
         tokio::pin!(interrupt);
         let mut awaiting_reply = true;
         loop {
-            // Only the turn's terminal event confirms a stop, even if the RPC fails.
+            // An interrupt acknowledgement is not a terminal event.
             let event = tokio::select! {
                 biased;
                 _ = &mut interrupt, if awaiting_reply => {
                     awaiting_reply = false;
                     continue;
                 }
-                event = events.recv() => event?,
+                event = events.recv() => match event {
+                    Some(event) => event,
+                    None => return self.wait_for_exit().await,
+                },
             };
             let Event::Notification(message) = event else {
                 continue;
@@ -1245,9 +1389,6 @@ impl Client {
             if message.params["threadId"] != thread || !consistent_ids(&message.params, thread, id)
             {
                 continue;
-            }
-            if message.method == "thread/closed" {
-                return None;
             }
             if message.turn_id() != Some(id) {
                 continue;
@@ -1259,12 +1400,9 @@ impl Client {
                 "item/completed" if message.params["item"]["type"] == "commandExecution" => {
                     turn.notify(&message.method, &message.params, emit);
                 }
-                "turn/completed" if message.params["turn"]["id"] == id => {
-                    match message.params["turn"]["status"].as_str() {
-                        Some("interrupted") => return Some("interrupted"),
-                        Some("completed") => return Some("completed"),
-                        Some("failed") => return Some("failed"),
-                        _ => continue,
+                "turn/completed" => {
+                    if let Some(status) = terminal_status(&message.params["turn"], thread, id) {
+                        return Some(status);
                     }
                 }
                 _ => {}
@@ -1314,6 +1452,9 @@ impl Client {
                     return;
                 }
             };
+        if let Some(instance) = child.instance() {
+            let _ = self.0.instance.set(instance);
+        }
         let stdin = pipes.stdin.expect("app server input is piped");
         let mut sink = tokio::io::sink();
         // Keep reading buffered responses after the root process exits.
@@ -1672,6 +1813,200 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_board_messages_keep_the_turn_and_control_channel_alive() -> anyhow::Result<()>
+    {
+        let config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            const turnId = 'turn-1';
+            if (method === 'thread/start') {
+                return send({id, result: {thread: {id: threadId, ephemeral: false}}});
+            }
+            if (method === 'turn/start') {
+                assert.equal(saved, undefined);
+                saved = true;
+                return send({id, result: {threadId, turn: {id: turnId, status: 'inProgress'}}});
+            }
+            if (method === 'turn/steer') {
+                assert.equal(params.threadId, threadId);
+                assert.equal(params.expectedTurnId, turnId);
+                assert.equal(params.input.length, 1);
+                switch (params.input[0].text) {
+                    case 'reject': return send({id, error: {code: -32000, message: 'busy'}});
+                    case 'wrong turn': return send({id, result: {turnId: 'other'}});
+                    case 'wrong thread': return send({id, result: {threadId: 'other', turnId}});
+                    case 'timeout': return;
+                    case 'accepted':
+                        send({id, result: {threadId, turnId}});
+                        return send({method: 'turn/completed', params: {threadId, turn: {
+                            id: turnId, status: 'completed', items: [
+                                {id: 'answer', type: 'agentMessage', phase: 'final_answer', text: 'ok'}
+                            ]
+                        }}});
+                }
+            }
+            if (method === 'thread/unsubscribe') return send({id, result: {}});
+            assert.fail(method);
+            "#,
+        );
+        let manager = Manager::default();
+        let (policy, request) = worker_new_request(&config.cwd)?;
+        let cancel = Cancellation::default();
+        let (sender, control) = TaskControl::channel(&cancel);
+        let (result, ()) = tokio::join!(
+            manager.execute(config, policy, request, Some(control), &cancel, |_| {}),
+            async {
+                for prompt in [
+                    "reject",
+                    "wrong turn",
+                    "wrong thread",
+                    "timeout",
+                    "accepted",
+                ] {
+                    let mut receipt = sender
+                        .notify(
+                            TaskInstruction::AppendBoard {
+                                prompt: prompt.into(),
+                            },
+                            &cancel,
+                        )
+                        .expect("control still open");
+                    let expected = if prompt == "accepted" {
+                        TaskControlEvent::Appended
+                    } else {
+                        TaskControlEvent::Deferred
+                    };
+                    assert_eq!(receipt.recv().await, Some(expected), "{prompt}");
+                    assert_eq!(receipt.recv().await, None);
+                }
+            }
+        );
+        assert_eq!(result?, "ok");
+        assert!(!cancel.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupt_accepts_late_evidence_but_user_cancellation_wins() -> anyhow::Result<()> {
+        for mode in ["event", "query", "cancel"] {
+            let config = server(
+                &r#"
+                const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+                const turnId = 'turn-1';
+                if (method === 'thread/start') {
+                    return send({id, result: {thread: {id: threadId, ephemeral: false}}});
+                }
+                if (method === 'turn/start') {
+                    return send({id, result: {threadId, turn: {id: turnId, status: 'inProgress'}}});
+                }
+                if (method === 'turn/interrupt') {
+                    assert.deepEqual(params, {threadId, turnId});
+                    assert.equal(saved, undefined);
+                    saved = true;
+                    send({method: 'thread/closed', params: {threadId}});
+                    return send({method: 'turn/completed', params: {
+                        threadId, turnId, turn: {id: 'other', status: 'interrupted'}
+                    }});
+                }
+                if (method === 'thread/read') {
+                    assert.equal(saved, true);
+                    assert.deepEqual(params, {threadId, includeTurns: true});
+                    if ('MODE' === 'query') {
+                        return send({id, result: {thread: {
+                            id: threadId, turns: [{id: turnId, status: 'failed'}]
+                        }}});
+                    }
+                    return send({method: 'turn/completed', params: {
+                        threadId, turn: {id: turnId, status: 'interrupted'}
+                    }});
+                }
+                if (method === 'thread/unsubscribe') return send({id, result: {}});
+                assert.fail(method);
+            "#
+                .replace("MODE", mode),
+            );
+            let manager = Manager::default();
+            let (policy, request) = worker_new_request(&config.cwd)?;
+            let cancel = Cancellation::default();
+            let (sender, control) = TaskControl::channel(&cancel);
+            let mut receipt = sender.notify(TaskInstruction::Interrupt, &cancel).unwrap();
+            let mut events = Vec::new();
+            let (result, ()) = tokio::join!(
+                manager.execute_with_watchdog(
+                    config,
+                    policy,
+                    request,
+                    TurnWatchdog {
+                        timeouts: ExecutionTimeouts::none(),
+                        stop_confirm: Duration::from_millis(500),
+                    },
+                    Some(control),
+                    &cancel,
+                    |event| events.push(event),
+                ),
+                async {
+                    assert_eq!(receipt.recv().await, Some(TaskControlEvent::WaitingForStop));
+                    assert_eq!(
+                        receipt.recv().await,
+                        Some(TaskControlEvent::StopUnconfirmed)
+                    );
+                    if mode == "cancel" {
+                        cancel.cancel();
+                        assert_eq!(receipt.recv().await, None);
+                    } else {
+                        assert_eq!(receipt.recv().await, Some(TaskControlEvent::StopConfirmed));
+                    }
+                }
+            );
+            assert_eq!(result.unwrap_err().to_string(), "已停止");
+            let expected = if mode == "query" {
+                "failed"
+            } else {
+                "interrupted"
+            };
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["kind"] == "turn_status" && e["status"] == expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnect_without_instance_evidence_cannot_confirm_stop() {
+        let (client, _rx) = Client::new(LifecyclePolicy::default());
+        let mut events = client.subscribe(Route::Thread("thread".into()));
+        let mut turn = CodexTurn::new("thread", "turn", None);
+        client.close(Error::Disconnected("lost".into()));
+        assert_eq!(
+            client
+                .interrupt("thread", "turn", &mut events, &mut turn, &mut |_| {})
+                .await,
+            None
+        );
+    }
+
+    #[test]
+    fn stop_query_requires_an_unambiguous_terminal_turn_on_the_original_thread() {
+        let mut reply = json!({"thread":{"id":"thread","turns":[
+            {"id":"target","status":"inProgress"}, {"id":"other","status":"completed"}
+        ]}});
+        assert_eq!(read_terminal_status(&reply, "thread", "target"), None);
+        assert_eq!(read_terminal_status(&reply, "wrong", "other"), None);
+        assert_eq!(read_terminal_status(&reply, "thread", "missing"), None);
+        reply["thread"]["turns"][0]["status"] = json!("completed");
+        assert_eq!(
+            read_terminal_status(&reply, "thread", "target"),
+            Some("completed")
+        );
+        reply["thread"]["turns"][0]["threadId"] = json!("wrong");
+        assert_eq!(read_terminal_status(&reply, "thread", "target"), None);
+        reply["thread"]["turns"][1]["id"] = json!("target");
+        assert_eq!(read_terminal_status(&reply, "thread", "target"), None);
+    }
+
+    #[tokio::test]
     async fn intervene_without_turn_completed_times_out_and_reports_stop_unconfirmed()
     -> anyhow::Result<()> {
         assert_eq!(STOP_CONFIRM_TIMEOUT, Duration::from_secs(5));
@@ -1686,13 +2021,16 @@ mod tests {
                 send({id, result: {threadId, turn}});
                 return send({method: 'turn/started', params: {threadId, turn}});
             }
-            if (method === 'turn/interrupt' || method === 'thread/unsubscribe') {
+            if (method === 'turn/interrupt' || method === 'thread/unsubscribe' || method === 'ping') {
                 return send({id, result: {}});
             }
             "#,
         );
         let manager = Manager::default();
         let (policy, request) = worker_new_request(&config.cwd)?;
+        let (other, _lease) = manager
+            .connect_session(config.clone(), Some(policy))
+            .await?;
         let cancel = Cancellation::default();
         let (sender, control) = TaskControl::channel(&cancel);
         let (started_tx, started_rx) = oneshot::channel::<()>();
@@ -1741,6 +2079,7 @@ mod tests {
         assert!(!cancel.is_cancelled());
         assert_eq!(first, Some(TaskControlEvent::WaitingForStop));
         assert_eq!(second, Some(TaskControlEvent::StopUnconfirmed));
+        assert!(other.request("ping", json!({}), IO_TIMEOUT).await.is_ok());
         let err = exec_res.unwrap_err().to_string();
         assert!(err.contains("未能确认 Codex 轮次已停止"), "{err}");
         assert!(
