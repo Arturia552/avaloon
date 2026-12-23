@@ -125,11 +125,16 @@ export interface CreateAgentModelCatalogOptions{
   pinInitialModel?:()=>string|null;
 }
 
+type ModelListSource={models:AgentOption[];defaultModel:string|null|undefined};
+
 export interface AgentModelCatalogState{
+  open:()=>boolean;
+  retained:()=>boolean;
+  offline:()=>boolean;
   entry:()=>AgentCatalogEntry|null;
   optionsFor:(model:string|null)=>AgentOptions|null;
   options:()=>AgentOptions|null;
-  modelListSource:()=>{models:AgentOption[];defaultModel:string|null|undefined};
+  modelListSource:()=>ModelListSource;
   models:()=>AgentOption[];
   effortItems:()=>AgentOption[];
   defaultModelName:()=>string;
@@ -140,8 +145,14 @@ export interface AgentModelCatalogState{
   modelsLoading:()=>boolean;
   effortsLoading:()=>boolean;
   warning:()=>string;
+  resolveModelChange:(current:AgentConfig,model:string|null)=>AgentConfig;
   refresh:(force?:boolean)=>void;
 }
+
+const EMPTY_MODEL_LIST_SOURCE:ModelListSource={
+  models:[],
+  defaultModel:undefined
+};
 
 export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):AgentModelCatalogState{
   let disposed=false;
@@ -149,11 +160,15 @@ export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):Age
 
   const isRetained=()=>opts.retained?opts.retained():opts.open();
   const isOffline=()=>Boolean(opts.offline?.());
+  const hasConfig=computed(()=>opts.config()!==null);
+  const selectedProvider=computed<Provider|null>(()=>opts.config()?.provider??null);
+  const selectedModel=computed<string|null>(()=>opts.config()?.model??null);
 
   let lastLive:AgentCatalogEntry|null=null;
   const entry=computed<AgentCatalogEntry|null>(()=>{
-    const cfg=opts.config();
-    if(!cfg){
+    const provider=selectedProvider();
+    const model=selectedModel();
+    if(!hasConfig() || !provider){
       if(!isRetained())lastLive=null;
       return null;
     }
@@ -161,12 +176,13 @@ export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):Age
       if(!isRetained())lastLive=null;
       return lastLive;
     }
-    lastLive=opts.agentCatalog()(opts.root(),cfg.provider,cfg.model);
+    lastLive=opts.agentCatalog()(opts.root(),provider,model);
     return lastLive;
   });
 
   effect(()=>{
     if(!opts.open() || isOffline())return;
+    opts.refreshSeq?.();
     const cur=entry();
     if(!cur)return;
     let cancelled=false;
@@ -179,69 +195,43 @@ export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):Age
     return ()=>{cancelled=true;};
   });
 
-  if(opts.refreshSeq){
-    const getRefreshSeq=opts.refreshSeq;
-    let lastRefreshSeq=untracked(()=>getRefreshSeq());
-    effect(()=>{
-      const seq=getRefreshSeq();
-      if(seq===lastRefreshSeq)return;
-      lastRefreshSeq=seq;
-      if(!opts.open() || isOffline())return;
-      const cur=untracked(entry);
-      if(!cur)return;
-      let cancelled=false;
-      queueMicrotask(()=>{
-        if(cancelled || disposed)return;
-        if(untracked(opts.open) && !untracked(isOffline) && untracked(entry)===cur){
-          untracked(()=>{void cur.load(false);});
-        }
-      });
-      return ()=>{cancelled=true;};
-    });
-  }
-
   function optionsFor(model:string|null):AgentOptions|null{
     const cat=entry()?.options();
     return cat?modelOptions(cat,model):null;
   }
 
-  const options=computed<AgentOptions|null>(()=>{
-    const cfg=opts.config();
-    return cfg?optionsFor(cfg.model):null;
-  });
+  const options=computed<AgentOptions|null>(()=>hasConfig()?optionsFor(selectedModel()):null);
 
   let cachedSourceKey='';
   let cachedModels:AgentOption[]=[];
   let cachedDefaultModel:string|null|undefined=undefined;
-  const modelListSource=computed(()=>{
-    const cfg=opts.config();
-    if(!isRetained() || !cfg){
+  const modelListSource=computed<ModelListSource>((previous:ModelListSource|undefined)=>{
+    const provider=selectedProvider();
+    if(!isRetained() || !provider){
       cachedSourceKey='';
       cachedModels=[];
       cachedDefaultModel=undefined;
-      return {models:[] as AgentOption[],defaultModel:undefined as string|null|undefined};
+      return EMPTY_MODEL_LIST_SOURCE;
     }
     const scope=opts.cacheScopeKey?.()??'';
-    const key=`${scope}\0${opts.root()}\0${cfg.provider}`;
+    const key=`${scope}\0${opts.root()}\0${provider}`;
     if(key!==cachedSourceKey){
       cachedSourceKey=key;
       cachedModels=[];
       cachedDefaultModel=undefined;
     }
     const current=options();
-    if(current){
-      cachedModels=current.models;
-      cachedDefaultModel=current.defaultModel;
-      return {models:current.models,defaultModel:current.defaultModel};
-    }
-    return {models:cachedModels,defaultModel:cachedDefaultModel};
+    const nextModels=current?(cachedModels=current.models):cachedModels;
+    const nextDefaultModel=current?(cachedDefaultModel=current.defaultModel):cachedDefaultModel;
+    if(previous && previous.models===nextModels && previous.defaultModel===nextDefaultModel)return previous;
+    return {models:nextModels,defaultModel:nextDefaultModel};
   });
 
   const models=computed<AgentOption[]>(()=>{
     const list=modelListSource().models;
-    const cfg=opts.config();
-    if(opts.includeFallbackSelectedModel && list.length===0 && !options() && cfg?.model){
-      return [{id:cfg.model,label:formatAgentModelShort(cfg)}];
+    if(opts.includeFallbackSelectedModel && list.length===0 && !options()){
+      const cfg=opts.config();
+      if(cfg?.model)return [{id:cfg.model,label:formatAgentModelShort(cfg)}];
     }
     const pinned=opts.pinInitialModel?.();
     if(!pinned || list[0]?.id===pinned)return list;
@@ -260,22 +250,22 @@ export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):Age
   });
 
   const defaultModelName=computed(()=>{
-    const cfg=opts.config();
-    if(!cfg)return '';
+    const provider=selectedProvider();
+    if(!provider)return '';
     const {models:list,defaultModel:id}=modelListSource();
     if(!id || id==='default')return '';
     const found=list.find(m=>m.id===id)?.label;
     if(found)return found;
-    return opts.fallbackShortDefaultName?formatModelShortName(id,cfg.provider):id;
+    return opts.fallbackShortDefaultName?formatModelShortName(id,provider):id;
   });
 
   const defaultEffortLabel=computed(()=>{
-    const cfg=opts.config();
-    if(!cfg)return '';
-    return resolveDefaultEffortLabel(options(),cfg.provider);
+    const provider=selectedProvider();
+    if(!provider)return '';
+    return resolveDefaultEffortLabel(options(),provider);
   });
 
-  const inputs=()=>options()?.inputModalities?.map(input=>inputNames[input]??input).join('、');
+  const inputs=computed(()=>options()?.inputModalities?.map(input=>inputNames[input]??input).join('、'));
   const loading=()=>Boolean(entry()?.loading());
   const error=()=>entry()?.error()??'';
   const modelsLoading=()=>modelListSource().models.length===0 && !options() && !!entry()
@@ -288,6 +278,10 @@ export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):Age
     return cfg && current?unavailableOption(cfg,current):'';
   });
 
+  function resolveModelChange(current:AgentConfig,model:string|null):AgentConfig{
+    return resolveModelChangeConfig(current,model,opts.agentCatalog(),opts.root(),entry()?.options());
+  }
+
   function refresh(force=true){
     if(isOffline())return;
     const cur=untracked(entry);
@@ -295,8 +289,10 @@ export function createAgentModelCatalog(opts:CreateAgentModelCatalogOptions):Age
   }
 
   return {
+    open:opts.open,retained:isRetained,offline:isOffline,
     entry,optionsFor,options,modelListSource,models,effortItems,
-    defaultModelName,defaultEffortLabel,inputs,loading,error,modelsLoading,effortsLoading,warning,refresh
+    defaultModelName,defaultEffortLabel,inputs,loading,error,modelsLoading,effortsLoading,warning,
+    resolveModelChange,refresh
   };
 }
 
@@ -316,13 +312,8 @@ export interface AgentModelPickerProps{
   class?:string;
   config:AgentConfig;
   catalog:AgentModelCatalogState;
-  agentCatalog:RepoStore['agentCatalog'];
-  root:string;
-  open:boolean;
-  retained?:boolean;
   disabled:boolean;
   providerDisabled?:boolean;
-  offline?:boolean;
   layout:'cascade'|'drill'|'stacked';
   softSurface:boolean;
   cardSections?:boolean;
@@ -352,25 +343,7 @@ export interface AgentModelPickerProps{
 
 /** Shared provider, model, and reasoning-effort selector supporting desktop cascade, mobile drill-down, and stacked layouts. */
 export function AgentModelPicker(p:AgentModelPickerProps){
-  const isRetained=()=>p.retained??p.open;
-
-  let prevOpen=untracked(()=>p.open);
-  let prevProvider=untracked(()=>p.config.provider);
-  const drillResetSeq=computed<number>((prev:number|undefined)=>{
-    const current=prev??0;
-    const isOpen=p.open;
-    const retained=isRetained();
-    const provider=p.config.provider;
-    const reset=!retained || (isOpen && !prevOpen) || provider!==prevProvider;
-    prevOpen=isOpen;
-    prevProvider=provider;
-    return reset?current+1:current;
-  });
-  const drillLevel=linkedSignal<'models'|'efforts'>(()=>{
-    void drillResetSeq();
-    return 'models';
-  });
-
+  const isOffline=()=>p.catalog.offline();
   const rowHeight=()=>p.touch?(mobileTouchSize()??44):28;
   const modelListMinHeight=()=>rowHeight()*2.5;
   const rowTextStyle=()=>p.touch
@@ -416,25 +389,13 @@ export function AgentModelPicker(p:AgentModelPickerProps){
   function selectProvider(provider:Provider){
     if(providerToggleDisabled() || provider===p.config.provider)return;
     hapticSelection();
-    batch(()=>{
-      if(p.layout==='drill')drillLevel.set('models');
-      p.onChange({provider,model:null,effort:null});
-    });
+    p.onChange({provider,model:null,effort:null});
   }
 
-  function selectModel(model:string|null,drill=false){
-    if(p.disabled)return;
-    const changed=model!==p.config.model;
-    if(!changed && !drill)return;
+  function selectModel(model:string|null){
+    if(p.disabled || model===p.config.model)return;
     hapticSelection();
-    batch(()=>{
-      if(changed){
-        p.onChange(resolveModelChangeConfig(p.config,model,p.agentCatalog,p.root,p.catalog.entry()?.options()));
-      }
-      if(drill && canDrillIntoEfforts(model)){
-        drillLevel.set('efforts');
-      }
-    });
+    p.onChange(p.catalog.resolveModelChange(p.config,model));
   }
 
   function selectEffort(effort:string|null){
@@ -456,9 +417,8 @@ export function AgentModelPicker(p:AgentModelPickerProps){
   }
 
   function refreshAction(){
-    const onRefresh=p.onRefresh;
-    if(onRefresh){
-      return <Action
+    return <If when={!!p.onRefresh || !!p.catalog.entry()}>
+      <Action
         size="sm"
         variant="ghost"
         touch={p.touch}
@@ -466,57 +426,71 @@ export function AgentModelPicker(p:AgentModelPickerProps){
         label="刷新"
         busyLabel="正在刷新"
         busy={p.refreshBusy??p.catalog.loading()}
-        disabled={p.refreshDisabled??(p.disabled || !!p.offline)}
+        disabled={p.refreshDisabled??(p.onRefresh?(p.disabled || isOffline()):p.disabled)}
         hint={p.refreshHint}
-        onPress={onRefresh}/>;
-    }
-    return <If when={p.catalog.entry()}>
-      {entry=><Action
-        size="sm"
-        variant="ghost"
-        touch={p.touch}
-        leadingIcon={p.refreshIcon?'refresh':undefined}
-        label="刷新"
-        busyLabel="正在刷新"
-        busy={p.refreshBusy??entry().loading()}
-        disabled={p.refreshDisabled??p.disabled}
-        hint={p.refreshHint}
-        onPress={()=>void entry().load(true)}/>}
+        onPress={()=>{
+          if(p.onRefresh)p.onRefresh();
+          else p.catalog.refresh(true);
+        }}/>
     </If>;
+  }
+
+  function optionRow(cfg:{
+    active:()=>boolean;
+    soft:()=>boolean;
+    label:()=>string;
+    subLabel?:()=>string;
+    hint?:()=>string|undefined;
+    tip?:()=>string|undefined;
+    dimDisabled?:boolean;
+    onPress:()=>void;
+    trailing:JSX.Element;
+  }){
+    const sub=()=>cfg.subLabel?.()??'';
+    return <Button
+      disabled={p.disabled}
+      selected={cfg.active()}
+      accessibilityLabel={cfg.label()}
+      accessibilityHint={cfg.hint?.()}
+      tooltip={cfg.tip?tooltip(cfg.tip()):undefined}
+      onPress={cfg.onPress}
+      activeStyle={cfg.soft() && !p.disabled?pressScale():undefined}
+      class={'flex-row items-center justify-between gap-2 '+(cfg.soft()?'px-3 py-1 rounded-lg ':'px-2 py-1 rounded-md ')+(cfg.dimDisabled && p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
+      classList={cfg.soft()
+        ? {'bg-action-soft':cfg.active(),'active:bg-muted':!cfg.active()}
+        : {'bg-accent':cfg.active(),'hover:bg-muted':!cfg.active()}}
+      style={{minHeight:rowHeight(),...pressTransition()}}>
+      <View class="flex-1 flex-row items-center gap-1" style={{minWidth:0}}>
+        <Text
+          style={{...rowTextStyle(),fontWeight:cfg.active()?600:400,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}
+          classList={{'text-action-soft-foreground':cfg.soft() && cfg.active(),'text-foreground':!cfg.soft() || !cfg.active()}}>
+          {cfg.label()}
+        </Text>
+        <If when={sub()}>{val=>
+          <Text class={cfg.soft() && cfg.active()?'text-action-soft-foreground/80':'text-muted-foreground'}
+            style={{...(cfg.soft()?typeScale.caption:typeScale.micro),flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {`(${val()})`}
+          </Text>
+        }</If>
+      </View>
+      {cfg.trailing}
+    </Button>;
   }
 
   function modelRow(model:()=>string|null,label:()=>string,subLabel?:()=>string){
     const active=()=>model()===null?!p.config.model:p.config.model===model();
     const soft=()=>p.layout==='stacked' && p.softSurface;
     const sub=()=>subLabel?.()??'';
-    const rowTip=()=>sub()?`${label()} (${sub()})`:label();
-    return <Button
-      disabled={p.disabled}
-      selected={active()}
-      accessibilityLabel={label()}
-      accessibilityHint={sub()?`默认模型 ${sub()}`:undefined}
-      tooltip={tooltip(rowTip())}
-      onPress={()=>selectModel(model())}
-      activeStyle={soft() && !p.disabled?pressScale():undefined}
-      class={'flex-row items-center justify-between gap-2 '+(soft()?'px-3 py-1 rounded-lg ':'px-2 py-1 rounded-md ')+(p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
-      classList={soft()
-        ? {'bg-action-soft':active(),'active:bg-muted':!active()}
-        : {'bg-accent':active(),'hover:bg-muted':!active()}}
-      style={{minHeight:rowHeight(),...pressTransition()}}>
-      <View class="flex-1 flex-row items-center gap-1" style={{minWidth:0}}>
-        <Text
-          style={{...rowTextStyle(),fontWeight:active()?600:400,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}
-          classList={{'text-action-soft-foreground':soft() && active(),'text-foreground':!soft() || !active()}}>
-          {label()}
-        </Text>
-        <If when={sub()}>{val=>
-          <Text class={soft() && active()?'text-action-soft-foreground/80':'text-muted-foreground'}
-            style={{...(soft()?typeScale.caption:typeScale.micro),flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-            {`(${val()})`}
-          </Text>
-        }</If>
-      </View>
-      <If when={active()}>
+    return optionRow({
+      active,
+      soft,
+      label,
+      subLabel,
+      dimDisabled:true,
+      hint:()=>sub()?`默认模型 ${sub()}`:undefined,
+      tip:()=>sub()?`${label()} (${sub()})`:label(),
+      onPress:()=>selectModel(model()),
+      trailing:<If when={active()}>
         <If when={p.showDesktopModelChevron && !soft()} else={
           <Glyph name="check" size={soft()?16:12} tone={soft()?'action-soft':'default'}/>
         }>
@@ -526,87 +500,154 @@ export function AgentModelPicker(p:AgentModelPickerProps){
           </View>
         </If>
       </If>
-    </Button>;
-  }
-
-  function drillModelRow(model:()=>string|null,label:()=>string,subLabel?:()=>string){
-    const active=()=>model()===null?!p.config.model:p.config.model===model();
-    const drillable=()=>canDrillIntoEfforts(model());
-    const sub=()=>subLabel?.()??'';
-    return <Button
-      disabled={p.disabled}
-      selected={active()}
-      accessibilityLabel={label()}
-      accessibilityHint={active()?`当前推理强度 ${effortSummary()}`:undefined}
-      onPress={()=>selectModel(model(),true)}
-      class={'flex-row items-center justify-between gap-2 px-3 py-1 rounded-lg '+focusRingClass}
-      classList={{'bg-action-soft':active(),'active:bg-muted':!active()}}
-      activeStyle={p.disabled?undefined:pressScale()}
-      style={{minHeight:rowHeight(),...pressTransition()}}>
-      <View class="flex-1 flex-row items-center gap-1" style={{minWidth:0}}>
-        <Text
-          style={{...rowTextStyle(),fontWeight:active()?600:400,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}
-          classList={{'text-action-soft-foreground':active(),'text-foreground':!active()}}>
-          {label()}
-        </Text>
-        <If when={sub()}>{val=>
-          <Text class={active()?'text-action-soft-foreground/80':'text-muted-foreground'}
-            style={{...typeScale.caption,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-            {`(${val()})`}
-          </Text>
-        }</If>
-      </View>
-      <View class="flex-row items-center gap-2 shrink-0">
-        <If when={active()}>
-          <>
-            <Text class="text-action-soft-foreground/80" style={{...typeScale.caption,fontWeight:500}}>
-              {effortSummary()}
-            </Text>
-            <Glyph name="check" size={18} tone="action-soft"/>
-          </>
-        </If>
-        <If when={drillable()}>
-          <View accessible={false} testID={(p.testIDs?.modelChevronPrefix??'agent-model-chevron-')+(model()??'default')} class="shrink-0">
-            <Glyph name="chevronRight" size={16} tone={active()?'action-soft':'muted'}/>
-          </View>
-        </If>
-      </View>
-    </Button>;
+    });
   }
 
   function effortRow(effort:()=>string|null,label:()=>string,annotation?:()=>string){
     const active=()=>effort()===null?!p.config.effort:p.config.effort===effort();
     const soft=()=>p.layout==='drill';
     const note=()=>annotation?.()??'';
-    return <Button
-      disabled={p.disabled}
-      selected={active()}
-      accessibilityLabel={label()}
-      accessibilityHint={note()?`默认强度 ${note()}`:undefined}
-      onPress={()=>selectEffort(effort())}
-      class={'flex-row items-center justify-between gap-2 '+(soft()?'px-3 py-1 rounded-lg ':'px-2 py-1 rounded-md ')+(p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
-      classList={soft()
-        ? {'bg-action-soft':active(),'active:bg-muted':!active()}
-        : {'bg-accent':active(),'hover:bg-muted':!active()}}
-      activeStyle={soft() && !p.disabled?pressScale():undefined}
-      style={{minHeight:rowHeight(),...pressTransition()}}>
-      <View class="flex-1 flex-row items-center gap-1" style={{minWidth:0}}>
-        <Text
-          style={{...rowTextStyle(),fontWeight:active()?600:400,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}
-          classList={{'text-action-soft-foreground':soft() && active(),'text-foreground':!soft() || !active()}}>
-          {label()}
-        </Text>
-        <If when={note()}>{val=>
-          <Text class={soft() && active()?'text-action-soft-foreground/80':'text-muted-foreground'}
-            style={{...(soft()?typeScale.caption:typeScale.micro),flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-            {`(${val()})`}
-          </Text>
-        }</If>
-      </View>
-      <If when={active()}>
+    return optionRow({
+      active,
+      soft,
+      label,
+      subLabel:annotation,
+      dimDisabled:true,
+      hint:()=>note()?`默认强度 ${note()}`:undefined,
+      onPress:()=>selectEffort(effort()),
+      trailing:<If when={active()}>
         <Glyph name="check" size={soft()?18:p.touch?15:12} tone={soft()?'action-soft':'default'}/>
       </If>
-    </Button>;
+    });
+  }
+
+  function modelListContent(stacked:boolean){
+    return <>
+      {modelRow(()=>null,()=>'默认模型',p.catalog.defaultModelName)}
+      <Each of={p.catalog.models()} key={m=>m.id}>
+        {m=>modelRow(()=>m().id,()=>modelLabel(m()))}
+      </Each>
+      <If when={p.showModelsLoadingAndEmpty && p.catalog.modelsLoading()}>
+        <View class={stacked?'flex-row items-center justify-center gap-2 px-3 py-3':'flex-row items-center gap-2 px-2 py-2'} accessibilityLiveRegion="polite">
+          <Spinner size={stacked?14:12} tone="muted"/>
+          <Text class={captionClass} style={{flexShrink:1}}>正在加载模型列表...</Text>
+        </View>
+      </If>
+      <If when={p.showModelsLoadingAndEmpty && !p.catalog.modelsLoading() && p.catalog.models().length===0 && !isOffline() && !p.catalog.error()}>
+        <View class={stacked?'px-3 py-2':'px-2 py-1'}>
+          <Text class={captionClass}>暂无可选模型，可点击刷新</Text>
+        </View>
+      </If>
+    </>;
+  }
+
+  function DrillSection(){
+    let prevOpen=untracked(p.catalog.open);
+    let prevProvider=untracked(()=>p.config.provider);
+    const drillResetSeq=computed<number>((prev:number|undefined)=>{
+      const current=prev??0;
+      const isOpen=p.catalog.open();
+      const retained=p.catalog.retained();
+      const provider=p.config.provider;
+      const reset=!retained || (isOpen && !prevOpen) || provider!==prevProvider;
+      prevOpen=isOpen;
+      prevProvider=provider;
+      return reset?current+1:current;
+    });
+    const drillLevel=linkedSignal<'models'|'efforts'>(()=>{
+      void drillResetSeq();
+      return 'models';
+    });
+
+    function selectDrillModel(model:string|null){
+      if(p.disabled)return;
+      const changed=model!==p.config.model;
+      hapticSelection();
+      batch(()=>{
+        if(changed)p.onChange(p.catalog.resolveModelChange(p.config,model));
+        if(canDrillIntoEfforts(model))drillLevel.set('efforts');
+      });
+    }
+
+    function drillModelRow(model:()=>string|null,label:()=>string,subLabel?:()=>string){
+      const active=()=>model()===null?!p.config.model:p.config.model===model();
+      const drillable=()=>canDrillIntoEfforts(model());
+      return optionRow({
+        active,
+        soft:()=>true,
+        label,
+        subLabel,
+        hint:()=>active()?`当前推理强度 ${effortSummary()}`:undefined,
+        onPress:()=>selectDrillModel(model()),
+        trailing:<View class="flex-row items-center gap-2 shrink-0">
+          <If when={active()}>
+            <>
+              <Text class="text-action-soft-foreground/80" style={{...typeScale.caption,fontWeight:500}}>
+                {effortSummary()}
+              </Text>
+              <Glyph name="check" size={18} tone="action-soft"/>
+            </>
+          </If>
+          <If when={drillable()}>
+            <View accessible={false} testID={(p.testIDs?.modelChevronPrefix??'agent-model-chevron-')+(model()??'default')} class="shrink-0">
+              <Glyph name="chevronRight" size={16} tone={active()?'action-soft':'muted'}/>
+            </View>
+          </If>
+        </View>
+      });
+    }
+
+    return <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface()}>
+      <If when={drillLevel()==='efforts'} else={<>
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class={sectionLabelClass()} style={sectionLabelStyle()}>模型与推理强度</Text>
+          {refreshAction()}
+        </View>
+        <If when={p.showInputModalities?p.catalog.inputs():undefined}>
+          {value=><Text class={captionClass}>{`支持输入 ${value()}`}</Text>}
+        </If>
+        <View testID={p.testIDs?.mobileModels} class="rounded-xl bg-background/55 border border-border/60 overflow-hidden"
+          style={{minHeight:modelListMinHeight()}}>
+          <AppScroll style={{maxHeight:sheetListMaxHeight()}}>
+            <View class="p-1 gap-1">
+              {drillModelRow(()=>null,()=>'默认模型',p.catalog.defaultModelName)}
+              <Each of={p.catalog.models()} key={m=>m.id}>
+                {m=>drillModelRow(()=>m().id,()=>modelLabel(m()))}
+              </Each>
+            </View>
+          </AppScroll>
+        </View>
+      </>}>
+        <>
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+              <IconButton icon="back" label="返回模型列表" size="sm" compact touch
+                onPress={()=>{hapticSelection();drillLevel.set('models');}}/>
+              <View class="flex-1" style={{minWidth:0}}>
+                <Text class="text-foreground" style={{...chatType.role,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {activeModelTitle()}
+                </Text>
+                <Text class={captionClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {(()=>{
+                    const modalities=p.showInputModalities?p.catalog.inputs():undefined;
+                    return modalities?`推理强度 · 支持输入 ${modalities}`:'推理强度';
+                  })()}
+                </Text>
+              </View>
+            </View>
+            {refreshAction()}
+          </View>
+          <View testID={p.testIDs?.mobileEfforts} class="rounded-xl bg-background/55 border border-border/60 overflow-hidden"
+            style={{minHeight:modelListMinHeight()}}>
+            <AppScroll style={{maxHeight:sheetListMaxHeight()}}>
+              <View class="p-1 gap-1">
+                {effortListContent()}
+              </View>
+            </AppScroll>
+          </View>
+        </>
+      </If>
+    </View>;
   }
 
   function effortPill(effort:()=>string|null,label:()=>string,annotation?:()=>string){
@@ -714,7 +755,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       </ToggleGroup>
     </View>
 
-    <If when={p.offline?'':p.catalog.error()}>
+    <If when={isOffline()?'':p.catalog.error()}>
       {message=>p.renderAlert
         ? p.renderAlert(p.testIDs?.catalogError??'',message)
         : defaultAlert(message)}
@@ -739,21 +780,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
             </View>
             <AppScroll style={{maxHeight:p.cascadeMaxHeight??196}}>
               <View class="p-1 gap-1">
-                {modelRow(()=>null,()=>'默认模型',p.catalog.defaultModelName)}
-                <Each of={p.catalog.models()} key={m=>m.id}>
-                  {m=>modelRow(()=>m().id,()=>modelLabel(m()))}
-                </Each>
-                <If when={p.showModelsLoadingAndEmpty && p.catalog.modelsLoading()}>
-                  <View class="flex-row items-center gap-2 px-2 py-2" accessibilityLiveRegion="polite">
-                    <Spinner size={12} tone="muted"/>
-                    <Text class={captionClass} style={{flexShrink:1}}>正在加载模型列表...</Text>
-                  </View>
-                </If>
-                <If when={p.showModelsLoadingAndEmpty && !p.catalog.modelsLoading() && p.catalog.models().length===0 && !p.offline && !p.catalog.error()}>
-                  <View class="px-2 py-1">
-                    <Text class={captionClass}>暂无可选模型，可点击刷新</Text>
-                  </View>
-                </If>
+                {modelListContent(false)}
               </View>
             </AppScroll>
           </View>
@@ -775,54 +802,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
     </If>
 
     <If when={p.layout==='drill'}>
-      <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.inlineGap}`} style={mobileMinimalCardSurface()}>
-        <If when={drillLevel()==='efforts'} else={<>
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class={sectionLabelClass()} style={sectionLabelStyle()}>模型与推理强度</Text>
-            {refreshAction()}
-          </View>
-          <If when={p.showInputModalities?p.catalog.inputs():undefined}>
-            {value=><Text class={captionClass}>{`支持输入 ${value()}`}</Text>}
-          </If>
-          <View testID={p.testIDs?.mobileModels} class="rounded-xl bg-background/55 border border-border/60 overflow-hidden"
-            style={{minHeight:modelListMinHeight()}}>
-            <AppScroll style={{maxHeight:sheetListMaxHeight()}}>
-              <View class="p-1 gap-1">
-                {drillModelRow(()=>null,()=>'默认模型',p.catalog.defaultModelName)}
-                <Each of={p.catalog.models()} key={m=>m.id}>
-                  {m=>drillModelRow(()=>m().id,()=>modelLabel(m()))}
-                </Each>
-              </View>
-            </AppScroll>
-          </View>
-        </>}>
-          <>
-            <View class="flex-row items-center justify-between gap-2">
-              <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
-                <IconButton icon="back" label="返回模型列表" size="sm" compact touch
-                  onPress={()=>{hapticSelection();drillLevel.set('models');}}/>
-                <View class="flex-1" style={{minWidth:0}}>
-                  <Text class="text-foreground" style={{...chatType.role,numberOfLines:1,textOverflow:'ellipsis'}}>
-                    {activeModelTitle()}
-                  </Text>
-                  <Text class={captionClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
-                    {p.showInputModalities && p.catalog.inputs()?`推理强度 · 支持输入 ${p.catalog.inputs()}`:'推理强度'}
-                  </Text>
-                </View>
-              </View>
-              {refreshAction()}
-            </View>
-            <View testID={p.testIDs?.mobileEfforts} class="rounded-xl bg-background/55 border border-border/60 overflow-hidden"
-              style={{minHeight:modelListMinHeight()}}>
-              <AppScroll style={{maxHeight:sheetListMaxHeight()}}>
-                <View class="p-1 gap-1">
-                  {effortListContent()}
-                </View>
-              </AppScroll>
-            </View>
-          </>
-        </If>
-      </View>
+      <DrillSection/>
     </If>
 
     <If when={p.layout==='stacked'}>
@@ -836,21 +816,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
             class="rounded-xl bg-background/55 border border-border/60 overflow-hidden">
             <AppScroll style={{maxHeight:p.stackedModelMaxHeight??204}}>
               <View class="p-1 gap-1">
-                {modelRow(()=>null,()=>'默认模型',p.catalog.defaultModelName)}
-                <Each of={p.catalog.models()} key={m=>m.id}>
-                  {m=>modelRow(()=>m().id,()=>modelLabel(m()))}
-                </Each>
-                <If when={p.showModelsLoadingAndEmpty && p.catalog.modelsLoading()}>
-                  <View class="flex-row items-center justify-center gap-2 px-3 py-3" accessibilityLiveRegion="polite">
-                    <Spinner size={14} tone="muted"/>
-                    <Text class={captionClass} style={{flexShrink:1}}>正在加载模型列表...</Text>
-                  </View>
-                </If>
-                <If when={p.showModelsLoadingAndEmpty && !p.catalog.modelsLoading() && p.catalog.models().length===0 && !p.offline && !p.catalog.error()}>
-                  <View class="px-3 py-2">
-                    <Text class={captionClass}>暂无可选模型，可点击刷新</Text>
-                  </View>
-                </If>
+                {modelListContent(true)}
               </View>
             </AppScroll>
           </View>

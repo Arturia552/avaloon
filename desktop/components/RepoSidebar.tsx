@@ -233,16 +233,19 @@ function sameRequirementList(a:readonly Requirement[]|undefined,b:readonly Requi
   return true;
 }
 
+function sameInboxItem(x:CrossPcAttentionItem,y:CrossPcAttentionItem):boolean{
+  return x===y || (
+    x.key===y.key && x.pcId===y.pcId && x.pcName===y.pcName && x.isLocal===y.isLocal
+    && x.root===y.root && x.repoName===y.repoName && x.requirementId===y.requirementId
+    && x.title===y.title && x.badge===y.badge && x.tone===y.tone
+  );
+}
+
 function sameInboxList(a:readonly CrossPcAttentionItem[]|undefined,b:readonly CrossPcAttentionItem[]):boolean{
   if(a===b)return true;
   if(!a || a.length!==b.length)return false;
   for(let i=0;i<a.length;i++){
-    const x=a[i],y=b[i];
-    if(x!==y && (
-      x.key!==y.key || x.pcId!==y.pcId || x.pcName!==y.pcName || x.isLocal!==y.isLocal
-      || x.root!==y.root || x.repoName!==y.repoName || x.requirementId!==y.requirementId
-      || x.title!==y.title || x.badge!==y.badge || x.tone!==y.tone
-    ))return false;
+    if(!sameInboxItem(a[i],b[i]))return false;
   }
   return true;
 }
@@ -273,29 +276,31 @@ function cachedRequirementsTone(reqs:readonly Requirement[]):SemanticTone|undefi
   return tone;
 }
 
-function phoneCardPartStyle(part:'single'|'top'|'middle'|'bottom'):ViewStyle{
-  const base=mobileMinimalCardSurface({radius:20,shadow:false});
+function segmentedCardPartStyle(base:ViewStyle,cornerRadius:number,part:'single'|'top'|'middle'|'bottom'):ViewStyle{
   if(part==='single')return base;
-  const {borderRadius:_,...rest}=base;
-  if(part==='top'){
-    return {...rest,borderTopLeftRadius:20,borderTopRightRadius:20,borderBottomLeftRadius:0,borderBottomRightRadius:0,borderBottomWidth:0};
-  }
-  if(part==='bottom'){
-    return {...rest,borderTopLeftRadius:0,borderTopRightRadius:0,borderBottomLeftRadius:20,borderBottomRightRadius:20,borderTopWidth:0};
-  }
-  return {...rest,borderRadius:0,borderTopWidth:0,borderBottomWidth:0};
+  const {borderRadius:_,borderWidth,...rest}=base;
+  const edgeBorders=borderWidth===undefined
+    ? (part==='top'?{borderBottomWidth:0}:part==='bottom'?{borderTopWidth:0}:{borderTopWidth:0,borderBottomWidth:0})
+    : {
+        borderLeftWidth:borderWidth,
+        borderRightWidth:borderWidth,
+        borderTopWidth:part==='top'?borderWidth:0,
+        borderBottomWidth:part==='bottom'?borderWidth:0
+      };
+  const corners=part==='top'
+    ? {borderTopLeftRadius:cornerRadius,borderTopRightRadius:cornerRadius,borderBottomLeftRadius:0,borderBottomRightRadius:0}
+    : part==='bottom'
+      ? {borderTopLeftRadius:0,borderTopRightRadius:0,borderBottomLeftRadius:cornerRadius,borderBottomRightRadius:cornerRadius}
+      : {borderRadius:0};
+  return {...rest,...edgeBorders,...corners};
+}
+
+function phoneCardPartStyle(part:'single'|'top'|'middle'|'bottom'):ViewStyle{
+  return segmentedCardPartStyle(mobileMinimalCardSurface({radius:20,shadow:false}),20,part);
 }
 
 function inboxCardPartStyle(part:'single'|'top'|'middle'|'bottom'):ViewStyle{
-  const base:ViewStyle={borderColor:color.line};
-  if(part==='single')return {...base,borderWidth:1,borderRadius:10};
-  if(part==='top'){
-    return {...base,borderTopWidth:1,borderLeftWidth:1,borderRightWidth:1,borderBottomWidth:0,borderTopLeftRadius:10,borderTopRightRadius:10,borderBottomLeftRadius:0,borderBottomRightRadius:0};
-  }
-  if(part==='bottom'){
-    return {...base,borderTopWidth:0,borderLeftWidth:1,borderRightWidth:1,borderBottomWidth:1,borderTopLeftRadius:0,borderTopRightRadius:0,borderBottomLeftRadius:10,borderBottomRightRadius:10};
-  }
-  return {...base,borderTopWidth:0,borderLeftWidth:1,borderRightWidth:1,borderBottomWidth:0,borderRadius:0};
+  return segmentedCardPartStyle({borderColor:color.line,borderWidth:1,borderRadius:10},10,part);
 }
 
 type StoreRepoEntry={root:string;displayName:string;branch:string;reqs:Requirement[]};
@@ -304,6 +309,7 @@ type CachedRootSummary={
   branch:string;
   reqs:Requirement[];
   running:number;
+  entry?:StoreRepoEntry;
 };
 type CachedStoreSummary={
   roots:readonly string[];
@@ -339,6 +345,67 @@ type SidebarRow=
   | {kind:'phone-session';key:string;root:string;item:Requirement;first:boolean;last:boolean}
   | {kind:'repo';key:string;root:string;displayName:string;branch:string;hasReqs:boolean;expanded:boolean}
   | {kind:'session';key:string;root:string;item:Requirement};
+
+function sameSidebarRow(a:SidebarRow,b:SidebarRow):boolean{
+  if(a===b)return true;
+  if(a.kind!==b.kind || a.key!==b.key)return false;
+  switch(a.kind){
+    case 'inbox-header':{
+      const o=b as typeof a;
+      return a.count===o.count && a.expanded===o.expanded;
+    }
+    case 'inbox-item':{
+      const o=b as typeof a;
+      return a.first===o.first && a.last===o.last && sameInboxItem(a.item,o.item);
+    }
+    case 'machine-switcher':
+      return true;
+    case 'machine-header':{
+      const o=b as typeof a;
+      return a.machineId===o.machineId && a.name===o.name && a.isLocal===o.isLocal && a.linkMode===o.linkMode && a.online===o.online;
+    }
+    case 'machine-empty':{
+      const o=b as typeof a;
+      return a.machineId===o.machineId && a.text===o.text;
+    }
+    case 'fed-repo':{
+      const o=b as typeof a;
+      return a.machineId===o.machineId && a.store===o.store && a.root===o.root && a.displayName===o.displayName
+        && a.branch===o.branch && a.isLocal===o.isLocal && a.online===o.online && a.hasReqs===o.hasReqs && a.expanded===o.expanded;
+    }
+    case 'fed-session':{
+      const o=b as typeof a;
+      return a.machineId===o.machineId && a.store===o.store && a.root===o.root && a.isLocal===o.isLocal
+        && a.online===o.online && a.item===o.item;
+    }
+    case 'phone-repo':
+    case 'repo':{
+      const o=b as typeof a;
+      return a.root===o.root && a.displayName===o.displayName && a.branch===o.branch && a.hasReqs===o.hasReqs && a.expanded===o.expanded;
+    }
+    case 'phone-session':{
+      const o=b as typeof a;
+      return a.root===o.root && a.item===o.item && a.first===o.first && a.last===o.last;
+    }
+    case 'session':{
+      const o=b as typeof a;
+      return a.root===o.root && a.item===o.item;
+    }
+  }
+}
+
+function stabilizeSidebarRows(previous:SidebarRow[]|undefined,next:SidebarRow[]):SidebarRow[]{
+  if(!previous?.length)return next;
+  const prevByKey=new Map<string,SidebarRow>();
+  for(const row of previous)prevByKey.set(row.key,row);
+  let allSame=previous.length===next.length;
+  for(let i=0;i<next.length;i++){
+    const prev=prevByKey.get(next[i].key);
+    if(prev && sameSidebarRow(prev,next[i]))next[i]=prev;
+    if(allSame && previous[i]!==next[i])allSame=false;
+  }
+  return allSame?previous:next;
+}
 
 function narrowSidebarRow<K extends SidebarRow['kind']>(
   row:()=>SidebarRow,
@@ -760,27 +827,40 @@ export function RepoSidebar(p:{
     const prev=storeCache.get(store);
     const rootsChanged=!prev || !sameStringArray(prev.roots,roots);
     const names=rootsChanged?repoDisplayNames(roots):prev.names;
-    const nextByRoot=new Map<string,CachedRootSummary>();
+    let nextByRoot:Map<string,CachedRootSummary>|undefined=rootsChanged?new Map<string,CachedRootSummary>():undefined;
     let anyRootChanged=rootsChanged;
     let running=0;
 
-    for(const root of roots){
+    const ensureNextByRoot=(index:number)=>{
+      if(nextByRoot)return nextByRoot;
+      const map=new Map<string,CachedRootSummary>();
+      for(let j=0;j<index;j++){
+        const rootKey=roots[j];
+        const existing=prev?.byRoot.get(rootKey);
+        if(existing)map.set(rootKey,existing);
+      }
+      nextByRoot=map;
+      return map;
+    };
+
+    for(let i=0;i<roots.length;i++){
+      const root=roots[i];
       const snap=snaps[root];
       const rawReqs=snap?.requirements;
       const branch=snap?.repo?.branch??'';
       const prevRoot=prev?.byRoot.get(root);
       if(prevRoot && prevRoot.rawReqs===rawReqs && prevRoot.branch===branch){
-        nextByRoot.set(root,prevRoot);
+        nextByRoot?.set(root,prevRoot);
         running+=prevRoot.running;
         continue;
       }
       if(prevRoot && sameRequirementList(prevRoot.rawReqs,rawReqs)){
         prevRoot.rawReqs=rawReqs;
         if(prevRoot.branch===branch){
-          nextByRoot.set(root,prevRoot);
+          nextByRoot?.set(root,prevRoot);
         }else{
           anyRootChanged=true;
-          nextByRoot.set(root,{...prevRoot,branch});
+          ensureNextByRoot(i).set(root,{...prevRoot,branch});
         }
         running+=prevRoot.running;
         continue;
@@ -788,7 +868,7 @@ export function RepoSidebar(p:{
       anyRootChanged=true;
       const reqs=sortRequirementsForSidebar(rawReqs);
       const rootRunning=countActiveRequirements(reqs);
-      nextByRoot.set(root,{rawReqs,branch,reqs,running:rootRunning});
+      ensureNextByRoot(i).set(root,{rawReqs,branch,reqs,running:rootRunning});
       running+=rootRunning;
     }
 
@@ -800,14 +880,16 @@ export function RepoSidebar(p:{
       return prev;
     }
 
+    const byRoot=nextByRoot??prev!.byRoot;
     const allRepos:StoreRepoEntry[]=roots.map(root=>{
-      const summary=nextByRoot.get(root)!;
+      const summary=byRoot.get(root)!;
       const displayName=names.get(root)??repoBasename(root);
-      const prevEntry=prev?.allRepos.find(item=>item.root===root);
-      if(prevEntry && prevEntry.displayName===displayName && prevEntry.branch===summary.branch && prevEntry.reqs===summary.reqs){
-        return prevEntry;
-      }
-      return {root,displayName,branch:summary.branch,reqs:summary.reqs};
+      const prevEntry=prev?.byRoot.get(root)?.entry;
+      const entry=prevEntry && prevEntry.displayName===displayName && prevEntry.branch===summary.branch && prevEntry.reqs===summary.reqs
+        ? prevEntry
+        : {root,displayName,branch:summary.branch,reqs:summary.reqs};
+      summary.entry=entry;
+      return entry;
     });
     const stableAllRepos=prev && sameStoreRepoEntries(prev.allRepos,allRepos)?prev.allRepos:allRepos;
     const nextFiltered=filterRepoEntries(stableAllRepos,q);
@@ -815,7 +897,7 @@ export function RepoSidebar(p:{
     const nextEntry:CachedStoreSummary={
       roots,
       names,
-      byRoot:nextByRoot,
+      byRoot,
       allRepos:stableAllRepos,
       running,
       lastQ:q,
@@ -899,7 +981,7 @@ export function RepoSidebar(p:{
     return repoDisplayNames(visibleRepos().map(x=>x.root));
   });
 
-  const sidebarRows=computed<SidebarRow[]>(()=>{
+  const sidebarRows=computed<SidebarRow[]>((previous:SidebarRow[]|undefined)=>{
     const q=query();
     const rows:SidebarRow[]=[];
     if(federated() && ps){
@@ -977,62 +1059,61 @@ export function RepoSidebar(p:{
           }
         }
       }
-      return rows;
-    }
-
-    const repos=visibleRepos();
-    const disambiguated=visibleRepoNames();
-    const expandedMap=q?null:r().expandedRepos();
-    const isPhoneMode=phone();
-    for(const entry of repos){
-      const displayName=disambiguated?.get(entry.root)??entry.displayName;
-      const hasReqs=entry.reqs.length>0;
-      const expanded=hasReqs && (!!q || !!expandedMap?.[entry.root]);
-      if(isPhoneMode){
-        rows.push({
-          kind:'phone-repo',
-          key:'phone-repo:'+entry.root,
-          root:entry.root,
-          displayName,
-          branch:entry.branch,
-          hasReqs,
-          expanded
-        });
-        if(expanded){
-          for(let i=0;i<entry.reqs.length;i++){
-            rows.push({
-              kind:'phone-session',
-              key:'phone-session:'+entry.root+'\0'+entry.reqs[i].id,
-              root:entry.root,
-              item:entry.reqs[i],
-              first:i===0,
-              last:i===entry.reqs.length-1
-            });
+    }else{
+      const repos=visibleRepos();
+      const disambiguated=visibleRepoNames();
+      const expandedMap=q?null:r().expandedRepos();
+      const isPhoneMode=phone();
+      for(const entry of repos){
+        const displayName=disambiguated?.get(entry.root)??entry.displayName;
+        const hasReqs=entry.reqs.length>0;
+        const expanded=hasReqs && (!!q || !!expandedMap?.[entry.root]);
+        if(isPhoneMode){
+          rows.push({
+            kind:'phone-repo',
+            key:'phone-repo:'+entry.root,
+            root:entry.root,
+            displayName,
+            branch:entry.branch,
+            hasReqs,
+            expanded
+          });
+          if(expanded){
+            for(let i=0;i<entry.reqs.length;i++){
+              rows.push({
+                kind:'phone-session',
+                key:'phone-session:'+entry.root+'\0'+entry.reqs[i].id,
+                root:entry.root,
+                item:entry.reqs[i],
+                first:i===0,
+                last:i===entry.reqs.length-1
+              });
+            }
           }
-        }
-      }else{
-        rows.push({
-          kind:'repo',
-          key:'repo:'+entry.root,
-          root:entry.root,
-          displayName,
-          branch:entry.branch,
-          hasReqs,
-          expanded
-        });
-        if(expanded){
-          for(const item of entry.reqs){
-            rows.push({
-              kind:'session',
-              key:'session:'+entry.root+'\0'+item.id,
-              root:entry.root,
-              item
-            });
+        }else{
+          rows.push({
+            kind:'repo',
+            key:'repo:'+entry.root,
+            root:entry.root,
+            displayName,
+            branch:entry.branch,
+            hasReqs,
+            expanded
+          });
+          if(expanded){
+            for(const item of entry.reqs){
+              rows.push({
+                kind:'session',
+                key:'session:'+entry.root+'\0'+item.id,
+                root:entry.root,
+                item
+              });
+            }
           }
         }
       }
     }
-    return rows;
+    return stabilizeSidebarRows(previous,rows);
   });
 
   function renderInboxHeaderRow(row:()=>Extract<SidebarRow,{kind:'inbox-header'}>){

@@ -438,80 +438,84 @@ export function createRepoStore(options:{
   const messagePathsByRoot=new Map<string,Map<string,number>>();
   const messagePathRootCounts=new Map<string,number>();
   const fullPreviewReleases=new Set<()=>void>();
-  const candidateCardStates=signal<Record<string,CandidateCardUiState>>({});
-  const candidateReviewStates=signal<Record<string,CandidateReviewUiState>>({});
-  const candidateCardState=(key:string)=>candidateCardStates()[key]??EMPTY_CANDIDATE_CARD_UI;
-  const candidateReviewState=(key:string)=>candidateReviewStates()[key]??EMPTY_CANDIDATE_REVIEW_UI;
-  function setCandidateCardState(key:string,patch:Partial<CandidateCardUiState>){
-    if(!key || closed)return;
-    const prevMap=untracked(candidateCardStates);
-    const prev=prevMap[key]??EMPTY_CANDIDATE_CARD_UI;
-    const next:CandidateCardUiState={
+  function createCandidateUiStateMap<T>(
+    empty:T,
+    merge:(prev:T,patch:Partial<T>)=>T,
+    same:(a:T,b:T)=>boolean,
+    isEmpty:(value:T)=>boolean
+  ){
+    const states=signal<Record<string,T>>({});
+    return {
+      get:(key:string)=>states()[key]??empty,
+      set(key:string,patch:Partial<T>){
+        if(!key || closed)return;
+        const prevMap=untracked(states);
+        const prev=prevMap[key]??empty;
+        const next=merge(prev,patch);
+        if(same(next,prev))return;
+        const updated={...prevMap};
+        const sep=key.indexOf('\0');
+        if(sep>0){
+          const prefix=key.slice(0,sep+1);
+          for(const existing of Object.keys(updated)){
+            if(existing!==key && existing.startsWith(prefix))delete updated[existing];
+          }
+        }
+        if(isEmpty(next)){
+          delete updated[key];
+        }else{
+          delete updated[key];
+          updated[key]=next;
+          const keys=Object.keys(updated);
+          if(keys.length>MAX_CANDIDATE_UI_ENTRIES)delete updated[keys[0]];
+        }
+        states.set(updated);
+      },
+      hasEntries:()=>Object.keys(untracked(states)).length>0,
+      prune(matches:(key:string)=>boolean){
+        const cur=untracked(states);
+        if(!Object.keys(cur).some(matches))return;
+        const next:Record<string,T>={};
+        for(const [k,v] of Object.entries(cur))if(!matches(k))next[k]=v;
+        states.set(next);
+      },
+      clear(){
+        states.set({});
+      }
+    };
+  }
+  const candidateCardUi=createCandidateUiStateMap<CandidateCardUiState>(
+    EMPTY_CANDIDATE_CARD_UI,
+    (prev,patch)=>({
       detailsExpanded:patch.detailsExpanded??prev.detailsExpanded,
       deliveryDetailError:patch.deliveryDetailError!==undefined?patch.deliveryDetailError:prev.deliveryDetailError
-    };
-    if(next.detailsExpanded===prev.detailsExpanded && next.deliveryDetailError===prev.deliveryDetailError)return;
-    const updated={...prevMap};
-    const sep=key.indexOf('\0');
-    if(sep>0){
-      const prefix=key.slice(0,sep+1);
-      for(const existing of Object.keys(updated)){
-        if(existing!==key && existing.startsWith(prefix))delete updated[existing];
-      }
-    }
-    if(!next.detailsExpanded && !next.deliveryDetailError){
-      delete updated[key];
-    }else{
-      delete updated[key];
-      updated[key]=next;
-      const keys=Object.keys(updated);
-      if(keys.length>MAX_CANDIDATE_UI_ENTRIES)delete updated[keys[0]];
-    }
-    candidateCardStates.set(updated);
-  }
-  function setCandidateReviewState(key:string,patch:Partial<CandidateReviewUiState>){
-    if(!key || closed)return;
-    const prevMap=untracked(candidateReviewStates);
-    const prev=prevMap[key]??EMPTY_CANDIDATE_REVIEW_UI;
-    const next:CandidateReviewUiState={
+    }),
+    (a,b)=>a.detailsExpanded===b.detailsExpanded && a.deliveryDetailError===b.deliveryDetailError,
+    value=>!value.detailsExpanded && !value.deliveryDetailError
+  );
+  const candidateReviewUi=createCandidateUiStateMap<CandidateReviewUiState>(
+    EMPTY_CANDIDATE_REVIEW_UI,
+    (prev,patch)=>({
       editedFindings:patch.editedFindings??prev.editedFindings,
       lastSubmittedCount:patch.lastSubmittedCount??prev.lastSubmittedCount
-    };
-    if(next.editedFindings===prev.editedFindings && next.lastSubmittedCount===prev.lastSubmittedCount)return;
-    const updated={...prevMap};
-    const sep=key.indexOf('\0');
-    if(sep>0){
-      const prefix=key.slice(0,sep+1);
-      for(const existing of Object.keys(updated)){
-        if(existing!==key && existing.startsWith(prefix))delete updated[existing];
-      }
-    }
-    if(!next.editedFindings.length && next.lastSubmittedCount===0){
-      delete updated[key];
-    }else{
-      delete updated[key];
-      updated[key]=next;
-      const keys=Object.keys(updated);
-      if(keys.length>MAX_CANDIDATE_UI_ENTRIES)delete updated[keys[0]];
-    }
-    candidateReviewStates.set(updated);
-  }
+    }),
+    (a,b)=>a.editedFindings===b.editedFindings && a.lastSubmittedCount===b.lastSubmittedCount,
+    value=>!value.editedFindings.length && value.lastSubmittedCount===0
+  );
+  const candidateCardState=candidateCardUi.get;
+  const setCandidateCardState=candidateCardUi.set;
+  const candidateReviewState=candidateReviewUi.get;
+  const setCandidateReviewState=candidateReviewUi.set;
   function pruneCandidateUiStates(removedRequirementIds:Iterable<string>){
-    const prefixes=Array.from(removedRequirementIds,id=>id+'\0');
-    if(!prefixes.length)return;
-    const matches=(key:string)=>prefixes.some(prefix=>key.startsWith(prefix));
-    const cards=untracked(candidateCardStates);
-    if(Object.keys(cards).some(matches)){
-      const next:Record<string,CandidateCardUiState>={};
-      for(const [k,v] of Object.entries(cards))if(!matches(k))next[k]=v;
-      candidateCardStates.set(next);
-    }
-    const reviews=untracked(candidateReviewStates);
-    if(Object.keys(reviews).some(matches)){
-      const next:Record<string,CandidateReviewUiState>={};
-      for(const [k,v] of Object.entries(reviews))if(!matches(k))next[k]=v;
-      candidateReviewStates.set(next);
-    }
+    if(!candidateCardUi.hasEntries() && !candidateReviewUi.hasEntries())return;
+    const removed=new Set(removedRequirementIds);
+    if(!removed.size)return;
+    const matches=(key:string)=>{
+      const sep=key.indexOf('\0');
+      return sep>=0 && removed.has(key.slice(0,sep));
+    };
+    candidateCardUi.prune(matches);
+    candidateReviewUi.prune(matches);
   }
   let skillsLoadedAt=0;
   let skillsLoadedRoot='';
@@ -718,17 +722,26 @@ export function createRepoStore(options:{
     applyStopFlags(next);
     let remainingAnswers:Record<string,string>|undefined;
     let removedReqIds:string[]|undefined;
-    for(const r of prev?.requirements??[]){
-      if(r.candidateRun && !next.requirements.some(row=>row.candidateRun===r.candidateRun))acceptedStops.delete(r.candidateRun);
-      if(!next.requirements.some(row=>row.id===r.id)){
-        removedReqIds??=[];
-        removedReqIds.push(r.id);
+    if(prev && prev.requirements!==next.requirements && prev.requirements.length){
+      const nextById=new Map<string,Requirement>();
+      const nextCandidateRuns=acceptedStops.size>0?new Set<string>():undefined;
+      for(const row of next.requirements){
+        nextById.set(row.id,row);
+        if(nextCandidateRuns && row.candidateRun)nextCandidateRuns.add(row.candidateRun);
       }
-      if(!r.question || prev?.requirements===next.requirements)continue;
-      const key=JSON.stringify([root,r.id]);
-      if(answeredQuestions()[key] && !next.requirements.some(row=>row.id===r.id && row.question)){
-        remainingAnswers??={...answeredQuestions()};
-        delete remainingAnswers[key];
+      for(const r of prev.requirements){
+        if(r.candidateRun && nextCandidateRuns && !nextCandidateRuns.has(r.candidateRun))acceptedStops.delete(r.candidateRun);
+        const nextRow=nextById.get(r.id);
+        if(!nextRow){
+          removedReqIds??=[];
+          removedReqIds.push(r.id);
+        }
+        if(!r.question)continue;
+        const key=JSON.stringify([root,r.id]);
+        if(answeredQuestions()[key] && !nextRow?.question){
+          remainingAnswers??={...answeredQuestions()};
+          delete remainingAnswers[key];
+        }
       }
     }
     const activeRid=requirement();
@@ -1422,8 +1435,8 @@ export function createRepoStore(options:{
     Object.values(untracked(messagePreviews)).forEach(releasePreviewUrl);
     for(const release of Array.from(fullPreviewReleases))release();
     fullPreviewReleases.clear();
-    candidateCardStates.set({});
-    candidateReviewStates.set({});
+    candidateCardUi.clear();
+    candidateReviewUi.clear();
     unsubscribe?.();
     fullProjectedRoots.clear();
     if(ownedSnapshotStore){
@@ -1572,7 +1585,13 @@ export function createRepoStore(options:{
         break;
       }
     }
-    const result=next?(next.length?next:EMPTY_TASKS):list;
+    let result=next?(next.length?next:EMPTY_TASKS):list;
+    for(let i=1;i<result.length;i++){
+      if(result[i-1].ordinal>result[i].ordinal){
+        result=(next??result.slice()).sort((a,b)=>a.ordinal-b.ordinal);
+        break;
+      }
+    }
     return previous && sameTaskArray(previous,result)?previous:result;
   });
   const sessionTasksById=computed<ReadonlyMap<string,TaskRow>>(()=>{
@@ -2790,11 +2809,11 @@ export function createRepoStore(options:{
     try{
       res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath},{signal:reqSignal});
     }catch(err){
-      if(closed || signal?.aborted || reqSignal.aborted)return null;
+      if(closed || reqSignal.aborted)return null;
       throw err;
     }
     const dataUrl=res?.dataUrl??'';
-    if(closed || signal?.aborted || reqSignal.aborted){
+    if(closed || reqSignal.aborted){
       releasePreviewUrl(dataUrl);
       return null;
     }
@@ -2808,13 +2827,7 @@ export function createRepoStore(options:{
         releasePreviewUrl(dataUrl);
       };
       fullPreviewReleases.add(release);
-      if(signal){
-        if(signal.aborted){
-          release();
-          return null;
-        }
-        signal.addEventListener('abort',release,{once:true});
-      }
+      if(signal)signal.addEventListener('abort',release,{once:true});
     }
     return dataUrl || null;
   }

@@ -1,4 +1,4 @@
-import {batch,cleanup,Clipboard,computed,linkedSignal,reduceMotion,resource,signal,Text,untracked,View,type ViewStyle} from 'nsh';
+import {batch,cleanup,Clipboard,computed,linkedSignal,reduceMotion,resource,signal,Text,untracked,View,type Signal,type ViewStyle} from 'nsh';
 import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type ColorScale,type PlotMotion} from 'nsh/base/plot';
 import {formatAccessError,type RequestFn} from '../../shared/request';
@@ -600,7 +600,7 @@ function RetrospectiveContent(p:{
   readOnly?:()=>boolean;
   onMemorySaved?:(memory:RepoMemory)=>void;
   onOpenRepoMemory?:(root:string,tab?:RepoMemoryTab)=>void;
-  onRuleSavingChange:(owner:object,saving:boolean)=>void;
+  saving:Signal<boolean>;
   onClose:()=>void;
 }){
   const targetKey=()=>`${p.target().kind}\0${p.target().id}\0${p.target().root}`;
@@ -612,14 +612,10 @@ function RetrospectiveContent(p:{
   const ruleTags=signal('');
   const rulePinned=signal(false);
   const ruleError=signal('');
-  const ruleSaving=signal(false);
+  const ruleSaving=p.saving;
   const savedRule=linkedSignal<RepoMemory|null>(()=>{void targetKey();return null;});
-  const savingOwner={};
   let disposed=false;
-  cleanup(()=>{
-    disposed=true;
-    queueMicrotask(()=>p.onRuleSavingChange(savingOwner,false));
-  });
+  cleanup(()=>{disposed=true;});
 
   const fetched=resource(
     ()=>{
@@ -689,7 +685,6 @@ function RetrospectiveContent(p:{
     const tags=parseMemoryTagsInput(ruleTags());
     ruleError.set('');
     ruleSaving.set(true);
-    p.onRuleSavingChange(savingOwner,true);
     try{
       const raw=await p.request<unknown>(REPO_MEMORY_ROUTES.create,{
         root,
@@ -716,7 +711,6 @@ function RetrospectiveContent(p:{
       if(!disposed)ruleError.set(formatAccessError(err,'保存复盘规则失败'));
     }finally{
       if(!disposed)ruleSaving.set(false);
-      p.onRuleSavingChange(savingOwner,false);
     }
   }
 
@@ -921,17 +915,12 @@ export function RetrospectiveDialog(p:{
 }){
   const retained=createRetainedValue(p.target);
   const isOpen=()=>Boolean(p.target());
-  const ruleSaving=signal(false);
-  let savingOwner:object|null=null;
-  function setRuleSaving(owner:object,saving:boolean){
-    if(saving){
-      savingOwner=owner;
-      ruleSaving.set(true);
-    }else if(savingOwner===owner){
-      savingOwner=null;
-      ruleSaving.set(false);
-    }
-  }
+  const mounted=computed(()=>Boolean(retained.value()));
+  const ruleSaving=linkedSignal(()=>{
+    void mounted();
+    void p.compact();
+    return false;
+  });
   const cardWidth=()=>Math.min(960,Math.max(320,p.viewportWidth()-40));
   const content=()=><If when={retained.value()}>
     {target=><RetrospectiveContent
@@ -941,7 +930,7 @@ export function RetrospectiveDialog(p:{
       readOnly={p.readOnly}
       onMemorySaved={p.onMemorySaved}
       onOpenRepoMemory={p.onOpenRepoMemory}
-      onRuleSavingChange={setRuleSaving}
+      saving={ruleSaving}
       onClose={p.onClose}/>}
   </If>;
 

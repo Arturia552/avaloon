@@ -47,10 +47,6 @@ function RoleEditor(p:OptionSource & {open:boolean;retained?:boolean;config:Agen
   return <AgentModelPicker
     config={p.config}
     catalog={catalog}
-    agentCatalog={p.agentCatalog}
-    root={p.root}
-    open={p.open}
-    retained={retained()}
     disabled={p.disabled}
     providerDisabled={p.existing}
     layout={inSheet?'drill':'cascade'}
@@ -58,13 +54,9 @@ function RoleEditor(p:OptionSource & {open:boolean;retained?:boolean;config:Agen
     cardSections={inSheet}
     touch={touch}
     compactTouchProviderHeader={!inSheet}
-    providerAccessibilityLabel="代理引擎"
     providerIconSize={touch?20:16}
     showDesktopModelChevron
     showInputModalities
-    cascadeMinHeight={132}
-    cascadeModelFlex={1.25}
-    cascadeMaxHeight={196}
     refreshIcon={inSheet}
     testIDs={{
       cascadePanel:'agent-cascade-panel',

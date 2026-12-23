@@ -303,24 +303,18 @@ export function ComposerPredictSettings(p:ComposerPredictSettingsProps){
               class="gap-3 pt-2 border-t border-border/50"
               config={custom()}
               catalog={catalog}
-              agentCatalog={p.repo.agentCatalog}
-              root={catalogRoot()}
-              open={isOpen()}
               disabled={controlsDisabled()}
-              offline={isOffline()}
               layout={stackedPicker()?'stacked':'cascade'}
               softSurface={minimalCard()}
               touch={touch()}
               compactRowText
               dimWhenDisabled
               providerAccessibilityLabel="预测代理引擎"
-              providerIconSize={touch()?18:16}
               showModelsLoadingAndEmpty
               fallbackModelShortName
               cascadeMinHeight={124}
               cascadeModelFlex={1.3}
               cascadeMaxHeight={180}
-              stackedModelMaxHeight={204}
               refreshIcon
               refreshBusy={catalog.loading() || loading()}
               refreshDisabled={isOffline() || saving()}

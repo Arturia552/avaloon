@@ -349,13 +349,19 @@ export function AppSwitch(p:AppSwitchProps){
   </Switch>;
 }
 
-function createAuroraPhase(duration:()=>number,frameRate?:number){
-  const phase=createAnimatedValue(0.25);
+function createAuroraPhase(
+  duration:()=>number,
+  options?:{initial?:number;frameRate?:number;enabled?:()=>boolean}
+){
+  const initial=options?.initial??0.25;
+  const frameRate=options?.frameRate;
+  const enabled=options?.enabled;
+  const phase=createAnimatedValue(initial);
   let disposed=false;
   cleanup(()=>{disposed=true;});
   effect(()=>{
+    if((enabled && !enabled()) || reduceMotion() || lifecycle()!=='active' || !isMotionActive())return;
     const dur=duration();
-    if(reduceMotion() || lifecycle()!=='active' || !isMotionActive())return;
     let active=true;
     let started=false;
     let loop:CompositeAnimation|null=null;
@@ -372,7 +378,7 @@ function createAuroraPhase(duration:()=>number,frameRate?:number){
     return ()=>{
       active=false;
       loop?.stop();
-      if(started)queueMicrotask(()=>{if(!disposed)phase.set(0.25);});
+      if(started)queueMicrotask(()=>{if(!disposed)phase.set(initial);});
     };
   });
   return phase;
@@ -386,7 +392,7 @@ export interface StatusDotProps{
 }
 
 function StatusLight(p:{tone:SemanticTone;waiting:boolean;intensity:AuroraIntensity}){
-  const phase=createAuroraPhase(()=>p.waiting?auroraMotion.waiting:auroraMotion.running,30);
+  const phase=createAuroraPhase(()=>p.waiting?auroraMotion.waiting:auroraMotion.running,{frameRate:30});
   const breath=phase.interpolate({inputRange:[0,0.42,1],outputRange:[0,1,0],easing:'easeInOut'});
   const ripple=phase.interpolate({inputRange:[0,0.22,0.86,1],outputRange:[0,1,0,0],easing:'easeInOut'});
   const target=computed(()=>p.intensity==='strong'?1:0);
@@ -600,33 +606,13 @@ function ProgressRibbon(p:Omit<AppProgressProps,'accessibilityLabel'> & {accessi
     return Number.isFinite(value)?Math.max(0,Math.min(100,value)):0;
   });
   const beamW=()=>Math.min(160,trackW()*0.3);
-  const phase=createAnimatedValue(0.5);
-  const slide=computed(()=>phase.interpolate({inputRange:[0,1],outputRange:[-beamW(),trackW()]}));
   const measured=computed(()=>trackW()>0);
-  let disposed=false;
-  cleanup(()=>{disposed=true;});
-  effect(()=>{
-    if(!p.indeterminate || !measured() || reduceMotion() || lifecycle()!=='active' || !isMotionActive())return;
-    const duration=p.thin?1150:1200;
-    let active=true;
-    let started=false;
-    let loop:CompositeAnimation|null=null;
-    queueMicrotask(()=>{
-      if(!active || disposed)return;
-      started=true;
-      phase.set(0);
-      loop=Animated.loop(Animated.sequence([
-        Animated.timing(phase,{toValue:1,duration,easing:'linear',frameRate:30}),
-        Animated.timing(phase,{toValue:0,duration:0})
-      ]));
-      void loop.start();
-    });
-    return ()=>{
-      active=false;
-      loop?.stop();
-      if(started)queueMicrotask(()=>{if(!disposed)phase.set(0.5);});
-    };
+  const phase=createAuroraPhase(()=>p.thin?1150:1200,{
+    initial:0.5,
+    frameRate:30,
+    enabled:()=>!!p.indeterminate && measured()
   });
+  const slide=computed(()=>phase.interpolate({inputRange:[0,1],outputRange:[-beamW(),trackW()]}));
   const indicatorStyle=():ViewStyle=>{
     const fill=progressSolidColor(p.tone??'default');
     if(!p.indeterminate)return {

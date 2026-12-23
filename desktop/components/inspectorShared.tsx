@@ -1,4 +1,4 @@
-import {Animated,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,lifecycle,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
+import {Animated,batch,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,Image,lifecycle,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
 import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,tooltip,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
@@ -32,16 +32,74 @@ export function isTaskDiffable(task:TaskRow):boolean{
   return taskWorkspace(getTaskSpec(task).workspace)!=='readonly' && (!!task.dir || !!task.artifact);
 }
 
+const MAX_PREFETCH_CACHE=256;
+
+function prefetchUrlCacheKey(path:string,url:string):string{
+  return url.startsWith('data:')?`${path}\0${url.length}`:url;
+}
+
+export function createImageListPrefetcher(options:{
+  canRun:()=>boolean;
+  scopeKey?:()=>string;
+  collectPaths:(start:number,last:number,visit:(path:string,readyUrl:string|undefined)=>void)=>void;
+  loadPreview:(path:string)=>void;
+}):(range:{first:number;last:number})=>void{
+  const prefetchedPaths=new Set<string>();
+  const prefetchedUrls=new Set<string>();
+  let lastScope=options.scopeKey?untracked(options.scopeKey):'';
+  let disposed=false;
+  cleanup(()=>{
+    disposed=true;
+    prefetchedPaths.clear();
+    prefetchedUrls.clear();
+  });
+  return ({first,last})=>{
+    if(disposed || !options.canRun())return;
+    if(options.scopeKey){
+      const scope=untracked(options.scopeKey);
+      if(scope!==lastScope){
+        lastScope=scope;
+        prefetchedPaths.clear();
+        prefetchedUrls.clear();
+      }
+    }
+    const toLoad:string[]=[];
+    options.collectPaths(Math.max(0,Math.floor(first)),Math.floor(last),(path,readyUrl)=>{
+      if(!path)return;
+      if(readyUrl){
+        if(typeof Image.prefetch==='function'){
+          const urlKey=prefetchUrlCacheKey(path,readyUrl);
+          if(!prefetchedUrls.has(urlKey)){
+            if(prefetchedUrls.size>=MAX_PREFETCH_CACHE)prefetchedUrls.clear();
+            prefetchedUrls.add(urlKey);
+            void Image.prefetch(readyUrl).catch(()=>{});
+          }
+        }
+        return;
+      }
+      if(prefetchedPaths.has(path))return;
+      if(prefetchedPaths.size>=MAX_PREFETCH_CACHE)prefetchedPaths.clear();
+      prefetchedPaths.add(path);
+      toLoad.push(path);
+    });
+    if(toLoad.length){
+      batch(()=>{
+        for(const path of toLoad)options.loadPreview(path);
+      });
+    }
+  };
+}
+
 export function diffableTasksFor(repo:{
   snapshot:()=>RepoSnapshot|null;
   requirement:()=>string;
   enabledSessionTasks?:()=>TaskRow[];
 }){
-  const enabled=repo.enabledSessionTasks
-    ? repo.enabledSessionTasks()
-    : (repo.snapshot()?.tasks??[]).filter(t=>t.requirement===repo.requirement() && !!t.enabled);
-  return enabled
-    .filter(isTaskDiffable)
+  if(repo.enabledSessionTasks){
+    return repo.enabledSessionTasks().filter(isTaskDiffable);
+  }
+  return (repo.snapshot()?.tasks??[])
+    .filter(t=>t.requirement===repo.requirement() && !!t.enabled && isTaskDiffable(t))
     .sort((a,b)=>a.ordinal-b.ordinal);
 }
 

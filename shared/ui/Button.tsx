@@ -110,14 +110,13 @@ function glyphHover(enabled:()=>boolean):GlyphHover{
   };
 }
 
-function ButtonGlyph(p:{name:SymbolName;hover:GlyphHover;selected?:boolean;size?:number;tone:IconTone;ink?:string}){
-  return platform.desktop
-    ? <Glyph name={p.name} hovered={p.hover.active()} selected={p.selected} size={p.size} tone={p.tone} ink={p.ink}/>
-    : <Glyph name={p.name} selected={p.selected} size={p.size} tone={p.tone} ink={p.ink}/>;
+function hasGetter(obj:object,key:string):boolean{
+  const desc=Object.getOwnPropertyDescriptor(obj,key);
+  return !!desc && typeof desc.get==='function';
 }
 
-function ActionGlyph(p:{icon:SymbolName;busy?:boolean;size?:number;tone:IconTone;ink?:string;hover:GlyphHover;selected?:boolean}){
-  return <If when={p.busy} else={<ButtonGlyph name={p.icon} hover={p.hover} selected={p.selected} size={p.size} tone={p.tone} ink={p.ink}/>}>
+function ActionGlyph(p:{icon:SymbolName;busy?:boolean;size?:number;tone:IconTone;ink?:string;hover:GlyphHover;selected?:boolean;animate?:boolean}){
+  return <If when={p.busy} else={<Glyph name={p.icon} hovered={p.hover.active()} selected={p.selected} size={p.size} tone={p.tone} ink={p.ink} animate={p.animate}/>}>
     <Spinner size={p.size??18} tone={p.tone} ink={p.ink}/>
   </If>;
 }
@@ -133,7 +132,12 @@ function ButtonProgress(){
 /** Styled semantic button supporting icons, busy spinners, touch hitSlop, and focus restoration. */
 export function Action(p:ActionProps){
   const disabled=computed(()=>!!p.disabled || !!p.busy);
-  const hover=glyphHover(()=>!disabled() && !!(p.icon || p.leadingIcon || p.trailingIcon));
+  const hasIconProp=hasGetter(p,'icon') || !!p.icon
+    || hasGetter(p,'leadingIcon') || !!p.leadingIcon
+    || hasGetter(p,'trailingIcon') || !!p.trailingIcon;
+  const hover=hasIconProp
+    ? glyphHover(()=>!disabled() && !!(p.icon || p.leadingIcon || p.trailingIcon))
+    : noopGlyphHover;
   const origin=actionRef(p.focusId);
   let boundNode:ViewRef|null=null;
   let focusedOnce=false;
@@ -290,7 +294,7 @@ export function Action(p:ActionProps){
       <If when={p.icon} else={
         <>
           <If when={p.leadingIcon}>{icon=><View class="shrink-0">
-            <ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} size={leadingIconSize()} tone={glyphTone()} busy={p.busy}/>
+            <ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} size={leadingIconSize()} tone={glyphTone()} busy={p.busy} animate={platform.desktop}/>
           </View>}</If>
           <Text
             classList={{
@@ -303,9 +307,9 @@ export function Action(p:ActionProps){
               'text-foreground/85':!disabled() && isQuietChip()
             }}
             style={{...(card() && {minWidth:0,flexShrink:1}),fontWeight:p.selected?600:isGhost() || isChip()?500:600,fontSize:fontSize()}}>{label()}</Text>
-          <If when={p.trailingIcon}>{icon=><View class="shrink-0"><ButtonGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} name={icon()} size={14} tone={glyphTone()}/></View>}</If>
+          <If when={p.trailingIcon}>{icon=><View class="shrink-0"><Glyph hovered={hover.active()} selected={!disabled() && (p.selected || p.expanded)} name={icon()} size={14} tone={glyphTone()} animate={platform.desktop}/></View>}</If>
         </>
-      }>{icon=><ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} tone={glyphTone()} busy={p.busy}/>}</If>
+      }>{icon=><ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} tone={glyphTone()} busy={p.busy} animate={platform.desktop}/>}</If>
       <If when={showBar()}><ButtonProgress/></If>
       <If when={p.icon?p.dot:undefined}>{dot=><View testID={p.dotTestID} accessible={false} class={'absolute w-[7px] h-[7px] rounded-full '+toneBgClass(dot())+(p.touch?' top-2 right-2':' top-1 right-1')}/>}</If>
     </Button>
@@ -338,12 +342,12 @@ export function Action(p:ActionProps){
       }}>
       <If when={p.icon} else={<>
         <If when={p.leadingIcon}>{icon=><View class="shrink-0">
-          <ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} size={leadingIconSize()} tone={textTone()} busy={p.busy}/>
+          <ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} size={leadingIconSize()} tone={textTone()} busy={p.busy} animate={platform.desktop}/>
         </View>}</If>
         <Text class={'text-'+textInk()} classList={{[textAction.linkHover]:textInk()===textAction.ink.link}}
           style={{minWidth:0,flexShrink:1,fontSize:fontSize(),fontWeight:p.selected?textAction.selectedWeight:textAction.fontWeight}}>{label()}</Text>
-        <If when={p.trailingIcon}>{icon=><View class="shrink-0"><ButtonGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} name={icon()} size={textAction.arrowSize} tone={textTone()}/></View>}</If>
-      </>}>{icon=><ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} tone={textTone()} busy={p.busy}/>}</If>
+        <If when={p.trailingIcon}>{icon=><View class="shrink-0"><Glyph hovered={hover.active()} selected={!disabled() && (p.selected || p.expanded)} name={icon()} size={textAction.arrowSize} tone={textTone()} animate={platform.desktop}/></View>}</If>
+      </>}>{icon=><ActionGlyph hover={hover} selected={!disabled() && (p.selected || p.expanded)} icon={icon()} tone={textTone()} busy={p.busy} animate={platform.desktop}/>}</If>
       <If when={showBar()}><ButtonProgress/></If>
       <If when={p.icon?p.dot:undefined}>{dot=><View testID={p.dotTestID} accessible={false} class={'absolute w-[7px] h-[7px] rounded-full '+toneBgClass(dot())+(p.touch?' top-2 right-2':' top-1 right-1')}/>}</If>
     </Button>
@@ -378,6 +382,8 @@ export interface IconButtonProps{
 export function IconButton(p:IconButtonProps){
   const disabled=computed(()=>!!p.disabled || !!p.busy);
   const hover=glyphHover(()=>!disabled());
+  const canAnimate=platform.desktop
+    || ((hasGetter(p,'icon') || p.icon==='check') && (hasGetter(p,'tone') || p.tone==='success'));
   const size=()=>p.size??'lg';
   const dim=()=>p.touch && !p.compact?(mobileTouchSize()??44):p.compact?26:controlMetrics[size()].iconSize;
   const glyphSize=()=>p.iconSize??(p.compact?14:size()==='sm'?15:size()==='md'?16:18);
@@ -411,7 +417,7 @@ export function IconButton(p:IconButtonProps){
       ...(p.elevated?{...(supportsDesktopBackdropBlur()?{backdropFilter:'blur(8px)'}:{}),boxShadow:softShadow()}:{}),
       ...pressTransition(true)
     }}>
-    <If when={p.busy} else={<ButtonGlyph hover={hover} selected={!p.disabled && (p.selected || p.expanded)} name={p.icon} size={glyphSize()} tone={glyphTone()} ink={glyphTone()==='primary'?color.accent:undefined}/>}>
+    <If when={p.busy} else={<Glyph hovered={hover.active()} selected={!p.disabled && (p.selected || p.expanded)} name={p.icon} size={glyphSize()} tone={glyphTone()} ink={glyphTone()==='primary'?color.accent:undefined} animate={canAnimate}/>}>
       <Spinner size={Math.max(12,glyphSize()-2)} tone={p.danger?'danger':'muted'} ink={!p.danger && p.tone==='primary'?color.accent:undefined}/>
     </If>
     <If when={!showBadge()?p.dot:undefined}>{dot=><View class={'absolute w-[7px] h-[7px] rounded-full '+toneBgClass(dot())+(size()==='lg'?' top-[7px] right-[7px]':' top-1 right-1')}/>}</If>
@@ -439,7 +445,7 @@ export interface PillButtonProps{
 
 /** Floating rounded pill button used for scroll-to-bottom and quick status triggers. */
 export function PillButton(p:PillButtonProps){
-  const hover=glyphHover(()=>!!p.icon && !p.busy);
+  const hover=hasGetter(p,'icon') || !!p.icon?glyphHover(()=>!!p.icon && !p.busy):noopGlyphHover;
   const minHeight=()=>p.touch?mobileControlMetrics.md.minHeight:32;
   const hitSlop=()=>{
     if(!p.touch)return 4;
@@ -453,7 +459,7 @@ export function PillButton(p:PillButtonProps){
     hoverStyle={{boxShadow:softShadow()}}
     activeStyle={pressScale()}
     style={{minHeight:minHeight(),...(supportsDesktopBackdropBlur()?{backdropFilter:'blur(8px)'}:{}),boxShadow:softShadow(),...pressTransition()}}>
-    <If when={p.icon}>{icon=><ActionGlyph hover={hover} icon={icon()} tone="default" busy={p.busy}/>}</If>
+    <If when={p.icon}>{icon=><ActionGlyph hover={hover} icon={icon()} tone="default" busy={p.busy} animate={platform.desktop}/>}</If>
     <If when={p.busy && !p.icon}><ButtonProgress/></If>
     <Text classList={{'text-muted-foreground':!!p.muted,'text-foreground':!p.muted}}
       style={p.elevated?{...typeScale.caption,fontWeight:600}:typeScale.label}>{p.label}</Text>
@@ -477,13 +483,15 @@ export interface CompactIconButtonProps{
 /** Dense inline icon button with optional trailing caption for message toolbars. */
 export function CompactIconButton(p:CompactIconButtonProps){
   const hover=glyphHover(()=>!p.busy);
+  const canAnimate=platform.desktop
+    || ((hasGetter(p,'icon') || p.icon==='check') && (hasGetter(p,'tone') || p.tone==='success'));
   const touchDim=()=>!p.wide && mobileTouchSize()?36:undefined;
   return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} disabled={p.busy} busy={p.busy} accessibilityLabel={p.label} tooltip={tooltip(p.hint ?? p.label)} hitSlop={p.wide?4:10}
     onPress={()=>(p.onPress??p.run)?.()}
     class={`flex-row items-center justify-center ${layoutSpace.tightGap} ${p.text?'px-2 py-1':'p-1'} rounded-md hover:bg-muted active:bg-accent `+focusRingClass}
     activeStyle={pressScale(true)}
     style={{minHeight:touchDim()??24,minWidth:p.text?undefined:touchDim(),...pressTransition(true)}}>
-    <ActionGlyph hover={hover} icon={p.icon} tone={p.tone??'muted'} ink={p.tone==='primary'?color.accent:undefined} busy={p.busy}/>
+    <ActionGlyph hover={hover} icon={p.icon} tone={p.tone??'muted'} ink={p.tone==='primary'?color.accent:undefined} busy={p.busy} animate={canAnimate}/>
     <If when={p.text}>{text=><Text
       classList={{
         'text-primary':p.tone==='primary',
@@ -515,7 +523,8 @@ export interface NavItemProps{
 
 /** Sidebar navigation list item with optional leading icon, status dot, and trailing metadata. */
 export function NavItem(p:NavItemProps){
-  const hover=glyphHover(()=>!!p.icon || !!p.highlight);
+  const hasIconProp=hasGetter(p,'icon') || !!p.icon || hasGetter(p,'highlight') || !!p.highlight;
+  const hover=hasIconProp?glyphHover(()=>!!p.icon || !!p.highlight):noopGlyphHover;
   return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} accessibilityLabel={p.label} tooltip={tooltip(p.description)} accessibilityHint={p.description||p.meta}
     selected={p.current} onPress={()=>(p.onPress??p.run)?.()}
     class={p.borderless
@@ -523,8 +532,8 @@ export function NavItem(p:NavItemProps){
       : (`flex-row items-center ${layoutSpace.inlineGap} px-3 py-1 rounded-lg bg-transparent hover:bg-muted/80 active:bg-accent selected:bg-accent `+focusRingClass)}
     activeStyle={pressScale()}
     style={{minHeight:mobileTouchSize()??34,...pressTransition()}}>
-    <If when={p.icon}>{icon=><ButtonGlyph hover={hover} selected={p.current} name={icon()} tone={p.current || p.highlight?'default':'muted'}/>}</If>
-    <If when={p.highlight && !p.icon}><ButtonGlyph hover={hover} selected={p.current} name="plus" tone="muted"/></If>
+    <If when={p.icon}>{icon=><Glyph hovered={hover.active()} selected={p.current} name={icon()} tone={p.current || p.highlight?'default':'muted'} animate={platform.desktop}/>}</If>
+    <If when={p.highlight && !p.icon}><Glyph hovered={hover.active()} selected={p.current} name="plus" tone="muted" animate={platform.desktop}/></If>
     <If when={p.status}>{status=><View class={'w-[7px] h-[7px] rounded-full '+toneBgClass(status())}/>}</If>
     <Text class="flex-1 text-foreground" style={{...typeScale.label,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:p.current || p.highlight?600:500}}>{p.label}</Text>
     <If when={p.meta}>{meta=><Text class="text-muted-foreground" style={{...typeScale.caption,...tabular}}>{meta()}</Text>}</If>

@@ -1,5 +1,5 @@
 import {
-  batch,cleanup,computed,effect,Image,linkedSignal,List,localeSettings,platform,reduceMotion,
+  cleanup,computed,effect,Image,linkedSignal,List,localeSettings,platform,reduceMotion,
   signal,Text,untracked,View,type ListRef
 } from 'nsh';
 import {Button} from 'nsh/base';
@@ -23,7 +23,7 @@ import {
   type BoardAuthorKind,type BoardFilterKind,type BoardPost,type BoardPostAttachment,
   type BoardPostKind,type RepoStore,type TaskRow
 } from '../store/repoStore';
-import {InspectorAttentionBanner} from './inspectorShared';
+import {InspectorAttentionBanner,createImageListPrefetcher} from './inspectorShared';
 
 const FILTER_OPTIONS:readonly {value:BoardFilterKind;label:string}[]=[
   {value:'all',label:'全部'},
@@ -297,15 +297,10 @@ export function RepoInspectorBoard(p:{
   const boardWidth=signal(0);
   let listRef:ListRef|undefined;
   let listDisposed=false;
-  const prefetchedPaths=new Set<string>();
-  const prefetchedUrls=new Set<string>();
-  let lastPrefetchScope=untracked(r.draftKey);
   let scrolledTargetKey='';
   cleanup(()=>{
     listDisposed=true;
     listRef=undefined;
-    prefetchedPaths.clear();
-    prefetchedUrls.clear();
   });
 
   const tasks=r.sessionTasks;
@@ -366,51 +361,28 @@ export function RepoInspectorBoard(p:{
     return post.authorKey?enabledTaskByPlanKey().get(post.authorKey):undefined;
   }
 
-  function prefetchPostsRange({first,last}:{first:number;last:number}){
-    if(listDisposed || untracked(r.disconnected))return;
-    const scope=untracked(r.draftKey);
-    if(scope!==lastPrefetchScope){
-      lastPrefetchScope=scope;
-      prefetchedPaths.clear();
-      prefetchedUrls.clear();
-    }
-    const list=untracked(filteredPosts);
-    if(!list.length)return;
-    const start=Math.max(0,Math.floor(first));
-    const end=Math.min(list.length-1,Math.floor(last));
-    if(start>end)return;
-    const previews=untracked(boardAtt.previews);
-    const toLoad:string[]=[];
-    for(let i=start;i<=end;i++){
-      const attachments=getBoardPostAttachments(list[i]);
-      if(!attachments.length)continue;
-      let imageCount=0;
-      for(const att of attachments){
-        if(!isBoardImageAttachment(att))continue;
-        if(++imageCount>MEDIA_GRID_MAX_VISIBLE)break;
-        const canonical=canonicalAttachmentPath(att.path);
-        if(!canonical)continue;
-        const readyUrl=previews[canonical];
-        if(readyUrl){
-          if(typeof Image.prefetch==='function' && !prefetchedUrls.has(readyUrl)){
-            if(prefetchedUrls.size>=256)prefetchedUrls.clear();
-            prefetchedUrls.add(readyUrl);
-            void Image.prefetch(readyUrl).catch(()=>{});
-          }
-          continue;
+  const prefetchPostsRange=createImageListPrefetcher({
+    canRun:()=>!untracked(r.disconnected),
+    scopeKey:r.draftKey,
+    collectPaths:(start,last,visit)=>{
+      const list=untracked(filteredPosts);
+      const end=Math.min(list.length-1,last);
+      if(start>end)return;
+      const previews=untracked(boardAtt.previews);
+      for(let i=start;i<=end;i++){
+        const attachments=getBoardPostAttachments(list[i]);
+        if(!attachments.length)continue;
+        let imageCount=0;
+        for(const att of attachments){
+          if(!isBoardImageAttachment(att))continue;
+          if(++imageCount>MEDIA_GRID_MAX_VISIBLE)break;
+          const canonical=canonicalAttachmentPath(att.path);
+          if(canonical)visit(canonical,previews[canonical]);
         }
-        if(prefetchedPaths.has(canonical))continue;
-        if(prefetchedPaths.size>=256)prefetchedPaths.clear();
-        prefetchedPaths.add(canonical);
-        toLoad.push(canonical);
       }
-    }
-    if(toLoad.length){
-      batch(()=>{
-        for(const path of toLoad)boardAtt.loadPreview(path);
-      });
-    }
-  }
+    },
+    loadPreview:path=>boardAtt.loadPreview(path)
+  });
 
   function scrollToHighlighted(view:ListRef|undefined,targetId:number|undefined,list:readonly BoardPost[]){
     if(!view || targetId==null || listDisposed)return;

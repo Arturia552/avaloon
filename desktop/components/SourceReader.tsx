@@ -33,67 +33,40 @@ function buildFileTreeItems(
 }
 
 function FileTree(p:{repo:RepoStore;root:string;selectedFile:()=>string;onOpen:(path:string)=>void}){
-  const directories=linkedSignal(()=>{
-    void p.root;
-    return new Map<string,SourceDirectoryState>();
-  });
-  const expanded=linkedSignal<string[]>(()=>{
-    void p.root;
-    return [];
-  });
-  let lastRoot=untracked(()=>p.root);
+  const directories=signal(new Map<string,SourceDirectoryState>());
   let lastSelected:string|null=untracked(p.selectedFile)||null;
   const selected=linkedSignal<string|null>(()=>{
-    const currentRoot=p.root;
     const active=p.selectedFile();
-    if(currentRoot!==lastRoot){
-      lastRoot=currentRoot;
-      lastSelected=active||null;
-      return lastSelected;
-    }
     if(active){
       lastSelected=active;
       return active;
     }
     return lastSelected;
   });
-  let controller=new AbortController();
-  let activeRoot=untracked(()=>p.root);
-  effect(()=>{
-    const nextRoot=p.root;
-    if(nextRoot===activeRoot)return;
-    activeRoot=nextRoot;
-    controller.abort();
-    controller=new AbortController();
-  });
+  const controller=new AbortController();
   cleanup(()=>controller.abort());
 
-  async function readDirectory(rootPath:string,path:string,abort:AbortSignal){
-    const entries=await p.repo.listSourceDirectory(rootPath,path,abort);
+  async function readDirectory(path:string,abort:AbortSignal){
+    const entries=await p.repo.listSourceDirectory(p.root,path,abort);
     return entries.map(entry=>entry.kind==='directory'
       ? {id:entry.path+'/',label:entry.name,expandable:true}
       : {id:entry.path,label:entry.name});
   }
-  const root=computed(async({signal:abort})=>{
-    const rootPath=p.root;
-    return untracked(()=>readDirectory(rootPath,'',abort));
-  });
+  const root=computed(async({signal:abort})=>untracked(()=>readDirectory('',abort)));
   const tree=computed(()=>buildFileTreeItems(root()??[],directories()));
 
   async function load(path:string){
-    const currentRoot=untracked(()=>p.root);
-    const abort=controller.signal;
     const previous=directories().get(path);
     if(previous && previous.error===undefined)return;
     directories.update(prev=>new Map(prev).set(path,{}));
     let directory:SourceDirectoryState;
     try{
-      directory={items:await readDirectory(currentRoot,path,abort)};
+      directory={items:await readDirectory(path,controller.signal)};
     }catch(e){
-      if(abort.aborted)return;
+      if(controller.signal.aborted)return;
       directory={error:formatAccessError(e,'读取目录失败')};
     }
-    if(!abort.aborted && untracked(()=>p.root)===currentRoot){
+    if(!controller.signal.aborted){
       directories.update(prev=>new Map(prev).set(path,directory));
     }
   }
@@ -103,7 +76,7 @@ function FileTree(p:{repo:RepoStore;root:string;selectedFile:()=>string;onOpen:(
     else if(!id.endsWith('/'))p.onOpen(id);
   }
 
-  return <Tree class="flex-1" accessibilityLabel="文件树" items={tree()} expanded={expanded()} selected={selected()}
+  return <Tree class="flex-1" accessibilityLabel="文件树" items={tree()} selected={selected()}
     itemClass={'group px-2 py-1 rounded-md hover:bg-muted selected:bg-accent '+focusRingClass}
     empty={<View class="p-2 gap-2">
       <If when={root.error()} else={<Text class={captionClass}>空目录</Text>}>
@@ -113,7 +86,6 @@ function FileTree(p:{repo:RepoStore;root:string;selectedFile:()=>string;onOpen:(
         </View>
       </If>
     </View>}
-    onExpandedChange={e=>expanded.set(e.expanded)}
     onExpand={e=>{if(e.id.endsWith('/'))void load(e.id.slice(0,-1));}}
     onSelectedChange={e=>{lastSelected=e.selected;selected.set(e.selected);}} onAction={e=>activate(e.id)}
     renderItem={entry=><View class="flex-1 flex-row items-center gap-2" style={{minWidth:0,paddingLeft:entry.depth*space.md}}>
@@ -349,7 +321,7 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
         path:filePath,
         content
       });
-      if(disposed || untracked(()=>p.root)!==rootPath || untracked(()=>p.path)!==filePath)return;
+      if(disposed)return;
       const savedTarget:SourceTarget=res?.target==='candidate'?'candidate':'workspace';
       staleRevision=false;
       batch(()=>{
@@ -362,7 +334,7 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
       });
       pushToast(savedTarget==='candidate'?'已保存并更新候选':'已保存到工作区','success');
       await r.refresh(rootPath);
-      if(!disposed && untracked(()=>p.root)===rootPath && untracked(()=>p.path)===filePath){
+      if(!disposed){
         lastRevisionKey=untracked(revisionKey);
         if(untracked(reqLocked)){
           source.mutate({content,target:savedTarget,writable:false});
@@ -370,7 +342,7 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
         }
       }
     }catch(e){
-      if(!disposed && untracked(()=>p.root)===rootPath && untracked(()=>p.path)===filePath){
+      if(!disposed){
         const msg=formatAccessError(e,'保存失败');
         saveError.set(msg);
         pushToast(msg,'danger');
@@ -547,9 +519,11 @@ export function SourceReader(p:ReaderProps){
       <MotionScope active={showTree}>
         <View class="shrink-0 bg-sidebar/75 border border-border/60 rounded-lg overflow-hidden"
           style={{display:showTree()?'flex':'none',width:treeWidth(),minHeight:0}}>
-          <Loading fallback={<View class="p-2"><AppProgress class="w-full" indeterminate accessibilityLabel="正在读取目录"/></View>}>
-            <FileTree repo={p.repo} root={p.root} selectedFile={file} onOpen={open}/>
-          </Loading>
+          <Each of={[p.root]} key={root=>root}>
+            {root=><Loading fallback={<View class="p-2"><AppProgress class="w-full" indeterminate accessibilityLabel="正在读取目录"/></View>}>
+              <FileTree repo={p.repo} root={root()} selectedFile={file} onOpen={open}/>
+            </Loading>}
+          </Each>
         </View>
       </MotionScope>
       <MotionScope active={showDocument}>

@@ -1,4 +1,4 @@
-import {batch,cleanup,Clipboard,computed,effect,List,localeSettings,platform,signal,Text,untracked,View,type ViewStyle} from 'nsh';
+import {batch,cleanup,Clipboard,computed,effect,linkedSignal,List,localeSettings,platform,signal,Text,untracked,View,type Signal,type ViewStyle} from 'nsh';
 import {Button} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
 import {
@@ -81,7 +81,7 @@ function RepoMemoryDialogContent(p:{
   onOpenSource?:(target:RepoMemorySourceTarget)=>void;
   onMutated?:(root:string)=>void;
   onClose:()=>void;
-  onSavingChange:(owner:symbol,saving:boolean)=>void;
+  saving:Signal<boolean>;
 }){
   const isOpen=()=>Boolean(p.liveRequest());
   const displayRoot=()=>p.retainedRequest().root;
@@ -103,30 +103,20 @@ function RepoMemoryDialogContent(p:{
     onMutated:p.onMutated
   });
 
-  const initialPromote=initialReq.promotePost;
   store.tab.set(initialReq.initialTab??'active');
 
-  const editor=signal<MemoryEditorState|null>(initialPromote?{mode:'promote',payload:initialPromote}:null);
-  const formKind=signal<RepoMemoryKind>(initialPromote?boardPostKindToMemoryKind(initialPromote.post.kind):'convention');
-  const formTitle=signal(initialPromote?deriveMemoryTitleFromBoardPost(initialPromote.post):'');
-  const formBody=signal(initialPromote?initialPromote.post.body:'');
+  const editor=signal<MemoryEditorState|null>(null);
+  const formKind=signal<RepoMemoryKind>('convention');
+  const formTitle=signal('');
+  const formBody=signal('');
   const formTags=signal('');
-  const formPinned=signal(initialPromote?Boolean(initialPromote.post.pinned):false);
+  const formPinned=signal(false);
   const formError=signal('');
-  const savingEditor=signal(false);
-  const savingOwnerToken=Symbol('repo-memory-saving');
-
-  function setSaving(next:boolean){
-    savingEditor.set(next);
-    p.onSavingChange(savingOwnerToken,next);
-  }
+  const savingEditor=p.saving;
 
   let lastReq:RepoMemoryDialogRequest|null=initialReq;
   let disposed=false;
-  cleanup(()=>{
-    disposed=true;
-    p.onSavingChange(savingOwnerToken,false);
-  });
+  cleanup(()=>{disposed=true;});
 
   function applyPromoteEditor(payload:RepoMemoryPromotePayload){
     batch(()=>{
@@ -139,6 +129,7 @@ function RepoMemoryDialogContent(p:{
       formError.set('');
     });
   }
+  if(initialReq.promotePost)applyPromoteEditor(initialReq.promotePost);
 
   function openCreateEditor(){
     hapticSelection();
@@ -235,7 +226,7 @@ function RepoMemoryDialogContent(p:{
     const pinned=formPinned();
 
     formError.set('');
-    setSaving(true);
+    savingEditor.set(true);
     try{
       if(current.mode==='create'){
         const created=await store.createMemory({kind,title,body,tags,pinned,status:'active'});
@@ -302,7 +293,7 @@ function RepoMemoryDialogContent(p:{
         }
       }
     }finally{
-      if(!disposed)setSaving(false);
+      if(!disposed)savingEditor.set(false);
     }
   }
 
@@ -972,15 +963,12 @@ export function RepoMemoryDialog(p:{
 }){
   const retained=createRetainedValue(p.request);
   const isOpen=()=>Boolean(p.request());
-  const savingOwner=signal<symbol|null>(null);
-  const savingEditor=()=>savingOwner()!==null;
-  function handleSavingChange(owner:symbol,saving:boolean){
-    if(saving){
-      savingOwner.set(owner);
-    }else if(untracked(savingOwner)===owner){
-      savingOwner.set(null);
-    }
-  }
+  const mounted=computed(()=>Boolean(retained.value()));
+  const savingEditor=linkedSignal(()=>{
+    void mounted();
+    void p.compact();
+    return false;
+  });
   const cardWidth=()=>Math.min(860,Math.max(320,p.viewportWidth()-40));
   const content=()=><If when={retained.value()}>
     {activeReq=><RepoMemoryDialogContent
@@ -991,7 +979,7 @@ export function RepoMemoryDialog(p:{
       onOpenSource={p.onOpenSource}
       onMutated={p.onMutated}
       onClose={p.onClose}
-      onSavingChange={handleSavingChange}/>}
+      saving={savingEditor}/>}
   </If>;
 
   return <If when={p.compact()} else={

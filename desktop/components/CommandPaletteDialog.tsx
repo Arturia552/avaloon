@@ -1,4 +1,4 @@
-import {Animated,cleanup,computed,createAnimatedValue,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
+import {Animated,cleanup,computed,createAnimatedValue,effect,keymap,platform,reduceMotion,signal,Text,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
 import {matchRanges} from './matchRanges';
 import {Dialog,type CommandItem} from 'nsh/base';
 import {
@@ -141,26 +141,17 @@ export async function searchMachine({src,snaps,offline,params,work,getFederation
   if(!abort.aborted)work.hits.set(rows);
 }
 
-export function CommandPaletteDialog(p:{
+function CommandPaletteContent(p:{
   open:()=>boolean;
   onClose:()=>void;
   repo:()=>RepoStore;
   peerStore?:PeerStore;
   actions:()=>PaletteAction[];
   width:()=>number;
+  topOffset:()=>number;
 }){
-  const retained=createRetainedOpen(p.open);
-  let prevOpen=untracked(p.open);
-  const resetSeq=computed<number>((prev:number|undefined)=>{
-    const current=prev??0;
-    const isOpen=p.open();
-    const isRetained=retained.visible();
-    const reset=!isRetained || (isOpen && !prevOpen);
-    prevOpen=isOpen;
-    return reset?current+1:current;
-  });
-  const query=linkedSignal(()=>{void resetSeq();return '';});
-  const category=linkedSignal<PaletteCategory>(()=>{void resetSeq();return 'all';});
+  const query=signal('');
+  const category=signal<PaletteCategory>('all');
   const opacity=createAnimatedValue(1);
   const lift=createAnimatedValue(0);
   const scale=createAnimatedValue(1);
@@ -168,7 +159,7 @@ export function CommandPaletteDialog(p:{
 
   let animDirty=false;
   let dialogDisposed=false;
-  cleanup(()=>{dialogDisposed=true;});
+  cleanup(()=>{dialogDisposed=true;cmdRef=undefined;});
 
   effect(()=>{
     if(!p.open())return;
@@ -200,18 +191,17 @@ export function CommandPaletteDialog(p:{
     return ()=>{active=false;anim?.stop();};
   });
 
-  const tokens=computed(()=>retained.visible()?query().trim().toLowerCase().split(/\s+/).filter(Boolean):[]);
+  const tokens=computed(()=>query().trim().toLowerCase().split(/\s+/).filter(Boolean));
 
   const ps=p.peerStore;
   const federated=()=>!!ps?.federated();
   type SearchSource={pcId:string;pcName:string;store:RepoStore};
-  const sources=computed<SearchSource[]>(()=>{
-    if(!retained.visible())return [];
-    return federated() && ps
+  const sources=computed<SearchSource[]>(()=>
+    federated() && ps
       ? [{pcId:'local',pcName:'本机',store:ps.localRepo},
           ...ps.peers().map(peer=>({pcId:peer.pcId,pcName:peer.name,store:ps.getStore(peer.pcId)}))]
-      : [{pcId:'local',pcName:'',store:p.repo()}];
-  });
+      : [{pcId:'local',pcName:'',store:p.repo()}]
+  );
 
   type MachineSearchSpec={
     src:SearchSource;
@@ -223,7 +213,7 @@ export function CommandPaletteDialog(p:{
   let nextSpecToken=0;
   type SearchState={limit:number;machines:MachineSearchSpec[]}|null;
   const search=computed<SearchState>((previous:SearchState|undefined)=>{
-    if(!p.open() || !retained.visible())return null;
+    if(!p.open())return null;
     const cat=category();
     if(cat!=='all' && cat!=='sessions')return null;
     ps?.snapshotVersion();
@@ -249,9 +239,8 @@ export function CommandPaletteDialog(p:{
   let searchDisposed=false;
   let searchSyncSeq=0;
   effect(()=>{
-    const isOpen=p.open() && retained.visible();
-    const machines=isOpen?(search()?.machines??[]):[];
-    if(!machines.length && !active.size && !untracked(machineHits).size)return;
+    const machines=p.open()?(search()?.machines??[]):[];
+    if(!machines.length && !active.size)return;
     const seq=++searchSyncSeq;
     queueMicrotask(()=>{
       if(searchDisposed || seq!==searchSyncSeq)return;
@@ -275,8 +264,6 @@ export function CommandPaletteDialog(p:{
           for(const machine of added)next.set(machine.token,undefined);
           return next;
         });
-      }else if(!machines.length && !active.size && untracked(machineHits).size){
-        machineHits.set(new Map());
       }
       for(const machine of added){
         const controller=new AbortController();
@@ -304,7 +291,6 @@ export function CommandPaletteDialog(p:{
   type BuiltPalette={items:CommandItem[];meta:Map<string,PaletteEntryMeta>;searching:boolean};
   const emptyBuilt:BuiltPalette={items:[],meta:new Map(),searching:false};
   const built=computed<BuiltPalette>((previous:BuiltPalette|undefined)=>{
-    if(!retained.visible())return emptyBuilt;
     if(!p.open())return previous??emptyBuilt;
     const cat=category();
     const toks=tokens();
@@ -400,42 +386,21 @@ export function CommandPaletteDialog(p:{
   });
 
   const paletteWidth=()=>Math.min(600,Math.max(340,p.width()-space.gutter));
-  const topOffset=()=>Math.min(96,Math.max(44,Math.round(windowSize().height*0.11)));
-  const listHeight=()=>Math.min(420,Math.max(160,windowSize().height-topOffset()-160));
+  const listHeight=()=>Math.min(420,Math.max(160,windowSize().height-p.topOffset()-160));
 
   function handleSelect(id:string){
     if(!p.open())return;
     built().meta.get(id)?.run();
   }
 
-  function handleDialogClose(){
-    if(!untracked(p.open))cmdRef=undefined;
-    retained.onClose();
-  }
-
-  return <Dialog open={p.open()} animation={reduceMotion()?'none':'fade'} closeOnEscape closeOnBackdropPress
-    accessibilityLabel="搜索与命令"
-    onOpenChange={e=>{if(!e.open)p.onClose();}}
-    onClose={handleDialogClose}
-    backdropClass={dialogBackdropClass}
+  return <View testID="command-palette-dialog" class="overflow-hidden"
     style={{
-      width:'100%',height:'100%',
-      alignItems:'center',justifyContent:'flex-start',
-      pointerEvents:'box-none',
-      paddingTop:topOffset(),
-      paddingBottom:space.xxl,
-      paddingLeft:space.lg,
-      paddingRight:space.lg
+      ...dialogSurface(),
+      width:paletteWidth(),
+      maxHeight:Math.max(280,windowSize().height-p.topOffset()-40),
+      flexDirection:'column',
+      ...(reduceMotion()?{}:{opacity,transform:[{translateY:lift},{scale}]})
     }}>
-    <If when={retained.visible()}>
-      <View testID="command-palette-dialog" class="overflow-hidden"
-        style={{
-          ...dialogSurface(),
-          width:paletteWidth(),
-          maxHeight:Math.max(280,windowSize().height-topOffset()-40),
-          flexDirection:'column',
-          ...(reduceMotion()?{}:{opacity,transform:[{translateY:lift},{scale}]})
-        }}>
         <Command
           ref={ref=>{cmdRef=ref;}}
           accessibilityLabel="搜索会话、仓库或命令"
@@ -536,7 +501,51 @@ export function CommandPaletteDialog(p:{
               </Text>
             </If>
           </View>}/>
-      </View>
-    </If>
+  </View>;
+}
+
+export function CommandPaletteDialog(p:{
+  open:()=>boolean;
+  onClose:()=>void;
+  repo:()=>RepoStore;
+  peerStore?:PeerStore;
+  actions:()=>PaletteAction[];
+  width:()=>number;
+}){
+  const retained=createRetainedOpen(p.open);
+  let wasOpen=false;
+  const openGen=computed<number>((prev:number|undefined)=>{
+    const cur=prev??0;
+    const isOpen=p.open();
+    const reopened=isOpen && !wasOpen;
+    wasOpen=isOpen;
+    return reopened?cur+1:cur;
+  });
+  const topOffset=()=>Math.min(96,Math.max(44,Math.round(windowSize().height*0.11)));
+
+  return <Dialog open={p.open()} animation={reduceMotion()?'none':'fade'} closeOnEscape closeOnBackdropPress
+    accessibilityLabel="搜索与命令"
+    onOpenChange={e=>{if(!e.open)p.onClose();}}
+    onClose={retained.onClose}
+    backdropClass={dialogBackdropClass}
+    style={{
+      width:'100%',height:'100%',
+      alignItems:'center',justifyContent:'flex-start',
+      pointerEvents:'box-none',
+      paddingTop:topOffset(),
+      paddingBottom:space.xxl,
+      paddingLeft:space.lg,
+      paddingRight:space.lg
+    }}>
+    <Each of={retained.visible()?[openGen()]:[]} key={g=>g}>
+      {()=><CommandPaletteContent
+        open={p.open}
+        onClose={p.onClose}
+        repo={p.repo}
+        peerStore={p.peerStore}
+        actions={p.actions}
+        width={p.width}
+        topOffset={topOffset}/>}
+    </Each>
   </Dialog>;
 }

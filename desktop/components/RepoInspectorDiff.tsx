@@ -40,7 +40,6 @@ function DiffFileList(p:{
   selectedFile:()=>string;
   openingFile:()=>string;
   touch:boolean;
-  virtualized?:boolean;
   fill?:boolean;
   maxHeight?:()=>number;
   onSelectAll:()=>void;
@@ -101,64 +100,55 @@ function DiffFileList(p:{
     </Button>;
   }
 
-  if(p.virtualized){
-    const rows=computed(():DiffFileListRow[]=>[
-      {kind:'all',key:'__all__'},
-      ...entries().map(entry=>({kind:'file' as const,key:'file:'+entry.file.path,entry}))
-    ]);
-    const rowEstimate=computed(()=>Math.round(Math.max(itemMinHeight()??44,54*textScale()))+space.xs);
-    const renderRow=(row:()=>DiffFileListRow)=>{
-      const fileEntry=()=>row().kind==='file'?(row() as Extract<DiffFileListRow,{kind:'file'}>).entry:undefined;
-      return <View class="pb-1">
-        <If when={fileEntry()} else={renderAllButton()}>
-          {entry=>renderFileButton(entry)}
-        </If>
-      </View>;
-    };
-    if(p.fill){
-      return <List
-        each={rows()}
-        keyExtractor={row=>row.key}
-        estimatedItemSize={rowEstimate()}
-        scrollbar={platform.desktop}
-        class="flex-1"
-        style={{minHeight:0}}
-        contentStyle={{paddingTop:space.sm,paddingHorizontal:space.sm,paddingBottom:space.xs}}>
-        {row=>renderRow(row)}
-      </List>;
-    }
-    const rowCount=computed(()=>rows().length);
-    const contentHeight=linkedSignal(()=>{
-      void rowCount();
-      return 0;
-    });
-    const listHeight=computed(()=>{
-      const limit=p.maxHeight?p.maxHeight():Math.max(120,Math.round(windowSize().height*0.58));
-      const estimated=rowEstimate()*rowCount()+space.sm+space.xs;
-      const measured=contentHeight();
-      return Math.min(measured>0?measured:estimated,limit);
-    });
+  const rows=computed(():DiffFileListRow[]=>[
+    {kind:'all',key:'__all__'},
+    ...entries().map(entry=>({kind:'file' as const,key:'file:'+entry.file.path,entry}))
+  ]);
+  const rowEstimate=computed(()=>Math.round(Math.max(itemMinHeight()??44,54*textScale()))+space.xs);
+  const renderRow=(row:()=>DiffFileListRow)=>{
+    const fileEntry=()=>row().kind==='file'?(row() as Extract<DiffFileListRow,{kind:'file'}>).entry:undefined;
+    return <View class="pb-1">
+      <If when={fileEntry()} else={renderAllButton()}>
+        {entry=>renderFileButton(entry)}
+      </If>
+    </View>;
+  };
+  if(p.fill){
     return <List
       each={rows()}
       keyExtractor={row=>row.key}
       estimatedItemSize={rowEstimate()}
       scrollbar={platform.desktop}
-      style={{height:listHeight(),flexShrink:1,minHeight:0}}
-      contentStyle={{paddingTop:space.sm,paddingHorizontal:space.sm,paddingBottom:space.xs}}
-      onContentSizeChange={e=>{
-        const h=e.size.height;
-        if(h>0 && Math.abs(h-untracked(contentHeight))>0.5)contentHeight.set(h);
-      }}>
+      class="flex-1"
+      style={{minHeight:0}}
+      contentStyle={{paddingTop:space.sm,paddingHorizontal:space.sm,paddingBottom:space.xs}}>
       {row=>renderRow(row)}
     </List>;
   }
-
-  return <View class="p-2 gap-1">
-    {renderAllButton()}
-    <Each of={entries()} key={entry=>entry.file.path}>
-      {entry=>renderFileButton(entry)}
-    </Each>
-  </View>;
+  const rowCount=computed(()=>rows().length);
+  const contentHeight=linkedSignal(()=>{
+    void rowCount();
+    return 0;
+  });
+  const listHeight=computed(()=>{
+    const limit=p.maxHeight?p.maxHeight():Math.max(120,Math.round(windowSize().height*0.58));
+    const estimated=rowEstimate()*rowCount()+space.sm+space.xs;
+    const measured=contentHeight();
+    return Math.min(measured>0?measured:estimated,limit);
+  });
+  return <List
+    each={rows()}
+    keyExtractor={row=>row.key}
+    estimatedItemSize={rowEstimate()}
+    scrollbar={platform.desktop}
+    style={{height:listHeight(),flexShrink:1,minHeight:0}}
+    contentStyle={{paddingTop:space.sm,paddingHorizontal:space.sm,paddingBottom:space.xs}}
+    onContentSizeChange={e=>{
+      const h=e.size.height;
+      if(h>0 && Math.abs(h-untracked(contentHeight))>0.5)contentHeight.set(h);
+    }}>
+    {row=>renderRow(row)}
+  </List>;
 }
 
 export const DIFF_SELECTION_BAR_INSET=68;
@@ -680,7 +670,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                         </View>
                       </View>
                       <DiffFileList files={fileStats} selectedFile={file} openingFile={openingFile} touch={false}
-                        virtualized maxHeight={()=>Math.min(380,Math.round(windowSize().height*0.56))}
+                        maxHeight={()=>Math.min(380,Math.round(windowSize().height*0.56))}
                         onSelectAll={showAllFiles} onSelectFile={path=>void selectFile(path)}/>
                     </View>
                   </AppPopover>
@@ -852,7 +842,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
               </View>
             </View>
             <DiffFileList files={fileStats} selectedFile={file} openingFile={openingFile} touch={false}
-              virtualized fill
+              fill
               onSelectAll={showAllFiles} onSelectFile={path=>void selectFile(path)}/>
           </View>
         </ResizablePanel>
@@ -989,7 +979,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
           </View>
           <View class="flex-1" style={{...mobileMinimalCardSurface(),minHeight:0}}>
             <View class="flex-1 overflow-hidden" style={{borderRadius:20,minHeight:0}}>
-              <DiffFileList files={pickerFiles} selectedFile={file} openingFile={openingFile} touch virtualized fill
+              <DiffFileList files={pickerFiles} selectedFile={file} openingFile={openingFile} touch fill
                 onSelectAll={showAllFiles} onSelectFile={path=>void selectFile(path)}/>
             </View>
           </View>

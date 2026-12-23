@@ -1142,7 +1142,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   const listUserToggled=linkedSignal(()=>{void r.requirement();return false;});
 
   const tasks=r.sessionTasks;
-  const activeTasks=computed(()=>r.enabledSessionTasks().slice().sort((a,b)=>a.ordinal-b.ordinal));
+  const activeTasks=r.enabledSessionTasks;
   const replacedTasks=computed(()=>tasks().filter(t=>!t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
   const mixedWorkspace=computed(()=>tasks().some(t=>taskWorkspace(getTaskSpec(t).workspace)!=='worktree'));
   const selectedTask=computed(()=>selectedInspectorTask(r));

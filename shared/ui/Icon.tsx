@@ -58,6 +58,8 @@ export interface GlyphProps{
   strokeWidth?:number;
   hovered?:boolean;
   selected?:boolean;
+  /** Disable hover/check animation wiring when the caller knows this glyph is static. */
+  animate?:boolean;
 }
 
 function move(cx:CanvasRenderingContext2D,motion:string,phase:AnimatedNode){
@@ -100,6 +102,7 @@ function isReactiveProp(obj:object,key:string):boolean{
 }
 
 function canAnimateGlyph(p:GlyphProps):boolean{
+  if(p.animate===false)return false;
   if(isReactiveProp(p,'hovered') || !!p.hovered)return true;
   const canBeCheck=isReactiveProp(p,'name') || p.name==='check';
   const canBeSuccess=isReactiveProp(p,'tone') || p.tone==='success';

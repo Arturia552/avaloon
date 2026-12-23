@@ -1,10 +1,10 @@
 import {cardActionRow,CoordinatorAction,TaskActions} from './components/CoordinatorAction';
 import {CoordinatorThinking} from './components/CoordinatorThinking';
 import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
-import {TaskStatusHint,TaskWorkspaceBadge,diffTaskId,formatTaskSleepSummary,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
+import {TaskStatusHint,TaskWorkspaceBadge,createImageListPrefetcher,diffTaskId,formatTaskSleepSummary,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
 import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
-import {Animated,batch,cleanup,computed,createAnimatedValue,effect,Image,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef} from 'nsh';
+import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef} from 'nsh';
 import {activityTitle,hasNonWorktreeWorkspace,isAgentOperation,taskWorkspace,type TaskSpec} from '../shared/tasks';
 import {Button} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
@@ -306,14 +306,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const lastMessage=computed(()=>messages().at(-1));
   const currentDiscussion=computed(()=>lastMessage()?.discussion);
   const discussionPlan=computed(()=>hasDiscussionPlan(req()));
-  const work=computed(()=>{
-    const list=r.enabledSessionTasks();
-    if(list.length<=1)return list;
-    for(let i=1;i<list.length;i++){
-      if(list[i-1].ordinal>list[i].ordinal)return list.slice().sort((a,b)=>a.ordinal-b.ordinal);
-    }
-    return list;
-  });
+  const work=r.enabledSessionTasks;
   const unread=linkedSignal<number>(()=>{
     const key=r.draftKey(),list=messages(),count=list.length;
     if(key!==lastReqKey){
@@ -1386,60 +1379,34 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     };
     jumpToEnd=jump;
     const active=()=>jumpToEnd===jump && r.draftKey()===session;
-    const prefetchedPaths=new Set<string>();
-    const prefetchedUrls=new Set<string>();
-    let threadDisposed=false;
-    cleanup(()=>{
-      threadDisposed=true;
-      prefetchedPaths.clear();
-      prefetchedUrls.clear();
-      if(jumpToEnd===jump)jumpToEnd=undefined;
-    });
-    function prefetchRange({first,last}:{first:number;last:number}){
-      if(threadDisposed || !active() || untracked(r.disconnected))return;
-      const source=untracked(rowSource);
-      if(!source.length)return;
-      const start=Math.max(0,Math.floor(first));
-      const end=Math.min(source.length-1,Math.floor(last));
-      if(start>end)return;
-      const rows=untracked(messageRows);
-      const msgPreviews=untracked(r.messagePreviews);
-      const draftPreviews=untracked(r.imagePreviews);
-      const toLoad:string[]=[];
-      for(let i=start;i<=end;i++){
-        const key=source.at(i);
-        if(!key || !key.startsWith('message:'))continue;
-        const row=rows.get(key);
-        if(!row || row.kind!=='message')continue;
-        const attachments=r.messageAttachments(row.message);
-        if(!attachments.length)continue;
-        let imageCount=0;
-        for(const att of attachments){
-          if(!isMessageImageAttachment(att))continue;
-          if(++imageCount>MEDIA_GRID_MAX_VISIBLE)break;
-          const path=att.path;
-          if(!path)continue;
-          const readyUrl=msgPreviews[path]??draftPreviews[path];
-          if(readyUrl){
-            if(typeof Image.prefetch==='function' && !prefetchedUrls.has(readyUrl)){
-              if(prefetchedUrls.size>=256)prefetchedUrls.clear();
-              prefetchedUrls.add(readyUrl);
-              void Image.prefetch(readyUrl).catch(()=>{});
-            }
-            continue;
+    cleanup(()=>{if(jumpToEnd===jump)jumpToEnd=undefined;});
+    const prefetchRange=createImageListPrefetcher({
+      canRun:()=>active() && !untracked(r.disconnected),
+      collectPaths:(start,last,visit)=>{
+        const source=untracked(rowSource);
+        const end=Math.min(source.length-1,last);
+        if(start>end)return;
+        const rows=untracked(messageRows);
+        const msgPreviews=untracked(r.messagePreviews);
+        const draftPreviews=untracked(r.imagePreviews);
+        for(let i=start;i<=end;i++){
+          const key=source.at(i);
+          if(!key || !key.startsWith('message:'))continue;
+          const row=rows.get(key);
+          if(!row || row.kind!=='message')continue;
+          const attachments=r.messageAttachments(row.message);
+          if(!attachments.length)continue;
+          let imageCount=0;
+          for(const att of attachments){
+            if(!isMessageImageAttachment(att))continue;
+            if(++imageCount>MEDIA_GRID_MAX_VISIBLE)break;
+            const path=att.path;
+            if(path)visit(path,msgPreviews[path]??draftPreviews[path]);
           }
-          if(prefetchedPaths.has(path))continue;
-          if(prefetchedPaths.size>=256)prefetchedPaths.clear();
-          prefetchedPaths.add(path);
-          toLoad.push(path);
         }
-      }
-      if(toLoad.length){
-        batch(()=>{
-          for(const path of toLoad)r.loadMessagePreview(path);
-        });
-      }
-    }
+      },
+      loadPreview:path=>r.loadMessagePreview(path)
+    });
     function revealSearchMatch(view:ListRef|undefined,target:string|undefined){
       if(!target || !view || !active())return;
       const index=untracked(messageKeys).indexOf(target);
