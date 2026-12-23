@@ -1,4 +1,4 @@
-//! Board post creation, queries, pin updates, auto-handoff publishing, and worker context assembly.
+//! Board post creation, queries, auto-handoff publishing, and worker context assembly.
 
 use super::{
     attachments::{self, BoardAttachmentData},
@@ -607,25 +607,6 @@ pub fn worker_board_context(
         upstream_handoffs: handoffs,
         unread_mentions: unread,
     })
-}
-
-/// Updates `board_posts.pinned` for a post within `requirement` and returns the updated row.
-///
-/// # Errors
-/// Returns an error if `post_id` is invalid, the post does not exist in `requirement`, or SQLite fails.
-pub fn set_post_pinned(
-    db: &Connection,
-    requirement: &str,
-    post_id: i64,
-    pinned: bool,
-) -> Result<BoardPost> {
-    ensure!(post_id > 0, "无效的公告板帖子编号");
-    let changed = db.execute(
-        "UPDATE board_posts SET pinned = ?1 WHERE id = ?2 AND requirement = ?3",
-        params![i64::from(pinned), post_id, requirement],
-    )?;
-    ensure!(changed == 1, "公告板帖子不存在或不属于当前会话");
-    get_post(db, requirement, post_id)?.context("公告板帖子不存在或不属于当前会话")
 }
 
 /// Lists non-superseded posts strictly newer than `after_post_id` that should be pushed live to

@@ -1281,23 +1281,9 @@ fn board_attachments_persist_query_reuse_import_and_enforce_limits() -> Result<(
             Some("s2")
         )?);
 
-        // Reuse within same session succeeds; cross-session reuse fails.
-        let reused = attachments::load_reused_file(db, "/repo", "s1", &post.attachments[0].path)?;
-        assert_eq!(reused.name, "shot.png");
-        assert_eq!(reused.bytes, png_data.bytes);
-        assert!(attachments::load_reused_file(db, "/repo", "s2", png_fid).is_err());
-
-        // Per-post file listing and from_upload adapter preserve metadata and validate content.
+        // Per-post file listing preserves all persisted attachment metadata.
         let per_post: Vec<BoardPostFile> = attachments::load_post_files(db, post.id)?;
         assert_eq!(per_post.len(), 2);
-        let converted = attachments::from_upload(crate::uploads::Upload {
-            handle: None,
-            name: "upload.txt".into(),
-            content: "uploaded text".into(),
-            mime: "text/plain".into(),
-            bytes: 13,
-        })?;
-        assert_eq!(converted.bytes, 13);
         assert_eq!(MAX_BOARD_ATTACHMENTS_TOTAL_BYTES, 32 * 1024 * 1024);
 
         // Session export + handoff import to s2 allocates fresh board-file IDs.
@@ -1339,6 +1325,27 @@ fn board_attachments_persist_query_reuse_import_and_enforce_limits() -> Result<(
         });
         let parsed: BoardPost = serde_json::from_value(legacy_json)?;
         assert!(parsed.attachments.is_empty());
+
+        // Historical BoardAuthorKind::User records remain deserializable.
+        let legacy_user_json = json!({
+            "id": 100,
+            "requirement": "s1",
+            "rev": 1,
+            "authorKind": "user",
+            "authorTaskId": null,
+            "authorKey": "user",
+            "authorAttempt": null,
+            "kind": "notice",
+            "body": "historical user post",
+            "mentions": [],
+            "replyTo": null,
+            "supersedes": null,
+            "pinned": false,
+            "createdAt": 2
+        });
+        let parsed_user: BoardPost = serde_json::from_value(legacy_user_json)?;
+        assert_eq!(parsed_user.author_kind, BoardAuthorKind::User);
+        assert!(parsed_user.attachments.is_empty());
         Ok(())
     })
 }
@@ -1374,16 +1381,6 @@ fn sandbox_attachment_validation_blocks_traversal_outside_roots_and_git_dir() ->
     assert_eq!(prepared.len(), 2);
     assert_eq!(prepared[0].mime, "image/png");
     assert_eq!(prepared[1].content, "line1\nline2");
-
-    // Local desktop attachment loaders accept absolute files and reject relative paths.
-    let local_single = attachments::prepare_local_file(&ok_png)?;
-    assert_eq!(local_single.mime, "image/png");
-    let local_batch = attachments::prepare_local_attachments(&[
-        ok_png.to_string_lossy().into_owned(),
-        ok_txt.to_string_lossy().into_owned(),
-    ])?;
-    assert_eq!(local_batch.len(), 2);
-    assert!(attachments::prepare_local_file(std::path::Path::new("screenshots/ui.png")).is_err());
 
     // Parent dir traversal, outside absolute path, .git internals, directories, and internal handles fail.
     assert!(attachments::resolve_sandboxed_path(&roots, "../secret.txt").is_err());

@@ -713,19 +713,26 @@ mod board_lifecycle_tests {
         })?;
 
         // 1. @all broadcasts live to running worker ONLY; must NOT wake sleeper or done_peer.
-        let p_all = repo::request(
+        let p_all = board::publish_post(
             &st,
-            "/coordinator",
-            &json!({
-                "root": root,
-                "requirement": "s_live",
-                "action": "board-post",
-                "kind": "notice",
-                "body": "全员注意接口规范",
-                "mentions": ["@all"]
-            }),
+            &root,
+            &BoardPostInput {
+                requirement: "s_live".into(),
+                rev: None,
+                author_kind: BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: BoardPostKind::Notice,
+                body: "全员注意接口规范".into(),
+                mentions: vec!["@all".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &st.board_limits(),
         )?;
-        assert_eq!(p_all["post"]["mentions"], json!(["all"]));
+        assert_eq!(p_all.mentions, vec!["all"]);
         until(|| Ok(!received_appends.lock().unwrap().is_empty()))?;
         st.read(|db| {
             assert_eq!(
@@ -742,19 +749,26 @@ mod board_lifecycle_tests {
         })?;
 
         // 2. Direct @runner mention pushes a second live Append.
-        let p_direct = repo::request(
+        let p_direct = board::publish_post(
             &st,
-            "/coordinator",
-            &json!({
-                "root": root,
-                "requirement": "s_live",
-                "action": "board-post",
-                "kind": "question",
-                "body": "请补充边界校验",
-                "mentions": ["@runner"]
-            }),
+            &root,
+            &BoardPostInput {
+                requirement: "s_live".into(),
+                rev: None,
+                author_kind: BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: BoardPostKind::Question,
+                body: "请补充边界校验".into(),
+                mentions: vec!["@runner".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &st.board_limits(),
         )?;
-        let direct_id = p_direct["post"]["id"].as_i64().unwrap();
+        let direct_id = p_direct.id;
         assert!(st.drain_timeout("s_live", Duration::from_secs(30)));
 
         let appends = received_appends.lock().unwrap();
@@ -906,17 +920,24 @@ mod board_lifecycle_tests {
 
         // 2. Concurrent/duplicate mentions for @peer coalesce into a single wake_count increment.
         for body in ["第一次唤醒 peer", "第二次并发唤醒 peer"] {
-            repo::request(
+            board::publish_post(
                 &st,
-                "/coordinator",
-                &json!({
-                    "root": root,
-                    "requirement": "s_route",
-                    "action": "board-post",
-                    "kind": "notice",
-                    "body": body,
-                    "mentions": ["@peer"]
-                }),
+                &root,
+                &BoardPostInput {
+                    requirement: "s_route".into(),
+                    rev: None,
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Notice,
+                    body: body.into(),
+                    mentions: vec!["@peer".into()],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &st.board_limits(),
             )?;
         }
         st.read(|db| {
@@ -976,7 +997,7 @@ mod board_lifecycle_tests {
     }
 
     #[test]
-    fn human_board_routes_contract_board_post_wake_task_and_board_pin() -> Result<()> {
+    fn human_board_routes_reject_board_post_and_pin_while_preserving_wake_task() -> Result<()> {
         let saw_note = Arc::new(AtomicBool::new(false));
         let mock = {
             let saw_note = Arc::clone(&saw_note);
@@ -999,7 +1020,7 @@ mod board_lifecycle_tests {
 
         let (_tmp, root, st) = setup_session_repo(mock)?;
         seed_running_session(&st, &root, "s_ui", &[("worker-1", "readonly", &[], "sleeping")])?;
-        st.write_silent(|db| {
+        let seeded_post = st.write_silent(|db| {
             board::record_sleep_intent(
                 db,
                 &board::BoardSleepInput {
@@ -1010,13 +1031,31 @@ mod board_lifecycle_tests {
                     wait_for: vec!["user".into()],
                 },
             )?;
+            let post = board::create_post(
+                db,
+                &BoardPostInput {
+                    requirement: "s_ui".into(),
+                    rev: None,
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Decision,
+                    body: "统一采用 v6 协议".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &st.board_limits(),
+            )?;
             // Simulate a Watchdog L3 paused session.
             db.execute("UPDATE sessions SET state='paused', error='已暂停' WHERE id='s_ui'", [])?;
-            Ok(())
+            Ok(post)
         })?;
 
-        // 1. action='board-post'
-        let posted = repo::request(
+        // 1. action='board-post' is rejected on the human coordinator route.
+        let post_err = repo::request(
             &st,
             "/coordinator",
             &json!({
@@ -1024,43 +1063,34 @@ mod board_lifecycle_tests {
                 "requirement": "s_ui",
                 "action": "board-post",
                 "kind": "decision",
-                "body": "统一采用 v6 协议",
+                "body": "用户直接发帖应被拒绝",
                 "mentions": [],
                 "pinned": false
             }),
-        )?;
-        let post_id = posted["post"]["id"].as_i64().context("post.id")?;
-        assert_eq!(posted["post"]["authorKind"], "user");
-        assert_eq!(posted["post"]["kind"], "decision");
-        assert_eq!(posted["post"]["pinned"], false);
+        )
+        .unwrap_err();
+        assert_eq!(post_err.to_string(), "未知仓库操作 board-post");
 
-        // 2. action='board-pin'
-        let pinned = repo::request(
+        // 2. action='board-pin' is rejected on the human coordinator route.
+        let pin_err = repo::request(
             &st,
             "/coordinator",
             &json!({
                 "root": root,
                 "requirement": "s_ui",
                 "action": "board-pin",
-                "postId": post_id,
+                "postId": seeded_post.id,
                 "pinned": true
             }),
-        )?;
-        assert_eq!(pinned["post"]["id"], post_id);
-        assert_eq!(pinned["post"]["pinned"], true);
-
-        let unpinned = repo::request(
-            &st,
-            "/coordinator",
-            &json!({
-                "root": root,
-                "requirement": "s_ui",
-                "action": "board-pin",
-                "postId": post_id,
-                "pinned": false
-            }),
-        )?;
-        assert_eq!(unpinned["post"]["pinned"], false);
+        )
+        .unwrap_err();
+        assert_eq!(pin_err.to_string(), "未知仓库操作 board-pin");
+        st.read(|db| {
+            let posts = board::list_all_posts(db, "s_ui")?;
+            assert_eq!(posts.len(), 1);
+            assert!(!posts[0].pinned);
+            Ok(())
+        })?;
 
         // 3. action='wake-task' with optional note wakes sleeping task from paused session.
         let woken = repo::request(

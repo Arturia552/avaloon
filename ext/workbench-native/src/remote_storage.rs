@@ -349,43 +349,6 @@ fn authorize_discuss_attachments(
     Ok(())
 }
 
-fn authorize_board_post_attachments(
-    db: &Connection,
-    root: &str,
-    requirement: Option<&str>,
-    body: &Value,
-) -> Result<()> {
-    let Some(items) = body.get("attachments").filter(|v| !v.is_null()) else {
-        return Ok(());
-    };
-    let items = items.as_array().context("附件句柄列表无效")?;
-    for item in items {
-        let raw = item.as_str().context("上传句柄无效")?;
-        if let Some(fid) = raw.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX) {
-            ensure!(!fid.is_empty(), "复用公告板附件标识无效");
-            let target_session = requirement.context("复用公告板附件仅限当前会话")?;
-            let (file_session, file_root): (String, String) = db
-                .query_row(
-                    "SELECT s.id, s.root FROM board_post_files f
-                     JOIN board_posts p ON p.id = f.post_id
-                     JOIN sessions s ON s.id = p.requirement
-                     JOIN listed_projects USING(root)
-                     WHERE f.id = ?",
-                    [fid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .context("无权复用公告板附件")?;
-            ensure!(
-                file_root == root && file_session == target_session,
-                "无权复用公告板附件"
-            );
-        } else if let Some(fid) = raw.strip_prefix(crate::uploads::REPO_FILE_PREFIX) {
-            authorize_reused_repo_file(db, root, requirement, fid)?;
-        }
-    }
-    Ok(())
-}
-
 /// Filters change notifications for an authenticated connection, including after revocation.
 pub fn visible_topic(st: &State, device: &Device<'_>, topic: &str) -> Result<bool> {
     st.read_snapshot(|db| {
@@ -531,8 +494,6 @@ pub fn request_response_with_conn(
                                 | "rebase"
                                 | "resolve"
                                 | "diff"
-                                | "board-post"
-                                | "board-pin"
                                 | "wake-task"
                         ),
                         "此操作仅限桌面"
@@ -550,8 +511,6 @@ pub fn request_response_with_conn(
                     }
                     if action == "discuss" {
                         authorize_discuss_attachments(db, root_str, rid, &body)?;
-                    } else if action == "board-post" {
-                        authorize_board_post_attachments(db, root_str, rid, &body)?;
                     }
                 }
             }
@@ -1289,10 +1248,10 @@ mod tests {
     }
 
     #[test]
-    fn remote_board_post_attachments_rollback_pin_and_memory_routes_enforce_auth() -> Result<()> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use image::{ImageFormat, Rgb, RgbImage};
-        use std::io::Cursor;
+    fn remote_board_write_actions_rejected_and_memory_routes_enforce_auth() -> Result<()> {
+        use crate::repo::board::{
+            self, BoardAuthorKind, BoardCircuitLimits, BoardPostInput, BoardPostKind,
+        };
 
         let dir = tempfile::tempdir()?;
         let st = State::open(dir.path())?;
@@ -1305,27 +1264,37 @@ mod tests {
             repos.insert(root_b.into(), json!({"root": root_b, "branch": "main"}));
         }
 
-        let mut png_bytes = Cursor::new(Vec::new());
-        RgbImage::from_pixel(6, 4, Rgb([40, 150, 240]))
-            .write_to(&mut png_bytes, ImageFormat::Png)?;
-        let png_bytes = png_bytes.into_inner();
-
-        st.write_silent(|db| {
+        let post_id = st.write_silent(|db| {
             db.execute_batch(
                 "INSERT INTO projects(root) VALUES('/repo/listed-a'),('/repo/listed-b'),('/repo/unlisted');
                  INSERT INTO listed_projects(root) VALUES('/repo/listed-a'),('/repo/listed-b');
                  INSERT INTO sessions(id,root,goal,state,rev,branch,base) VALUES
                    ('sa1','/repo/listed-a','A1','running',1,'main','base'),
-                   ('sa2','/repo/listed-a','A2','running',1,'main','base'),
                    ('sb1','/repo/listed-b','B1','running',1,'main','base'),
                    ('su1','/repo/unlisted','U1','running',1,'main','base');
-                 INSERT INTO messages(id,requirement,role,content) VALUES(10,'sa1','user','m');
-                 INSERT INTO message_files(id,message,name,mime,content) VALUES('mf-1',10,'msg.txt','text/plain','from-msg');
                  INSERT INTO remote_devices(id,name,public_key,kind,created_at,last_seen_at) VALUES
                    ('phone','Phone','pk-phone','mobile',1,1),
                    ('owner','Owner PC','pk-owner','owner_pc',1,1);",
             )?;
-            Ok(())
+            let post = board::create_post(
+                db,
+                &BoardPostInput {
+                    requirement: "sa1".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Contract,
+                    body: "协作契约正文".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &BoardCircuitLimits::default(),
+            )?;
+            Ok(post.id)
         })?;
 
         let mobile = Device {
@@ -1341,155 +1310,47 @@ mod tests {
             public_key: "pk-stranger",
         };
 
-        // 1. Mobile uploads image + text, posts to board, and consumes staged files.
-        let up_png = request(
-            &st,
-            &mobile,
-            "/attachments/upload",
-            json!({"name": "mob.png", "mime": "image/png", "data": STANDARD.encode(&png_bytes)}),
-        )?;
-        let h_png = field(&up_png, "handle")?.to_owned();
-        let staged_png = st.dir.join("uploaded-files").join(&h_png);
-        assert!(staged_png.is_file());
-
-        let up_txt = request(
-            &st,
-            &mobile,
-            "/attachments/upload",
-            json!({"name": "mob.txt", "mime": "text/plain", "data": STANDARD.encode("hello mobile")}),
-        )?;
-        let h_txt = field(&up_txt, "handle")?.to_owned();
-
-        let posted = request(
-            &st,
-            &mobile,
-            "/coordinator",
-            json!({
-                "root": root_a,
-                "requirement": "sa1",
-                "action": "board-post",
-                "kind": "contract",
-                "body": "移动端上传附件发帖",
-                "attachments": [&h_png, &h_txt],
-                "pinned": false
-            }),
-        )?;
-        assert!(!staged_png.exists());
-        let post_id = posted["post"]["id"].as_i64().context("post.id")?;
-        let post_atts = posted["post"]["attachments"].as_array().context("atts")?;
-        assert_eq!(post_atts.len(), 2);
-        let bf_png = field(&post_atts[0], "path")?.to_owned();
-        assert!(bf_png.starts_with(crate::repo::board::BOARD_FILE_PREFIX));
-        assert_eq!(post_atts[0]["mime"], "image/png");
-        assert_eq!(post_atts[1]["name"], "mob.txt");
-        assert_eq!(post_atts[1]["bytes"], 12);
-
-        // 2. Owner PC mixes a fresh upload with reused board-file + repo-file in sa1.
-        let up_owner = request(
-            &st,
-            &owner,
-            "/attachments/upload",
-            json!({"name": "owner.txt", "mime": "text/plain", "data": STANDARD.encode("owner")}),
-        )?;
-        let h_owner = field(&up_owner, "handle")?.to_owned();
-        let mixed = request(
-            &st,
-            &owner,
-            "/coordinator",
-            json!({
-                "root": root_a,
-                "requirement": "sa1",
-                "action": "board-post",
-                "kind": "notice",
-                "body": "混发复用",
-                "attachments": [&bf_png, &h_owner, "repo-file:mf-1"]
-            }),
-        )?;
-        let mixed_atts = mixed["post"]["attachments"].as_array().unwrap();
-        assert_eq!(mixed_atts.len(), 3);
-        assert_ne!(field(&mixed_atts[0], "path")?, bf_png.as_str());
-        assert_eq!(mixed_atts[1]["name"], "owner.txt");
-        assert_eq!(mixed_atts[2]["name"], "msg.txt");
-
-        // 3. Partial failure rolls back staged upload without unlinking file on disk.
-        let up_rb = request(
-            &st,
-            &mobile,
-            "/attachments/upload",
-            json!({"name": "keep.txt", "mime": "text/plain", "data": STANDARD.encode("keep")}),
-        )?;
-        let h_rb = field(&up_rb, "handle")?.to_owned();
-        let staged_rb = st.dir.join("uploaded-files").join(&h_rb);
-        assert!(
-            request(
+        // 1. Remote board-post and board-pin are rejected for all remote devices.
+        for device in [mobile, owner] {
+            let post_err = request(
                 &st,
-                &mobile,
+                &device,
                 "/coordinator",
                 json!({
                     "root": root_a,
                     "requirement": "sa1",
                     "action": "board-post",
                     "kind": "notice",
-                    "body": "should rollback",
-                    "attachments": [&h_rb, "board-file:missing"]
+                    "body": "远端发帖应被拒绝"
                 }),
             )
-            .is_err()
-        );
-        assert!(staged_rb.is_file());
-        request(&st, &mobile, "/attachments/cancel", json!({"handle": h_rb}))?;
-        assert!(!staged_rb.exists());
+            .unwrap_err();
+            assert_eq!(post_err.to_string(), "此操作仅限桌面");
 
-        // Cross-session and cross-repo board-file reuse must fail.
-        assert!(
-            request(
+            let pin_err = request(
                 &st,
-                &mobile,
+                &device,
                 "/coordinator",
                 json!({
                     "root": root_a,
-                    "requirement": "sa2",
-                    "action": "board-post",
-                    "kind": "notice",
-                    "body": "cross session",
-                    "attachments": [&bf_png]
+                    "requirement": "sa1",
+                    "action": "board-pin",
+                    "postId": post_id,
+                    "pinned": true
                 }),
             )
-            .is_err()
-        );
-        assert!(
-            request(
-                &st,
-                &mobile,
-                "/coordinator",
-                json!({
-                    "root": root_b,
-                    "requirement": "sb1",
-                    "action": "board-post",
-                    "kind": "notice",
-                    "body": "cross repo",
-                    "attachments": [&bf_png]
-                }),
-            )
-            .is_err()
-        );
+            .unwrap_err();
+            assert_eq!(pin_err.to_string(), "此操作仅限桌面");
+        }
+        st.read(|db| {
+            let posts = board::list_all_posts(db, "sa1")?;
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].id, post_id);
+            assert!(!posts[0].pinned);
+            Ok(())
+        })?;
 
-        // Remote board-pin works for authorized devices.
-        let pinned = request(
-            &st,
-            &mobile,
-            "/coordinator",
-            json!({
-                "root": root_a,
-                "requirement": "sa1",
-                "action": "board-pin",
-                "postId": post_id,
-                "pinned": true
-            }),
-        )?;
-        assert_eq!(pinned["post"]["pinned"], true);
-
-        // 4. All /memory/* routes enforce device grant, listed_projects, and session ownership.
+        // 2. All /memory/* routes enforce device grant, listed_projects, and session ownership.
         let unauth = request(&st, &stranger, "/memory/list", json!({"root": root_a})).unwrap_err();
         assert_eq!(unauth.to_string(), "设备尚未授权");
 

@@ -22,9 +22,7 @@ const CODE_SESSION_ONLY_ACTIONS: &[&str] = &[
     "stop",
     "resume",
     "set-reviewer-config",
-    "board-post",
     "wake-task",
-    "board-pin",
 ];
 
 fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
@@ -75,119 +73,6 @@ fn latest_verification_is_full(
         )
         .optional()?
         .unwrap_or(false))
-}
-
-enum DesktopBoardAttachment<'a> {
-    BoardFile(&'a str),
-    RepoFile(&'a str),
-    Prepared(board::BoardAttachmentData),
-}
-
-fn prepare_desktop_board_attachments(b: &Value) -> Result<Vec<DesktopBoardAttachment<'_>>> {
-    let Some(items) = b.get("attachments").filter(|v| !v.is_null()) else {
-        return Ok(Vec::new());
-    };
-    let items = items.as_array().context("附件列表无效")?;
-    ensure!(items.len() <= board::MAX_BOARD_ATTACHMENTS, "最多 16 个附件");
-    let mut total: i64 = 0;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let raw = item.as_str().context("附件路径无效")?;
-        if let Some(fid) = raw.strip_prefix(board::BOARD_FILE_PREFIX) {
-            ensure!(!fid.is_empty(), "复用公告板附件标识无效");
-            out.push(DesktopBoardAttachment::BoardFile(fid));
-        } else if let Some(fid) = raw.strip_prefix(crate::uploads::REPO_FILE_PREFIX) {
-            ensure!(!fid.is_empty(), "复用附件标识无效");
-            out.push(DesktopBoardAttachment::RepoFile(fid));
-        } else {
-            let data = board::attachments::prepare_local_file(Path::new(raw))?;
-            total = total.saturating_add(data.bytes);
-            ensure!(
-                total <= board::MAX_BOARD_ATTACHMENTS_TOTAL_BYTES,
-                "附件合计超过 32 MiB"
-            );
-            out.push(DesktopBoardAttachment::Prepared(data));
-        }
-    }
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_board_post_attachments(
-    db: &Connection,
-    st: &State,
-    root: &str,
-    requirement: &str,
-    device: Option<&str>,
-    b: &Value,
-    desktop_items: Vec<DesktopBoardAttachment<'_>>,
-    consumed: &mut Vec<String>,
-) -> Result<Vec<board::BoardAttachmentData>> {
-    let mut total: i64 = 0;
-    let mut push_checked = |out: &mut Vec<board::BoardAttachmentData>,
-                            item: board::BoardAttachmentData|
-     -> Result<()> {
-        total = total.saturating_add(item.bytes);
-        ensure!(
-            total <= board::MAX_BOARD_ATTACHMENTS_TOTAL_BYTES,
-            "附件合计超过 32 MiB"
-        );
-        out.push(item);
-        Ok(())
-    };
-
-    if let Some(device) = device {
-        let Some(items) = b.get("attachments").filter(|v| !v.is_null()) else {
-            return Ok(Vec::new());
-        };
-        let items = items.as_array().context("附件句柄列表无效")?;
-        ensure!(items.len() <= board::MAX_BOARD_ATTACHMENTS, "最多 16 个附件");
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let raw = item.as_str().context("上传句柄无效")?;
-            if let Some(fid) = raw.strip_prefix(board::BOARD_FILE_PREFIX) {
-                let data = board::attachments::load_reused_file(db, root, requirement, fid)?;
-                push_checked(&mut out, data)?;
-            } else if let Some(fid) = raw.strip_prefix(crate::uploads::REPO_FILE_PREFIX) {
-                let reused = crate::uploads::load_reused_file(db, root, requirement, fid)?;
-                let data = board::attachments::from_upload(reused)?;
-                push_checked(&mut out, data)?;
-            } else {
-                let claimed = crate::uploads::claim(
-                    db,
-                    st,
-                    device,
-                    root,
-                    requirement,
-                    &json!({ "attachments": [raw] }),
-                )?;
-                for mut upload in claimed {
-                    if let Some(handle) = upload.handle.take() {
-                        consumed.push(handle);
-                    }
-                    let data = board::attachments::from_upload(upload)?;
-                    push_checked(&mut out, data)?;
-                }
-            }
-        }
-        Ok(out)
-    } else {
-        let mut out = Vec::with_capacity(desktop_items.len());
-        for item in desktop_items {
-            let data = match item {
-                DesktopBoardAttachment::BoardFile(fid) => {
-                    board::attachments::load_reused_file(db, root, requirement, fid)?
-                }
-                DesktopBoardAttachment::RepoFile(fid) => {
-                    let reused = crate::uploads::load_reused_file(db, root, requirement, fid)?;
-                    board::attachments::from_upload(reused)?
-                }
-                DesktopBoardAttachment::Prepared(data) => data,
-            };
-            push_checked(&mut out, data)?;
-        }
-        Ok(out)
-    }
 }
 
 #[cfg(test)]
@@ -917,11 +802,6 @@ pub(crate) fn request_for(
         st.agent
             .validate_roles(Path::new(&root), std::iter::once(reviewer))?;
     }
-    let desktop_board_attachments = if action == "board-post" && device.is_none() {
-        prepare_desktop_board_attachments(b)?
-    } else {
-        Vec::new()
-    };
     st.write(&root, |db| {
         if rid.is_empty() {
             db.execute(
@@ -1370,72 +1250,6 @@ pub(crate) fn request_for(
                 db.execute("UPDATE sessions SET state='running',error=NULL WHERE id=?", [&s])?;
                 schedule_next = true;
             }
-            "board-post" => {
-                ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
-                let kind_raw = field(b, "kind")?;
-                let kind = kind_raw
-                    .parse::<board::BoardPostKind>()
-                    .map_err(|_| anyhow::anyhow!("无效的公告板帖子类型: {kind_raw}"))?;
-                let body = field(b, "body")?.to_owned();
-                let mentions = match b.get("mentions") {
-                    None | Some(Value::Null) => Vec::new(),
-                    Some(Value::Array(items)) => items
-                        .iter()
-                        .map(|v| {
-                            v.as_str()
-                                .map(str::to_owned)
-                                .context("字段 mentions 元素必须为字符串")
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    Some(_) => bail!("字段 mentions 必须为字符串数组"),
-                };
-                let reply_to = match b.get("replyTo") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(v.as_i64().context("字段 replyTo 必须为整数")?),
-                };
-                let supersedes = match b.get("supersedes") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(v.as_i64().context("字段 supersedes 必须为整数")?),
-                };
-                let pinned = match b.get("pinned") {
-                    None | Some(Value::Null) => false,
-                    Some(v) => v.as_bool().context("字段 pinned 必须为布尔值")?,
-                };
-                let board_attachments = resolve_board_post_attachments(
-                    db,
-                    st,
-                    &root,
-                    &s,
-                    device,
-                    b,
-                    desktop_board_attachments,
-                    &mut consumed,
-                )?;
-                let post = board::create_post_with_attachments(
-                    db,
-                    &board::BoardPostInput {
-                        requirement: s.clone(),
-                        rev: None,
-                        author_kind: board::BoardAuthorKind::User,
-                        author_task_id: None,
-                        author_key: String::new(),
-                        author_attempt: None,
-                        kind,
-                        body,
-                        mentions,
-                        reply_to,
-                        supersedes,
-                        pinned,
-                    },
-                    &board_attachments,
-                    &st.board_limits(),
-                )?;
-                response_board_post = Some(post.clone());
-                board_events.push(board::BoardEvent::PostCreated {
-                    root: root.clone(),
-                    post,
-                });
-            }
             "wake-task" => {
                 ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
                 let task_ref = field(b, "task")?.trim();
@@ -1524,19 +1338,6 @@ pub(crate) fn request_for(
                     });
                 }
                 response_woken_task = Some(task_id);
-            }
-            "board-pin" => {
-                ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
-                let post_id = b
-                    .get("postId")
-                    .and_then(Value::as_i64)
-                    .context("缺少有效的 postId")?;
-                let pinned = b
-                    .get("pinned")
-                    .and_then(Value::as_bool)
-                    .context("字段 pinned 必须为布尔值")?;
-                let post = board::set_post_pinned(db, &s, post_id, pinned)?;
-                response_board_post = Some(post);
             }
             "stop" | "pause" => {
                 ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
@@ -1738,22 +1539,11 @@ pub(crate) fn request_for(
 }
 
 #[cfg(test)]
-mod board_post_attachment_tests {
+mod board_readonly_route_tests {
     use super::*;
-    use image::{ImageFormat, Rgb, RgbImage};
-    use std::io::Cursor;
-
-    fn sample_png() -> Vec<u8> {
-        let mut buf = Cursor::new(Vec::new());
-        RgbImage::from_pixel(4, 3, Rgb([20, 120, 220]))
-            .write_to(&mut buf, ImageFormat::Png)
-            .expect("encode test png");
-        buf.into_inner()
-    }
 
     #[test]
-    fn desktop_board_post_saves_local_files_reuses_board_and_repo_files_and_replays_idempotently()
-    -> Result<()> {
+    fn desktop_coordinator_rejects_board_post_and_board_pin() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("repo").to_string_lossy().into_owned();
         let st = State::open(&tmp.path().join("state"))?;
@@ -1762,165 +1552,92 @@ mod board_post_attachment_tests {
             .expect("repos lock")
             .insert(root.clone(), json!({"root": root, "branch": "main"}));
 
-        let local_png = tmp.path().join("shot.png");
-        let png_bytes = sample_png();
-        fs::write(&local_png, &png_bytes)?;
-        let local_txt = tmp.path().join("spec.md");
-        fs::write(&local_txt, "line1\r\nline2")?;
-
-        let msg_file_path = st.write_silent(|db| {
+        let seeded = st.write_silent(|db| {
             db.execute("INSERT INTO projects(root) VALUES(?)", [&root])?;
             db.execute(
-                "INSERT INTO sessions(id,root,goal,state,rev,branch,base) VALUES
-                 ('s1',?,'主会话','running',1,'main','base'),
-                 ('s2',?,'另一会话','running',1,'main','base')",
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only) VALUES
+                 ('s1',?,'主会话','running',1,'main','base',0),
+                 ('s_ro',?,'原生对话','draft',1,'main','base',1)",
                 [&root, &root],
             )?;
-            db.execute(
-                "INSERT INTO messages(requirement,role,content) VALUES('s1','user','带附件消息')",
-                [],
-            )?;
-            let mid = db.last_insert_rowid();
-            let saved = save_message_file(db, mid, "from-msg.txt", "text/plain", "msg payload", 11)?;
-            Ok(field(&saved, "path")?.to_owned())
+            board::create_post(
+                db,
+                &board::BoardPostInput {
+                    requirement: "s1".into(),
+                    rev: Some(1),
+                    author_kind: board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: board::BoardPostKind::Contract,
+                    body: "活跃契约".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &st.board_limits(),
+            )
         })?;
 
-        // 1. Desktop local paths (image + text) snapshot into board_post_files with board-file:<id> contract.
         let req_id = id();
-        let first_body = json!({
-            "root": root,
-            "requirement": "s1",
-            "action": "board-post",
-            "kind": "notice",
-            "body": "附带本地截图和文档",
-            "attachments": [local_png, local_txt],
-            "id": req_id
-        });
-        let first = request(&st, "/coordinator", &first_body)?;
-        let first_atts = first["post"]["attachments"]
-            .as_array()
-            .context("post.attachments")?;
-        assert_eq!(first_atts.len(), 2);
-        let bf_png = field(&first_atts[0], "path")?.to_owned();
-        let bf_txt = field(&first_atts[1], "path")?.to_owned();
-        assert!(bf_png.starts_with(board::BOARD_FILE_PREFIX));
-        assert_eq!(first_atts[0]["name"], "shot.png");
-        assert_eq!(first_atts[0]["mime"], "image/png");
-        assert_eq!(first_atts[0]["bytes"], i64::try_from(png_bytes.len())?);
-        assert!(bf_txt.starts_with(board::BOARD_FILE_PREFIX));
-        assert_eq!(first_atts[1]["name"], "spec.md");
-        assert_eq!(first_atts[1]["mime"], "text/plain");
-        assert_eq!(first_atts[1]["bytes"], 11);
-
-        // Snapshot boardPosts carries exact same attachments array.
-        let snap_posts = first["boardPosts"].as_array().context("boardPosts")?;
-        assert_eq!(snap_posts.len(), 1);
-        assert_eq!(snap_posts[0]["attachments"], first["post"]["attachments"]);
-
-        // Stored bytes decode cleanly even after deleting original local files; idempotent replay still succeeds.
-        fs::remove_file(&local_png)?;
-        fs::remove_file(&local_txt)?;
-        let replayed = request(&st, "/coordinator", &first_body)?;
-        assert_eq!(replayed["boardPosts"].as_array().unwrap().len(), 1);
-
-        st.read(|db| {
-            let png_fid = bf_png.strip_prefix(board::BOARD_FILE_PREFIX).unwrap();
-            let txt_fid = bf_txt.strip_prefix(board::BOARD_FILE_PREFIX).unwrap();
-            assert_eq!(
-                board::attachments::load_file(db, png_fid)?.unwrap().decode_bytes()?,
-                png_bytes
-            );
-            assert_eq!(
-                board::attachments::load_file(db, txt_fid)?.unwrap().content,
-                "line1\nline2"
-            );
-            Ok(())
-        })?;
-
-        // 2. Reuse both board-file:<id> and repo-file:<id> in the same session allocates fresh IDs.
-        let reused = request(
+        let post_err = request(
             &st,
             "/coordinator",
             &json!({
                 "root": root,
                 "requirement": "s1",
                 "action": "board-post",
-                "kind": "handoff",
-                "body": "复用已有公告板与消息附件",
-                "attachments": [&bf_png, &msg_file_path]
+                "kind": "notice",
+                "body": "用户侧发帖应被拒绝",
+                "id": req_id
             }),
-        )?;
-        let reused_atts = reused["post"]["attachments"].as_array().unwrap();
-        assert_eq!(reused_atts.len(), 2);
-        assert_ne!(field(&reused_atts[0], "path")?, bf_png.as_str());
-        assert!(field(&reused_atts[0], "path")?.starts_with(board::BOARD_FILE_PREFIX));
-        assert_eq!(reused_atts[0]["name"], "shot.png");
-        assert!(field(&reused_atts[1], "path")?.starts_with(board::BOARD_FILE_PREFIX));
-        assert_eq!(reused_atts[1]["name"], "from-msg.txt");
-        assert_eq!(reused_atts[1]["bytes"], 11);
+        )
+        .unwrap_err();
+        assert_eq!(post_err.to_string(), "未知仓库操作 board-post");
 
-        // 3. Reject relative path, cross-session reuse, and >16 attachments.
-        assert!(
-            request(
+        let pin_err = request(
+            &st,
+            "/coordinator",
+            &json!({
+                "root": root,
+                "requirement": "s1",
+                "action": "board-pin",
+                "postId": seeded.id,
+                "pinned": true
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(pin_err.to_string(), "未知仓库操作 board-pin");
+
+        for action in ["board-post", "board-pin"] {
+            let ro_err = request(
                 &st,
                 "/coordinator",
                 &json!({
                     "root": root,
-                    "requirement": "s1",
-                    "action": "board-post",
+                    "requirement": "s_ro",
+                    "action": action,
                     "kind": "notice",
-                    "body": "relative",
-                    "attachments": ["relative.txt"]
+                    "body": "native direct",
+                    "postId": seeded.id,
+                    "pinned": true
                 }),
             )
-            .is_err()
-        );
-        assert!(
-            request(
-                &st,
-                "/coordinator",
-                &json!({
-                    "root": root,
-                    "requirement": "s2",
-                    "action": "board-post",
-                    "kind": "notice",
-                    "body": "cross session board-file",
-                    "attachments": [&bf_png]
-                }),
-            )
-            .is_err()
-        );
-        assert!(
-            request(
-                &st,
-                "/coordinator",
-                &json!({
-                    "root": root,
-                    "requirement": "s2",
-                    "action": "board-post",
-                    "kind": "notice",
-                    "body": "cross session repo-file",
-                    "attachments": [&msg_file_path]
-                }),
-            )
-            .is_err()
-        );
-        let too_many: Vec<&str> = vec![bf_png.as_str(); board::MAX_BOARD_ATTACHMENTS + 1];
-        assert!(
-            request(
-                &st,
-                "/coordinator",
-                &json!({
-                    "root": root,
-                    "requirement": "s1",
-                    "action": "board-post",
-                    "kind": "notice",
-                    "body": "too many",
-                    "attachments": too_many
-                }),
-            )
-            .is_err()
-        );
-        Ok(())
+            .unwrap_err();
+            assert_eq!(ro_err.to_string(), format!("未知仓库操作 {action}"));
+        }
+
+        st.read(|db| {
+            let posts = board::list_all_posts(db, "s1")?;
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].id, seeded.id);
+            assert!(!posts[0].pinned);
+            let receipt_exists: bool = db
+                .prepare("SELECT 1 FROM receipts WHERE id=?")?
+                .exists([&req_id])?;
+            assert!(!receipt_exists);
+            Ok(())
+        })
     }
 }

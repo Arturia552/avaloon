@@ -5,7 +5,7 @@ use crate::{
     files,
     state::{id, now},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
@@ -414,59 +414,6 @@ pub fn prepare_sandboxed_attachments(
     Ok(prepared)
 }
 
-/// Reads and validates a desktop user-selected absolute file path for board attachment snapshots.
-///
-/// # Errors
-/// Returns an error if the file is not an absolute regular file within 8 MiB or fails validation.
-pub fn prepare_local_file(path: &Path) -> Result<BoardAttachmentData> {
-    let bytes = files::read_attachment(path)?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("附件文件名不是有效的 UTF-8")?;
-    validate_attachment_bytes(name, "", bytes)
-}
-
-/// Reads and validates desktop user-selected absolute paths against the 16-file / 32 MiB limits.
-///
-/// # Errors
-/// Returns an error if count, per-file size, cumulative size, or content validation fails.
-pub fn prepare_local_attachments(paths: &[String]) -> Result<Vec<BoardAttachmentData>> {
-    ensure!(paths.len() <= MAX_BOARD_ATTACHMENTS, "最多 16 个附件");
-    let mut total: i64 = 0;
-    let mut prepared = Vec::with_capacity(paths.len());
-    for raw in paths {
-        let item = prepare_local_file(Path::new(raw))?;
-        total = total.saturating_add(item.bytes);
-        ensure!(
-            total <= MAX_BOARD_ATTACHMENTS_TOTAL_BYTES,
-            "附件合计超过 32 MiB"
-        );
-        prepared.push(item);
-    }
-    Ok(prepared)
-}
-
-/// Converts a claimed remote upload into validated [`BoardAttachmentData`].
-///
-/// # Errors
-/// Returns an error if the uploaded metadata or decoded content fails board attachment checks.
-pub(crate) fn from_upload(upload: crate::uploads::Upload) -> Result<BoardAttachmentData> {
-    let bytes = if upload.mime.starts_with("image/") {
-        upload.bytes
-    } else {
-        i64::try_from(upload.content.len())?
-    };
-    let item = BoardAttachmentData {
-        name: upload.name,
-        mime: upload.mime,
-        bytes,
-        content: upload.content,
-    };
-    validate_attachment_data(&item)?;
-    Ok(item)
-}
-
 /// Parses a `board_posts.attachments` JSON array into typed [`BoardPostAttachment`] entries.
 ///
 /// # Errors
@@ -604,44 +551,6 @@ pub fn load_file_for_listed_project(
          WHERE f.id = ?1"
     ))?;
     Ok(stmt.query_row([file_id], row_to_post_file).optional()?)
-}
-
-/// Loads an existing `board-file:<id>` snapshot scoped to `(root, requirement)` for reuse on a new post.
-///
-/// # Errors
-/// Returns an error if the file does not exist in `(root, requirement)` or fails integrity checks.
-pub fn load_reused_file(
-    db: &Connection,
-    root: &str,
-    requirement: &str,
-    file_id: &str,
-) -> Result<BoardAttachmentData> {
-    let fid = file_id
-        .strip_prefix(BOARD_FILE_PREFIX)
-        .unwrap_or(file_id)
-        .trim();
-    ensure!(!fid.is_empty(), "复用公告板附件标识无效");
-    let row: Option<BoardPostFile> = db
-        .prepare_cached(&format!(
-            "SELECT {BOARD_POST_FILE_COLUMNS}
-             FROM board_post_files f
-             JOIN board_posts p ON p.id = f.post_id
-             JOIN sessions s ON s.id = p.requirement
-             WHERE f.id = ?1 AND p.requirement = ?2 AND s.root = ?3"
-        ))?
-        .query_row(params![fid, requirement, root], row_to_post_file)
-        .optional()?;
-    let Some(file) = row else {
-        bail!("复用公告板附件不存在或无权访问");
-    };
-    let data = BoardAttachmentData {
-        name: file.name,
-        mime: file.mime,
-        bytes: file.bytes,
-        content: file.content,
-    };
-    validate_attachment_data(&data)?;
-    Ok(data)
 }
 
 /// Lists all attachment snapshot rows belonging to a single board post in insertion order.

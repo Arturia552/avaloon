@@ -19,7 +19,7 @@ pub use attachments::{
 #[allow(unused_imports)]
 pub use posts::{
     active_contracts, create_post, create_post_with_attachments, latest_post_id, list_all_posts,
-    publish_post, publish_post_with_attachments, read_posts, set_post_pinned, worker_board_context,
+    publish_post, publish_post_with_attachments, read_posts, worker_board_context,
 };
 #[allow(unused_imports)]
 pub(crate) use posts::{
