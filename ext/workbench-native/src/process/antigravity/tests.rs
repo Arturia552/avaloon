@@ -1167,11 +1167,16 @@ async fn acp_execute_approves_whitelisted_board_tool_and_cancels_other_permissio
 }
 
 #[test]
-fn prompt_watchdog_for_session_disables_silence_for_simplify_and_candidate_review() {
+fn prompt_watchdog_disables_silence_for_coordinator_simplify_and_candidate_review() {
     use crate::process::{DEFAULT_AGENT_SILENCE_TIMEOUT, DEFAULT_AGENT_TOTAL_TIMEOUT, Subagents};
 
+    let without_silence = [
+        SessionPurpose::Standard(CodexPolicy::Coordinator),
+        SessionPurpose::Simplify,
+        SessionPurpose::CandidateReview,
+    ];
     let defaults = ExecutionTimeouts::agent_defaults();
-    for purpose in [SessionPurpose::Simplify, SessionPurpose::CandidateReview] {
+    for purpose in without_silence {
         let watchdog = PromptWatchdog::for_session_with_timeouts(purpose, defaults);
         assert_eq!(watchdog.timeouts.silence, None);
         assert_eq!(watchdog.timeouts.total, Some(DEFAULT_AGENT_TOTAL_TIMEOUT));
@@ -1180,8 +1185,11 @@ fn prompt_watchdog_for_session_disables_silence_for_simplify_and_candidate_revie
 
     for policy in [
         CodexPolicy::Worker(Subagents::Disabled),
+        CodexPolicy::Worker(Subagents::Enabled),
         CodexPolicy::ReadOnly,
-        CodexPolicy::Coordinator,
+        CodexPolicy::NativeDirect,
+        CodexPolicy::SourceQuestion,
+        CodexPolicy::ComposerPredict,
     ] {
         let watchdog = PromptWatchdog::for_session_with_timeouts(policy.into(), defaults);
         assert_eq!(
@@ -1196,7 +1204,7 @@ fn prompt_watchdog_for_session_disables_silence_for_simplify_and_candidate_revie
         "WORKBENCH_AGENT_TOTAL_TIMEOUT_SECS" => Some("1800".into()),
         _ => None,
     });
-    for purpose in [SessionPurpose::Simplify, SessionPurpose::CandidateReview] {
+    for purpose in without_silence {
         let watchdog = PromptWatchdog::for_session_with_timeouts(purpose, env_timeouts);
         assert_eq!(watchdog.timeouts.silence, None);
         assert_eq!(watchdog.timeouts.total, Some(Duration::from_secs(1800)));
@@ -1217,7 +1225,7 @@ fn prompt_watchdog_for_session_disables_silence_for_simplify_and_candidate_revie
         "WORKBENCH_AGENT_TOTAL_TIMEOUT_SECS" => Some("0".into()),
         _ => None,
     });
-    for purpose in [SessionPurpose::Simplify, SessionPurpose::CandidateReview] {
+    for purpose in without_silence {
         assert_eq!(
             PromptWatchdog::for_session_with_timeouts(purpose, disabled_total).timeouts,
             ExecutionTimeouts::new(None, None)
@@ -1225,14 +1233,12 @@ fn prompt_watchdog_for_session_disables_silence_for_simplify_and_candidate_revie
     }
 
     let base = ExecutionTimeouts::agent();
-    assert_eq!(
-        PromptWatchdog::for_session(SessionPurpose::Simplify).timeouts,
-        ExecutionTimeouts::new(None, base.total)
-    );
-    assert_eq!(
-        PromptWatchdog::for_session(SessionPurpose::CandidateReview).timeouts,
-        ExecutionTimeouts::new(None, base.total)
-    );
+    for purpose in without_silence {
+        assert_eq!(
+            PromptWatchdog::for_session(purpose).timeouts,
+            ExecutionTimeouts::new(None, base.total)
+        );
+    }
     assert_eq!(
         PromptWatchdog::for_session(CodexPolicy::Worker(Subagents::Disabled).into()).timeouts,
         base

@@ -783,7 +783,9 @@ impl PromptWatchdog {
     fn for_session_with_timeouts(purpose: SessionPurpose, mut timeouts: ExecutionTimeouts) -> Self {
         if matches!(
             purpose,
-            SessionPurpose::CandidateReview | SessionPurpose::Simplify
+            SessionPurpose::Standard(CodexPolicy::Coordinator)
+                | SessionPurpose::CandidateReview
+                | SessionPurpose::Simplify
         ) {
             timeouts.silence = None;
         }
