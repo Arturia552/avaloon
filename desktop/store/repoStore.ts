@@ -1453,7 +1453,7 @@ export function createRepoStore(options:{
   const hasSessionTasks=computed(()=>sessionTasks().length>0);
   const hasSessionBoardPosts=computed(()=>sessionBoardPosts().length>0);
   const canInspectTasks=computed(()=>!sessionReadOnly() || hasSessionTasks() || hasSessionBoardPosts());
-  const sessionAttention=computed(()=>getSessionBoardAttention(selectedRequirement(),sessionTasks(),sessionBoardPosts()));
+  const sessionAttention=computed(()=>getSessionBoardAttention(selectedRequirement(),sessionTasks(),sessionBoardPosts(),messages()));
   const modeIdleStates=new Set(['draft','paused','stopped','completed','merged','applied','artifact_ready','failed','inspect']);
   const deliveredExecStates=new Set(['merged','applied','completed']);
   const modeBlockReason=computed(()=>{

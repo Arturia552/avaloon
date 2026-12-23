@@ -681,7 +681,7 @@ export function InspectorAttentionBanner(p:{
         </View>}
       </If>
 
-      <If when={!attention().watchdogPaused && !attention().userMentions.length && attention().sleepingForUser.length>0}>
+      <If when={!attention().watchdogPaused && attention().sleepingForUser.length>0}>
         <View testID="attention-sleeping-user-banner" class={cardClass('warning')} style={cardSurface('warning')}>
           <View class="flex-row items-center gap-2" style={{minWidth:0}}>
             <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>

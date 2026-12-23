@@ -1203,6 +1203,57 @@ test('board selectors filter kinds, resolve superseded pinned contracts, and com
   const answeredMention=getSessionBoardAttention(runningReq,tasks,posts);
   expect(answeredMention.hasAttention).toBe(false);
 
+  // Main-chat user message timestamp clears older @user posts, ignores non-user/other-session/non-positive/older messages, and re-alerts on newer @user posts
+  const unresolvedPosts=posts.slice(0,6);
+  const ignoredMessages:Pick<RepoMessage,'requirement'|'role'|'content'|'createdAt'>[]=[
+    {requirement:'r2',role:'user',content:'其他会话回复',createdAt:2000},
+    {requirement:'r1',role:'lead',content:'引用公告板 #5 协调员消息不应清除',createdAt:2000},
+    {requirement:'r1',role:'user',content:'旧消息',createdAt:1005},
+    {requirement:'r1',role:'user',content:'无效时间戳',createdAt:0},
+    {requirement:'r1',role:'user',content:'空时间戳',createdAt:null}
+  ];
+  expect(getSessionBoardAttention(runningReq,tasks,unresolvedPosts,ignoredMessages).userMentions.map(p=>p.id)).toEqual([5]);
+
+  const chatReplyMessages:Pick<RepoMessage,'requirement'|'role'|'content'|'createdAt'>[]=[
+    {requirement:'r1',role:'user',content:'收到，按新分页方案处理',createdAt:1006}
+  ];
+  expect(getSessionBoardAttention(runningReq,tasks,unresolvedPosts,chatReplyMessages).hasAttention).toBe(false);
+
+  const newerMentionPost=makePost(9,{
+    authorKind:'worker',authorTaskId:'t-ui',authorKey:'ui-board',kind:'question',
+    body:'新发现接口字段歧义，请确认',mentions:['user'],createdAt:1010
+  });
+  const reAlertAfterChat=getSessionBoardAttention(runningReq,tasks,[...unresolvedPosts,newerMentionPost],chatReplyMessages);
+  expect(reAlertAfterChat.hasAttention).toBe(true);
+  expect(reAlertAfterChat.badge).toBe('公告板 @你');
+  expect(reAlertAfterChat.userMentions.map(p=>p.id)).toEqual([9]);
+
+  // Explicit quote in a user message clears matching @user posts even without a newer createdAt (including post.createdAt=0)
+  const zeroTsMention=makePost(10,{
+    authorKind:'worker',authorTaskId:'t-ui',authorKey:'ui-board',kind:'blocker',
+    body:'无时间戳阻塞帖',mentions:['user'],createdAt:0
+  });
+  expect(getSessionBoardAttention(runningReq,tasks,[zeroTsMention],chatReplyMessages).userMentions.map(p=>p.id)).toEqual([10]);
+  const explicitQuoteMessages:Pick<RepoMessage,'requirement'|'role'|'content'|'createdAt'>[]=[
+    {requirement:'r1',role:'user',content:'引用公告板 #5（前端公告板 · 阻塞）：\n> 缺少分页字段\n按分页对象返回',createdAt:null},
+    {requirement:'r1',role:'user',content:'请基于公告板 #10（前端公告板 · 阻塞）的视觉截图返修：',createdAt:1000}
+  ];
+  expect(getSessionBoardAttention(runningReq,tasks,[...unresolvedPosts,zeroTsMention],explicitQuoteMessages).hasAttention).toBe(false);
+  expect(getSessionBoardAttention(runningReq,tasks,[...unresolvedPosts,newerMentionPost,zeroTsMention],explicitQuoteMessages).userMentions.map(p=>p.id)).toEqual([9]);
+
+  // Coordinator replyTo clears the targeted @user post while leaving non-coordinator replies and newer @user posts active
+  const workerReply=makePost(8,{
+    authorKind:'worker',authorTaskId:'t-api',authorKey:'api-server',kind:'answer',
+    body:'子任务附议',replyTo:5,createdAt:1008
+  });
+  expect(getSessionBoardAttention(runningReq,tasks,[...unresolvedPosts,workerReply]).userMentions.map(p=>p.id)).toEqual([5]);
+  const coordinatorReply=makePost(8,{
+    authorKind:'coordinator',authorKey:'coordinator',kind:'answer',
+    body:'已由协调员补充字段契约',replyTo:5,createdAt:1008
+  });
+  expect(getSessionBoardAttention(runningReq,tasks,[...unresolvedPosts,coordinatorReply]).hasAttention).toBe(false);
+  expect(getSessionBoardAttention(runningReq,tasks,[...unresolvedPosts,coordinatorReply,newerMentionPost]).userMentions.map(p=>p.id)).toEqual([9]);
+
   // Watchdog L3 pause attention takes precedence with danger tone, and clears when session resumes
   const watchdogPost=makePost(8,{
     authorKind:'system',authorKey:'system',kind:'notice',
@@ -1234,6 +1285,15 @@ test('board selectors filter kinds, resolve superseded pinned contracts, and com
   expect(sleepUserAttention.hasAttention).toBe(true);
   expect(sleepUserAttention.badge).toBe('等待你回应');
   expect(sleepUserAttention.sleepingForUser.map(t=>t.id)).toEqual(['t-ui']);
+
+  // Unresolved @user mention and sleepingForUser task can coexist on a non-watchdog session
+  const coexistAttention=getSessionBoardAttention(runningReq,[tasks[0],waitUserTask],unresolvedPosts);
+  expect(coexistAttention.hasAttention).toBe(true);
+  expect(coexistAttention.watchdogPaused).toBe(false);
+  expect(coexistAttention.badge).toBe('公告板 @你');
+  expect(coexistAttention.userMentions.map(p=>p.id)).toEqual([5]);
+  expect(coexistAttention.latestUserMention?.id).toBe(5);
+  expect(coexistAttention.sleepingForUser.map(t=>t.id)).toEqual(['t-ui']);
 
   // Terminal / read-only / handed-off sessions suppress attention
   expect(getSessionBoardAttention({...pausedReq,readOnly:true},tasks,[...posts,watchdogPost]).hasAttention).toBe(false);
@@ -1377,6 +1437,141 @@ test('repoStore supports boardPosts incremental deltas, sleeping mode lock, wake
     // Read-only session rejects wakeTask.
     await store.selectRequirement(root,'r-ro');
     expect(await store.wakeTask('t-sleep')).toBe(false);
+  }finally{
+    alive.set(false);
+  }
+});
+
+test('repoStore and peerStore.attentionInbox clear readonly @user reminders via main-chat replies, explicit quotes, and coordinator replyTo while preserving sleepingForUser and newer alerts',async()=>{
+  const root='/repo/board-readonly-attention';
+  const makePost=(id:number,overrides:Partial<BoardPost>={}):BoardPost=>({
+    id,requirement:'r1',rev:1,authorKind:'worker',authorTaskId:'t-sleep',authorKey:'worker-a',
+    kind:'blocker',body:'请确认字段 '+id,mentions:['user'],replyTo:null,supersedes:null,pinned:false,createdAt:2000+id,
+    ...overrides
+  });
+  let currentSeq=1;
+  let nextMsgId=1;
+  let currentPosts:BoardPost[]=[makePost(1,{createdAt:2001})];
+  let currentMessages:RepoMessage[]=[];
+  let currentTasks:TaskRow[]=[{
+    id:'t-sleep',requirement:'r1',plan_key:'worker-a',
+    definition:'{"key":"worker-a","title":"休眠任务"}',
+    enabled:1,ordinal:0,state:'sleeping',stage:'休眠等待中',current_attempt:'a1',dir:root+'/wt',error:null,
+    view:{
+      durationSum:500,startedAt:100,endedAt:600,stages:[],summary:'',latestReasoning:'',
+      changedFiles:[],commands:[],failedCommandCount:0,liveChangeSeq:0,
+      sleep:{reason:'等待用户确认方案',waitFor:['user'],sincePostId:1},
+      unreadMentions:0
+    }
+  }];
+  const baseReq:Requirement={
+    id:'r1',rev:1,goal:'只读公告板提醒清除',state:'running',executionState:'running',
+    plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null
+  };
+  let nextChatTimestamp=2010;
+  let pendingSnapshotPosts:BoardPost[]=[];
+
+  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
+    const body=rawBody as Record<string,unknown>;
+    if(route==='/projects' || route==='/projects/migrate')return [root] as T;
+    if(route==='/peers/list')return [] as T;
+    if(route==='/open'){
+      return {
+        seq:currentSeq,stateHash:'hra'+currentSeq,
+        repo:{root,branch:'main',head:'aaa',changes:[]},
+        project:{root},spaces:[],timeline:[],
+        requirements:[baseReq],tasks:currentTasks,messages:currentMessages,boardPosts:currentPosts
+      } as T;
+    }
+    if(route==='/snapshot'){
+      if(pendingSnapshotPosts.length){
+        const deltaPosts=pendingSnapshotPosts;
+        pendingSnapshotPosts=[];
+        currentSeq++;
+        currentPosts=[...currentPosts,...deltaPosts];
+        return {delta:true,seq:currentSeq,stateHash:'hra'+currentSeq,requirement:'r1',boardPosts:deltaPosts} as T;
+      }
+      return {seq:currentSeq,unchanged:true,stateHash:'hra'+currentSeq} as T;
+    }
+    if(route==='/coordinator'){
+      if(body.action==='discuss'){
+        currentSeq++;
+        const msg:RepoMessage={
+          id:nextMsgId++,requirement:'r1',role:'user',content:String(body.text??''),
+          attachments:'[]',createdAt:nextChatTimestamp
+        };
+        currentMessages=[...currentMessages,msg];
+        return {delta:true,seq:currentSeq,stateHash:'hra'+currentSeq,requirement:'r1',messages:[msg]} as T;
+      }
+      if(body.action==='wake-task'){
+        currentSeq++;
+        currentTasks=currentTasks.map(t=>t.id===body.task?{
+          ...t,state:'waiting',stage:'等待人工唤醒',
+          view:{...t.view!,sleep:null}
+        }:t);
+        return {
+          delta:true,seq:currentSeq,stateHash:'hra'+currentSeq,requirement:'r1',
+          task:String(body.task),tasks:currentTasks
+        } as T;
+      }
+    }
+    throw new Error('unexpected '+route);
+  };
+  const emptyKv={getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}};
+
+  const alive=signal(true);
+  let store!:ReturnType<typeof createRepoStore>;
+  let peerStore!:ReturnType<typeof createPeerStore>;
+  effect(()=>{
+    if(!alive())return;
+    store=createRepoStore({request,storage:emptyKv});
+    peerStore=createPeerStore({localRepo:store,request,storage:emptyKv,pollIntervalMs:0});
+  });
+
+  try{
+    await waitForState(()=>!!store.snapshots()[root]);
+    await store.selectRequirement(root,'r1');
+
+    // 1) Coexisting @user mention and sleepingForUser task surface both fields in sessionAttention and show in peerStore.attentionInbox.
+    expect(store.sessionAttention().watchdogPaused).toBe(false);
+    expect(store.sessionAttention().userMentions.map(p=>p.id)).toEqual([1]);
+    expect(store.sessionAttention().sleepingForUser.map(t=>t.id)).toEqual(['t-sleep']);
+    expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1' && item.badge==='公告板 @你')).toBe(true);
+
+    // 2) Quoting #1 in main chat clears userMentions immediately in repoStore & peerStore while sleepingForUser remains visible.
+    nextChatTimestamp=2001;
+    expect(await store.sendDiscussion('引用公告板 #1（休眠任务 · 阻塞）：\n请按新字段处理',[])).toBe(true);
+    expect(store.sessionAttention().userMentions).toEqual([]);
+    expect(store.sessionAttention().sleepingForUser.map(t=>t.id)).toEqual(['t-sleep']);
+    expect(store.sessionAttention().badge).toBe('等待你回应');
+    expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1' && item.badge==='等待你回应')).toBe(true);
+
+    // 3) Waking the sleeping task without note clears remaining attention across both stores.
+    expect(await store.wakeTask('t-sleep')).toBe(true);
+    expect(store.sessionAttention().hasAttention).toBe(false);
+    expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1')).toBe(false);
+
+    // 4) A newer @user post re-triggers attention in both stores, and a coordinator replyTo clears it.
+    pendingSnapshotPosts=[makePost(2,{createdAt:2020})];
+    await store.refresh(root);
+    expect(store.sessionAttention().userMentions.map(p=>p.id)).toEqual([2]);
+    expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1' && item.badge==='公告板 @你')).toBe(true);
+
+    pendingSnapshotPosts=[makePost(3,{authorKind:'coordinator',authorTaskId:null,authorKey:'coordinator',kind:'answer',body:'协调员已回复',mentions:[],replyTo:2,createdAt:2025})];
+    await store.refresh(root);
+    expect(store.sessionAttention().hasAttention).toBe(false);
+    expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1')).toBe(false);
+
+    // 5) Another newer @user post re-triggers attention, and a later plain main-chat reply clears it by timestamp.
+    pendingSnapshotPosts=[makePost(4,{createdAt:2030})];
+    await store.refresh(root);
+    expect(store.sessionAttention().userMentions.map(p=>p.id)).toEqual([4]);
+    expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1' && item.badge==='公告板 @你')).toBe(true);
+
+    nextChatTimestamp=2040;
+    expect(await store.sendDiscussion('收到，继续推进',[])).toBe(true);
+    expect(store.sessionAttention().hasAttention).toBe(false);
+    expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1')).toBe(false);
   }finally{
     alive.set(false);
   }

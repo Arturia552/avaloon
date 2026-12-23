@@ -581,6 +581,7 @@ export function filterBoardPosts(posts:readonly BoardPost[],filter:BoardFilterKi
 }
 
 const WATCHDOG_PAUSE_PATTERN=/Watchdog(?:\s+L3)?\s*(?:已暂停|暂停通知)/i;
+const BOARD_QUOTE_REF_PATTERN=/(?:引用|请基于)公告板\s*#(\d+)/g;
 const TERMINAL_ATTENTION_STATES=new Set(['merged','applied','completed','stopped','deleting']);
 
 export function isWatchdogPausePost(post:Pick<BoardPost,'authorKind'|'body'>):boolean{
@@ -634,7 +635,8 @@ const EMPTY_BOARD_ATTENTION:SessionBoardAttention={
 export function getSessionBoardAttention(
   req:Pick<Requirement,'id'|'state'|'error'|'readOnly'|'handoffToPc'>|null|undefined,
   tasks:readonly TaskRow[]=[],
-  boardPosts:readonly BoardPost[]=[]
+  boardPosts:readonly BoardPost[]=[],
+  messages:readonly Pick<RepoMessage,'requirement'|'role'|'content'|'createdAt'>[]=[]
 ):SessionBoardAttention{
   if(!req || req.readOnly || isRequirementHandedOff(req) || TERMINAL_ATTENTION_STATES.has(req.state)){
     return EMPTY_BOARD_ATTENTION;
@@ -648,14 +650,35 @@ export function getSessionBoardAttention(
     ? (req.error?.trim() || watchdogPost?.body.replace(/^\[Watchdog[^\]]*\]\s*/i,'').trim() || '团队协作已由 Watchdog 暂停，请人工介入处理。')
     : '';
   const superseded=supersededBoardPostMap(reqPosts);
+  const coordinatorRepliedIds=new Set<number>();
   let lastUserPostId=0;
   for(const post of reqPosts){
     if(post.authorKind==='user' && post.id>lastUserPostId)lastUserPostId=post.id;
+    if(post.authorKind==='coordinator' && post.replyTo!=null && post.id>post.replyTo){
+      coordinatorRepliedIds.add(post.replyTo);
+    }
+  }
+  let lastUserMessageAt=0;
+  const quotedPostIds=new Set<number>();
+  for(const msg of messages){
+    if(msg.requirement!==req.id || msg.role!=='user')continue;
+    if(typeof msg.createdAt==='number' && Number.isSafeInteger(msg.createdAt) && msg.createdAt>lastUserMessageAt){
+      lastUserMessageAt=msg.createdAt;
+    }
+    if(msg.content){
+      for(const match of msg.content.matchAll(BOARD_QUOTE_REF_PATTERN)){
+        const quotedId=Number(match[1]);
+        if(Number.isSafeInteger(quotedId) && quotedId>0)quotedPostIds.add(quotedId);
+      }
+    }
   }
   const userMentions=reqPosts.filter(post=>
     post.authorKind!=='user'
     && post.id>lastUserPostId
     && !superseded.has(post.id)
+    && !coordinatorRepliedIds.has(post.id)
+    && !quotedPostIds.has(post.id)
+    && !(typeof post.createdAt==='number' && Number.isFinite(post.createdAt) && post.createdAt>0 && lastUserMessageAt>post.createdAt)
     && !isWatchdogPausePost(post)
     && post.mentions.some(m=>m.toLowerCase()==='user')
   );

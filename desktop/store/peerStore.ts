@@ -633,7 +633,7 @@ export function createPeerStore(options:{
         const repoName=repoBasename(root);
         const posts=snap.boardPosts??[];
         for(const req of snap.requirements){
-          const attention=getSessionBoardAttention(req,snap.tasks,posts);
+          const attention=getSessionBoardAttention(req,snap.tasks,posts,snap.messages);
           if(!attention.hasAttention || !attention.tone)continue;
           const badge=attention.badge as CrossPcAttentionBadge;
           const rank=badgeRank(badge);
