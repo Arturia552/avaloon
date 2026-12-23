@@ -1,4 +1,4 @@
-import {Picker,platform} from 'nsh';
+import {Picker} from 'nsh';
 import {AlertDialog} from 'nsh/base';
 import {MobileNative} from 'workbench-mobile-native';
 import {
@@ -56,11 +56,7 @@ async function selectAndUpload({request,uploadBinary,uploadFile}:UploadMethods,s
   if(quotaError)throw Error(attachmentQuotaErrorMessage(quotaError));
   const paths:string[]=[];
   const previews:Record<string,string>={};
-  // Workaround (upstream NSH): nsh/index.d.ts documents orientation-applied picked images,
-  // but Android's static image decoder ignores EXIF orientation on blob: URLs.
-  // Track upstream fix in longbridge/nsh and remove androidPickedPreview/isPickedImagePreviewable once fixed.
-  const canPreview=typeof MobileNative.isPickedImagePreviewable==='function' &&
-    (platform.os!=='android' || typeof MobileNative.androidPickedPreview==='function');
+  const canPreview=typeof MobileNative.isPickedImagePreviewable==='function';
   try{
     for(const file of files){
       signal.throwIfAborted();
@@ -89,9 +85,8 @@ async function selectAndUpload({request,uploadBinary,uploadFile}:UploadMethods,s
           try{
             let preview:string|null|undefined;
             if(uri && canPreview){
-              // Workaround (upstream NSH): re-decode Android blob: thumbnails with EXIF orientation applied.
               if(MobileNative.isPickedImagePreviewable(uri)){
-                preview=platform.os==='android'?await MobileNative.androidPickedPreview(uri,thumbnailMaxDimension):uri;
+                preview=uri;
               }
             }else{
               bytes??=new Uint8Array(await file.arrayBuffer());

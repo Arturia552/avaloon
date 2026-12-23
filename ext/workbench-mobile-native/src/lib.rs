@@ -102,42 +102,6 @@ fn thumbnail_dimensions_allowed(width: u32, height: u32) -> bool {
         && u64::from(width).saturating_mul(u64::from(height)) <= MAX_THUMBNAIL_INPUT_PIXELS
 }
 
-fn picked_image_orientation(bytes: &[u8], format: ImageFormat) -> Option<Orientation> {
-    match format {
-        ImageFormat::Jpeg => {
-            // Read JPEG headers from the shared slice. image's JPEG decoder copies the full input.
-            let mut decoder =
-                zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes));
-            decoder.decode_headers().ok()?;
-            decoder
-                .exif()
-                .and_then(|exif| Orientation::from_exif_chunk(exif))
-        }
-        ImageFormat::Png => ImageReader::with_format(Cursor::new(bytes), format)
-            .into_decoder()
-            .ok()?
-            .orientation()
-            .ok(),
-        _ => None,
-    }
-}
-
-fn android_picked_preview(source: PickedBlob, max_dimension: u32) -> Option<String> {
-    // Workaround for NSH upstream defect: Android's static image decoder ignores EXIF
-    // orientation metadata on picked blobs.
-    // TODO(longbridge/nsh): remove once NSH Android image decoding applies EXIF orientation.
-    let bytes = source.bytes?;
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return None;
-    }
-    match detect_thumbnail_format(&bytes)
-        .and_then(|format| picked_image_orientation(&bytes, format))
-    {
-        None | Some(Orientation::NoTransforms) => Some(source.url),
-        Some(_) => image_thumbnail_data_url(&bytes, max_dimension),
-    }
-}
-
 fn flatten_rgba_to_rgb(img: &DynamicImage) -> RgbImage {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -464,16 +428,6 @@ impl MobileNative {
             .is_some_and(|size| {
                 thumbnail_dimensions_allowed(size.width.0 as u32, size.height.0 as u32)
             })
-    }
-
-    /// Returns the picker URL, or a corrected thumbnail for Android's static image decoder.
-    pub async fn android_picked_preview(
-        source: PickedBlob,
-        max_dimension: u32,
-    ) -> Result<Option<String>, JsError> {
-        blocking(move || android_picked_preview(source, max_dimension))
-            .await
-            .map_err(js_err)
     }
 
     /// Returns whether `code` is a valid 6-character pairing short code.
