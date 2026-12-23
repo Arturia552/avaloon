@@ -1,4 +1,4 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,effect,lifecycle,network,platform,reduceMotion,safeArea,signal,Storage,Text,untracked,UrlScheme,View,type CompositeAnimation,type JSX} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,network,platform,reduceMotion,safeArea,signal,Storage,Text,untracked,UrlScheme,View,type CompositeAnimation,type JSX} from 'nsh';
 import {BackHandler} from 'nsh/mobile';
 import {AlertDialog,Button} from 'nsh/base';
 import {APP_SHEET_DETENTS,Action,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppToaster,FontScaleSettings,Glyph,MotionScope,captionClass,codeFontFamily,focusRingClass,hapticNotify,hapticSelection,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,pushToast,space,spring,StatusDot,StatusHint,typeClass,typeScale,type SemanticTone} from '../shared/ui';
@@ -86,13 +86,18 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     batch(()=>{endAttempt();pairing.set(!selected());message.set('');});
   }
   let writes=Promise.resolve();
-  function saveBindings(change:(records:Binding[])=>Binding[]|undefined){
+  function saveBindings(change:(records:Binding[])=>Binding[]|undefined,onSaved?:()=>void){
     const save=writes.then(async()=>{
       if(closed)return;
       const next=change(bindings());
       if(!next)return;
       await Storage.setItem('mobile-pcs',JSON.stringify(next));
-      if(!closed)bindings.set(next);
+      if(!closed){
+        batch(()=>{
+          bindings.set(next);
+          onSaved?.();
+        });
+      }
     });
     writes=save.catch(()=>{});
     return save;
@@ -106,8 +111,9 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
   }
   function select(pc:string,target?:{root?:string;req?:string}){
     if(pc && !bindings().some(b=>b.pc===pc))return;
-    cancel();
     batch(()=>{
+      endAttempt();
+      message.set('');
       if(pc!==selected()){
         back=()=>false;
         handleWorkspaceStatus('离线只读');
@@ -126,9 +132,16 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     if(!closed && result.action?.startsWith('pc-'))select(result.action.slice(3));
   }
   async function start(initial:Exclude<PairingStage,''>,getRoute:(signal:AbortSignal)=>Promise<PairLink|LanDiscoveredPeer|undefined>){
-    batch(()=>{endAttempt();message.set('');pairing.set(true);});
-    const controller=work=new AbortController();
-    stage.set(initial);
+    const controller=new AbortController();
+    batch(()=>{
+      endAttempt();
+      work=controller;
+      message.set('');
+      pairing.set(true);
+      stage.set(initial);
+    });
+    let errorReason='';
+    let errorInScan=false;
     try{
       await init;
       controller.signal.throwIfAborted();
@@ -147,24 +160,38 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
         pending:code=>{if(work===controller)pending.set(code);},
         online:async binding=>{
           if(work!==controller)return;
-          await saveBindings(records=>work===controller?[...records.filter(b=>b.pc!==binding.pc),binding]:undefined);
-          if(work!==controller)return;
-          select(binding.pc);
+          let selectedNow=false;
+          await saveBindings(
+            records=>work===controller?[...records.filter(b=>b.pc!==binding.pc),binding]:undefined,
+            ()=>{
+              if(work!==controller)return;
+              selectedNow=true;
+              select(binding.pc);
+            }
+          );
+          if(!selectedNow || closed)return;
           pushToast(binding.name+' 已授权连接','success');hapticNotify('success');
         }
       });
     }catch(e){
       if(work===controller){
-        const reason=formatAccessError(e);
-        if(stage()==='scan')cameraError.set(reason);
-        else message.set(reason);
+        errorReason=formatAccessError(e);
+        errorInScan=untracked(stage)==='scan';
         hapticNotify('error');
       }
     }
     finally{
       if(work===controller){
         work=undefined;
-        batch(()=>{pending.set('');stage.set('');});
+        batch(()=>{
+          if(errorReason){
+            if(errorInScan)cameraError.set(errorReason);
+            else message.set(errorReason);
+          }
+          pending.set('');
+          stage.set('');
+          cameraReady.set(false);
+        });
       }
     }
   }
@@ -251,9 +278,11 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
         description:'仅清除此手机上该 PC 的配对记录、未发送草稿、离线缓存、布局设置和上次打开的仓库记录。PC 上的数据不受影响。再次连接需重新配对。',
         actions:[{id:'cancel',label:'取消',role:'cancel'},{id:'remove',label:'移除 PC',role:'destructive'}]});
       if(result.action!=='remove' || closed)return;
-      await saveBindings(records=>records.filter(b=>b.pc!==binding.pc));
+      await saveBindings(
+        records=>records.filter(b=>b.pc!==binding.pc),
+        ()=>{if(selected()===binding.pc)select('');}
+      );
       if(closed)return;
-      if(selected()===binding.pc)select('');
       const existing=caches.get(binding.pc);
       caches.delete(binding.pc);
       const previousClear=clearing.get(binding.pc);
@@ -338,6 +367,12 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     if(previous && previous.name===name && previous.status===currentStatus && previous.tone===tone)return previous;
     return {name,status:currentStatus,tone};
   });
+  const keyboardHeight=()=>keyboardFrame().height;
+  const keyboardOpen=computed(()=>keyboardHeight()>0);
+  const keyboardBottomInset=computed(()=>{
+    const kb=keyboardHeight();
+    return kb>0?Math.max(safeArea().bottom,kb):0;
+  });
   function handleWorkspaceStatus(next:string,route?:ActiveRoute){
     batch(()=>{
       activeRoute.set(route);
@@ -365,8 +400,10 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
             return <View class={idx()>0?'border-t border-border/50 pt-2 mt-2 px-1 py-1':'px-1 py-1'}>
               <View class={`flex-row items-center ${layoutSpace.inlineGap}`}>
                 <Button accessibilityLabel={b().name} accessibilityHint={isCurrent()?[status(),address()].filter(Boolean).join('，'):'切换到 '+b().name} selected={isCurrent()} onPress={()=>{
-                  if(!isCurrent())select(b().pc);
-                  close();
+                  batch(()=>{
+                    if(!isCurrent())select(b().pc);
+                    close();
+                  });
                 }}
                   class={`flex-1 flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-[14px] hover:bg-muted/60 active:bg-muted ${focusRingClass}`}
                   classList={{'bg-muted/55':isCurrent()}}
@@ -404,7 +441,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
       </If>
       <View class="pt-1">
         <Action size="lg" touch fullWidth centered variant={bindings().length?'secondary':'primary'} label={bindings().length?'配对其他 PC':'配对 PC'} onPress={()=>{
-          hapticSelection();close();batch(()=>{pairing.set(true);message.set('');});
+          hapticSelection();batch(()=>{close();pairing.set(true);message.set('');});
         }}/>
       </View>
     </View>
@@ -459,7 +496,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
     </View>}>
       <>
         <If when={pairing()}>
-          <View testID="pairing-container" class="flex-1" style={{minHeight:0,paddingBottom:'env(keyboard-inset-height)'}}>
+          <View testID="pairing-container" class="flex-1" style={{minHeight:0,paddingBottom:keyboardBottomInset()}}>
             <PairingView stage={stage()} pending={pending()} message={message()} scanner={scanner()} cameraReady={cameraReady()} cameraError={cameraError()}
               paired={pc=>bindings().some(b=>b.pc===pc)} nearby={peer=>void start('lan',async()=>peer)}
               scan={()=>void start('scan',signal=>scanLink(signal,p.scannerPreview,presentScanner,()=>cameraReady.set(true)))}
@@ -472,7 +509,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
               <Action touch centered variant="secondary" label="选择已配对 PC" onPress={()=>void choosePaired().catch(e=>message.set(formatAccessError(e)))}/>
             </If>
             <If when={!stage()}>
-              <View style={{paddingBottom:'env(safe-area-inset-bottom)',paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)'}}>
+              <View style={{paddingBottom:keyboardOpen()?0:'env(safe-area-inset-bottom)',paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)'}}>
                 <Action touch centered variant="ghost" label="应用设置" onPress={()=>appSettings.set(true)}/>
               </View>
             </If>
@@ -482,7 +519,7 @@ export function MobileShell(p:{shares:TextShares;remoteClient?:RemoteClientFacto
           <View class="flex-1"
             accessibilityElementsHidden={pairing()}
             importantForAccessibility={pairing()?'no-hide-descendants':'auto'}
-            style={{display:pairing()?'none':'flex',flexDirection:'column',minWidth:0,minHeight:0,paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)',paddingBottom:'env(keyboard-inset-height)',position:'relative'}}>
+            style={{display:pairing()?'none':'flex',flexDirection:'column',minWidth:0,minHeight:0,paddingLeft:'env(safe-area-inset-left)',paddingRight:'env(safe-area-inset-right)',paddingBottom:keyboardBottomInset(),position:'relative'}}>
             <Each of={bindings().filter(b=>b.pc===selected())} key={b=>[b.pc,b.host_pk].join('\0')}>
               {b=><Workspace binding={b()} identity={identity} remoteClient={p.remoteClient} cache={cacheFor(b().pc)} remembered={()=>bindings().some(record=>record.pc===b().pc)} pairedBindings={bindings} onSwitchPc={select} onBinding={updateBinding} handoffTarget={handoffTarget} consumeHandoffTarget={val=>{if(handoffTarget()===val)handoffTarget.set(null);}} pairing={pairing} notifications={notifications} status={handleWorkspaceStatus} error={v=>message.set(v)}
                 shares={p.shares} apk={apk} remoteSettings={renderRemoteSettings} remoteStatus={remoteStatus} back={fn=>{back=fn;}} link={link} consume={value=>{if(link()===value)link.set(null);}}/>}

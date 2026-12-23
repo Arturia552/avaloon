@@ -1,4 +1,4 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,lifecycle,linkedSignal,motions,reduceMotion,safeArea,signal,Text,token,untracked,View,windowSize,type CompositeAnimation,type JSX} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,keyboardFrame,lifecycle,linkedSignal,motions,reduceMotion,safeArea,signal,Text,token,untracked,View,windowSize,type CompositeAnimation,type JSX} from 'nsh';
 import {Button} from 'nsh/base';
 import {MobileNative} from 'workbench-mobile-native';
 import type {LanDiscoveredPeer} from '../shared/remote-protocol';
@@ -57,6 +57,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
   const codeReady=()=>MobileNative.isValidShortCode(code());
   const canSubmit=()=>!p.stage && (!!directToken() || (!!domain() && codeReady()));
   const frameSize=()=>Math.min(296,windowSize().width-safeArea().left-safeArea().right-space.xl*2,Math.max(192,windowSize().height*0.4));
+  const keyboardOpen=computed(()=>keyboardFrame().height>0);
   const frameFade=()=>({transitionProperty:'opacity',transitionDuration:reduceMotion()?0:motion.fast});
   const corner=()=>'absolute w-6 h-6 '+(p.pending?'border-warning':'border-muted-foreground');
   const sasScale=createAnimatedValue(1);
@@ -188,7 +189,7 @@ export function PairingView(p:{pending:string;stage:PairingStage;message:string;
     contentStyle={{
       flexGrow:1,
       paddingTop:Math.max(safeArea().top+space.xl,(windowSize().height+safeArea().top-safeArea().bottom-frameSize())/2-(p.stage?50:210)),
-      paddingBottom:safeArea().bottom+space.xxl,
+      paddingBottom:(keyboardOpen()?0:safeArea().bottom)+space.xxl,
       paddingLeft:safeArea().left,
       paddingRight:safeArea().right
     }}>

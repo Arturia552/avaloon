@@ -4,6 +4,7 @@ import {
 } from 'nsh';
 import {Button,Dialog} from 'nsh/base';
 import type {RepoStore} from '../store/repoStore';
+import {releasePreviewUrl} from '../../shared/chat';
 import {Action,AppDialog,Glyph,Spinner,StatusHint,captionClass,chatType,color,dialogStyles,focusRingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,space,spring,tabular,typeScale,withAlpha} from '../../shared/ui';
 
 export type PreviewImage={name:string;path:string;thumbnail?:string};
@@ -24,6 +25,80 @@ function resolveThumbnail(repo:RepoStore,img:PreviewImage|null|undefined):string
   return repo.messagePreviews()[img.path]??repo.imagePreviews()[img.path]??img.thumbnail;
 }
 
+function isSharedPreviewUrl(repo:RepoStore,img:PreviewImage|null|undefined,src:string):boolean{
+  if(!img)return false;
+  if(img.thumbnail===src)return true;
+  if(untracked(repo.imagePreviews)[img.path]===src)return true;
+  if(untracked(repo.messagePreviews)[img.path]===src)return true;
+  return false;
+}
+
+function createFullImageLoader(
+  repo:()=>RepoStore,
+  currentImage:()=>PreviewImage|null,
+  reloadTick:()=>number
+){
+  const full=linkedSignal<string|null|undefined>(()=>{
+    void currentImage();
+    void reloadTick();
+    return undefined;
+  });
+  let activeController:AbortController|null=null;
+  let ownedBlobUrl:string|null=null;
+  let disposed=false;
+
+  function releaseOwned(target?:string|null){
+    if(!ownedBlobUrl)return;
+    if(target!==undefined && ownedBlobUrl!==target)return;
+    const url=ownedBlobUrl;
+    ownedBlobUrl=null;
+    releasePreviewUrl(url);
+  }
+
+  effect(()=>{
+    const current=currentImage();
+    const r=repo();
+    void reloadTick();
+    releaseOwned();
+    if(!current)return;
+    const controller=new AbortController();
+    activeController=controller;
+    void r.loadFullImagePreview(current.path,controller.signal).catch(()=>null).then(src=>{
+      const isOwned=Boolean(src?.startsWith('blob:') && !isSharedPreviewUrl(r,current,src));
+      if(disposed || controller.signal.aborted){
+        if(isOwned)releasePreviewUrl(src);
+        return;
+      }
+      releaseOwned();
+      if(isOwned && src)ownedBlobUrl=src;
+      full.set(src);
+    });
+    return ()=>{
+      if(activeController===controller)activeController=null;
+      controller.abort();
+      releaseOwned();
+    };
+  });
+
+  cleanup(()=>{
+    disposed=true;
+    activeController?.abort();
+    activeController=null;
+    releaseOwned();
+  });
+
+  function onError(failedSrc:string){
+    releaseOwned(failedSrc);
+    if(untracked(full)===failedSrc){
+      activeController?.abort();
+      activeController=null;
+      full.set(null);
+    }
+  }
+
+  return {full,onError};
+}
+
 function rubberBand(excess:number,factor=0.25):number{
   return excess*factor;
 }
@@ -40,21 +115,7 @@ function DesktopAttachmentPreviewDialog(p:{
     return req.images[idx]??null;
   });
   const reloadTick=signal(0);
-  const full=linkedSignal<string|null|undefined>(()=>{
-    void image();
-    void reloadTick();
-    return undefined;
-  });
-  effect(()=>{
-    const current=image();
-    void reloadTick();
-    if(!current)return;
-    const controller=new AbortController();
-    void p.repo.loadFullImagePreview(current.path,controller.signal).catch(()=>null).then(src=>{
-      if(!controller.signal.aborted)full.set(src);
-    });
-    return ()=>controller.abort();
-  });
+  const {full,onError:handleFullImageError}=createFullImageLoader(()=>p.repo,image,reloadTick);
   const width=()=>Math.min(860,Math.max(1,windowSize().width-80));
   const height=()=>Math.min(560,Math.max(1,windowSize().height*0.8-100));
   return <AppDialog open={!!image()} accessibilityLabel={image()?.name||'图片预览'} padding={space.xl}
@@ -79,7 +140,7 @@ function DesktopAttachmentPreviewDialog(p:{
                 <If when={thumb()}>{src=><Image testID="preview-dialog-image" src={src()} style={{width:'100%',height:'100%',objectFit:'contain'}}/>}</If>
               }>
                 {src=><Image testID="preview-dialog-image" src={src()} placeholder={thumb()}
-                  onError={()=>full.set(null)}
+                  onError={()=>handleFullImageError(src())}
                   style={{width:'100%',height:'100%',objectFit:'contain'}}/>}
               </If>
             </View>
@@ -149,11 +210,7 @@ function MobileImagePreviewDialog(p:{
     const idx=Math.max(0,Math.min(list.length-1,activeIndex()));
     return list[idx]??null;
   });
-  const full=linkedSignal<string|null|undefined>(()=>{
-    void currentImage();
-    void reloadTick();
-    return undefined;
-  });
+  const {full,onError:handleFullImageError}=createFullImageLoader(()=>p.repo,currentImage,reloadTick);
   const prevImage=computed(()=>{
     const list=images();
     const idx=activeIndex();
@@ -670,17 +727,6 @@ function MobileImagePreviewDialog(p:{
     return ()=>{active=false;};
   });
 
-  effect(()=>{
-    const current=currentImage();
-    void reloadTick();
-    if(!current)return;
-    const controller=new AbortController();
-    void p.repo.loadFullImagePreview(current.path,controller.signal).catch(()=>null).then(src=>{
-      if(!controller.signal.aborted)full.set(src);
-    });
-    return ()=>controller.abort();
-  });
-
   cleanup(()=>{
     previewDisposed=true;
     clearTapState();
@@ -711,7 +757,7 @@ function MobileImagePreviewDialog(p:{
         }>
           {src=><Image testID="preview-dialog-image" src={src()} placeholder={thumb()}
             onLoad={e=>{if(e.size.width>0 && e.size.height>0)naturalSize=e.size;}}
-            onError={()=>full.set(null)}
+            onError={()=>handleFullImageError(src())}
             style={{width:'100%',height:'100%',objectFit:'contain'}}/>}
         </If>
       </View>

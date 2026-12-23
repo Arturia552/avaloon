@@ -20,7 +20,7 @@ import {
 } from './remoteClient';
 import {TextShareBar,type TextShares} from './TextShares';
 import {attachmentHandle,coordinatorAttachment,pickUploads} from './attachments';
-import {canonicalRepoFilePath,mobileUploadPrefix,repoFilePrefix} from '../shared/chat';
+import {canonicalRepoFilePath,mobileUploadPrefix,releasePreviewUrl,repoFilePrefix} from '../shared/chat';
 import type {ActiveRoute,Binding,Identity} from './session';
 
 export const DEFAULT_BACKGROUND_GRACE_MS=20_000;
@@ -286,8 +286,37 @@ export function createWorkspaceConnection(options:{
   const listeners=new Set<(topic:string)=>void>();
   const terminalListeners=new Set<(event:TerminalStreamEvent)=>void>();
   const bufferedTopics=new Set<string>();
+  const previewUrls=new Map<string,(()=>void)|null>();
   const dispatch=(topic:string)=>{for(const fn of listeners)fn(topic);};
   const dispatchTerminal=(event:TerminalStreamEvent)=>{for(const fn of terminalListeners)fn(event);};
+  function releaseTrackedPreviewUrl(url:string){
+    const unbind=previewUrls.get(url);
+    if(unbind===undefined)return;
+    previewUrls.delete(url);
+    unbind?.();
+    releasePreviewUrl(url);
+  }
+  function releaseAllTrackedPreviewUrls(){
+    for(const [url,unbind] of previewUrls){
+      unbind?.();
+      releasePreviewUrl(url);
+    }
+    previewUrls.clear();
+  }
+  function trackPreviewUrl(url:string,reqSignal?:AbortSignal):string{
+    if(closed || lifetime.signal.aborted || reqSignal?.aborted){
+      releasePreviewUrl(url);
+      return url;
+    }
+    if(reqSignal){
+      const onAbort=()=>releaseTrackedPreviewUrl(url);
+      reqSignal.addEventListener('abort',onAbort,{once:true});
+      previewUrls.set(url,()=>reqSignal.removeEventListener('abort',onAbort));
+    }else{
+      previewUrls.set(url,null);
+    }
+    return url;
+  }
   function flushCache(){
     void ready.then(cache=>cache.flush()).catch(()=>{});
   }
@@ -433,8 +462,10 @@ export function createWorkspaceConnection(options:{
     if(closed)return;
     const current=getBinding();
     const updated=current!==lastBinding && current!==binding;
+    const switchedPc=updated && (current.pc!==binding.pc || current.host_pk!==binding.host_pk);
     lastBinding=current;
     if(updated)binding=current;
+    if(switchedPc)releaseAllTrackedPreviewUrls();
     const net=getNetwork(),active=isActive();
     const keepAlive=!active && keepAliveInBackground();
     const termKeepAlive=!active && !keepAlive && terminalKeepAlive();
@@ -502,6 +533,7 @@ export function createWorkspaceConnection(options:{
     activeClient?.dispose?.();
     lifetime.abort();
     resetSession();
+    releaseAllTrackedPreviewUrls();
     if(untracked(online)){
       if(deferSignal)queueMicrotask(()=>online.set(false));
       else online.set(false);
@@ -580,12 +612,33 @@ export function createWorkspaceConnection(options:{
     const fields=body as {attachments?:string[];action?:string};
     if(fields.attachments?.length && route==='/coordinator')
       body={...body,attachments:fields.attachments.map(coordinatorAttachment)};
-    const value=await session.request<T>(route,body,reqOptions);
-    if(connection!==activeConn || closed)throw codedError('连接已切换','ERR_SESSION_CLOSED');
+    const requestOptions=route==='/attachments/preview'
+      ? {
+        ...reqOptions,
+        signal:AbortSignal.any(
+          reqOptions?.signal
+            ? [activeConn.signal,lifetime.signal,reqOptions.signal]
+            : [activeConn.signal,lifetime.signal]
+        )
+      }
+      : reqOptions;
+    let value:T;
+    try{
+      value=await session.request<T>(route,body,requestOptions);
+    }catch(err){
+      reqOptions?.signal?.throwIfAborted();
+      if(connection!==activeConn || closed || activeConn.signal.aborted)throw codedError('连接已切换','ERR_SESSION_CLOSED');
+      lifetime.signal.throwIfAborted();
+      throw err;
+    }
+    reqOptions?.signal?.throwIfAborted();
+    if(connection!==activeConn || closed || activeConn.signal.aborted)throw codedError('连接已切换','ERR_SESSION_CLOSED');
+    lifetime.signal.throwIfAborted();
     if(route==='/attachments/preview' && value && typeof value==='object'){
       const preview=value as {mime?:unknown;blob?:unknown};
       if(typeof preview.mime==='string' && preview.blob instanceof Blob){
-        return {mime:preview.mime,dataUrl:URL.createObjectURL(preview.blob)} as T;
+        const dataUrl=trackPreviewUrl(URL.createObjectURL(preview.blob),reqOptions?.signal);
+        return {mime:preview.mime,dataUrl} as T;
       }
     }
     if(route==='/coordinator' && fields.action!=='diff')hapticNotify('success');

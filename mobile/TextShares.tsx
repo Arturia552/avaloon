@@ -1,9 +1,9 @@
-import {cleanup,platform,signal,Text,untracked,View} from 'nsh';
+import {cleanup,computed,keyboardFrame,platform,signal,Text,untracked,View} from 'nsh';
 import {Application} from 'nsh/desktop';
 import {readFile,stat} from 'fs/promises';
 import {MobileNative} from 'workbench-mobile-native';
 import type {RepoStore} from '../desktop/store/repoStore';
-import {Action,captionClass,confirmAlert,layoutSpace,pushToast} from '../shared/ui';
+import {Action,captionClass,confirmAlert,layoutSpace,pushToast,space} from '../shared/ui';
 
 async function readSharedText(path:string){
   if(platform.os==='android')return MobileNative.readAndroidSharedText(path);
@@ -49,26 +49,30 @@ export function createTextShares(){
 export type TextShares=ReturnType<typeof createTextShares>;
 
 export function TextShareBar(p:{shares:TextShares;repo?:RepoStore;pcName?:string;choose?:()=>void}){
-  const {pending}=p.shares;
-  const repo=p.repo;
+  const pending=()=>p.shares.pending();
+  const repo=()=>p.repo;
+  const keyboardOpen=computed(()=>keyboardFrame().height>0);
   let closed=false,reviewing=false;
   cleanup(()=>{closed=true;});
   function hint(){
-    if(!repo || repo.disconnected())return '连接 PC 后可导入草稿';
-    if(!repo.repos().length)return '请先在 PC 上添加仓库';
-    if(!repo.activeRepo())return '请选择仓库和会话';
-    if(repo.readOnly())return '请选择可编辑的会话';
-    if(!repo.canAppendDraftText())return '当前会话暂不可用';
+    const currentRepo=repo();
+    if(!currentRepo || currentRepo.disconnected())return '连接 PC 后可导入草稿';
+    if(!currentRepo.repos().length)return '请先在 PC 上添加仓库';
+    if(!currentRepo.activeRepo())return '请选择仓库和会话';
+    if(currentRepo.readOnly())return '请选择可编辑的会话';
+    if(!currentRepo.canAppendDraftText())return '当前会话暂不可用';
     return '可追加到当前会话草稿';
   }
   async function review(){
-    const item=pending()[0];
+    const shares=p.shares;
+    const item=shares.pending()[0];
     if(!item || reviewing)return;
     reviewing=true;
     try{
-      const key=repo?.canAppendDraftText()?repo.draftKey():null;
-      const target=key && repo
-        ? [p.pcName,repo.activeRepo(),repo.selectedRequirement()?.goal || '新会话','保留已有内容，不会自动发送。'].join('\n')
+      const currentRepo=repo();
+      const key=currentRepo?.canAppendDraftText()?currentRepo.draftKey():null;
+      const target=key && currentRepo
+        ? [p.pcName,currentRepo.activeRepo(),currentRepo.selectedRequirement()?.goal || '新会话','保留已有内容，不会自动发送。'].join('\n')
         : hint();
       const preview=item.text.length>300?item.text.slice(0,300)+'...':item.text;
       const result=await confirmAlert({
@@ -79,14 +83,15 @@ export function TextShareBar(p:{shares:TextShares;repo?:RepoStore;pcName?:string
           ...(key?[{id:'append',label:'追加到草稿'}]:[])
         ]
       });
-      if(closed || pending()[0]!==item)return;
+      if(closed || p.shares!==shares || shares.pending()[0]!==item)return;
       if(result.action==='append' && key){
-        if(!repo?.appendDraftText(key,item.text)){
+        const latestRepo=repo();
+        if(latestRepo!==currentRepo || !latestRepo?.appendDraftText(key,item.text)){
           pushToast('会话状态已变化，请重新选择','warning');
           return;
         }
       }else if(result.action!=='discard')return;
-      pending.update(items=>items.slice(1));
+      shares.pending.update(items=>items.slice(1));
     }catch{
       pushToast('无法处理分享，请重试','warning');
     }finally{
@@ -95,9 +100,9 @@ export function TextShareBar(p:{shares:TextShares;repo?:RepoStore;pcName?:string
   }
   return <If when={pending().length>0}>
     <View class={`flex-row items-center bg-card ${layoutSpace.rowPad} ${layoutSpace.inlineGap}`}
-      style={repo?{paddingBottom:'calc(env(safe-area-inset-bottom) + 8px)'}:undefined}>
+      style={repo()?{paddingBottom:keyboardOpen()?space.sm:'calc(env(safe-area-inset-bottom) + 8px)'}:undefined}>
       <Text accessibilityLiveRegion="polite" class={`flex-1 ${captionClass}`}>{`${pending().length} 条分享待处理，${hint()}`}</Text>
-      <If when={!!p.choose && !!repo?.repos().length}>
+      <If when={!!p.choose && !!repo()?.repos().length}>
         <Action touch variant="ghost" label="选择会话" onPress={()=>p.choose?.()}/>
       </If>
       <Action touch variant="secondary" label="查看分享" onPress={()=>void review()}/>
