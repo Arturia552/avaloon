@@ -1,7 +1,7 @@
 use super::{
     Cancellation, CodexPolicy, ExecutionTimeouts, FRAME_LIMIT, IdleLifecycleDecision,
     JsonRpcReadError, LifecycleAction, ProcessTree, SessionPurpose, StopTarget, TaskControl,
-    TaskControlEvent, TaskInstruction, TimeoutKind, codex_command,
+    TaskControlEvent, TaskInstruction, TaskRunError, TimeoutKind, codex_command,
     codex_events::{CodexTurn, consistent_ids, resolve_validator, turn_failure},
     codex_policy::CodexRequest,
     parse_jsonrpc_response, read_jsonrpc_frame, watch_lifecycle, write_frame,
@@ -58,6 +58,15 @@ enum TurnStopReason<'a> {
     Cancelled,
     Intervened(&'a mut TaskControl),
     TimedOut(TimeoutKind),
+}
+
+fn not_started(task: bool, error: impl Into<anyhow::Error>) -> anyhow::Error {
+    let error = error.into();
+    if task {
+        error.context(TaskRunError::NotStarted)
+    } else {
+        error
+    }
 }
 
 fn is_turn_activity(params: &Value, thread: &str, turn: &str) -> bool {
@@ -288,25 +297,32 @@ impl Subscription {
         }
     }
 
-    fn started_turn(&self, thread: &str) -> Option<String> {
+    fn started_turn(&self, thread: &str) -> anyhow::Result<Option<String>> {
         let queue = self.queue.lock().expect("event queue lock poisoned");
-        queue.iter().rev().find_map(|event| {
+        let mut started = None;
+        for event in queue.iter() {
             let Event::Notification(message) = event else {
-                return None;
+                continue;
             };
-            if message.method != "turn/started" || message.params["threadId"] != thread {
-                return None;
+            if message.method != "turn/started" {
+                continue;
             }
             let turn = &message.params["turn"];
-            let id = turn["id"].as_str()?;
-            (!id.is_empty()
-                && consistent_ids(&message.params, thread, id)
-                && turn
-                    .get("status")
-                    .is_none_or(|status| status == "inProgress")
-                && turn["error"].is_null())
-            .then(|| id.to_owned())
-        })
+            let id = turn["id"].as_str().context("Codex 启动通知缺少轮次标识")?;
+            ensure!(
+                !id.trim().is_empty()
+                    && message.params["threadId"] == thread
+                    && consistent_ids(&message.params, thread, id)
+                    && started.is_none_or(|previous| previous == id)
+                    && turn
+                        .get("status")
+                        .is_none_or(|status| status == "inProgress")
+                    && turn["error"].is_null(),
+                "Codex 启动通知无法确认唯一轮次"
+            );
+            started = Some(id);
+        }
+        Ok(started.map(str::to_owned))
     }
 }
 
@@ -651,9 +667,11 @@ impl Manager {
         cancel: &Cancellation,
         mut emit: impl FnMut(Value) + Send,
     ) -> anyhow::Result<String> {
+        let task = control.is_some();
+        let setup_error = |error| not_started(task, error);
         let (client, lease) = tokio::select! {
             _ = cancel.cancelled() => bail!("已停止"),
-            result = self.connect_session(config, Some(policy)) => result?,
+            result = self.connect_session(config, Some(policy)) => result.map_err(setup_error)?,
         };
         if policy.restricts_mcp() {
             let config = tokio::select! {
@@ -662,29 +680,35 @@ impl Manager {
                     "config/read",
                     json!({"cwd":request.thread["cwd"]}),
                     IO_TIMEOUT,
-                ) => result?,
+                ) => result.map_err(setup_error)?,
             };
-            request.disable_inherited_mcp(&config)?;
+            request
+                .disable_inherited_mcp(&config)
+                .map_err(|e| not_started(task, e))?;
         }
         ensure!(!cancel.is_cancelled(), "已停止");
         let expected = request.thread["threadId"]
             .as_str()
             .map(uuid::Uuid::parse_str)
             .transpose()
-            .context("原 Codex 会话标识无效")?;
+            .context("原 Codex 会话标识无效")
+            .map_err(|e| not_started(task, e))?;
         let persistent = request.thread["ephemeral"] != true;
         let method = request.method;
-        let (mut pending, frame) = client.prepare(method, request.thread)?;
+        let (mut pending, frame) = client
+            .prepare(method, request.thread)
+            .map_err(setup_error)?;
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 pending.cancel_thread(method, expected, lease)?;
                 bail!("已停止");
             }
-            result = pending.call(frame, REPLY_TIMEOUT) => result?,
+            result = pending.call(method, frame, REPLY_TIMEOUT) => result.map_err(setup_error)?,
         };
-        let thread = confirmed_thread(&result, method, expected)?;
-        let reply = async {
+        let thread =
+            confirmed_thread(&result, method, expected).map_err(|e| not_started(task, e))?;
+        let validation = (|| {
             if expected.is_some() {
                 let cwd = Path::new(request.turn["cwd"].as_str().context("缺少任务工作目录")?);
                 let paths = [result.get("cwd"), result["thread"].get("cwd")];
@@ -716,7 +740,10 @@ impl Manager {
                     .is_none_or(|value| value != persistent),
                 "Codex 会话持久化模式不匹配"
             );
-            policy.check_permissions(&result)?;
+            policy.check_permissions(&result)
+        })();
+        let reply = async {
+            validation.map_err(|e| not_started(task, e))?;
             ensure!(!cancel.is_cancelled(), "已停止");
             if persistent {
                 emit(json!({"kind":"thread","thread":thread}));
@@ -848,12 +875,23 @@ impl InFlight {
         removed
     }
 
-    async fn call(&mut self, frame: Frame, limit: Duration) -> Result<Value, Error> {
+    async fn call(&mut self, method: &str, frame: Frame, limit: Duration) -> Result<Value, Error> {
+        // A dropped response sender bypasses Pending::fail and its write-state check.
+        let lost_reply = |cause: Error| {
+            if method == "turn/start" {
+                Error::OutcomeUnknown {
+                    method: method.into(),
+                    cause: Box::new(cause),
+                }
+            } else {
+                cause
+            }
+        };
         let call = async {
             self.client.send(frame).await?;
             (&mut self.response)
                 .await
-                .map_err(|_| Error::Disconnected("响应通道已关闭".into()))?
+                .map_err(|_| lost_reply(Error::Disconnected("响应通道已关闭".into())))?
         };
         match timeout(limit, call).await {
             Ok(result) => result,
@@ -861,7 +899,9 @@ impl InFlight {
                 if let Some(pending) = self.remove() {
                     pending.fail(Error::Timeout);
                 }
-                (&mut self.response).await.unwrap_or(Err(Error::Timeout))
+                (&mut self.response)
+                    .await
+                    .unwrap_or_else(|_| Err(lost_reply(Error::Timeout)))
             }
         }
     }
@@ -1052,7 +1092,7 @@ impl Client {
         limit: Duration,
     ) -> Result<Value, Error> {
         let (mut pending, frame) = self.prepare(method, params)?;
-        pending.call(frame, limit).await
+        pending.call(method, frame, limit).await
     }
 
     fn prepare(&self, method: &str, params: Value) -> Result<(InFlight, Frame), Error> {
@@ -1123,12 +1163,18 @@ impl Client {
         emit: &mut (impl FnMut(Value) + Send),
     ) -> anyhow::Result<String> {
         params["threadId"] = json!(thread);
-        let cwd = PathBuf::from(params["cwd"].as_str().context("缺少任务工作目录")?);
+        let task = control.is_some();
+        let setup_error = |error| not_started(task, error);
+        let cwd = params["cwd"]
+            .as_str()
+            .context("缺少任务工作目录")
+            .map_err(setup_error)?;
+        let cwd = PathBuf::from(cwd);
         let validator = match params.get("outputSchema").cloned() {
             Some(schema) => Some(tokio::select! {
                 biased;
                 _ = cancel.cancelled() => bail!("已停止"),
-                result = resolve_validator(schema) => result?,
+                result = resolve_validator(schema) => result.map_err(setup_error)?,
             }),
             None => None,
         };
@@ -1136,23 +1182,40 @@ impl Client {
         // Notifications may arrive before the turn/start response.
         let mut events = self.subscribe(Route::Thread(thread.to_owned()));
         // Once submitted, obtain the server ID even if cancellation races the response.
-        let id = match self.request("turn/start", params, start_timeout).await {
+        let (id, failure) = match self.request("turn/start", params, start_timeout).await {
             Ok(started) => {
                 let turn = &started["turn"];
+                let notified = events.started_turn(thread)?;
                 let id = turn["id"]
                     .as_str()
-                    .filter(|id| !id.is_empty())
+                    .or(notified.as_deref())
+                    .filter(|id| !id.trim().is_empty())
                     .context("Codex 未确认轮次")?;
-                ensure!(consistent_ids(&started, thread, id), "Codex 轮次标识不匹配");
-                if turn["status"] != "inProgress" || !turn["error"].is_null() {
-                    return Err(turn_failure(&turn["error"]));
+                ensure!(
+                    consistent_ids(&started, thread, id)
+                        && notified.as_deref().is_none_or(|other| other == id),
+                    "Codex 轮次标识不匹配"
+                );
+                let failure = (turn["status"] != "inProgress" || !turn["error"].is_null())
+                    .then(|| turn_failure(&turn["error"]));
+                (id.to_owned(), failure)
+            }
+            Err(error) => {
+                if let Some(id) = events.started_turn(thread)? {
+                    if !matches!(error, Error::OutcomeUnknown { .. }) {
+                        return Err(error.into());
+                    }
+                    (id, None)
+                } else {
+                    // Pending::fail wraps transport failures after writing in OutcomeUnknown.
+                    let not_submitted = match &error {
+                        Error::Rpc(rpc) => matches!(rpc.code, -32602..=-32600 | -32001),
+                        Error::Disconnected(_) | Error::Timeout | Error::Protocol(_) => true,
+                        _ => false,
+                    };
+                    return Err(not_started(task && not_submitted, error));
                 }
-                id.to_owned()
             }
-            Err(error @ Error::OutcomeUnknown { .. }) => {
-                events.started_turn(thread).ok_or(error)?
-            }
-            Err(error) => return Err(error.into()),
         };
         let id = id.as_str();
         if let Some(control) = &mut control {
@@ -1161,6 +1224,9 @@ impl Client {
                 turn_id: Some(id.to_owned()),
                 instance: self.0.instance.get().cloned(),
             });
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         let mut turn = CodexTurn::new(thread, id, validator);
         turn.received(emit);
@@ -1810,6 +1876,108 @@ mod tests {
         };
         let request = policy.request(&RoleConfig::default(), &args, AgentSession::New, None, None)?;
         Ok((policy, request))
+    }
+
+    #[tokio::test]
+    async fn task_setup_failure_preserves_the_cause_and_allows_retry() -> anyhow::Result<()> {
+        let config = server(
+            r#"
+            assert.equal(method, 'thread/start');
+            send({id, error: {code: -32603, message: 'setup failed'}});
+            "#,
+        );
+        let (policy, request) = worker_new_request(&config.cwd)?;
+        let cancel = Cancellation::default();
+        let (_sender, control) = TaskControl::channel(&cancel);
+        let error = Manager::default()
+            .execute(config, policy, request, Some(control), &cancel, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TaskRunError>(),
+            Some(&TaskRunError::NotStarted)
+        );
+        assert!(matches!(error.downcast_ref::<Error>(), Some(Error::Rpc(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn turn_start_distinguishes_rejection_unknown_outcome_and_recovered_target()
+    -> anyhow::Result<()> {
+        let config = server(
+            r#"
+            assert.equal(method, 'turn/start');
+            const threadId = params.threadId;
+            const turn = {id: 'turn-1', status: 'inProgress'};
+            switch (params.scenario) {
+                case 'reject': return send({id, error: {code: -32602, message: 'invalid input'}});
+                case 'internal': return send({id, error: {code: -32603, message: 'internal'}});
+                case 'wrong': return send({id, result: {threadId: 'other', turn}});
+                case 'missing': return send({id, result: {threadId, turn: {}}});
+                case 'conflict':
+                    send({method: 'turn/started', params: {threadId, turn}});
+                    return send({id, result: {threadId, turn: {...turn, id: 'other'}}});
+                case 'failed':
+                    return send({id, result: {threadId, turn: {...turn, status: 'failed'}}});
+                case 'recover':
+                    send({method: 'turn/started', params: {threadId, turn}});
+                    return send({method: 'turn/completed', params: {
+                        threadId, turn: {...turn, status: 'interrupted'}
+                    }});
+                case 'lost': return process.exit(0);
+                default: assert.fail(params.scenario);
+            }
+            "#,
+        );
+        let manager = Manager::default();
+        let client = manager.connect(config).await?;
+        let cancel = Cancellation::default();
+        for scenario in [
+            "cwd", "reject", "internal", "wrong", "missing", "conflict", "failed", "recover",
+            "lost",
+        ] {
+            let (_sender, mut control) = TaskControl::channel(&cancel);
+            let (tx, rx) = std::sync::mpsc::channel();
+            control.record_stops(Box::new(move |target, _| {
+                tx.send(target.clone()).unwrap();
+                Ok(())
+            }));
+            let mut params = json!({"scenario":scenario, "cwd":"."});
+            if scenario == "cwd" {
+                params["cwd"] = Value::Null;
+            }
+            let error = client
+                .run_turn(
+                    "thread",
+                    params,
+                    Duration::from_secs(1),
+                    TurnWatchdog::for_session(SessionPurpose::Simplify),
+                    Some(control),
+                    &cancel,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<TaskRunError>().copied(),
+                matches!(scenario, "cwd" | "reject").then_some(TaskRunError::NotStarted),
+                "{scenario}: {error:#}"
+            );
+            if matches!(scenario, "failed" | "recover") {
+                let target = rx.try_recv()?;
+                assert_eq!(target.thread, "thread");
+                assert_eq!(target.turn_id.as_deref(), Some("turn-1"));
+            } else {
+                assert!(rx.try_recv().is_err(), "{scenario}");
+            }
+            if scenario == "lost" {
+                assert!(matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(Error::OutcomeUnknown { .. })
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
