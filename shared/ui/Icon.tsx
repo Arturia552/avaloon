@@ -1,4 +1,4 @@
-import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,lifecycle,Path2D,platform,reduceMotion,type AnimatedNode,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
+import {Animated,Canvas,cleanup,computed,createAnimatedValue,effect,lifecycle,Path2D,platform,reduceMotion,type AnimatedNode,type AnimatedValue,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
 import {iconDefs,type IconDef,type SymbolName} from './icons.generated';
 import {color,toneColor,type IconTone} from './tokens';
 import type {Provider} from '../agents';
@@ -94,42 +94,63 @@ function move(cx:CanvasRenderingContext2D,motion:string,phase:AnimatedNode){
   }
 }
 
+function isReactiveProp(obj:object,key:string):boolean{
+  const desc=Object.getOwnPropertyDescriptor(obj,key);
+  return !!desc && typeof desc.get==='function';
+}
+
+function canAnimateGlyph(p:GlyphProps):boolean{
+  if(isReactiveProp(p,'hovered') || !!p.hovered)return true;
+  const canBeCheck=isReactiveProp(p,'name') || p.name==='check';
+  const canBeSuccess=isReactiveProp(p,'tone') || p.tone==='success';
+  return canBeCheck && canBeSuccess;
+}
+
 export function Glyph(p:GlyphProps){
-  const animated=computed(()=>{
-    if(!p.hovered && !(p.name==='check' && p.tone==='success'))return;
-    if(reduceMotion() || lifecycle()!=='active')return;
-    return {phase:createAnimatedValue(0),motion:iconDefs[p.name].motion};
-  });
-  let disposed=false;
-  cleanup(()=>{disposed=true;});
-  effect(()=>{
-    const frame=animated();
-    if(!frame)return;
-    const duration=frame.motion==='spin'?500:frame.motion==='trace'?300:260;
-    let active=true;
-    let animation:CompositeAnimation|null=null;
-    queueMicrotask(()=>{
-      if(!active || disposed)return;
-      animation=Animated.timing(frame.phase,{toValue:1,duration,easing:'easeOut'});
-      void animation.start();
+  let activeName:(()=>SymbolName|undefined)|undefined;
+  let phase:AnimatedValue|undefined;
+  const getPhase=()=>phase??=(createAnimatedValue(0));
+  if(canAnimateGlyph(p)){
+    const current=computed<SymbolName|undefined>(()=>{
+      if(!p.hovered && !(p.name==='check' && p.tone==='success'))return undefined;
+      if(reduceMotion() || lifecycle()!=='active')return undefined;
+      return p.name;
     });
-    return ()=>{
-      active=false;
-      animation?.stop();
-    };
-  });
+    activeName=current;
+    let disposed=false;
+    cleanup(()=>{disposed=true;});
+    effect(()=>{
+      const name=current();
+      if(!name)return;
+      const value=getPhase();
+      const motion=iconDefs[name].motion;
+      const duration=motion==='spin'?500:motion==='trace'?300:260;
+      let active=true;
+      let animation:CompositeAnimation|null=null;
+      queueMicrotask(()=>{
+        if(!active || disposed)return;
+        value.set(0);
+        animation=Animated.timing(value,{toValue:1,duration,easing:'easeOut'});
+        void animation.start();
+      });
+      return ()=>{
+        active=false;
+        animation?.stop();
+      };
+    });
+  }
   return <Canvas accessible={false} style={{width:p.size??18,height:p.size??18,pointerEvents:'none'}} draw={cx=>{
     const def:IconDef=iconDefs[p.name];
     const size=p.size??18;
     const highlighted=!!p.hovered || !!p.selected;
     const accent=highlighted && (!p.tone || p.tone==='default' || p.tone==='muted');
     const ink=p.ink??(accent?color.accent:toneColor(p.tone));
-    const frame=animated();
+    const currentPhase=activeName?.()?getPhase():undefined;
     cx.scale(size/24,size/24);
     cx.lineWidth=p.strokeWidth??def.weight??((size<16?2.1:size<=18?1.95:size===20?1.85:1.75)+(platform.desktop?0:.1));
     cx.strokeStyle=ink;cx.fillStyle=ink;cx.lineCap='round';cx.lineJoin='round';
     const whole=!def.detail || ['spin','reverse','rotate','send','down'].includes(def.motion);
-    if(frame && whole)move(cx,def.motion,frame.phase);
+    if(currentPhase && whole)move(cx,def.motion,currentPhase);
     const drawPart=(key:string,d:string)=>{
       const path=getPath(key,d);
       if(def.fill)cx.fill(path);
@@ -142,7 +163,7 @@ export function Glyph(p:GlyphProps){
     };
     drawPart(p.name,def.d);
     if(def.detail){
-      if(frame && !whole)move(cx,def.motion,frame.phase);
+      if(currentPhase && !whole)move(cx,def.motion,currentPhase);
       drawPart(p.name+':detail',def.detail);
     }
   }}/>;

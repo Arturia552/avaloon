@@ -135,7 +135,11 @@
       "media-overflow-scrim": "rgba(22, 24, 23, 0.54)",
       "code-inline-surface": "rgba(30, 32, 31, 0.07)",
       "code-block-surface": "rgba(255, 255, 255, 0.80)",
-      "code-block-border": "rgba(47, 107, 112, 0.14)"
+      "code-block-border": "rgba(47, 107, 112, 0.14)",
+      "brand-ink": "#0d1019",
+      "brand-mint": "#4ce9c4",
+      "brand-mint-secondary": "#32b69c",
+      "brand-backdrop": "#e3efef"
     },
     "dark": {
       "background": "#141514",
@@ -268,7 +272,11 @@
       "media-overflow-scrim": "rgba(12, 13, 12, 0.62)",
       "code-inline-surface": "rgba(14, 16, 15, 0.46)",
       "code-block-surface": "rgba(16, 18, 17, 0.64)",
-      "code-block-border": "rgba(114, 183, 187, 0.16)"
+      "code-block-border": "rgba(114, 183, 187, 0.16)",
+      "brand-ink": "#0d1019",
+      "brand-mint": "#4ce9c4",
+      "brand-mint-secondary": "#32b69c",
+      "brand-backdrop": "#427e75"
     }
   }
 }

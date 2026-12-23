@@ -12,7 +12,7 @@ import {DesktopDialogContext} from './Dialog';
 import {Glyph} from './Icon';
 import {iconDefs} from './icons.generated';
 import {
-  codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,softShadow,space,spring,statusToneColor,tabular,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
+  codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,softShadow,spring,statusToneColor,tabular,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
 } from './tokens';
 
 export {
@@ -57,9 +57,9 @@ export type SplitGroupProps=Omit<ResizablePanelGroupProps,'handleClass'|'handleT
 /** Styled resizable panel group with subtle hover drag handles. */
 export function SplitGroup(p:SplitGroupProps){
   const [local,rest]=split(p,['showThumb','subtleHandle','onReset']);
-  const trans=reduceMotion()?'':' transition';
+  const trans=()=>reduceMotion()?'':' transition';
   const line=()=>(local.subtleHandle??true)
-    ? 'bg-transparent group-hover:bg-input/80 group-focus-visible:bg-ring group-active:bg-ring'+trans
+    ? 'bg-transparent group-hover:bg-input/80 group-focus-visible:bg-ring group-active:bg-ring'+trans()
     : 'bg-border group-hover:bg-input group-focus-visible:bg-ring group-active:bg-ring';
   const handles=new Map<string,JSX.Element>();
   cleanup(()=>{handles.clear();});
@@ -71,10 +71,10 @@ export function SplitGroup(p:SplitGroupProps){
       let view=handles.get(key);
       if(!view){
         const testID=label?'reset-'+label:undefined;
-        const style:ViewStyle=axis==='vertical'?{width:'100%',height:1}:{width:1,height:'100%'};
+        const cls=axis==='vertical'?'w-full h-[1px]':'w-[1px] h-full';
         // Keep the same View across ResizeHandleState changes so double-click targets one NodeId.
         let resetOnDown=false;
-        view=<View focusable={false} testID={testID} style={style} hitSlop={4}
+        view=<View focusable={false} testID={testID} class={cls} hitSlop={4}
           onPressDown={e=>{
             resetOnDown=!p.disabled && e.clickCount===2;
             if(resetOnDown)local.onReset();
@@ -86,7 +86,7 @@ export function SplitGroup(p:SplitGroupProps){
     }}
     handleClass={(p.axis==='vertical'?'flex-col ':'flex-row ')+line()}
     handleThumbClass={(local.showThumb??true)
-      ? 'h-6 w-[3px] rounded-full bg-muted-foreground opacity-0 group-hover:opacity-40 group-focus-visible:opacity-100 group-active:opacity-70'+trans
+      ? 'h-6 w-[3px] rounded-full bg-muted-foreground opacity-0 group-hover:opacity-40 group-focus-visible:opacity-100 group-active:opacity-70'+trans()
       : undefined}/>;
 }
 
@@ -248,7 +248,7 @@ export function AppTab(p:AppTabProps){
         'text-foreground':!!local.selected,
         'text-muted-foreground group-hover:text-foreground':!local.selected
       }}>{local.label}</Text>
-    <If when={local.dot}>{dot=><View style={{flexShrink:0}}><StatusDot tone={dot()} pulse={local.dotPulse} activity={local.dotActivity}/></View>}</If>
+    <If when={local.dot}>{dot=><View class="shrink-0"><StatusDot tone={dot()} pulse={local.dotPulse} activity={local.dotActivity}/></View>}</If>
   </Tab>;
 }
 
@@ -349,7 +349,7 @@ export function AppSwitch(p:AppSwitchProps){
   </Switch>;
 }
 
-function createAuroraPhase(duration:()=>number){
+function createAuroraPhase(duration:()=>number,frameRate?:number){
   const phase=createAnimatedValue(0.25);
   let disposed=false;
   cleanup(()=>{disposed=true;});
@@ -364,7 +364,7 @@ function createAuroraPhase(duration:()=>number){
       started=true;
       phase.set(0);
       loop=Animated.loop(Animated.sequence([
-        Animated.timing(phase,{toValue:1,duration:dur,easing:'linear'}),
+        Animated.timing(phase,{toValue:1,duration:dur,easing:'linear',...(frameRate!==undefined?{frameRate}:{})}),
         Animated.timing(phase,{toValue:0,duration:0})
       ]));
       void loop.start();
@@ -386,7 +386,7 @@ export interface StatusDotProps{
 }
 
 function StatusLight(p:{tone:SemanticTone;waiting:boolean;intensity:AuroraIntensity}){
-  const phase=createAuroraPhase(()=>p.waiting?auroraMotion.waiting:auroraMotion.running);
+  const phase=createAuroraPhase(()=>p.waiting?auroraMotion.waiting:auroraMotion.running,30);
   const breath=phase.interpolate({inputRange:[0,0.42,1],outputRange:[0,1,0],easing:'easeInOut'});
   const ripple=phase.interpolate({inputRange:[0,0.22,0.86,1],outputRange:[0,1,0,0],easing:'easeInOut'});
   const target=computed(()=>p.intensity==='strong'?1:0);
@@ -430,9 +430,8 @@ function StatusLight(p:{tone:SemanticTone;waiting:boolean;intensity:AuroraIntens
   const spread=strength('ripple').add(-1);
   const scale=strength('scale').add(-1.1);
   const haloColor=()=>dotToneColor(p.tone);
-  return <View accessible={false} class="w-[7px] h-[7px]" style={{position:'relative',pointerEvents:'none'}}>
-    <View class="rounded-full" style={{
-      position:'absolute',top:0,left:0,right:0,bottom:0,
+  return <View accessible={false} class="relative w-[7px] h-[7px]" style={{pointerEvents:'none'}}>
+    <View class="absolute inset-0 rounded-full" style={{
       ...(p.waiting
         ? {backgroundColor:'transparent',borderWidth:0.8,borderColor:withAlpha(haloColor(),0.72),opacity:ripple.mul(glow.mul(0.6).add(0.14)),
           transform:[{scale:phase.mul(spread.mul(0.58)).add(1)}]}
@@ -481,15 +480,15 @@ export function AppSelect(p:AppSelectProps){
     const slop=triggerHitSlop();
     if(custom!=null){
       return slop
-        ? <View hitSlop={slop} class={'flex-row items-center'+(clipTrigger()?' overflow-hidden':'')}
-            style={{minWidth:0,flexShrink:1,alignSelf:'stretch'}}>
+        ? <View hitSlop={slop} class={'flex-row items-center self-stretch'+(clipTrigger()?' overflow-hidden':'')}
+            style={{minWidth:0,flexShrink:1}}>
             {custom}
           </View>
         : custom;
     }
-    return <View hitSlop={slop} class={`flex-row items-center ${local.compact?layoutSpace.tightGap:layoutSpace.inlineGap}`}
-      style={slop?{minWidth:0,flexShrink:1,alignSelf:'stretch'}:undefined}>
-      <Text class={`${typeClass.label} text-foreground`} style={{numberOfLines:1}}>
+    return <View hitSlop={slop} class={`flex-row items-center ${local.compact?layoutSpace.tightGap:layoutSpace.inlineGap}${slop?' self-stretch':''}`}
+      style={slop?{minWidth:0,flexShrink:1}:undefined}>
+      <Text class={`${typeClass.label} text-foreground line-clamp-1`}>
         {rest.items?.find(i=>i.value===rest.value)?.title ?? rest.placeholder ?? '请选择'}
       </Text>
       <Glyph name="chevronDown" size={14} tone="muted"/>
@@ -617,7 +616,7 @@ function ProgressRibbon(p:Omit<AppProgressProps,'accessibilityLabel'> & {accessi
       started=true;
       phase.set(0);
       loop=Animated.loop(Animated.sequence([
-        Animated.timing(phase,{toValue:1,duration,easing:'linear'}),
+        Animated.timing(phase,{toValue:1,duration,easing:'linear',frameRate:30}),
         Animated.timing(phase,{toValue:0,duration:0})
       ]));
       void loop.start();
@@ -690,7 +689,8 @@ export function TopProgressBar(p:TopProgressBarProps){
   return <If when={p.active}>
     <View importantForAccessibility={p.decorative?'no-hide-descendants':'auto'}
       accessibilityElementsHidden={!!p.decorative}
-      style={{position:'absolute',top:p.top??0,left:0,right:0,pointerEvents:'none',zIndex:p.zIndex??20}}>
+      class="absolute left-0 right-0"
+      style={{top:p.top??0,pointerEvents:'none',zIndex:p.zIndex??20}}>
       <ProgressRibbon thin indeterminate tone="primary" class="w-full" decorative={p.decorative} accessibilityLabel={p.accessibilityLabel}/>
     </View>
   </If>;
@@ -705,7 +705,7 @@ export interface FloatingStatusPillProps{
 /** Non-interactive floating activity badge anchored at the top center of a pane. */
 export function FloatingStatusPill(p:FloatingStatusPillProps){
   const enter=createMotion(reduceMotion()?{}:{enter:{...motions.fadeInDown,spring:spring.snappy}});
-  return <View style={{position:'absolute',top:space.md,left:0,right:0,alignItems:'center',pointerEvents:'none',zIndex:20}}>
+  return <View class="absolute top-3 left-0 right-0 items-center" style={{pointerEvents:'none',zIndex:20}}>
     <View style={{maxWidth:'95%',...enter.style}}>
       <View accessibilityLiveRegion="polite" accessibilityLabel={p.label}
         class={`flex-row items-center ${layoutSpace.inlineGap} ${layoutSpace.rowPad} rounded-full bg-popover`}
@@ -762,7 +762,7 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
     </Text>
   </View>;
   return <If when={visible()}>
-    <View style={{flexShrink:0,...enter.style}}>
+    <View class="shrink-0" style={enter.style}>
       <If when={!!p.onPress} else={pill()}>
         <Button accessibilityLabel={label()} accessibilityHint="打开远程访问设置" hitSlop={8}
           onPress={p.onPress}

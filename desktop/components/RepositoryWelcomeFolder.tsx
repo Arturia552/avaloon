@@ -64,7 +64,7 @@ export function RepositoryWelcomeFolder(p:{mobile:boolean;addFeedback:()=>number
       if(!active || disposed)return;
       started=true;
       loop=Animated.loop(Animated.sequence([
-        Animated.timing(idle,{toValue:1,duration:4800,easing:'linear'}),
+        Animated.timing(idle,{toValue:1,duration:4800,easing:'linear',frameRate:30}),
         Animated.timing(idle,{toValue:0,duration:0})
       ]));
       void loop.start();

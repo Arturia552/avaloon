@@ -126,7 +126,7 @@ export function ConfirmDialogHost(){
             submitBehavior="submit" onSubmit={()=>{if(submit && !missing())finish(submit.id);}}/>
         </If>
         <View style={dialogStyles.actions}>
-          <Each of={actions}>{action=>
+          <Each of={actions} key={a=>a.id}>{action=>
             <Action label={action().label} disabled={action().role!=='cancel' && missing()}
               variant={action().role==='cancel'?'ghost':action().role==='destructive'?'danger':'primary'}
               onPress={()=>finish(action().id)}/>

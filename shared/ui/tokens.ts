@@ -278,7 +278,11 @@ export const color={
   get mediaOverflowScrim(){return token('media-overflow-scrim');},
   get codeInlineSurface(){return token('code-inline-surface');},
   get codeBlockSurface(){return token('code-block-surface');},
-  get codeBlockBorder(){return token('code-block-border');}
+  get codeBlockBorder(){return token('code-block-border');},
+  get brandInk(){return token('brand-ink');},
+  get brandMint(){return token('brand-mint');},
+  get brandMintSecondary(){return token('brand-mint-secondary');},
+  get brandBackdrop(){return token('brand-backdrop');}
 };
 
 /** Applies an opacity in [0, 1] to a resolved theme token color, returning #rrggbbaa. */

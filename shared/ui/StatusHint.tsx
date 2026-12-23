@@ -1,14 +1,21 @@
-import {cleanup,inputModality,safeAreaInsets,signal,Text,untracked,View,windowSize,type JSX,type ViewStyle} from 'nsh';
-import {AppPopover,type AppPopoverProps} from './Menu';
+import {inputModality,safeAreaInsets,signal,Text,untracked,View,windowSize,type JSX,type ViewStyle} from 'nsh';
+import {HoverCard,type HoverCardProps,type Placement} from 'nsh/base';
 import {AppScroll} from './Primitives';
-import {chatType,focusRingClass,layoutSpace,mobileTouchSize,space,tabular,textScale,typeScale} from './tokens';
+import {chatType,focusRingClass,layoutSpace,mobileTouchSize,popupEdgeStyle,popupSurface,space,tabular,textScale,typeScale} from './tokens';
+
+function edgeForPlacement(placement?:Placement):'top'|'bottom'|'left'|'right'{
+  if(placement==='top')return 'bottom';
+  if(placement==='left')return 'right';
+  if(placement==='right')return 'left';
+  return 'top';
+}
 
 export interface StatusHintProps{
   label:string;
   description?:string;
   progress?:number|null;
   trigger:JSX.Element;
-  placement?:AppPopoverProps['placement'];
+  placement?:HoverCardProps['placement'];
   style?:ViewStyle;
 }
 
@@ -16,38 +23,36 @@ export function StatusHint(p:StatusHintProps){
   const open=signal(false);
   const insets=safeAreaInsets();
   const touch=mobileTouchSize();
-  const hitSlop=signal<{top:number;bottom:number;left:number;right:number}|undefined>(undefined);
+  const hitSlop=touch?signal<{top:number;bottom:number;left:number;right:number}|undefined>(undefined):undefined;
   const margin=space.md;
+  const placement=():Placement=>p.placement??'top';
+  const edgeStyle=()=>popupEdgeStyle(edgeForPlacement(placement()));
   const maxWidth=()=>Math.min(280*textScale(),Math.max(0,windowSize().width-insets().left-insets().right-2*margin));
   const progressValue=()=>{
     const value=p.progress;
     return value!=null && Number.isFinite(value) && value>=0 && value<=100?{text:value+'%'}:undefined;
   };
 
-  let focused=false;
-  let closeTimer:ReturnType<typeof setTimeout>|undefined;
-  function cancelClose(){
-    if(closeTimer!==undefined)clearTimeout(closeTimer);
-    closeTimer=undefined;
-  }
-  cleanup(cancelClose);
-  function setOpen(next:boolean){
-    cancelClose();
-    open.set(next);
-  }
-  function leave(){
-    cancelClose();
-    if(!focused)closeTimer=setTimeout(()=>setOpen(false),150);
-  }
+  let keyboardFocused=false;
 
-  return <AppPopover open={open()} onOpenChange={e=>setOpen(e.open)}
-    placement={p.placement??'top'} offset={space.sm} margin={margin} padding={0}
-    style={p.style} popupStyle={{maxWidth:maxWidth()}}
+  return <HoverCard open={open()}
+    openDelay={0}
+    closeDelay={150}
+    onOpenChange={e=>{
+      if(!e.open && e.reason==='hover' && keyboardFocused)return;
+      if(!e.open)keyboardFocused=false;
+      open.set(e.open);
+    }}
+    placement={placement()} align="center" offset={space.sm} margin={margin}
+    style={p.style}
+    popupStyle={popupSurface({padding:0,overflow:'hidden',maxWidth:maxWidth()})}
+    popupStartingStyle={edgeStyle()}
+    popupEndingStyle={edgeStyle()}
     trigger={
       <View role="button" focusable class={'rounded-md '+focusRingClass}
         accessibilityLabel={p.label} accessibilityDescription={p.description}
         accessibilityValue={progressValue()} accessibilityState={{expanded:open()}}
-        hitSlop={hitSlop()} onLayout={touch?e=>{
+        hitSlop={hitSlop?.()} onLayout={touch && hitSlop?e=>{
           const {width,height}=e.bounds.size;
           const x=Math.max(0,Math.ceil((touch-width)/2));
           const y=Math.max(0,Math.ceil((touch-height)/2));
@@ -55,30 +60,27 @@ export function StatusHint(p:StatusHintProps){
           if(prev && prev.top===y && prev.bottom===y && prev.left===x && prev.right===x)return;
           hitSlop.set({top:y,bottom:y,left:x,right:x});
         }:undefined}
-        onMouseEnter={()=>setOpen(true)} onMouseLeave={leave}
         onFocus={()=>{
-          focused=inputModality()==='keyboard';
-          if(focused)setOpen(true);
+          keyboardFocused=inputModality()==='keyboard';
+          if(keyboardFocused)open.set(true);
         }}
         onBlur={()=>{
-          if(focused)setOpen(false);
-          focused=false;
+          if(keyboardFocused)open.set(false);
+          keyboardFocused=false;
         }}>
         {p.trigger}
       </View>
     }>
-    <View onMouseEnter={cancelClose} onMouseLeave={leave}>
-      <AppScroll style={{maxHeight:windowSize().height/2}} contentClass={`${layoutSpace.tightGap} ${layoutSpace.rowPad}`}>
-        <View class="flex-row items-center justify-between gap-3">
-          <Text class="text-popover-foreground" style={{...chatType.role,minWidth:0,flexShrink:1}}>{p.label}</Text>
-          <If when={progressValue()}>{value=>
-            <Text class="text-action-soft-foreground" style={{...chatType.role,...tabular,flexShrink:0}}>{value().text}</Text>
-          }</If>
-        </View>
-        <If when={p.description}>{description=>
-          <Text class="text-muted-foreground" style={touch?{fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight}:typeScale.caption}>{description()}</Text>
+    <AppScroll style={{maxHeight:windowSize().height/2}} contentClass={`${layoutSpace.tightGap} ${layoutSpace.rowPad}`}>
+      <View class="flex-row items-center justify-between gap-3">
+        <Text class="text-popover-foreground" style={{...chatType.role,minWidth:0,flexShrink:1}}>{p.label}</Text>
+        <If when={progressValue()}>{value=>
+          <Text class="text-action-soft-foreground shrink-0" style={{...chatType.role,...tabular}}>{value().text}</Text>
         }</If>
-      </AppScroll>
-    </View>
-  </AppPopover>;
+      </View>
+      <If when={p.description}>{description=>
+        <Text class="text-muted-foreground" style={touch?{fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight}:typeScale.caption}>{description()}</Text>
+      }</If>
+    </AppScroll>
+  </HoverCard>;
 }

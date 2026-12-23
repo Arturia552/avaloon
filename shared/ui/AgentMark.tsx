@@ -1,9 +1,8 @@
-import {Animated,Canvas,cleanup,colorScheme,createAnimatedValue,effect,lifecycle,Path2D,reduceMotion,signal,type AnimatedNode,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
+import {Animated,Canvas,cleanup,createAnimatedValue,effect,lifecycle,Path2D,reduceMotion,signal,type AnimatedNode,type CanvasRenderingContext2D,type CompositeAnimation} from 'nsh';
 import {brandPaths,iconDefs} from './icons.generated';
 import {isMotionActive} from './Primitives';
 import {color,statusToneColor,withAlpha,type SemanticTone} from './tokens';
 
-const black='#0d1019',mint='#4ce9c4';
 const body=new Path2D(brandPaths.body),tail=new Path2D(brandPaths.tail);
 const eyes=new Path2D(brandPaths.eyes),nose=new Path2D(brandPaths.nose),whiskers=new Path2D(brandPaths.whiskers);
 const head=brandPaths.head.match(/\d+/g)!.map(Number);
@@ -30,7 +29,7 @@ function phaseLoop(duration:number,enabled:()=>boolean){
       if(!active || disposed)return;
       started=true;
       loop=Animated.loop(Animated.sequence([
-        Animated.timing(phase,{toValue:1,duration,easing:'linear'}),
+        Animated.timing(phase,{toValue:1,duration,easing:'linear',frameRate:30}),
         Animated.timing(phase,{toValue:0,duration:0})
       ]));
       void loop.start();
@@ -45,6 +44,8 @@ function phaseLoop(duration:number,enabled:()=>boolean){
 }
 
 function weave(cx:CanvasRenderingContext2D,phase:AnimatedNode,large:boolean,accent=color.accent){
+  const mint=large?color.brandMint:accent;
+  const mintSecondary=large?color.brandMintSecondary:accent;
   cx.save();
   cx.rotate(phase.mul(Math.PI));
   const count=large?8:3;
@@ -52,12 +53,12 @@ function weave(cx:CanvasRenderingContext2D,phase:AnimatedNode,large:boolean,acce
   for(let i=0;i<count;i++){
     cx.beginPath();
     cx.ellipse(0,0,9.6,large?4+i*.32:4.7,i*Math.PI/count,0,turn);
-    cx.strokeStyle=large?(i%2?mint:'#32b69c'):withAlpha(accent,i===0?1:.8);
+    cx.strokeStyle=large?(i%2?mint:mintSecondary):withAlpha(accent,i===0?1:.8);
     cx.stroke();
   }
   cx.scale(.38,.38);
   cx.translate(-11.5,-12.5);
-  cx.fillStyle=large?mint:accent;
+  cx.fillStyle=mint;
   cx.fill(star);
   cx.restore();
 }
@@ -118,15 +119,16 @@ export function AgentWelcome(p:{size:number}){
   const blink=idle.interpolate({inputRange:[0,.47,.49,.51,1],outputRange:[1,1,.04,1,1]}).mul(wake);
   const sway=idle.interpolate({inputRange:[0,.25,.5,.75,1],outputRange:[0,1,0,-1,0],easing:'easeInOut'});
   const points=head.map((v,i)=>morph.mul(orb[i]-v).add(v));
-  return <Canvas testID="agent-welcome" accessible={false}
+  return <Canvas testID="agent-welcome" accessible={false} class="mb-3 shrink-0"
     onMouseEnter={()=>hovered.set(true)} onMouseLeave={()=>hovered.set(false)}
-    style={{width:p.size*2,height:p.size,marginBottom:12,flexShrink:0}} draw={cx=>{
+    style={{width:p.size*2,height:p.size}} draw={cx=>{
+      const ink=color.brandInk,mint=color.brandMint;
       const unit=p.size/1254;
       cx.scale(unit,unit);
       cx.translate(1254,627);
       cx.beginPath();
       cx.ellipse(0,0,576,576,0,0,turn);
-      cx.fillStyle=colorScheme()==='dark'?'#427e75':color.actionSoft;
+      cx.fillStyle=color.brandBackdrop;
       cx.fill();
       cx.lineWidth=8;
       for(const side of [-1,1]){
@@ -149,7 +151,7 @@ export function AgentWelcome(p:{size:number}){
       const scale=morph.mul(.46).add(1);
       cx.scale(scale,scale);
       cx.translate(morph.mul(200).sub(610),morph.mul(275).sub(605));
-      cx.fillStyle=black;
+      cx.fillStyle=ink;
       cx.save();
       cx.globalAlpha=cat;
       cx.fill(body);
@@ -158,7 +160,7 @@ export function AgentWelcome(p:{size:number}){
       cx.translate(-690,-1080);
       cx.lineCap='round';
       cx.lineWidth=89;
-      cx.strokeStyle=black;
+      cx.strokeStyle=ink;
       cx.setLineDash([1100,1100]);
       cx.lineDashOffset=wake.mul(-1100).add(1100);
       cx.stroke(tail);
@@ -179,7 +181,7 @@ export function AgentWelcome(p:{size:number}){
       cx.scale(1,blink);
       cx.translate(0,-375);
       cx.fill(eyes);
-      cx.fillStyle=black;
+      cx.fillStyle=ink;
       cx.beginPath();
       cx.ellipse(426,354,13,35,.23,0,turn);
       cx.ellipse(579,392,9,28,.23,0,turn);
@@ -219,7 +221,7 @@ export function AgentStatus(p:{state:AgentState;size?:number;active?:boolean;ton
     };
   });
   const size=()=>p.size??18;
-  return <Canvas testID={'agent-'+p.state} accessible={false} style={{width:size()*(network()?2:1),height:size(),flexShrink:0,pointerEvents:'none'}} draw={cx=>{
+  return <Canvas testID={'agent-'+p.state} accessible={false} class="shrink-0" style={{width:size()*(network()?2:1),height:size(),pointerEvents:'none'}} draw={cx=>{
     const state=p.state;
     const explicit=p.tone?statusToneColor(p.tone):undefined;
     cx.scale(size()/24,size()/24);
