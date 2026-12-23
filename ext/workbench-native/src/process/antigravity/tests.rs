@@ -2174,3 +2174,149 @@ Quota info unavailable
         );
     }
 }
+
+mod version_baseline_tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_version_handles_common_formats_and_rejects_invalid() {
+        for (raw, expected) in [
+            ("1.6.3", Some((1, 6, 3))),
+            ("1.6.2", Some((1, 6, 2))),
+            ("1.6.1", Some((1, 6, 1))),
+            ("v1.6.2", Some((1, 6, 2))),
+            ("V1.6.3", Some((1, 6, 3))),
+            ("agy 1.6.2", Some((1, 6, 2))),
+            ("agy v1.6.2 (commit abc123)", Some((1, 6, 2))),
+            ("Antigravity 1.6.2\n", Some((1, 6, 2))),
+            ("1.6.2-rc.1", Some((1, 6, 2))),
+            ("v1.6.2-beta.2+build.9", Some((1, 6, 2))),
+            ("1.6.2+meta.1", Some((1, 6, 2))),
+            ("  agy   1.10.0  ", Some((1, 10, 0))),
+            ("", None),
+            ("   ", None),
+            ("agy", None),
+            ("unknown", None),
+            ("1.6", None),
+            ("1.6.2.1", None),
+            ("127.0.0.1", None),
+            ("v1.6.2x", None),
+            ("1.6.2-", None),
+            ("1.6.2+", None),
+            ("+1.6.2", None),
+            ("vv1.6.2", None),
+        ] {
+            assert_eq!(parse_cli_version(raw), expected, "input {raw:?}");
+        }
+    }
+
+    #[test]
+    fn is_version_supported_checks_min_cli_version_boundaries() {
+        assert_eq!(MIN_CLI_VERSION, "1.6.2");
+        assert_eq!(parse_cli_version(MIN_CLI_VERSION), Some((1, 6, 2)));
+
+        for unsupported in [
+            "1.6.1",
+            "v1.6.1",
+            "agy 1.6.1",
+            "1.6.1-rc.1",
+            "1.5.31",
+            "0.9.9",
+        ] {
+            assert_eq!(
+                is_version_supported(unsupported),
+                Some(false),
+                "expected unsupported for {unsupported:?}"
+            );
+        }
+
+        for supported in [
+            "1.6.2",
+            "v1.6.2",
+            "agy 1.6.2",
+            "1.6.2-rc.1",
+            "1.6.3",
+            "v1.6.3",
+            "1.10.0",
+            "2.0.0",
+        ] {
+            assert_eq!(
+                is_version_supported(supported),
+                Some(true),
+                "expected supported for {supported:?}"
+            );
+        }
+
+        for unknown in ["", "   ", "unknown", "1.6", "1.6.2.1"] {
+            assert_eq!(
+                is_version_supported(unknown),
+                None,
+                "expected unknown for {unknown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_initialize_reuses_cli_version_parser_for_steer() {
+        for (name, version, expected_steer) in [
+            ("Antigravity ACP Server", "1.4.9", false),
+            ("Antigravity ACP Server", "1.5.0", true),
+            ("Antigravity ACP Server", "v1.5.0", true),
+            ("Antigravity ACP Server", "agy 1.5.31", true),
+            ("Antigravity ACP Server", "1.5.0-rc.1", true),
+            ("Antigravity ACP Server", "1.6.2", true),
+            ("Antigravity ACP Server", "", false),
+            ("Antigravity ACP Server", "unknown", false),
+            ("Other ACP Server", "1.6.2", false),
+        ] {
+            let hello = json!({
+                "agentInfo": {
+                    "name": name,
+                    "version": version,
+                }
+            });
+            let caps = AntigravityCapabilities::from_initialize(&hello);
+            assert_eq!(
+                caps.steer, expected_steer,
+                "name={name:?}, version={version:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_session_missing_mcp_http_error_mentions_min_cli_version() -> Result<()> {
+        let endpoint = BoardMcpEndpoint::new("http://127.0.0.1:41001/mcp", "tok-min-ver");
+        let manager = Manager::new();
+        let (res, _) = manager
+            .execute(
+                scripted(&[json!(["initialize", {}, {
+                    "protocolVersion": 1,
+                    "agentCapabilities": { "mcpCapabilities": { "http": false } }
+                }])]),
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: None,
+                    prompt: "go",
+                    schema: None,
+                    images: &[],
+                },
+                &RoleConfig::default(),
+                AgentSession::New,
+                CodexPolicy::Worker(crate::process::Subagents::Disabled),
+                Some(&endpoint),
+                None,
+                None,
+                &Cancellation::default(),
+                None,
+                None,
+                |_| {},
+            )
+            .await;
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("mcpCapabilities.http") && err.contains(&format!(">= {MIN_CLI_VERSION}")),
+            "expected >= {MIN_CLI_VERSION} upgrade guidance, got: {err}"
+        );
+        Ok(())
+    }
+}

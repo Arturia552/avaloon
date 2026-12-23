@@ -1004,6 +1004,52 @@ impl Prompt {
     }
 }
 
+/// Recommended minimum Antigravity CLI version baseline.
+pub(crate) const MIN_CLI_VERSION: &str = "1.6.2";
+const MIN_STEER_VERSION: (u32, u32, u32) = (1, 5, 0);
+
+#[must_use]
+pub(crate) fn parse_cli_version(raw: &str) -> Option<(u32, u32, u32)> {
+    raw.split_whitespace().find_map(parse_version_token)
+}
+
+fn parse_version_token(token: &str) -> Option<(u32, u32, u32)> {
+    let token = token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    let candidate = token.strip_prefix(['v', 'V']).unwrap_or(token);
+    let (core, suffix) = match candidate.find(['-', '+']) {
+        Some(idx) => (&candidate[..idx], Some(&candidate[idx + 1..])),
+        None => (candidate, None),
+    };
+    if let Some(suffix) = suffix
+        && (suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_')))
+    {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parse_version_part(parts.next()?)?;
+    let minor = parse_version_part(parts.next()?)?;
+    let patch = parse_version_part(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_version_part(part: &str) -> Option<u32> {
+    (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| part.parse::<u32>().ok())
+        .flatten()
+}
+
+#[must_use]
+pub(crate) fn is_version_supported(raw: &str) -> Option<bool> {
+    let min = parse_cli_version(MIN_CLI_VERSION)?;
+    parse_cli_version(raw).map(|version| version >= min)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AntigravityCapabilities {
     pub system_prompt_append: bool,
@@ -1027,13 +1073,10 @@ impl AntigravityCapabilities {
         // agy 1.5.0 introduced steering via a second session/prompt without a capability flag.
         let info = &hello["agentInfo"];
         let steer = info["name"] == "Antigravity ACP Server"
-            && info["version"].as_str().is_some_and(|version| {
-                let mut parts = version.split('.').map(|part| part.parse::<u32>());
-                matches!(
-                    (parts.next(), parts.next(), parts.next(), parts.next()),
-                    (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) if (major, minor) >= (1, 5)
-                )
-            });
+            && info["version"]
+                .as_str()
+                .and_then(parse_cli_version)
+                .is_some_and(|version| version >= MIN_STEER_VERSION);
         let image = agent_capabilities(hello)
             .and_then(|caps| {
                 caps.get("promptCapabilities")
@@ -2043,7 +2086,7 @@ async fn open_session(
     );
     ensure!(
         board_mcp.is_none() || caps.antigravity.mcp_http,
-        "Antigravity ACP 不支持 HTTP MCP（缺少 mcpCapabilities.http），请升级 Antigravity CLI"
+        "Antigravity ACP 不支持 HTTP MCP（缺少 mcpCapabilities.http），请升级 Antigravity CLI 至 >= {MIN_CLI_VERSION}"
     );
     match session {
         AgentSession::Resume { thread: id, .. } => {

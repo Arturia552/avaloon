@@ -209,10 +209,15 @@ fn system_info_with(
             antigravity.join().unwrap_or_default(),
         )
     });
+    let agy_version = antigravity.0.trim();
     let mut antigravity_obj = json!({
         "ready": antigravity.1,
-        "version": antigravity.0.trim(),
+        "version": agy_version,
+        "minVersion": process::antigravity::MIN_CLI_VERSION,
     });
+    if let Some(supported) = process::antigravity::is_version_supported(agy_version) {
+        antigravity_obj["versionSupported"] = json!(supported);
+    }
     if let Some(account) = antigravity.2
         && let Ok(value) = serde_json::to_value(account)
     {
@@ -1124,6 +1129,70 @@ mod tests {
 
             let dispatch_err = dispatch(&st, "/agent-options", &body, None).unwrap_err();
             assert_eq!(dispatch_err.to_string(), "字段 root 无效", "body {body}");
+        }
+
+        Ok(())
+    }
+
+    fn mock_system_probe_cmd(
+        target: SystemProbe,
+        agy_version: &str,
+        agy_logged_in: bool,
+    ) -> std::process::Command {
+        let mut cmd = std::process::Command::new("node");
+        match target {
+            SystemProbe::Codex => {
+                cmd.args(["-e", ""]);
+            }
+            SystemProbe::Git => {
+                cmd.args(["-e", "process.stdout.write('git version 2.47.0\\n')"]);
+            }
+            SystemProbe::Antigravity => {
+                cmd.args([
+                    "-e",
+                    "if (process.argv.includes('--version')) { process.stdout.write(process.env.MOCK_AGY_VERSION || ''); } else if (process.env.MOCK_AGY_LOGGED_IN === '1') { process.stdout.write('Logged in as dev@example.com\\n'); } else { process.exit(1); }",
+                ])
+                .env("MOCK_AGY_VERSION", agy_version)
+                .env("MOCK_AGY_LOGGED_IN", if agy_logged_in { "1" } else { "0" });
+            }
+        }
+        cmd
+    }
+
+    #[test]
+    fn system_info_with_reports_antigravity_min_version_and_support_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+
+        for (raw_version, logged_in, expected_ready, expected_supported) in [
+            ("1.6.1\n", true, true, Some(false)),
+            ("1.6.2\n", true, true, Some(true)),
+            ("agy v1.6.3\n", false, false, Some(true)),
+            ("", false, false, None),
+            ("custom-dev-build\n", true, true, None),
+        ] {
+            let info = system_info_with(&st, |target| {
+                mock_system_probe_cmd(target, raw_version, logged_in)
+            });
+            let agy = &info["antigravity"];
+            assert_eq!(
+                agy["version"],
+                json!(raw_version.trim()),
+                "raw={raw_version:?}"
+            );
+            assert_eq!(agy["ready"], json!(expected_ready), "raw={raw_version:?}");
+            assert_eq!(
+                agy["minVersion"],
+                json!(process::antigravity::MIN_CLI_VERSION),
+                "raw={raw_version:?}"
+            );
+            assert_eq!(
+                agy.get("versionSupported"),
+                expected_supported
+                    .map(|supported| json!(supported))
+                    .as_ref(),
+                "raw={raw_version:?}"
+            );
         }
 
         Ok(())

@@ -1,16 +1,30 @@
 # 工作台 CLI 会话验收
 
+## 推荐最低版本底线（agy >= 1.6.2）
+
+工作台将 Antigravity CLI 的推荐最低版本底线统一定义为 `MIN_CLI_VERSION = "1.6.2"`（见 `ext/workbench-native/src/process/antigravity.rs`），要求本机安装 `agy >= 1.6.2` 以涵盖以下关键能力与修复：
+
+- ADC token 自动刷新与会话鉴权稳定性；
+- ACP 流静默关闭挂死修复；
+- `useG1Credits` 额度策略生效；
+- 多工作区场景下的 `cwd` 切换修复；
+- `PreToolUse` 工具参数改写通知。
+
+版本检测遵循软告警原则：`/system` 接口的 `antigravity` 对象返回 `minVersion: "1.6.2"`，并在解析出有效版本号时返回 `versionSupported: bool`（未安装或版本号无法解析时省略该字段，避免误判）。桌面端与移动端「运行环境」面板检测到已安装且 `versionSupported === false` 时展示柔和升级提示行，不阻断引擎就绪态与账号操作；若会话需挂载回环 MCP 而 `initialize` 缺少 `mcpCapabilities.http`，则直接报错并明确提示升级 Antigravity CLI 至 `>= 1.6.2`。
+
 ## Antigravity ACP 常驻进程池与多会话并发
 
-工作台参考 Codex App Server 的常驻进程池机制，通过 `agy acp --process-per-session` 实现单进程多会话并发复用：
+工作台参考 Codex App Server 的常驻进程池机制，按调用负载区分重型多会话并发与单进程轻量探测两种模式：
 
 - `State` 与 `Agent` 共享 `acp_servers`（`Arc<process::antigravity::Manager>`），`Agent` 持有 `SharedWorkerGuard`。工作台退出时在 `bridge::shutdown_state` 与 `State::drop` 调用 `acp_servers.close_all()` 统一回收常驻进程。
-- `Cli::Antigravity` 的 `run_session_async`、`agy_options` 与 `agy_usage_async` 均接入 `acp_servers`，子进程启动目录固定为 `server_dir`，各会话在 `session/new`、`session/resume`/`session/load`、`session/fork` 中各自传入工作区 `cwd`。
+- **双模式进程池（`server.rs::Config.process_mode`）**：重型并发执行（`run_session_async` 承载的协调员、任务执行/续跑/派生、冲突解决、验证分析与复盘）保持 `ProcessMode::ProcessPerSession`（`agy acp --process-per-session`），避免重型任务互相干扰；轻量探测与预测路径（`agy_options`、`agy_lowest_effort_async`、`agy_usage_async`、`run_composer_predict_async`）改用单进程模式 `ProcessMode::SingleProcess`（仅启动 `agy acp`），配合默认选项短 TTL 缓存降低冷启动与多进程开销。子进程启动目录固定为 `server_dir`，各会话在 `session/new`、`session/resume`/`session/load`、`session/fork` 中各自传入工作区 `cwd`。
+- **`workbench_board` Eager 直载**：内置回环 MCP 服务（`board_mcp/tools.rs`）的 5 个工具统一附带 `"_meta": {"antigravity/alwaysLoad": true}`；ACP 会话在注入 `board_mcp` 时，于 `session/new`、`session/resume`/`session/load` 与 `session/fork` 中非破坏式合并 `_meta.antigravity.eagerMcpServers: ["workbench_board"]`（保留既有 `_meta.antigravity.systemPrompt` 与 `_meta.jetbrains.air.fork`），使公告板与仓库记忆工具首轮直载可用。
+- **原生对话自动会话标题**：`antigravity.rs` 解析 `sessionUpdate == "session_info_update"` 后发出内部事件 `{"kind": "session_title", "title": "..."}`（`timeline::skip_agent_event` 跳过入库），仅在原生对话模式（`PreparedMode::NativeDirect`）消费并通过 `coordinator_usage` 的 `autoTitle` 追踪已自动应用的标题（无需数据库 Schema 迁移），绝不覆盖用户手动 `rename` 后的标题。
 - Windows 下 Antigravity 在保留既有 `GIT_CONFIG_COUNT` 的前提下为常驻进程附加 `safe.directory=*`，以覆盖多工作区目录；Codex 保持原有按工作区设置的 `git_safe_directory(&cwd)` 不变。
 - Worker 路径通过 `SharedWorkerGuard::acquire` 获取稳定守卫环境（`PATH`/`CARGO`/`RUSTC_WRAPPER`）与引用计数 `WorktreeGuardLease`，并持有租约直至会话完成 `session/close` 后释放，使并行多工作区 Worker 共享单个 ACP 进程 PID。
 - 单会话取消仅发送 `session/cancel` 并在轮次结束后调用 `session/close` 释放该会话，不影响同进程内的并发同伴会话。`quota.rs::antigravity_quota` 兼容识别 `antigravity::Error::NotInstalled` 与 `Timeout`。
 
-核心回归入口包括 `antigravity_parallel_worktrees_share_a_process_and_cancel_only_one_session`、`agent_cleans_agy_ephemeral_sessions_and_skips_when_only_mock_is_set`、`tests::coordinator::*`、`antigravity_branch_repair_second_reuse_and_fork_failure_fallback`、`quota::tests::agy_refresh_is_independent_and_respects_newer_acp_updates`、`process::antigravity::tests::*` 与 `validation::tests::*`。
+核心回归入口包括 `antigravity_parallel_worktrees_share_a_process_and_cancel_only_one_session`、`agent_cleans_agy_ephemeral_sessions_and_skips_when_only_mock_is_set`、`tests::coordinator::*`、`antigravity_branch_repair_second_reuse_and_fork_failure_fallback`、`quota::tests::agy_refresh_is_independent_and_respects_newer_acp_updates`、`process::antigravity::tests::*`（含 `version_baseline_tests`、`eager_usage_tool_tests`、`probe_pool_tests`、`auto_title_tests`）、`bridge::tests::*` 与 `validation::tests::*`。
 
 ## Antigravity 任务按轮次派生
 
@@ -22,11 +36,12 @@
 
 ## 当前 ACP 用量查询
 
-Antigravity CLI 1.5.31 在 `available_commands_update` 中以 `usage` 声明命令。工作台按会话 ID 保存最新列表，只向已声明该命令的会话发送单个文本块 `/usage`。命令由 ACP 服务处理，不调用模型。
+Antigravity CLI 自 1.5.31 起在 `available_commands_update` 中以 `usage` 声明命令（当前推荐最低版本底线为 `agy >= 1.6.2`）。工作台按会话 ID 保存最新列表，只向已声明该命令的会话发送单个文本块 `/usage`。命令由 ACP 服务处理，不调用模型。
 
 - 业务答复完成后，若额度缓存需要刷新，复用本轮会话。等待追加确认和结构化纠错完成后再查询，取消或中断时跳过。查询单独匹配请求 ID，不处理追加指令，也不转发消息片段、工具进度或分叉锚点。
-- 桌面端和手机端通过同一个 `/quota` 接口自动或手动刷新。没有可复用的空闲会话时，复用常驻 `agy acp --process-per-session` 进程池创建临时会话，查询后通过 `session/close` 释放会话并异步清理临时会话记录。刷新失败或超时时标记仍有效的缓存为陈旧，或显示对应错误状态。
-- `### Session` 的 `Context` 是当前窗口占用，`Total tokens` 包含续跑或分叉继承的历史，仅作为 `threadTotal.total` 快照。协调员和复盘只累计业务轮次返回的 `usage`。`### Quota` 中的百分比和本机重置时间写入账号额度缓存，缺失值不作为零处理。
+- 桌面端和手机端通过同一个 `/quota` 接口自动或手动刷新。没有可复用的空闲会话时，经单进程轻量探测池（`agy acp`）创建临时会话，查询后通过 `session/close` 释放会话并异步清理临时会话记录。刷新失败或超时时标记仍有效的缓存为陈旧，或显示对应错误状态。
+- `### Session` 的 `Context` 是当前窗口占用，`Total tokens` 包含续跑或分叉继承的历史，仅作为 `threadTotal.total` 快照。协调员和复盘只累计业务轮次返回的 `usage`。
+- `parse_usage_report` 按 `### ` 标题边界严格切分 `### Session` 与 `### Quota` 段，自动忽略 `### Plan` / `### PLAN` 等后续小节。`### Quota` 中的百分比和本机重置时间写入账号额度缓存；对 `Quota info unavailable`、`<N> remaining` 与无计量说明分组，解析器输出合法 `groups` 与可选非空 `description`（绝不虚构 `remaining_fraction: 0.0`），`quota.rs::normalize_antigravity_usage` 在无百分比窗口时优先透出该说明作为 `ProviderQuota.message` 并保持 `QuotaStatus::Ready`。
 
 协议回归见 `acp_usage_ephemeral_waits_for_its_command_and_tracks_cleanup`、`acp_usage_after_fork_keeps_reply_and_turn_tokens_separate` 和 `acp_controls_keep_append_and_stop_responses_separate`。统计回归见 `agy_correction_counts_equal_responses_and_keeps_missing_cache_unknown` 和 `acp_resume_and_fork_only_count_turn_responses`。
 

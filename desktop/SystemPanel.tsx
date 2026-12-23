@@ -31,6 +31,8 @@ export type RuntimeMachineOption={
 type CliStatus={
   ready:boolean;
   version:string;
+  minVersion?:string;
+  versionSupported?:boolean;
   unavailable?:boolean;
   authMode?:AuthMode;
   account?:AuthAccount|null;
@@ -38,6 +40,8 @@ type CliStatus={
 type AntigravityStatus={
   ready?:boolean;
   version:string;
+  minVersion?:string;
+  versionSupported?:boolean;
   authMode?:AuthMode;
   account?:AuthAccount|null;
 };
@@ -164,6 +168,14 @@ function CliEngineRow(p:{
   const isReady=()=>!!p.status?.ready;
   const isUnauthenticated=()=>!!p.status?.version && !p.status.ready && !p.status.unavailable;
   const isNotInstalled=()=>!p.status?.version && !p.status?.ready;
+  const showVersionWarning=()=>!isNotInstalled() && p.status?.versionSupported===false;
+  const versionWarningText=()=>{
+    const min=p.status?.minVersion?.trim();
+    const cliName=p.id==='antigravity'?'Antigravity CLI':`${authProviderFullLabel(p.id)} CLI`;
+    return min
+      ? `当前版本低于推荐底线 ${min}，建议升级 ${cliName}`
+      : `当前版本过低，建议升级 ${cliName}`;
+  };
   const waitingSession=computed<AuthLoginSession|null>(()=>{
     if(p.loginModalOpen)return null;
     return isAuthLoginActive(p.activeLogin)?p.activeLogin!:null;
@@ -254,6 +266,17 @@ function CliEngineRow(p:{
       </View>
     </If>
 
+    <If when={showVersionWarning()}>
+      <View testID={'runtime-version-warning-'+p.id} class={p.remote?'':'pl-4'}>
+        <View class={`flex-row items-center gap-2 ${p.remote?'rounded-[14px]':'rounded-lg'} bg-warning/10 ${layoutSpace.rowPad}`}>
+          <View style={{flexShrink:0}}><StatusDot tone="warning"/></View>
+          <Text class={`flex-1 ${typeClass.caption} text-warning`} style={{minWidth:0}}>
+            {versionWarningText()}
+          </Text>
+        </View>
+      </View>
+    </If>
+
     <If when={waitingSession()}>
       {session=><View testID={'runtime-auth-waiting-'+p.id} class={p.remote?'pt-1':'pl-4'}>
         <View class={p.remote
@@ -328,6 +351,8 @@ function antigravityStatus(agy:AntigravityStatus):CliStatus{
   return {
     ready:!!version && (agy.ready??true),
     version:version?'Antigravity '+version:'',
+    minVersion:agy.minVersion,
+    versionSupported:agy.versionSupported,
     authMode:agy.authMode,
     account:agy.account
   };
@@ -504,6 +529,8 @@ function SystemDetails(p:SystemProps){
         return {
           ready:true,
           version:cli.version || authItem.version || authProviderFullLabel(id),
+          minVersion:cli.minVersion,
+          versionSupported:cli.versionSupported,
           unavailable:false,
           authMode:authItem.authMode??cli.authMode,
           account:authItem.account??cli.account
@@ -513,12 +540,16 @@ function SystemDetails(p:SystemProps){
         return {
           ready:false,
           version:cli.version || authItem.version || authProviderFullLabel(id),
+          minVersion:cli.minVersion,
+          versionSupported:cli.versionSupported,
           unavailable:false
         };
       }
       return {
         ready:Boolean(authItem.authenticated || cli.ready),
         version:cli.version || authItem.version || '',
+        minVersion:cli.minVersion,
+        versionSupported:cli.versionSupported,
         unavailable:!authItem.authenticated && !cli.ready,
         authMode:authItem.authMode??cli.authMode,
         account:authItem.account??cli.account
@@ -527,9 +558,12 @@ function SystemDetails(p:SystemProps){
     const item=p.quota?.provider(id);
     if(item?.accountReady===undefined || item.stale)return cli;
     if(id==='antigravity' && item.status==='error')return cli;
+    const notInstalled=item.status==='not_installed';
     return {
       ready:item.accountReady,
-      version:item.status==='not_installed'?'':cli.version,
+      version:notInstalled?'':cli.version,
+      minVersion:notInstalled?undefined:cli.minVersion,
+      versionSupported:notInstalled?undefined:cli.versionSupported,
       unavailable:item.status==='error' && !item.accountReady,
       authMode:cli.authMode,
       account:cli.account

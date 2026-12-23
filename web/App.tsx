@@ -1044,7 +1044,7 @@ const previewAuth:Record<AuthProviderId,ProviderAuthStatus>={
     status:'authenticated',
     installed:true,
     authenticated:true,
-    version:'1.5.25',
+    version:'1.6.3',
     authMode:'google',
     account:{email:'preview@avalonz.dev',name:'Avalonz Preview'},
     canLogin:true,
@@ -1644,7 +1644,9 @@ const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestO
     },
     antigravity:{
       ready:previewAuth.antigravity.authenticated,
-      version:'1.5.25',
+      version:'1.6.3',
+      minVersion:'1.6.2',
+      versionSupported:true,
       ...(previewAuth.antigravity.authMode?{authMode:previewAuth.antigravity.authMode}:{}),
       ...(previewAuth.antigravity.account?{account:cloneJson(previewAuth.antigravity.account)}:{})
     },
