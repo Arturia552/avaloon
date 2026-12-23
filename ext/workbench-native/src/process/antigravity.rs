@@ -625,20 +625,31 @@ impl ToolCall {
     }
 }
 
-fn update_tool_call_fields(call: &mut ToolCall, payload: &Value, cwd: &Path) {
-    if let Some(kind) = payload["kind"].as_str().filter(|s| !s.is_empty()) {
+fn update_tool_call_fields(call: &mut ToolCall, payload: &Value, cwd: &Path) -> bool {
+    let mut display_changed = false;
+    if let Some(kind) = payload["kind"].as_str().filter(|s| !s.is_empty())
+        && call.kind.as_deref() != Some(kind)
+    {
         call.kind = Some(kind.to_owned());
+        display_changed = true;
     }
     call.record_files(payload, cwd);
-    if let Some(command) = first_non_empty(&payload["rawInput"], &["CommandLine", "command"]) {
+    if let Some(command) = first_non_empty(&payload["rawInput"], &["CommandLine", "command"])
+        && call.command.as_deref() != Some(command)
+    {
         call.command = Some(command.to_owned());
+        display_changed = true;
     }
-    if let Some(label) = first_non_empty(payload, &["title", "name"]) {
+    if let Some(label) = first_non_empty(payload, &["title", "name"])
+        && call.label != label
+    {
         call.label = label.to_owned();
+        display_changed = true;
     }
     if let Some(status) = payload["status"].as_str() {
         call.status = Some(status.to_owned());
     }
+    display_changed
 }
 
 fn new_tool_call(id: &str) -> ToolCall {
@@ -675,9 +686,7 @@ fn record_permission_cancelled(
     let call = calls
         .entry(id.to_owned())
         .or_insert_with(|| new_tool_call(id));
-    if tool_call.is_object() {
-        update_tool_call_fields(call, tool_call, cwd);
-    }
+    let display_changed = tool_call.is_object() && update_tool_call_fields(call, tool_call, cwd);
     call.permission_cancelled = true;
     let meta = extract_auto_review_meta(params).or_else(|| extract_auto_review_meta(tool_call));
     let review_changed = if meta.is_some() || auto_review_supported || call.auto_review.is_some() {
@@ -690,7 +699,9 @@ fn record_permission_cancelled(
         }
         false
     };
-    (new || review_changed).then(|| call.event(id, None, None))
+    let outcome = call.status.as_deref().and_then(CommandOutcome::from_status);
+    (new || review_changed || (outcome.is_none() && display_changed))
+        .then(|| call.event(id, None, None))
 }
 
 fn tool_progress(calls: &mut HashMap<String, ToolCall>, update: &Value, cwd: &Path) -> Vec<Value> {
@@ -701,7 +712,7 @@ fn tool_progress(calls: &mut HashMap<String, ToolCall>, update: &Value, cwd: &Pa
     let call = calls
         .entry(id.to_owned())
         .or_insert_with(|| new_tool_call(id));
-    update_tool_call_fields(call, update, cwd);
+    let display_changed = update_tool_call_fields(call, update, cwd);
     let review_changed = extract_auto_review_meta(update)
         .and_then(|raw| parse_auto_review(raw, false))
         .is_some_and(|info| call.record_auto_review(info));
@@ -736,7 +747,7 @@ fn tool_progress(calls: &mut HashMap<String, ToolCall>, update: &Value, cwd: &Pa
         call.output = Some(command_error_tail(text).to_owned());
     }
     let outcome = call.status.as_deref().and_then(CommandOutcome::from_status);
-    if outcome.is_none() && !new && !review_changed {
+    if outcome.is_none() && !new && !review_changed && !display_changed {
         return Vec::new();
     }
     let mut events = vec![call.event(id, outcome, None)];
@@ -753,6 +764,7 @@ fn tool_progress(calls: &mut HashMap<String, ToolCall>, update: &Value, cwd: &Pa
 const GRACE: Duration = Duration::from_millis(500);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+const TURN_USAGE_TIMEOUT: Duration = Duration::from_secs(6);
 const REASONING_COALESCE_INTERVAL: Duration = Duration::from_millis(120);
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
 const CLEAN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1063,6 +1075,42 @@ fn acp_mcp_servers(board_mcp: Option<&BoardMcpEndpoint>) -> Value {
     }
 }
 
+fn merge_eager_mcp_meta(params: &mut Value, board_mcp: Option<&BoardMcpEndpoint>) {
+    let Some(endpoint) = board_mcp else {
+        return;
+    };
+    let Some(params_obj) = params.as_object_mut() else {
+        return;
+    };
+    let meta = params_obj
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !meta.is_object() {
+        *meta = Value::Object(serde_json::Map::new());
+    }
+    let ag = meta
+        .as_object_mut()
+        .expect("_meta is object")
+        .entry("antigravity")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !ag.is_object() {
+        *ag = Value::Object(serde_json::Map::new());
+    }
+    let server_name = endpoint.server_name();
+    let eager = ag
+        .as_object_mut()
+        .expect("_meta.antigravity is object")
+        .entry("eagerMcpServers")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = eager.as_array_mut() {
+        if !list.iter().any(|item| item.as_str() == Some(server_name)) {
+            list.push(Value::String(server_name.to_owned()));
+        }
+    } else {
+        *eager = json!([server_name]);
+    }
+}
+
 use server::{Client, InFlight, SessionEvent, SessionLease, Subscription};
 
 pub(crate) use server::{Config, Error, Manager};
@@ -1088,14 +1136,167 @@ fn quota_reset_time(raw: &str) -> Option<jiff::Timestamp> {
     Some(time.to_zoned_datetime(zone).ok()?.timestamp())
 }
 
+fn parse_remaining_count(amount: &str) -> Option<u64> {
+    let trimmed = amount.trim();
+    let suffix_len = "remaining".len();
+    if trimmed.len() <= suffix_len {
+        return None;
+    }
+    let split_at = trimmed.len() - suffix_len;
+    if !trimmed.is_char_boundary(split_at) || !trimmed[split_at..].eq_ignore_ascii_case("remaining")
+    {
+        return None;
+    }
+    let before = &trimmed[..split_at];
+    if !before.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let cleaned: String = before.trim().chars().filter(|&c| c != ',').collect();
+    if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    cleaned.parse::<u64>().ok()
+}
+
+fn quota_window_key(name: &str) -> &str {
+    match name {
+        "Five Hour Limit Remaining" => "5h",
+        "Weekly Limit Remaining" => "weekly",
+        _ => name,
+    }
+}
+
+fn format_quota_note(group: Option<&str>, text: &str) -> String {
+    match group.filter(|name| !name.is_empty()) {
+        Some(group) => format!("{group}: {text}"),
+        None => text.to_owned(),
+    }
+}
+
+fn push_quota_value(
+    groups: &mut Vec<Value>,
+    notes: &mut Vec<String>,
+    bucket_name: &str,
+    value: &str,
+    note_text: &str,
+) -> Result<()> {
+    let value = value.trim();
+    let (amount, reset) = value
+        .split_once(" (resets ")
+        .map_or((value, None), |(amount, time)| {
+            (amount.trim(), quota_reset_time(time))
+        });
+    if let Some(raw_percent) = amount.strip_suffix('%') {
+        let trimmed_percent = raw_percent.trim();
+        let percent = trimmed_percent
+            .parse::<f64>()
+            .context("Antigravity 额度百分比无效")?;
+        ensure!(
+            !trimmed_percent.starts_with('-')
+                && percent.is_finite()
+                && (0.0..=100.0).contains(&percent),
+            "Antigravity 额度百分比无效"
+        );
+        let group = match groups.last_mut() {
+            Some(group) => group,
+            None => {
+                groups.push(json!({"name": "", "buckets": []}));
+                groups.last_mut().expect("pushed group")
+            }
+        };
+        let window = quota_window_key(bucket_name);
+        group["buckets"]
+            .as_array_mut()
+            .expect("quota buckets")
+            .push(json!({
+                "name": bucket_name,
+                "window": window,
+                "remaining_fraction": percent / 100.0,
+                "reset_time": reset.map(|ts| ts.to_string()),
+            }));
+        return Ok(());
+    }
+    let group_name = groups
+        .last()
+        .and_then(|g| g["name"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(count) = parse_remaining_count(amount)
+        && let Some(group) = groups.last_mut()
+    {
+        let window = quota_window_key(bucket_name);
+        group["buckets"]
+            .as_array_mut()
+            .expect("quota buckets")
+            .push(json!({
+                "name": bucket_name,
+                "window": window,
+                "remaining_count": count,
+                "reset_time": reset.map(|ts| ts.to_string()),
+            }));
+    }
+    notes.push(format_quota_note(group_name.as_deref(), note_text));
+    Ok(())
+}
+
 fn parse_usage_report(text: &str) -> Result<Value> {
-    let (session, quota) = text
-        .trim()
-        .strip_prefix("### Session")
-        .and_then(|report| report.split_once("### Quota"))
-        .context("Antigravity /usage 响应无效")?;
+    #[derive(Clone, Copy)]
+    enum Section {
+        None,
+        Session,
+        Quota,
+        Other,
+    }
+
+    let mut current = Section::None;
+    let mut session_lines: Option<Vec<&str>> = None;
+    let mut quota_lines: Option<Vec<&str>> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(heading) = line
+            .strip_prefix("###")
+            .and_then(|rest| rest.strip_prefix(|c: char| c.is_whitespace()))
+        {
+            let heading = heading.trim();
+            if heading.eq_ignore_ascii_case("session") && session_lines.is_none() {
+                current = Section::Session;
+                session_lines = Some(Vec::new());
+            } else if heading.eq_ignore_ascii_case("quota") && quota_lines.is_none() {
+                current = Section::Quota;
+                quota_lines = Some(Vec::new());
+            } else {
+                current = Section::Other;
+            }
+            continue;
+        }
+        if line.starts_with("## ") || line.starts_with("# ") {
+            current = Section::Other;
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        match current {
+            Section::Session => {
+                if let Some(lines) = session_lines.as_mut() {
+                    lines.push(line);
+                }
+            }
+            Section::Quota => {
+                if let Some(lines) = quota_lines.as_mut() {
+                    lines.push(line);
+                }
+            }
+            Section::None | Section::Other => {}
+        }
+    }
+
+    let quota_lines = quota_lines.context("Antigravity /usage 响应无效")?;
+    ensure!(!quota_lines.is_empty(), "Antigravity 账号额度不可用");
+
     let mut data = json!({});
-    for line in session.lines().map(str::trim) {
+    for line in session_lines.into_iter().flatten() {
         if let Some(context) = line.strip_prefix("- Context: ")
             && let Some((used, size)) = context.split_once(" / ")
             && let Ok(used) = used.parse::<u64>()
@@ -1104,7 +1305,7 @@ fn parse_usage_report(text: &str) -> Result<Value> {
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
         {
-            data["context"] = json!({"used":used,"size":size});
+            data["context"] = json!({"used": used, "size": size});
         }
         if let Some(tokens) = line.strip_prefix("- Total tokens: ")
             && let Some(total) = tokens
@@ -1112,51 +1313,81 @@ fn parse_usage_report(text: &str) -> Result<Value> {
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
         {
-            data["threadTotal"] = json!({"total":total});
+            data["threadTotal"] = json!({"total": total});
         }
     }
+
     let mut groups = Vec::new();
-    for line in quota.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix("- **").and_then(|s| s.strip_suffix("**")) {
-            groups.push(json!({"name":name,"buckets":[]}));
+    let mut notes = Vec::new();
+    for line in quota_lines {
+        if let Some(rest) = line.strip_prefix("- **")
+            && let Some((name, after)) = rest.split_once("**")
+        {
+            let name = name.trim();
+            let after = after.trim();
+            if !name.is_empty() {
+                groups.push(json!({"name": name, "buckets": []}));
+                if let Some(inline_val) = after
+                    .strip_prefix(':')
+                    .or_else(|| after.strip_prefix('-'))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    push_quota_value(&mut groups, &mut notes, name, inline_val, inline_val)?;
+                }
+                continue;
+            }
+        }
+        if let Some(item) = line.strip_prefix("- ").map(str::trim) {
+            if item.is_empty() {
+                continue;
+            }
+            if let Some((name, value)) = item.split_once(": ") {
+                push_quota_value(&mut groups, &mut notes, name.trim(), value, item)?;
+                continue;
+            }
+            let (amount, reset) = item
+                .split_once(" (resets ")
+                .map_or((item, None), |(amount, time)| {
+                    (amount.trim(), quota_reset_time(time))
+                });
+            let group_name = groups
+                .last()
+                .and_then(|g| g["name"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(count) = parse_remaining_count(amount)
+                && let Some(group) = groups.last_mut()
+            {
+                group["buckets"]
+                    .as_array_mut()
+                    .expect("quota buckets")
+                    .push(json!({
+                        "name": "Remaining",
+                        "window": "remaining",
+                        "remaining_count": count,
+                        "reset_time": reset.map(|ts| ts.to_string()),
+                    }));
+            }
+            notes.push(format_quota_note(group_name.as_deref(), item));
             continue;
         }
-        let Some((name, value)) = line.strip_prefix("- ").and_then(|s| s.split_once(": ")) else {
-            continue;
-        };
-        let Some(group) = groups.last_mut() else {
-            continue;
-        };
-        let (amount, reset) = value
-            .split_once(" (resets ")
-            .map_or((value, None), |(amount, time)| {
-                (amount, quota_reset_time(time))
-            });
-        let Some(percent) = amount.strip_suffix('%') else {
-            continue;
-        };
-        let percent = percent
-            .parse::<f64>()
-            .context("Antigravity 额度百分比无效")?;
-        ensure!(
-            (0.0..=100.0).contains(&percent),
-            "Antigravity 额度百分比无效"
-        );
-        let window = match name {
-            "Five Hour Limit Remaining" => "5h",
-            "Weekly Limit Remaining" => "weekly",
-            _ => name,
-        };
-        group["buckets"]
-            .as_array_mut()
-            .expect("quota buckets")
-            .push(json!({
-                "name":name, "window":window, "remaining_fraction":percent / 100.0,
-                "reset_time":reset.map(|ts| ts.to_string())
-            }));
+        let group_name = groups
+            .last()
+            .and_then(|g| g["name"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        notes.push(format_quota_note(group_name.as_deref(), line));
     }
-    ensure!(!groups.is_empty(), "Antigravity 账号额度不可用");
+
+    ensure!(
+        !groups.is_empty() || !notes.is_empty(),
+        "Antigravity 账号额度不可用"
+    );
     data["groups"] = Value::Array(groups);
+    if !notes.is_empty() {
+        data["description"] = Value::String(notes.join("; "));
+    }
     Ok(data)
 }
 
@@ -1637,6 +1868,7 @@ async fn open_new_session(
             }
         });
     }
+    merge_eager_mcp_meta(&mut params, board_mcp);
     let mut sub = lease
         .client()
         .subscribe_opening_with_board_mcp(board_mcp.is_some());
@@ -1679,15 +1911,17 @@ async fn open_fork_session(
     let mut sub = lease
         .client()
         .subscribe_opening_with_board_mcp(board_mcp.is_some());
+    let mut params = json!({
+        "cwd": cwd,
+        "mcpServers": acp_mcp_servers(board_mcp),
+        "sessionId": source_id,
+        "_meta": {"jetbrains": {"air": {"fork": {"version": 1, "messageId": message_id}}}}
+    });
+    merge_eager_mcp_meta(&mut params, board_mcp);
     let result = send_cancellable_open(
         lease,
         "session/fork",
-        json!({
-            "cwd": cwd,
-            "mcpServers": acp_mcp_servers(board_mcp),
-            "sessionId": source_id,
-            "_meta": {"jetbrains": {"air": {"fork": {"version": 1, "messageId": message_id}}}}
-        }),
+        params,
         cancel,
         CancelOpenMode::Fork {
             source,
@@ -1727,12 +1961,15 @@ async fn open_restore_session(
     let mut sub = lease
         .client()
         .subscribe_session_with_board_mcp(id, board_mcp.is_some());
+    let mut params = json!({
+        "cwd": cwd,
+        "mcpServers": acp_mcp_servers(board_mcp),
+        "sessionId": id
+    });
+    merge_eager_mcp_meta(&mut params, board_mcp);
     let (mut pending, frame) = lease
         .client()
-        .prepare(
-            method,
-            json!({"cwd": cwd, "mcpServers": acp_mcp_servers(board_mcp), "sessionId": id}),
-        )
+        .prepare(method, params)
         .map_err(|err| map_request_error(method, err))?;
     let mut early = EarlySessionUpdates::default();
     let mut updated_config = Value::Null;
@@ -2177,16 +2414,13 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
     }
 
     async fn restore_active(&mut self, method: &str, cwd: &Path) -> Result<Value> {
-        let result = self
-            .request_options(
-                method,
-                json!({
-                    "cwd": cwd,
-                    "mcpServers": acp_mcp_servers(self.board_mcp.as_ref()),
-                    "sessionId": self.id
-                }),
-            )
-            .await?;
+        let mut params = json!({
+            "cwd": cwd,
+            "mcpServers": acp_mcp_servers(self.board_mcp.as_ref()),
+            "sessionId": self.id
+        });
+        merge_eager_mcp_meta(&mut params, self.board_mcp.as_ref());
+        let result = self.request_options(method, params).await?;
         ensure!(
             result
                 .get("sessionId")
@@ -3010,7 +3244,7 @@ impl Manager {
                     && !cancel.is_cancelled()
                     && runner.usage_command == Some(true)
                     && let Some(_refresh) = cache.begin_acp_refresh()
-                    && let Ok(data) = runner.query_usage(CONTROL_TIMEOUT).await
+                    && let Ok(data) = runner.query_usage(TURN_USAGE_TIMEOUT).await
                 {
                     let _ = cache.update(&data);
                 }

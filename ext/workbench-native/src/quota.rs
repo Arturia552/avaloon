@@ -724,7 +724,12 @@ pub(crate) fn normalize_antigravity_usage(data: &Value) -> Result<ProviderQuota>
     }
     let mut quota = ProviderQuota::live(QuotaProvider::Antigravity, windows);
     if quota.windows.is_empty() {
-        quota.message = Some("Antigravity 账号已就绪，当前未提供额度数值".into());
+        let message = data["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Antigravity 账号已就绪，当前未提供额度数值");
+        quota.message = Some(message.to_owned());
     }
     Ok(quota)
 }
@@ -821,4 +826,97 @@ pub(crate) async fn request_async(st: &Arc<State>, body: &Value) -> Result<Value
 
 pub(crate) fn request(st: &Arc<State>, body: &Value) -> Result<Value> {
     process::runtime()?.block_on(request_async(st, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_antigravity_usage_surfaces_description_when_windows_empty() -> Result<()> {
+        for payload in [
+            json!({
+                "groups": [],
+                "description": "  Quota info unavailable  "
+            }),
+            json!({
+                "groups": null,
+                "description": "Quota info unavailable"
+            }),
+            json!({
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{
+                        "name": "Requests",
+                        "window": "Requests",
+                        "remaining_count": 12
+                    }]
+                }],
+                "description": "Quota info unavailable"
+            }),
+        ] {
+            let quota = normalize_antigravity_usage(&payload)?;
+            assert_eq!(quota.provider, QuotaProvider::Antigravity);
+            assert_eq!(quota.status, QuotaStatus::Ready);
+            assert!(quota.account_ready);
+            assert_eq!(quota.source, Some(QuotaSource::Live));
+            assert!(quota.windows.is_empty());
+            assert_eq!(quota.message.as_deref(), Some("Quota info unavailable"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_antigravity_usage_keeps_default_message_when_description_missing_or_blank()
+    -> Result<()> {
+        for payload in [
+            json!({"groups": []}),
+            json!({"groups": [], "description": ""}),
+            json!({"groups": [], "description": "   \n\t  "}),
+            json!({"groups": [{"name": "Gemini Models", "buckets": []}]}),
+        ] {
+            let quota = normalize_antigravity_usage(&payload)?;
+            assert_eq!(quota.status, QuotaStatus::Ready);
+            assert!(quota.windows.is_empty());
+            assert_eq!(
+                quota.message.as_deref(),
+                Some("Antigravity 账号已就绪，当前未提供额度数值")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_antigravity_usage_prefers_windows_over_description_and_rejects_invalid()
+    -> Result<()> {
+        let quota = normalize_antigravity_usage(&json!({
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{
+                    "name": "Five Hour Limit Remaining",
+                    "window": "5h",
+                    "remaining_fraction": 0.75
+                }]
+            }],
+            "description": "ignored when windows exist"
+        }))?;
+        assert_eq!(quota.status, QuotaStatus::Ready);
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.windows[0].group.as_deref(), Some("Gemini"));
+        assert_eq!(quota.windows[0].label, "5小时");
+        assert_eq!(quota.windows[0].remaining_percent, 75);
+        assert_eq!(quota.message, None);
+
+        assert!(normalize_antigravity_usage(&json!({})).is_err());
+        assert!(
+            normalize_antigravity_usage(&json!({"groups": null, "description": "  "})).is_err()
+        );
+        assert!(
+            normalize_antigravity_usage(&json!({
+                "groups": [{"name": "Gemini Models", "buckets": [{"remaining_fraction": "bad"}]}]
+            }))
+            .is_err()
+        );
+        Ok(())
+    }
 }

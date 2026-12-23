@@ -2075,3 +2075,50 @@ async fn shutdown_and_state_drop_reclaim_listener_and_revoke_tokens() -> Result<
     assert!(closed2, "listener should close on State::drop");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_tool_definitions_mark_all_five_tools_always_load() -> Result<()> {
+    let (_dir, st) = setup_board_state()?;
+    let (coord_ep, _g1) = st.register_board_token(BoardTokenSpec::coordinator("/repo", "s1"))?;
+    let (worker_ep, _g2) = st.register_board_token(BoardTokenSpec::worker(
+        "/repo",
+        "s1",
+        "t-wt",
+        "impl",
+        "att-wt",
+        TaskWorkspace::Worktree,
+    ))?;
+    let (obs_ep, _g3) =
+        st.register_board_token(BoardTokenSpec::observer("/repo", "s1", "reviewer"))?;
+
+    let mut seen = std::collections::HashSet::new();
+    for ep in [&coord_ep, &worker_ep, &obs_ep] {
+        let (status, res) = mcp_post(
+            ep,
+            None,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        )
+        .await?;
+        assert_eq!(status, 200);
+        let tools = res["result"]["tools"]
+            .as_array()
+            .expect("tools array in tools/list");
+        assert!(!tools.is_empty());
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool name");
+            assert_eq!(
+                tool["_meta"]["antigravity/alwaysLoad"],
+                json!(true),
+                "tool {name} must carry _meta.antigravity/alwaysLoad = true"
+            );
+            seen.insert(name.to_owned());
+        }
+    }
+
+    let expected: std::collections::HashSet<String> = BOARD_MCP_TOOL_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(seen, expected);
+    Ok(())
+}

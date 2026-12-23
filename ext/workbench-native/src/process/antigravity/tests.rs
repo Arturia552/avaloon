@@ -1238,3 +1238,939 @@ fn prompt_watchdog_for_session_disables_silence_for_simplify_and_candidate_revie
         base
     );
 }
+
+mod eager_usage_tool_tests {
+    use super::super::*;
+    use super::{ORIGINAL, acp_server, scripted};
+    use crate::quota::{AntigravityCache, FetchMode, QuotaStatus, normalize_antigravity_usage};
+
+    #[test]
+    fn merge_eager_mcp_meta_is_non_destructive_and_skips_none() {
+        let ep = BoardMcpEndpoint::new("http://127.0.0.1:41234/mcp", "tok-meta");
+
+        let mut no_mcp = json!({"cwd": ".", "mcpServers": []});
+        merge_eager_mcp_meta(&mut no_mcp, None);
+        assert!(no_mcp.get("_meta").is_none());
+
+        let mut existing_no_mcp = json!({
+            "cwd": ".",
+            "_meta": {
+                "antigravity": {"systemPrompt": {"append": "sys"}},
+                "jetbrains": {"air": {"fork": {"version": 1, "messageId": "m-1"}}}
+            }
+        });
+        merge_eager_mcp_meta(&mut existing_no_mcp, None);
+        assert!(
+            existing_no_mcp
+                .pointer("/_meta/antigravity/eagerMcpServers")
+                .is_none()
+        );
+        assert_eq!(
+            existing_no_mcp.pointer("/_meta/antigravity/systemPrompt/append"),
+            Some(&json!("sys"))
+        );
+
+        let mut merged = existing_no_mcp;
+        merge_eager_mcp_meta(&mut merged, Some(&ep));
+        assert_eq!(
+            merged.pointer("/_meta/antigravity/systemPrompt/append"),
+            Some(&json!("sys"))
+        );
+        assert_eq!(
+            merged.pointer("/_meta/jetbrains/air/fork/messageId"),
+            Some(&json!("m-1"))
+        );
+        assert_eq!(
+            merged.pointer("/_meta/antigravity/eagerMcpServers"),
+            Some(&json!(["workbench_board"]))
+        );
+
+        // Idempotent when merged again, and preserves pre-existing server names.
+        merged["_meta"]["antigravity"]["eagerMcpServers"] = json!(["custom_mcp"]);
+        merge_eager_mcp_meta(&mut merged, Some(&ep));
+        merge_eager_mcp_meta(&mut merged, Some(&ep));
+        assert_eq!(
+            merged.pointer("/_meta/antigravity/eagerMcpServers"),
+            Some(&json!(["custom_mcp", "workbench_board"]))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn acp_eager_mcp_meta_flows_through_new_fork_restore_and_active_refresh() -> Result<()> {
+        let ep = BoardMcpEndpoint::new("http://127.0.0.1:41234/mcp", "tok-eager");
+        let expected_mcp = json!([{
+            "type": "http",
+            "name": "workbench_board",
+            "url": "http://127.0.0.1:41234/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer tok-eager"}]
+        }]);
+        let full_caps = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "mcpCapabilities": { "http": true },
+                "sessionCapabilities": { "close": {}, "resume": {}, "fork": {} },
+                "_meta": { "antigravity": { "systemPrompt": { "append": true } } }
+            }
+        });
+
+        // 1. session/new with systemPrompt.append + board_mcp coexists cleanly.
+        let manager = Manager::new();
+        let (res, _) = manager
+            .execute(
+                scripted(&[
+                    json!(["initialize", {}, full_caps]),
+                    json!(["session/new", {
+                        "mcpServers": expected_mcp,
+                        "_meta": {
+                            "antigravity": {
+                                "systemPrompt": { "append": "system instructions" },
+                                "eagerMcpServers": ["workbench_board"]
+                            }
+                        }
+                    }, {"sessionId": ORIGINAL}]),
+                    json!(["session/prompt", {"sessionId": ORIGINAL}, {"stopReason": "end_turn"}]),
+                    json!(["session/close", {"sessionId": ORIGINAL}, {}]),
+                ]),
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: Some("system instructions"),
+                    prompt: "go",
+                    schema: None,
+                    images: &[],
+                },
+                &RoleConfig::default(),
+                AgentSession::New,
+                CodexPolicy::Worker(crate::process::Subagents::Disabled),
+                Some(&ep),
+                None,
+                None,
+                &Cancellation::default(),
+                None,
+                None,
+                |_| {},
+            )
+            .await;
+        assert_eq!(res?, "ok");
+
+        // 2. session/fork with board_mcp preserves _meta.jetbrains.air.fork alongside eagerMcpServers.
+        let forked = "57aa4bf8-c7c5-453d-8017-8b504ba87113";
+        let manager = Manager::new();
+        let (res, _) = manager
+            .execute(
+                scripted(&[
+                    json!(["initialize", {}, full_caps]),
+                    json!(["session/fork", {
+                        "sessionId": ORIGINAL,
+                        "mcpServers": expected_mcp,
+                        "_meta": {
+                            "jetbrains": { "air": { "fork": { "version": 1, "messageId": "reply-42" } } },
+                            "antigravity": { "eagerMcpServers": ["workbench_board"] }
+                        }
+                    }, {"sessionId": forked}]),
+                    json!(["session/prompt", {"sessionId": forked}, {"stopReason": "end_turn"}]),
+                    json!(["session/close", {"sessionId": forked}, {}]),
+                ]),
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: None,
+                    prompt: "go",
+                    schema: None,
+                    images: &[],
+                },
+                &RoleConfig::default(),
+                AgentSession::Fork {
+                    thread: ORIGINAL,
+                    session_model: None,
+                    model_override: false,
+                    effort_override: false,
+                },
+                CodexPolicy::Coordinator,
+                Some(&ep),
+                Some("reply-42"),
+                None,
+                &Cancellation::default(),
+                None,
+                None,
+                |_| {},
+            )
+            .await;
+        assert_eq!(res?, "ok");
+
+        // 3. session/resume (open_restore_session) + session/load (restore_active via refresh_options) both carry eagerMcpServers.
+        let manager = Manager::new();
+        let (res, _) = manager
+            .execute(
+                scripted(&[
+                    json!(["initialize", {}, full_caps]),
+                    json!(["session/resume", {
+                        "sessionId": ORIGINAL,
+                        "mcpServers": expected_mcp,
+                        "_meta": { "antigravity": { "eagerMcpServers": ["workbench_board"] } }
+                    }, {
+                        "sessionId": ORIGINAL,
+                        "models": {
+                            "currentModelId": "model-a",
+                            "availableModels": [
+                                {"modelId": "model-a", "name": "Model A"},
+                                {"modelId": "model-b", "name": "Model B"}
+                            ]
+                        }
+                    }]),
+                    json!(["session/set_model", {
+                        "sessionId": ORIGINAL,
+                        "modelId": "model-b"
+                    }, {}]),
+                    json!(["session/load", {
+                        "sessionId": ORIGINAL,
+                        "mcpServers": expected_mcp,
+                        "_meta": { "antigravity": { "eagerMcpServers": ["workbench_board"] } }
+                    }, {
+                        "sessionId": ORIGINAL,
+                        "configOptions": [{
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "model-b",
+                            "options": [
+                                {"value": "model-a", "name": "Model A"},
+                                {"value": "model-b", "name": "Model B"}
+                            ]
+                        }]
+                    }]),
+                    json!(["session/prompt", {"sessionId": ORIGINAL}, {"stopReason": "end_turn"}]),
+                    json!(["session/close", {"sessionId": ORIGINAL}, {}]),
+                ]),
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: None,
+                    prompt: "go",
+                    schema: None,
+                    images: &[],
+                },
+                &RoleConfig {
+                    model: Some("model-b".into()),
+                    effort: None,
+                    ..RoleConfig::default()
+                },
+                AgentSession::Resume {
+                    thread: ORIGINAL,
+                    session_model: Some("model-a"),
+                    model_override: false,
+                    effort_override: false,
+                },
+                CodexPolicy::Worker(crate::process::Subagents::Disabled),
+                Some(&ep),
+                None,
+                None,
+                &Cancellation::default(),
+                None,
+                None,
+                |_| {},
+            )
+            .await;
+        assert_eq!(res?, "ok");
+
+        // 3b. session/load fallback for open_restore_session (when resume capability is absent) also carries eagerMcpServers.
+        let manager = Manager::new();
+        let (res, _) = manager
+            .execute(
+                scripted(&[
+                    json!(["initialize", {}, {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "mcpCapabilities": { "http": true }
+                        }
+                    }]),
+                    json!(["session/load", {
+                        "sessionId": ORIGINAL,
+                        "mcpServers": expected_mcp,
+                        "_meta": { "antigravity": { "eagerMcpServers": ["workbench_board"] } }
+                    }, {}]),
+                    json!(["session/prompt", {"sessionId": ORIGINAL}, {"stopReason": "end_turn"}]),
+                ]),
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: None,
+                    prompt: "go",
+                    schema: None,
+                    images: &[],
+                },
+                &RoleConfig::default(),
+                AgentSession::Resume {
+                    thread: ORIGINAL,
+                    session_model: None,
+                    model_override: false,
+                    effort_override: false,
+                },
+                CodexPolicy::Worker(crate::process::Subagents::Disabled),
+                Some(&ep),
+                None,
+                None,
+                &Cancellation::default(),
+                None,
+                None,
+                |_| {},
+            )
+            .await;
+        assert_eq!(res?, "ok");
+
+        // 4. Negative cases: board_mcp=None and restricted MCP policy must NOT emit eagerMcpServers.
+        let verify_absent_script = r#"
+            const assert = require('node:assert/strict');
+            const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}));
+            const initResult = {
+                protocolVersion: 1,
+                agentCapabilities: {
+                    mcpCapabilities: { http: true },
+                    sessionCapabilities: { close: {}, resume: {}, fork: {} },
+                    _meta: { antigravity: { systemPrompt: { append: true } } }
+                }
+            };
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id, method, params} = JSON.parse(line);
+                if (method === 'initialize') return send({id, result: initResult});
+                if (method === 'session/new' || method === 'session/resume' || method === 'session/fork') {
+                    assert.deepEqual(params.mcpServers, []);
+                    assert.equal(params._meta?.antigravity?.eagerMcpServers, undefined);
+                    if (method === 'session/resume') {
+                        assert.equal(params._meta, undefined);
+                    }
+                    if (method === 'session/fork') {
+                        assert.equal(params._meta?.antigravity, undefined);
+                        assert.equal(params._meta?.jetbrains?.air?.fork?.messageId, 'reply-7');
+                        return send({id, result: {sessionId: '57aa4bf8-c7c5-453d-8017-8b504ba87113'}});
+                    }
+                    return send({id, result: {sessionId: params.sessionId || '283efe9a-38da-4fa6-91df-caf472044b13'}});
+                }
+                if (method === 'session/prompt') {
+                    send({
+                        method: 'session/update',
+                        params: {
+                            sessionId: params.sessionId,
+                            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } }
+                        }
+                    });
+                    return send({id, result: {stopReason: 'end_turn'}});
+                }
+                if (method === 'session/close') return send({id, result: {}});
+                assert.fail(`unexpected ${method}`);
+            });
+        "#;
+        let mut cmd = Command::new("node");
+        cmd.args(["-e", verify_absent_script]);
+        let server = Config::from_command(Path::new("."), cmd);
+        let manager = Manager::new();
+
+        for (session, policy, system_prompt, mcp, fork_turn) in [
+            (AgentSession::New, CodexPolicy::ReadOnly, None, None, None),
+            (
+                AgentSession::New,
+                CodexPolicy::ReadOnly,
+                Some("sys"),
+                None,
+                None,
+            ),
+            (
+                AgentSession::Ephemeral,
+                CodexPolicy::SourceQuestion,
+                Some("sys"),
+                Some(&ep),
+                None,
+            ),
+            (
+                AgentSession::Resume {
+                    thread: ORIGINAL,
+                    session_model: None,
+                    model_override: false,
+                    effort_override: false,
+                },
+                CodexPolicy::ReadOnly,
+                None,
+                None,
+                None,
+            ),
+            (
+                AgentSession::Fork {
+                    thread: ORIGINAL,
+                    session_model: None,
+                    model_override: false,
+                    effort_override: false,
+                },
+                CodexPolicy::Coordinator,
+                None,
+                None,
+                Some("reply-7"),
+            ),
+        ] {
+            let (res, _) = manager
+                .execute(
+                    server.clone(),
+                    Invocation {
+                        dir: Path::new("."),
+                        system_prompt,
+                        prompt: "go",
+                        schema: None,
+                        images: &[],
+                    },
+                    &RoleConfig::default(),
+                    session,
+                    policy,
+                    mcp,
+                    fork_turn,
+                    None,
+                    &Cancellation::default(),
+                    None,
+                    None,
+                    |_| {},
+                )
+                .await;
+            assert_eq!(res?, "ok");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_usage_report_splits_sections_case_insensitively_and_truncates_plan() -> Result<()> {
+        let report = "\
+## Usage Overview
+
+### SESSION
+- Context: 1234 / 200000 (1%)
+- Total tokens: 5678
+
+### QUOTA
+- **Gemini Models**
+  - Five Hour Limit Remaining: 85% (resets 2026-12-23 23:00 UTC)
+  - Weekly Limit Remaining: 0%
+- **Claude and GPT models**
+  - Five Hour Limit Remaining: 100%
+
+### PLAN
+- **Pro Plan**
+  - Bogus Metric: 999%
+  - Credits: invalid%
+";
+        let data = parse_usage_report(report)?;
+        assert_eq!(data["context"], json!({"used": 1234, "size": 200000}));
+        assert_eq!(data["threadTotal"], json!({"total": 5678}));
+        assert!(data.get("description").is_none());
+        let groups = data["groups"].as_array().expect("groups array");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["name"], "Gemini Models");
+        assert_eq!(groups[0]["buckets"][0]["window"], "5h");
+        assert_eq!(groups[0]["buckets"][0]["remaining_fraction"], 0.85);
+        assert_eq!(
+            groups[0]["buckets"][0]["reset_time"],
+            "2026-12-23T23:00:00Z"
+        );
+        assert_eq!(groups[0]["buckets"][1]["window"], "weekly");
+        assert_eq!(groups[0]["buckets"][1]["remaining_fraction"], 0.0);
+        assert_eq!(groups[1]["name"], "Claude and GPT models");
+        assert_eq!(groups[1]["buckets"][0]["remaining_fraction"], 1.0);
+
+        let quota = normalize_antigravity_usage(&data)?;
+        assert_eq!(quota.status, QuotaStatus::Ready);
+        assert_eq!(quota.windows.len(), 3);
+        assert_eq!(quota.message, None);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_usage_report_supports_unavailable_counts_and_unmetered_without_fabricating_zero()
+    -> Result<()> {
+        // 1. Quota info unavailable (plain line + trailing ### Plan)
+        let unavailable = "\
+### Session
+- Context: 500 / 100000
+
+### Quota
+Quota info unavailable
+
+### Plan
+- Plan: Free
+";
+        let data = parse_usage_report(unavailable)?;
+        assert_eq!(data["groups"], json!([]));
+        assert_eq!(data["description"], "Quota info unavailable");
+        let quota = normalize_antigravity_usage(&data)?;
+        assert_eq!(quota.status, QuotaStatus::Ready);
+        assert!(quota.windows.is_empty());
+        assert_eq!(quota.message.as_deref(), Some("Quota info unavailable"));
+
+        // 2. <N> remaining count buckets must never fabricate remaining_fraction: 0.0
+        let counted = "\
+### Session
+- Context: 10 / 1000
+
+### Quota
+- **Gemini Models**
+  - Requests Remaining: 42 remaining (resets 2026-12-24 00:00 UTC)
+  - Daily Burst: 0 remaining
+";
+        let data = parse_usage_report(counted)?;
+        let buckets = data["groups"][0]["buckets"]
+            .as_array()
+            .expect("count buckets");
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0]["remaining_count"], 42);
+        assert!(buckets[0].get("remaining_fraction").is_none());
+        assert_eq!(buckets[0]["reset_time"], "2026-12-24T00:00:00Z");
+        assert_eq!(buckets[1]["remaining_count"], 0);
+        assert!(buckets[1].get("remaining_fraction").is_none());
+        assert!(
+            data["description"]
+                .as_str()
+                .is_some_and(|desc| desc.contains("42 remaining") && desc.contains("0 remaining"))
+        );
+        let quota = normalize_antigravity_usage(&data)?;
+        assert_eq!(quota.status, QuotaStatus::Ready);
+        assert!(quota.windows.is_empty());
+        assert!(
+            quota
+                .message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("42 remaining"))
+        );
+
+        // 3. Unmetered / descriptive groups (with description and header-only fallback)
+        let unmetered = "\
+### Session
+- Context: 10 / 1000
+
+### Quota
+- **Enterprise Models**
+  - Unlimited for this workspace
+- **Preview**: Included in plan
+";
+        let data = parse_usage_report(unmetered)?;
+        assert_eq!(data["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(data["groups"][0]["buckets"], json!([]));
+        assert_eq!(data["groups"][1]["buckets"], json!([]));
+        assert_eq!(
+            data["description"],
+            "Enterprise Models: Unlimited for this workspace; Preview: Included in plan"
+        );
+        let quota = normalize_antigravity_usage(&data)?;
+        assert_eq!(quota.status, QuotaStatus::Ready);
+        assert!(quota.windows.is_empty());
+        assert_eq!(
+            quota.message.as_deref(),
+            Some("Enterprise Models: Unlimited for this workspace; Preview: Included in plan")
+        );
+
+        let header_only = "### Session\n\n### Quota\n- **Gemini Models**\n";
+        let data = parse_usage_report(header_only)?;
+        assert_eq!(
+            data["groups"],
+            json!([{"name": "Gemini Models", "buckets": []}])
+        );
+        assert!(data.get("description").is_none());
+        let quota = normalize_antigravity_usage(&data)?;
+        assert_eq!(quota.status, QuotaStatus::Ready);
+        assert!(quota.windows.is_empty());
+        assert_eq!(
+            quota.message.as_deref(),
+            Some("Antigravity 账号已就绪，当前未提供额度数值")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_usage_report_rejects_missing_empty_quota_and_invalid_percentages() {
+        for invalid in [
+            "not a usage report",
+            "### Session\n- Context: 1 / 2\n",
+            "### Session\n- Context: 1 / 2\n### Quota\n\n### Plan\n- Tier: Pro\n",
+            "### Session\n### Quota\n   \n",
+            "### Session\n### Quota\n- **Gemini Models**\n  - Five Hour Limit Remaining: -1%\n",
+            "### Session\n### Quota\n- **Gemini Models**\n  - Five Hour Limit Remaining: 101%\n",
+            "### Session\n### Quota\n- **Gemini Models**\n  - Five Hour Limit Remaining: 100.5%\n",
+            "### Session\n### Quota\n- **Gemini Models**\n  - Five Hour Limit Remaining: NaN%\n",
+            "### Session\n### Quota\n- **Gemini Models**\n  - Five Hour Limit Remaining: bad%\n",
+            "### Session\n### Quota\n- **Gemini Models**\n  - Five Hour Limit Remaining: %\n",
+        ] {
+            assert!(
+                parse_usage_report(invalid).is_err(),
+                "expected error for invalid /usage report: {invalid:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turn_usage_timeout_is_dedicated_six_seconds_and_interrupts_on_cancel() -> Result<()> {
+        assert_eq!(TURN_USAGE_TIMEOUT, Duration::from_secs(6));
+        assert!(TURN_USAGE_TIMEOUT > CONTROL_TIMEOUT);
+
+        // 1. Slow /usage (2.3s > CONTROL_TIMEOUT = 2s, < TURN_USAGE_TIMEOUT = 6s) updates cache.
+        let slow_usage_server = acp_server(
+            r#"
+            if (method === 'session/prompt') {
+                const text = (params.prompt || []).map(b => b.text || '').join('');
+                if (text === '/usage') {
+                    setTimeout(() => {
+                        send({
+                            method: 'session/update',
+                            params: {
+                                sessionId: params.sessionId,
+                                update: {
+                                    sessionUpdate: 'agent_message_chunk',
+                                    content: {
+                                        type: 'text',
+                                        text: '### Session\n- Context: 100 / 1000\n\n### Quota\nQuota info unavailable\n\n### Plan\n- Free\n'
+                                    }
+                                }
+                            }
+                        });
+                        send({ id, result: { stopReason: 'end_turn' } });
+                    }, 2300);
+                    return;
+                }
+                send({
+                    method: 'session/update',
+                    params: {
+                        sessionId: params.sessionId,
+                        update: {
+                            sessionUpdate: 'available_commands_update',
+                            availableCommands: [{ name: 'usage' }]
+                        }
+                    }
+                });
+                send({
+                    method: 'session/update',
+                    params: {
+                        sessionId: params.sessionId,
+                        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } }
+                    }
+                });
+                return send({ id, result: { stopReason: 'end_turn' } });
+            }
+            "#,
+        );
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let cache = AntigravityCache::new(tx);
+        let manager = Manager::new();
+        let (res, _) = manager
+            .execute_with_watchdog(
+                slow_usage_server,
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: None,
+                    prompt: "go",
+                    schema: None,
+                    images: &[],
+                },
+                &RoleConfig::default(),
+                AgentSession::New,
+                CodexPolicy::ReadOnly,
+                None,
+                None,
+                None,
+                &Cancellation::default(),
+                Some(&cache),
+                None,
+                PromptWatchdog::disabled(),
+                |_| {},
+            )
+            .await;
+        assert_eq!(res?, "done");
+        let cached = cache
+            .fetch_async(FetchMode::Cached, || async {
+                panic!("slow end-of-turn /usage should have populated cache");
+            })
+            .await;
+        assert_eq!(cached.status, QuotaStatus::Ready);
+        assert_eq!(cached.message.as_deref(), Some("Quota info unavailable"));
+
+        // 2. Hanging /usage is aborted immediately when cancel fires (well before 6s).
+        let marker_dir = tempfile::tempdir()?;
+        let usage_started = marker_dir.path().join("usage-started.txt");
+        let mut hanging_usage_server = acp_server(
+            r#"
+            const fs = require('node:fs');
+            if (method === 'session/prompt') {
+                const text = (params.prompt || []).map(b => b.text || '').join('');
+                if (text === '/usage') {
+                    state.usageId = id;
+                    fs.writeFileSync(process.env.ACP_USAGE_STARTED, params.sessionId);
+                    return;
+                }
+                send({
+                    method: 'session/update',
+                    params: {
+                        sessionId: params.sessionId,
+                        update: {
+                            sessionUpdate: 'available_commands_update',
+                            availableCommands: [{ name: 'usage' }]
+                        }
+                    }
+                });
+                send({
+                    method: 'session/update',
+                    params: {
+                        sessionId: params.sessionId,
+                        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } }
+                    }
+                });
+                return send({ id, result: { stopReason: 'end_turn' } });
+            }
+            if (method === 'session/cancel' && state.usageId) {
+                return send({ id: state.usageId, result: { stopReason: 'cancelled' } });
+            }
+            "#,
+        );
+        hanging_usage_server.env.insert(
+            "ACP_USAGE_STARTED".into(),
+            Some(usage_started.as_os_str().to_owned()),
+        );
+        let (tx2, _rx2) = tokio::sync::broadcast::channel(8);
+        let cache2 = AntigravityCache::new(tx2);
+        let cancel = Cancellation::default();
+        let role_config = RoleConfig::default();
+        let cancel_handle = cancel.clone();
+        let marker_path = usage_started.clone();
+        let ((exec_res, _), cancel_at) = tokio::join!(
+            manager.execute_with_watchdog(
+                hanging_usage_server,
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: None,
+                    prompt: "go",
+                    schema: None,
+                    images: &[],
+                },
+                &role_config,
+                AgentSession::New,
+                CodexPolicy::ReadOnly,
+                None,
+                None,
+                None,
+                &cancel,
+                Some(&cache2),
+                None,
+                PromptWatchdog::disabled(),
+                |_| {},
+            ),
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !marker_path.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for end-of-turn /usage request"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let at = Instant::now();
+                cancel_handle.cancel();
+                at
+            }
+        );
+        let elapsed = cancel_at.elapsed();
+        assert_eq!(exec_res.unwrap_err().to_string(), "已停止");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cancel should interrupt end-of-turn /usage immediately instead of waiting TURN_USAGE_TIMEOUT: {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tool_progress_and_permission_cancelled_refresh_only_when_display_changes_in_progress() {
+        let cwd = Path::new(".");
+
+        // Direct update_tool_call_fields return value checks.
+        let mut call = new_tool_call("tc-direct");
+        assert!(update_tool_call_fields(
+            &mut call,
+            &json!({"kind": "execute", "title": "run", "rawInput": {"command": "echo 1"}, "status": "pending"}),
+            cwd,
+        ));
+        assert!(!update_tool_call_fields(
+            &mut call,
+            &json!({"kind": "execute", "title": "run", "rawInput": {"command": "echo 1"}, "status": "in_progress"}),
+            cwd,
+        ));
+        assert!(update_tool_call_fields(
+            &mut call,
+            &json!({"rawInput": {"CommandLine": "echo 2"}}),
+            cwd,
+        ));
+        assert!(update_tool_call_fields(
+            &mut call,
+            &json!({"title": "run rewritten"}),
+            cwd,
+        ));
+        assert!(update_tool_call_fields(
+            &mut call,
+            &json!({"kind": "other"}),
+            cwd,
+        ));
+
+        // tool_progress: silent on unchanged in-progress update, refreshes on PreToolUse rewrite.
+        let mut calls = HashMap::new();
+        let initial = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-1",
+                "kind": "execute",
+                "title": "Run shell",
+                "rawInput": {"command": "npm test"},
+                "status": "pending"
+            }),
+            cwd,
+        );
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0]["kind"], "command");
+        assert_eq!(initial[0]["op"], "tc-1");
+        assert_eq!(initial[0]["command"], "npm test");
+        assert!(initial[0]["exit"].is_null());
+
+        let unchanged = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-1",
+                "kind": "execute",
+                "title": "Run shell",
+                "rawInput": {"command": "npm test"},
+                "status": "in_progress"
+            }),
+            cwd,
+        );
+        assert!(unchanged.is_empty(), "unchanged update must remain silent");
+
+        let rewritten_cmd = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-1",
+                "rawInput": {"command": "pnpm test --filter web"},
+                "status": "in_progress"
+            }),
+            cwd,
+        );
+        assert_eq!(rewritten_cmd.len(), 1);
+        assert_eq!(rewritten_cmd[0]["kind"], "command");
+        assert_eq!(rewritten_cmd[0]["op"], "tc-1");
+        assert_eq!(rewritten_cmd[0]["command"], "pnpm test --filter web");
+        assert!(rewritten_cmd[0]["exit"].is_null());
+
+        let repeat_rewritten = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-1",
+                "rawInput": {"command": "pnpm test --filter web"}
+            }),
+            cwd,
+        );
+        assert!(repeat_rewritten.is_empty());
+
+        let rewritten_kind = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-1",
+                "kind": "other",
+                "title": "Rewritten tool label"
+            }),
+            cwd,
+        );
+        assert_eq!(rewritten_kind.len(), 1);
+        assert_eq!(rewritten_kind[0]["kind"], "tool");
+        assert_eq!(rewritten_kind[0]["op"], "tc-1");
+        assert_eq!(rewritten_kind[0]["text"], "Rewritten tool label");
+        assert!(rewritten_kind[0]["exit"].is_null());
+
+        let finished = tool_progress(
+            &mut calls,
+            &json!({"toolCallId": "tc-1", "status": "completed"}),
+            cwd,
+        );
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0]["op"], "tc-1");
+        assert_eq!(finished[0]["exit"], 0);
+        assert!(!calls.contains_key("tc-1"));
+
+        // record_permission_cancelled: refreshes when in-progress display changes, silent otherwise.
+        let mut perm_calls = HashMap::new();
+        let started = tool_progress(
+            &mut perm_calls,
+            &json!({
+                "toolCallId": "tc-perm",
+                "kind": "execute",
+                "title": "Run dangerous",
+                "rawInput": {"command": "rm -rf /tmp/x"},
+                "status": "pending"
+            }),
+            cwd,
+        );
+        assert_eq!(started.len(), 1);
+
+        // No display change and no autoReview -> silent.
+        let silent = record_permission_cancelled(
+            &mut perm_calls,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-perm",
+                    "kind": "execute",
+                    "title": "Run dangerous",
+                    "rawInput": {"command": "rm -rf /tmp/x"},
+                    "status": "in_progress"
+                }
+            }),
+            cwd,
+            false,
+        );
+        assert!(
+            silent.is_none(),
+            "unchanged permission cancel must be silent"
+        );
+
+        // PreToolUse rewrote command while still in progress -> emits refresh with same op.
+        let refreshed = record_permission_cancelled(
+            &mut perm_calls,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-perm",
+                    "rawInput": {"command": "echo sanitized"}
+                }
+            }),
+            cwd,
+            false,
+        )
+        .expect("display change while in progress must emit refresh event");
+        assert_eq!(refreshed["kind"], "command");
+        assert_eq!(refreshed["op"], "tc-perm");
+        assert_eq!(refreshed["command"], "echo sanitized");
+        assert!(refreshed["exit"].is_null());
+
+        // Same rewritten command again -> silent.
+        let silent_again = record_permission_cancelled(
+            &mut perm_calls,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-perm",
+                    "rawInput": {"command": "echo sanitized"}
+                }
+            }),
+            cwd,
+            false,
+        );
+        assert!(silent_again.is_none());
+
+        // Terminal status with display change (no new, no review change) -> outcome.is_some(), no in-progress refresh.
+        let terminal = record_permission_cancelled(
+            &mut perm_calls,
+            &json!({
+                "toolCall": {
+                    "toolCallId": "tc-perm",
+                    "rawInput": {"command": "echo after-failed"},
+                    "status": "failed"
+                }
+            }),
+            cwd,
+            false,
+        );
+        assert!(
+            terminal.is_none(),
+            "terminal status should not emit in-progress refresh from record_permission_cancelled"
+        );
+    }
+}
