@@ -552,6 +552,50 @@ fn supersedes_filtering_active_contracts_and_worker_board_context() -> Result<()
 }
 
 #[test]
+fn deferred_board_context_batches_and_acknowledges_only_the_active_attempt() -> Result<()> {
+    let (_tmp, st) = setup_state()?;
+    st.write_silent(|db| {
+        insert_task(db, "s1", "t", "worker", &[], "running", 1, Some("run"))?;
+        let limits = BoardCircuitLimits::default();
+        let mut input = post_input(
+            "s1",
+            BoardAuthorKind::Coordinator,
+            None,
+            "coordinator",
+            BoardPostKind::Notice,
+            &"a".repeat(1800),
+        );
+        input.mentions = vec!["@all".into()];
+        let first = create_post(db, &input, &limits)?;
+        assert!(!pending_important(db, "s1", "t")?);
+        input.kind = BoardPostKind::Request;
+        input.mentions = vec!["worker".into()];
+        let second = create_post(db, &input, &limits)?;
+        let mut posts = worker_board_context(db, "s1", "t")?.unread_mentions;
+        assert_eq!(posts.len(), 2);
+        delivery_batch(&mut posts);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].id, first.id);
+        mark_live_mentions_delivered(db, "s1", "t", "old", second.id)?;
+        assert!(cursor(db, "s1", "t")?.is_none());
+        mark_live_mentions_delivered(db, "s1", "t", "run", first.id)?;
+        assert!(pending_important(db, "s1", "t")?);
+        let unread = live_mentions_after(db, "s1", "t", "worker", 0)?;
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].id, second.id);
+        mark_live_mentions_delivered(db, "s1", "t", "run", second.id)?;
+        mark_live_mentions_delivered(db, "s1", "t", "run", first.id)?;
+        assert!(!pending_important(db, "s1", "t")?);
+        assert!(
+            worker_board_context(db, "s1", "t")?
+                .unread_mentions
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn sleep_intent_watermark_prevents_lost_wakeups_and_ignores_unrelated_noise() -> Result<()> {
     let (_dir, st) = setup_state()?;
     let limits = BoardCircuitLimits::default();

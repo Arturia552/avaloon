@@ -23,8 +23,8 @@ pub use posts::{
 };
 #[allow(unused_imports)]
 pub(crate) use posts::{
-    create_auto_handoff_post, has_attempt_handoff_post, live_mentions_after,
-    mark_live_mentions_delivered,
+    create_auto_handoff_post, delivery_batch, has_attempt_handoff_post, live_mentions_after,
+    mark_live_mentions_delivered, pending_important,
 };
 #[allow(unused_imports)]
 pub(super) use posts::{

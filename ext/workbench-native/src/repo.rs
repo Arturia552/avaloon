@@ -65,6 +65,7 @@ pub(crate) use timeline::{log, sanitize_agent_event};
 use timeline::{log_agent_event, log_context_usage, skip_agent_event};
 pub(crate) use verification::failure_observations;
 use verification::{CandidateTests, run_verification};
+pub(crate) use worker::recover_task_sessions;
 use worker::{can_resume_tasks, schedule};
 use worktrees::{delete_worktree_rows, is_managed_worktree_dir, query_spaces, remove_worktree_dir};
 pub(crate) use worktrees::{repository_directory, worktree_dir};

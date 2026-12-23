@@ -658,21 +658,26 @@ mod board_lifecycle_tests {
                             runner_ready.store(true, Ordering::Release);
                             let rt = tokio::runtime::Handle::current();
                             let ctrl = control.as_mut().context("missing TaskControl")?;
-                            // Receive two live Append instructions: @all notice and @runner mention.
-                            for _ in 0..2 {
+                            // Defer the first broadcast. Its retry needs no new notification.
+                            for index in 0..3 {
                                 let instr = rt
                                     .block_on(tokio::time::timeout(
                                         Duration::from_secs(10),
                                         ctrl.recv(),
                                     ))?
-                                    .context("expected live TaskInstruction::Append")?;
+                                    .context("expected live TaskInstruction::AppendBoard")?;
                                 match instr {
-                                    TaskInstruction::Append { prompt, .. } => {
+                                    TaskInstruction::AppendBoard { prompt } => {
+                                        if index == 0 {
+                                            anyhow::ensure!(prompt.contains("全员注意接口规范"));
+                                            ctrl.report(TaskControlEvent::Deferred);
+                                            continue;
+                                        }
                                         received_appends.lock().unwrap().push(prompt);
                                         ctrl.report(TaskControlEvent::Appended);
                                     }
-                                    TaskInstruction::Interrupt => {
-                                        bail!("unexpected Interrupt for board mention");
+                                    other => {
+                                        bail!("unexpected board instruction: {other:?}");
                                     }
                                 }
                             }

@@ -897,7 +897,8 @@ fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<(
 
         let mut live_notify_tasks: Vec<String> = Vec::new();
         let mut live_seen: HashSet<String> = HashSet::new();
-        if mentions_all {
+        if mentions_all || (post.mentions.is_empty() && post.reply_to.is_none()
+            && (post.pinned || matches!(post.kind, BoardPostKind::Contract | BoardPostKind::Decision))) {
             for task in &active_tasks {
                 if task.state == "running"
                     && !is_self_task(task)

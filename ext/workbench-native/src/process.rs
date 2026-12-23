@@ -176,15 +176,24 @@ impl Cancellation {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct StopTarget {
+    pub(crate) thread: String,
+    pub(crate) turn_id: Option<String>,
+    pub(crate) instance: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TaskInstruction {
     Append { prompt: String, images: Vec<String> },
+    AppendBoard { prompt: String },
     Interrupt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskControlEvent {
     Appended,
+    Deferred,
     WaitingForStop,
     StopConfirmed,
     StopUnconfirmed,
@@ -240,7 +249,12 @@ impl TaskControlSender {
     }
 }
 
+type StopRecorder = Box<dyn Fn(&StopTarget, Option<TaskControlEvent>) -> Result<()> + Send + Sync>;
+
 pub(crate) struct TaskControl {
+    target: Option<StopTarget>,
+    recorder: Option<StopRecorder>,
+    board: bool,
     cancel: Cancellation,
     commands: Option<mpsc::UnboundedReceiver<TaskCommand>>,
     pending: Option<mpsc::UnboundedSender<TaskControlEvent>>,
@@ -252,9 +266,29 @@ impl TaskControl {
         let control = Self {
             cancel: cancel.clone(),
             commands: Some(commands),
+            target: None,
+            recorder: None,
+            board: false,
             pending: None,
         };
         (TaskControlSender(tx), control)
+    }
+
+    pub(crate) fn record_stops(&mut self, recorder: StopRecorder) {
+        self.recorder = Some(recorder);
+    }
+
+    pub(crate) fn set_stop_target(&mut self, target: StopTarget) {
+        self.target = Some(target);
+        self.record_stop(None);
+    }
+
+    fn record_stop(&self, event: Option<TaskControlEvent>) {
+        if let (Some(record), Some(target)) = (&self.recorder, &self.target)
+            && let Err(error) = record(target, event)
+        {
+            log::error!("保存任务停止目标失败: {error:#}");
+        }
     }
 
     pub(crate) async fn recv(&mut self) -> Option<TaskInstruction> {
@@ -270,6 +304,7 @@ impl TaskControl {
         if self.cancel.is_cancelled() || commands.is_closed() {
             return None;
         }
+        self.board = matches!(command.instruction, TaskInstruction::AppendBoard { .. });
         self.pending = Some(command.events);
         Some(command.instruction)
     }
@@ -281,17 +316,26 @@ impl TaskControl {
         if self.cancel.is_cancelled() {
             return;
         }
+        let event = match event {
+            TaskControlEvent::WaitingForStop if self.board => TaskControlEvent::Deferred,
+            other => other,
+        };
         match (self.commands.is_some(), event) {
             (true, TaskControlEvent::WaitingForStop) => {
                 // End this attempt's input stream and release all queued receipts.
+                self.record_stop(Some(event));
                 self.commands = None;
             }
-            (true, TaskControlEvent::Appended)
-            | (false, TaskControlEvent::StopConfirmed | TaskControlEvent::StopUnconfirmed) => {}
+            (true, TaskControlEvent::Appended | TaskControlEvent::Deferred)
+            | (false, TaskControlEvent::StopUnconfirmed) => {}
+            (false, TaskControlEvent::StopConfirmed) => self.record_stop(Some(event)),
             _ => return,
         }
         let _ = events.send(event);
-        if event != TaskControlEvent::WaitingForStop {
+        if !matches!(
+            event,
+            TaskControlEvent::WaitingForStop | TaskControlEvent::StopUnconfirmed
+        ) {
             self.pending = None;
         }
     }
@@ -335,12 +379,48 @@ mod platform {
         System::{Diagnostics::ToolHelp::*, JobObjects::*, Threading::*},
     };
 
-    pub struct Tree(OwnedHandle);
+    pub struct Tree(OwnedHandle, String);
+
+    fn job_name(id: &str) -> Vec<u16> {
+        format!("Global\\Workbench-{id}\0").encode_utf16().collect()
+    }
+
+    pub fn stopped(instance: &str) -> bool {
+        let Some(id) = instance.strip_prefix("job:") else {
+            return false;
+        };
+        if uuid::Uuid::parse_str(id).is_err() {
+            return false;
+        }
+        const JOB_OBJECT_QUERY: u32 = 4;
+        // SAFETY: The job name is NUL terminated and the query writes into a sized buffer.
+        unsafe {
+            let raw = OpenJobObjectW(JOB_OBJECT_QUERY, 0, job_name(id).as_ptr());
+            if raw.is_null() {
+                return io::Error::last_os_error().raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32);
+            }
+            let job = OwnedHandle::from_raw_handle(raw);
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of_val(&info) as u32,
+                ptr::null_mut(),
+            ) != 0
+                && info.ActiveProcesses == 0
+        }
+    }
     impl Tree {
+        pub fn instance(&self) -> String {
+            format!("job:{}", self.1)
+        }
         pub fn new() -> Result<Self> {
+            let id = uuid::Uuid::new_v4().to_string();
             // SAFETY: The kernel copies the initialized limits. OwnedHandle owns the new job.
             unsafe {
-                let raw = CreateJobObjectW(ptr::null(), ptr::null());
+                let raw = CreateJobObjectW(ptr::null(), job_name(&id).as_ptr());
                 if raw.is_null() {
                     return Err(io::Error::last_os_error().into());
                 }
@@ -356,7 +436,7 @@ mod platform {
                 {
                     return Err(io::Error::last_os_error().into());
                 }
-                Ok(Self(job))
+                Ok(Self(job, id))
             }
         }
         pub fn configure(cmd: &mut Command) {
@@ -408,10 +488,32 @@ mod platform {
     use anyhow::Result;
     use tokio::process::{Child, Command};
 
-    pub struct Tree(Option<i32>);
+    pub struct Tree(Option<i32>, uuid::Uuid);
+
+    pub fn stopped(instance: &str) -> bool {
+        let Some((group, nonce)) = instance.strip_prefix("pg:").and_then(|s| s.split_once(':'))
+        else {
+            return false;
+        };
+        let Ok(group) = group.parse::<i32>() else {
+            return false;
+        };
+        if group <= 1 || uuid::Uuid::parse_str(nonce).is_err() {
+            return false;
+        }
+        // A reused group can only delay confirmation. Never signal a recovered process.
+        // SAFETY: Signal zero only probes the entire original group for existence.
+        unsafe {
+            libc::kill(-group, 0) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+    }
     impl Tree {
+        pub fn instance(&self) -> String {
+            format!("pg:{}:{}", self.0.expect("attached group"), self.1)
+        }
         pub fn new() -> Result<Self> {
-            Ok(Self(None))
+            Ok(Self(None, uuid::Uuid::new_v4()))
         }
         pub fn configure(cmd: &mut Command) {
             cmd.process_group(0);
@@ -444,7 +546,15 @@ pub(crate) struct Pipes {
     pub(crate) stderr: tokio::process::ChildStderr,
 }
 
+pub(crate) fn instance_stopped(instance: &str) -> bool {
+    platform::stopped(instance)
+}
+
 impl ProcessTree {
+    pub(crate) fn instance(&self) -> Option<String> {
+        self.tree.as_ref().map(platform::Tree::instance)
+    }
+
     pub(crate) async fn spawn(
         cmd: Command,
         stdin: Stdio,
@@ -2370,6 +2480,13 @@ impl Agent {
         cli.command()
     }
 
+    pub(crate) async fn recheck_stop(&self, provider: Cli, target: &StopTarget) -> bool {
+        match provider {
+            Cli::Codex => self.servers.recheck_stop(target).await,
+            Cli::Antigravity => self.acp_servers.recheck_stop(target).await,
+        }
+    }
+
     pub(crate) fn codex_config(&self) -> codex::Config {
         codex::Config::from_command(&self.server_dir, self.command(Cli::Codex))
     }
@@ -2620,6 +2737,56 @@ fn encode_image(path: &Path, provider: &str) -> Result<(&'static str, String)> {
 #[cfg(test)]
 mod watchdog_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deferred_board_receipt_releases_control_and_late_stop_confirms_once() {
+        use TaskControlEvent::*;
+        let cancel = Cancellation::default();
+        let (sender, mut control) = TaskControl::channel(&cancel);
+        let mut board = sender
+            .notify(
+                TaskInstruction::AppendBoard {
+                    prompt: "notice".into(),
+                },
+                &cancel,
+            )
+            .unwrap();
+        let mut stop = sender.notify(TaskInstruction::Interrupt, &cancel).unwrap();
+        assert!(matches!(
+            control.recv().await,
+            Some(TaskInstruction::AppendBoard { .. })
+        ));
+        control.report(Deferred);
+        control.report(Appended);
+        assert_eq!(board.recv().await, Some(Deferred));
+        assert_eq!(board.recv().await, None);
+        assert_eq!(control.recv().await, Some(TaskInstruction::Interrupt));
+        control.report(WaitingForStop);
+        control.report(StopUnconfirmed);
+        assert!(sender.notify(TaskInstruction::Interrupt, &cancel).is_none());
+        assert_eq!(stop.recv().await, Some(WaitingForStop));
+        assert_eq!(stop.recv().await, Some(StopUnconfirmed));
+        control.report(StopConfirmed);
+        control.report(StopConfirmed);
+        assert_eq!(stop.recv().await, Some(StopConfirmed));
+        assert_eq!(stop.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn process_instance_identifies_the_spawned_tree_until_exit() -> Result<()> {
+        assert!(!instance_stopped("123"));
+        assert!(!instance_stopped("job:invalid"));
+        let mut command = Command::new("node");
+        command.args(["-e", "setInterval(() => {}, 60000)"]);
+        let (mut tree, _pipes) =
+            ProcessTree::spawn(command, Stdio::null(), &Cancellation::default()).await?;
+        let instance = tree.instance().unwrap();
+        assert_eq!(tree.instance().as_ref(), Some(&instance));
+        assert!(!instance_stopped(&instance));
+        tree.terminate().await?;
+        assert!(instance_stopped(&instance));
+        Ok(())
+    }
 
     #[test]
     fn execution_timeouts_defaults_and_env_overrides() {

@@ -649,13 +649,27 @@ impl State {
                ON timeline(requirement,task,attempt,json_extract(event,'$.op'),id)
                WHERE json_extract(event,'$.kind') IN ('reasoning','commentary','partial_answer','plan');
           DROP INDEX IF EXISTS timeline_reasoning_op;
+          CREATE TABLE IF NOT EXISTS task_stop_targets(
+            task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            attempt TEXT NOT NULL, provider TEXT NOT NULL, target TEXT NOT NULL,
+            confirmed INTEGER NOT NULL DEFAULT 0
+          ) STRICT;
           DELETE FROM integration_results WHERE worktree IS NULL;
           UPDATE coordinator_threads SET valid=0 WHERE session_id IN (SELECT id FROM sessions WHERE analyzing=1);
           UPDATE messages SET analysis_state='queued' WHERE analysis_state='running';
           UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed') WHERE json_extract(submission,'$.status')='pending';
           UPDATE candidate_reviews SET status='failed',finished_at=unixepoch('subsec')*1000,error='应用退出，候选审查中断' WHERE status='running';
-          UPDATE tasks SET state='stopped',stage='已停止' WHERE state='running' OR
-            (state='waiting' AND requirement NOT IN (SELECT requirement FROM tasks WHERE state='resume_failed' AND enabled=1));
+          UPDATE tasks SET stage='自动核验执行者停止' WHERE enabled=1 AND state='running'
+            AND stage='等待执行者停止' AND requirement IN (SELECT id FROM sessions WHERE state='running');
+          CREATE TEMP TABLE recovering_sessions AS
+            SELECT DISTINCT requirement FROM tasks WHERE enabled=1 AND current_attempt IS NOT NULL
+            AND ((state='running' AND stage='自动核验执行者停止')
+              OR (state='waiting' AND stage IN ('等待修正续跑','等待公告板新帖续跑')))
+            AND requirement IN (SELECT id FROM sessions WHERE state='running');
+          UPDATE tasks SET state='stopped',stage='已停止' WHERE
+            (state='running' AND NOT (stage='自动核验执行者停止' AND enabled=1 AND requirement IN (SELECT requirement FROM recovering_sessions)))
+            OR (state='waiting' AND requirement NOT IN (SELECT requirement FROM recovering_sessions)
+                AND requirement NOT IN (SELECT requirement FROM tasks WHERE state='resume_failed' AND enabled=1));
           UPDATE sessions SET state='delivery_interrupted',error='交付期间应用已退出，请核对目标分支和工作区后再处理' WHERE state='delivering';
           UPDATE sessions SET state=CASE WHEN handoff_to_pc IS NOT NULL THEN 'handed_off' WHEN candidate IS NOT NULL THEN 'artifact_ready' ELSE 'stopped' END WHERE state='handing_off';
           UPDATE sessions SET state='artifact_ready' WHERE state='awaiting_review_findings';
@@ -666,7 +680,8 @@ impl State {
           UPDATE sessions SET state='integration_conflict' WHERE state IN ('building','stopped','paused') AND EXISTS(
             SELECT 1 FROM timeline e WHERE e.requirement=sessions.id AND json_extract(e.event,'$.kind')='integration_conflict'
             AND json_extract(e.event,'$.candidate')=sessions.candidate AND json_extract(e.event,'$.dir')=sessions.dir);
-          UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL,state=CASE WHEN state='handed_off' THEN 'handed_off' WHEN state IN ('running','building') THEN 'stopped' ELSE state END;")
+          UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL,state=CASE WHEN state='handed_off' THEN 'handed_off' WHEN state='running' AND id IN (SELECT requirement FROM recovering_sessions) THEN 'running' WHEN state IN ('running','building') THEN 'stopped' ELSE state END;
+          DROP TABLE recovering_sessions;")
             .context("数据库结构不兼容或启动恢复失败")?;
         tx.commit()?;
         if disable_fk_for_migration {
@@ -683,7 +698,7 @@ impl State {
         let antigravity_quota = Arc::new(crate::quota::AntigravityCache::new(events.clone()));
         let max_global_workers =
             parse_max_global_workers(std::env::var(MAX_GLOBAL_WORKERS_ENV).ok().as_deref());
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             apk: Mutex::default(),
             auth: crate::auth::Auth::default(),
             repos: Mutex::default(),
@@ -715,7 +730,9 @@ impl State {
             peer_transport: Mutex::new(Arc::new(crate::handoff::OfflinePeerTransport)),
             board_event_hook: Mutex::new(Arc::new(crate::repo::board::RuntimeBoardRouter)),
             board_limits: Mutex::new(crate::repo::board::BoardCircuitLimits::default()),
-        }))
+        });
+        crate::repo::recover_task_sessions(&state)?;
+        Ok(state)
     }
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         f(&self.db.lock().expect("database lock poisoned"))
@@ -1010,6 +1027,13 @@ impl State {
                         .as_ref()
                         .is_some_and(|run| Some(run.token.as_str()) != finished)
             })
+    }
+    pub(crate) fn rechecking_stop(&self, owner: &str, attempt: &str) -> bool {
+        self.jobs
+            .lock()
+            .expect("job lock poisoned")
+            .iter()
+            .any(|job| job.owner == owner && job.key == attempt && job.task.is_none())
     }
     pub fn is_busy(&self, owner: &str, key: &str) -> bool {
         self.jobs

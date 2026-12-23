@@ -159,7 +159,7 @@ pub(crate) const BOARD_POST_ITEM_MAX_CHARS: usize = 2_000;
 const WORKER_BOARD_CONTRACTS_CHARS: usize = 3_000;
 const WORKER_BOARD_PINNED_CHARS: usize = 1_500;
 const WORKER_BOARD_HANDOFFS_CHARS: usize = 2_500;
-const WORKER_BOARD_MENTIONS_CHARS: usize = 2_500;
+pub(crate) const WORKER_BOARD_MENTIONS_CHARS: usize = 2_500;
 
 const PREDICT_GOAL_MAX_CHARS: usize = 300;
 const PREDICT_ERROR_MAX_CHARS: usize = 800;
@@ -1246,7 +1246,7 @@ fn format_board_section(
                     post.id, post.kind, post.author_key
                 );
                 let cost = line.chars().count();
-                if cost <= remaining {
+                if cost <= remaining && cost <= post.body.trim().chars().count() {
                     remaining -= cost;
                     lines_rev.push(line);
                 }
@@ -1377,7 +1377,7 @@ pub(crate) fn worker_correction_prompt(message: &Value) -> String {
     )
 }
 
-/// Formats live board `@mention` / `@all` posts appended to an active worker turn via `TaskControl::Append`.
+/// Formats live board `@mention` / `@all` posts appended to an active worker turn via `TaskInstruction::AppendBoard`.
 #[must_use]
 pub(crate) fn worker_board_mention_prompt(posts: &[crate::repo::board::BoardPost]) -> String {
     let mut out = String::from(

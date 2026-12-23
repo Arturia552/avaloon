@@ -514,19 +514,20 @@ fn active_upstream_handoffs(
     Ok(rows)
 }
 
-fn mentions_after(
+pub(crate) fn live_mentions_after(
     db: &Connection,
     requirement: &str,
     task_id: &str,
     task_key: &str,
     after_post_id: i64,
-    include_all: bool,
 ) -> Result<Vec<BoardPost>> {
     let mut stmt = db.prepare_cached(&format!(
         "SELECT {BOARD_POST_COLUMNS}
          FROM board_posts p
          WHERE p.requirement = ?1
            AND p.id > ?2
+           AND p.id > coalesce((SELECT last_read_post_id FROM board_cursors
+                                WHERE requirement=?1 AND task_id=?3),0)
            AND (p.author_task_id IS NULL OR p.author_task_id != ?3)
            AND p.author_key != ?4
            AND NOT EXISTS(
@@ -538,6 +539,8 @@ fn mentions_after(
                    SELECT 1 FROM json_each(p.mentions) m
                    WHERE m.value = ?4 OR m.value = ?5
                )
+               OR (json_array_length(p.mentions)=0 AND p.reply_to IS NULL
+                   AND (p.pinned=1 OR p.kind IN ('contract','decision')))
                OR (
                    p.reply_to IS NOT NULL
                    AND EXISTS(
@@ -550,28 +553,45 @@ fn mentions_after(
            )
          ORDER BY p.id ASC"
     ))?;
-    let extra_mention = if include_all {
-        ALL_MENTION_KEY
-    } else {
-        task_key
-    };
     let rows = stmt
         .query_map(
-            params![requirement, after_post_id, task_id, task_key, extra_mention],
+            params![
+                requirement,
+                after_post_id,
+                task_id,
+                task_key,
+                ALL_MENTION_KEY
+            ],
             row_to_post,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
-fn unread_mentions_for_task(
-    db: &Connection,
-    requirement: &str,
-    task_id: &str,
-    task_key: &str,
-    after_post_id: i64,
-) -> Result<Vec<BoardPost>> {
-    mentions_after(db, requirement, task_id, task_key, after_post_id, false)
+pub(crate) fn delivery_batch(posts: &mut Vec<BoardPost>) {
+    // The formatter takes the newest posts first. Only acknowledge a contiguous prefix.
+    let mut budget = crate::prompts::WORKER_BOARD_MENTIONS_CHARS;
+    for (i, post) in posts.iter().enumerate() {
+        let cost = post
+            .body
+            .trim()
+            .chars()
+            .take(crate::prompts::BOARD_POST_ITEM_MAX_CHARS)
+            .count();
+        if cost > budget {
+            posts.truncate(i);
+            break;
+        }
+        budget -= cost;
+    }
+}
+
+pub(crate) fn pending_important(db: &Connection, requirement: &str, task_id: &str) -> Result<bool> {
+    let (key, _, _, _) = load_task_meta(db, requirement, task_id)?;
+    let key = normalize_key(&key)?.context("任务标识无效")?;
+    Ok(live_mentions_after(db, requirement, task_id, &key, 0)?
+        .iter()
+        .any(|p| p.pinned || !matches!(p.kind, BoardPostKind::Notice | BoardPostKind::Status)))
 }
 
 /// Assembles active contracts, pinned posts, upstream dependency handoffs, and unread mentions for a task.
@@ -593,7 +613,7 @@ pub fn worker_board_context(
     let contracts = active_contracts(db, requirement)?;
     let pinned = active_pinned_posts(db, requirement)?;
     let handoffs = active_upstream_handoffs(db, requirement, &depends_on)?;
-    let unread = unread_mentions_for_task(db, requirement, task_id, &task_key, last_read)?;
+    let unread = live_mentions_after(db, requirement, task_id, &task_key, last_read)?;
 
     Ok(WorkerBoardContext {
         requirement: requirement.to_owned(),
@@ -609,21 +629,6 @@ pub fn worker_board_context(
     })
 }
 
-/// Lists non-superseded posts strictly newer than `after_post_id` that should be pushed live to
-/// a running worker (`@<task_key>`, `@all`, or direct replies to this worker's posts).
-///
-/// # Errors
-/// Returns an error if SQLite queries fail.
-pub(crate) fn live_mentions_after(
-    db: &Connection,
-    requirement: &str,
-    task_id: &str,
-    task_key: &str,
-    after_post_id: i64,
-) -> Result<Vec<BoardPost>> {
-    mentions_after(db, requirement, task_id, task_key, after_post_id, true)
-}
-
 /// Records that live board mentions up to `post_id` were appended to a running worker, advancing
 /// its read watermark and clearing any older sleep intent superseded by `post_id`.
 ///
@@ -633,10 +638,16 @@ pub(crate) fn mark_live_mentions_delivered(
     db: &Connection,
     requirement: &str,
     task_id: &str,
+    attempt: &str,
     post_id: i64,
-) -> Result<i64> {
+) -> Result<()> {
+    if post_id == 0 || !db.prepare_cached(
+        "SELECT 1 FROM tasks WHERE requirement=? AND id=? AND current_attempt=? AND enabled=1 AND state='running'"
+    )?.exists(params![requirement, task_id, attempt])? {
+        return Ok(());
+    }
     let updated_at = now();
-    let last_read: i64 = db.query_row(
+    db.execute(
         "INSERT INTO board_cursors(requirement, task_id, last_read_post_id, updated_at)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(requirement, task_id) DO UPDATE SET
@@ -660,11 +671,10 @@ pub(crate) fn mark_live_mentions_delivered(
                  ELSE board_cursors.sleep_wait_for
              END,
              updated_at = excluded.updated_at
-         RETURNING last_read_post_id",
+         WHERE board_cursors.last_read_post_id < excluded.last_read_post_id",
         params![requirement, task_id, post_id, updated_at],
-        |r| r.get(0),
     )?;
-    Ok(last_read)
+    Ok(())
 }
 
 /// Returns whether `(requirement, task_id, attempt)` already published a `handoff` post.

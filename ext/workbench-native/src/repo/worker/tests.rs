@@ -1,5 +1,36 @@
 use super::*;
 
+#[tokio::test]
+async fn stop_receipt_distinguishes_channel_loss_confirmation_and_user_cancel() {
+    use process::TaskControlEvent::*;
+    for (confirmed, cancelled) in [(false, false), (true, false), (true, true)] {
+        let cancel = Cancellation::default();
+        let (tx, mut control) = process::TaskControl::channel(&cancel);
+        let mut receipt = tx
+            .notify(process::TaskInstruction::Interrupt, &cancel)
+            .unwrap();
+        control.recv().await.unwrap();
+        control.report(WaitingForStop);
+        assert_eq!(receipt.recv().await, Some(WaitingForStop));
+        control.report(StopUnconfirmed);
+        if confirmed {
+            control.report(StopConfirmed);
+        }
+        if cancelled {
+            cancel.cancel();
+        }
+        drop(control);
+        let result = await_stop_after_interrupt(receipt).await;
+        if cancelled {
+            assert!(result.is_none());
+        } else if confirmed {
+            assert!(matches!(result, Some(AttemptEnd::Retry)));
+        } else {
+            assert!(matches!(result, Some(AttemptEnd::RecheckStop)));
+        }
+    }
+}
+
 #[test]
 fn corrections_retry_only_missing_ids_and_block_completion_until_reported() -> Result<()> {
     let db = Connection::open_in_memory()?;
@@ -1123,6 +1154,191 @@ fn seed_workspace_session(
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn important_board_post_during_commit_keeps_checkpoint_until_received() -> Result<()> {
+    let (_tmp, _repo, root, base, st) = init_worker_test_repo()?;
+    st.write(&root, |db| {
+        seed_running_session(db, &root, &base, "s", &[("work", &[])])?;
+        db.execute(
+            "UPDATE tasks SET state='running', current_attempt='first'",
+            [],
+        )?;
+        let post = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Decision,
+                body: "收尾期间新裁决".into(),
+                mentions: vec!["work".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &st.board_limits(),
+        )?;
+        let result = finish_task_attempt_detailed(
+            db,
+            "s",
+            "s-work",
+            "first",
+            false,
+            Ok(AttemptEnd::Completed(Some("checkpoint".into()))),
+        )?;
+        assert!(result.auto_handoff.is_none());
+        let task = one(db, "SELECT state,artifact FROM tasks WHERE id='s-work'", [])?;
+        assert_eq!(task["state"], "waiting");
+        assert_eq!(task["artifact"], "checkpoint");
+        db.execute(
+            "UPDATE tasks SET state='running',current_attempt='second'",
+            [],
+        )?;
+        let ctx = board::worker_board_context(db, "s", "s-work")?;
+        assert_eq!(ctx.unread_mentions[0].id, post.id);
+        board::mark_live_mentions_delivered(db, "s", "s-work", "second", post.id)?;
+        finish_task_attempt(
+            db,
+            "s",
+            "s-work",
+            "second",
+            false,
+            Ok(AttemptEnd::Completed(None)),
+        )?;
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='s-work'", [])?["state"],
+            "artifact_ready"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn restart_preserves_stop_target_and_manual_stop_overrides_recovery() -> Result<()> {
+    use TaskWorkspace::Readonly;
+    let (tmp, _repo, root, base, st) = init_worker_test_repo()?;
+    let target = process::StopTarget {
+        thread: "session".into(),
+        turn_id: Some("turn".into()),
+        instance: None,
+    };
+    st.write(&root, |db| {
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s",
+            &[
+                ("up", Readonly, &["blocked"], &[]),
+                ("blocked", Readonly, &[], &[]),
+                ("cancelled", Readonly, &[], &[]),
+            ],
+        )?;
+        db.execute("UPDATE tasks SET state='running',current_attempt=id", [])?;
+        for id in ["s-up", "s-cancelled"] {
+            record_stop_target(
+                db,
+                id,
+                id,
+                "codex",
+                &target,
+                Some(process::TaskControlEvent::WaitingForStop),
+            )?;
+            record_stop_target(
+                db,
+                id,
+                id,
+                "codex",
+                &target,
+                Some(process::TaskControlEvent::StopConfirmed),
+            )?;
+        }
+        db.execute(
+            "UPDATE tasks SET state='stopped',stage='已停止' WHERE id='s-cancelled'",
+            [],
+        )?;
+        db.execute(
+            "UPDATE tasks SET state='resume_failed',stage='修正待确认' WHERE id='s-blocked'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    drop(st);
+    let st = State::open(&tmp.path().join("db"))?;
+    schedule(&st, &root, "s")?;
+    assert!(st.drain_timeout("s", std::time::Duration::from_secs(10)));
+    st.read(|db| {
+        let row = one(db,"SELECT t.state,r.provider,r.target FROM tasks t JOIN task_stop_targets r ON r.task=t.id WHERE t.id='s-up'",[])?;
+        assert_eq!(row["state"],"waiting");
+        assert_eq!(row["provider"],"codex");
+        assert_eq!(serde_json::from_str::<process::StopTarget>(field(&row,"target")?)?,target);
+        assert_eq!(one(db,"SELECT state FROM tasks WHERE id='s-cancelled'",[])?["state"],"stopped");
+        assert!(!retry_after_stop(db,"s","s-cancelled","s-cancelled")?);
+        Ok(())
+    })
+}
+
+#[test]
+fn confirmed_stop_requeues_once_while_unrelated_tasks_can_run() -> Result<()> {
+    use TaskWorkspace::Readonly;
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    st.set_max_global_workers(1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
+        let spec: Value = serde_json::from_str(invocation.prompt.lines().last().unwrap())?;
+        tx.send(field(&spec, "key")?.to_owned())?;
+        Ok("完成".into())
+    }));
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(db,&root,&base,"s",&[
+            ("up",Readonly,&[],&[]),
+            ("down",Readonly,&["up"],&[]),
+            ("other",Readonly,&[],&[]),
+            ("paused",Readonly,&[],&[]),
+        ])?;
+        db.execute("UPDATE tasks SET state='running',current_attempt='run',stage='等待执行者停止' WHERE id='s-up'", [])?;
+        db.execute("UPDATE tasks SET state='resume_failed',stage='提交文本待修正' WHERE id='s-paused'", [])?;
+        Ok(())
+    })?;
+    schedule(&st, &root, "s")?;
+    assert!(st.drain_timeout("s", std::time::Duration::from_secs(10)));
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["other"]);
+    st.write(&root, |db| {
+        record_stop_target(
+            db,
+            "s-up",
+            "run",
+            "codex",
+            &process::StopTarget {
+                thread: "thread".into(),
+                turn_id: Some("turn".into()),
+                instance: None,
+            },
+            Some(process::TaskControlEvent::StopConfirmed),
+        )?;
+        finish_task_attempt(db, "s", "s-up", "run", false, Ok(AttemptEnd::RecheckStop))?;
+        assert!(!retry_after_stop(db, "s", "s-up", "stale")?);
+        Ok(())
+    })?;
+    schedule(&st, &root, "s")?;
+    schedule(&st, &root, "s")?;
+    assert!(st.drain_timeout("s", std::time::Duration::from_secs(15)));
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["up", "down"]);
+    st.read(|db| {
+        assert!(!retry_after_stop(db, "s", "s-up", "run")?);
+        assert_eq!(
+            one(db, "SELECT stage FROM tasks WHERE id='s-paused'", [])?["stage"],
+            "提交文本待修正"
+        );
+        assert_eq!(session(db, "s")?["state"], "paused");
+        Ok(())
+    })
 }
 
 #[test]
