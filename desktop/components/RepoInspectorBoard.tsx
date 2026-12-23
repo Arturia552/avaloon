@@ -1,18 +1,18 @@
 import {
-  computed,effect,Image,linkedSignal,localeSettings,platform,
-  signal,Text,untracked,View
+  batch,cleanup,computed,effect,Image,linkedSignal,List,localeSettings,platform,reduceMotion,
+  signal,Text,untracked,View,type ListRef
 } from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  Action,AppScroll,Glyph,Spinner,StatusDot,
+  Action,Glyph,Spinner,StatusDot,
   captionClass,chatType,codeFont,color,focusRingClass,formatMessageTime,hapticSelection,
   layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
-  softShadow,space,tabular,tooltip,typeClass,typeScale
+  softShadow,space,tabular,textScale,tooltip,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
 import {
-  MEDIA_GRID_GAP,MEDIA_GRID_OUTER_RADIUS,computeMediaGridLayout,mediaTileBorderColor,
+  MEDIA_GRID_GAP,MEDIA_GRID_MAX_VISIBLE,MEDIA_GRID_OUTER_RADIUS,computeMediaGridLayout,mediaTileBorderColor,
   type MediaTileLayout
 } from './MessageAttachments';
 import {
@@ -71,6 +71,7 @@ function BoardMediaTile(p:{
   const canonical=()=>canonicalAttachmentPath(p.tile().item.path);
   const src=()=>p.repo.boardAttachments.previews()[canonical()];
   const failed=linkedSignal(()=>{
+    void canonical();
     void src();
     return false;
   });
@@ -99,10 +100,9 @@ function BoardMediaTile(p:{
     accessibilityHint={showOverflow()?`另有 ${p.tile().overflow} 张，点击查看全部`:undefined}
     tooltip={tooltip('预览 '+p.tile().item.name)}
     onPress={()=>p.onPress(p.tile().index)}
-    class={'items-center justify-center overflow-hidden '+focusRingClass}
+    class={'relative items-center justify-center overflow-hidden '+focusRingClass}
     activeStyle={pressScale()}
     style={{
-      position:'relative',
       width:p.tile().width,
       height:p.tile().height,
       ...p.tile().corners,
@@ -122,10 +122,9 @@ function BoardMediaTile(p:{
         <If when={loading()} else={<Glyph name="image" size={compactTile()?16:18} tone="muted"/>}>
           <Spinner size={compactTile()?14:18} intensity={compactTile()?'subtle':'strong'} tone="muted"/>
         </If>
-        <Text class="text-muted-foreground"
+        <Text class="text-muted-foreground text-center"
           style={{
             ...(compactTile()?typeScale.micro:typeScale.caption),
-            textAlign:'center',
             maxWidth:'100%',
             numberOfLines:compactTile()?1:2,
             textOverflow:'ellipsis'
@@ -143,9 +142,8 @@ function BoardMediaTile(p:{
     <If when={showOverflow()}>
       <View
         testID={`board-media-overflow-${p.postId()}-${p.tile().index}`}
-        class="items-center justify-center"
+        class="absolute items-center justify-center"
         style={{
-          position:'absolute',
           top:0,right:0,bottom:0,left:0,
           backgroundColor:color.mediaOverflowScrim,
           pointerEvents:'none'
@@ -260,13 +258,13 @@ function BoardPostAttachmentsView(p:{
             return <View testID={`board-post-file-${postId()}-${idx()}`}
               class="flex-row items-center gap-1 px-2 py-1 rounded-[9px] bg-secondary border border-border/70"
               style={{maxWidth:'100%',minWidth:0,minHeight:26}}>
-              <View style={{flexShrink:0}}><Glyph name="file" size={12} tone="muted"/></View>
+              <View class="shrink-0"><Glyph name="file" size={12} tone="muted"/></View>
               <Text tooltip={tooltip(item().name)} class={`${typeClass.caption} font-medium text-foreground/90`}
                 style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {item().name}
               </Text>
               <If when={!!sizeText()}>
-                <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0}}>
+                <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>
                   {sizeText()}
                 </Text>
               </If>
@@ -297,9 +295,27 @@ export function RepoInspectorBoard(p:{
 
   const filter=linkedSignal<BoardFilterKind>(()=>{void r.draftKey();return 'all';});
   const boardWidth=signal(0);
+  let listRef:ListRef|undefined;
+  let listDisposed=false;
+  const prefetchedPaths=new Set<string>();
+  const prefetchedUrls=new Set<string>();
+  let lastPrefetchScope=untracked(r.draftKey);
+  let scrolledTargetKey='';
+  cleanup(()=>{
+    listDisposed=true;
+    listRef=undefined;
+    prefetchedPaths.clear();
+    prefetchedUrls.clear();
+  });
 
-  const snapshotTasks=computed(()=>r.snapshot()?.tasks);
-  const tasks=computed(()=>(snapshotTasks()??[]).filter(t=>t.requirement===r.requirement()));
+  const tasks=r.sessionTasks;
+  const enabledTaskByPlanKey=computed(()=>{
+    const map=new Map<string,TaskRow>();
+    for(const t of r.enabledSessionTasks()){
+      if(t.plan_key && !map.has(t.plan_key))map.set(t.plan_key,t);
+    }
+    return map;
+  });
   const posts=r.boardPosts;
   const postById=computed(()=>{
     const map=new Map<number,BoardPost>();
@@ -343,14 +359,91 @@ export function RepoInspectorBoard(p:{
 
   function findAuthorTask(post:BoardPost):TaskRow|undefined{
     if(post.authorKind!=='worker')return undefined;
-    return tasks().find(t=>
-      (post.authorTaskId && t.id===post.authorTaskId)
-      || (!!t.enabled && t.plan_key===post.authorKey)
-    );
+    if(post.authorTaskId){
+      const byId=r.sessionTasksById().get(post.authorTaskId);
+      if(byId)return byId;
+    }
+    return post.authorKey?enabledTaskByPlanKey().get(post.authorKey):undefined;
   }
 
-  const scrollContentStyle=()=>({
-    ...(p.mobileGlass?{paddingTop:(p.topInset?.()??0)+space.sm}:{}),
+  function prefetchPostsRange({first,last}:{first:number;last:number}){
+    if(listDisposed || untracked(r.disconnected))return;
+    const scope=untracked(r.draftKey);
+    if(scope!==lastPrefetchScope){
+      lastPrefetchScope=scope;
+      prefetchedPaths.clear();
+      prefetchedUrls.clear();
+    }
+    const list=untracked(filteredPosts);
+    if(!list.length)return;
+    const start=Math.max(0,Math.floor(first));
+    const end=Math.min(list.length-1,Math.floor(last));
+    if(start>end)return;
+    const previews=untracked(boardAtt.previews);
+    const toLoad:string[]=[];
+    for(let i=start;i<=end;i++){
+      const attachments=getBoardPostAttachments(list[i]);
+      if(!attachments.length)continue;
+      let imageCount=0;
+      for(const att of attachments){
+        if(!isBoardImageAttachment(att))continue;
+        if(++imageCount>MEDIA_GRID_MAX_VISIBLE)break;
+        const canonical=canonicalAttachmentPath(att.path);
+        if(!canonical)continue;
+        const readyUrl=previews[canonical];
+        if(readyUrl){
+          if(typeof Image.prefetch==='function' && !prefetchedUrls.has(readyUrl)){
+            if(prefetchedUrls.size>=256)prefetchedUrls.clear();
+            prefetchedUrls.add(readyUrl);
+            void Image.prefetch(readyUrl).catch(()=>{});
+          }
+          continue;
+        }
+        if(prefetchedPaths.has(canonical))continue;
+        if(prefetchedPaths.size>=256)prefetchedPaths.clear();
+        prefetchedPaths.add(canonical);
+        toLoad.push(canonical);
+      }
+    }
+    if(toLoad.length){
+      batch(()=>{
+        for(const path of toLoad)boardAtt.loadPreview(path);
+      });
+    }
+  }
+
+  function scrollToHighlighted(view:ListRef|undefined,targetId:number|undefined,list:readonly BoardPost[]){
+    if(!view || targetId==null || listDisposed)return;
+    const targetKey=`${untracked(r.draftKey)}\0${targetId}`;
+    if(scrolledTargetKey===targetKey)return;
+    const index=list.findIndex(post=>post.id===targetId);
+    if(index<0)return;
+    scrolledTargetKey=targetKey;
+    view.scrollToIndex({
+      index,
+      animated:!reduceMotion(),
+      viewPosition:0,
+      viewOffset:p.mobileGlass?(p.topInset?.()??0)+space.sm:space.sm
+    });
+  }
+
+  effect(()=>{
+    const targetId=highlightedPostId();
+    const scope=r.draftKey();
+    if(targetId==null){
+      scrolledTargetKey='';
+      return;
+    }
+    const targetKey=`${scope}\0${targetId}`;
+    if(scrolledTargetKey===targetKey)return;
+    const list=filteredPosts();
+    if(listRef)scrollToHighlighted(listRef,targetId,list);
+  });
+
+  const listPadX=platform.desktop?space.md:space.lg;
+  const listContentStyle=()=>({
+    paddingHorizontal:listPadX,
+    paddingTop:p.mobileGlass?(p.topInset?.()??0)+space.sm:listPadX,
     paddingBottom:p.mobileGlass?(p.bottomInset?.()??0)+space.lg:space.lg
   });
   const pendingMem=()=>Math.max(0,Math.trunc(p.pendingMemoryCount?.()??0));
@@ -421,7 +514,7 @@ export function RepoInspectorBoard(p:{
       class={cardClass()} style={{minWidth:0,...(cardSurface()??{})}}>
       <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
         <View class="flex-row flex-wrap items-center gap-1 flex-1" style={{minWidth:0}}>
-          <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0}}>
+          <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>
             {'#'+post().id}
           </Text>
           <View class={`px-2 rounded ${authorPill().bg}`} style={{maxWidth:'100%',flexShrink:1}}>
@@ -431,23 +524,23 @@ export function RepoInspectorBoard(p:{
             </Text>
           </View>
           <If when={post().authorKind==='worker' && !!post().authorKey && post().authorKey!==authorName()}>
-            <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,flexShrink:0}}>
+            <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={codeFont}>
               {'@'+post().authorKey}
             </Text>
           </If>
-          <View class={`px-2 rounded ${kindPill().bg}`} style={{flexShrink:0}}>
+          <View class={`shrink-0 px-2 rounded ${kindPill().bg}`}>
             <Text class={`${typeClass.micro} font-medium ${kindPill().text}`}>
               {boardPostKindLabel(post().kind)}
             </Text>
           </View>
           <If when={post().pinned && !pinnedBanner}>
-            <View class="px-2 rounded bg-action-soft" style={{flexShrink:0}}>
+            <View class="shrink-0 px-2 rounded bg-action-soft">
               <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`}>置顶</Text>
             </View>
           </If>
         </View>
         <If when={!!timeText()}>
-          <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0}}>
+          <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={tabular}>
             {timeText()}
           </Text>
         </If>
@@ -542,143 +635,161 @@ export function RepoInspectorBoard(p:{
     </View>;
   }
 
-  return <View testID="repo-inspector-board" class="flex-1"
-    style={{minHeight:0,flexDirection:'column'}}
+  const renderListHeader=()=><View class={`${layoutSpace.cardGap} pb-3`} style={{minWidth:0}}>
+    <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass} inBoard onQuotePost={quotePost}/>
+
+    <If when={r.sessionReadOnly() && posts().length>0}>
+      <View testID="inspector-board-readonly-hint"
+        class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+        style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+        <View class="shrink-0"><StatusDot tone="lead"/></View>
+        <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
+          原生对话模式下历史公告板仅只读查看
+        </Text>
+      </View>
+    </If>
+
+    <If when={pinnedActive().length>0}>
+      <View testID="board-pinned-section" class="gap-2" style={{minWidth:0}}>
+        <View class="flex-row items-center justify-between gap-2 px-1">
+          <View class="flex-row items-center gap-2">
+            <StatusDot tone="primary"/>
+            <Text class={`${typeClass.micro} font-semibold text-foreground`}>置顶活跃契约</Text>
+          </View>
+          <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
+            {pinnedActive().length+' 项'}
+          </Text>
+        </View>
+        <Each of={pinnedActive()} key={post=>post.id}>
+          {post=>renderPostCard(post,true)}
+        </Each>
+      </View>
+    </If>
+
+    <View testID="board-filter-bar" class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+      <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
+        <Each of={FILTER_OPTIONS} key={opt=>opt.value}>{opt=>{
+          const active=()=>filter()===opt().value;
+          const count=()=>filterCounts()[opt().value];
+          const isAlertWithItems=()=>opt().value==='alert' && count()>0 && !active();
+          const touch=mobileTouchSize();
+          const pillMinH=touch?30:26;
+          const hitSlop=touch?{top:Math.ceil((touch-pillMinH)/2),bottom:Math.ceil((touch-pillMinH)/2),left:2,right:2}:undefined;
+          return <Button testID={'board-filter-'+opt().value}
+            accessibilityLabel={`筛选 ${opt().label} (${count()})`}
+            selected={active()}
+            hitSlop={hitSlop}
+            onPress={()=>{hapticSelection();filter.set(opt().value);}}
+            class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
+            classList={{
+              'bg-accent border-border/80':active(),
+              'bg-warning/10 border-warning/30 hover:bg-warning/15':isAlertWithItems(),
+              'bg-muted/60 border-transparent hover:bg-muted':!active() && !isAlertWithItems()
+            }}
+            activeStyle={pressScale()}
+            style={{minHeight:pillMinH,...pressTransition()}}>
+            <Text class={active()?'text-foreground':isAlertWithItems()?'text-warning':'text-muted-foreground'}
+              style={{...typeScale.caption,fontWeight:active()?600:500}}>
+              {opt().label}
+            </Text>
+            <If when={count()>0}>
+              <Text class={`${typeClass.micro} `+(active()?'text-foreground/80':isAlertWithItems()?'text-warning':'text-muted-foreground')}
+                style={tabular}>
+                {String(count())}
+              </Text>
+            </If>
+          </Button>;
+        }}</Each>
+      </View>
+
+      <If when={!!p.onOpenRepoMemory}>
+        {(()=>{
+          const touch=mobileTouchSize();
+          const pillMinH=touch?30:26;
+          const hitSlop=touch?{top:Math.ceil((touch-pillMinH)/2),bottom:Math.ceil((touch-pillMinH)/2),left:4,right:4}:undefined;
+          return <Button testID="board-open-repo-memory"
+            accessibilityLabel={pendingMem()>0?`仓库记忆（${pendingMem()} 条待审核）`:'仓库记忆'}
+            tooltip={tooltip('查看和管理当前仓库的长期记忆')}
+            hitSlop={hitSlop}
+            onPress={()=>{hapticSelection();p.onOpenRepoMemory?.();}}
+            class={'shrink-0 flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
+            classList={{
+              'bg-warning/10 border-warning/30 hover:bg-warning/15':pendingMem()>0,
+              'bg-secondary/80 border-border/70 hover:bg-muted':pendingMem()===0
+            }}
+            activeStyle={pressScale()}
+            style={{minHeight:pillMinH,...pressTransition()}}>
+            <Glyph name="skill" size={12} tone={pendingMem()>0?'warning':'muted'}/>
+            <Text class={pendingMem()>0?'text-warning':'text-foreground/90'}
+              style={{...typeScale.caption,fontWeight:500}}>
+              仓库记忆
+            </Text>
+            <If when={pendingMem()>0}>
+              <View testID="board-pending-memory-badge" class="px-1 rounded bg-warning/20">
+                <Text class={`${typeClass.micro} font-semibold text-warning`} style={tabular}>
+                  {String(pendingMem())}
+                </Text>
+              </View>
+            </If>
+          </Button>;
+        })()}
+      </If>
+    </View>
+  </View>;
+
+  const renderListEmpty=()=><View testID="board-empty-state"
+    class={!platform.desktop
+      ? `${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`
+      : `rounded-[10px] bg-sidebar/45 border border-border/70 ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
+    style={!platform.desktop?mobileMinimalCardSurface({radius:20}):undefined}>
+    <Text class="text-foreground" style={chatType.role}>
+      {posts().length===0?'暂无公告板消息':'当前筛选下暂无帖子'}
+    </Text>
+    <Text class={captionClass}>
+      {posts().length===0
+        ? '协作期间，协调员与子任务会在此发布契约、视觉截图、阻塞告警与交接帖。你可以浏览进展、引用到对话或沉淀为仓库记忆。'
+        : '可切换筛选条件查看其他类型的协作记录。'}
+    </Text>
+    <If when={posts().length>0 && filter()!=='all'}>
+      <View class="flex-row items-center">
+        <Action variant="subtle" size="sm" compact touch={compact()} label="查看全部帖子"
+          onPress={()=>filter.set('all')}/>
+      </View>
+    </If>
+  </View>;
+
+  return <View testID="repo-inspector-board" class="flex-1 flex-col"
+    style={{minHeight:0}}
     onLayout={e=>{
       const w=e.bounds.size.width;
       if(w>0 && Math.abs(w-boardWidth())>0.5)boardWidth.set(w);
     }}>
-    <AppScroll class="flex-1" style={{minHeight:0}}>
-      <View class={`${layoutSpace.cardPad} ${layoutSpace.cardGap}`} style={scrollContentStyle()}>
-        <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass} inBoard onQuotePost={quotePost}/>
-
-        <If when={r.sessionReadOnly() && posts().length>0}>
-          <View testID="inspector-board-readonly-hint"
-            class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
-            style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
-            <View style={{flexShrink:0}}><StatusDot tone="lead"/></View>
-            <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
-              原生对话模式下历史公告板仅只读查看
-            </Text>
-          </View>
-        </If>
-
-        <If when={pinnedActive().length>0}>
-          <View testID="board-pinned-section" class="gap-2" style={{minWidth:0}}>
-            <View class="flex-row items-center justify-between gap-2 px-1">
-              <View class="flex-row items-center gap-2">
-                <StatusDot tone="primary"/>
-                <Text class={`${typeClass.micro} font-semibold text-foreground`}>置顶活跃契约</Text>
-              </View>
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
-                {pinnedActive().length+' 项'}
-              </Text>
-            </View>
-            <Each of={pinnedActive()} key={post=>post.id}>
-              {post=>renderPostCard(post,true)}
-            </Each>
-          </View>
-        </If>
-
-        <View testID="board-filter-bar" class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-          <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
-            <Each of={FILTER_OPTIONS} key={opt=>opt.value}>{opt=>{
-              const active=()=>filter()===opt().value;
-              const count=()=>filterCounts()[opt().value];
-              const isAlertWithItems=()=>opt().value==='alert' && count()>0 && !active();
-              const touch=mobileTouchSize();
-              const pillMinH=touch?30:26;
-              const hitSlop=touch?{top:Math.ceil((touch-pillMinH)/2),bottom:Math.ceil((touch-pillMinH)/2),left:2,right:2}:undefined;
-              return <Button testID={'board-filter-'+opt().value}
-                accessibilityLabel={`筛选 ${opt().label} (${count()})`}
-                selected={active()}
-                hitSlop={hitSlop}
-                onPress={()=>{hapticSelection();filter.set(opt().value);}}
-                class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
-                classList={{
-                  'bg-accent border-border/80':active(),
-                  'bg-warning/10 border-warning/30 hover:bg-warning/15':isAlertWithItems(),
-                  'bg-muted/60 border-transparent hover:bg-muted':!active() && !isAlertWithItems()
-                }}
-                activeStyle={pressScale()}
-                style={{minHeight:pillMinH,...pressTransition()}}>
-                <Text class={active()?'text-foreground':isAlertWithItems()?'text-warning':'text-muted-foreground'}
-                  style={{...typeScale.caption,fontWeight:active()?600:500}}>
-                  {opt().label}
-                </Text>
-                <If when={count()>0}>
-                  <Text class={`${typeClass.micro} `+(active()?'text-foreground/80':isAlertWithItems()?'text-warning':'text-muted-foreground')}
-                    style={tabular}>
-                    {String(count())}
-                  </Text>
-                </If>
-              </Button>;
-            }}</Each>
-          </View>
-
-          <If when={!!p.onOpenRepoMemory}>
-            {(()=>{
-              const touch=mobileTouchSize();
-              const pillMinH=touch?30:26;
-              const hitSlop=touch?{top:Math.ceil((touch-pillMinH)/2),bottom:Math.ceil((touch-pillMinH)/2),left:4,right:4}:undefined;
-              return <Button testID="board-open-repo-memory"
-                accessibilityLabel={pendingMem()>0?`仓库记忆（${pendingMem()} 条待审核）`:'仓库记忆'}
-                tooltip={tooltip('查看和管理当前仓库的长期记忆')}
-                hitSlop={hitSlop}
-                onPress={()=>{hapticSelection();p.onOpenRepoMemory?.();}}
-                class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
-                classList={{
-                  'bg-warning/10 border-warning/30 hover:bg-warning/15':pendingMem()>0,
-                  'bg-secondary/80 border-border/70 hover:bg-muted':pendingMem()===0
-                }}
-                activeStyle={pressScale()}
-                style={{minHeight:pillMinH,flexShrink:0,...pressTransition()}}>
-                <Glyph name="skill" size={12} tone={pendingMem()>0?'warning':'muted'}/>
-                <Text class={pendingMem()>0?'text-warning':'text-foreground/90'}
-                  style={{...typeScale.caption,fontWeight:500}}>
-                  仓库记忆
-                </Text>
-                <If when={pendingMem()>0}>
-                  <View testID="board-pending-memory-badge" class="px-1 rounded bg-warning/20">
-                    <Text class={`${typeClass.micro} font-semibold text-warning`} style={tabular}>
-                      {String(pendingMem())}
-                    </Text>
-                  </View>
-                </If>
-              </Button>;
-            })()}
-          </If>
-        </View>
-
-        <If when={filteredPosts().length>0} else={
-          <View testID="board-empty-state"
-            class={!platform.desktop
-              ? `${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`
-              : `rounded-[10px] bg-sidebar/45 border border-border/70 ${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap}`}
-            style={!platform.desktop?mobileMinimalCardSurface({radius:20}):undefined}>
-            <Text class="text-foreground" style={chatType.role}>
-              {posts().length===0?'暂无公告板消息':'当前筛选下暂无帖子'}
-            </Text>
-            <Text class={captionClass}>
-              {posts().length===0
-                ? '协作期间，协调员与子任务会在此发布契约、视觉截图、阻塞告警与交接帖。你可以浏览进展、引用到对话或沉淀为仓库记忆。'
-                : '可切换筛选条件查看其他类型的协作记录。'}
-            </Text>
-            <If when={posts().length>0 && filter()!=='all'}>
-              <View class="flex-row items-center">
-                <Action variant="subtle" size="sm" compact touch={compact()} label="查看全部帖子"
-                  onPress={()=>filter.set('all')}/>
-              </View>
-            </If>
-          </View>
-        }>
-          <View testID="board-post-list" class="gap-2" style={{minWidth:0}}>
-            <Each of={filteredPosts()} key={post=>post.id}>
-              {post=>renderPostCard(post,false)}
-            </Each>
-          </View>
-        </If>
-      </View>
-    </AppScroll>
+    <List
+      testID="board-post-list"
+      class="flex-1"
+      each={filteredPosts()}
+      keyExtractor={post=>String(post.id)}
+      estimatedItemSize={Math.round(168*textScale())}
+      scrollbar={platform.desktop}
+      style={{minHeight:0}}
+      contentStyle={listContentStyle()}
+      header={renderListHeader}
+      empty={renderListEmpty}
+      onPrefetch={prefetchPostsRange}
+      ref={value=>{
+        listRef=value;
+        const tid=untracked(highlightedPostId);
+        if(tid!=null){
+          queueMicrotask(()=>{
+            if(!listDisposed && listRef===value){
+              scrollToHighlighted(value,untracked(highlightedPostId),untracked(filteredPosts));
+            }
+          });
+        }
+      }}>
+      {post=><View class="pb-2" style={{minWidth:0}}>
+        {renderPostCard(post,false)}
+      </View>}
+    </List>
   </View>;
 }

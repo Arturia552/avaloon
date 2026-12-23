@@ -33,39 +33,69 @@ function buildFileTreeItems(
 }
 
 function FileTree(p:{repo:RepoStore;root:string;selectedFile:()=>string;onOpen:(path:string)=>void}){
-  const directories=signal(new Map<string,SourceDirectoryState>());
+  const directories=linkedSignal(()=>{
+    void p.root;
+    return new Map<string,SourceDirectoryState>();
+  });
+  const expanded=linkedSignal<string[]>(()=>{
+    void p.root;
+    return [];
+  });
+  let lastRoot=untracked(()=>p.root);
   let lastSelected:string|null=untracked(p.selectedFile)||null;
   const selected=linkedSignal<string|null>(()=>{
+    const currentRoot=p.root;
     const active=p.selectedFile();
+    if(currentRoot!==lastRoot){
+      lastRoot=currentRoot;
+      lastSelected=active||null;
+      return lastSelected;
+    }
     if(active){
       lastSelected=active;
       return active;
     }
     return lastSelected;
   });
-  const controller=new AbortController();
+  let controller=new AbortController();
+  let activeRoot=untracked(()=>p.root);
+  effect(()=>{
+    const nextRoot=p.root;
+    if(nextRoot===activeRoot)return;
+    activeRoot=nextRoot;
+    controller.abort();
+    controller=new AbortController();
+  });
   cleanup(()=>controller.abort());
 
-  async function readDirectory(path:string,abort:AbortSignal){
-    const entries=await p.repo.listSourceDirectory(p.root,path,abort);
+  async function readDirectory(rootPath:string,path:string,abort:AbortSignal){
+    const entries=await p.repo.listSourceDirectory(rootPath,path,abort);
     return entries.map(entry=>entry.kind==='directory'
       ? {id:entry.path+'/',label:entry.name,expandable:true}
       : {id:entry.path,label:entry.name});
   }
-  const root=computed(async({signal:abort})=>untracked(()=>readDirectory('',abort)));
+  const root=computed(async({signal:abort})=>{
+    const rootPath=p.root;
+    return untracked(()=>readDirectory(rootPath,'',abort));
+  });
   const tree=computed(()=>buildFileTreeItems(root()??[],directories()));
 
   async function load(path:string){
+    const currentRoot=untracked(()=>p.root);
+    const abort=controller.signal;
     const previous=directories().get(path);
     if(previous && previous.error===undefined)return;
     directories.update(prev=>new Map(prev).set(path,{}));
     let directory:SourceDirectoryState;
     try{
-      directory={items:await readDirectory(path,controller.signal)};
+      directory={items:await readDirectory(currentRoot,path,abort)};
     }catch(e){
+      if(abort.aborted)return;
       directory={error:formatAccessError(e,'读取目录失败')};
     }
-    if(!controller.signal.aborted)directories.update(prev=>new Map(prev).set(path,directory));
+    if(!abort.aborted && untracked(()=>p.root)===currentRoot){
+      directories.update(prev=>new Map(prev).set(path,directory));
+    }
   }
 
   function activate(id:string){
@@ -73,7 +103,7 @@ function FileTree(p:{repo:RepoStore;root:string;selectedFile:()=>string;onOpen:(
     else if(!id.endsWith('/'))p.onOpen(id);
   }
 
-  return <Tree class="flex-1" accessibilityLabel="文件树" items={tree()} selected={selected()}
+  return <Tree class="flex-1" accessibilityLabel="文件树" items={tree()} expanded={expanded()} selected={selected()}
     itemClass={'group px-2 py-1 rounded-md hover:bg-muted selected:bg-accent '+focusRingClass}
     empty={<View class="p-2 gap-2">
       <If when={root.error()} else={<Text class={captionClass}>空目录</Text>}>
@@ -83,6 +113,7 @@ function FileTree(p:{repo:RepoStore;root:string;selectedFile:()=>string;onOpen:(
         </View>
       </If>
     </View>}
+    onExpandedChange={e=>expanded.set(e.expanded)}
     onExpand={e=>{if(e.id.endsWith('/'))void load(e.id.slice(0,-1));}}
     onSelectedChange={e=>{lastSelected=e.selected;selected.set(e.selected);}} onAction={e=>activate(e.id)}
     renderItem={entry=><View class="flex-1 flex-row items-center gap-2" style={{minWidth:0,paddingLeft:entry.depth*space.md}}>
@@ -125,14 +156,14 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
       || ['delivering','deleting'].includes(ex??'');
   };
 
-  async function loadSource(abort:AbortSignal):Promise<SourceReadResponse>{
+  async function loadSource(rootPath:string,filePath:string,abort:AbortSignal):Promise<SourceReadResponse>{
     const rid=r.requirement();
     if(!r.mobile){
       try{
         const res=await r.request<SourceReadResponse>('/source/read',{
-          root:p.root,
+          root:rootPath,
           ...(rid?{requirement:rid}:{}),
-          path:p.path
+          path:filePath
         },{signal:abort});
         if(res && typeof res==='object' && typeof res.content==='string'){
           return {
@@ -146,13 +177,17 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
         if(!isUnsupportedSourceRoute(e))throw e;
       }
     }
-    const content=await r.readSourceFile(p.root,p.path,abort);
+    const content=await r.readSourceFile(rootPath,filePath,abort);
     const req=r.selectedRequirement();
     const target:SourceTarget=req?.candidate && req?.dir && !reqLocked()?'candidate':'workspace';
     return {content,target,writable:ownerDesktop() && !reqLocked()};
   }
 
-  const source=computed(async({signal:abort})=>untracked(()=>loadSource(abort)));
+  const source=computed(async({signal:abort})=>{
+    const rootPath=p.root;
+    const filePath=p.path;
+    return untracked(()=>loadSource(rootPath,filePath,abort));
+  });
   const editing=signal(false);
   const draft=signal('');
   const userModifiedDraft=signal(false);
@@ -302,17 +337,19 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
   async function save(){
     if(!dirty() || saving() || !canEdit())return;
     const content=draft();
+    const rootPath=p.root;
+    const filePath=p.path;
     const rid=r.requirement();
     saving.set(true);
     saveError.set('');
     try{
       const res=await r.request<SourceWriteResponse>('/source/write',{
-        root:p.root,
+        root:rootPath,
         ...(rid?{requirement:rid}:{}),
-        path:p.path,
+        path:filePath,
         content
       });
-      if(disposed)return;
+      if(disposed || untracked(()=>p.root)!==rootPath || untracked(()=>p.path)!==filePath)return;
       const savedTarget:SourceTarget=res?.target==='candidate'?'candidate':'workspace';
       staleRevision=false;
       batch(()=>{
@@ -324,8 +361,8 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
         userModifiedDraft.set(false);
       });
       pushToast(savedTarget==='candidate'?'已保存并更新候选':'已保存到工作区','success');
-      await r.refresh(p.root);
-      if(!disposed){
+      await r.refresh(rootPath);
+      if(!disposed && untracked(()=>p.root)===rootPath && untracked(()=>p.path)===filePath){
         lastRevisionKey=untracked(revisionKey);
         if(untracked(reqLocked)){
           source.mutate({content,target:savedTarget,writable:false});
@@ -333,7 +370,7 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
         }
       }
     }catch(e){
-      if(!disposed){
+      if(!disposed && untracked(()=>p.root)===rootPath && untracked(()=>p.path)===filePath){
         const msg=formatAccessError(e,'保存失败');
         saveError.set(msg);
         pushToast(msg,'danger');
@@ -357,21 +394,21 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
           {p.path}
         </Text>
         <If when={source()!==undefined && (editing() || target()==='candidate')}>
-          <View class="px-2 rounded bg-muted/80" style={{flexShrink:0}}>
+          <View class="shrink-0 px-2 rounded bg-muted/80">
             <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>
               {target()==='candidate'?'候选':'工作区'}
             </Text>
           </View>
         </If>
         <If when={dirty()}>
-          <View testID="source-dirty-indicator" class="flex-row items-center gap-1" style={{flexShrink:0}}>
+          <View testID="source-dirty-indicator" class="shrink-0 flex-row items-center gap-1">
             <StatusDot tone="warning"/>
             <Text class={`${typeClass.micro} font-medium text-warning`}>未保存</Text>
           </View>
         </If>
       </View>
 
-      <View class="flex-row flex-wrap items-center gap-1" style={{flexShrink:0}}>
+      <View class="shrink-0 flex-row flex-wrap items-center gap-1">
         <If when={!r.readOnly() && selectedLines() && hasSelectionText()}>
           <Action size="sm" variant="tonal" compact leadingIcon="quote"
             label={'引用到对话 '+lineLabel(selectedLines()!)}
@@ -424,9 +461,16 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
 
 export function SourceReader(p:ReaderProps){
   const initialFile=computed(()=>p.repo.activeInspector()?.kind==='source'?(p.repo.activeInspector()?.file??''):'');
+  let lastRoot=untracked(()=>p.root);
   let lastFile=untracked(initialFile);
   const file=linkedSignal<string>(()=>{
+    const currentRoot=p.root;
     const target=initialFile();
+    if(currentRoot!==lastRoot){
+      lastRoot=currentRoot;
+      lastFile=target;
+      return target;
+    }
     if(target){
       lastFile=target;
       return target;
@@ -436,9 +480,24 @@ export function SourceReader(p:ReaderProps){
   const width=signal(440);
   const stacked=()=>width()<360;
   let lastShowTree=true;
+  let lastAutoHideRoot=untracked(()=>p.root);
   let lastAutoHideTarget=untracked(initialFile);
   const showTree=linkedSignal<boolean>(()=>{
+    const currentRoot=p.root;
     const target=initialFile();
+    if(currentRoot!==lastAutoHideRoot){
+      lastAutoHideRoot=currentRoot;
+      lastAutoHideTarget=target;
+      if(!target){
+        lastShowTree=true;
+        return true;
+      }
+      if(untracked(stacked)){
+        lastShowTree=false;
+        return false;
+      }
+      return lastShowTree;
+    }
     if(target && target!==lastAutoHideTarget){
       lastAutoHideTarget=target;
       if(untracked(stacked)){
@@ -486,8 +545,8 @@ export function SourceReader(p:ReaderProps){
     </View>
     <View class="flex-1 flex-row gap-2 px-3 pb-3" style={{minWidth:0,minHeight:0}}>
       <MotionScope active={showTree}>
-        <View class="bg-sidebar/75 border border-border/60 rounded-lg overflow-hidden"
-          style={{display:showTree()?'flex':'none',width:treeWidth(),flexShrink:0,minHeight:0}}>
+        <View class="shrink-0 bg-sidebar/75 border border-border/60 rounded-lg overflow-hidden"
+          style={{display:showTree()?'flex':'none',width:treeWidth(),minHeight:0}}>
           <Loading fallback={<View class="p-2"><AppProgress class="w-full" indeterminate accessibilityLabel="正在读取目录"/></View>}>
             <FileTree repo={p.repo} root={p.root} selectedFile={file} onOpen={open}/>
           </Loading>
@@ -500,7 +559,7 @@ export function SourceReader(p:ReaderProps){
               <Text class={captionClass}>从左侧文件树选择文件查看或引用</Text>
             </View>
           </If>
-          <Each of={file()?[{key:(p.repo.requirement()||'')+'\0'+file(),path:file()}]:[]} key={item=>item.key}>
+          <Each of={file()?[{key:p.root+'\0'+(p.repo.requirement()||'')+'\0'+file(),path:file()}]:[]} key={item=>item.key}>
             {item=><Loading fallback={<View class="p-3 gap-2">
               <Text class={captionClass}>{item().path}</Text>
               <AppProgress class="w-full" indeterminate accessibilityLabel="正在读取源码"/>

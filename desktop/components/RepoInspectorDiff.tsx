@@ -15,7 +15,7 @@ import {InspectorEmptyCard,diffableTasksFor,diffTaskId,splitPathParts,taskActivi
 function DiffStatColumns(p:{added:number;removed:number;binary?:boolean;compact?:boolean}){
   const colMinWidth=()=>Math.round((p.compact?28:32)*textScale());
   return <If when={!!p.binary && p.added===0 && p.removed===0} else={
-    <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+    <View class="shrink-0 flex-row items-center gap-2">
       <Text class={`${typeClass.caption} text-success font-medium`}
         style={{...tabular,minWidth:colMinWidth(),textAlign:'right'}}>
         {p.added>0?'+'+p.added:''}
@@ -63,9 +63,9 @@ function DiffFileList(p:{
         style={{...(p.touch?typeScale.label:typeScale.caption),fontWeight:!p.selectedFile()?600:500,minWidth:0}}>
         全部文件
       </Text>
-      <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+      <View class="shrink-0 flex-row items-center gap-2">
         <Text class={captionClass} style={tabular}>{String(p.files().length)}</Text>
-        <View style={{width:14,alignItems:'center',flexShrink:0}}>
+        <View class="shrink-0 items-center" style={{width:14}}>
           <If when={!p.selectedFile()}>
             <Glyph name="check" size={13} tone="default"/>
           </If>
@@ -93,7 +93,7 @@ function DiffFileList(p:{
           <DiffStatColumns added={entry().file.added} removed={entry().file.removed} binary={entry().file.binary} compact={p.touch}/>
         </View>
       </View>
-      <View style={{width:14,alignItems:'center',flexShrink:0}}>
+      <View class="shrink-0 items-center" style={{width:14}}>
         <If when={opening()} else={<If when={active()}><Glyph name="check" size={13} tone="default"/></If>}>
           <Spinner size={13}/>
         </If>
@@ -109,7 +109,7 @@ function DiffFileList(p:{
     const rowEstimate=computed(()=>Math.round(Math.max(itemMinHeight()??44,54*textScale()))+space.xs);
     const renderRow=(row:()=>DiffFileListRow)=>{
       const fileEntry=()=>row().kind==='file'?(row() as Extract<DiffFileListRow,{kind:'file'}>).entry:undefined;
-      return <View style={{paddingBottom:space.xs}}>
+      return <View class="pb-1">
         <If when={fileEntry()} else={renderAllButton()}>
           {entry=>renderFileButton(entry)}
         </If>
@@ -121,7 +121,8 @@ function DiffFileList(p:{
         keyExtractor={row=>row.key}
         estimatedItemSize={rowEstimate()}
         scrollbar={platform.desktop}
-        style={{flex:1,minHeight:0}}
+        class="flex-1"
+        style={{minHeight:0}}
         contentStyle={{paddingTop:space.sm,paddingHorizontal:space.sm,paddingBottom:space.xs}}>
         {row=>renderRow(row)}
       </List>;
@@ -196,7 +197,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
   const effectiveTaskId=computed(()=>diffTaskId(r,diffableTasks));
   const activeTask=computed(()=>{
     const tid=effectiveTaskId();
-    return tid?(r.snapshot()?.tasks??[]).find(t=>t.id===tid):undefined;
+    return tid?r.sessionTasksById().get(tid):undefined;
   });
   const isRunning=computed(()=>activeTask()?.state==='running');
   const showSourceSwitcher=computed(()=>diffableTasks().length>(r.selectedRequirement()?.candidate?0:1));
@@ -564,13 +565,13 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
     : `切换改动文件，共 ${fileStats().length} 个文件`;
 
   const sourceTrigger=()=><View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1,height:p.expanded?undefined:controlHeight}}>
-    <View style={{flexShrink:0}}>
+    <View class="shrink-0">
       <StatusDot tone={activeTask()?taskTone(activeTask()!.state):'success'} activity={taskActivity(activeTask())} intensity="strong"/>
     </View>
     <Text class={`${typeClass.caption} font-medium text-foreground`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
       {activeSourceLabel()}
     </Text>
-    <View style={{flexShrink:0}}><Glyph name="chevronDown" size={13} tone="muted"/></View>
+    <View class="shrink-0"><Glyph name="chevronDown" size={13} tone="muted"/></View>
   </View>;
 
   const onSourceChange=(e:{value?:unknown})=>{
@@ -588,13 +589,13 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
   };
 
   const fileTriggerContent=()=><>
-    <View style={{flexShrink:0}}><Glyph name="file" size={12} tone="muted"/></View>
+    <View class="shrink-0"><Glyph name="file" size={12} tone="muted"/></View>
     <Text class={`${typeClass.caption} font-medium text-foreground`}
       style={{...(file()?codeFont:tabular),minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
       {fileTriggerLabel()}
     </Text>
     <If when={activeAdded()>0 || activeRemoved()>0}>
-      <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+      <View class="shrink-0 flex-row items-center gap-1">
         <If when={activeAdded()>0}>
           <Text class={`${typeClass.caption} text-success font-medium`} style={tabular}>{'+'+activeAdded()}</Text>
         </If>
@@ -603,17 +604,16 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
         </If>
       </View>
     </If>
-    <View style={{flexShrink:0}}>
+    <View class="shrink-0">
       <Glyph name={r.diffFilePickerOpen()?'chevronUp':'chevronDown'} size={11} tone="muted"/>
     </View>
   </>;
 
   const hasScopeRow=computed(()=>showSourceSwitcher() || fileStats().length>0 || !!file());
 
-  return <View class={'flex-1 px-3 gap-2'+(p.mobileGlass?'':' pt-2 pb-3')}
+  return <View class={'flex-1 relative px-3 gap-2'+(p.mobileGlass?'':' pt-2 pb-3')}
     style={{
       minHeight:0,
-      position:'relative',
       ...(p.mobileGlass?{paddingTop:(p.topInset?.()??0)+space.sm}:{})
     }}>
     <TopProgressBar active={patch.loading() || !!openingFile()}
@@ -667,10 +667,10 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                         {fileTriggerContent()}
                       </View>
                     }>
-                    <View testID="diff-file-picker" style={{flexDirection:'column'}}>
+                    <View testID="diff-file-picker" class="flex-col">
                       <View class={`flex-row items-center justify-between gap-2 ${layoutSpace.rowPad} bg-sidebar/45`}>
                         <Text class="text-foreground" style={chatType.role}>{fileStats().length+' 个改动文件'}</Text>
-                        <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+                        <View class="shrink-0 flex-row items-center gap-2">
                           <If when={totalAdded()>0}>
                             <Text class={`${typeClass.caption} text-success font-medium`} style={tabular}>{'+'+totalAdded()}</Text>
                           </If>
@@ -679,10 +679,9 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                           </If>
                         </View>
                       </View>
-                      <AppScroll style={{maxHeight:Math.min(380,Math.round(windowSize().height*0.56))}}>
-                        <DiffFileList files={fileStats} selectedFile={file} openingFile={openingFile} touch={false}
-                          onSelectAll={showAllFiles} onSelectFile={path=>void selectFile(path)}/>
-                      </AppScroll>
+                      <DiffFileList files={fileStats} selectedFile={file} openingFile={openingFile} touch={false}
+                        virtualized maxHeight={()=>Math.min(380,Math.round(windowSize().height*0.56))}
+                        onSelectAll={showAllFiles} onSelectFile={path=>void selectFile(path)}/>
                     </View>
                   </AppPopover>
                 }>
@@ -707,7 +706,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                 </If>
               </If>
               <If when={!!file()}>
-                <View style={{flexShrink:0}}>
+                <View class="shrink-0">
                   <IconButton size="sm" compact touch={p.compact} icon="files" label="全部文件" onPress={showAllFiles}/>
                 </View>
               </If>
@@ -716,20 +715,20 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
           <If when={!!visible() || (isRunning() && hasDiffContent())}>
             <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
               <If when={!!visible()} else={<View/>}>
-                <View style={{flexShrink:0}}>
+                <View class="shrink-0">
                   <AppSwitch compact accessibilityLabel="忽略空白差异" checked={ignoreWhitespace()} disabled={referencing()!==null}
                     onChange={onWhitespaceChange}>
                     <Text class={captionClass}>忽略空白差异</Text>
                   </AppSwitch>
                 </View>
               </If>
-              <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+              <View class="shrink-0 flex-row items-center gap-1">
                 <If when={isRunning() && hasDiffContent()}>
                   <IconButton size="sm" compact touch={p.compact} icon="refresh" label="刷新改动"
                     busy={patch.loading()} onPress={()=>refreshTick.set(refreshTick()+1)}/>
                 </If>
                 <If when={!!visible()}>
-                  <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+                  <View class="shrink-0 flex-row items-center gap-1">
                     <CompactIconButton wide={!p.compact} icon="chevronUp" label="上一处改动" onPress={()=>void view()?.previousHunk()}/>
                     <CompactIconButton wide={!p.compact} icon="chevronDown" label="下一处改动" onPress={()=>void view()?.nextHunk()}/>
                   </View>
@@ -751,9 +750,9 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
             <If when={!!file()} else={
               <If when={fileStats().length>0}>
                 <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-                  <Text class={captionClass} style={{...tabular,flexShrink:0}}>{fileStats().length+' 个文件'}</Text>
-                  <If when={totalAdded()>0}><Text class={`${typeClass.caption} text-success font-medium`} style={{...tabular,flexShrink:0}}>{'+'+totalAdded()}</Text></If>
-                  <If when={totalRemoved()>0}><Text class={`${typeClass.caption} text-destructive font-medium`} style={{...tabular,flexShrink:0}}>{'-'+totalRemoved()}</Text></If>
+                  <Text class={`shrink-0 ${captionClass}`} style={tabular}>{fileStats().length+' 个文件'}</Text>
+                  <If when={totalAdded()>0}><Text class={`shrink-0 ${typeClass.caption} text-success font-medium`} style={tabular}>{'+'+totalAdded()}</Text></If>
+                  <If when={totalRemoved()>0}><Text class={`shrink-0 ${typeClass.caption} text-destructive font-medium`} style={tabular}>{'-'+totalRemoved()}</Text></If>
                 </View>
               </If>
             }>
@@ -761,18 +760,18 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                 <Text class={`${typeClass.caption} font-medium text-foreground`} style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {selectedFileParts()?.name??''}
                 </Text>
-                <View style={{flexShrink:0}}>
+                <View class="shrink-0">
                   <IconButton size="sm" compact icon="files" label="全部文件" onPress={showAllFiles}/>
                 </View>
-                <If when={activeAdded()>0}><Text class={`${typeClass.caption} text-success font-medium`} style={{...tabular,flexShrink:0}}>{'+'+activeAdded()}</Text></If>
-                <If when={activeRemoved()>0}><Text class={`${typeClass.caption} text-destructive font-medium`} style={{...tabular,flexShrink:0}}>{'-'+activeRemoved()}</Text></If>
+                <If when={activeAdded()>0}><Text class={`shrink-0 ${typeClass.caption} text-success font-medium`} style={tabular}>{'+'+activeAdded()}</Text></If>
+                <If when={activeRemoved()>0}><Text class={`shrink-0 ${typeClass.caption} text-destructive font-medium`} style={tabular}>{'-'+activeRemoved()}</Text></If>
               </View>
             </If>
           </View>
           <If when={!!visible() || (isRunning() && hasDiffContent())}>
-            <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+            <View class="shrink-0 flex-row items-center gap-2">
               <If when={!!visible()}>
-                <View class="flex-row items-center gap-3" style={{flexShrink:0}}>
+                <View class="shrink-0 flex-row items-center gap-3">
                   <If when={canSplitLayout()}>
                     <AppTabs testID="diff-layout-switcher" variant="segmented" compact orientation="horizontal" accessibilityLabel="差异排版模式">
                       <AppTab label="统一" accessibilityLabel="统一视图" selected={wideLayout()==='unified'} onPress={()=>wideLayout.set('unified')}/>
@@ -785,13 +784,13 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                   </AppSwitch>
                 </View>
               </If>
-              <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+              <View class="shrink-0 flex-row items-center gap-1">
                 <If when={isRunning() && hasDiffContent()}>
                   <IconButton size="sm" compact icon="refresh" label="刷新改动"
                     busy={patch.loading()} onPress={()=>refreshTick.set(refreshTick()+1)}/>
                 </If>
                 <If when={!!visible()}>
-                  <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+                  <View class="shrink-0 flex-row items-center gap-1">
                     <CompactIconButton wide icon="chevronUp" label="上一处改动" onPress={()=>void view()?.previousHunk()}/>
                     <CompactIconButton wide icon="chevronDown" label="下一处改动" onPress={()=>void view()?.nextHunk()}/>
                   </View>
@@ -840,10 +839,10 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
           handleAccessibilityLabel="调整文件列表宽度" onReset={()=>fileListWidth.set(248)}>
         <ResizablePanel visible={showFiles()} size={fileListWidth()} minSize={192} maxSize={420}
           onResize={e=>fileListWidth.set(e.size)}>
-          <View testID="wide-diff-file-list" class="flex-1 bg-sidebar/50" style={{minHeight:0,flexDirection:'column'}}>
+          <View testID="wide-diff-file-list" class="flex-1 flex-col bg-sidebar/50" style={{minHeight:0}}>
             <View class={`flex-row items-center justify-between gap-2 ${layoutSpace.rowPad} border-b border-border/70`}>
               <Text class="text-foreground" style={chatType.role}>{fileStats().length+' 个改动文件'}</Text>
-              <View class="flex-row items-center gap-2">
+              <View class="shrink-0 flex-row items-center gap-2">
                 <If when={totalAdded()>0}>
                   <Text class={`${typeClass.caption} text-success font-medium`} style={tabular}>{'+'+totalAdded()}</Text>
                 </If>
@@ -852,16 +851,15 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                 </If>
               </View>
             </View>
-            <AppScroll class="flex-1">
-              <DiffFileList files={fileStats} selectedFile={file} openingFile={openingFile} touch={false}
-                onSelectAll={showAllFiles} onSelectFile={path=>void selectFile(path)}/>
-            </AppScroll>
+            <DiffFileList files={fileStats} selectedFile={file} openingFile={openingFile} touch={false}
+              virtualized fill
+              onSelectAll={showAllFiles} onSelectFile={path=>void selectFile(path)}/>
           </View>
         </ResizablePanel>
 
-        <ResizablePanel testID="diff-code-panel" class="flex-1"
+        <ResizablePanel testID="diff-code-panel" class="flex-1 relative overflow-hidden"
           onLayout={e=>codeWidth.set(e.bounds.size.width)}
-          style={{minWidth:0,minHeight:0,position:'relative',overflow:'hidden'}}>
+          style={{minWidth:0,minHeight:0}}>
           <If when={!!visible()} else={
             <View class="flex-1 items-center justify-center p-4">
               <Text class={captionClass}>{file()?'该文件无文本差异':'选择文件查看完整差异'}</Text>
@@ -883,7 +881,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                   style={{minHeight:touchHeight??28,paddingVertical:space.xs,minWidth:0}}>
                   <Button accessibilityLabel={(f.collapsed?'展开':'折叠')+'文件 '+f.path} expanded={!f.collapsed} tooltip={tooltip(f.path)} onPress={()=>view()?.toggleFile(f.path)}
                     class={'flex-1 flex-row items-center gap-2 '+focusRingClass} style={{minWidth:0,minHeight:touchHeight}}>
-                    <View style={{flexShrink:0}}><Glyph name={f.collapsed?'chevronRight':'chevronDown'} size={12} tone="muted"/></View>
+                    <View class="shrink-0"><Glyph name={f.collapsed?'chevronRight':'chevronDown'} size={12} tone="muted"/></View>
                     <Text class={`${typeClass.caption} text-foreground font-medium`}
                       style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                       {parts.name}
@@ -895,7 +893,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                       </Text>
                     </If>
                   </Button>
-                  <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+                  <View class="shrink-0 flex-row items-center gap-2">
                     <DiffStatColumns added={f.added} removed={f.deleted} binary={f.binary} compact={r.mobile}/>
                     <If when={!file() && fileStats().length>1}>
                       <IconButton size="sm" compact touch={r.mobile} icon="focus" iconSize={13}
@@ -915,12 +913,11 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
 
           <If when={selectionInfo()}>
             {info=><View testID="diff-selection-bar"
+              class="absolute items-center"
               style={{
-                position:'absolute',
                 left:p.compact?space.md:space.lg,
                 right:p.compact?space.md:space.lg,
                 bottom:p.mobileGlass?Math.max(space.lg,(p.bottomInset?.()??0)+space.sm):space.lg,
-                alignItems:'center',
                 pointerEvents:'box-none',
                 zIndex:15
               }}>
@@ -946,7 +943,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                   style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {info().summary}
                 </Text>
-                <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+                <View class="shrink-0 flex-row items-center gap-1">
                   <ReferenceDrag>
                     <Action variant="primary" size="sm" centered touch={p.compact}
                       label="引用所选行" hint={p.compact?undefined:'点击引用或拖到输入框'}
@@ -976,11 +973,11 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
         onClose={retainedPicker.clear}
         accessibilityLabel="改动文件清单">
         <AppSheetHeader title="改动文件" closeLabel="关闭文件清单" onClose={closeFilePicker}/>
-        <View testID="diff-file-picker" class={`${layoutSpace.sheetPad} pt-1 ${layoutSpace.cardGap}`} style={{flex:1,minHeight:0}}>
-          <View class="flex-row items-center justify-between gap-2 px-1" style={{flexShrink:0}}>
+        <View testID="diff-file-picker" class={`flex-1 ${layoutSpace.sheetPad} pt-1 ${layoutSpace.cardGap}`} style={{minHeight:0}}>
+          <View class="shrink-0 flex-row items-center justify-between gap-2 px-1">
             <Text class={captionClass} style={tabular}>{pickerFiles().length+' 个改动文件'}</Text>
             <If when={pickerAdded()>0 || pickerRemoved()>0}>
-              <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
+              <View class="shrink-0 flex-row items-center gap-2">
                 <If when={pickerAdded()>0}>
                   <Text class={`${typeClass.caption} text-success font-medium`} style={tabular}>{'+'+pickerAdded()}</Text>
                 </If>
@@ -990,8 +987,8 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
               </View>
             </If>
           </View>
-          <View style={{...mobileMinimalCardSurface(),flex:1,minHeight:0}}>
-            <View style={{borderRadius:20,overflow:'hidden',flex:1,minHeight:0}}>
+          <View class="flex-1" style={{...mobileMinimalCardSurface(),minHeight:0}}>
+            <View class="flex-1 overflow-hidden" style={{borderRadius:20,minHeight:0}}>
               <DiffFileList files={pickerFiles} selectedFile={file} openingFile={openingFile} touch virtualized fill
                 onSelectAll={showAllFiles} onSelectFile={path=>void selectFile(path)}/>
             </View>
