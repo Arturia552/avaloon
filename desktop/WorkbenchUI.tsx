@@ -349,6 +349,13 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
   }
 
   const reuseTouchDim=()=>!p.wide && mobileTouchSize()?36:undefined;
+  const reuseHitSlop=()=>{
+    const touch=mobileTouchSize();
+    if(!touch)return {top:2,bottom:2,left:1,right:1};
+    const dim=reuseTouchDim()??24;
+    const y=Math.min(6,Math.max(4,Math.ceil((touch-dim)/2)));
+    return {top:y,bottom:y,left:1,right:1};
+  };
   const reuseDisabled=()=>!!p.reuseDisabled;
   function pressReuse(){
     if(reuseDisabled())return;
@@ -385,7 +392,7 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
           tone={copied() && !copying()?'success':'muted'} text={copied() && !copying()?'已复制':undefined} onPress={copyBody}/>
       </View>
       <If when={!!p.onReuse}>
-        <Button disabled={reuseDisabled()} accessibilityLabel="放入输入框编辑" tooltip={tooltip('填入草稿')} hitSlop={p.wide?4:10}
+        <Button disabled={reuseDisabled()} accessibilityLabel="放入输入框编辑" tooltip={tooltip('填入草稿')} hitSlop={reuseHitSlop()}
           onPress={pressReuse}
           class={'flex-row items-center justify-center gap-1 px-2 py-1 rounded-md hover:bg-muted active:bg-accent disabled:opacity-45 '+focusRingClass}
           activeStyle={reuseDisabled()?undefined:pressScale(true)}

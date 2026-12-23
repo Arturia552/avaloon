@@ -54,11 +54,16 @@ export function StatusHint(p:StatusHintProps){
         accessibilityValue={progressValue()} accessibilityState={{expanded:open()}}
         hitSlop={hitSlop?.()} onLayout={touch && hitSlop?e=>{
           const {width,height}=e.bounds.size;
-          const x=Math.max(0,Math.ceil((touch-width)/2));
-          const y=Math.max(0,Math.ceil((touch-height)/2));
+          if(width<=0 || height<=0){
+            if(untracked(hitSlop)!==undefined)hitSlop.set(undefined);
+            return;
+          }
+          const x=Math.min(2,Math.max(0,Math.ceil((touch-width)/2)));
+          const y=Math.min(4,Math.max(0,Math.ceil((touch-height)/2)));
+          const next=x>0 || y>0 ? {top:y,bottom:y,left:x,right:x} : undefined;
           const prev=untracked(hitSlop);
-          if(prev && prev.top===y && prev.bottom===y && prev.left===x && prev.right===x)return;
-          hitSlop.set({top:y,bottom:y,left:x,right:x});
+          if(prev===next || (prev && next && prev.top===next.top && prev.bottom===next.bottom && prev.left===next.left && prev.right===next.right))return;
+          hitSlop.set(next);
         }:undefined}
         onFocus={()=>{
           keyboardFocused=inputModality()==='keyboard';

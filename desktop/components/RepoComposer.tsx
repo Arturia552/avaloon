@@ -352,19 +352,21 @@ export function RepoComposer(p:{
   const chipCloseSize=()=>isCompactChip()?22:18;
   const chipCloseSlop=()=>{
     const touch=mobileTouchSize();
-    return touch?Math.max(8,Math.ceil((touch-chipCloseSize())/2)):isCompactChip()?8:4;
+    return touch
+      ? {top:6,bottom:6,left:2,right:4}
+      : isCompactChip()
+        ? {top:4,bottom:4,left:2,right:4}
+        : {top:3,bottom:3,left:2,right:2};
   };
   const skipTagHitSlop=()=>{
     const touch=mobileTouchSize();
-    if(!touch)return isCompactChip()?{top:4,bottom:4,left:4,right:4}:undefined;
-    const y=Math.max(4,Math.ceil((touch-24)/2));
-    return {top:y,bottom:y,left:4,right:4};
+    if(!touch)return isCompactChip()?{top:2,bottom:2,left:2,right:2}:undefined;
+    return {top:4,bottom:4,left:2,right:2};
   };
   const codeRefJumpHitSlop=()=>{
     const touch=mobileTouchSize();
-    if(!touch)return isCompactChip()?{top:4,bottom:4,left:4,right:0}:undefined;
-    const y=Math.max(4,Math.ceil((touch-24)/2));
-    return {top:y,bottom:y,left:4,right:0};
+    if(!touch)return isCompactChip()?{top:3,bottom:3,left:2,right:0}:undefined;
+    return {top:4,bottom:4,left:2,right:0};
   };
   const draftTask=()=>r.sessionReadOnly()?undefined:r.draftTask();
   const hasDraft=computed(()=>!!r.draftValue().trim() || attachments().length>0 || codeRefs().length>0 || optionLabels().length>0);
@@ -453,8 +455,7 @@ export function RepoComposer(p:{
   const mobileTrayToggleHitSlop=()=>{
     const touch=mobileTouchSize();
     if(!touch)return undefined;
-    const y=Math.max(4,Math.ceil((touch-28)/2));
-    return {top:y,bottom:y,left:4,right:4};
+    return {top:6,bottom:4,left:2,right:2};
   };
   const mobileShouldExpand=computed(()=>editing() || hasDraft() || !!draftTask());
   const mobileExpanded=computed(()=>!r.mobile || mobileShouldExpand());
@@ -563,14 +564,12 @@ export function RepoComposer(p:{
   const mobilePredictAcceptHitSlop=()=>{
     const touch=mobileTouchSize();
     if(!touch)return {top:4,bottom:4,left:6,right:0};
-    const y=Math.max(4,Math.ceil((touch-30)/2));
-    return {top:y,bottom:y,left:6,right:0};
+    return {top:6,bottom:6,left:6,right:0};
   };
   const mobilePredictCloseHitSlop=()=>{
     const touch=mobileTouchSize();
-    if(!touch)return {top:4,bottom:4,left:4,right:6};
-    const y=Math.max(6,Math.ceil((touch-26)/2));
-    return {top:y,bottom:y,left:4,right:Math.max(8,touch-26-4)};
+    if(!touch)return {top:4,bottom:4,left:2,right:6};
+    return {top:6,bottom:6,left:2,right:Math.max(8,touch-26-4)};
   };
   const singleLinePrediction=(text:string)=>text.replace(/\s*\n+\s*/g,' ').trim();
 

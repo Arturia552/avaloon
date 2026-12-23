@@ -422,7 +422,7 @@ function RepoMemoryDialogContent(p:{
           </View>
           <View class="flex-1 gap-1" style={{minWidth:180}}>
             <Text class="text-foreground" style={dialogStyles.label}>标签（可选，逗号或空格分隔）</Text>
-            <AppInput accessibilityLabel="记忆标签" placeholder="例如 sqlite, api, mobile"
+            <AppInput autoCorrect={false} accessibilityLabel="记忆标签" placeholder="例如 sqlite, api, mobile"
               readonly={busy()}
               value={formTags()} onChange={e=>formTags.set(e.value)}/>
           </View>
@@ -553,16 +553,16 @@ function RepoMemoryDialogContent(p:{
       </View>
 
       <If when={mem().tags.length>0}>
-        <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
+        <View class={'flex-row flex-wrap items-center '+(mobileTouchSize()?'gap-2':'gap-1')} style={{minWidth:0}}>
           <Each of={mem().tags} key={(t,idx)=>t+':'+idx}>{tag=>{
             const touch=mobileTouchSize();
-            const hitSlop=touch?{top:Math.ceil((touch-22)/2),bottom:Math.ceil((touch-22)/2),left:4,right:4}:undefined;
+            const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
             return <Button accessibilityLabel={'按标签筛选 #'+tag()}
               hitSlop={hitSlop}
               onPress={()=>{hapticSelection();store.search.set('#'+tag());}}
               class={`px-2 rounded-full bg-secondary/80 hover:bg-muted ${focusRingClass}`}
               activeStyle={pressScale()}
-              style={{minHeight:22,...pressTransition()}}>
+              style={{minHeight:touch?26:22,...pressTransition()}}>
               <Text class={`${typeClass.micro} text-muted-foreground`} style={codeFont}>{'#'+tag()}</Text>
             </Button>;
           }}</Each>
@@ -587,7 +587,7 @@ function RepoMemoryDialogContent(p:{
             <Button testID={'repo-memory-source-'+mem().id}
               accessibilityLabel="跳转到记忆来源会话"
               tooltip={tooltip(mem().sourcePostId!=null?'打开来源会话并定位到公告板帖子':'切换到来源会话')}
-              hitSlop={mobileTouchSize()?{top:Math.ceil((mobileTouchSize()!-22)/2),bottom:Math.ceil((mobileTouchSize()!-22)/2),left:4,right:4}:undefined}
+              hitSlop={mobileTouchSize()?{top:3,bottom:3,left:2,right:2}:undefined}
               onPress={()=>{
                 hapticSelection();
                 p.onOpenSource?.({
@@ -598,7 +598,7 @@ function RepoMemoryDialogContent(p:{
               }}
               class={`flex-row items-center gap-1 px-2 rounded bg-hit/75 hover:bg-hit ${focusRingClass}`}
               activeStyle={pressScale()}
-              style={{maxWidth:'100%',minHeight:22,...pressTransition()}}>
+              style={{maxWidth:'100%',minHeight:mobileTouchSize()?26:22,...pressTransition()}}>
               <Glyph name={mem().sourcePostId!=null?'chat':'branch'} size={11} tone="link"/>
               <Text class={`${typeClass.micro} font-medium text-link`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {mem().sourcePostId!=null
@@ -618,11 +618,11 @@ function RepoMemoryDialogContent(p:{
             </View>
           }>
             {prev=><Button accessibilityLabel={'查看被替代记忆 '+prev().title}
-              hitSlop={mobileTouchSize()?{top:Math.ceil((mobileTouchSize()!-22)/2),bottom:Math.ceil((mobileTouchSize()!-22)/2),left:4,right:4}:undefined}
+              hitSlop={mobileTouchSize()?{top:3,bottom:3,left:2,right:2}:undefined}
               onPress={()=>jumpToRelatedMemory(prev())}
               class={`px-2 rounded bg-muted/75 hover:bg-muted ${focusRingClass}`}
               activeStyle={pressScale()}
-              style={{maxWidth:'100%',minHeight:22,...pressTransition()}}>
+              style={{maxWidth:'100%',minHeight:mobileTouchSize()?26:22,...pressTransition()}}>
               <Text class={`${typeClass.micro} text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
                 {'替代自: '+prev().title}
               </Text>
@@ -632,11 +632,11 @@ function RepoMemoryDialogContent(p:{
 
         <If when={replacedBy()}>
           {next=><Button accessibilityLabel={'查看替代记忆 '+next().title}
-            hitSlop={mobileTouchSize()?{top:Math.ceil((mobileTouchSize()!-22)/2),bottom:Math.ceil((mobileTouchSize()!-22)/2),left:4,right:4}:undefined}
+            hitSlop={mobileTouchSize()?{top:3,bottom:3,left:2,right:2}:undefined}
             onPress={()=>jumpToRelatedMemory(next())}
             class={`px-2 rounded bg-action-soft/80 hover:bg-action-soft ${focusRingClass}`}
             activeStyle={pressScale()}
-            style={{maxWidth:'100%',minHeight:22,...pressTransition()}}>
+            style={{maxWidth:'100%',minHeight:mobileTouchSize()?26:22,...pressTransition()}}>
             <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>
               {'已被「'+next().title+'」替代'}
             </Text>
@@ -648,7 +648,7 @@ function RepoMemoryDialogContent(p:{
         <View class="flex-row flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/50">
           <If when={isProposed()} else={
             <If when={isActive()} else={
-              <View class="flex-row flex-wrap items-center gap-1">
+              <View class="flex-row flex-wrap items-center gap-2">
                 <Action variant="tonal" size="sm" compact touch={p.compact()}
                   label="恢复生效" busy={busyAct()==='restore'} busyLabel="恢复中"
                   disabled={busy() && busyAct()!=='restore'}
@@ -659,7 +659,7 @@ function RepoMemoryDialogContent(p:{
                   onPress={()=>openEditEditor(mem())}/>
               </View>
             }>
-              <View class="flex-row flex-wrap items-center gap-1">
+              <View class="flex-row flex-wrap items-center gap-2">
                 <Action variant="ghost" size="sm" compact touch={p.compact()}
                   label={mem().pinned?'取消置顶':'置顶'}
                   busy={busyAct()==='pin'} busyLabel={mem().pinned?'取消中':'置顶中'}
@@ -751,13 +751,13 @@ function RepoMemoryDialogContent(p:{
     </If>
 
     <View class="gap-2" style={{minWidth:0}}>
-      <View testID="repo-memory-category-bar" class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
+      <View testID="repo-memory-category-bar" class={'flex-row flex-wrap items-center '+(mobileTouchSize()?'gap-2':'gap-1')} style={{minWidth:0}}>
         <Each of={REPO_MEMORY_CATEGORIES} key={cat=>cat.value}>{cat=>{
           const active=()=>store.category()===cat().value;
           const count=()=>store.categoryCounts()[cat().value];
           const touch=mobileTouchSize();
           const pillMinH=touch?30:26;
-          const hitSlop=touch?{top:Math.ceil((touch-pillMinH)/2),bottom:Math.ceil((touch-pillMinH)/2),left:2,right:2}:undefined;
+          const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
           return <Button testID={'repo-memory-cat-'+cat().value}
             accessibilityLabel={`筛选分类 ${cat().label} (${count()})`}
             selected={active()}
@@ -787,7 +787,7 @@ function RepoMemoryDialogContent(p:{
             const active=()=>store.pinnedOnly();
             const touch=mobileTouchSize();
             const pillMinH=touch?30:26;
-            const hitSlop=touch?{top:Math.ceil((touch-pillMinH)/2),bottom:Math.ceil((touch-pillMinH)/2),left:2,right:2}:undefined;
+            const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
             return <Button testID="repo-memory-pinned-only"
               accessibilityLabel={active()?'取消仅看置顶':'仅看置顶记忆'}
               selected={active()}
@@ -815,7 +815,7 @@ function RepoMemoryDialogContent(p:{
       <View class="flex-row items-center gap-2 px-3 py-1 rounded-lg bg-card border border-input focus-within:border-ring"
         style={{minHeight:p.compact()?38:34}}>
         <View class="shrink-0"><Glyph name="search" size={14} tone="muted"/></View>
-        <AppInput variant="plain" class={`flex-1 bg-transparent text-foreground ${typeClass.label}`}
+        <AppInput variant="plain" autoCorrect={false} class={`flex-1 bg-transparent text-foreground ${typeClass.label}`}
           accessibilityLabel="搜索仓库记忆"
           placeholder="搜索标题、内容、#标签或来源…"
           value={store.search()}

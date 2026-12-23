@@ -221,11 +221,11 @@ export function Action(p:ActionProps){
   };
   const hitSlop=()=>{
     if(p.icon)return undefined;
-    const target=textTouch();
+    const target=mobileTouchSize();
     const height=isCompact()?compactHeight():touchScaled()?metric().minHeight:undefined;
     if(!target || !height || height>=target)return undefined;
-    const y=Math.max(4,Math.ceil((target-height)/2));
-    const x=p.fullWidth?0:4;
+    const y=Math.min(isCompact()?4:6,Math.max(4,Math.ceil((target-height)/2)));
+    const x=p.fullWidth?0:2;
     return {top:y,bottom:y,left:x,right:x};
   };
   const label=()=>p.busy && p.busyLabel?p.busyLabel:p.label;
@@ -389,11 +389,12 @@ export function IconButton(p:IconButtonProps){
   const glyphSize=()=>p.iconSize??(p.compact?14:size()==='sm'?15:size()==='md'?16:18);
   const hitSlop=()=>{
     if(p.touch && p.compact){
-      const target=mobileTouchSize()??44;
-      const pad=Math.max(4,Math.ceil((target-dim())/2));
-      return pad;
+      const target=mobileTouchSize();
+      if(!target)return {top:2,bottom:2,left:1,right:1};
+      const y=Math.min(6,Math.max(4,Math.ceil((target-dim())/2)));
+      return {top:y,bottom:y,left:1,right:1};
     }
-    if(p.compact || size()==='sm')return 4;
+    if(p.compact || size()==='sm')return {top:2,bottom:2,left:1,right:1};
     return undefined;
   };
   const radiusClass=()=>p.round?'rounded-full':p.compact || size()==='sm'?'rounded-lg':size()==='md'?'rounded-[9px]':'rounded-[10px]';
@@ -485,8 +486,15 @@ export function CompactIconButton(p:CompactIconButtonProps){
   const hover=glyphHover(()=>!p.busy);
   const canAnimate=platform.desktop
     || ((hasGetter(p,'icon') || p.icon==='check') && (hasGetter(p,'tone') || p.tone==='success'));
-  const touchDim=()=>!p.wide && mobileTouchSize()?36:undefined;
-  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} disabled={p.busy} busy={p.busy} accessibilityLabel={p.label} tooltip={tooltip(p.hint ?? p.label)} hitSlop={p.wide?4:10}
+  const touch=mobileTouchSize();
+  const touchDim=()=>!p.wide && touch?36:undefined;
+  const hitSlop=()=>{
+    if(!touch)return {top:2,bottom:2,left:1,right:1};
+    const dim=touchDim()??24;
+    const y=Math.min(6,Math.max(4,Math.ceil((touch-dim)/2)));
+    return {top:y,bottom:y,left:1,right:1};
+  };
+  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} disabled={p.busy} busy={p.busy} accessibilityLabel={p.label} tooltip={tooltip(p.hint ?? p.label)} hitSlop={hitSlop()}
     onPress={()=>(p.onPress??p.run)?.()}
     class={`flex-row items-center justify-center ${layoutSpace.tightGap} ${p.text?'px-2 py-1':'p-1'} rounded-md hover:bg-muted active:bg-accent `+focusRingClass}
     activeStyle={pressScale(true)}

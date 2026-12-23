@@ -33,7 +33,11 @@ export function ComposerSkillTags(p:{
   const closeSize=()=>isCompact()?20:18;
   const closeSlop=()=>{
     const touch=mobileTouchSize();
-    return touch?Math.max(8,Math.ceil((touch-closeSize())/2)):isCompact()?6:4;
+    return touch
+      ? {top:6,bottom:6,left:2,right:4}
+      : isCompact()
+        ? {top:4,bottom:4,left:2,right:4}
+        : {top:3,bottom:3,left:2,right:2};
   };
   return <If when={p.skills().length>0}>
     <View testID="composer-skill-tags" class="flex-row flex-wrap items-center gap-2 px-1 py-1">
@@ -129,7 +133,7 @@ export function SkillInput(p:{
       <ComposerSkillTags skills={()=>p.parsed().skills} compact={p.compact} onRemove={p.onRemove}/>
     </If>
     <View style={{minWidth:0,paddingVertical:padY()}}>
-      <AppInput variant="plain" multiline submitBehavior={p.submitBehavior}
+      <AppInput variant="plain" multiline autoCorrect={false} submitBehavior={p.submitBehavior}
         ref={p.inputRef}
         accessibilityLabel={p.accessibilityLabel}
         placeholder={placeholder()}

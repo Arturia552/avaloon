@@ -42,7 +42,7 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
           <View class="gap-2">
             <Text class="text-foreground" style={dialogStyles.label}>Git 仓库路径</Text>
             <View class="flex-row items-center gap-2">
-              <AppInput autoFocus class="flex-1" style={{minWidth:0}} accessibilityLabel="Git 仓库路径" placeholder="例如 D:\projects\my-app"
+              <AppInput autoFocus autoCorrect={false} class="flex-1" style={{minWidth:0}} accessibilityLabel="Git 仓库路径" placeholder="例如 D:\projects\my-app"
                 submitBehavior="submit" onSubmit={()=>void r.submitAddRepo()}
                 value={r.addRepoPath()} onChange={e=>r.setAddRepoPath(e.value)}/>
               <If when={local}>
@@ -170,7 +170,7 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
           </View>
           <View class="gap-2">
             <Text class="text-foreground" style={dialogStyles.label}>目标仓库路径（可选）</Text>
-            <AppInput accessibilityLabel="目标仓库路径" placeholder="留空自动匹配同一仓库"
+            <AppInput autoCorrect={false} accessibilityLabel="目标仓库路径" placeholder="留空自动匹配同一仓库"
               value={remoteRoot()} onChange={e=>remoteRoot.set(e.value)}/>
           </View>
           <If when={canVerify()}>

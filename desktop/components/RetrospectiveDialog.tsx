@@ -838,7 +838,7 @@ function RetrospectiveContent(p:{
               </View>
               <View class="flex-1 gap-1" style={{minWidth:160}}>
                 <Text class="text-foreground" style={dialogStyles.label}>标签（可选）</Text>
-                <AppInput accessibilityLabel="复盘规则标签" placeholder="例如 retrospective, pitfall"
+                <AppInput autoCorrect={false} accessibilityLabel="复盘规则标签" placeholder="例如 retrospective, pitfall"
                   readonly={ruleSaving()}
                   value={ruleTags()} onChange={e=>ruleTags.set(e.value)}/>
               </View>

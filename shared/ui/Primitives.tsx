@@ -1,4 +1,4 @@
-import {Animated,Canvas,cleanup,computed,context,createAnimatedValue,createMotion,effect,lifecycle,motions,Path2D,platform,reduceMotion,Scroll,signal,split,Text,untracked,View,type CompositeAnimation,type JSX,type ViewStyle} from 'nsh';
+import {Animated,Canvas,cleanup,computed,context,createAnimatedValue,createMotion,effect,lifecycle,motions,Path2D,platform,reduceMotion,Scroll,signal,split,Text,untracked,View,windowSize,type CompositeAnimation,type JSX,type ViewStyle} from 'nsh';
 import {
   Button,Checkbox,Collapsible,Command,DiffView,Editor,Input,Link,NumberInput,Progress,Radio,RadioGroup,
   ResizablePanel,ResizablePanelGroup,Select,Switch,Tab,Tabs,TextView,TitleBar,Toast,ToastManager,ToastStack,
@@ -12,7 +12,7 @@ import {DesktopDialogContext} from './Dialog';
 import {Glyph} from './Icon';
 import {iconDefs} from './icons.generated';
 import {
-  codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,softShadow,spring,statusToneColor,tabular,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
+  codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,softShadow,space,spring,statusToneColor,tabular,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
 } from './tokens';
 
 export {
@@ -329,9 +329,15 @@ export interface AppSwitchProps{
 export function AppSwitch(p:AppSwitchProps){
   const touch=!platform.desktop;
   const compactTouch=()=>touch && !!p.compact;
+  const hasLabel=()=>p.children!=null || !!p.label;
+  const switchHitSlop=()=>{
+    if(!touch)return {top:2,bottom:2,left:0,right:0};
+    const x=hasLabel()?0:(compactTouch()?4:2);
+    return {top:6,bottom:6,left:x,right:x};
+  };
   const thumbMotion=()=>reduceMotion()?'':' transition-transform';
   return <Switch disabled={p.disabled} checked={p.checked} accessibilityLabel={p.accessibilityLabel??p.label}
-    hitSlop={compactTouch()?14:touch?10:4}
+    hitSlop={switchHitSlop()}
     onChange={e=>{hapticSelection();p.onChange(e);}}
     class={'flex-row items-center '+layoutSpace.inlineGap+' disabled:opacity-50 '+focusRingClass}
     trackClass={compactTouch()
@@ -459,12 +465,13 @@ export function StatusDot(p:StatusDotProps){
 /** Props for AppSelect. */
 export type AppSelectProps=Omit<SelectProps,'popupStyle'|'popupStartingStyle'|'popupEndingStyle'|'itemClass'> & {
   minWidth?:number;
+  maxWidth?:number;
   compact?:boolean;
 };
 
 /** Styled dropdown select control with themed popup surface and spring motion. */
 export function AppSelect(p:AppSelectProps){
-  const [local,rest]=split(p,['minWidth','compact','class','style','placement','trigger']);
+  const [local,rest]=split(p,['minWidth','maxWidth','compact','class','style','placement','trigger']);
   const touch=mobileTouchSize();
   const dialog=DesktopDialogContext();
   const field=dialog?dialogFieldClass:'rounded-lg border border-input bg-card';
@@ -500,10 +507,19 @@ export function AppSelect(p:AppSelectProps){
       <Glyph name="chevronDown" size={14} tone="muted"/>
     </View>;
   };
+  const popupStyle=():ViewStyle=>{
+    const desiredMin=local.minWidth??184;
+    if(!platform.desktop)return menuSurface(desiredMin);
+    const desiredMax=Math.max(desiredMin,local.maxWidth??360);
+    const viewport=windowSize().width-space.xxl;
+    const maxWidth=viewport>0?Math.min(desiredMax,viewport):desiredMax;
+    const minWidth=Math.min(desiredMin,maxWidth);
+    return {...menuSurface(minWidth),maxWidth};
+  };
   return <Select {...rest} placement={local.placement??'bottom'}
     class={`flex-row items-center ${local.compact?layoutSpace.tightGap:layoutSpace.inlineGap} `+(local.compact?'px-2 py-1 ':'px-3 py-1 ')+field+' hover:bg-muted active:bg-accent '+focusRingClass+(hostExtraClass()?' '+hostExtraClass():'')}
     style={local.style?[baseStyle(),local.style]:baseStyle()}
-    popupStyle={menuSurface(local.minWidth??184)}
+    popupStyle={popupStyle()}
     popupStartingStyle={popupEdgeStyle('top')}
     popupEndingStyle={popupEdgeStyle('top')}
     searchClass={`${searchField} px-2 py-1 ${typeClass.label} text-foreground mb-1`}
@@ -750,7 +766,7 @@ export function RemoteStatusPill(p:RemoteStatusPillProps){
   return <If when={visible()}>
     <View class="shrink-0" style={enter.style}>
       <If when={!!p.onPress} else={pill()}>
-        <Button accessibilityLabel={label()} accessibilityHint="打开远程访问设置" hitSlop={8}
+        <Button accessibilityLabel={label()} accessibilityHint="打开远程访问设置" hitSlop={{top:6,bottom:6,left:2,right:2}}
           onPress={p.onPress}
           class={'rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
           activeStyle={pressScale()}

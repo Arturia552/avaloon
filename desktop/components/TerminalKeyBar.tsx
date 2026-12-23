@@ -281,7 +281,7 @@ function KeyCap(p:KeyCapProps){
     accessibilityLabel={p.accessibilityLabel??p.label}
     selected={p.selected}
     disabled={p.disabled}
-    hitSlop={{top:4,bottom:4,left:KEY_GAP/2,right:KEY_GAP/2}}
+    hitSlop={{top:3,bottom:3,left:Math.max(0,KEY_GAP/2-1),right:Math.max(0,KEY_GAP/2-1)}}
     onPressDown={()=>p.selected!==undefined?hapticSelection():hapticImpact('light')}
     onPress={p.onPress}
     activeStyle={p.disabled?undefined:pressScale(true)}

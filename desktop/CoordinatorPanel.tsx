@@ -1142,7 +1142,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
                     label="跳过验证并合并" disabled={mergeQuestionDisabled()}/>
                 </View>
               }>
-                <AppInput accessibilityLabel="候选验证命令" placeholder="验证命令" value={testCommand()}
+                <AppInput autoCorrect={false} accessibilityLabel="候选验证命令" placeholder="验证命令" value={testCommand()}
                   onChange={e=>commandDraft.set({key:commandKey(),text:e.value})}/>
                 <View class={cardActionRow}>
                   <Action shape="card" variant="primary" size={p.compact()?'lg':'md'} fullWidth={p.compact()} centered touch={p.compact()} label="验证通过后合并"

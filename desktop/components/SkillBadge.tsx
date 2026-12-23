@@ -23,8 +23,7 @@ export function SkillBadge(p:{
   const hitSlop=()=>{
     const touch=mobileTouchSize();
     if(!touch)return undefined;
-    const y=Math.max(4,Math.ceil((touch-height())/2));
-    return {top:y,bottom:y,left:4,right:4};
+    return {top:3,bottom:3,left:3,right:3};
   };
   return <Button
     accessibilityLabel={p.skill.name}
@@ -100,7 +99,7 @@ export function InlineSkillBadge(p:{
   const compact=()=>!platform.desktop;
   const hitSlop=()=>{
     const touch=mobileTouchSize();
-    return touch?{top:10,bottom:10,left:4,right:4}:undefined;
+    return touch?{top:4,bottom:4,left:2,right:2}:undefined;
   };
   return <View copyText={'$'+p.skill.name} style={{maxWidth:'100%',verticalAlign:'baseline'}}>
     <Button

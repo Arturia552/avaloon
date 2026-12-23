@@ -46,9 +46,13 @@ export function ComposerAttachments(p:{
   const thumbSize=()=>p.compact()?68:60;
   const badgeSize=()=>p.compact()?22:20;
   const badgeInset=()=>p.compact()?space.sm:space.xs;
-  const touchSlop=(dim:number)=>{
+  const touchSlop=()=>{
     const touch=mobileTouchSize();
-    return touch?Math.max(8,Math.ceil((touch-dim)/2)):p.compact()?8:4;
+    return touch
+      ? {top:6,bottom:4,left:4,right:6}
+      : p.compact()
+        ? {top:4,bottom:4,left:2,right:4}
+        : {top:3,bottom:3,left:2,right:3};
   };
   return <If when={p.files().length>0}>
     <View testID="composer-attachments" class="flex-row flex-wrap items-center gap-2 px-1 py-1">
@@ -94,7 +98,7 @@ export function ComposerAttachments(p:{
                 {name()}
               </Text>
               <Button accessibilityLabel={'移除 '+name()} accessibilityHint={'从草稿中移除 '+hintPath()}
-                tooltip={tooltip('移除 '+name())} disabled={p.disabled()} hitSlop={touchSlop(badgeSize())}
+                tooltip={tooltip('移除 '+name())} disabled={p.disabled()} hitSlop={touchSlop()}
                 onPress={()=>{if(!p.disabled()){hapticImpact('light');p.onRemove(file());}}}
                 class={'items-center justify-center rounded-full hover:bg-accent active:bg-accent disabled:opacity-45 '+focusRingClass}
                 activeStyle={pressScale(true)}
@@ -121,7 +125,7 @@ export function ComposerAttachments(p:{
                 </If>
               </Button>
               <Button accessibilityLabel={'移除 '+name()} accessibilityHint={'移除图片 '+name()}
-                tooltip={tooltip('移除 '+name())} disabled={p.disabled()} hitSlop={touchSlop(badgeSize())}
+                tooltip={tooltip('移除 '+name())} disabled={p.disabled()} hitSlop={touchSlop()}
                 onPress={()=>{if(!p.disabled()){hapticImpact('light');p.onRemove(file());}}}
                 class={'items-center justify-center rounded-full bg-primary hover:bg-primary-hover active:bg-primary-active disabled:opacity-45 '+focusRingClass}
                 activeStyle={pressScale(true)}

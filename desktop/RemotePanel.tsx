@@ -671,12 +671,12 @@ export function RemotePanel(){
               </View>
               <View class="gap-2">
                 <Text class="text-foreground" style={dialogStyles.label}>Cloudflare Tunnel 域名 (可选，留空仅用局域网直连)</Text>
-                <AppInput accessibilityLabel="Cloudflare Tunnel 域名" placeholder="pc.example.com"
+                <AppInput autoCorrect={false} accessibilityLabel="Cloudflare Tunnel 域名" placeholder="pc.example.com"
                   value={domain()} onChange={e=>{configTouched=true;domain.set(e.value);}}/>
               </View>
               <View class="gap-2">
                 <Text class="text-foreground" style={dialogStyles.label}>Tunnel Token</Text>
-                <AppInput masked accessibilityLabel="Tunnel Token"
+                <AppInput masked autoCorrect={false} accessibilityLabel="Tunnel Token"
                   placeholder={hasTunnelToken()?'留空沿用原 Token':'配置公网域名时必填，从 Cloudflare Zero Trust 获取'}
                   value={token()} onChange={e=>{configTouched=true;token.set(e.value);}}/>
               </View>
@@ -929,7 +929,7 @@ export function RemotePanel(){
                 <View class={`rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.cardPadDesktop} gap-2`}>
                   <Text class="text-foreground" style={dialogStyles.label}>粘贴其他 PC 的配对口令</Text>
                   <View class="flex-row items-center gap-2">
-                    <AppInput class="flex-1" accessibilityLabel="配对口令"
+                    <AppInput autoCorrect={false} class="flex-1" accessibilityLabel="配对口令"
                       placeholder="avalonz1:pc.example.com#076147 或 workbench://pair?..."
                       submitBehavior="submit" onSubmit={()=>void connectByToken()}
                       value={pairInput()} onChange={e=>pairInput.set(e.value)}/>
@@ -966,7 +966,7 @@ export function RemotePanel(){
                 <View class="gap-2">
                   <Text class="text-foreground" style={dialogStyles.label}>本机回环端口</Text>
                   <View class="flex-row flex-wrap items-center gap-2">
-                    <AppInput style={{width:112,fontFamily:codeFont.fontFamily,...tabular}} accessibilityLabel="本机回环端口"
+                    <AppInput autoCorrect={false} style={{width:112,fontFamily:codeFont.fontFamily,...tabular}} accessibilityLabel="本机回环端口"
                       placeholder={String(DEFAULT_TUNNEL_PORT)}
                       value={portInput()} onChange={e=>{
                         configTouched=true;
@@ -991,7 +991,7 @@ export function RemotePanel(){
                 </View>
                 <View class="gap-2">
                   <Text class="text-foreground" style={dialogStyles.label}>自定义 cloudflared 路径 (可选)</Text>
-                  <AppInput accessibilityLabel="自定义 cloudflared 路径"
+                  <AppInput autoCorrect={false} accessibilityLabel="自定义 cloudflared 路径"
                     placeholder="留空自动使用应用托管版本或系统 PATH"
                     value={customPath()} onChange={e=>{configTouched=true;customPath.set(e.value);}}/>
                 </View>

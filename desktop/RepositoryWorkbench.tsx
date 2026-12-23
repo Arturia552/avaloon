@@ -554,7 +554,8 @@ export function RepositoryWorkbench(p:{
         </View>
         <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
           <If when={statusSummary().hasDetail}>
-            <Button accessibilityLabel={statusDetailOpen()?'收起详情':'查看详情'} hitSlop={8}
+            <Button accessibilityLabel={statusDetailOpen()?'收起详情':'查看详情'}
+              hitSlop={mobileTouchSize()?{top:6,bottom:6,left:1,right:1}:{top:4,bottom:4,left:1,right:1}}
               onPress={()=>statusDetailOpen.set(!statusDetailOpen())}
               class={'items-center justify-center px-2 rounded-md hover:bg-muted/60 active:bg-muted/80 '+focusRingClass}
               activeStyle={pressScale()}
@@ -563,7 +564,7 @@ export function RepositoryWorkbench(p:{
             </Button>
           </If>
           <Button accessibilityLabel="关闭提示" tooltip={tooltip('关闭提示')}
-            hitSlop={mobileTouchSize()?Math.max(8,Math.ceil((mobileTouchSize()!-24)/2)):8} onPress={()=>r.setStatus('')}
+            hitSlop={mobileTouchSize()?{top:6,bottom:6,left:1,right:6}:{top:4,bottom:4,left:1,right:4}} onPress={()=>r.setStatus('')}
             class={'items-center justify-center rounded-full hover:bg-muted/60 active:bg-muted/80 '+focusRingClass}
             activeStyle={pressScale(true)}
             style={{width:24,height:24,...pressTransition(true)}}>
@@ -672,7 +673,7 @@ export function RepositoryWorkbench(p:{
                         <Button
                           accessibilityLabel={(mobileRemoteInfo()?.name?mobileRemoteInfo()!.name+' · ':'')+(mobileRemoteInfo()?.status??'')}
                           accessibilityHint="打开远程访问设置"
-                          hitSlop={{top:10,bottom:10,left:4,right:8}}
+                          hitSlop={{top:8,bottom:8,left:1,right:8}}
                           onPress={p.onRemoteSettings}
                           class={'flex-row items-center rounded-full hover:opacity-85 active:opacity-75 '+focusRingClass}
                           activeStyle={pressScale()}

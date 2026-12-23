@@ -639,14 +639,14 @@ export function RepoInspectorBoard(p:{
     </If>
 
     <View testID="board-filter-bar" class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-      <View class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
+      <View class={'flex-row flex-wrap items-center '+(mobileTouchSize()?'gap-2':'gap-1')} style={{minWidth:0}}>
         <Each of={FILTER_OPTIONS} key={opt=>opt.value}>{opt=>{
           const active=()=>filter()===opt().value;
           const count=()=>filterCounts()[opt().value];
           const isAlertWithItems=()=>opt().value==='alert' && count()>0 && !active();
           const touch=mobileTouchSize();
           const pillMinH=touch?30:26;
-          const hitSlop=touch?{top:Math.ceil((touch-pillMinH)/2),bottom:Math.ceil((touch-pillMinH)/2),left:2,right:2}:undefined;
+          const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
           return <Button testID={'board-filter-'+opt().value}
             accessibilityLabel={`筛选 ${opt().label} (${count()})`}
             selected={active()}
@@ -678,7 +678,7 @@ export function RepoInspectorBoard(p:{
         {(()=>{
           const touch=mobileTouchSize();
           const pillMinH=touch?30:26;
-          const hitSlop=touch?{top:Math.ceil((touch-pillMinH)/2),bottom:Math.ceil((touch-pillMinH)/2),left:4,right:4}:undefined;
+          const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
           return <Button testID="board-open-repo-memory"
             accessibilityLabel={pendingMem()>0?`仓库记忆（${pendingMem()} 条待审核）`:'仓库记忆'}
             tooltip={tooltip('查看和管理当前仓库的长期记忆')}

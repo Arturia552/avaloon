@@ -1639,7 +1639,7 @@ export function RepoSidebar(p:{
         ...(phone()?mobileGlassIslandSurface({elevated:focused()}):{})
       }}>
       <View class="shrink-0"><Glyph name="search" size={p.compact()?16:14} tone="muted"/></View>
-      <AppInput variant="plain" autoFocus={p.compact()} accessibilityLabel="筛选仓库或会话" placeholder="仓库、分支或会话"
+      <AppInput variant="plain" autoFocus={p.compact()} autoCorrect={false} accessibilityLabel="筛选仓库或会话" placeholder="仓库、分支或会话"
         class={p.compact()?`flex-1 bg-transparent ${typeClass.body} text-foreground py-2`:`flex-1 bg-transparent ${typeClass.caption} text-foreground py-1`}
         style={{minWidth:0}} value={filter()} onChange={e=>filter.set(e.value)}/>
       <If when={!p.compact() && !!filter()}>

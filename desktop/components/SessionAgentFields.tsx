@@ -141,8 +141,8 @@ export function SessionAgentFields(p:OptionSource & {
     if(compactPill() && (touch || p.compact)){
       const target=mobileTouchSize()??36;
       const visual=p.compact?28:26;
-      const pad=Math.max(4,Math.ceil((target-visual)/2));
-      return {top:pad,bottom:pad,left:4,right:4};
+      const pad=Math.min(6,Math.max(4,Math.ceil((target-visual)/2)));
+      return {top:pad,bottom:pad,left:2,right:2};
     }
     return undefined;
   };

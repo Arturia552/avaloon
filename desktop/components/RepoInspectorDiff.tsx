@@ -617,7 +617,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
           <If when={hasScopeRow()}>
             <View class="flex-row items-center gap-2" style={{minWidth:0}}>
               <If when={showSourceSwitcher()}>
-                <AppSelect compact accessibilityLabel="切换改动来源" items={sourceItems()} value={activeSourceValue()} minWidth={248}
+                <AppSelect compact accessibilityLabel="切换改动来源" items={sourceItems()} value={activeSourceValue()} minWidth={248} maxWidth={340}
                   class={'overflow-hidden hover:bg-muted'+(p.mobileGlass?'':' border-transparent bg-secondary/75')}
                   style={{
                     minWidth:0,flexShrink:1,paddingVertical:0,
@@ -731,7 +731,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
         <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
           <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
             <If when={showSourceSwitcher()}>
-              <AppSelect compact accessibilityLabel="切换改动来源" items={sourceItems()} value={activeSourceValue()} minWidth={248}
+              <AppSelect compact accessibilityLabel="切换改动来源" items={sourceItems()} value={activeSourceValue()} minWidth={248} maxWidth={340}
                 class="overflow-hidden border-transparent bg-secondary/75 hover:bg-muted"
                 style={{minWidth:0,flexShrink:1,maxWidth:240}}
                 onChange={onSourceChange}
