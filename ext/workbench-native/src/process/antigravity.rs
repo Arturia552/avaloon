@@ -1,7 +1,7 @@
 use super::{
     AgentSession, BoardMcpEndpoint, COMMAND_ERROR_TAIL_CHARS, Cancellation, CodexPolicy,
     ExecutionTimeouts, FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, SessionPurpose,
-    TaskControl, TaskControlEvent, TaskInstruction, TimeoutKind, command_error_tail,
+    StopTarget, TaskControl, TaskControlEvent, TaskInstruction, TimeoutKind, command_error_tail,
     command_event::{CommandEvent, CommandOutcome},
     encode_image,
 };
@@ -1525,33 +1525,43 @@ struct TurnControl {
     channel: TaskControl,
     dir: std::path::PathBuf,
     state: ControlState,
+    outstanding: Vec<InFlight>,
+    missing_terminal: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlState {
     Idle,
+    AppendingBoard,
     Appending,
     WaitingForStop,
     Stopped,
 }
 
 impl TurnControl {
-    fn waiting_for_stop(&mut self) {
-        self.channel.report(TaskControlEvent::WaitingForStop);
-        self.state = ControlState::WaitingForStop;
+    fn defer_board(&mut self) {
+        self.channel.report(TaskControlEvent::Deferred);
+        self.state = ControlState::Idle;
     }
 
-    fn finish(mut self, closed: bool) {
-        match self.state {
-            ControlState::Idle => return,
-            ControlState::Appending => self.waiting_for_stop(),
-            ControlState::Stopped if closed => {
-                return self.channel.report(TaskControlEvent::StopConfirmed);
-            }
-            ControlState::WaitingForStop | ControlState::Stopped => {}
+    fn track_append(&mut self, pending: InFlight) {
+        if !pending.try_cancel() {
+            self.outstanding.push(pending);
         }
-        self.channel.report(TaskControlEvent::StopUnconfirmed);
     }
+
+    fn finish(mut self) {
+        if self.state == ControlState::Stopped {
+            self.channel.report(TaskControlEvent::StopConfirmed);
+        }
+    }
+}
+
+fn prompt_stopped(result: &Value) -> bool {
+    matches!(
+        result["stopReason"].as_str(),
+        Some("cancelled" | "end_turn")
+    )
 }
 
 fn map_request_error(method: &str, err: Error) -> anyhow::Error {
@@ -2410,6 +2420,7 @@ async fn open_session(
 
 enum AppendOutcome {
     Sent(InFlight),
+    Deferred,
     FallbackToInterrupt,
     Cancelled,
 }
@@ -2525,10 +2536,17 @@ impl<E> SessionRunner<'_, E> {
         self.lease.client()
     }
 
-    async fn close(self) -> bool {
+    async fn close(self) {
         let client = self.lease.client();
         drop(self.sub);
-        client.close_session(&self.id, CLOSE_TIMEOUT).await.is_ok() && !client.is_closed()
+        if !self.control.is_some_and(|control| {
+            matches!(
+                control.state,
+                ControlState::WaitingForStop | ControlState::Stopped
+            )
+        }) {
+            let _ = client.close_session(&self.id, CLOSE_TIMEOUT).await;
+        }
     }
 }
 
@@ -2995,7 +3013,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         }
         .await;
         if let Some((probe_runner, _)) = probe {
-            let _ = probe_runner.close().await;
+            probe_runner.close().await;
         }
         result
     }
@@ -3015,14 +3033,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             .wait(remaining)
             .await
             .map_err(|err| map_request_error("session/prompt", err))?;
-        ensure!(
-            result.is_object()
-                && matches!(
-                    result["stopReason"].as_str(),
-                    Some("cancelled" | "end_turn")
-                ),
-            "Antigravity 未确认停止"
-        );
+        ensure!(prompt_stopped(&result), "Antigravity 未确认停止");
         emit_prompt_usage(&result, &mut self.emit);
         Ok(())
     }
@@ -3031,26 +3042,33 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         &mut self,
         prompt_pending: &mut InFlight,
         prompt_completed: Option<Value>,
+        append_pending: Option<InFlight>,
         kind: TimeoutKind,
     ) -> anyhow::Error {
         let detail = kind.describe("Antigravity 轮次");
-        let stop_confirmed = if let Some(completed) = prompt_completed {
-            let _ = timeout(
-                self.watchdog.stop_confirm,
-                self.client()
-                    .notify("session/cancel", json!({"sessionId": self.id})),
-            )
-            .await;
-            matches!(
-                completed["stopReason"].as_str(),
-                Some("cancelled" | "end_turn")
-            )
-        } else if prompt_pending.try_cancel() {
-            true
+        if let Some(append) = append_pending {
+            let control = self.control.as_mut().expect("active task");
+            if control.state == ControlState::AppendingBoard {
+                control.defer_board();
+            } else {
+                control.track_append(append);
+            }
+        }
+        let stop_confirmed = if self
+            .control
+            .as_ref()
+            .is_some_and(|control| control.state == ControlState::Appending)
+        {
+            let _ = self
+                .interrupt_prompt(prompt_pending, prompt_completed)
+                .await;
+            self.control.as_ref().expect("active task").state == ControlState::Stopped
         } else {
-            self.cancel_prompt(prompt_pending, self.watchdog.stop_confirm)
-                .await
-                .is_ok()
+            prompt_pending.try_cancel()
+                || self
+                    .cancel_prompt(prompt_pending, self.watchdog.stop_confirm)
+                    .await
+                    .is_ok()
         };
         if stop_confirmed {
             anyhow!("{detail}，已取消当前轮次")
@@ -3059,15 +3077,32 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         }
     }
 
-    async fn append_prompt(&mut self, instruction: TaskInstruction) -> AppendOutcome {
-        let TaskInstruction::Append { prompt, images } = instruction else {
-            return AppendOutcome::FallbackToInterrupt;
-        };
+    async fn append_prompt(
+        &mut self,
+        instruction: TaskInstruction,
+        original: &InFlight,
+    ) -> AppendOutcome {
         let caps = self.client().capabilities().antigravity;
+        let control = self.control.as_mut().expect("active task");
+        let (prompt, images) = match instruction {
+            TaskInstruction::AppendBoard { prompt } => {
+                if caps.steer
+                    && let Some(pending) = original.try_append_board(json!({
+                        "sessionId": self.id, "prompt": [{"type": "text", "text": prompt}]
+                    }))
+                {
+                    control.state = ControlState::AppendingBoard;
+                    return AppendOutcome::Sent(pending);
+                }
+                return AppendOutcome::Deferred;
+            }
+            TaskInstruction::Append { prompt, images } => (prompt, images),
+            TaskInstruction::Interrupt => return AppendOutcome::FallbackToInterrupt,
+        };
         if !caps.steer || (!images.is_empty() && !caps.image) {
             return AppendOutcome::FallbackToInterrupt;
         }
-        let dir = self.control.as_ref().expect("active task").dir.clone();
+        let dir = control.dir.clone();
         let blocks = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return AppendOutcome::Cancelled,
@@ -3106,41 +3141,61 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         &mut self,
         prompt_pending: &mut InFlight,
         completed: Option<Value>,
-        append_timed_out: bool,
     ) -> Result<Value> {
-        self.control
-            .as_mut()
-            .expect("active task")
-            .waiting_for_stop();
-        if let Some(completed) = completed {
-            if append_timed_out {
-                let _ = timeout(
-                    self.watchdog.stop_confirm,
-                    self.client()
-                        .notify("session/cancel", json!({"sessionId": self.id})),
-                )
-                .await;
-                bail!("未能确认 Antigravity 轮次已停止");
+        let client = self.lease.client();
+        let control = self.control.as_mut().expect("active task");
+        control.channel.report(TaskControlEvent::WaitingForStop);
+        control.state = ControlState::WaitingForStop;
+        let limit = self.watchdog.stop_confirm;
+        let _ = timeout(
+            limit,
+            client.notify("session/cancel", json!({"sessionId": self.id})),
+        )
+        .await;
+        // InFlight::wait removes the request on timeout. Keep recv alive through close.
+        let terminals = async {
+            let original = match completed {
+                Some(value) => Some(value),
+                None if prompt_pending.try_cancel() => None,
+                None => match prompt_pending.recv().await {
+                    Ok(value) => Some(value),
+                    Err(_) => return false,
+                },
+            };
+            if let Some(value) = original {
+                if !prompt_stopped(&value) {
+                    return false;
+                }
+                emit_prompt_usage(&value, &mut self.emit);
             }
-            if matches!(
-                completed["stopReason"].as_str(),
-                Some("cancelled" | "end_turn")
-            ) {
-                emit_prompt_usage(&completed, &mut self.emit);
-                self.control.as_mut().expect("active task").state = ControlState::Stopped;
-                bail!("已停止");
+            for mut append in control.outstanding.drain(..) {
+                if !append
+                    .recv()
+                    .await
+                    .is_ok_and(|value| prompt_stopped(&value))
+                {
+                    return false;
+                }
             }
-            bail!("未能确认 Antigravity 轮次已停止");
+            !control.missing_terminal
+        };
+        tokio::pin!(terminals);
+        let first = timeout(limit, &mut terminals).await;
+        if !matches!(first, Ok(true)) {
+            control.channel.report(TaskControlEvent::StopUnconfirmed);
         }
-        if prompt_pending.try_cancel()
-            || self
-                .cancel_prompt(prompt_pending, self.watchdog.stop_confirm)
-                .await
-                .is_ok()
+        let closed = matches!(
+            client.close_session(&self.id, CLOSE_TIMEOUT).await,
+            Ok(true)
+        );
+        if closed
+            || matches!(first, Ok(true))
+            || (first.is_err() && matches!(timeout(limit, &mut terminals).await, Ok(true)))
         {
-            self.control.as_mut().expect("active task").state = ControlState::Stopped;
+            control.state = ControlState::Stopped;
             bail!("已停止");
         }
+        client.drain_when_idle();
         bail!("未能确认 Antigravity 轮次已停止")
     }
 
@@ -3242,11 +3297,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 }
                 limit = &mut total_sleep => {
                     timed_out = true;
-                    drop(append_pending.take());
                     break Err(self
                         .abort_prompt_on_timeout(
                             &mut prompt_pending,
                             prompt_completed.take(),
+                            append_pending.take(),
                             TimeoutKind::Total(limit),
                         )
                         .await);
@@ -3258,19 +3313,24 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                         .timeouts
                         .silence
                         .expect("silence timeout enabled");
-                    drop(append_pending.take());
                     break Err(self
                         .abort_prompt_on_timeout(
                             &mut prompt_pending,
                             prompt_completed.take(),
+                            append_pending.take(),
                             TimeoutKind::Silence(limit),
                         )
                         .await);
                 }
                 _ = &mut append_timer, if append_pending.is_some() => {
-                    drop(append_pending.take());
+                    let control = self.control.as_mut().expect("active task");
+                    control.track_append(append_pending.take().expect("active append"));
+                    if control.state == ControlState::AppendingBoard {
+                        control.defer_board();
+                        continue;
+                    }
                     break self
-                        .interrupt_prompt(&mut prompt_pending, prompt_completed.take(), true)
+                        .interrupt_prompt(&mut prompt_pending, prompt_completed.take())
                         .await;
                 }
                 event = self.sub.recv(), if sub_open => match event {
@@ -3290,7 +3350,10 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 Some(instruction) = async { self.control.as_mut()?.channel.recv().await },
                     if state == Some(ControlState::Idle) && prompt_completed.is_none() =>
                 {
-                    match self.append_prompt(instruction).await {
+                    match self.append_prompt(instruction, &prompt_pending).await {
+                        AppendOutcome::Deferred => {
+                            self.control.as_mut().expect("active task").defer_board();
+                        }
                         AppendOutcome::Sent(inflight) => {
                             append_pending = Some(inflight);
                             append_timer
@@ -3299,7 +3362,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                         }
                         AppendOutcome::FallbackToInterrupt => {
                             break self
-                                .interrupt_prompt(&mut prompt_pending, None, false)
+                                .interrupt_prompt(&mut prompt_pending, None)
                                 .await;
                         }
                         AppendOutcome::Cancelled => {
@@ -3332,18 +3395,36 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                                 break Ok(completed);
                             }
                         }
-                        _ => {
+                        failure => {
+                            let control = self.control.as_mut().expect("active task");
+                            control.missing_terminal |= !failure.as_ref().is_ok_and(prompt_stopped);
+                            if control.state == ControlState::AppendingBoard {
+                                control.defer_board();
+                                continue;
+                            }
                             break self
                                 .interrupt_prompt(
                                     &mut prompt_pending,
                                     prompt_completed.take(),
-                                    false,
                                 )
                                 .await;
                         }
                     }
                 }
                 res = prompt_pending.recv(), if prompt_completed.is_none() => {
+                    if state == Some(ControlState::AppendingBoard) {
+                        let control = self.control.as_mut().expect("active task");
+                        control.track_append(append_pending.take().expect("active board append"));
+                        control.defer_board();
+                    }
+                    if state == Some(ControlState::Appending)
+                        && !res.as_ref().is_ok_and(Value::is_object)
+                    {
+                        self.control.as_mut().expect("active task").track_append(
+                            append_pending.take().expect("active append")
+                        );
+                        break self.interrupt_prompt(&mut prompt_pending, Some(Value::Null)).await;
+                    }
                     match res {
                         Ok(result) => {
                             if !result.is_object() {
@@ -3418,6 +3499,14 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
 }
 
 impl Manager {
+    pub(crate) async fn recheck_stop(&self, target: &StopTarget) -> bool {
+        !target.thread.is_empty()
+            && target
+                .instance
+                .as_deref()
+                .is_some_and(super::instance_stopped)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors process::Agent::run_session_with_board_async parameters for acp-runtime-wiring"
@@ -3482,6 +3571,8 @@ impl Manager {
             channel,
             dir: args.dir.to_owned(),
             state: ControlState::Idle,
+            outstanding: Vec::new(),
+            missing_terminal: false,
         });
         let result = async {
             ensure!(!cancel.is_cancelled(), "已停止");
@@ -3558,6 +3649,13 @@ impl Manager {
                     push_unique(&mut ephemeral, id);
                 }
                 bail!("已停止");
+            }
+            if let Some(control) = &mut control {
+                control.channel.set_stop_target(StopTarget {
+                    thread: opened.id.clone(),
+                    turn_id: None,
+                    instance: lease.client().instance(),
+                });
             }
             let (mut runner, mut options, early, system_prompt_injected) = opened.into_runner(
                 &lease,
@@ -3653,17 +3751,17 @@ impl Manager {
                 Ok(reply)
             }
             .await;
-            let close_ok = runner.close().await;
+            runner.close().await;
             drop(lease);
             if let Some(control) = control.take() {
-                control.finish(close_ok);
+                control.finish();
             }
             ensure!(!cancel.is_cancelled(), "已停止");
             turn_result
         }
         .await;
         if let Some(control) = control {
-            control.finish(false);
+            control.finish();
         }
         (result, ephemeral)
     }
@@ -3792,7 +3890,7 @@ impl Manager {
                 .select_model(&cwd, &mut options, model)
                 .await
                 .map(|_| options);
-            let _ = runner.close().await;
+            runner.close().await;
             drop(lease);
             outcome
         })
@@ -3831,7 +3929,7 @@ impl Manager {
                 runner.query_usage(OPTIONS_TIMEOUT).await
             }
             .await;
-            let _ = runner.close().await;
+            runner.close().await;
             drop(lease);
             outcome
         })

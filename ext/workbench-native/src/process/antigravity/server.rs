@@ -397,6 +397,7 @@ enum Status {
 
 struct Pending {
     method: String,
+    board_parent: Option<u64>,
     writing: bool,
     reply: oneshot::Sender<Result<Value, Error>>,
 }
@@ -457,6 +458,7 @@ pub struct Frame(FrameKind);
 
 struct Connection {
     status: watch::Sender<Status>,
+    instance: OnceLock<String>,
     capabilities: OnceLock<ServerCapabilities>,
     stderr: Mutex<StderrTail>,
     registry: Mutex<Registry>,
@@ -666,6 +668,15 @@ pub struct InFlight {
 }
 
 impl InFlight {
+    pub(super) fn try_append_board(&self, params: Value) -> Option<Self> {
+        let (pending, frame) = self
+            .client
+            .prepare_request("session/prompt", params, Some(self.id))
+            .ok()?;
+        self.client.0.tx.try_send(frame).ok()?;
+        Some(pending)
+    }
+
     /// Cancels this request if the writer has not yet started sending it.
     /// Returns `true` when retracted before writing; `false` when already in-flight or completed.
     pub fn try_cancel(&self) -> bool {
@@ -769,6 +780,19 @@ impl Drop for InFlight {
 }
 
 impl Client {
+    pub(super) fn instance(&self) -> Option<String> {
+        self.0.instance.get().cloned()
+    }
+
+    pub(super) fn drain_when_idle(&self) {
+        self.0
+            .registry
+            .lock()
+            .expect("acp server lock poisoned")
+            .draining = true;
+        self.0.lifecycle_notify.notify_one();
+    }
+
     pub fn is_closed(&self) -> bool {
         self.0.stop.is_cancelled()
     }
@@ -790,6 +814,7 @@ impl Client {
         let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let client = Self(Arc::new(Connection {
             status: watch::channel(Status::Starting).0,
+            instance: OnceLock::new(),
             capabilities: OnceLock::new(),
             stderr: Mutex::default(),
             registry: Mutex::new(Registry::new(now)),
@@ -937,6 +962,15 @@ impl Client {
     }
 
     pub fn prepare(&self, method: &str, params: Value) -> Result<(InFlight, Frame), Error> {
+        self.prepare_request(method, params, None)
+    }
+
+    fn prepare_request(
+        &self,
+        method: &str,
+        params: Value,
+        board_parent: Option<u64>,
+    ) -> Result<(InFlight, Frame), Error> {
         let (reply, response) = oneshot::channel();
         let id = {
             let mut registry = self.0.registry.lock().expect("acp server lock poisoned");
@@ -952,6 +986,7 @@ impl Client {
                 id,
                 Pending {
                     method: method.into(),
+                    board_parent,
                     writing: false,
                     reply,
                 },
@@ -1012,8 +1047,12 @@ impl Client {
         if !self.capabilities().close {
             return Ok(false);
         }
-        self.request("session/close", json!({"sessionId": session_id}), limit)
+        let result = self
+            .request("session/close", json!({"sessionId": session_id}), limit)
             .await?;
+        if !result.is_object() {
+            return Err(Error::Protocol("session/close 返回值无效".into()));
+        }
         Ok(true)
     }
 
@@ -1068,6 +1107,9 @@ impl Client {
                     return;
                 }
             };
+        if let Some(instance) = child.instance() {
+            let _ = self.0.instance.set(instance);
+        }
         let stdin = pipes.stdin.expect("acp server input is piped");
         let exited: Mutex<Option<ExitStatus>> = Mutex::new(None);
         let failure = {
@@ -1123,6 +1165,13 @@ impl Client {
                 FrameKind::Notification(value) | FrameKind::Reply(value) => value,
                 FrameKind::Request { id, value } => {
                     let mut registry = self.0.registry.lock().expect("acp server lock poisoned");
+                    // A queued board mention must never start a new turn.
+                    if let Some(parent) = registry.pending.get(&id).and_then(|p| p.board_parent)
+                        && !registry.pending.contains_key(&parent)
+                    {
+                        registry.pending.remove(&id);
+                        continue;
+                    }
                     let Some(pending) = registry.pending.get_mut(&id) else {
                         continue;
                     };
@@ -1363,13 +1412,19 @@ impl Client {
 
     fn respond(&self, value: Value) -> Result<(), Error> {
         let (id, result) = parse_jsonrpc_response(value).map_err(Error::Protocol)?;
-        let result = result.map_err(Error::Rpc);
+        let mut result = result.map_err(Error::Rpc);
         let (reply, notify) = {
             let mut registry = self.0.registry.lock().expect("acp server lock poisoned");
             if let Entry::Occupied(entry) = registry.pending.entry(id)
                 && entry.get().writing
             {
                 let pending = entry.remove();
+                // Preserve wire order even when both replies are ready in the same poll.
+                if let Some(parent) = pending.board_parent
+                    && !registry.pending.contains_key(&parent)
+                {
+                    result = Err(Error::Protocol("原提示已结束".into()));
+                }
                 registry.last_active_at = Instant::now();
                 (Some(pending.reply), registry.is_idle())
             } else {
@@ -1636,6 +1691,28 @@ mod tests {
     use super::*;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+    #[test]
+    fn full_board_queue_retracts_only_the_append() -> Result<(), Error> {
+        let (client, mut rx) = Client::new(LifecyclePolicy::default());
+        let (original, _) = client.prepare("session/prompt", json!({}))?;
+        for _ in 0..OUTBOUND_CAPACITY {
+            client
+                .0
+                .tx
+                .try_send(Frame(FrameKind::Notification(json!({}))))
+                .unwrap();
+        }
+        assert!(original.try_append_board(json!({})).is_none());
+        assert_eq!(client.0.registry.lock().unwrap().pending.len(), 1);
+        rx.try_recv().unwrap();
+        let append = original
+            .try_append_board(json!({}))
+            .expect("queue available");
+        assert!(append.try_cancel());
+        assert!(original.try_cancel());
+        Ok(())
+    }
 
     fn server(init_result: Value, body: &str) -> Config {
         let init_json = serde_json::to_string(&init_result).expect("valid initialize result");

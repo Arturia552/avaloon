@@ -353,6 +353,10 @@ async fn structured_reply_allows_only_one_correction_even_when_error_changes() -
 }
 
 fn acp_server(body: &str) -> Config {
+    configured_acp_server("", body)
+}
+
+fn configured_acp_server(setup: &str, body: &str) -> Config {
     let script = r#"
         const assert = require('node:assert/strict');
         assert.deepEqual(process.argv.slice(-2), ['acp', '--process-per-session']);
@@ -366,15 +370,18 @@ fn acp_server(body: &str) -> Config {
             }
         };
         let state = {};
+        SETUP
         require('node:readline').createInterface({input:process.stdin}).on('line', line => {
             const frame = JSON.parse(line);
             const {id, method, params} = frame;
             if (method === 'initialize') return send({id, result: initResult});
             if (method === 'session/new') return send({id, result: {sessionId: '283efe9a-38da-4fa6-91df-caf472044b13'}});
+            if (method === 'session/close' && state.close) return state.close(id);
             if (method === 'session/close') return send({id, result: {}});
             BODY
         });
     "#
+    .replace("SETUP", setup)
     .replace("BODY", body);
     let mut cmd = Command::new("node");
     cmd.args(["-e", &script]);
@@ -382,11 +389,91 @@ fn acp_server(body: &str) -> Config {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn board_failure_preserves_prompt_and_control() -> Result<()> {
+    let server = acp_server(
+        r#"
+        assert.equal(method, 'session/prompt');
+        if (!state.original) {
+            state.original = id;
+            return send({method:'session/update', params:{sessionId:params.sessionId,
+                update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'original'}}}});
+        }
+        switch (params.prompt[0].text) {
+            case 'reject': return send({id, error:{code:-32601, message:'unavailable'}});
+            case 'timeout': state.late = id; return;
+            case 'mention': return send({id, result:{stopReason:'end_turn'}});
+            case 'correction':
+                send({id:state.late, result:{stopReason:'end_turn'}});
+                return send({id, result:{stopReason:'end_turn'}});
+            case 'finish':
+                send({id:state.original, result:{stopReason:'end_turn'}});
+                return send({id, result:{stopReason:'end_turn'}});
+            default: assert.fail('unexpected prompt');
+        }
+        "#,
+    );
+    let cancel = Cancellation::default();
+    let (sender, control) = TaskControl::channel(&cancel);
+    let manager = Manager::new();
+    let role = RoleConfig::default();
+    let execute = manager.execute(
+        server,
+        Invocation {
+            dir: Path::new("."),
+            system_prompt: None,
+            prompt: "go",
+            schema: None,
+            images: &[],
+        },
+        &role,
+        AgentSession::New,
+        CodexPolicy::ReadOnly,
+        None,
+        None,
+        Some(control),
+        &cancel,
+        None,
+        None,
+        |_| {},
+    );
+    let deliver = async {
+        for (text, expected) in [
+            ("reject", TaskControlEvent::Deferred),
+            ("timeout", TaskControlEvent::Deferred),
+            ("mention", TaskControlEvent::Appended),
+            ("correction", TaskControlEvent::Appended),
+            ("finish", TaskControlEvent::Deferred),
+        ] {
+            let instruction = if text == "correction" {
+                TaskInstruction::Append {
+                    prompt: text.into(),
+                    images: vec![],
+                }
+            } else {
+                TaskInstruction::AppendBoard {
+                    prompt: text.into(),
+                }
+            };
+            let mut receipt = sender.notify(instruction, &cancel).expect("control open");
+            assert_eq!(receipt.recv().await, Some(expected), "{text}");
+            assert_eq!(receipt.recv().await, None, "{text}");
+        }
+    };
+    let ((result, _), ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(execute, deliver)
+    })
+    .await?;
+    assert_eq!(result?, "original");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stop_confirm_timeout_alignment_and_intervene_confirmation() -> Result<()> {
     assert_eq!(STOP_CONFIRM_TIMEOUT, Duration::from_secs(5));
     assert!(STOP_CONFIRM_TIMEOUT > CONTROL_TIMEOUT);
 
-    let confirmed_server = acp_server(
+    let confirmed_server = configured_acp_server(
+        "initResult.agentInfo.version = '1.4.0'; delete initResult.agentCapabilities.sessionCapabilities.close;",
         r#"
         if (method === 'session/prompt') {
             state.promptId = id;
@@ -445,6 +532,16 @@ async fn stop_confirm_timeout_alignment_and_intervene_confirmation() -> Result<(
                 .await
                 .expect("turn should start")
                 .expect("turn_received signal");
+            let mut board = sender
+                .notify(
+                    TaskInstruction::AppendBoard {
+                        prompt: "mention".into(),
+                    },
+                    &cancel,
+                )
+                .expect("active task control");
+            assert_eq!(board.recv().await, Some(TaskControlEvent::Deferred));
+            assert_eq!(board.recv().await, None);
             let mut receipt = sender
                 .notify(TaskInstruction::Interrupt, &cancel)
                 .expect("active task control");
@@ -461,8 +558,10 @@ async fn stop_confirm_timeout_alignment_and_intervene_confirmation() -> Result<(
     assert_eq!(second, Some(TaskControlEvent::StopConfirmed));
     assert_eq!(exec_res.unwrap_err().to_string(), "已停止");
 
-    let unconfirmed_server = acp_server(
+    let unconfirmed_server = configured_acp_server(
+        "delete initResult.agentCapabilities.sessionCapabilities.close;",
         r#"
+        if (method === 'peer') return send({id, result: {alive: state.cancelled}});
         if (method === 'session/prompt') {
             state.promptId = id;
             return send({
@@ -474,11 +573,19 @@ async fn stop_confirm_timeout_alignment_and_intervene_confirmation() -> Result<(
             });
         }
         if (method === 'session/cancel') {
+            state.cancelled = params.sessionId;
             return;
         }
         "#,
     );
     let manager = Manager::new();
+    let peer = manager.connect_session(unconfirmed_server.clone()).await?;
+    let target = StopTarget {
+        thread: ORIGINAL.into(),
+        turn_id: None,
+        instance: peer.client().instance(),
+    };
+    assert!(!manager.recheck_stop(&target).await);
     let cancel = Cancellation::default();
     let role_config = RoleConfig::default();
     let (sender, control) = TaskControl::channel(&cancel);
@@ -530,6 +637,7 @@ async fn stop_confirm_timeout_alignment_and_intervene_confirmation() -> Result<(
             let second = timeout(Duration::from_secs(5), receipt.recv())
                 .await
                 .expect("StopUnconfirmed timeout");
+            assert_eq!(receipt.recv().await, None);
             (first, second, interrupt_started.elapsed())
         }
     );
@@ -545,13 +653,47 @@ async fn stop_confirm_timeout_alignment_and_intervene_confirmation() -> Result<(
         stop_elapsed < CONTROL_TIMEOUT,
         "stop confirm should follow dedicated stop_confirm timeout instead of CONTROL_TIMEOUT: {stop_elapsed:?}"
     );
+    let reply = peer
+        .client()
+        .request("peer", json!({}), CONTROL_TIMEOUT)
+        .await?;
+    assert_eq!(reply["alive"], ORIGINAL);
+    assert!(!manager.recheck_stop(&target).await);
+    drop(peer);
+    if target.instance.is_some() {
+        let restarted = Manager::new();
+        timeout(Duration::from_secs(5), async {
+            while !restarted.recheck_stop(&target).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+    }
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn prompt_watchdog_silence_timeout_cleans_append_pending_and_sends_session_cancel()
 -> Result<()> {
-    let server = acp_server(
+    check_pending_append_stop("").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_close_accepts_late_append_terminal() -> Result<()> {
+    check_pending_append_stop(
+        r#"
+        state.close = id => {
+            send({id, error:{code:-32601, message:'unavailable'}});
+            send({id:state.appendId, result:{stopReason:'cancelled'}});
+        };
+    "#,
+    )
+    .await
+}
+
+async fn check_pending_append_stop(setup: &str) -> Result<()> {
+    let server = configured_acp_server(
+        setup,
         r#"
         if (method === 'session/prompt') {
             state.prompts = (state.prompts || 0) + 1;
@@ -641,16 +783,14 @@ async fn prompt_watchdog_silence_timeout_cleans_append_pending_and_sends_session
             let second = timeout(Duration::from_secs(5), receipt.recv())
                 .await
                 .expect("StopUnconfirmed timeout");
+            assert_eq!(receipt.recv().await, Some(TaskControlEvent::StopConfirmed));
             (first, second)
         }
     );
 
     let err = exec_res.unwrap_err().to_string();
     assert!(err.contains("静默超时"), "expected silence timeout: {err}");
-    assert!(
-        !err.contains("未能确认"),
-        "expected session/cancel confirmation: {err}"
-    );
+    assert!(!err.contains("未能确认"), "expected confirmed stop: {err}");
     assert_ne!(err, "已停止");
     assert_eq!(first, Some(TaskControlEvent::WaitingForStop));
     assert_eq!(second, Some(TaskControlEvent::StopUnconfirmed));
