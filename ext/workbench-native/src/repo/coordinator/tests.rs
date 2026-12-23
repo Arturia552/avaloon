@@ -1588,3 +1588,250 @@ fn native_direct_acp_auto_title_applies_upgrades_protects_rename_and_skips_coord
     assert_eq!(leaked, 0);
     Ok(())
 }
+
+#[test]
+fn native_direct_compact_recovery_preserves_auto_title_after_fallback_delete() -> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct RecoveryScript {
+        expect_new: bool,
+        thread: String,
+        titles: Vec<String>,
+        outcome: std::result::Result<String, String>,
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let scripts = Arc::new(Mutex::new(VecDeque::<RecoveryScript>::new()));
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let scripts = Arc::clone(&scripts);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(move |_, _, session, _, _, _, emit| {
+            let turn = scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .context("missing scripted recovery turn")?;
+            if turn.expect_new {
+                assert!(
+                    matches!(session, AgentSession::New),
+                    "expected fresh provider thread"
+                );
+            } else {
+                assert!(
+                    matches!(session, AgentSession::Resume { .. }),
+                    "expected resumed provider thread"
+                );
+            }
+            emit(json!({"kind": "thread", "thread": turn.thread}));
+            for title in turn.titles {
+                emit(json!({"kind": "session_title", "title": title}));
+            }
+            turn.outcome.map_err(|msg| anyhow::anyhow!(msg))
+        }));
+    }
+
+    let agy_config = json!({"provider": "antigravity", "model": null, "effort": null}).to_string();
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        for (id, goal) in [
+            ("compact_invalid", "新仓库会话"),
+            ("compact_switch", "你好"),
+            ("compact_renamed", "用户手动标题"),
+        ] {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
+                 VALUES(?1,?2,?3,'main','',1,?4,?4)",
+                params![id, &root, goal, &agy_config],
+            )?;
+        }
+        // Seed provider-switched session: previous turn ran on codex and recorded fallback autoTitle.
+        let old_codex_thread = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('compact_switch','user','你好')",
+            [],
+        )?;
+        let switch_prev_msg = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('compact_switch','codex',NULL,?1,?2,?3,'{}',1)",
+            params![
+                old_codex_thread,
+                session::NATIVE_DIRECT_PROTOCOL_VERSION,
+                switch_prev_msg
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+             VALUES('compact_switch','codex',?1,?2)",
+            params![old_codex_thread, json!({"autoTitle": "你好"}).to_string()],
+        )?;
+
+        // Seed manually renamed session with invalid previous thread & old autoTitle.
+        let old_renamed_thread = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('compact_renamed','user','你好')",
+            [],
+        )?;
+        let renamed_prev_msg = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('compact_renamed','antigravity',NULL,?1,?2,?3,'{}',0)",
+            params![
+                old_renamed_thread,
+                session::NATIVE_DIRECT_PROTOCOL_VERSION,
+                renamed_prev_msg
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+             VALUES('compact_renamed','antigravity',?1,?2)",
+            params![old_renamed_thread, json!({"autoTitle": "你好"}).to_string()],
+        )?;
+        Ok(())
+    })?;
+
+    // 1. saved.valid = false -> prepare_native_direct(None) deletes old thread/usage -> ask writes protocol_version=0
+    //    and fails with context_length_exceeded -> Recovery::Compact retry succeeds without ACP title yet preserves autoTitle,
+    //    so a subsequent resumed turn with an ACP title upgrades the fallback title.
+    let t_invalid_1 = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(RecoveryScript {
+        expect_new: true,
+        thread: t_invalid_1.clone(),
+        titles: vec![],
+        outcome: Ok("你好，请问有什么需要帮忙？".into()),
+    });
+    run_scripted_turn(&st, &root, "compact_invalid", "tok-ci-1", "你好")?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE coordinator_threads SET valid=0 WHERE session_id='compact_invalid'",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    let t_invalid_opened = uuid::Uuid::new_v4().to_string();
+    let t_invalid_recovered = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(RecoveryScript {
+        expect_new: true,
+        thread: t_invalid_opened,
+        titles: vec![],
+        outcome: Err("context_length_exceeded".into()),
+    });
+    scripts.lock().unwrap().push_back(RecoveryScript {
+        expect_new: true,
+        thread: t_invalid_recovered.clone(),
+        titles: vec![],
+        outcome: Ok("压缩后已回复".into()),
+    });
+    run_scripted_turn(
+        &st,
+        &root,
+        "compact_invalid",
+        "tok-ci-2",
+        "先帮我看下这段很长的日志",
+    )?;
+    assert!(
+        scripts.lock().unwrap().is_empty(),
+        "expected both fallback and compact recovery attempts to run"
+    );
+    st.read(|db| {
+        let sess = crate::repo::session(db, "compact_invalid")?;
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        assert_eq!(sess["goal"], "你好");
+        let saved = storage::load(db, "compact_invalid")?.context("missing saved state")?;
+        assert_eq!(saved.thread, t_invalid_recovered);
+        assert_eq!(saved.protocol_version, session::NATIVE_DIRECT_PROTOCOL_VERSION);
+        let usage = storage::load_usage(db, "compact_invalid", "antigravity", &t_invalid_recovered)?
+            .context("missing recovered usage")?;
+        assert_eq!(usage["autoTitle"], "你好");
+        Ok(())
+    })?;
+
+    scripts.lock().unwrap().push_back(RecoveryScript {
+        expect_new: false,
+        thread: t_invalid_recovered.clone(),
+        titles: vec!["定位日志异常根因".into()],
+        outcome: Ok("已定位异常根因".into()),
+    });
+    run_scripted_turn(&st, &root, "compact_invalid", "tok-ci-3", "根因找到了吗")?;
+    assert!(scripts.lock().unwrap().is_empty());
+    st.read(|db| {
+        let sess = crate::repo::session(db, "compact_invalid")?;
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        assert_eq!(sess["goal"], "定位日志异常根因");
+        let usage = storage::load_usage(db, "compact_invalid", "antigravity", &t_invalid_recovered)?
+            .context("missing upgraded usage")?;
+        assert_eq!(usage["autoTitle"], "定位日志异常根因");
+        Ok(())
+    })?;
+
+    // 2. Provider switch (codex -> antigravity) -> prepare_native_direct(None) deletes old codex usage ->
+    //    ask writes protocol_version=0 and triggers Recovery::Compact -> retry receives ACP title and upgrades fallback goal.
+    let t_switch_opened = uuid::Uuid::new_v4().to_string();
+    let t_switch_recovered = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(RecoveryScript {
+        expect_new: true,
+        thread: t_switch_opened,
+        titles: vec![],
+        outcome: Err("context_window_exceeded".into()),
+    });
+    scripts.lock().unwrap().push_back(RecoveryScript {
+        expect_new: true,
+        thread: t_switch_recovered.clone(),
+        titles: vec!["排查切换代理后的内存泄漏".into()],
+        outcome: Ok("压缩恢复后完成分析".into()),
+    });
+    run_scripted_turn(
+        &st,
+        &root,
+        "compact_switch",
+        "tok-cs-1",
+        "切换代理后继续排查内存泄漏",
+    )?;
+    assert!(
+        scripts.lock().unwrap().is_empty(),
+        "expected provider-switch fallback and compact recovery attempts to run"
+    );
+    st.read(|db| {
+        let sess = crate::repo::session(db, "compact_switch")?;
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        assert_eq!(sess["goal"], "排查切换代理后的内存泄漏");
+        let usage = storage::load_usage(db, "compact_switch", "antigravity", &t_switch_recovered)?
+            .context("missing switched usage")?;
+        assert_eq!(usage["autoTitle"], "排查切换代理后的内存泄漏");
+        Ok(())
+    })?;
+
+    // 3. Manual rename remains strictly protected even across fallback delete + Recovery::Compact.
+    let t_ren_opened = uuid::Uuid::new_v4().to_string();
+    let t_ren_recovered = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(RecoveryScript {
+        expect_new: true,
+        thread: t_ren_opened,
+        titles: vec![],
+        outcome: Err("context_length_exceeded".into()),
+    });
+    scripts.lock().unwrap().push_back(RecoveryScript {
+        expect_new: true,
+        thread: t_ren_recovered.clone(),
+        titles: vec!["压缩恢复后不应覆盖用户标题".into()],
+        outcome: Ok("已收到".into()),
+    });
+    run_scripted_turn(&st, &root, "compact_renamed", "tok-cr-1", "继续")?;
+    assert!(scripts.lock().unwrap().is_empty());
+    st.read(|db| {
+        let sess = crate::repo::session(db, "compact_renamed")?;
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        assert_eq!(sess["goal"], "用户手动标题");
+        let usage = storage::load_usage(db, "compact_renamed", "antigravity", &t_ren_recovered)?
+            .context("missing renamed usage")?;
+        assert!(usage["autoTitle"].is_null());
+        Ok(())
+    })?;
+    Ok(())
+}

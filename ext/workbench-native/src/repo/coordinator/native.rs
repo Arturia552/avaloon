@@ -339,13 +339,18 @@ impl Analysis {
         } else {
             HISTORY_MESSAGE_MAX_CHARS
         } + 1) as i64;
+        let inherited_auto_title = self.provider_session.auto_title.take();
         let (lead, session, mut current_message, history, completed_tasks, repo_memory) = st.read(
             |db| {
                 self.current(db)?;
                 let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
                 let session = if recovery.is_some() {
+                    let auto_title = match inherited_auto_title {
+                        Some(title) => Some(title),
+                        None => Session::load_native_auto_title(db, s)?,
+                    };
                     Session {
-                        auto_title: Session::load_native_auto_title(db, s)?,
+                        auto_title,
                         ..Session::default()
                     }
                 } else {
