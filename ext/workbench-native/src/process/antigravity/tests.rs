@@ -1165,3 +1165,76 @@ async fn acp_execute_approves_whitelisted_board_tool_and_cancels_other_permissio
     );
     Ok(())
 }
+
+#[test]
+fn prompt_watchdog_for_session_disables_silence_for_simplify_and_candidate_review() {
+    use crate::process::{DEFAULT_AGENT_SILENCE_TIMEOUT, DEFAULT_AGENT_TOTAL_TIMEOUT, Subagents};
+
+    let defaults = ExecutionTimeouts::agent_defaults();
+    for purpose in [SessionPurpose::Simplify, SessionPurpose::CandidateReview] {
+        let watchdog = PromptWatchdog::for_session_with_timeouts(purpose, defaults);
+        assert_eq!(watchdog.timeouts.silence, None);
+        assert_eq!(watchdog.timeouts.total, Some(DEFAULT_AGENT_TOTAL_TIMEOUT));
+        assert_eq!(watchdog.stop_confirm, STOP_CONFIRM_TIMEOUT);
+    }
+
+    for policy in [
+        CodexPolicy::Worker(Subagents::Disabled),
+        CodexPolicy::ReadOnly,
+        CodexPolicy::Coordinator,
+    ] {
+        let watchdog = PromptWatchdog::for_session_with_timeouts(policy.into(), defaults);
+        assert_eq!(
+            watchdog.timeouts.silence,
+            Some(DEFAULT_AGENT_SILENCE_TIMEOUT)
+        );
+        assert_eq!(watchdog.timeouts.total, Some(DEFAULT_AGENT_TOTAL_TIMEOUT));
+    }
+
+    let env_timeouts = ExecutionTimeouts::agent_with_env(|key| match key {
+        "WORKBENCH_AGENT_SILENCE_TIMEOUT_SECS" => Some("120".into()),
+        "WORKBENCH_AGENT_TOTAL_TIMEOUT_SECS" => Some("1800".into()),
+        _ => None,
+    });
+    for purpose in [SessionPurpose::Simplify, SessionPurpose::CandidateReview] {
+        let watchdog = PromptWatchdog::for_session_with_timeouts(purpose, env_timeouts);
+        assert_eq!(watchdog.timeouts.silence, None);
+        assert_eq!(watchdog.timeouts.total, Some(Duration::from_secs(1800)));
+    }
+    assert_eq!(
+        PromptWatchdog::for_session_with_timeouts(
+            CodexPolicy::Worker(Subagents::Disabled).into(),
+            env_timeouts,
+        )
+        .timeouts,
+        ExecutionTimeouts::new(
+            Some(Duration::from_secs(120)),
+            Some(Duration::from_secs(1800)),
+        )
+    );
+
+    let disabled_total = ExecutionTimeouts::agent_with_env(|key| match key {
+        "WORKBENCH_AGENT_TOTAL_TIMEOUT_SECS" => Some("0".into()),
+        _ => None,
+    });
+    for purpose in [SessionPurpose::Simplify, SessionPurpose::CandidateReview] {
+        assert_eq!(
+            PromptWatchdog::for_session_with_timeouts(purpose, disabled_total).timeouts,
+            ExecutionTimeouts::new(None, None)
+        );
+    }
+
+    let base = ExecutionTimeouts::agent();
+    assert_eq!(
+        PromptWatchdog::for_session(SessionPurpose::Simplify).timeouts,
+        ExecutionTimeouts::new(None, base.total)
+    );
+    assert_eq!(
+        PromptWatchdog::for_session(SessionPurpose::CandidateReview).timeouts,
+        ExecutionTimeouts::new(None, base.total)
+    );
+    assert_eq!(
+        PromptWatchdog::for_session(CodexPolicy::Worker(Subagents::Disabled).into()).timeouts,
+        base
+    );
+}

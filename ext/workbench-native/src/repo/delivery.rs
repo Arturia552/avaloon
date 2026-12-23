@@ -308,7 +308,7 @@ impl Simplification {
             },
             process::AgentSession::Ephemeral,
             Some(&commands),
-            process::Subagents::Enabled,
+            process::SessionPurpose::Simplify,
             cancel,
             |event| {
                 let _ = log_agent_event(st, &d.root, &d.session, &d.attempt, &event);

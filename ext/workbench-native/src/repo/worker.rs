@@ -199,6 +199,25 @@ fn effective_task_skills(
     effective
 }
 
+fn worker_session_purpose(
+    workspace: TaskWorkspace,
+    effective_skills: &[String],
+) -> process::SessionPurpose {
+    match workspace {
+        TaskWorkspace::Readonly => {
+            process::SessionPurpose::Standard(process::CodexPolicy::ReadOnly)
+        }
+        TaskWorkspace::Direct | TaskWorkspace::Worktree => {
+            match process::Subagents::for_skills(effective_skills) {
+                process::Subagents::Enabled => process::SessionPurpose::Simplify,
+                process::Subagents::Disabled => process::SessionPurpose::Standard(
+                    process::CodexPolicy::Worker(process::Subagents::Disabled),
+                ),
+            }
+        }
+    }
+}
+
 fn append_task_inputs(
     st: &State,
     message: &mut Value,
@@ -2288,14 +2307,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     .await
                     .context("构建任务提示词任务异常退出")??
                 };
-                let policy = match spec.workspace {
-                    TaskWorkspace::Readonly => process::CodexPolicy::ReadOnly,
-                    TaskWorkspace::Direct | TaskWorkspace::Worktree => {
-                        process::CodexPolicy::Worker(process::Subagents::for_skills(
-                            &effective_skills,
-                        ))
-                    }
-                };
+                let purpose = worker_session_purpose(spec.workspace, &effective_skills);
                 let mut received = false;
                 let provider = worker.provider.clone();
                 let explicit = |value: &Option<String>| provider == "antigravity" && value.as_deref().is_some_and(|v| v != "default");
@@ -2470,7 +2482,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 mode,
                                 worker_commands,
                                 Some(&board_endpoint),
-                                policy,
+                                purpose,
                                 fork_turn,
                                 Some(control),
                                 &cancel,
@@ -3037,5 +3049,41 @@ mod memory_tests {
         let tail: Value = serde_json::from_str(prompt.lines().last().context("tail spec")?)?;
         assert_eq!(tail["key"], "audit");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod session_purpose_tests {
+    use super::*;
+
+    #[test]
+    fn worker_session_purpose_maps_workspace_and_simplify_skill() {
+        let simplify = vec!["simplify".to_owned()];
+        let other = vec!["review".to_owned()];
+
+        assert_eq!(
+            worker_session_purpose(TaskWorkspace::Worktree, &simplify),
+            process::SessionPurpose::Simplify
+        );
+        assert_eq!(
+            worker_session_purpose(TaskWorkspace::Direct, &simplify),
+            process::SessionPurpose::Simplify
+        );
+        for workspace in [TaskWorkspace::Worktree, TaskWorkspace::Direct] {
+            for skills in [&[][..], &other[..]] {
+                assert_eq!(
+                    worker_session_purpose(workspace, skills),
+                    process::SessionPurpose::Standard(process::CodexPolicy::Worker(
+                        process::Subagents::Disabled
+                    ))
+                );
+            }
+        }
+        for skills in [&[][..], &simplify[..]] {
+            assert_eq!(
+                worker_session_purpose(TaskWorkspace::Readonly, skills),
+                process::SessionPurpose::Standard(process::CodexPolicy::ReadOnly)
+            );
+        }
     }
 }

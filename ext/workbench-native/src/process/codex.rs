@@ -1,7 +1,7 @@
 use super::{
     Cancellation, CodexPolicy, ExecutionTimeouts, FRAME_LIMIT, IdleLifecycleDecision,
-    JsonRpcReadError, LifecycleAction, ProcessTree, TaskControl, TaskControlEvent, TaskInstruction,
-    TimeoutKind, codex_command,
+    JsonRpcReadError, LifecycleAction, ProcessTree, SessionPurpose, TaskControl, TaskControlEvent,
+    TaskInstruction, TimeoutKind, codex_command,
     codex_events::{CodexTurn, consistent_ids, resolve_validator, turn_failure},
     codex_policy::CodexRequest,
     parse_jsonrpc_response, read_jsonrpc_frame, watch_lifecycle, write_frame,
@@ -39,9 +39,16 @@ struct TurnWatchdog {
 }
 
 impl TurnWatchdog {
-    fn default_agent() -> Self {
+    fn for_session(purpose: SessionPurpose) -> Self {
+        Self::for_session_with_timeouts(purpose, ExecutionTimeouts::agent())
+    }
+
+    fn for_session_with_timeouts(purpose: SessionPurpose, mut timeouts: ExecutionTimeouts) -> Self {
+        if matches!(purpose, SessionPurpose::Simplify) {
+            timeouts.silence = None;
+        }
         Self {
-            timeouts: ExecutionTimeouts::agent(),
+            timeouts,
             stop_confirm: STOP_CONFIRM_TIMEOUT,
         }
     }
@@ -535,17 +542,18 @@ impl Manager {
     pub(super) async fn execute(
         &self,
         config: Config,
-        policy: CodexPolicy,
+        purpose: impl Into<SessionPurpose>,
         request: CodexRequest,
         control: Option<TaskControl>,
         cancel: &Cancellation,
         emit: impl FnMut(Value) + Send,
     ) -> anyhow::Result<String> {
+        let purpose = purpose.into();
         self.execute_with_watchdog(
             config,
-            policy,
+            purpose.codex_policy(),
             request,
-            TurnWatchdog::default_agent(),
+            TurnWatchdog::for_session(purpose),
             control,
             cancel,
             emit,
@@ -2228,5 +2236,74 @@ mod tests {
             assert_eq!(reply, "isolated");
         }
         Ok(())
+    }
+
+    #[test]
+    fn turn_watchdog_for_session_disables_silence_only_for_simplify() {
+        use crate::process::{
+            DEFAULT_AGENT_SILENCE_TIMEOUT, DEFAULT_AGENT_TOTAL_TIMEOUT, Subagents,
+        };
+
+        let defaults = ExecutionTimeouts::agent_defaults();
+        let simplify = TurnWatchdog::for_session_with_timeouts(SessionPurpose::Simplify, defaults);
+        assert_eq!(simplify.timeouts.silence, None);
+        assert_eq!(simplify.timeouts.total, Some(DEFAULT_AGENT_TOTAL_TIMEOUT));
+        assert_eq!(simplify.stop_confirm, STOP_CONFIRM_TIMEOUT);
+
+        let review =
+            TurnWatchdog::for_session_with_timeouts(SessionPurpose::CandidateReview, defaults);
+        assert_eq!(review.timeouts.silence, Some(DEFAULT_AGENT_SILENCE_TIMEOUT));
+        assert_eq!(review.timeouts.total, Some(DEFAULT_AGENT_TOTAL_TIMEOUT));
+
+        for policy in [
+            CodexPolicy::Worker(Subagents::Disabled),
+            CodexPolicy::ReadOnly,
+            CodexPolicy::Coordinator,
+        ] {
+            let standard = TurnWatchdog::for_session_with_timeouts(policy.into(), defaults);
+            assert_eq!(standard.timeouts, defaults);
+        }
+
+        let env_timeouts = ExecutionTimeouts::agent_with_env(|key| match key {
+            "WORKBENCH_AGENT_SILENCE_TIMEOUT_SECS" => Some("120".into()),
+            "WORKBENCH_AGENT_TOTAL_TIMEOUT_SECS" => Some("1800".into()),
+            _ => None,
+        });
+        let simplify_env =
+            TurnWatchdog::for_session_with_timeouts(SessionPurpose::Simplify, env_timeouts);
+        assert_eq!(simplify_env.timeouts.silence, None);
+        assert_eq!(simplify_env.timeouts.total, Some(Duration::from_secs(1800)));
+
+        let review_env =
+            TurnWatchdog::for_session_with_timeouts(SessionPurpose::CandidateReview, env_timeouts);
+        assert_eq!(
+            review_env.timeouts.silence,
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(review_env.timeouts.total, Some(Duration::from_secs(1800)));
+
+        let disabled_total = ExecutionTimeouts::agent_with_env(|key| match key {
+            "WORKBENCH_AGENT_TOTAL_TIMEOUT_SECS" => Some("0".into()),
+            _ => None,
+        });
+        assert_eq!(
+            TurnWatchdog::for_session_with_timeouts(SessionPurpose::Simplify, disabled_total)
+                .timeouts,
+            ExecutionTimeouts::new(None, None)
+        );
+
+        let base = ExecutionTimeouts::agent();
+        assert_eq!(
+            TurnWatchdog::for_session(SessionPurpose::Simplify).timeouts,
+            ExecutionTimeouts::new(None, base.total)
+        );
+        assert_eq!(
+            TurnWatchdog::for_session(SessionPurpose::CandidateReview).timeouts,
+            base
+        );
+        assert_eq!(
+            TurnWatchdog::for_session(CodexPolicy::Worker(Subagents::Disabled).into()).timeouts,
+            base
+        );
     }
 }

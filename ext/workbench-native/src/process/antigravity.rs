@@ -765,8 +765,14 @@ struct PromptWatchdog {
 
 impl PromptWatchdog {
     fn for_session(purpose: SessionPurpose) -> Self {
-        let mut timeouts = ExecutionTimeouts::agent();
-        if matches!(purpose, SessionPurpose::CandidateReview) {
+        Self::for_session_with_timeouts(purpose, ExecutionTimeouts::agent())
+    }
+
+    fn for_session_with_timeouts(purpose: SessionPurpose, mut timeouts: ExecutionTimeouts) -> Self {
+        if matches!(
+            purpose,
+            SessionPurpose::CandidateReview | SessionPurpose::Simplify
+        ) {
             timeouts.silence = None;
         }
         Self {

@@ -1415,7 +1415,7 @@ impl Resolver<'_> {
             },
             process::AgentSession::Ephemeral,
             Some(&commands),
-            process::Subagents::Disabled,
+            process::CodexPolicy::Worker(process::Subagents::Disabled),
             cancel,
             report,
         )?;

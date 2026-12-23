@@ -1529,10 +1529,11 @@ fn combined_prompt<'a>(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionPurpose {
     Standard(CodexPolicy),
     CandidateReview,
+    Simplify,
 }
 
 impl From<CodexPolicy> for SessionPurpose {
@@ -1546,6 +1547,7 @@ impl SessionPurpose {
         match self {
             Self::Standard(policy) => policy,
             Self::CandidateReview => CodexPolicy::ReadOnly,
+            Self::Simplify => CodexPolicy::Worker(Subagents::Enabled),
         }
     }
 }
@@ -2245,7 +2247,7 @@ impl Agent {
         args: Invocation,
         session: AgentSession<'_>,
         commands: Option<&crate::validation::WorkerCommands>,
-        subagents: Subagents,
+        purpose: impl Into<SessionPurpose>,
         cancel: &Cancellation,
         event: impl FnMut(Value) + Send,
     ) -> Result<String> {
@@ -2254,7 +2256,7 @@ impl Agent {
             args,
             session,
             commands,
-            CodexPolicy::Worker(subagents),
+            purpose,
             None,
             None,
             cancel,
@@ -2353,7 +2355,7 @@ impl Agent {
                 }
                 let server = codex::Config::from_command(&self.server_dir, cmd);
                 self.servers
-                    .execute(server, policy, request, control, cancel, event)
+                    .execute(server, purpose, request, control, cancel, event)
                     .await
             }
             Cli::Antigravity => {
@@ -2489,6 +2491,31 @@ mod watchdog_tests {
             _ => None,
         });
         assert_eq!(fallback, ExecutionTimeouts::verification_defaults());
+    }
+
+    #[test]
+    fn session_purpose_maps_to_expected_codex_policy() {
+        assert_eq!(
+            SessionPurpose::Simplify.codex_policy(),
+            CodexPolicy::Worker(Subagents::Enabled)
+        );
+        assert_eq!(
+            SessionPurpose::CandidateReview.codex_policy(),
+            CodexPolicy::ReadOnly
+        );
+        for policy in [
+            CodexPolicy::ReadOnly,
+            CodexPolicy::Coordinator,
+            CodexPolicy::NativeDirect,
+            CodexPolicy::Worker(Subagents::Disabled),
+            CodexPolicy::Worker(Subagents::Enabled),
+            CodexPolicy::SourceQuestion,
+            CodexPolicy::ComposerPredict,
+        ] {
+            let purpose = SessionPurpose::from(policy);
+            assert_eq!(purpose, SessionPurpose::Standard(policy));
+            assert_eq!(purpose.codex_policy(), policy);
+        }
     }
 
     #[tokio::test]
