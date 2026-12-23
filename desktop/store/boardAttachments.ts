@@ -1,11 +1,10 @@
-import {batch,cleanup,computed,effect,signal,untracked,type PasteEvent} from 'nsh';
+import {batch,cleanup,effect,signal,untracked} from 'nsh';
 import {
-  ATTACHMENT_MAX_FILES,base64ToBytes,bytesToBase64,canonicalRepoFilePath,draftAttachmentName,
-  formatMobileUploadPath,isDraftImageAttachment,isImageFilename,isReusableRepoFile,
+  ATTACHMENT_MAX_FILES,base64ToBytes,bytesToBase64,canonicalRepoFilePath,
+  formatMobileUploadPath,isImageFilename,isReusableRepoFile,
   mobileUploadPrefix,releasePreviewUrl,repoFilePrefix,sniffImageFormat
 } from '../../shared/chat';
-import {formatAccessError,type RequestFn} from '../../shared/request';
-import {createAttachmentPaste} from './pasteImage';
+import type {RequestFn} from '../../shared/request';
 import {
   boardAuthorLabel,boardPostKindLabel,extractCandidateVisualEvidence,getBoardPostAttachments,
   getBoardPostImages,isBoardImageAttachment
@@ -86,30 +85,6 @@ export function isReusableSessionFile(path:string):boolean{
   return isReusableRepoFile(path) || isReusableBoardFile(path);
 }
 
-export function normalizeBoardWireAttachment(path:string):string{
-  const trimmed=path.trim();
-  if(!trimmed)return '';
-  if(isReusableBoardFile(trimmed))return canonicalBoardFilePath(trimmed);
-  if(isReusableRepoFile(trimmed))return canonicalRepoFilePath(trimmed);
-  return trimmed;
-}
-
-export function boardDraftAttachmentName(path:string):string{
-  if(path.startsWith(boardFilePrefix)){
-    const parsed=parseBoardFileRef(path);
-    if(parsed)return parsed.name;
-  }
-  return draftAttachmentName(path);
-}
-
-export function isBoardDraftImageAttachment(path:string):boolean{
-  if(path.startsWith(boardFilePrefix)){
-    const parsed=parseBoardFileRef(path);
-    if(parsed)return parsed.isImage;
-  }
-  return isDraftImageAttachment(path);
-}
-
 export function formatAttachmentSize(bytes:number):string{
   if(!Number.isFinite(bytes) || bytes<0)return '';
   if(bytes<1024)return `${Math.round(bytes)} B`;
@@ -183,15 +158,11 @@ export type BoardAttachmentDeps={
   request:RequestFn;
   mobile:boolean;
   isRemotePeer:boolean;
-  activeRepo:()=>string;
-  repos:()=>string[];
   draftKey:()=>string;
   boardPosts:()=>BoardPost[];
   selectedRequirement:()=>Requirement|undefined;
   disconnected:()=>boolean;
   readOnly:()=>boolean;
-  sessionReadOnly:()=>boolean;
-  busy:()=>boolean;
   notify:StoreNotifyFn;
   draftAttachments:()=>string[];
   applyQuotedDraft:(key:string,quoteText:string,stagedPaths:string[],stagedPreviews:Record<string,string>)=>void;
@@ -319,305 +290,7 @@ export function createBoardAttachmentController(deps:BoardAttachmentDeps){
     return ()=>{cancelled=true;};
   });
 
-  // 2) Board composer attachment draft state (pick / paste / drop / mobile chunked upload).
-  const draftFilesMap=signal<Record<string,string[]>>({});
-  const draftErrorsMap=signal<Record<string,string>>({});
-  const pickersMap=signal<Record<string,{controller:AbortController;status:string}>>({});
-  const draftPreviewReads=signal<string[]>([]);
-  const draftPreviewSeq=new Map<string,number>();
-  const pickedOriginals=new Set<string>();
-
-  function releaseDraftPreview(uri:string){
-    pickedOriginals.delete(uri);
-    releasePreviewUrl(uri);
-  }
-
-  const pasteKey=signal('');
-  const pasteBusy=()=>deps.busy() || deps.readOnly() || deps.sessionReadOnly() || deps.disconnected();
-  const paste=createAttachmentPaste(
-    deps.request,
-    pasteBusy,
-    paths=>attachPaths(paths,pasteKey(),false),
-    message=>setDraftError(message,pasteKey())
-  );
-  const draftPreviews=paste.imagePreviews;
-  const pasting=computed(()=>paste.pasting() && pasteKey()===deps.draftKey());
-  const draftFiles=()=>draftFilesMap()[deps.draftKey()]??[];
-  const draftError=()=>draftErrorsMap()[deps.draftKey()]??'';
-  const picking=computed(()=>!!pickersMap()[deps.draftKey()]);
-  const pickStatus=computed(()=>pickersMap()[deps.draftKey()]?.status??'');
-
-  function setDraftError(message:string,key=deps.draftKey()){
-    if((untracked(draftErrorsMap)[key]??'')===message)return;
-    const next={...untracked(draftErrorsMap)};
-    if(message)next[key]=message;
-    else delete next[key];
-    draftErrorsMap.set(next);
-  }
-
-  function referencedDraftPaths():Set<string>{
-    const live=new Set<string>();
-    for(const list of Object.values(untracked(draftFilesMap))){
-      for(const item of list)live.add(item);
-    }
-    return live;
-  }
-
-  function pruneDraftPreviews(){
-    const current=untracked(draftPreviews);
-    const reading=untracked(draftPreviewReads);
-    const keys=Object.keys(current);
-    if(!keys.length && !reading.length)return;
-    const live=referencedDraftPaths();
-    const evicted=new Set<string>();
-    let changed=false;
-    const next:Record<string,string>={};
-    for(const key of keys){
-      if(live.has(key))next[key]=current[key];
-      else{
-        releaseDraftPreview(current[key]);
-        changed=true;
-        evicted.add(key);
-      }
-    }
-    for(const key of reading){
-      if(!live.has(key))evicted.add(key);
-    }
-    if(evicted.size){
-      for(const key of evicted)draftPreviewSeq.set(key,(draftPreviewSeq.get(key)??0)+1);
-      if(reading.some(key=>evicted.has(key))){
-        draftPreviewReads.set(reading.filter(key=>!evicted.has(key)));
-      }
-    }
-    if(changed)draftPreviews.set(next);
-  }
-
-  function loadDraftPreview(filePath:string,force=false){
-    const requestPath=canonicalAttachmentPath(filePath);
-    if(deps.mobile && !filePath.startsWith(mobileUploadPrefix) && !isReusableSessionFile(filePath))return;
-    const reading=untracked(draftPreviewReads);
-    if(!force && (untracked(draftPreviews)[filePath] || reading.includes(filePath)))return;
-    const seq=(draftPreviewSeq.get(filePath)??0)+1;
-    draftPreviewSeq.set(filePath,seq);
-    if(!reading.includes(filePath))draftPreviewReads.set([...reading,filePath]);
-    void deps.request<{mime:string;dataUrl:string}>('/attachments/preview',{
-      path:requestPath,
-      maxDimension:DRAFT_PREVIEW_MAX_DIMENSION
-    }).then(res=>{
-      if(closed || draftPreviewSeq.get(filePath)!==seq || !referencedDraftPaths().has(filePath)){
-        releasePreviewUrl(res.dataUrl);
-        return;
-      }
-      const previous=untracked(draftPreviews)[filePath];
-      if(previous && previous!==res.dataUrl && (res.dataUrl || force))releaseDraftPreview(previous);
-      if(res.dataUrl){
-        draftPreviews.set({...untracked(draftPreviews),[filePath]:res.dataUrl});
-      }else if(force && untracked(draftPreviews)[filePath]){
-        const next={...untracked(draftPreviews)};
-        delete next[filePath];
-        draftPreviews.set(next);
-      }
-    }).catch(()=>{
-      if(closed || draftPreviewSeq.get(filePath)!==seq || !force)return;
-      if(untracked(draftPreviews)[filePath]){
-        const next={...untracked(draftPreviews)};
-        releaseDraftPreview(next[filePath]);
-        delete next[filePath];
-        draftPreviews.set(next);
-      }
-    }).finally(()=>{
-      if(draftPreviewSeq.get(filePath)===seq){
-        draftPreviewReads.update(list=>list.filter(item=>item!==filePath));
-      }
-    });
-  }
-
-  function attachReadyPaths(
-    paths:string[],
-    key:string,
-    refresh:boolean,
-    inlinePreviews?:Record<string,string>
-  ){
-    if(!paths.length)return;
-    const existing=untracked(draftFilesMap)[key]??[];
-    const merged=[...new Set([...existing,...paths])];
-    if(merged.length>ATTACHMENT_MAX_FILES){
-      setDraftError(`最多支持添加 ${ATTACHMENT_MAX_FILES} 个附件，已保留前 ${ATTACHMENT_MAX_FILES} 个`,key);
-    }else{
-      setDraftError('',key);
-    }
-    const next=merged.slice(0,ATTACHMENT_MAX_FILES);
-    batch(()=>{
-      if(inlinePreviews && Object.keys(inlinePreviews).length){
-        draftPreviews.set({...untracked(draftPreviews),...inlinePreviews});
-      }
-      draftFilesMap.set({...untracked(draftFilesMap),[key]:next});
-      if(!deps.mobile){
-        for(const filePath of paths){
-          if(next.includes(filePath) && isBoardDraftImageAttachment(filePath) && !(inlinePreviews && inlinePreviews[filePath])){
-            loadDraftPreview(filePath,refresh);
-          }
-        }
-      }
-    });
-  }
-
-  function attachPaths(paths:string[],key=deps.draftKey(),refresh=true){
-    const cleaned=paths.map(p=>p.trim()).filter(Boolean);
-    if(!cleaned.length)return;
-    if(!deps.isRemotePeer){
-      attachReadyPaths(cleaned,key,refresh);
-      return;
-    }
-    const readyPaths:string[]=[];
-    const rawLocalPaths:string[]=[];
-    for(const item of cleaned){
-      if(item.startsWith(mobileUploadPrefix) || isReusableSessionFile(item))readyPaths.push(item);
-      else rawLocalPaths.push(item);
-    }
-    if(readyPaths.length)attachReadyPaths(readyPaths,key,refresh);
-    if(!rawLocalPaths.length)return;
-    const remaining=Math.max(0,ATTACHMENT_MAX_FILES-(untracked(draftFilesMap)[key]??[]).length);
-    if(remaining<=0){
-      setDraftError(`最多支持添加 ${ATTACHMENT_MAX_FILES} 个附件，请先移除部分附件`,key);
-      return;
-    }
-    setDraftError('',key);
-    void deps.request<{files:Array<{path:string;dataUrl?:string}>}>('/attachments/upload-local-paths',{
-      paths:rawLocalPaths.slice(0,remaining)
-    }).then(res=>{
-      if(closed)return;
-      const uploadedPaths:string[]=[];
-      const inlinePreviews:Record<string,string>={};
-      for(const item of res?.files??[]){
-        if(!item?.path)continue;
-        uploadedPaths.push(item.path);
-        if(item.dataUrl)inlinePreviews[item.path]=item.dataUrl;
-      }
-      if(uploadedPaths.length)attachReadyPaths(uploadedPaths,key,refresh,inlinePreviews);
-    }).catch(e=>{
-      if(!closed)setDraftError(formatAccessError(e),key);
-    });
-  }
-
-  function removeAttachment(filePath:string,key=deps.draftKey()){
-    batch(()=>{
-      const current=untracked(draftFilesMap)[key]??[];
-      const rest=current.filter(item=>item!==filePath);
-      const nextMap={...untracked(draftFilesMap)};
-      if(rest.length)nextMap[key]=rest;
-      else delete nextMap[key];
-      draftFilesMap.set(nextMap);
-      pruneDraftPreviews();
-    });
-    if((deps.mobile || deps.isRemotePeer) && filePath.startsWith(mobileUploadPrefix) && !deps.disconnected()){
-      void deps.request('/attachments/cancel',{path:filePath}).catch(e=>{
-        if(!closed)setDraftError(formatAccessError(e),key);
-      });
-    }
-  }
-
-  function clearDraft(key=deps.draftKey(),cancelRemote=false){
-    const current=untracked(draftFilesMap)[key]??[];
-    batch(()=>{
-      if(key in untracked(draftFilesMap)){
-        const nextMap={...untracked(draftFilesMap)};
-        delete nextMap[key];
-        draftFilesMap.set(nextMap);
-      }
-      setDraftError('',key);
-      pruneDraftPreviews();
-    });
-    if(cancelRemote && (deps.mobile || deps.isRemotePeer) && !deps.disconnected()){
-      for(const filePath of current){
-        if(filePath.startsWith(mobileUploadPrefix)){
-          void deps.request('/attachments/cancel',{path:filePath}).catch(()=>{});
-        }
-      }
-    }
-  }
-
-  function pasteFromEvent(event:PasteEvent){
-    if(paste.pasting() || pasteBusy())return;
-    pasteKey.set(deps.draftKey());
-    return paste.pasteFromEvent(event);
-  }
-
-  function cancelPick(key=deps.draftKey()){
-    untracked(pickersMap)[key]?.controller.abort();
-  }
-
-  async function pickFiles(){
-    if(picking() || pasteBusy())return;
-    const key=deps.draftKey(),root=deps.activeRepo();
-    const picker=new AbortController();
-    const report=(status:string)=>{
-      const current=untracked(pickersMap);
-      if(current[key]?.controller===picker && current[key]?.status===status)return;
-      pickersMap.set({...current,[key]:{controller:picker,status}});
-    };
-    batch(()=>{
-      report('正在选择附件');
-      setDraftError('',key);
-    });
-    let nextPaths:string[]|undefined;
-    let nextPreviews:Record<string,string>|undefined;
-    let nextError='';
-    try{
-      const body=(deps.mobile || deps.isRemotePeer)?{attached:untracked(draftFilesMap)[key]??[]}:{};
-      const res=await deps.request<{paths:string[];previews?:Record<string,string>}>(
-        '/attachments/pick',
-        body,
-        {
-          signal:picker.signal,
-          onUploadProgress:(index,total)=>report(`正在上传附件 ${index}/${total}`)
-        }
-      );
-      if(!closed && !picker.signal.aborted && deps.repos().includes(root)){
-        nextPaths=res.paths;
-        nextPreviews=res.previews;
-      }else if(deps.mobile || deps.isRemotePeer){
-        Object.values(res.previews??{}).forEach(releasePreviewUrl);
-        for(const path of res.paths){
-          if(path.startsWith(mobileUploadPrefix)){
-            void deps.request('/attachments/cancel',{path}).catch(()=>{});
-          }
-        }
-      }
-    }catch(err){
-      if(!closed && !picker.signal.aborted)nextError=formatAccessError(err);
-    }finally{
-      batch(()=>{
-        if(nextPaths?.length){
-          const hasInlinePreviews=!!nextPreviews && Object.keys(nextPreviews).length>0;
-          if(hasInlinePreviews){
-            for(const uri of Object.values(nextPreviews!)){
-              if(uri.startsWith('blob:'))pickedOriginals.add(uri);
-            }
-            draftPreviews.set({...untracked(draftPreviews),...nextPreviews});
-          }
-          attachPaths(nextPaths,key,!hasInlinePreviews);
-          if(deps.mobile && hasInlinePreviews)pruneDraftPreviews();
-          if(hasInlinePreviews && !deps.mobile){
-            for(const filePath of nextPaths){
-              if(!nextPreviews![filePath] && isBoardDraftImageAttachment(filePath)){
-                loadDraftPreview(filePath,true);
-              }
-            }
-          }
-        }
-        if(nextError)setDraftError(nextError,key);
-        const current=untracked(pickersMap);
-        if(current[key]?.controller===picker){
-          const remaining={...current};
-          delete remaining[key];
-          pickersMap.set(remaining);
-        }
-      });
-    }
-  }
-
-  // 3) Quote board post (with visual image materialization) to main conversation composer.
+  // 2) Quote board post (with visual image materialization) to main conversation composer.
   const quotingPostId=signal<number|null>(null);
 
   async function materializeBoardImage(att:BoardPostAttachment):Promise<{path:string;preview?:string}>{
@@ -731,10 +404,7 @@ export function createBoardAttachmentController(deps:BoardAttachmentDeps){
     closed=true;
     preloadQueue.length=0;
     queuedSet.clear();
-    paste.dispose();
-    for(const picker of Object.values(untracked(pickersMap)))picker.controller.abort();
     Object.values(untracked(previews)).forEach(releasePreviewUrl);
-    Object.values(untracked(draftPreviews)).forEach(releaseDraftPreview);
   }
   cleanup(dispose);
 
@@ -743,19 +413,6 @@ export function createBoardAttachmentController(deps:BoardAttachmentDeps){
     previewLoading:(path:string)=>previewReads().includes(canonicalAttachmentPath(path)),
     loadPreview,
     preloadPosts,
-    draftFiles,
-    draftPreviews,
-    draftError,
-    setDraftError,
-    picking,
-    pickStatus,
-    pasting,
-    pickFiles,
-    cancelPick,
-    attachPaths,
-    removeAttachment,
-    clearDraft,
-    pasteFromEvent,
     quotePost,
     quotingPostId,
     dispose

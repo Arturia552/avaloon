@@ -580,48 +580,6 @@ export function filterBoardPosts(posts:readonly BoardPost[],filter:BoardFilterKi
   return posts.filter(post=>matchesBoardFilter(post,filter));
 }
 
-function normalizeClientMentionKey(raw:string):string{
-  const key=raw.trim().replace(/^@+/,'');
-  if(!key || /[\s@]/.test(key))return '';
-  const lower=key.toLowerCase();
-  if(lower==='user')return '';
-  if(lower==='coordinator' || lower==='lead')return 'lead';
-  if(lower==='all')return 'all';
-  return key;
-}
-
-export function extractBoardMentions(
-  body:string,
-  allowedKeys:readonly string[],
-  explicit:readonly string[]=[]
-):string[]{
-  const canonicalAllowed=new Map<string,string>();
-  canonicalAllowed.set('lead','lead');
-  canonicalAllowed.set('coordinator','lead');
-  canonicalAllowed.set('all','all');
-  for(const raw of allowedKeys){
-    const key=normalizeClientMentionKey(raw);
-    if(key)canonicalAllowed.set(key.toLowerCase(),key);
-  }
-  const out:string[]=[];
-  const seen=new Set<string>();
-  const add=(raw:string)=>{
-    const key=normalizeClientMentionKey(raw);
-    if(!key)return;
-    const dedupe=key.toLowerCase();
-    if(seen.has(dedupe))return;
-    seen.add(dedupe);
-    out.push(key);
-  };
-  for(const item of explicit)add(item);
-  const pattern=/(?:^|[\s([{\u3000-\u303F\uFF00-\uFFEF,;:!?])@([A-Za-z0-9._-]+)/g;
-  for(const match of body.matchAll(pattern)){
-    const matched=canonicalAllowed.get(match[1].toLowerCase());
-    if(matched)add(matched);
-  }
-  return out;
-}
-
 const WATCHDOG_PAUSE_PATTERN=/Watchdog(?:\s+L3)?\s*(?:已暂停|暂停通知)/i;
 const TERMINAL_ATTENTION_STATES=new Set(['merged','applied','completed','stopped','deleting']);
 
@@ -733,7 +691,7 @@ export function getSessionBoardAttention(
 
 export const CONTROL_ACTIONS=[
   'stop','pause','stop-task','stop-analysis','stop-review','set-skip-verification','set-reviewer-enabled','set-reviewer-config',
-  'board-post','wake-task','board-pin'
+  'wake-task'
 ] as const;
 
 export const isControlAction=(action:string)=>(CONTROL_ACTIONS as readonly string[]).includes(action);

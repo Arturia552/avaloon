@@ -1,26 +1,24 @@
 import {
-  batch,computed,effect,Image,keyboardFrame,linkedSignal,localeSettings,platform,safeArea,
-  signal,Text,untracked,View,type InputRef
+  computed,effect,Image,linkedSignal,localeSettings,platform,
+  signal,Text,untracked,View
 } from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  Action,AppInput,AppScroll,AppSelect,Glyph,IconButton,Spinner,StatusDot,
-  captionClass,chatType,codeFont,color,focusRingClass,formatMessageTime,hapticImpact,hapticSelection,
+  Action,AppScroll,Glyph,Spinner,StatusDot,
+  captionClass,chatType,codeFont,color,focusRingClass,formatMessageTime,hapticSelection,
   layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
-  radius,softShadow,space,tabular,tooltip,typeClass,typeScale
+  softShadow,space,tabular,tooltip,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
-import {ComposerAttachments,ComposerUploadStatus} from './ComposerAttachments';
 import {
   MEDIA_GRID_GAP,MEDIA_GRID_OUTER_RADIUS,computeMediaGridLayout,mediaTileBorderColor,
   type MediaTileLayout
 } from './MessageAttachments';
-import {fileUriToPath} from '../store/pasteImage';
 import {
   boardAuthorLabel,boardPostKindLabel,boardPostKindTone,canWakeSleepingTask,canonicalAttachmentPath,
-  extractBoardMentions,filterBoardPosts,formatAttachmentSize,formatBoardMentionKey,
-  getBoardPostAttachments,getTaskSpec,isBoardImageAttachment,isTaskSleeping,isWatchdogPausePost,
+  filterBoardPosts,formatAttachmentSize,formatBoardMentionKey,
+  getBoardPostAttachments,isBoardImageAttachment,isWatchdogPausePost,
   matchesBoardFilter,pinnedActiveBoardPosts,supersededBoardPostMap,
   type BoardAuthorKind,type BoardFilterKind,type BoardPost,type BoardPostAttachment,
   type BoardPostKind,type RepoStore,type TaskRow
@@ -34,12 +32,6 @@ const FILTER_OPTIONS:readonly {value:BoardFilterKind;label:string}[]=[
   {value:'alert',label:'阻塞与告警'},
   {value:'handoff',label:'交接'}
 ];
-
-const COMPOSER_KIND_ORDER:readonly BoardPostKind[]=[
-  'notice','contract','decision','request','answer','question','blocker','handoff','status'
-];
-const COMPOSER_KIND_ITEMS:readonly {value:BoardPostKind;title:string}[]=
-  COMPOSER_KIND_ORDER.map(value=>({value,title:boardPostKindLabel(value)}));
 
 function authorPillClass(kind:BoardAuthorKind):{bg:string;text:string}{
   switch(kind){
@@ -69,13 +61,6 @@ function mentionChipClass(key:string):{bg:string;text:string}{
   if(lower==='all')return {bg:'bg-action-soft',text:'text-action-soft-foreground'};
   return {bg:'bg-muted/80',text:'text-foreground'};
 }
-
-type MentionOption={
-  key:string;
-  label:string;
-  hint:string;
-  sleeping:boolean;
-};
 
 function BoardMediaTile(p:{
   tile:()=>MediaTileLayout;
@@ -309,22 +294,12 @@ export function RepoInspectorBoard(p:{
   const compact=()=>!p.docked;
   const req=r.selectedRequirement;
   const timeZone=computed(()=>localeSettings().timeZone);
-  const keyboardOpen=computed(()=>keyboardFrame().height>0);
 
   const filter=linkedSignal<BoardFilterKind>(()=>{void r.draftKey();return 'all';});
-  const draftBody=linkedSignal(()=>{void r.draftKey();return '';});
-  const postKind=linkedSignal<BoardPostKind>(()=>{void r.draftKey();return 'notice';});
-  const pinOnSend=linkedSignal(()=>{void r.draftKey();return false;});
-  const selectedMentions=linkedSignal<string[]>(()=>{void r.draftKey();return [];});
-  const replyTarget=linkedSignal<BoardPost|null>(()=>{void r.draftKey();return null;});
-  const composing=signal(false);
-  const dragOver=signal(false);
   const boardWidth=signal(0);
-  let inputRef:InputRef|undefined;
 
   const snapshotTasks=computed(()=>r.snapshot()?.tasks);
   const tasks=computed(()=>(snapshotTasks()??[]).filter(t=>t.requirement===r.requirement()));
-  const enabledTasks=computed(()=>tasks().filter(t=>!!t.enabled).sort((a,b)=>a.ordinal-b.ordinal));
   const posts=r.boardPosts;
   const postById=computed(()=>{
     const map=new Map<number,BoardPost>();
@@ -347,12 +322,7 @@ export function RepoInspectorBoard(p:{
   });
   const highlightedPostId=computed(()=>r.activeInspector()?.kind==='board'?r.activeInspector()?.postId:undefined);
 
-  const isDelivered=computed(()=>{
-    const current=req();
-    const exec=current?.executionState??current?.state;
-    return exec==='merged' || exec==='applied';
-  });
-  const canMutate=computed(()=>!r.readOnly() && !r.sessionReadOnly() && !r.disconnected() && !isDelivered() && !!r.requirement());
+  const canWake=computed(()=>!r.readOnly() && !r.sessionReadOnly() && !r.disconnected() && !!r.requirement());
   const canQuote=computed(()=>!r.readOnly() && !r.disconnected() && !!r.requirement());
   const canPromote=computed(()=>!!p.onPromoteToMemory && !r.readOnly() && !r.disconnected());
   const mediaAvailableWidth=computed(()=>{
@@ -361,99 +331,14 @@ export function RepoInspectorBoard(p:{
     return Math.max(168,Math.min(340,base-56));
   });
 
-  const mentionOptions=computed<MentionOption[]>(()=>{
-    const opts:MentionOption[]=[];
-    const seen=new Set<string>();
-    for(const task of enabledTasks()){
-      const key=task.plan_key.trim();
-      if(!key || seen.has(key.toLowerCase()))continue;
-      seen.add(key.toLowerCase());
-      const title=getTaskSpec(task).title;
-      const sleeping=isTaskSleeping(task.state);
-      opts.push({
-        key,
-        label:'@'+key,
-        hint:sleeping?`${title}（休眠中，@提及将唤醒）`:title,
-        sleeping
-      });
-    }
-    opts.push({key:'lead',label:'@lead',hint:'通知或升级给协调员',sleeping:false});
-    opts.push({key:'all',label:'@all',hint:'通知全部运行中任务（不唤醒休眠任务）',sleeping:false});
-    return opts;
-  });
-
-  const allowedMentionKeys=computed(()=>mentionOptions().map(item=>item.key));
-
-  function toggleMention(key:string){
+  function quotePost(post:BoardPost,authorName=boardAuthorLabel(post,tasks())){
+    if(!canQuote())return;
     hapticSelection();
-    const lower=key.toLowerCase();
-    const current=selectedMentions();
-    if(current.some(item=>item.toLowerCase()===lower)){
-      selectedMentions.set(current.filter(item=>item.toLowerCase()!==lower));
-    }else{
-      selectedMentions.set([...current,key]);
-    }
-  }
-
-  function startReply(post:BoardPost){
-    if(!canMutate())return;
-    hapticSelection();
-    const nextMentions=[...untracked(selectedMentions)];
-    const addIfAbsent=(key:string)=>{
-      if(!key || nextMentions.some(item=>item.toLowerCase()===key.toLowerCase()))return;
-      nextMentions.push(key);
-    };
-    if(post.authorKind==='worker' && post.authorKey){
-      addIfAbsent(post.authorKey);
-    }else if(post.authorKind==='coordinator'){
-      addIfAbsent('lead');
-    }
-    batch(()=>{
-      replyTarget.set(post);
-      selectedMentions.set(nextMentions);
-      if(post.kind==='question')postKind.set('answer');
+    void boardAtt.quotePost(post,{
+      authorName,
+      mode:'reference',
+      onDone:()=>{if(!p.docked)r.closeInspector();}
     });
-    inputRef?.focus();
-  }
-
-  function clearReply(){
-    replyTarget.set(null);
-  }
-
-  function onKindChange(nextKind:BoardPostKind){
-    batch(()=>{
-      postKind.set(nextKind);
-      if(nextKind==='contract')pinOnSend.set(true);
-    });
-  }
-
-  async function submitPost(){
-    if(!canMutate() || r.actionBusy('board-post') || boardAtt.picking() || boardAtt.pasting())return;
-    const body=draftBody().trim();
-    if(!body)return;
-    const key=r.draftKey();
-    const mentions=extractBoardMentions(body,allowedMentionKeys(),selectedMentions());
-    const reply=replyTarget();
-    const attachments=boardAtt.draftFiles().slice();
-    const ok=await r.postToBoard({
-      kind:postKind(),
-      body,
-      mentions,
-      replyTo:reply?.id??null,
-      pinned:pinOnSend(),
-      ...(attachments.length?{attachments}:{})
-    });
-    if(ok){
-      hapticImpact('light');
-      batch(()=>{
-        draftBody.set('');
-        selectedMentions.set([]);
-        replyTarget.set(null);
-        pinOnSend.set(false);
-        if(postKind()==='answer')postKind.set('notice');
-      });
-      boardAtt.clearDraft(key,false);
-    }
   }
 
   function findAuthorTask(post:BoardPost):TaskRow|undefined{
@@ -466,19 +351,8 @@ export function RepoInspectorBoard(p:{
 
   const scrollContentStyle=()=>({
     ...(p.mobileGlass?{paddingTop:(p.topInset?.()??0)+space.sm}:{}),
-    paddingBottom:canMutate()?space.md:(p.mobileGlass?(p.bottomInset?.()??0)+space.lg:space.lg)
+    paddingBottom:p.mobileGlass?(p.bottomInset?.()??0)+space.lg:space.lg
   });
-
-  const composerBottomPad=()=>p.mobileGlass && !keyboardOpen()?safeArea().bottom:0;
-  const composerSendDisabled=()=>
-    !draftBody().trim() || r.actionBusy('board-post') || boardAtt.picking() || boardAtt.pasting() || composing();
-  const composerPlaceholder=()=>{
-    const count=boardAtt.draftFiles().length;
-    if(count>0)return `输入说明文字后发送（已附带 ${count} 个附件）…`;
-    return r.mobile
-      ? '发帖同步进展、契约，或 @任务 唤醒休眠任务…'
-      : '发帖同步进展、契约，可粘贴/拖拽截图或 @任务 唤醒…';
-  };
   const pendingMem=()=>Math.max(0,Math.trunc(p.pendingMemoryCount?.()??0));
 
   function renderPostCard(postAcc:()=>BoardPost,pinnedBanner=false){
@@ -492,7 +366,7 @@ export function RepoInspectorBoard(p:{
     const kindPill=computed(()=>kindBadgeClass(post().kind,post().authorKind));
     const authorName=computed(()=>boardAuthorLabel(post(),tasks()));
     const authorTask=computed(()=>findAuthorTask(post()));
-    const canWakeAuthor=computed(()=>canMutate() && canWakeSleepingTask(authorTask(),req()));
+    const canWakeAuthor=computed(()=>canWake() && canWakeSleepingTask(authorTask(),req()));
     const postImages=computed(()=>getBoardPostAttachments(post()).filter(isBoardImageAttachment));
     const timeText=computed(()=>{
       const ts=post().createdAt;
@@ -504,14 +378,13 @@ export function RepoInspectorBoard(p:{
       const rid=post().replyTo;
       return rid!=null?postById().get(rid):undefined;
     });
-    const pinBusy=computed(()=>r.actionBusy('board-pin',r.activeRepo(),r.requirement(),String(post().id)));
     const wakeBusy=computed(()=>{
       const task=authorTask();
       return task?r.actionBusy('wake-task',r.activeRepo(),r.requirement(),task.id):false;
     });
     const quoteBusy=computed(()=>boardAtt.quotingPostId()===post().id);
     const quoteDisabled=computed(()=>boardAtt.quotingPostId()!==null && !quoteBusy());
-    const showActionRow=computed(()=>canMutate() || canQuote() || canPromote());
+    const showActionRow=computed(()=>canQuote() || canPromote() || canWakeAuthor());
 
     const cardSurface=()=>{
       if(pinnedBanner){
@@ -636,15 +509,6 @@ export function RepoInspectorBoard(p:{
       <If when={showActionRow()}>
         <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/50">
           <View class="flex-row flex-wrap items-center gap-1">
-            <If when={canMutate()}>
-              <Action variant="ghost" size="sm" compact touch={compact()}
-                label={post().pinned?'取消置顶':'置顶'}
-                busy={pinBusy()} busyLabel={post().pinned?'取消中':'置顶中'}
-                onPress={()=>void r.pinBoardPost(post().id,!post().pinned)}/>
-              <Action variant="ghost" size="sm" compact touch={compact()}
-                leadingIcon="chat" label="回复"
-                onPress={()=>startReply(post())}/>
-            </If>
             <If when={canQuote()}>
               <View testID={'board-quote-post-'+post().id}>
                 <Action variant="ghost" size="sm" compact touch={compact()}
@@ -652,14 +516,7 @@ export function RepoInspectorBoard(p:{
                   hint={postImages().length>0?'将帖子内容与截图附带到对话输入栏以便返修':'将帖子内容引用到对话输入栏'}
                   busy={quoteBusy()} busyLabel="准备中"
                   disabled={quoteDisabled()}
-                  onPress={()=>{
-                    hapticSelection();
-                    void boardAtt.quotePost(post(),{
-                      authorName:authorName(),
-                      mode:'reference',
-                      onDone:()=>{if(!p.docked)r.closeInspector();}
-                    });
-                  }}/>
+                  onPress={()=>quotePost(post(),authorName())}/>
               </View>
             </If>
             <If when={canPromote()}>
@@ -690,17 +547,10 @@ export function RepoInspectorBoard(p:{
     onLayout={e=>{
       const w=e.bounds.size.width;
       if(w>0 && Math.abs(w-boardWidth())>0.5)boardWidth.set(w);
-    }}
-    onFileDragEnter={()=>{if(canMutate())dragOver.set(true);}}
-    onFileDragLeave={()=>dragOver.set(false)}
-    onFileDrop={e=>{
-      dragOver.set(false);
-      if(!canMutate())return;
-      boardAtt.attachPaths(e.uris.map(fileUriToPath).filter(Boolean));
     }}>
-    <AppScroll class="flex-1" keyboardShouldPersistTaps={r.mobile?'handled':undefined} style={{minHeight:0}}>
+    <AppScroll class="flex-1" style={{minHeight:0}}>
       <View class={`${layoutSpace.cardPad} ${layoutSpace.cardGap}`} style={scrollContentStyle()}>
-        <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass} inBoard onReplyToPost={startReply}/>
+        <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass} inBoard onQuotePost={quotePost}/>
 
         <If when={r.sessionReadOnly() && posts().length>0}>
           <View testID="inspector-board-readonly-hint"
@@ -811,7 +661,7 @@ export function RepoInspectorBoard(p:{
             </Text>
             <Text class={captionClass}>
               {posts().length===0
-                ? '协作期间，协调员与子任务会在此发布契约、视觉截图、阻塞告警与交接帖。你也可以在下方发帖附图并 @任务 唤醒协助。'
+                ? '协作期间，协调员与子任务会在此发布契约、视觉截图、阻塞告警与交接帖。你可以浏览进展、引用到对话或沉淀为仓库记忆。'
                 : '可切换筛选条件查看其他类型的协作记录。'}
             </Text>
             <If when={posts().length>0 && filter()!=='all'}>
@@ -830,168 +680,5 @@ export function RepoInspectorBoard(p:{
         </If>
       </View>
     </AppScroll>
-
-    <If when={canMutate()}>
-      <View testID="board-composer"
-        class={p.mobileGlass
-          ? 'border-t border-border/60 bg-card/95 px-3 pt-2 gap-2'
-          : 'border-t border-border/70 bg-card px-3 pt-2 pb-3 gap-2'}
-        classList={{'bg-secondary/50 border-ring':dragOver()}}
-        style={{
-          flexShrink:0,
-          ...(p.mobileGlass?{paddingBottom:space.md+composerBottomPad()}:{})
-        }}>
-        <If when={dragOver()}>
-          <Text testID="board-drop-hint" class={`${typeClass.caption} font-medium text-ring px-1`}>
-            松开添加公告板附件
-          </Text>
-        </If>
-
-        <If when={boardAtt.draftError()}>
-          {err=><Text testID="board-attachment-error" accessibilityLiveRegion="polite"
-            class={`${typeClass.caption} text-destructive px-1`}>
-            {err()}
-          </Text>}
-        </If>
-
-        <If when={replyTarget()}>
-          {target=><View testID="board-reply-context"
-            class="flex-row items-center justify-between gap-2 px-2 py-1 rounded-lg bg-sidebar/70 border border-border/60"
-            style={{minWidth:0}}>
-            <Text class={`flex-1 ${typeClass.micro} text-muted-foreground`}
-              style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-              {`回复 #${target().id} · ${boardAuthorLabel(target(),tasks())}：${target().body.replace(/\s+/g,' ').trim()}`}
-            </Text>
-            <IconButton size="sm" compact icon="close" label="取消回复" onPress={clearReply}/>
-          </View>}
-        </If>
-
-        <ComposerUploadStatus
-          active={boardAtt.picking}
-          status={boardAtt.pickStatus}
-          touch={()=>r.mobile || compact()}
-          onCancel={()=>boardAtt.cancelPick()}/>
-
-        <ComposerAttachments
-          files={boardAtt.draftFiles}
-          previews={boardAtt.draftPreviews}
-          compact={compact}
-          disabled={()=>r.actionBusy('board-post') || boardAtt.picking()}
-          onPreview={(imgs,idx)=>p.onOpenPreview?.(imgs,idx)}
-          onRemove={file=>boardAtt.removeAttachment(file)}/>
-
-        <View testID="board-mention-picker" class="flex-row flex-wrap items-center gap-1" style={{minWidth:0}}>
-          <Each of={mentionOptions()} key={opt=>opt.key}>{opt=>{
-            const picked=()=>selectedMentions().some(m=>m.toLowerCase()===opt().key.toLowerCase());
-            const touch=mobileTouchSize();
-            const chipMinH=touch?28:24;
-            const hitSlop=touch?{top:Math.ceil((touch-chipMinH)/2),bottom:Math.ceil((touch-chipMinH)/2),left:2,right:2}:undefined;
-            return <Button testID={'board-mention-chip-'+opt().key}
-              accessibilityLabel={(picked()?'取消提及 ':'提及 ')+opt().label}
-              accessibilityHint={opt().hint}
-              tooltip={tooltip(opt().hint)}
-              selected={picked()}
-              hitSlop={hitSlop}
-              onPress={()=>toggleMention(opt().key)}
-              class={'flex-row items-center gap-1 px-2 rounded-full border '+focusRingClass}
-              classList={{
-                'bg-action-soft border-primary/35':picked(),
-                'bg-muted/70 border-transparent hover:bg-muted':!picked()
-              }}
-              activeStyle={pressScale()}
-              style={{minHeight:chipMinH,...pressTransition()}}>
-              <If when={opt().sleeping}>
-                <StatusDot tone="lead" activity="waiting"/>
-              </If>
-              <Text class={picked()?'text-action-soft-foreground':'text-muted-foreground'}
-                style={{...codeFont,...typeScale.micro,fontWeight:picked()?600:500}}>
-                {opt().label}
-              </Text>
-            </Button>;
-          }}</Each>
-        </View>
-
-        <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
-          <View class="flex-row items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-            <AppSelect compact accessibilityLabel="帖子类型"
-              items={[...COMPOSER_KIND_ITEMS]}
-              value={postKind()}
-              minWidth={128}
-              onChange={e=>{
-                const val=String(e.value??'notice') as BoardPostKind;
-                onKindChange(val);
-              }}/>
-            <Button testID="board-pin-toggle"
-              accessibilityLabel={pinOnSend()?'取消发帖时置顶':'发帖时置顶'}
-              selected={pinOnSend()}
-              hitSlop={mobileTouchSize()?{top:8,bottom:8,left:4,right:4}:undefined}
-              onPress={()=>{hapticSelection();pinOnSend.set(!pinOnSend());}}
-              class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
-              classList={{
-                'bg-action-soft border-primary/35':pinOnSend(),
-                'bg-muted/60 border-transparent hover:bg-muted':!pinOnSend()
-              }}
-              activeStyle={pressScale()}
-              style={{minHeight:mobileTouchSize()?30:26,...pressTransition()}}>
-              <If when={pinOnSend()}>
-                <Glyph name="check" size={12} tone="action-soft"/>
-              </If>
-              <Text class={pinOnSend()?'text-action-soft-foreground':'text-muted-foreground'}
-                style={{...typeScale.caption,fontWeight:pinOnSend()?600:500}}>
-                置顶
-              </Text>
-            </Button>
-          </View>
-          <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
-            <If when={boardAtt.pasting()}>
-              <View accessibilityLiveRegion="polite" class="flex-row items-center gap-1">
-                <Spinner size={12}/>
-                <Text class={`${typeClass.micro} text-muted-foreground`}>粘贴中</Text>
-              </View>
-            </If>
-            <If when={selectedMentions().length>0}>
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0}}>
-                {'已选 '+selectedMentions().length+' 个提及'}
-              </Text>
-            </If>
-          </View>
-        </View>
-
-        <View class="flex-row items-end gap-2" style={{minWidth:0}}>
-          <View testID="board-attach-button" style={{flexShrink:0}}>
-            <Action variant="ghost" shape="composer" centered touch={r.mobile || compact()}
-              icon="attach"
-              label="添加附件"
-              hint={r.mobile?'选择相册图片或文件上传':'添加图片或文件（支持粘贴或拖拽）'}
-              busy={boardAtt.picking()}
-              busyLabel={boardAtt.pickStatus()}
-              disabled={boardAtt.picking() || r.actionBusy('board-post') || r.disconnected()}
-              onPress={()=>void boardAtt.pickFiles()}/>
-          </View>
-          <View class="flex-1 bg-background border border-input focus-within:border-ring px-3 py-2"
-            style={{minWidth:0,borderRadius:radius.composerInner}}>
-            <AppInput variant="plain" multiline
-              ref={el=>{inputRef=el;}}
-              accessibilityLabel="公告板消息内容"
-              placeholder={composerPlaceholder()}
-              submitBehavior={r.mobile?'newline':'submit'}
-              value={draftBody()}
-              onCompositionChange={e=>composing.set(e.composing)}
-              onPaste={e=>void boardAtt.pasteFromEvent(e)}
-              onChange={e=>draftBody.set(e.value)}
-              onSubmit={()=>{if(!composing())void submitPost();}}
-              class={`bg-transparent text-foreground ${typeClass.label}`}
-              style={{minHeight:r.mobile?40:36,maxHeight:120}}/>
-          </View>
-          <Action variant="primary" shape="composer" centered touch={r.mobile || compact()}
-            icon="send"
-            label="发送公告"
-            hint={r.mobile?undefined:'发送公告 (Enter)'}
-            busy={r.actionBusy('board-post')}
-            disabled={composerSendDisabled()}
-            onPress={()=>void submitPost()}/>
-        </View>
-      </View>
-    </If>
   </View>;
 }

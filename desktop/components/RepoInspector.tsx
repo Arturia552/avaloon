@@ -319,7 +319,7 @@ export function RepoInspector(p:{
         <SourceReader repo={r} root={r.activeRepo()} compact={!p.docked}/>
       </If>
     </View>
-    <If when={mobileGlass() && !keyboardOpen() && tab()!=='board'}>
+    <If when={mobileGlass() && !keyboardOpen()}>
       <View testID="mobile-inspector-bottom-mask" accessible={false}
         style={{
           position:'absolute',

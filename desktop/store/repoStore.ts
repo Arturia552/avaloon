@@ -6,7 +6,7 @@ import type {ChatSkill} from '../../shared/skills';
 import {errorCode,formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../shared/request';
 
 import type {
-  BoardPost,BoardPostDraftInput,DeliveryError,DiffOptions,DiffResponse,FederationBindings,
+  BoardPost,DeliveryError,DiffOptions,DiffResponse,FederationBindings,
   PeerRole,RepoInspectorItem,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,Requirement,
   SessionSearchHit,SessionSearchQuery,StoreConfirmFn,StoreNotifyFn,TaskRow
 } from './repoTypes';
@@ -28,8 +28,7 @@ import {
 } from '../../shared/chat';
 import {createAttachmentPaste} from './pasteImage';
 import {
-  canonicalAttachmentPath,createBoardAttachmentController,isBoardFilePath,
-  normalizeBoardWireAttachment
+  canonicalAttachmentPath,createBoardAttachmentController,isBoardFilePath
 } from './boardAttachments';
 import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
 
@@ -1783,11 +1782,10 @@ export function createRepoStore(options:{
   }
 
   function runBoardAction(
-    action:'board-post'|'wake-task'|'board-pin',
+    action:'wake-task',
     payload:Record<string,unknown>,
     opts?:{
       task?:string;
-      overrideCursor?:(cursor:ReturnType<typeof snapshotCursor>)=>Record<string,unknown>;
       onSuccess?:()=>void;
     }
   ):Promise<boolean>{
@@ -1807,8 +1805,7 @@ export function createRepoStore(options:{
           action,
           ...payload,
           id:newId(),
-          ...cursor,
-          ...(opts?.overrideCursor?opts.overrideCursor(cursor):{})
+          ...cursor
         },
         prev
       );
@@ -1824,22 +1821,6 @@ export function createRepoStore(options:{
     });
   }
 
-  function postToBoard(input:BoardPostDraftInput):Promise<boolean>{
-    const body=input.body.trim();
-    if(!body)return Promise.resolve(false);
-    const mentions=input.mentions?.map(m=>m.trim()).filter(Boolean)??[];
-    const attachments=input.attachments?.map(normalizeBoardWireAttachment).filter(Boolean)??[];
-    return runBoardAction('board-post',{
-      kind:input.kind,
-      body,
-      ...(mentions.length?{mentions}:{}),
-      ...(input.replyTo!=null?{replyTo:input.replyTo}:{}),
-      ...(input.supersedes!=null?{supersedes:input.supersedes}:{}),
-      ...(input.pinned?{pinned:true}:{}),
-      ...(attachments.length?{attachments}:{})
-    });
-  }
-
   function wakeTask(task:string,note?:string):Promise<boolean>{
     const taskRef=task.trim();
     if(!taskRef)return Promise.resolve(false);
@@ -1848,18 +1829,6 @@ export function createRepoStore(options:{
       'wake-task',
       {task:taskRef,...(trimmedNote?{note:trimmedNote}:{})},
       {task:taskRef,onSuccess:()=>notify('已唤醒任务','success')}
-    );
-  }
-
-  function pinBoardPost(postId:number,pinned:boolean):Promise<boolean>{
-    if(!Number.isFinite(postId) || postId<=0)return Promise.resolve(false);
-    return runBoardAction(
-      'board-pin',
-      {postId,pinned},
-      {
-        task:String(postId),
-        overrideCursor:cursor=>'afterBoardPost' in cursor?{afterBoardPost:Math.max(0,postId-1)}:{}
-      }
     );
   }
 
@@ -2691,15 +2660,11 @@ export function createRepoStore(options:{
     request,
     mobile,
     isRemotePeer,
-    activeRepo,
-    repos,
     draftKey,
     boardPosts:sessionBoardPosts,
     selectedRequirement,
     disconnected:isDisconnected,
     readOnly,
-    sessionReadOnly,
-    busy:()=>currentBusy(),
     notify,
     draftAttachments,
     applyQuotedDraft
@@ -2792,7 +2757,7 @@ export function createRepoStore(options:{
     setCanDock:(fn:()=>boolean)=>{canDockInspector=fn;},
     openInspector,closeInspector,stepBackInspector,toggleTasksInspector,openBoardInspector,toggleSourceInspector,
     removeRepo,toggleRepoExpanded,selectRequirement,startNewRequirement,refresh,refreshWorkspace,
-    sendCoordinator,sendDiscussion,confirmDiscussion,planDiscussion,submitFindings,postToBoard,wakeTask,pinBoardPost,
+    sendCoordinator,sendDiscussion,confirmDiscussion,planDiscussion,submitFindings,wakeTask,
     setSkipVerification,reviewerEnabled,setReviewerEnabled,reviewerConfig,setReviewerConfig,manage,diff,reveal,removeWorktree,pruneWorktrees,
     canAppendDraftText,appendDraftText,
     draftKey,draftValue,setDraftValue,fillDraft,focusComposer,blurComposer,insertComposerNewline,bindComposer,unbindComposer,

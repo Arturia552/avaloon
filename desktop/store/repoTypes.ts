@@ -66,15 +66,6 @@ export type BoardPost={
   createdAt:number;
   attachments?:BoardPostAttachment[];
 };
-export type BoardPostDraftInput={
-  kind:BoardPostKind;
-  body:string;
-  mentions?:string[];
-  replyTo?:number|null;
-  supersedes?:number|null;
-  pinned?:boolean;
-  attachments?:string[];
-};
 export type AnalysisStep={kind:string;label:string;command?:string;running:boolean;error?:string};
 export type AnalysisDetail=AnalysisStep & {key:string;index:number;summary:string};
 export type AnalysisGroup={

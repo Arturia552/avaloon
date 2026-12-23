@@ -1,13 +1,13 @@
-import {effect,signal,type PasteEvent} from 'nsh';
+import {effect,signal} from 'nsh';
 import {expect,test} from 'nsh/test';
 import {FederationSnapshotStore,SnapshotEngine} from 'workbench-native';
 import {registerNativeEngines} from '../../shared/nativeEngines';
-import type {RequestFn,RequestOptions} from '../../shared/request';
+import type {RequestFn} from '../../shared/request';
 import {
-  boardDraftAttachmentName,canonicalAttachmentPath,canonicalBoardFilePath,
+  canonicalAttachmentPath,canonicalBoardFilePath,
   createBoardAttachmentController,formatAttachmentSize,formatBoardPostQuote,
-  isBoardDraftImageAttachment,isBoardFilePath,isReusableBoardFile,isReusableSessionFile,
-  normalizeBoardWireAttachment,parseBoardFileRef
+  isBoardFilePath,isReusableBoardFile,isReusableSessionFile,
+  parseBoardFileRef
 } from './boardAttachments';
 import {
   applyRepoSnapshotResponse,createRepoStore,extractCandidateVisualEvidence,filterBoardPosts,
@@ -96,13 +96,6 @@ test('board-file path helpers, size formatting, and quote formatting handle all 
   expect(canonicalBoardFilePath('board-file:bf2/4096/ui.png')).toBe('board-file:bf2');
   expect(canonicalAttachmentPath('board-file:bf2/4096/ui.png')).toBe('board-file:bf2');
   expect(canonicalAttachmentPath('repo-file:rf9/100/a.png')).toBe('repo-file:rf9');
-  expect(normalizeBoardWireAttachment('  board-file:bf2/4096/ui.png  ')).toBe('board-file:bf2');
-  expect(normalizeBoardWireAttachment('repo-file:rf9/100/a.png')).toBe('repo-file:rf9');
-  expect(normalizeBoardWireAttachment('C:\\tmp\\a.png')).toBe('C:\\tmp\\a.png');
-  expect(boardDraftAttachmentName('board-file:bf2/4096/ui.png')).toBe('ui.png');
-  expect(isBoardDraftImageAttachment('board-file:bf2/4096/ui.png')).toBe(true);
-  expect(isBoardDraftImageAttachment('board-file:bf3/1024:img/capture')).toBe(true);
-  expect(isBoardDraftImageAttachment('board-file:bf4/100/notes.txt')).toBe(false);
 
   expect(formatAttachmentSize(512)).toBe('512 B');
   expect(formatAttachmentSize(2048)).toBe('2.0 KB');
@@ -207,15 +200,11 @@ test('createBoardAttachmentController preloads board-file thumbnails with priori
       request,
       mobile:false,
       isRemotePeer:false,
-      activeRepo:()=>'/repo/a',
-      repos:()=>['/repo/a'],
       draftKey:()=>JSON.stringify(['/repo/a','r1']),
       boardPosts:()=>postsSig(),
       selectedRequirement:()=>reqSig(),
       disconnected:()=>disconnectedSig(),
       readOnly:()=>false,
-      sessionReadOnly:()=>false,
-      busy:()=>false,
       notify:()=>{},
       draftAttachments:()=>[],
       applyQuotedDraft:()=>{}
@@ -258,32 +247,17 @@ test('createBoardAttachmentController preloads board-file thumbnails with priori
   }
 });
 
-test('board draft controller supports pick/paste/drop, remote upload, mobile progress & cancel, and quotePost materialization',async()=>{
+test('createBoardAttachmentController supports desktop/remote/mobile quotePost materialization and session-switch cancellation',async()=>{
   const calls:Array<{route:string;body:Record<string,unknown>}>=[];
   const notices:Array<{message:string;tone?:StoreNoticeTone}>=[];
   const appliedQuotes:Array<{key:string;text:string;paths:string[];previews:Record<string,string>}>=[];
   const draftKeySig=signal(JSON.stringify(['/repo/a','r1']));
   const mainDraftFiles=signal<string[]>([]);
 
-  const makeMockReq=(mode:'desktop'|'remote'|'mobile'):RequestFn=>{
-    return async <T,>(route:string,rawBody:object,options?:RequestOptions)=>{
+  const makeMockReq=():RequestFn=>{
+    return async <T,>(route:string,rawBody:object)=>{
       const body=rawBody as Record<string,unknown>;
       calls.push({route,body});
-      if(route==='/attachments/pick'){
-        options?.onUploadProgress?.(1,2);
-        options?.onUploadProgress?.(2,2);
-        return (mode==='desktop'
-          ? {paths:['/tmp/picked.png']}
-          : {
-              paths:['mobile-upload/h-pick/120/photo.png'],
-              previews:{'mobile-upload/h-pick/120/photo.png':'data:image/png;base64,inline'}
-            }) as T;
-      }
-      if(route==='/attachments/upload-local-paths'){
-        return {
-          files:[{path:'mobile-upload/h-drop/300/drop.png',dataUrl:'data:image/png;base64,drop'}]
-        } as T;
-      }
       if(route==='/attachments/preview'){
         const path=String(body.path);
         if(path==='board-file:broken')throw new Error('附件损坏');
@@ -308,24 +282,20 @@ test('board draft controller supports pick/paste/drop, remote upload, mobile pro
     };
   };
 
-  // 1) Remote PC peer: pick, drag-drop local paths, remove cancels remote handle, clearDraft(false) preserves claimed upload.
+  // 1) Desktop/remote quotePost materializes valid board images, warns on broken images, and omits board composer draft APIs.
   const aliveRemote=signal(true);
   let remoteCtrl!:ReturnType<typeof createBoardAttachmentController>;
   effect(()=>{
     if(!aliveRemote())return;
     remoteCtrl=createBoardAttachmentController({
-      request:makeMockReq('remote'),
+      request:makeMockReq(),
       mobile:false,
       isRemotePeer:true,
-      activeRepo:()=>'/repo/a',
-      repos:()=>['/repo/a'],
       draftKey:()=>draftKeySig(),
       boardPosts:()=>[],
       selectedRequirement:()=>undefined,
       disconnected:()=>false,
       readOnly:()=>false,
-      sessionReadOnly:()=>false,
-      busy:()=>false,
       notify:(message,tone)=>{notices.push({message,tone});},
       draftAttachments:()=>mainDraftFiles(),
       applyQuotedDraft:(key,text,paths,previews)=>{appliedQuotes.push({key,text,paths,previews});}
@@ -333,27 +303,11 @@ test('board draft controller supports pick/paste/drop, remote upload, mobile pro
   });
 
   try{
-    await remoteCtrl.pickFiles();
-    expect(remoteCtrl.draftFiles()).toEqual(['mobile-upload/h-pick/120/photo.png']);
-    expect(remoteCtrl.draftPreviews()['mobile-upload/h-pick/120/photo.png']).toBe('data:image/png;base64,inline');
+    expect('draftFiles' in remoteCtrl).toBe(false);
+    expect('pickFiles' in remoteCtrl).toBe(false);
+    expect('pasteFromEvent' in remoteCtrl).toBe(false);
+    expect('attachPaths' in remoteCtrl).toBe(false);
 
-    remoteCtrl.attachPaths(['/local/dragged.png','board-file:existing-1']);
-    await waitFor(()=>remoteCtrl.draftFiles().includes('mobile-upload/h-drop/300/drop.png'));
-    expect(remoteCtrl.draftFiles()).toEqual([
-      'mobile-upload/h-pick/120/photo.png',
-      'board-file:existing-1',
-      'mobile-upload/h-drop/300/drop.png'
-    ]);
-
-    remoteCtrl.removeAttachment('mobile-upload/h-drop/300/drop.png');
-    expect(calls.some(c=>c.route==='/attachments/cancel' && c.body.path==='mobile-upload/h-drop/300/drop.png')).toBe(true);
-
-    const cancelCountBeforeClear=calls.filter(c=>c.route==='/attachments/cancel').length;
-    remoteCtrl.clearDraft(undefined,false);
-    expect(remoteCtrl.draftFiles()).toEqual([]);
-    expect(calls.filter(c=>c.route==='/attachments/cancel').length).toBe(cancelCountBeforeClear);
-
-    // Desktop/remote quotePost materializes valid board images and gracefully warns on broken images.
     const quotedPost=makePost(20,{
       body:'按钮对比度偏低，详见截图',
       attachments:[makeImg('ok-1','ok.png'),makeImg('broken','broken.png')]
@@ -376,18 +330,14 @@ test('board draft controller supports pick/paste/drop, remote upload, mobile pro
   effect(()=>{
     if(!aliveMobile())return;
     mobileCtrl=createBoardAttachmentController({
-      request:makeMockReq('mobile'),
+      request:makeMockReq(),
       mobile:true,
       isRemotePeer:false,
-      activeRepo:()=>'/repo/a',
-      repos:()=>['/repo/a'],
       draftKey:()=>draftKeySig(),
       boardPosts:()=>[],
       selectedRequirement:()=>undefined,
       disconnected:()=>false,
       readOnly:()=>false,
-      sessionReadOnly:()=>false,
-      busy:()=>false,
       notify:(message,tone)=>{notices.push({message,tone});},
       draftAttachments:()=>mainDraftFiles(),
       applyQuotedDraft:(key,text,paths,previews)=>{appliedQuotes.push({key,text,paths,previews});}
@@ -408,46 +358,7 @@ test('board draft controller supports pick/paste/drop, remote upload, mobile pro
     aliveMobile.set(false);
   }
 
-  // 3) Paste event attaches pasted screenshot into board draft.
-  calls.length=0;
-  const aliveDesktop=signal(true);
-  let desktopCtrl!:ReturnType<typeof createBoardAttachmentController>;
-  effect(()=>{
-    if(!aliveDesktop())return;
-    desktopCtrl=createBoardAttachmentController({
-      request:makeMockReq('desktop'),
-      mobile:false,
-      isRemotePeer:false,
-      activeRepo:()=>'/repo/a',
-      repos:()=>['/repo/a'],
-      draftKey:()=>draftKeySig(),
-      boardPosts:()=>[],
-      selectedRequirement:()=>undefined,
-      disconnected:()=>false,
-      readOnly:()=>false,
-      sessionReadOnly:()=>false,
-      busy:()=>false,
-      notify:()=>{},
-      draftAttachments:()=>[],
-      applyQuotedDraft:()=>{}
-    });
-  });
-
-  try{
-    const fakeFile={
-      name:'clip.png',
-      type:'image/png',
-      size:8,
-      arrayBuffer:async()=>new Uint8Array([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]).buffer
-    } as unknown as NonNullable<PasteEvent['files']>[number];
-    await desktopCtrl.pasteFromEvent({files:[fakeFile],uris:[],text:''} as unknown as PasteEvent);
-    expect(desktopCtrl.draftFiles()).toEqual(['/tmp/pasted-images/quoted.png']);
-    expect(desktopCtrl.draftPreviews()['/tmp/pasted-images/quoted.png']).toBe('data:image/png;base64,pasted-thumb');
-  }finally{
-    aliveDesktop.set(false);
-  }
-
-  // 4) Switching sessions mid-quote cancels newly staged remote uploads and does not pollute the new session.
+  // 3) Switching sessions mid-quote cancels newly staged remote uploads and does not pollute the new session.
   const switchCalls:Array<{route:string;body:Record<string,unknown>}>=[];
   let releasePreview!:()=>void;
   const switchApplied:string[]=[];
@@ -471,15 +382,11 @@ test('board draft controller supports pick/paste/drop, remote upload, mobile pro
       request:switchReq,
       mobile:true,
       isRemotePeer:false,
-      activeRepo:()=>'/repo/a',
-      repos:()=>['/repo/a'],
       draftKey:()=>switchDraftKey(),
       boardPosts:()=>[],
       selectedRequirement:()=>undefined,
       disconnected:()=>false,
       readOnly:()=>false,
-      sessionReadOnly:()=>false,
-      busy:()=>false,
       notify:()=>{},
       draftAttachments:()=>[],
       applyQuotedDraft:(key)=>{switchApplied.push(key);}
@@ -500,10 +407,10 @@ test('board draft controller supports pick/paste/drop, remote upload, mobile pro
   }
 });
 
-test('repoStore wires BoardPost.attachments, postToBoard attachments, board-file full preview, and quotePost into chat draft',async()=>{
+test('repoStore wires BoardPost.attachments, board-file preload & full preview, and quotePost into chat draft',async()=>{
   const root='/repo/visual-loop';
-  let seq=1;
-  let posts:BoardPost[]=[
+  const seq=1;
+  const posts:BoardPost[]=[
     makePost(1,{
       rev:2,
       kind:'handoff',
@@ -533,10 +440,7 @@ test('repoStore wires BoardPost.attachments, postToBoard attachments, board-file
     ['board-file:bf-2']
   ]);
 
-  const recorded:Array<{route:string;body:Record<string,unknown>}>=[];
-  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
-    const body=rawBody as Record<string,unknown>;
-    recorded.push({route,body});
+  const request:RequestFn=async <T,>(route:string)=>{
     if(route==='/projects' || route==='/projects/migrate')return [root] as T;
     if(route==='/open')return {...baseSnap,seq,boardPosts:posts} as T;
     if(route==='/snapshot')return {seq,unchanged:true,stateHash:'hv1'} as T;
@@ -551,19 +455,6 @@ test('repoStore wires BoardPost.attachments, postToBoard attachments, board-file
         mime:'image/png',
         dataUrl:'data:image/png;base64,rework-thumb'
       } as T;
-    }
-    if(route==='/coordinator' && body.action==='board-post'){
-      seq++;
-      const created=makePost(2,{
-        rev:2,
-        authorKind:'user',
-        authorKey:'user',
-        kind:body.kind as BoardPost['kind'],
-        body:String(body.body),
-        attachments:[makeImg('bf-new','uploaded.png',4096)]
-      });
-      posts=[...posts,created];
-      return {delta:true,seq,stateHash:'hv1',requirement:'r1',boardPosts:[created],post:created} as T;
     }
     throw new Error('unexpected '+route);
   };
@@ -585,17 +476,6 @@ test('repoStore wires BoardPost.attachments, postToBoard attachments, board-file
     // Auto-preload fetches board-file:bf-init thumbnail for the active session.
     await waitFor(()=>!!store.boardAttachments.previews()['board-file:bf-init']);
     expect(store.boardAttachments.previews()['board-file:bf-init']).toBe(SAMPLE_PNG_DATA_URL);
-
-    // postToBoard normalizes annotated board-file/repo-file refs and preserves returned attachments.
-    const ok=await store.postToBoard({
-      kind:'notice',
-      body:'补充对比图',
-      attachments:['board-file:bf-init/3456/dark-login.png','/local/extra.png']
-    });
-    expect(ok).toBe(true);
-    const postCall=recorded.find(c=>c.route==='/coordinator' && c.body.action==='board-post');
-    expect(postCall?.body.attachments).toEqual(['board-file:bf-init','/local/extra.png']);
-    expect(store.boardPosts().find(p=>p.id===2)?.attachments?.[0].path).toBe('board-file:bf-new');
 
     // loadFullImagePreview supports board-file: on both desktop and mobile stores.
     expect(await store.loadFullImagePreview('board-file:bf-init')).toBe(SAMPLE_PNG_DATA_URL);

@@ -15,7 +15,7 @@ import {createPeerStore,createScopedPeerRequest} from './peerStore';
 import {boardPostCursor,messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
 import {
   applyRepoSnapshotResponse,boardAuthorLabel,boardPostKindLabel,boardPostKindTone,canReviewCandidate,
-  canWakeSleepingTask,createRepoStore,extractBoardMentions,filterBoardPosts,getMessageAttachments,
+  canWakeSleepingTask,createRepoStore,filterBoardPosts,getMessageAttachments,
   getSessionBoardAttention,getTaskSpec,isControlAction,isTaskActive,isTaskSleeping,pinnedActiveBoardPosts,
   reqStateLabels,requirementStateLabel,shouldDemoteCandidateDelivery,supersededBoardPostMap,
   type BoardPost,type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement,type TaskRow
@@ -1101,7 +1101,7 @@ test('inspectorEmptyHint distinguishes direct and worktree running states withou
     .toBe('所选任务休眠等待中，暂无代码改动');
 });
 
-test('board selectors filter kinds, resolve superseded pinned contracts, extract mentions, and compute attention',()=>{
+test('board selectors filter kinds, resolve superseded pinned contracts, and compute attention',()=>{
   const makePost=(id:number,overrides:Partial<BoardPost>={}):BoardPost=>({
     id,
     requirement:'r1',
@@ -1188,12 +1188,10 @@ test('board selectors filter kinds, resolve superseded pinned contracts, extract
   expect(filterBoardPosts(posts,'alert').map(p=>p.id)).toEqual([5,6]);
   expect(filterBoardPosts(posts,'handoff').map(p=>p.id)).toEqual([4]);
 
-  // Mention extraction combines explicit chips and body tokens, deduplicates, ignores emails and @user
-  expect(extractBoardMentions(
-    '请 @ui-board 和 @lead 确认，顺便发给 test@api-server.dev，不要提醒 @user 和 @unknown',
-    ['api-server','ui-board'],
-    ['@all','ui-board']
-  )).toEqual(['all','ui-board','lead']);
+  // Human board control actions keep wake-task and exclude removed board-post/board-pin.
+  expect(isControlAction('wake-task')).toBe(true);
+  expect(isControlAction('board-post')).toBe(false);
+  expect(isControlAction('board-pin')).toBe(false);
 
   // Session attention: @user mention before user reply vs after user reply
   const pendingMention=getSessionBoardAttention(runningReq,tasks,posts.slice(0,6));
@@ -1243,7 +1241,7 @@ test('board selectors filter kinds, resolve superseded pinned contracts, extract
   expect(getSessionBoardAttention({...runningReq,state:'merged'},tasks,posts.slice(0,6)).hasAttention).toBe(false);
 });
 
-test('repoStore supports boardPosts incremental deltas, sleeping mode lock, postToBoard/wakeTask/pinBoardPost, and peerStore attention inbox',async()=>{
+test('repoStore supports boardPosts incremental deltas, sleeping mode lock, wakeTask, and peerStore attention inbox',async()=>{
   const root='/repo/board-e2e';
   const makePost=(id:number,overrides:Partial<BoardPost>={}):BoardPost=>({
     id,requirement:'r1',rev:1,authorKind:'coordinator',authorTaskId:null,authorKey:'coordinator',
@@ -1320,29 +1318,6 @@ test('repoStore supports boardPosts incremental deltas, sleeping mode lock, post
       return {seq:currentSeq,unchanged:true,stateHash:'hb'+currentSeq} as T;
     }
     if(route==='/coordinator'){
-      if(body.action==='board-post'){
-        currentSeq++;
-        const created=makePost(3,{
-          authorKind:'user',authorKey:'user',
-          kind:body.kind as BoardPost['kind'],
-          body:String(body.body),
-          mentions:Array.isArray(body.mentions)?body.mentions.map(String):[],
-          replyTo:typeof body.replyTo==='number'?body.replyTo:null,
-          pinned:Boolean(body.pinned)
-        });
-        currentPosts=[...currentPosts,created];
-        return {delta:true,seq:currentSeq,stateHash:'hb'+currentSeq,requirement:'r1',boardPosts:[created],post:created} as T;
-      }
-      if(body.action==='board-pin'){
-        currentSeq++;
-        const postId=Number(body.postId);
-        const pinned=Boolean(body.pinned);
-        currentPosts=currentPosts.map(p=>p.id===postId?{...p,pinned}:p);
-        const updated=currentPosts.find(p=>p.id===postId)!;
-        const afterB=typeof body.afterBoardPost==='number'?body.afterBoardPost:0;
-        const deltaPosts=currentPosts.filter(p=>p.id>afterB);
-        return {delta:true,seq:currentSeq,stateHash:'hb'+currentSeq,requirement:'r1',boardPosts:deltaPosts,post:updated} as T;
-      }
       if(body.action==='wake-task'){
         currentSeq++;
         currentTasks=currentTasks.map(t=>t.id===body.task?{
@@ -1350,9 +1325,15 @@ test('repoStore supports boardPosts incremental deltas, sleeping mode lock, post
           view:{...t.view!,sleep:null}
         }:t);
         currentReqs=currentReqs.map(r=>r.id==='r1'?{...r,state:'running',executionState:'running',error:null}:r);
+        const note=typeof body.note==='string'?body.note.trim():'';
+        const created=note?makePost(3,{
+          authorKind:'user',authorKey:'user',kind:'notice',body:note,mentions:['worker-a'],pinned:false
+        }):undefined;
+        if(created)currentPosts=[...currentPosts,created];
         return {
           delta:true,seq:currentSeq,stateHash:'hb'+currentSeq,requirement:'r1',
-          task:String(body.task),tasks:currentTasks,requirements:currentReqs
+          task:String(body.task),tasks:currentTasks,requirements:currentReqs,
+          ...(created?{boardPosts:[created],post:created}:{})
         } as T;
       }
     }
@@ -1379,38 +1360,23 @@ test('repoStore supports boardPosts incremental deltas, sleeping mode lock, post
     expect(store.sessionAttention().userMentions.map(p=>p.id)).toEqual([2]);
     expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1' && item.badge==='Watchdog 暂停')).toBe(true);
 
-    // Inspector supports 'board' tab cleanly.
+    // Inspector supports 'board' tab cleanly, and board write helpers are removed.
     store.openBoardInspector(2);
     expect(store.activeInspector()).toEqual({kind:'board',postId:2});
+    expect('postToBoard' in store).toBe(false);
+    expect('pinBoardPost' in store).toBe(false);
 
-    // postToBoard forwards cursor afterBoardPost=2 and updates boardPosts + clears @user attention.
-    expect(await store.postToBoard({kind:'answer',body:'请按 v2 实现',mentions:['worker-a'],replyTo:2,pinned:false})).toBe(true);
-    const postCall=recordedBodies.find(c=>c.route==='/coordinator' && c.body.action==='board-post');
-    expect(postCall?.body).toMatchObject({
-      root,requirement:'r1',action:'board-post',kind:'answer',body:'请按 v2 实现',
-      mentions:['worker-a'],replyTo:2,afterBoardPost:2
-    });
-    expect(store.boardPosts().map(p=>p.id)).toEqual([1,2,3]);
-    expect(store.sessionAttention().userMentions).toEqual([]);
-
-    // pinBoardPost rewinds afterBoardPost to postId-1 so older post #1 updates in-place via delta.
-    expect(await store.pinBoardPost(1,false)).toBe(true);
-    const pinCall=recordedBodies.find(c=>c.route==='/coordinator' && c.body.action==='board-pin');
-    expect(pinCall?.body).toMatchObject({root,requirement:'r1',action:'board-pin',postId:1,pinned:false,afterBoardPost:0});
-    expect(store.boardPosts().find(p=>p.id===1)?.pinned).toBe(false);
-
-    // wakeTask wakes sleeping task, resumes session, and clears Watchdog pause attention.
+    // wakeTask wakes sleeping task, resumes session, forwards afterBoardPost cursor, and clears attention.
     expect(await store.wakeTask('t-sleep','请继续推进')).toBe(true);
     const wakeCall=recordedBodies.find(c=>c.route==='/coordinator' && c.body.action==='wake-task');
-    expect(wakeCall?.body).toMatchObject({root,requirement:'r1',action:'wake-task',task:'t-sleep',note:'请继续推进'});
+    expect(wakeCall?.body).toMatchObject({root,requirement:'r1',action:'wake-task',task:'t-sleep',note:'请继续推进',afterBoardPost:2});
     expect(store.snapshot()?.tasks.find(t=>t.id==='t-sleep')?.state).toBe('waiting');
+    expect(store.boardPosts().map(p=>p.id)).toEqual([1,2,3]);
     expect(store.sessionAttention().hasAttention).toBe(false);
 
-    // Read-only session rejects board mutations.
+    // Read-only session rejects wakeTask.
     await store.selectRequirement(root,'r-ro');
-    expect(await store.postToBoard({kind:'notice',body:'blocked'})).toBe(false);
     expect(await store.wakeTask('t-sleep')).toBe(false);
-    expect(await store.pinBoardPost(1,true)).toBe(false);
   }finally{
     alive.set(false);
   }

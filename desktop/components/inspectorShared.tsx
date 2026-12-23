@@ -584,7 +584,7 @@ export function InspectorAttentionBanner(p:{
   compact?:boolean;
   mobileGlass?:boolean;
   inBoard?:boolean;
-  onReplyToPost?:(post:BoardPost)=>void;
+  onQuotePost?:(post:BoardPost)=>void;
 }){
   const r=p.repo;
   const attention=r.sessionAttention;
@@ -663,17 +663,21 @@ export function InspectorAttentionBanner(p:{
           <Text class={`${typeClass.caption} text-foreground/90`} style={{numberOfLines:2,textOverflow:'ellipsis',userSelect:'text'}}>
             {boardAuthorLabel(latest(),tasks())+'：'+latest().body.replace(/\s+/g,' ').trim()}
           </Text>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <If when={!p.inBoard} else={
-              <If when={!!p.onReplyToPost && !r.readOnly() && !r.sessionReadOnly()}>
-                <Action variant="tonal" size="sm" compact touch={p.compact} label="回复此消息"
-                  onPress={()=>p.onReplyToPost!(latest())}/>
+          <If when={!p.inBoard || (!!p.onQuotePost && !r.readOnly() && !r.disconnected())}>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <If when={!p.inBoard} else={
+                <Action variant="tonal" size="sm" compact touch={p.compact}
+                  leadingIcon="quote" label="引用到对话"
+                  busy={r.boardAttachments.quotingPostId()===latest().id}
+                  busyLabel="准备中"
+                  disabled={r.boardAttachments.quotingPostId()!==null && r.boardAttachments.quotingPostId()!==latest().id}
+                  onPress={()=>p.onQuotePost!(latest())}/>
+              }>
+                <Action variant="tonal" size="sm" compact touch={p.compact} label="前往公告板"
+                  onPress={()=>r.openBoardInspector(latest().id)}/>
               </If>
-            }>
-              <Action variant="tonal" size="sm" compact touch={p.compact} label="前往公告板"
-                onPress={()=>r.openBoardInspector(latest().id)}/>
-            </If>
-          </View>
+            </View>
+          </If>
         </View>}
       </If>
 
