@@ -1,7 +1,8 @@
 use super::{
     AgentSession, BoardMcpEndpoint, COMMAND_ERROR_TAIL_CHARS, Cancellation, CodexPolicy,
     ExecutionTimeouts, FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, SessionPurpose,
-    StopTarget, TaskControl, TaskControlEvent, TaskInstruction, TimeoutKind, command_error_tail,
+    StopTarget, TaskControl, TaskControlEvent, TaskInstruction, TaskRunError, TimeoutKind,
+    command_error_tail,
     command_event::{CommandEvent, CommandOutcome},
     encode_image,
 };
@@ -1524,6 +1525,7 @@ impl OpenedSession {
 struct TurnControl {
     channel: TaskControl,
     dir: std::path::PathBuf,
+    prompt_sent: bool,
     state: ControlState,
     outstanding: Vec<InFlight>,
     missing_terminal: bool,
@@ -1534,6 +1536,7 @@ enum ControlState {
     Idle,
     AppendingBoard,
     Appending,
+    Closing,
     WaitingForStop,
     Stopped,
 }
@@ -1562,6 +1565,19 @@ fn prompt_stopped(result: &Value) -> bool {
         result["stopReason"].as_str(),
         Some("cancelled" | "end_turn")
     )
+}
+
+fn append_stopped(result: &Result<Value, Error>) -> bool {
+    matches!(result, Err(Error::BoardAppendInactive)) || result.as_ref().is_ok_and(prompt_stopped)
+}
+
+async fn appends_stopped(outstanding: &mut Vec<InFlight>) -> bool {
+    for mut append in outstanding.drain(..) {
+        if !append_stopped(&append.recv().await) {
+            return false;
+        }
+    }
+    true
 }
 
 fn map_request_error(method: &str, err: Error) -> anyhow::Error {
@@ -2536,17 +2552,25 @@ impl<E> SessionRunner<'_, E> {
         self.lease.client()
     }
 
-    async fn close(self) {
-        let client = self.lease.client();
-        drop(self.sub);
-        if !self.control.is_some_and(|control| {
+    fn close_attempted(&self) -> bool {
+        self.control.as_ref().is_some_and(|control| {
             matches!(
                 control.state,
-                ControlState::WaitingForStop | ControlState::Stopped
+                ControlState::Closing | ControlState::WaitingForStop | ControlState::Stopped
             )
-        }) {
-            let _ = client.close_session(&self.id, CLOSE_TIMEOUT).await;
+        })
+    }
+
+    async fn close(self) {
+        if self.close_attempted() {
+            return;
         }
+        drop(self.sub);
+        let _ = self
+            .lease
+            .client()
+            .close_session(&self.id, CLOSE_TIMEOUT)
+            .await;
     }
 }
 
@@ -3048,10 +3072,9 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         let detail = kind.describe("Antigravity 轮次");
         if let Some(append) = append_pending {
             let control = self.control.as_mut().expect("active task");
+            control.track_append(append);
             if control.state == ControlState::AppendingBoard {
                 control.defer_board();
-            } else {
-                control.track_append(append);
             }
         }
         let stop_confirmed = if self
@@ -3168,16 +3191,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 }
                 emit_prompt_usage(&value, &mut self.emit);
             }
-            for mut append in control.outstanding.drain(..) {
-                if !append
-                    .recv()
-                    .await
-                    .is_ok_and(|value| prompt_stopped(&value))
-                {
-                    return false;
-                }
-            }
-            !control.missing_terminal
+            !control.missing_terminal && appends_stopped(&mut control.outstanding).await
         };
         tokio::pin!(terminals);
         let first = timeout(limit, &mut terminals).await;
@@ -3197,6 +3211,42 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         }
         client.drain_when_idle();
         bail!("未能确认 Antigravity 轮次已停止")
+    }
+
+    async fn settle_board_appends(&mut self) -> Result<()> {
+        if self.close_attempted() {
+            return Ok(());
+        }
+        let Some(control) = &mut self.control else {
+            return Ok(());
+        };
+        if control.outstanding.is_empty() && !control.missing_terminal {
+            return Ok(());
+        }
+        let limit = if self.cancel.is_cancelled() || control.missing_terminal {
+            Duration::ZERO
+        } else {
+            self.watchdog.stop_confirm
+        };
+        let terminals = appends_stopped(&mut control.outstanding);
+        tokio::pin!(terminals);
+        let first = timeout(limit, &mut terminals).await;
+        if !control.missing_terminal && matches!(first, Ok(true)) {
+            return Ok(());
+        }
+        control.state = ControlState::Closing;
+        let client = self.lease.client();
+        if matches!(
+            client.close_session(&self.id, CLOSE_TIMEOUT).await,
+            Ok(true)
+        ) || (!control.missing_terminal
+            && first.is_err()
+            && matches!(timeout(limit, &mut terminals).await, Ok(true)))
+        {
+            return Ok(());
+        }
+        client.drain_when_idle();
+        Err(TaskRunError::RecheckStop.into())
     }
 
     async fn prompt(
@@ -3222,7 +3272,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             }
         };
         match send_res {
-            Some(Ok(())) => {}
+            Some(Ok(())) => {
+                if let Some(control) = &mut self.control {
+                    control.prompt_sent = true;
+                }
+            }
             Some(Err(err)) => return Err(map_request_error("session/prompt", err)),
             None => {
                 if !prompt_pending.try_cancel() {
@@ -3287,7 +3341,9 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             tokio::select! {
                 biased;
                 _ = &mut cancelled => {
-                    drop(append_pending.take());
+                    if let Some(append) = append_pending.take() {
+                        self.control.as_mut().expect("active task").track_append(append);
+                    }
                     if prompt_completed.is_none() && !prompt_pending.try_cancel() {
                         let _ = self
                             .cancel_prompt(&mut prompt_pending, self.watchdog.stop_confirm)
@@ -3397,7 +3453,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                         }
                         failure => {
                             let control = self.control.as_mut().expect("active task");
-                            control.missing_terminal |= !failure.as_ref().is_ok_and(prompt_stopped);
+                            control.missing_terminal |= !append_stopped(&failure);
                             if control.state == ControlState::AppendingBoard {
                                 control.defer_board();
                                 continue;
@@ -3485,7 +3541,9 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 ));
             }
         }
+        self.settle_board_appends().await?;
         result?;
+        ensure!(!self.cancel.is_cancelled(), "已停止");
         ensure!(!events.reply.trim().is_empty(), "Antigravity 没有返回答复");
         if !structured {
             (self.emit)(json!({
@@ -3570,6 +3628,7 @@ impl Manager {
         let mut control = control.map(|channel| TurnControl {
             channel,
             dir: args.dir.to_owned(),
+            prompt_sent: false,
             state: ControlState::Idle,
             outstanding: Vec::new(),
             missing_terminal: false,
@@ -3705,6 +3764,7 @@ impl Manager {
                 let reply = if let Some(validator) = validator {
                     let object = match parse_structured_reply(&reply, &validator) {
                         Ok(object) => object,
+                        Err(error) if runner.close_attempted() => return Err(error.into_error()),
                         Err(error) => {
                             let correction = prompts::acp_correction_prompt(
                                 &error.correction_detail(),
@@ -3742,6 +3802,7 @@ impl Manager {
                 };
                 if let Some(cache) = quota
                     && !cancel.is_cancelled()
+                    && !runner.close_attempted()
                     && runner.meta.usage_command == Some(true)
                     && let Some(_refresh) = cache.begin_acp_refresh()
                     && let Ok(data) = runner.query_usage(TURN_USAGE_TIMEOUT).await
@@ -3753,14 +3814,14 @@ impl Manager {
             .await;
             runner.close().await;
             drop(lease);
-            if let Some(control) = control.take() {
-                control.finish();
-            }
             ensure!(!cancel.is_cancelled(), "已停止");
             turn_result
         }
         .await;
         if let Some(control) = control {
+            if !control.prompt_sent && !cancel.is_cancelled() {
+                return (result.context(TaskRunError::NotStarted), ephemeral);
+            }
             control.finish();
         }
         (result, ephemeral)

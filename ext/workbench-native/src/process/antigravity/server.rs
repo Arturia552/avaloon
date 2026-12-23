@@ -101,6 +101,7 @@ impl Config {
 #[derive(Debug, Clone)]
 pub enum Error {
     NotInstalled,
+    BoardAppendInactive,
     Startup(String),
     Protocol(String),
     Rpc(RpcError),
@@ -113,6 +114,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotInstalled => f.write_str("未安装 Antigravity CLI"),
+            Self::BoardAppendInactive => f.write_str("原提示已结束，公告板未确认投递"),
             Self::Startup(reason) => write!(f, "启动 Antigravity ACP 失败: {reason}"),
             Self::Protocol(reason) => write!(f, "Antigravity ACP 协议错误: {reason}"),
             Self::Rpc(err) => {
@@ -1169,7 +1171,9 @@ impl Client {
                     if let Some(parent) = registry.pending.get(&id).and_then(|p| p.board_parent)
                         && !registry.pending.contains_key(&parent)
                     {
-                        registry.pending.remove(&id);
+                        if let Some(pending) = registry.pending.remove(&id) {
+                            pending.fail(Error::BoardAppendInactive);
+                        }
                         continue;
                     }
                     let Some(pending) = registry.pending.get_mut(&id) else {
@@ -1422,8 +1426,9 @@ impl Client {
                 // Preserve wire order even when both replies are ready in the same poll.
                 if let Some(parent) = pending.board_parent
                     && !registry.pending.contains_key(&parent)
+                    && result.as_ref().is_ok_and(super::prompt_stopped)
                 {
-                    result = Err(Error::Protocol("原提示已结束".into()));
+                    result = Err(Error::BoardAppendInactive);
                 }
                 registry.last_active_at = Instant::now();
                 (Some(pending.reply), registry.is_idle())

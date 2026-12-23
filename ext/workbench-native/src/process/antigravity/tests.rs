@@ -388,6 +388,72 @@ fn configured_acp_server(setup: &str, body: &str) -> Config {
     Config::from_command(Path::new("."), cmd)
 }
 
+async fn controlled_prompt(
+    manager: &Manager,
+    server: Config,
+    control: TaskControl,
+    cancel: &Cancellation,
+    event: impl FnMut(Value) + Send,
+) -> Result<String> {
+    manager
+        .execute_with_watchdog(
+            server,
+            Invocation {
+                dir: Path::new("."),
+                system_prompt: None,
+                prompt: "go",
+                schema: None,
+                images: &[],
+            },
+            &RoleConfig::default(),
+            AgentSession::New,
+            CodexPolicy::ReadOnly,
+            None,
+            None,
+            Some(control),
+            cancel,
+            None,
+            None,
+            PromptWatchdog {
+                timeouts: ExecutionTimeouts::none(),
+                stop_confirm: Duration::from_millis(200),
+            },
+            event,
+        )
+        .await
+        .0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_failure_is_not_started_but_lost_prompt_response_is_unknown() {
+    let manager = Manager::new();
+    let cancel = Cancellation::default();
+    let (_, control) = TaskControl::channel(&cancel);
+    let server = scripted(&[
+        json!(["initialize", {}, {"protocolVersion": 1}]),
+        json!(["session/new", {}, null]),
+    ]);
+    let err = controlled_prompt(&manager, server, control, &cancel, |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TaskRunError>(),
+        Some(&TaskRunError::NotStarted)
+    );
+    assert!(is_rpc_error(&err));
+
+    let (_, control) = TaskControl::channel(&cancel);
+    let server = acp_server("if (method === 'session/prompt') process.exit(1);");
+    let err = controlled_prompt(&manager, server, control, &cancel, |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<TaskRunError>().is_none());
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::OutcomeUnknown { .. })
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn board_failure_preserves_prompt_and_control() -> Result<()> {
     let server = acp_server(
@@ -415,27 +481,7 @@ async fn board_failure_preserves_prompt_and_control() -> Result<()> {
     let cancel = Cancellation::default();
     let (sender, control) = TaskControl::channel(&cancel);
     let manager = Manager::new();
-    let role = RoleConfig::default();
-    let execute = manager.execute(
-        server,
-        Invocation {
-            dir: Path::new("."),
-            system_prompt: None,
-            prompt: "go",
-            schema: None,
-            images: &[],
-        },
-        &role,
-        AgentSession::New,
-        CodexPolicy::ReadOnly,
-        None,
-        None,
-        Some(control),
-        &cancel,
-        None,
-        None,
-        |_| {},
-    );
+    let execute = controlled_prompt(&manager, server, control, &cancel, |_| {});
     let deliver = async {
         for (text, expected) in [
             ("reject", TaskControlEvent::Deferred),
@@ -459,11 +505,144 @@ async fn board_failure_preserves_prompt_and_control() -> Result<()> {
             assert_eq!(receipt.recv().await, None, "{text}");
         }
     };
-    let ((result, _), ()) = timeout(Duration::from_secs(8), async {
+    let (result, ()) = timeout(Duration::from_secs(8), async {
         tokio::join!(execute, deliver)
     })
     .await?;
     assert_eq!(result?, "original");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_terminal_does_not_clear_an_earlier_timed_out_board_append() -> Result<()> {
+    let server = configured_acp_server(
+        "delete initResult.agentCapabilities.sessionCapabilities.close;",
+        r#"
+        assert.equal(method, 'session/prompt');
+        if (!state.original) {
+            state.original = id;
+            return send({method:'session/update', params:{sessionId:params.sessionId,
+                update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'original'}}}});
+        }
+        if (params.prompt[0].text === 'timeout') return;
+        send({id:state.original, result:{stopReason:'end_turn'}});
+        send({id, result:{stopReason:'end_turn'}});
+        "#,
+    );
+    let manager = Manager::new();
+    let cancel = Cancellation::default();
+    let (sender, control) = TaskControl::channel(&cancel);
+    let deliver = async {
+        for text in ["timeout", "late"] {
+            let mut receipt = sender
+                .notify(
+                    TaskInstruction::AppendBoard {
+                        prompt: text.into(),
+                    },
+                    &cancel,
+                )
+                .expect("active task");
+            assert_eq!(receipt.recv().await, Some(TaskControlEvent::Deferred));
+            assert_eq!(receipt.recv().await, None);
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            controlled_prompt(&manager, server, control, &cancel, |_| {}),
+            deliver
+        )
+    })
+    .await?;
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<TaskRunError>(),
+        Some(&TaskRunError::RecheckStop)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn original_finishes_before_board_append_requires_terminal_or_close() -> Result<()> {
+    for (setup, confirmed) in [
+        ("", true),
+        (
+            "delete initResult.agentCapabilities.sessionCapabilities.close;",
+            false,
+        ),
+        (
+            "state.close = id => send({id, error:{code:-32601,message:'failed'}});",
+            false,
+        ),
+        (
+            r#"
+            state.close = id => {
+                send({id, error:{code:-32601,message:'failed'}});
+                send({id:state.append, result:{stopReason:'end_turn'}});
+            };
+        "#,
+            true,
+        ),
+    ] {
+        let server = configured_acp_server(
+            setup,
+            r#"
+            if (method === 'peer') return send({id, result:{alive:true}});
+            assert.equal(method, 'session/prompt');
+            if (!state.original) {
+                state.original = id;
+                return send({method:'session/update', params:{sessionId:params.sessionId,
+                    update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'original'}}}});
+            }
+            state.append = id;
+            send({id:state.original, result:{stopReason:'end_turn'}});
+        "#,
+        );
+        let manager = Manager::new();
+        let peer = manager.connect_session(server.clone()).await?;
+        let cancel = Cancellation::default();
+        let (sender, mut control) = TaskControl::channel(&cancel);
+        let (tx, mut targets) = tokio::sync::mpsc::unbounded_channel();
+        control.record_stops(Box::new(move |target, event| {
+            tx.send((target.clone(), event))?;
+            Ok(())
+        }));
+        let mut receipt = sender
+            .notify(
+                TaskInstruction::AppendBoard {
+                    prompt: "mention".into(),
+                },
+                &cancel,
+            )
+            .expect("active task");
+        let mut published = false;
+        let result = timeout(
+            Duration::from_secs(5),
+            controlled_prompt(&manager, server, control, &cancel, |event| {
+                published |= event["kind"] == "final_answer"
+            }),
+        )
+        .await?;
+        assert_eq!(receipt.recv().await, Some(TaskControlEvent::Deferred));
+        assert_eq!(receipt.recv().await, None);
+        let (target, event) = targets.try_recv()?;
+        assert_eq!(target.thread, ORIGINAL);
+        assert_eq!(target.instance, peer.client().instance());
+        assert_eq!(event, None);
+        assert!(targets.try_recv().is_err());
+        assert_eq!(published, confirmed, "{setup}");
+        if confirmed {
+            assert_eq!(result?, "original");
+        } else {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<TaskRunError>(),
+                Some(&TaskRunError::RecheckStop)
+            );
+        }
+        let reply = peer
+            .client()
+            .request("peer", json!({}), CONTROL_TIMEOUT)
+            .await?;
+        assert_eq!(reply["alive"], true);
+    }
     Ok(())
 }
 
