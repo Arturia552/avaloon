@@ -2672,6 +2672,10 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         Ok(ModelSelectOutcome::Switched { refreshed_config })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "session configure takes distinct cwd, options, role, session mode, ephemeral tracking, and cache generation"
+    )]
     async fn configure(
         &mut self,
         cwd: &Path,
@@ -2680,6 +2684,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         session: AgentSession<'_>,
         ephemeral: &mut Vec<String>,
         on_ephemeral: &Option<EphemeralCleanup>,
+        options_cache_generation: u64,
     ) -> Result<()> {
         let lease = self.lease;
         let cancel = self.cancel;
@@ -2713,7 +2718,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         let cache = lease.client().default_options_cache();
         let cache_key = DefaultOptionsKey::new(lease.client().options_cache_server(), cwd);
         if !resumed {
-            cache.put_if_current(cache.generation(), cache_key.clone(), options);
+            cache.put_if_current(options_cache_generation, cache_key.clone(), options);
         }
         let mut cached_defaults = resumed.then(|| cache.get(&cache_key)).flatten();
         let allow_rpc_fallback = !reset_model && !reset_effort;
@@ -2770,9 +2775,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                     refreshed_config: true
                 }
             ) && options.current_effort.is_some()
-                && model
-                    .as_deref()
-                    .is_some_and(|target| model_before_select.as_deref() != Some(target));
+                && model.as_deref().is_some_and(|target| {
+                    model_before_select
+                        .as_deref()
+                        .is_some_and(|prev| prev != target)
+                });
             if reset_effort && !effort_reset_by_model_switch && options.current_model.is_none() {
                 self.refresh_options(cwd, options).await?;
             }
@@ -3401,6 +3408,7 @@ impl Manager {
                 prompt.session_prefix = Some(prompts::COORDINATOR_STATIC_PREFIX);
             }
             let cwd = std::path::absolute(args.dir)?;
+            let options_cache_generation = self.default_options_cache().generation();
             let lease = connect_session_cancellable(self, server, cancel).await?;
             let opened = open_session(
                 &lease,
@@ -3449,6 +3457,7 @@ impl Manager {
                         session,
                         &mut ephemeral,
                         &on_ephemeral,
+                        options_cache_generation,
                     )
                     .await?;
                 if !matches!(session, AgentSession::Ephemeral) {

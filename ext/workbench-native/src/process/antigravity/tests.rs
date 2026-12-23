@@ -3225,4 +3225,396 @@ mod probe_pool_tests {
         assert_eq!(read_count(), 1);
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configure_resumed_or_forked_reset_effort_probes_when_previous_model_unknown()
+    -> Result<()> {
+        let script = r#"
+            const assert = require('node:assert/strict');
+            const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
+            const FORKED = '60000000-0000-4000-8000-000000000001';
+            const PROBE = '60000000-0000-4000-8000-000000000002';
+            const appliedEffort = new Map();
+            require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+                const { id, method, params } = JSON.parse(line);
+                if (method === 'initialize') {
+                    return send({
+                        id,
+                        result: {
+                            protocolVersion: 1,
+                            agentInfo: { name: 'Antigravity ACP Server', version: '1.6.2' },
+                            agentCapabilities: { sessionCapabilities: { resume: {}, fork: {}, close: {} } },
+                        },
+                    });
+                }
+                if (method === 'session/resume' || method === 'session/fork') {
+                    const sid = method === 'session/fork' ? FORKED : params.sessionId;
+                    return send({
+                        id,
+                        result: {
+                            sessionId: sid,
+                            configOptions: [
+                                {
+                                    id: 'model',
+                                    category: 'model',
+                                    options: [
+                                        { value: 'm-target', name: 'Target' },
+                                        { value: 'm-other', name: 'Other' },
+                                    ],
+                                },
+                                {
+                                    id: 'thought_level',
+                                    category: 'thought_level',
+                                    currentValue: 'low',
+                                    options: [
+                                        { value: 'low', name: 'Low' },
+                                        { value: 'medium', name: 'Medium' },
+                                    ],
+                                },
+                            ],
+                        },
+                    });
+                }
+                if (method === 'session/new') {
+                    return send({
+                        id,
+                        result: {
+                            sessionId: PROBE,
+                            configOptions: [
+                                {
+                                    id: 'model',
+                                    category: 'model',
+                                    currentValue: 'm-other',
+                                    options: [
+                                        { value: 'm-target', name: 'Target' },
+                                        { value: 'm-other', name: 'Other' },
+                                    ],
+                                },
+                                {
+                                    id: 'thought_level',
+                                    category: 'thought_level',
+                                    currentValue: 'low',
+                                    options: [{ value: 'low', name: 'Low' }],
+                                },
+                            ],
+                        },
+                    });
+                }
+                if (method === 'session/set_config_option') {
+                    if (params.sessionId === PROBE) {
+                        assert.equal(params.configId, 'model');
+                        assert.equal(params.value, 'm-target');
+                        return send({
+                            id,
+                            result: {
+                                configOptions: [
+                                    {
+                                        id: 'model',
+                                        category: 'model',
+                                        currentValue: 'm-target',
+                                        options: [
+                                            { value: 'm-target', name: 'Target' },
+                                            { value: 'm-other', name: 'Other' },
+                                        ],
+                                    },
+                                    {
+                                        id: 'thought_level',
+                                        category: 'thought_level',
+                                        currentValue: 'medium',
+                                        options: [
+                                            { value: 'low', name: 'Low' },
+                                            { value: 'medium', name: 'Medium' },
+                                        ],
+                                    },
+                                ],
+                            },
+                        });
+                    }
+                    if (params.configId === 'model') {
+                        assert.equal(params.value, 'm-target');
+                        // Original session was already on m-target, so stale override 'low' remains.
+                        return send({
+                            id,
+                            result: {
+                                configOptions: [
+                                    {
+                                        id: 'model',
+                                        category: 'model',
+                                        currentValue: 'm-target',
+                                        options: [
+                                            { value: 'm-target', name: 'Target' },
+                                            { value: 'm-other', name: 'Other' },
+                                        ],
+                                    },
+                                    {
+                                        id: 'thought_level',
+                                        category: 'thought_level',
+                                        currentValue: 'low',
+                                        options: [
+                                            { value: 'low', name: 'Low' },
+                                            { value: 'medium', name: 'Medium' },
+                                        ],
+                                    },
+                                ],
+                            },
+                        });
+                    }
+                    assert.equal(params.configId, 'thought_level');
+                    appliedEffort.set(params.sessionId, params.value);
+                    return send({ id, result: {} });
+                }
+                if (method === 'session/prompt') {
+                    const effort = appliedEffort.get(params.sessionId) || 'stale';
+                    send({
+                        method: 'session/update',
+                        params: {
+                            sessionId: params.sessionId,
+                            update: {
+                                sessionUpdate: 'agent_message_chunk',
+                                content: { type: 'text', text: `effort:${effort}` },
+                            },
+                        },
+                    });
+                    return send({ id, result: { stopReason: 'end_turn' } });
+                }
+                if (method === 'session/close') return send({ id, result: {} });
+                assert.fail(`unexpected method ${method}`);
+            });
+        "#;
+        let role = RoleConfig {
+            cli: crate::process::Cli::Antigravity,
+            model: Some("m-target".into()),
+            effort: None,
+        };
+        for (session, fork_turn) in [
+            (
+                AgentSession::Resume {
+                    thread: ORIGINAL,
+                    session_model: None,
+                    model_override: false,
+                    effort_override: true,
+                },
+                None,
+            ),
+            (
+                AgentSession::Fork {
+                    thread: ORIGINAL,
+                    session_model: None,
+                    model_override: false,
+                    effort_override: true,
+                },
+                Some("reply-1"),
+            ),
+        ] {
+            let manager = Manager::new();
+            let (reply, ephemeral) = manager
+                .execute(
+                    node_config(script, ProcessMode::ProcessPerSession),
+                    Invocation {
+                        dir: Path::new("."),
+                        system_prompt: None,
+                        prompt: "go",
+                        schema: None,
+                        images: &[],
+                    },
+                    &role,
+                    session,
+                    CodexPolicy::ReadOnly,
+                    None,
+                    fork_turn,
+                    None,
+                    &Cancellation::default(),
+                    None,
+                    None,
+                    |_| {},
+                )
+                .await;
+            assert_eq!(reply?, "effort:medium");
+            assert_eq!(ephemeral.len(), 1, "expected lazy probe session");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn configure_new_session_does_not_backfill_cache_after_concurrent_clear() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let tmp = tempfile::tempdir()?;
+        let counter_path = tmp.path().join("concurrent-clear-count.txt");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let sync_port = listener.local_addr()?.port();
+
+        let script = r#"
+            const assert = require('node:assert/strict');
+            const fs = require('node:fs');
+            const net = require('node:net');
+            const args = process.argv.slice(1);
+            assert.equal(args[0], 'acp');
+            assert.ok(args.length === 1 || (args.length === 2 && args[1] === '--process-per-session'));
+            const counterFile = process.env.ACP_COUNTER_FILE;
+            const syncPort = Number(process.env.ACP_SYNC_PORT);
+            const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
+            const uuids = [
+                '70000000-0000-4000-8000-000000000001',
+                '70000000-0000-4000-8000-000000000002',
+            ];
+            require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+                const { id, method, params } = JSON.parse(line);
+                if (method === 'initialize') {
+                    return send({
+                        id,
+                        result: {
+                            protocolVersion: 1,
+                            agentCapabilities: { sessionCapabilities: { close: {} } },
+                        },
+                    });
+                }
+                if (method === 'session/new') {
+                    const prev = fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0;
+                    const next = prev + 1;
+                    fs.writeFileSync(counterFile, String(next));
+                    const reply = () => send({
+                        id,
+                        result: {
+                            sessionId: uuids[(next - 1) % uuids.length],
+                            configOptions: [
+                                {
+                                    id: 'model',
+                                    category: 'model',
+                                    currentValue: next === 1 ? 'stale-account-model' : 'fresh-account-model',
+                                    options: [
+                                        {
+                                            value: next === 1 ? 'stale-account-model' : 'fresh-account-model',
+                                            name: next === 1 ? 'Stale Account' : 'Fresh Account',
+                                        },
+                                    ],
+                                },
+                                {
+                                    id: 'thought_level',
+                                    category: 'thought_level',
+                                    currentValue: next === 1 ? 'low' : 'high',
+                                    options: [
+                                        {
+                                            value: next === 1 ? 'low' : 'high',
+                                            name: next === 1 ? 'Low' : 'High',
+                                        },
+                                    ],
+                                },
+                            ],
+                        },
+                    });
+                    if (next === 1) {
+                        const sock = net.createConnection({ host: '127.0.0.1', port: syncPort }, () => {
+                            sock.write('opened\n');
+                        });
+                        let buf = '';
+                        sock.setEncoding('utf8');
+                        sock.on('data', chunk => {
+                            buf += chunk;
+                            if (buf.includes('go\n')) {
+                                sock.end();
+                                reply();
+                            }
+                        });
+                        return;
+                    }
+                    return reply();
+                }
+                if (method === 'session/prompt') {
+                    send({
+                        method: 'session/update',
+                        params: {
+                            sessionId: params.sessionId,
+                            update: {
+                                sessionUpdate: 'agent_message_chunk',
+                                content: { type: 'text', text: 'ok' },
+                            },
+                        },
+                    });
+                    return send({ id, result: { stopReason: 'end_turn' } });
+                }
+                if (method === 'session/close') return send({ id, result: {} });
+                assert.fail(`unexpected method ${method}`);
+            });
+        "#;
+        let mut light = node_config(script, ProcessMode::SingleProcess);
+        light.env.insert(
+            "ACP_COUNTER_FILE".into(),
+            Some(counter_path.as_os_str().to_owned()),
+        );
+        light
+            .env
+            .insert("ACP_SYNC_PORT".into(), Some(sync_port.to_string().into()));
+        let heavy = light
+            .clone()
+            .with_process_mode(ProcessMode::ProcessPerSession);
+        let read_count = || -> usize {
+            std::fs::read_to_string(&counter_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse().ok())
+                .unwrap_or(0)
+        };
+
+        let manager = Manager::new();
+        let role = RoleConfig::default();
+        let cancel = Cancellation::default();
+        let ((exec_res, _), clear_res) = tokio::join!(
+            manager.execute(
+                heavy,
+                Invocation {
+                    dir: tmp.path(),
+                    system_prompt: None,
+                    prompt: "go",
+                    schema: None,
+                    images: &[],
+                },
+                &role,
+                AgentSession::New,
+                CodexPolicy::ReadOnly,
+                None,
+                None,
+                None,
+                &cancel,
+                None,
+                None,
+                |_| {},
+            ),
+            async {
+                let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .context("session/new did not reach sync barrier")??;
+                let (reader_half, mut writer_half) = stream.split();
+                let mut reader = BufReader::new(reader_half);
+                let mut line = String::new();
+                timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                    .await
+                    .context("session/new did not signal opened")??;
+                assert_eq!(line.trim(), "opened");
+                manager.clear_default_options_cache();
+                writer_half.write_all(b"go\n").await?;
+                writer_half.flush().await?;
+                anyhow::Ok(())
+            },
+        );
+        clear_res?;
+        assert_eq!(exec_res?, "ok");
+        assert_eq!(read_count(), 1);
+
+        // Concurrent clear bumped generation before open_session finished, so options() must not see stale snapshot.
+        let (fresh_opts, eph_fresh) = manager.options(light.clone(), tmp.path(), None, None).await;
+        let fresh_opts = fresh_opts?;
+        assert_eq!(eph_fresh.len(), 1);
+        assert_eq!(read_count(), 2);
+        assert_eq!(
+            serde_json::to_value(&fresh_opts)?["models"][0]["id"],
+            "fresh-account-model"
+        );
+
+        // Fresh snapshot populated without concurrent clear is reused on subsequent lookup.
+        let (cached_opts, eph_cached) = manager.options(light, tmp.path(), None, None).await;
+        assert_eq!(cached_opts?, fresh_opts);
+        assert!(eph_cached.is_empty());
+        assert_eq!(read_count(), 2);
+        Ok(())
+    }
 }
