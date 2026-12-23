@@ -6,7 +6,7 @@ import type {ChatSkill} from '../../shared/skills';
 import {errorCode,formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../shared/request';
 
 import type {
-  BoardPost,DeliveryError,DiffOptions,DiffResponse,FederationBindings,
+  BoardPost,DeliveryError,DiffOptions,DiffResponse,DiffSide,FederationBindings,
   PeerRole,RepoInspectorItem,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,Requirement,
   SessionSearchHit,SessionSearchQuery,StoreConfirmFn,StoreNotifyFn,TaskRow
 } from './repoTypes';
@@ -1120,7 +1120,7 @@ export function createRepoStore(options:{
       inspectorStack.update(stack=>{
         if(options?.push && stack.length){
           const top=stack.at(-1)!;
-          if(top.kind===item.kind && top.task===item.task && top.file===item.file && top.postId===item.postId)return stack;
+          if(top.kind===item.kind && top.task===item.task && top.file===item.file && top.line===item.line && (top.side??'new')===(item.side??'new') && top.postId===item.postId)return stack;
           return [...stack,item];
         }
         if(options?.replace && stack.length){
@@ -1162,10 +1162,16 @@ export function createRepoStore(options:{
     if(current && current.kind!=='source')closeInspector();
   }
 
-  function openWideDiff(file?:string,task?:string){
+  function openWideDiff(file?:string,task?:string,location?:{line?:number;side?:DiffSide}){
     if(!canInspectTasks())return;
     diffExpanded.set(true);
-    openInspector({kind:'diff',file,task});
+    openInspector({
+      kind:'diff',
+      file,
+      task,
+      ...(location?.line!==undefined?{line:location.line}:{}),
+      ...(location?.side!==undefined?{side:location.side}:{})
+    });
   }
 
   function closeWideDiff(){

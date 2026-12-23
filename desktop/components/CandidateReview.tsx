@@ -1,11 +1,13 @@
 import {computed,Text,View,type ViewStyle} from 'nsh';
+import {Button} from 'nsh/base';
 import type {CandidateReviewTarget} from '../../shared/request';
 import {
   Action,AppCheckbox,Glyph,StatusDot,captionClass,chatType,codeFont,color,
-  formatDuration,layoutSpace,mobileMinimalCardSurface,tabular,typeClass,typeScale,type SemanticTone
+  focusRingClass,formatDuration,hapticImpact,layoutSpace,mobileMinimalCardSurface,
+  pressScale,pressTransition,space,tabular,tooltip,typeClass,typeScale,type SemanticTone
 } from '../../shared/ui';
 import {cardActionRow,CoordinatorAction} from './CoordinatorAction';
-import {canReviewCandidate,candidateReviewLabel,type RepoStore,type Requirement} from '../store/repoStore';
+import {canReviewCandidate,candidateReviewLabel,type DiffSide,type RepoStore,type Requirement} from '../store/repoStore';
 
 export type CandidateReviewRecord=NonNullable<Requirement['candidateReview']>;
 
@@ -18,6 +20,12 @@ export function candidateReviewStateKey(
 
 function findingLocation(item:{path:string;startLine:number;endLine:number}):string{
   return item.path+':'+item.startLine+(item.endLine>item.startLine?'-'+item.endLine:'');
+}
+
+function findingTarget(item:{path:string;startLine:number}):{path:string;line:number}|null{
+  const path=item.path.trim().replace(/\\/g,'/').replace(/^\.\//,'');
+  const line=Number.isFinite(item.startLine) && item.startLine>=1?Math.trunc(item.startLine):0;
+  return path && line>=1?{path,line}:null;
 }
 
 function CandidateReviewHeading(p:{repo:RepoStore;review:CandidateReviewRecord;now:()=>number;canMerge:boolean;compact:boolean;canReview:boolean}){
@@ -52,6 +60,7 @@ export type ReviewCardProps={
   now:()=>number;
   compact:boolean;
   canMerge:boolean;
+  openDiff?:(file?:string,line?:number,side?:DiffSide)=>void;
 };
 
 /** Creates a reactive advisory AI candidate code-review card with selective finding submission. */
@@ -76,7 +85,7 @@ export function createCandidateReviewCard(repo:RepoStore){
   });
   return (p:ReviewCardProps)=><Each of={entries()} key={entry=>entry.key}>{entry=><CandidateReview
     repo={repo} target={entry().target} review={entry().review}
-    now={p.now} compact={p.compact} canMerge={p.canMerge}/>}</Each>;
+    now={p.now} compact={p.compact} canMerge={p.canMerge} openDiff={p.openDiff}/>}</Each>;
 }
 
 function CandidateReview(p:ReviewCardProps & {
@@ -167,22 +176,50 @@ function CandidateReview(p:ReviewCardProps & {
               <Each of={findings()} key={f=>f.id}>{item=>{
                 const checked=computed(()=>selectedFindingSet().has(item().id));
                 const location=computed(()=>findingLocation(item()));
-                return <AppCheckbox align="start" touch={p.compact} accessibilityLabel={item().title} accessibilityHint={location()+' '+item().body} checked={checked()} disabled={unavailable()}
-                  onChange={e=>{
-                    const id=item().id;
-                    const current=selectedFindings();
-                    r.setCandidateReviewState(reviewKey(),{
-                      editedFindings:e.checked?(selectedFindingSet().has(id)?current:[...current,id]):current.filter(v=>v!==id)
-                    });
-                  }}
-                  class="py-2"
-                  style={p.compact?undefined:{minHeight:38}}>
-                  <View class="flex-1 gap-1" style={{minWidth:0}}>
-                    <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0}}>{item().title}</Text>
-                    <Text class={captionClass} style={codeFont}>{location()}</Text>
-                    <Text class="text-foreground" style={{...typeScale.label,fontWeight:400}}>{item().body}</Text>
-                  </View>
-                </AppCheckbox>;
+                const jumpTarget=computed(()=>p.openDiff && p.target.candidate?findingTarget(item()):null);
+                const touch=()=>p.compact || r.mobile;
+                return <View class="gap-1" style={{minWidth:0}}>
+                  <AppCheckbox align="start" touch={p.compact} accessibilityLabel={item().title} accessibilityHint={location()+' '+item().body} checked={checked()} disabled={unavailable()}
+                    onChange={e=>{
+                      const id=item().id;
+                      const current=selectedFindings();
+                      r.setCandidateReviewState(reviewKey(),{
+                        editedFindings:e.checked?(selectedFindingSet().has(id)?current:[...current,id]):current.filter(v=>v!==id)
+                      });
+                    }}
+                    class={jumpTarget()?'pt-2 pb-1':'py-2'}
+                    style={p.compact?undefined:{minHeight:38}}>
+                    <View class="flex-1 gap-1" style={{minWidth:0}}>
+                      <Text class={`${typeClass.label} text-foreground`} style={{minWidth:0}}>{item().title}</Text>
+                      <If when={!jumpTarget()}>
+                        <Text class={captionClass} style={codeFont}>{location()}</Text>
+                      </If>
+                      <Text class="text-foreground" style={{...typeScale.label,fontWeight:400}}>{item().body}</Text>
+                    </View>
+                  </AppCheckbox>
+                  <If when={jumpTarget()}>{target=>
+                    <View class="flex-row items-center pb-2" style={{paddingLeft:space.gutter,minWidth:0}}>
+                      <Button testID={'candidate-review-finding-jump-'+item().id}
+                        accessibilityLabel={'在代码改动中定位 '+location()}
+                        accessibilityHint={'跳转到 '+location()}
+                        tooltip={tooltip('在代码改动中定位 '+location())}
+                        hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
+                        onPress={()=>{
+                          hapticImpact('light');
+                          p.openDiff?.(target().path,target().line,'new');
+                        }}
+                        class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-card border border-border/70 hover:bg-muted active:bg-accent ${focusRingClass}`}
+                        activeStyle={pressScale()}
+                        style={{minHeight:touch()?28:24,maxWidth:'100%',minWidth:0,...pressTransition()}}>
+                        <View style={{flexShrink:0}}><Glyph name="fileDiff" size={12} tone="link"/></View>
+                        <Text class={`${typeClass.caption} text-link font-medium`}
+                          style={{...codeFont,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                          {location()}
+                        </Text>
+                      </Button>
+                    </View>
+                  }</If>
+                </View>;
               }}</Each>
             </View>
           </If>

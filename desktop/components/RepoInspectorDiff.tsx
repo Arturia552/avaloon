@@ -1,5 +1,5 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,effect,linkedSignal,List,platform,reduceMotion,resource,safeArea,signal,Text,untracked,View,windowSize,type CompositeAnimation,type JSX} from 'nsh';
-import {Button,DiffView,type DiffFile,type DiffHunk,type DiffLayout,type DiffLineRange,type DiffStats,type DiffViewRef} from 'nsh/base';
+import {Button,DiffView,type DiffFile,type DiffHunk,type DiffLayout,type DiffLineRange,type DiffSide,type DiffStats,type DiffViewRef} from 'nsh/base';
 import {
   APP_SHEET_DETENTS,Action,AppPopover,AppScroll,AppSelect,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,CompactIconButton,Glyph,IconButton,Spinner,StatusDot,TopProgressBar,
   captionClass,chatType,codeFont,createRetainedValue,focusRingClass,hapticImpact,layoutSpace,mobileGlassCardSurface,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
@@ -9,7 +9,7 @@ import {formatAccessError} from '../../shared/request';
 import {
   createDiffViewIndex,extractFileDiff,lineSpan,parsePatchStats,selectedLineCodeReference
 } from '../store/diffReference';
-import {getTaskSpec,type DiffFileStat,type RepoStore} from '../store/repoStore';
+import {getTaskSpec,type DiffFileStat,type RepoInspectorItem,type RepoStore} from '../store/repoStore';
 import {InspectorEmptyCard,diffableTasksFor,diffTaskId,splitPathParts,taskActivity,taskTone} from './inspectorShared';
 
 function DiffStatColumns(p:{added:number;removed:number;binary?:boolean;compact?:boolean}){
@@ -161,6 +161,26 @@ export function diffSelectLineOnPress(mobileRepo:boolean,isDesktop=platform.desk
   return mobileRepo || !isDesktop;
 }
 
+function validSourceLine(line:number|undefined):number|undefined{
+  return typeof line==='number' && Number.isFinite(line) && line>=1?Math.trunc(line):undefined;
+}
+
+function revealDiffTarget(
+  current:DiffViewRef,
+  path:string,
+  line:number|undefined,
+  side:DiffSide|undefined,
+  scrollFallback:boolean
+){
+  const targetLine=validSourceLine(line);
+  if(targetLine===undefined){
+    current.scrollToFile(path);
+    return;
+  }
+  if(scrollFallback)current.scrollToFile(path);
+  current.revealLine(side??'new',Math.max(0,targetLine-1),{path,vertical:'center'});
+}
+
 /** Candidate/worktree diff viewer supporting per-file filtering, line-range selection, and code quote insertion. */
 export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:boolean;mobileGlass?:boolean;topInset?:()=>number;bottomInset?:()=>number}){
   const r=p.repo;
@@ -180,7 +200,8 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
     return parts;
   }
   let fileRequestSeq=0;
-  let scrolledTarget='';
+  let handledTarget:RepoInspectorItem|null=null;
+  let fetchedTarget:RepoInspectorItem|null=null;
   let disposed=false;
 
   const diffableTasks=computed(()=>diffableTasksFor(r));
@@ -409,7 +430,8 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
       lastPatch=res;
       fileCache=new Map();
       pathPartsCache=new Map();
-      scrolledTarget='';
+      handledTarget=null;
+      fetchedTarget=null;
       fileRequestSeq++;
       if(untracked(r.diffFilePickerOpen)){
         queueMicrotask(()=>{
@@ -417,15 +439,38 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
         });
       }
     }
-    const doc=scope(),target=r.activeInspector()?.file;
-    if(file() || !res)return;
+    const item=r.activeInspector();
+    const target=item?.kind==='diff'?item.file:undefined;
+    const targetLine=item?.kind==='diff'?validSourceLine(item.line):undefined;
+    const targetSide=item?.kind==='diff'?item.side:undefined;
+    const activeFile=file();
+    const doc=scope();
+    if(!res || patch.loading())return;
     let stale=false;
     if(!doc){
-      if(target && target!==scrolledTarget && !res.diff && res.truncated && res.files?.some(f=>f.path===target)){
+      if(!item || !target || handledTarget===item || fetchedTarget===item)return;
+      const path=currentPath(target);
+      if(activeFile){
+        if(activeFile===path){
+          if(filePatch()!==null)handledTarget=item;
+          return;
+        }
+        if(fileStats().some(f=>f.path===path)){
+          queueMicrotask(()=>{
+            if(stale || disposed || untracked(patch)!==res || fetchedTarget===item)return;
+            fetchedTarget=item;
+            void selectFile(path);
+          });
+        }else{
+          handledTarget=item;
+        }
+        return ()=>{stale=true;};
+      }
+      if(!res.diff && res.truncated && res.files?.some(f=>f.path===path)){
         queueMicrotask(()=>{
-          if(stale || disposed || untracked(patch)!==res || untracked(file) || scrolledTarget===target)return;
-          scrolledTarget=target;
-          void selectFile(target);
+          if(stale || disposed || untracked(patch)!==res || untracked(file) || fetchedTarget===item)return;
+          fetchedTarget=item;
+          void selectFile(path);
         });
       }
       return ()=>{stale=true;};
@@ -434,15 +479,32 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
       if(stale)return;
       const list=await doc.files();
       if(stale || disposed || doc!==scope())return;
-      fullFiles.set(list);
-      if(!target || scrolledTarget===target)return;
+      if(!activeFile)fullFiles.set(list);
+      if(!item || !target || handledTarget===item)return;
       const path=currentPath(target);
-      if(list.some(f=>f.path===path)){
-        scrolledTarget=target;
-        doc.current.scrollToFile(path);
-      }else if(res.truncated && fileStats().some(f=>f.path===path)){
-        scrolledTarget=target;
+      if(activeFile){
+        if(activeFile===path){
+          const resolved=list.find(f=>f.path===path)?.path ?? list[0]?.path ?? path;
+          handledTarget=item;
+          revealDiffTarget(doc.current,resolved,targetLine,targetSide,false);
+        }else if(fetchedTarget!==item && fileStats().some(f=>f.path===path)){
+          fetchedTarget=item;
+          void selectFile(path);
+        }else if(fetchedTarget!==item){
+          handledTarget=item;
+        }
+        return;
+      }
+      const inList=list.some(f=>f.path===path);
+      const isTruncatedTail=res.truncated && targetLine!==undefined && list.length>0 && list.at(-1)?.path===path && fileStats().some(f=>f.path===path);
+      if(inList && (!isTruncatedTail || fetchedTarget===item)){
+        handledTarget=item;
+        revealDiffTarget(doc.current,path,targetLine,targetSide,true);
+      }else if(res.truncated && fetchedTarget!==item && fileStats().some(f=>f.path===path)){
+        fetchedTarget=item;
         void selectFile(path);
+      }else if(!inList){
+        handledTarget=item;
       }
     });
     return ()=>{stale=true;};

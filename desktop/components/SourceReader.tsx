@@ -4,6 +4,7 @@ import {formatAccessError} from '../../shared/request';
 import {sourceCodeReference,type SourceSelection} from '../store/diffReference';
 import {
   isRequirementActive,
+  type RepoInspectorItem,
   type RepoStore,
   type SourceReadResponse,
   type SourceTarget,
@@ -111,6 +112,10 @@ function lineLabel({startLine,endLine}:Pick<SourceSelection,'startLine'|'endLine
   return startLine===endLine?'L'+startLine:'L'+startLine+'-L'+endLine;
 }
 
+function validSourceLine(line:number|undefined):number|undefined{
+  return typeof line==='number' && Number.isFinite(line) && line>=1?Math.trunc(line):undefined;
+}
+
 function isUnsupportedSourceRoute(error:unknown):boolean{
   const msg=formatAccessError(error);
   return /(?:unknown|unsupported)\s+route|(?:unknown|unsupported)\s+\/source\/read|此操作仅在桌面端可用|^404\b/i.test(msg);
@@ -169,6 +174,7 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
 
   let disposed=false;
   let latestEditor:EditorRef|null=null;
+  let revealedItem:RepoInspectorItem|null=null;
   let revisionSyncSeq=0;
   let draftSyncSeq=0;
   cleanup(()=>{
@@ -176,6 +182,20 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
     revisionSyncSeq++;
     draftSyncSeq++;
     latestEditor=null;
+    revealedItem=null;
+  });
+
+  function revealTargetLine(editor:EditorRef|null,item:RepoInspectorItem|null){
+    if(disposed || !editor || !item || item===revealedItem || item.kind!=='source' || item.file!==p.path)return;
+    const line=validSourceLine(item.line);
+    revealedItem=item;
+    if(line!==undefined)editor.revealLineAtTop(Math.max(0,line-1));
+  }
+
+  effect(()=>{
+    const item=r.activeInspector();
+    if(source()===undefined)return;
+    revealTargetLine(latestEditor,item);
   });
 
   const baseContent=()=>source()?.content??'';
@@ -419,7 +439,10 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
     <If when={source()!==undefined}>
       <AppCodeEditor class="flex-1" style={{minWidth:0,minHeight:0}} accessibilityLabel={'源码 '+p.path}
         value={currentText()} language={p.path} readOnly={!editing() || saving()} lineNumbers softWrap={false}
-        ref={editor=>{latestEditor=editor;}}
+        ref={editor=>{
+          latestEditor=editor;
+          if(editor && untracked(source)!==undefined)revealTargetLine(editor,untracked(r.activeInspector));
+        }}
         onChange={e=>{
           if(!editing())return;
           draft.set(e.value);
@@ -432,7 +455,11 @@ function SourceDocument(p:{repo:RepoStore;root:string;path:string;compact?:boole
 }
 
 export function SourceReader(p:ReaderProps){
-  const initialFile=computed(()=>p.repo.activeInspector()?.kind==='source'?(p.repo.activeInspector()?.file??''):'');
+  const sourceInspector=computed(()=>{
+    const item=p.repo.activeInspector();
+    return item?.kind==='source'?item:null;
+  });
+  const initialFile=computed(()=>sourceInspector()?.file??'');
   let lastRoot=untracked(()=>p.root);
   let lastFile=untracked(initialFile);
   const file=linkedSignal<string>(()=>{
@@ -453,13 +480,14 @@ export function SourceReader(p:ReaderProps){
   const stacked=()=>width()<360;
   let lastShowTree=true;
   let lastAutoHideRoot=untracked(()=>p.root);
-  let lastAutoHideTarget=untracked(initialFile);
+  let lastAutoHideItem:RepoInspectorItem|null=untracked(sourceInspector);
   const showTree=linkedSignal<boolean>(()=>{
     const currentRoot=p.root;
-    const target=initialFile();
+    const item=sourceInspector();
+    const target=item?.file??'';
     if(currentRoot!==lastAutoHideRoot){
       lastAutoHideRoot=currentRoot;
-      lastAutoHideTarget=target;
+      lastAutoHideItem=item;
       if(!target){
         lastShowTree=true;
         return true;
@@ -470,8 +498,8 @@ export function SourceReader(p:ReaderProps){
       }
       return lastShowTree;
     }
-    if(target && target!==lastAutoHideTarget){
-      lastAutoHideTarget=target;
+    if(target && item!==lastAutoHideItem){
+      lastAutoHideItem=item;
       if(untracked(stacked)){
         lastShowTree=false;
         return false;
@@ -491,11 +519,11 @@ export function SourceReader(p:ReaderProps){
   function open(path:string){
     batch(()=>{
       lastFile=path;
-      lastAutoHideTarget=path;
       file.set(path);
       if(p.repo.activeInspector()?.kind==='source' && p.repo.activeInspector()?.file!==path){
         p.repo.openInspector({kind:'source',file:path},{replace:true});
       }
+      lastAutoHideItem=untracked(sourceInspector);
       if(stacked()){
         lastShowTree=false;
         showTree.set(false);

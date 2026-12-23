@@ -13,6 +13,7 @@ import {SessionAgentFields} from './SessionAgentFields';
 import {createSessionSettingsState,SessionSettingsMenuItems,SessionSettingsPopover,type SkipVerificationTarget} from './SessionSettingsPopover';
 import {ComposerSkillTags,SkillInput} from './SkillInput';
 import {createComposerPredictController} from '../store/composerPredictStore';
+import {parseCodeReferenceTarget} from '../store/diffReference';
 import {isRequirementActive,type RepoStore} from '../store/repoStore';
 
 export type SelectedOption={index:number;label:string};
@@ -995,6 +996,8 @@ export function RepoComposer(p:{
                 <Each of={codeRefs()} key={item=>item.id}>
                   {item=>{
                     const highlighted=()=>highlightedCodeRefId()===item().id;
+                    const target=computed(()=>parseCodeReferenceTarget(item()));
+                    const isSource=()=>target().kind==='source';
                     return <View testID={'composer-code-ref-'+item().id}
                       class="flex-row items-center gap-1 pl-2 pr-1 border"
                       classList={{
@@ -1005,12 +1008,28 @@ export function RepoComposer(p:{
                         maxWidth:'100%',minHeight:isCompactChip()?28:26,borderRadius:radius.composerInner,
                         ...(reduceMotion()?{}:{transitionProperty:'background-color, border-color',transitionDuration:motion.fast})
                       }}>
-                      <Button accessibilityLabel={(item().id.endsWith('#source')?'在源码中查看 ':'在代码改动中查看 ')+item().label}
-                        tooltip={tooltip((item().id.endsWith('#source')?'定位源码\n\n':'定位改动\n\n')+item().text)}
+                      <Button accessibilityLabel={(isSource()?'在源码中查看 ':'在代码改动中查看 ')+item().label}
+                        tooltip={tooltip((isSource()?'定位源码\n\n':'定位改动\n\n')+item().text)}
                         hitSlop={codeRefJumpHitSlop()}
-                        onPress={()=>item().id.endsWith('#source')
-                          ? r.openInspector({kind:'source',file:item().path})
-                          : (p.compact()?r.openInspector({kind:'diff',file:item().path}):r.openWideDiff(item().path))}
+                        onPress={()=>{
+                          const loc=target();
+                          if(loc.kind==='source'){
+                            r.openInspector({kind:'source',file:loc.path,...(loc.line!==undefined?{line:loc.line}:{})});
+                          }else if(p.compact()){
+                            r.openInspector({
+                              kind:'diff',
+                              file:loc.path,
+                              ...(loc.line!==undefined?{line:loc.line}:{}),
+                              ...(loc.line!==undefined && loc.side!==undefined?{side:loc.side}:{})
+                            });
+                          }else{
+                            r.openWideDiff(
+                              loc.path,
+                              undefined,
+                              loc.line!==undefined?{line:loc.line,side:loc.side}:undefined
+                            );
+                          }
+                        }}
                         class={'px-1 py-1 rounded hover:bg-hit active:bg-hit '+focusRingClass}
                         activeStyle={pressScale()}
                         style={{flexShrink:1,minWidth:0,...pressTransition()}}>

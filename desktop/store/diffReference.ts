@@ -11,6 +11,7 @@ type Line={number:number;text:string};
 type FileLines={path:string;old:Line[];new:Line[]};
 
 export type CodeReference={id:string;path:string;label:string;text:string};
+export type CodeReferenceTarget={kind:'diff'|'source';path:string;line?:number;side?:DiffSide};
 export type SourceSelection={path:string;startLine:number;endLine:number;text:string};
 export type PatchFileStat={path:string;added:number;removed:number;binary?:boolean};
 export type DiffAnnotationTarget={side:DiffSide;line:number};
@@ -588,4 +589,63 @@ export function hunkReference(files:FileLines[],h:DiffHunk){
 
 export function lineReference(files:FileLines[],range:DiffLineRange){
   return lineCodeReference(files,range)?.text??'';
+}
+
+function parsePositiveLine(raw:string|undefined):number|undefined{
+  if(!raw)return undefined;
+  const line=Number(raw);
+  return Number.isSafeInteger(line) && line>=1?line:undefined;
+}
+
+function parseReferenceLine(text:string,path:string,allowMulti:boolean):number|undefined{
+  if(!text)return undefined;
+  if(path && text.startsWith(path)){
+    const match=/^:L(\d+)(?:-L(\d+))?(?: \(\+\d+\))?(?:,|$)/.exec(text.slice(path.length));
+    if(match)return parsePositiveLine(match[1]);
+  }
+  if(allowMulti){
+    const multiMatch=/:L(\d+)(?:-L(\d+))?,/.exec(text);
+    if(multiMatch)return parsePositiveLine(multiMatch[1]);
+  }
+  const tailMatch=/:L(\d+)(?:-L(\d+))?(?: \(\+\d+\))?$/.exec(text);
+  return parsePositiveLine(tailMatch?.[1]);
+}
+
+export function parseCodeReferenceTarget(ref:Pick<CodeReference,'id'|'path'|'label'>):CodeReferenceTarget{
+  const id=ref.id??'';
+  const hash=id.lastIndexOf('#');
+  const suffix=hash>=0?id.slice(hash+1):'';
+  let kind:'diff'|'source'='diff';
+  let side:DiffSide|undefined='new';
+  let idHead=id;
+  if(suffix==='source'){
+    kind='source';
+    side=undefined;
+    idHead=id.slice(0,hash);
+  }else if(suffix==='old' || suffix==='new'){
+    side=suffix;
+    idHead=id.slice(0,hash);
+  }else{
+    const hunk=/^(\d+),(\d+),(\d+),(\d+)$/.exec(suffix);
+    if(hunk){
+      const oldLines=Number(hunk[2]);
+      const newLines=Number(hunk[4]);
+      side=newLines===0 && oldLines>0?'old':'new';
+      idHead=id.slice(0,hash);
+    }
+  }
+  const rawPath=ref.path??'';
+  const line=parseReferenceLine(ref.label??'',rawPath,false)??parseReferenceLine(idHead,rawPath,true);
+  let path=rawPath;
+  if(!path){
+    const sourceText=ref.label || idHead;
+    const stripped=sourceText.split(/:L\d+(?:-L\d+)?(?: \(\+\d+\))?(?:,|$)/)[0];
+    if(stripped)path=stripped;
+  }
+  return {
+    kind,
+    path,
+    ...(line!==undefined?{line}:{}),
+    ...(side!==undefined?{side}:{})
+  };
 }

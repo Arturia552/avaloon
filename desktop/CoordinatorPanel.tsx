@@ -26,7 +26,7 @@ import {createThreadListSource,type ThreadListSource} from './store/threadListSo
 import {
   getMessageAttachments,getPlanTasks,getTaskSpec,hasCandidateConflict,hasDiscussionPlan,
   isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,shouldShowCandidate,
-  type AnalysisGroup,type AnalysisStep,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
+  type AnalysisGroup,type AnalysisStep,type DiffSide,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
 } from './store/repoStore';
 
 export {reqStateLabels as labels} from './store/repoStore';
@@ -585,9 +585,9 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     }
   };
   const mergeQuestionDisabled=()=>req()?.state==='planning';
-  const openCandidateDiff=(file?:string)=>p.compact()
-    ? r.openInspector({kind:'diff',...(file?{file}:{})})
-    : r.openWideDiff(file);
+  const openCandidateDiff=(file?:string,line?:number,side?:DiffSide)=>p.compact()
+    ? r.openInspector({kind:'diff',...(file?{file}:{}),...(line!==undefined?{line}:{}),...(side!==undefined?{side}:{})})
+    : r.openWideDiff(file,undefined,line!==undefined || side!==undefined?{line,side}:undefined);
   const showCandidate=computed(()=>shouldShowCandidate(req(),work()));
 
   function setAtEnd(value:boolean){

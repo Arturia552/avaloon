@@ -9,7 +9,7 @@ import {
 import {
   candidateReviewLabel,deliveryGuidance,hasCandidateConflict,parseDeliveryError,reqStateLabels,
   skipFullVerificationOf,skipModuleVerificationOf,
-  type AutoResolvedConflicts,type RepoStore
+  type AutoResolvedConflicts,type DiffSide,type RepoStore
 } from '../store/repoStore';
 import {CandidateActions,cardActionRow,CoordinatorAction} from './CoordinatorAction';
 import {createCandidateReviewCard} from './CandidateReview';
@@ -62,7 +62,7 @@ export type CandidateCardProps={
   repo:RepoStore;
   compact:boolean;
   now:()=>number;
-  openDiff:(file?:string)=>void;
+  openDiff:(file?:string,line?:number,side?:DiffSide)=>void;
   onPreview?:OpenPreviewFn;
   milestoneScan?:string;
   deliveredCheckScale?:AnimatedValue;
@@ -392,7 +392,7 @@ export function CandidateCard(p:CandidateCardProps){
             </If>
 
             <If when={hasVisibleReview()}>
-              <ReviewCard now={p.now} compact={p.compact} canMerge={guidance().primary==='merge' && !r.busy()}/>
+              <ReviewCard now={p.now} compact={p.compact} canMerge={guidance().primary==='merge' && !r.busy()} openDiff={p.openDiff}/>
             </If>
 
             <If when={autoResolved()}>{info=><View testID="candidate-auto-resolved-conflicts"
@@ -574,7 +574,7 @@ export function CandidateCard(p:CandidateCardProps){
           <CandidateVisualEvidence repo={r} compact={p.compact} onPreview={p.onPreview} allowRework={false}/>
 
           <If when={expanded() && hasVisibleReview()}>
-            <ReviewCard now={p.now} compact={p.compact} canMerge={false}/>
+            <ReviewCard now={p.now} compact={p.compact} canMerge={false} openDiff={p.openDiff}/>
           </If>
 
           <If when={canStopBuild()}>

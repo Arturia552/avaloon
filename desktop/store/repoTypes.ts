@@ -1,3 +1,4 @@
+import type {DiffSide} from 'nsh/base';
 import type {AgentConfig,SessionAgents} from '../../shared/agents';
 import type {ChoiceQuestion} from '../../shared/chat';
 import type {TaskActivity,TaskSpec} from '../../shared/tasks';
@@ -7,7 +8,7 @@ import type {
 } from '../../shared/remote-protocol';
 import type {CodeReference} from './diffReference';
 
-export type {CodeReference,PeerRole,RemotePeerSummary};
+export type {CodeReference,DiffSide,PeerRole,RemotePeerSummary};
 export type FederationBindings={
   isActiveMachine?:()=>boolean;
   optimisticLock?:()=>boolean;
@@ -140,7 +141,7 @@ export type SourceTarget='candidate'|'workspace';
 export type SourceReadResponse={content:string;target:SourceTarget;writable:boolean};
 export type SourceWriteResponse={ok:boolean;target:SourceTarget;candidate:string|null};
 export type RepoInspectorTab='tasks'|'board'|'diff'|'source';
-export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;file?:string;postId?:number};
+export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;file?:string;line?:number;side?:DiffSide;postId?:number};
 export type DiffFileStat={path:string;added:number;removed:number;binary?:boolean};
 export type DiffOptions={file?:string;indexOnly?:boolean};
 export type DiffResponse={
