@@ -295,6 +295,107 @@ pub(super) fn safe_test_path(path: &str) -> bool {
         .all(|c| c.is_alphanumeric() || "/._- ".contains(c))
 }
 
+pub(super) fn safe_changed_base(base: &str) -> bool {
+    !base.is_empty()
+        && !base.starts_with('-')
+        && !base.starts_with('/')
+        && !base.ends_with('/')
+        && !base.ends_with('.')
+        && !base.ends_with(".lock")
+        && !base.contains("..")
+        && !base.contains("//")
+        && base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+}
+
+fn version_pins_pre_0_11(req: &str) -> bool {
+    let req = req.trim();
+    if req.contains(',') || req.starts_with('>') || req.starts_with('*') {
+        return false;
+    }
+    let bare = req.trim_start_matches(['=', '^', '~', '<']).trim_start();
+    let mut parts = bare.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts
+        .next()
+        .and_then(|s| s.split(['-', '+']).next())
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    major == 0 && minor < 11
+}
+
+fn cargo_pins_pre_0_11(manifest: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(manifest) else {
+        return false;
+    };
+    let Ok(doc) = toml_edit::ImDocument::parse(raw) else {
+        return false;
+    };
+    let dep = doc
+        .get("dependencies")
+        .and_then(|deps| deps.get("nsh-core"))
+        .or_else(|| {
+            doc.get("workspace")
+                .and_then(|ws| ws.get("dependencies"))
+                .and_then(|deps| deps.get("nsh-core"))
+        });
+    let req = dep.and_then(|item| {
+        item.as_str()
+            .or_else(|| item.get("version").and_then(|v| v.as_str()))
+    });
+    req.is_some_and(version_pins_pre_0_11)
+}
+
+fn repo_supports_nsh_0_11(dir: &Path) -> bool {
+    let manifest_path = dir.join("nsh.json");
+    if !manifest_path.is_file() {
+        return false;
+    }
+    if cargo_pins_pre_0_11(&dir.join("Cargo.toml")) {
+        return false;
+    }
+    let Ok(raw) = fs::read(&manifest_path) else {
+        return true;
+    };
+    let Ok(manifest) = serde_json::from_slice::<Value>(&raw) else {
+        return true;
+    };
+    let Some(deps) = manifest.get("dependencies").and_then(Value::as_object) else {
+        return true;
+    };
+    for dep in deps.values() {
+        let Some(dep_path) = dep.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let target = dir.join(dep_path);
+        let cargo = if target.file_name().is_some_and(|name| name == "Cargo.toml") {
+            target
+        } else {
+            target.join("Cargo.toml")
+        };
+        if cargo_pins_pre_0_11(&cargo) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_nsh_source_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext,
+                "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs"
+            )
+        })
+}
+
 pub(super) fn pending_repair_tests(
     db: &Connection,
     s: &str,
@@ -336,21 +437,39 @@ pub(super) fn preview_tests(
     affected_tests(dir, base, sha, true, cancel)
 }
 
-fn affected_tests(
+#[derive(Clone)]
+enum DirMatch {
+    Command(String),
+    NshSuite(String),
+}
+
+struct AffectedScan {
+    commands: BTreeSet<String>,
+    legacy_nsh_targets: BTreeSet<String>,
+    nsh_changed_needed: bool,
+    can_use_changed: bool,
+    complete: bool,
+}
+
+fn scan_affected_tests(
     dir: &Path,
     base: &str,
     sha: &str,
     quick: bool,
+    allow_nsh_changed: bool,
     cancel: &Cancellation,
-) -> Result<CandidateTests> {
+) -> Result<AffectedScan> {
     let git = |dir: &Path, args: &[&str]| project::git_cancellable(dir, args, cancel);
     let changed = git(
         dir,
         &["diff", "--no-renames", "--name-only", "-z", base, sha, "--"],
     )?;
     let mut commands = BTreeSet::new();
+    let mut legacy_nsh_targets = BTreeSet::new();
+    let mut nsh_changed_needed = false;
     let mut complete = !quick;
-    let suites = if dir.join("nsh.json").is_file() {
+    let is_nsh_repo = dir.join("nsh.json").is_file();
+    let suites = if is_nsh_repo {
         git(dir, &["ls-files", "-z", "--", "*.test.ts", "*.test.tsx"])?
     } else {
         String::new()
@@ -366,9 +485,32 @@ fn affected_tests(
             suite_dirs.insert(ancestor);
         }
     }
+    // `nsh test --changed <base>` diffs HEAD/worktree against <base>, so only enable it
+    // when HEAD matches `sha`, `base` is a safe commit ref, and the repo is NSH 0.11 compatible.
+    let can_use_changed = allow_nsh_changed
+        && !quick
+        && is_nsh_repo
+        && !suite_files.is_empty()
+        && safe_changed_base(base)
+        && repo_supports_nsh_0_11(dir)
+        && git(
+            dir,
+            &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+        )
+        .is_ok()
+        && git(dir, &["rev-parse", "HEAD"])
+            .ok()
+            .zip(
+                git(
+                    dir,
+                    &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+                )
+                .ok(),
+            )
+            .is_some_and(|(head, target)| !head.is_empty() && head == target);
     let has_root_cargo = dir.join("Cargo.toml").is_file();
     let has_root_lib = has_root_cargo && dir.join("src/lib.rs").is_file();
-    let mut dir_cache: HashMap<&Path, Option<String>> = HashMap::new();
+    let mut dir_cache: HashMap<&Path, Option<DirMatch>> = HashMap::new();
     for file in changed.split_terminator('\0') {
         let path = Path::new(file);
         if quick {
@@ -387,7 +529,7 @@ fn affected_tests(
                 continue;
             }
         }
-        let mut matched = None;
+        let mut matched: Option<DirMatch> = None;
         let mut unsafe_parent = false;
         for parent in path
             .ancestors()
@@ -399,20 +541,20 @@ fn affected_tests(
                 unsafe_parent = true;
                 break;
             }
-            let cmd = if let Some(cached) = dir_cache.get(parent) {
+            let entry = if let Some(cached) = dir_cache.get(parent) {
                 cached
             } else {
                 let package = dir.join(parent);
                 let resolved = if quick && package.join("Cargo.toml").is_file() {
-                    Some(format!(
+                    Some(DirMatch::Command(format!(
                         "cargo check --tests --manifest-path \"./{module}/Cargo.toml\""
-                    ))
+                    )))
                 } else if quick && package.join("nsh.json").is_file() {
-                    Some(typecheck::check_label(module))
+                    Some(DirMatch::Command(typecheck::check_label(module)))
                 } else if package.join("Cargo.toml").is_file() {
-                    Some(format!(
+                    Some(DirMatch::Command(format!(
                         "cargo test --manifest-path \"./{module}/Cargo.toml\""
-                    ))
+                    )))
                 } else if package.join("package.json").is_file()
                     && serde_json::from_slice::<Value>(&fs::read(package.join("package.json"))?)
                         .is_ok_and(|p| {
@@ -420,39 +562,42 @@ fn affected_tests(
                         })
                 {
                     let script = if quick { "run typecheck" } else { "test" };
-                    Some(format!("npm --prefix \"./{module}\" {script}"))
+                    Some(DirMatch::Command(format!(
+                        "npm --prefix \"./{module}\" {script}"
+                    )))
                 } else if !quick && suite_dirs.contains(parent) {
-                    Some(format!("nsh test \"./{module}\""))
+                    Some(DirMatch::NshSuite(format!("./{module}")))
                 } else {
                     None
                 };
                 dir_cache.entry(parent).or_insert(resolved)
             };
-            if let Some(command) = cmd {
-                matched = Some(command.clone());
+            if let Some(found) = entry {
+                matched = Some(found.clone());
                 break;
             }
         }
+        let mut covered = false;
         if !unsafe_parent && matched.is_none() {
             if quick && has_root_cargo {
-                matched = Some("cargo check --tests".into());
-            } else if quick && dir.join("nsh.json").is_file() {
-                matched = Some(typecheck::check_label(""));
+                matched = Some(DirMatch::Command("cargo check --tests".into()));
+            } else if quick && is_nsh_repo {
+                matched = Some(DirMatch::Command(typecheck::check_label("")));
             } else if quick
                 && dir.join("package.json").is_file()
                 && serde_json::from_slice::<Value>(&fs::read(dir.join("package.json"))?)
                     .is_ok_and(|p| p["scripts"]["typecheck"].is_string())
             {
-                matched = Some("npm run typecheck".into());
+                matched = Some(DirMatch::Command("npm run typecheck".into()));
             } else if safe_test_path(file) && suite_files.contains(file) {
-                matched = Some(format!("nsh test \"./{file}\""));
+                matched = Some(DirMatch::NshSuite(format!("./{file}")));
             } else if has_root_cargo {
                 if file.starts_with("src/")
                     && !file.starts_with("src/bin/")
                     && file != "src/main.rs"
                     && has_root_lib
                 {
-                    matched = Some("cargo test --lib".into());
+                    matched = Some(DirMatch::Command("cargo test --lib".into()));
                 } else if path.parent() == Some(Path::new("tests"))
                     && path.extension().is_some_and(|ext| ext == "rs")
                     && dir.join(path).is_file()
@@ -461,19 +606,66 @@ fn affected_tests(
                         .and_then(|stem| stem.to_str())
                         .filter(|name| safe_test_path(name))
                 {
-                    matched = Some(format!("cargo test --test \"{name}\""));
+                    matched = Some(DirMatch::Command(format!("cargo test --test \"{name}\"")));
                 }
             }
+            if matched.is_none() && can_use_changed && is_nsh_source_file(path) {
+                nsh_changed_needed = true;
+                covered = true;
+            }
         }
-        if let Some(command) = matched {
-            commands.insert(command);
-        } else {
-            complete = false;
+        match matched {
+            Some(DirMatch::Command(command)) => {
+                commands.insert(command);
+            }
+            Some(DirMatch::NshSuite(target)) => {
+                legacy_nsh_targets.insert(target);
+                nsh_changed_needed = true;
+            }
+            None if !covered => {
+                complete = false;
+            }
+            None => {}
+        }
+    }
+    Ok(AffectedScan {
+        commands,
+        legacy_nsh_targets,
+        nsh_changed_needed,
+        can_use_changed,
+        complete,
+    })
+}
+
+pub(super) fn legacy_nsh_test_targets(
+    dir: &Path,
+    base: &str,
+    sha: &str,
+    cancel: &Cancellation,
+) -> Result<Vec<String>> {
+    let scan = scan_affected_tests(dir, base, sha, false, false, cancel)?;
+    Ok(scan.legacy_nsh_targets.into_iter().collect())
+}
+
+fn affected_tests(
+    dir: &Path,
+    base: &str,
+    sha: &str,
+    quick: bool,
+    cancel: &Cancellation,
+) -> Result<CandidateTests> {
+    let mut scan = scan_affected_tests(dir, base, sha, quick, true, cancel)?;
+    if scan.can_use_changed && scan.nsh_changed_needed {
+        scan.commands.insert(format!("nsh test --changed {base}"));
+    } else {
+        for target in scan.legacy_nsh_targets {
+            scan.commands.insert(format!("nsh test \"{target}\""));
         }
     }
     Ok(CandidateTests::new(
-        (!commands.is_empty()).then(|| commands.into_iter().collect::<Vec<_>>().join(" && ")),
-        complete,
+        (!scan.commands.is_empty())
+            .then(|| scan.commands.into_iter().collect::<Vec<_>>().join(" && ")),
+        scan.complete,
         false,
     ))
 }
