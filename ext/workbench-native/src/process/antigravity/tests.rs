@@ -3703,11 +3703,9 @@ mod auto_title_tests {
 
         let mut events = Vec::new();
         let mut emit = |value: Value| events.push(value);
-        let mut usage_command = None;
-        let mut last_usage = None;
-        let mut last_title = None;
+        let mut meta = SessionMeta::default();
         for title in early.session_titles {
-            emit_session_title(&mut emit, &mut last_title, title);
+            meta.emit_session_title(&mut emit, title);
         }
 
         let mut state = PromptEventState {
@@ -3728,13 +3726,7 @@ mod auto_title_tests {
             json!({"sessionUpdate": "session_info_update", "title": "  Next   Title  "}),
             json!({"sessionUpdate": "session_info_update", "title": "Early Title"}),
         ] {
-            state.handle(
-                &mut emit,
-                &mut usage_command,
-                &mut last_usage,
-                &mut last_title,
-                SessionEvent::Update(update),
-            );
+            state.handle(&mut emit, &mut meta, SessionEvent::Update(update));
         }
         assert!(!state.received);
         assert_eq!(

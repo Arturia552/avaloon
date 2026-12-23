@@ -1756,7 +1756,7 @@ impl AgyOptionsCache {
         self.generation.load(Ordering::Acquire)
     }
 
-    fn entry(&self, key: AgyOptionsKey) -> (u64, Duration, AgyOptionsEntry) {
+    fn entry(&self, key: &AgyOptionsKey) -> (u64, Duration, AgyOptionsEntry) {
         let mut state = self.state.lock().expect("agy options cache lock poisoned");
         let ttl = state.ttl;
         state.entries.retain(|_, entry| {
@@ -1767,7 +1767,16 @@ impl AgyOptionsCache {
                         .is_some_and(|(at, _)| at.elapsed() < ttl)
                 })
         });
-        let entry = state.entries.entry(key).or_default().clone();
+        let entry = match state.entries.get(key) {
+            Some(entry) => std::sync::Arc::clone(entry),
+            None => {
+                let entry = AgyOptionsEntry::default();
+                state
+                    .entries
+                    .insert(key.clone(), std::sync::Arc::clone(&entry));
+                entry
+            }
+        };
         (self.generation.load(Ordering::Acquire), ttl, entry)
     }
 
@@ -1941,19 +1950,9 @@ impl Agent {
         model: Option<&str>,
         force_refresh: bool,
     ) -> Result<antigravity::SessionOptions> {
-        runtime()?.block_on(self.agy_options_async(dir, model, force_refresh))
-    }
-
-    pub(crate) async fn agy_options_async(
-        &self,
-        dir: &Path,
-        model: Option<&str>,
-        force_refresh: bool,
-    ) -> Result<antigravity::SessionOptions> {
         let cmd = self.command(Cli::Antigravity);
         let server = self.acp_probe_config(cmd);
-        self.agy_options_with_server_async(server, dir, model, force_refresh)
-            .await
+        runtime()?.block_on(self.agy_options_with_server_async(server, dir, model, force_refresh))
     }
 
     async fn agy_options_with_server_async(
@@ -1963,14 +1962,13 @@ impl Agent {
         model: Option<&str>,
         force_refresh: bool,
     ) -> Result<antigravity::SessionOptions> {
-        let cwd = std::path::absolute(dir)?;
-        let normalized_model = normalize_agy_model_key(model);
+        let key = AgyOptionsKey {
+            server,
+            cwd: std::path::absolute(dir)?,
+            model: normalize_agy_model_key(model),
+        };
         let requested = std::time::Instant::now();
-        let (generation, ttl, entry) = self.agy_options.entry(AgyOptionsKey {
-            server: server.clone(),
-            cwd: cwd.clone(),
-            model: normalized_model.clone(),
-        });
+        let (generation, ttl, entry) = self.agy_options.entry(&key);
         let mut saved = entry.lock().await;
         if let Some((at, options)) = &*saved
             && (!force_refresh || *at >= requested)
@@ -1986,9 +1984,9 @@ impl Agent {
         let (result, ephemeral) = self
             .acp_servers
             .options_with_policy(
-                server,
-                &cwd,
-                normalized_model.as_deref(),
+                key.server,
+                &key.cwd,
+                key.model.as_deref(),
                 cache_policy,
                 self.agy_ephemeral_cleanup(),
             )
@@ -1996,7 +1994,7 @@ impl Agent {
         self.clean_agy_conversations(&ephemeral);
         let options = result?;
         *saved = Some((std::time::Instant::now(), options.clone()));
-        self.record_agy_lowest_effort_if_current(generation, normalized_model.as_deref(), &options);
+        self.record_agy_lowest_effort_if_current(generation, key.model.as_deref(), &options);
         Ok(options)
     }
 

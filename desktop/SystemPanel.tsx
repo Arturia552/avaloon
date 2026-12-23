@@ -171,7 +171,8 @@ function CliEngineRow(p:{
   const showVersionWarning=()=>!isNotInstalled() && p.status?.versionSupported===false;
   const versionWarningText=()=>{
     const min=p.status?.minVersion?.trim();
-    const cliName=p.id==='antigravity'?'Antigravity CLI':`${authProviderFullLabel(p.id)} CLI`;
+    const label=authProviderFullLabel(p.id);
+    const cliName=label.endsWith(' CLI')?label:`${label} CLI`;
     return min
       ? `当前版本低于推荐底线 ${min}，建议升级 ${cliName}`
       : `当前版本过低，建议升级 ${cliName}`;
@@ -520,53 +521,52 @@ function SystemDetails(p:SystemProps){
   const activeTasks=()=>Math.max(info()?.active??0,p.activeTasks?.()??0);
 
   function engineStatus(id:QuotaProviderId,cli:CliStatus):CliStatus{
-    const authItem=authSupported()?p.auth?.provider(id):null;
-    if(authItem){
-      if(authItem.status==='not_installed' || !authItem.installed){
-        return {ready:false,version:'',unavailable:false};
-      }
-      if(authItem.status==='authenticated'){
+    const base=(():CliStatus=>{
+      const authItem=authSupported()?p.auth?.provider(id):null;
+      if(authItem){
+        if(authItem.status==='not_installed' || !authItem.installed){
+          return {ready:false,version:'',unavailable:false};
+        }
+        if(authItem.status==='authenticated'){
+          return {
+            ready:true,
+            version:cli.version || authItem.version || authProviderFullLabel(id),
+            unavailable:false,
+            authMode:authItem.authMode??cli.authMode,
+            account:authItem.account??cli.account
+          };
+        }
+        if(authItem.status==='unauthenticated'){
+          return {
+            ready:false,
+            version:cli.version || authItem.version || authProviderFullLabel(id),
+            unavailable:false
+          };
+        }
         return {
-          ready:true,
-          version:cli.version || authItem.version || authProviderFullLabel(id),
-          minVersion:cli.minVersion,
-          versionSupported:cli.versionSupported,
-          unavailable:false,
+          ready:Boolean(authItem.authenticated || cli.ready),
+          version:cli.version || authItem.version || '',
+          unavailable:!authItem.authenticated && !cli.ready,
           authMode:authItem.authMode??cli.authMode,
           account:authItem.account??cli.account
         };
       }
-      if(authItem.status==='unauthenticated'){
-        return {
-          ready:false,
-          version:cli.version || authItem.version || authProviderFullLabel(id),
-          minVersion:cli.minVersion,
-          versionSupported:cli.versionSupported,
-          unavailable:false
-        };
-      }
+      const item=p.quota?.provider(id);
+      if(item?.accountReady===undefined || item.stale)return cli;
+      if(id==='antigravity' && item.status==='error')return cli;
       return {
-        ready:Boolean(authItem.authenticated || cli.ready),
-        version:cli.version || authItem.version || '',
-        minVersion:cli.minVersion,
-        versionSupported:cli.versionSupported,
-        unavailable:!authItem.authenticated && !cli.ready,
-        authMode:authItem.authMode??cli.authMode,
-        account:authItem.account??cli.account
+        ready:item.accountReady,
+        version:item.status==='not_installed'?'':cli.version,
+        unavailable:item.status==='error' && !item.accountReady,
+        authMode:cli.authMode,
+        account:cli.account
       };
-    }
-    const item=p.quota?.provider(id);
-    if(item?.accountReady===undefined || item.stale)return cli;
-    if(id==='antigravity' && item.status==='error')return cli;
-    const notInstalled=item.status==='not_installed';
+    })();
+    if(base===cli || (!base.version && !base.ready))return base;
     return {
-      ready:item.accountReady,
-      version:notInstalled?'':cli.version,
-      minVersion:notInstalled?undefined:cli.minVersion,
-      versionSupported:notInstalled?undefined:cli.versionSupported,
-      unavailable:item.status==='error' && !item.accountReady,
-      authMode:cli.authMode,
-      account:cli.account
+      ...base,
+      minVersion:cli.minVersion,
+      versionSupported:cli.versionSupported
     };
   }
 

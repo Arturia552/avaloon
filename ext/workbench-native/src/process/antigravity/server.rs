@@ -68,11 +68,6 @@ impl Config {
         self
     }
 
-    #[must_use]
-    pub fn with_single_process(self) -> Self {
-        self.with_process_mode(ProcessMode::SingleProcess)
-    }
-
     pub(super) fn normalized_for_options_cache(&self) -> Self {
         self.clone()
             .with_process_mode(ProcessMode::ProcessPerSession)
@@ -470,8 +465,6 @@ struct Connection {
     lifecycle: LifecyclePolicy,
     created_at: Instant,
     lifecycle_notify: Notify,
-    server_identity: Config,
-    default_options: Arc<super::DefaultOptionsCache>,
 }
 
 #[derive(Clone)]
@@ -538,7 +531,7 @@ struct Pool {
 pub struct Manager {
     clients: Mutex<Pool>,
     lifecycle: LifecyclePolicy,
-    default_options: Arc<super::DefaultOptionsCache>,
+    default_options: super::DefaultOptionsCache,
 }
 
 impl Default for Manager {
@@ -557,7 +550,7 @@ impl Manager {
         Self {
             clients: Mutex::default(),
             lifecycle,
-            default_options: Arc::default(),
+            default_options: super::DefaultOptionsCache::default(),
         }
     }
 
@@ -607,11 +600,7 @@ impl Manager {
             }
             Entry::Vacant(vacant) => vacant.into_key(),
         };
-        let (client, rx) = Client::new(
-            self.lifecycle,
-            config.normalized_for_options_cache(),
-            Arc::clone(&self.default_options),
-        );
+        let (client, rx) = Client::new(self.lifecycle);
         if track_session {
             let mut registry = client.0.registry.lock().expect("acp server lock poisoned");
             registry.active_sessions = 1;
@@ -796,19 +785,7 @@ impl Client {
             .text()
     }
 
-    pub(super) fn default_options_cache(&self) -> &super::DefaultOptionsCache {
-        &self.0.default_options
-    }
-
-    pub(super) fn options_cache_server(&self) -> &Config {
-        &self.0.server_identity
-    }
-
-    fn new(
-        lifecycle: LifecyclePolicy,
-        server_identity: Config,
-        default_options: Arc<super::DefaultOptionsCache>,
-    ) -> (Self, mpsc::Receiver<Frame>) {
+    fn new(lifecycle: LifecyclePolicy) -> (Self, mpsc::Receiver<Frame>) {
         let now = Instant::now();
         let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let client = Self(Arc::new(Connection {
@@ -821,8 +798,6 @@ impl Client {
             lifecycle,
             created_at: now,
             lifecycle_notify: Notify::new(),
-            server_identity,
-            default_options,
         }));
         (client, rx)
     }
@@ -2085,12 +2060,8 @@ mod tests {
             .collect();
         assert_eq!(heavy_args, vec!["--flag", "acp", "--process-per-session"]);
 
-        let light = heavy.clone().with_single_process();
+        let light = heavy.clone().with_process_mode(ProcessMode::SingleProcess);
         assert_eq!(light.process_mode, ProcessMode::SingleProcess);
-        assert_eq!(
-            light,
-            heavy.clone().with_process_mode(ProcessMode::SingleProcess)
-        );
         assert_ne!(heavy, light);
         let light_args: Vec<String> = light
             .command()
@@ -2118,7 +2089,9 @@ mod tests {
         let mut cmd = Command::new("node");
         cmd.args(["-e", script]);
         let heavy_cfg = Config::from_command(&std::env::current_dir().expect("cwd"), cmd);
-        let light_cfg = heavy_cfg.clone().with_single_process();
+        let light_cfg = heavy_cfg
+            .clone()
+            .with_process_mode(ProcessMode::SingleProcess);
 
         let manager = Manager::new();
         let heavy_client_1 = manager.connect(heavy_cfg.clone()).await.expect("heavy 1");

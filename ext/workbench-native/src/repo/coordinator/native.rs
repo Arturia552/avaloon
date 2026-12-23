@@ -290,22 +290,17 @@ impl Analysis {
                 .as_deref()
                 .is_some_and(|auto| auto == current_goal);
             let acp_title = session_title.map(str::trim).filter(|t| !t.is_empty());
-            let next_goal = if let Some(acp_title) = acp_title {
-                if is_default_goal || matches_auto_title {
-                    provider_session.auto_title = Some(acp_title.to_owned());
-                    Some(acp_title.to_owned())
-                } else {
-                    provider_session.auto_title = None;
-                    None
-                }
+            let next_goal = if !is_default_goal && !matches_auto_title {
+                provider_session.auto_title = None;
+                None
+            } else if let Some(acp_title) = acp_title {
+                provider_session.auto_title = Some(acp_title.to_owned());
+                Some(acp_title.to_owned())
             } else if is_default_goal {
                 let fallback = native_direct_title(db, s)?;
                 provider_session.auto_title = fallback.clone();
                 fallback
             } else {
-                if !matches_auto_title {
-                    provider_session.auto_title = None;
-                }
                 None
             };
             provider_session.commit_native(db, self, &prepared.lead)?;

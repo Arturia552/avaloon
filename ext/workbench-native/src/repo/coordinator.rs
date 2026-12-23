@@ -190,7 +190,7 @@ impl Analysis {
         let mut recovery = None;
         loop {
             let mut blocking = self.clone_for_blocking();
-            blocking.provider_session.auto_title = self.provider_session.auto_title.take();
+            blocking.provider_session = std::mem::take(&mut self.provider_session);
             let (prepared, provider_session) = tokio::task::spawn_blocking(move || {
                 let prepared = blocking.prepare(recovery)?;
                 Ok::<_, anyhow::Error>((prepared, blocking.provider_session))

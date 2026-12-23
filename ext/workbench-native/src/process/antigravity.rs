@@ -1154,6 +1154,11 @@ fn merge_eager_mcp_meta(params: &mut Value, board_mcp: Option<&BoardMcpEndpoint>
     }
 }
 
+fn attach_board_mcp(params: &mut Value, board_mcp: Option<&BoardMcpEndpoint>) {
+    params["mcpServers"] = acp_mcp_servers(board_mcp);
+    merge_eager_mcp_meta(params, board_mcp);
+}
+
 use server::{Client, InFlight, SessionEvent, SessionLease, Subscription};
 
 pub(crate) use server::{Config, Error, Manager, ProcessMode};
@@ -1180,25 +1185,15 @@ fn quota_reset_time(raw: &str) -> Option<jiff::Timestamp> {
 }
 
 fn parse_remaining_count(amount: &str) -> Option<u64> {
-    let trimmed = amount.trim();
-    let suffix_len = "remaining".len();
-    if trimmed.len() <= suffix_len {
-        return None;
-    }
-    let split_at = trimmed.len() - suffix_len;
-    if !trimmed.is_char_boundary(split_at) || !trimmed[split_at..].eq_ignore_ascii_case("remaining")
-    {
-        return None;
-    }
-    let before = &trimmed[..split_at];
-    if !before.ends_with(char::is_whitespace) {
+    let (before, suffix) = amount.trim().rsplit_once(char::is_whitespace)?;
+    if !suffix.eq_ignore_ascii_case("remaining") {
         return None;
     }
     let cleaned: String = before.trim().chars().filter(|&c| c != ',').collect();
     if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    cleaned.parse::<u64>().ok()
+    cleaned.parse().ok()
 }
 
 fn quota_window_key(name: &str) -> &str {
@@ -1209,11 +1204,48 @@ fn quota_window_key(name: &str) -> &str {
     }
 }
 
-fn format_quota_note(group: Option<&str>, text: &str) -> String {
-    match group.filter(|name| !name.is_empty()) {
+fn split_quota_amount(value: &str) -> (&str, Option<jiff::Timestamp>) {
+    value
+        .split_once(" (resets ")
+        .map_or((value, None), |(amount, time)| {
+            (amount.trim(), quota_reset_time(time))
+        })
+}
+
+fn push_quota_note(groups: &[Value], notes: &mut Vec<String>, text: &str) {
+    let group = groups
+        .last()
+        .and_then(|g| g["name"].as_str())
+        .filter(|s| !s.is_empty());
+    notes.push(match group {
         Some(group) => format!("{group}: {text}"),
         None => text.to_owned(),
+    });
+}
+
+fn push_remaining_count_or_note(
+    groups: &mut [Value],
+    notes: &mut Vec<String>,
+    bucket_name: &str,
+    window: &str,
+    amount: &str,
+    reset: Option<jiff::Timestamp>,
+    note_text: &str,
+) {
+    if let Some(count) = parse_remaining_count(amount)
+        && let Some(group) = groups.last_mut()
+    {
+        group["buckets"]
+            .as_array_mut()
+            .expect("quota buckets")
+            .push(json!({
+                "name": bucket_name,
+                "window": window,
+                "remaining_count": count,
+                "reset_time": reset.map(|ts| ts.to_string()),
+            }));
     }
+    push_quota_note(groups, notes, note_text);
 }
 
 fn push_quota_value(
@@ -1223,12 +1255,7 @@ fn push_quota_value(
     value: &str,
     note_text: &str,
 ) -> Result<()> {
-    let value = value.trim();
-    let (amount, reset) = value
-        .split_once(" (resets ")
-        .map_or((value, None), |(amount, time)| {
-            (amount.trim(), quota_reset_time(time))
-        });
+    let (amount, reset) = split_quota_amount(value.trim());
     if let Some(raw_percent) = amount.strip_suffix('%') {
         let trimmed_percent = raw_percent.trim();
         let percent = trimmed_percent
@@ -1259,39 +1286,27 @@ fn push_quota_value(
             }));
         return Ok(());
     }
-    let group_name = groups
-        .last()
-        .and_then(|g| g["name"].as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if let Some(count) = parse_remaining_count(amount)
-        && let Some(group) = groups.last_mut()
-    {
-        let window = quota_window_key(bucket_name);
-        group["buckets"]
-            .as_array_mut()
-            .expect("quota buckets")
-            .push(json!({
-                "name": bucket_name,
-                "window": window,
-                "remaining_count": count,
-                "reset_time": reset.map(|ts| ts.to_string()),
-            }));
-    }
-    notes.push(format_quota_note(group_name.as_deref(), note_text));
+    push_remaining_count_or_note(
+        groups,
+        notes,
+        bucket_name,
+        quota_window_key(bucket_name),
+        amount,
+        reset,
+        note_text,
+    );
     Ok(())
 }
 
 fn parse_usage_report(text: &str) -> Result<Value> {
     #[derive(Clone, Copy)]
     enum Section {
-        None,
         Session,
         Quota,
         Other,
     }
 
-    let mut current = Section::None;
+    let mut current = Section::Other;
     let mut session_lines: Option<Vec<&str>> = None;
     let mut quota_lines: Option<Vec<&str>> = None;
 
@@ -1331,7 +1346,7 @@ fn parse_usage_report(text: &str) -> Result<Value> {
                     lines.push(line);
                 }
             }
-            Section::None | Section::Other => {}
+            Section::Other => {}
         }
     }
 
@@ -1389,38 +1404,19 @@ fn parse_usage_report(text: &str) -> Result<Value> {
                 push_quota_value(&mut groups, &mut notes, name.trim(), value, item)?;
                 continue;
             }
-            let (amount, reset) = item
-                .split_once(" (resets ")
-                .map_or((item, None), |(amount, time)| {
-                    (amount.trim(), quota_reset_time(time))
-                });
-            let group_name = groups
-                .last()
-                .and_then(|g| g["name"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if let Some(count) = parse_remaining_count(amount)
-                && let Some(group) = groups.last_mut()
-            {
-                group["buckets"]
-                    .as_array_mut()
-                    .expect("quota buckets")
-                    .push(json!({
-                        "name": "Remaining",
-                        "window": "remaining",
-                        "remaining_count": count,
-                        "reset_time": reset.map(|ts| ts.to_string()),
-                    }));
-            }
-            notes.push(format_quota_note(group_name.as_deref(), item));
+            let (amount, reset) = split_quota_amount(item);
+            push_remaining_count_or_note(
+                &mut groups,
+                &mut notes,
+                "Remaining",
+                "remaining",
+                amount,
+                reset,
+                item,
+            );
             continue;
         }
-        let group_name = groups
-            .last()
-            .and_then(|g| g["name"].as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        notes.push(format_quota_note(group_name.as_deref(), line));
+        push_quota_note(&groups, &mut notes, line);
     }
 
     ensure!(
@@ -1503,9 +1499,10 @@ impl OpenedSession {
             control,
             watchdog: PromptWatchdog::disabled(),
             emit,
-            usage_command: self.early.usage_command,
-            last_usage: None,
-            last_session_title: None,
+            meta: SessionMeta {
+                usage_command: self.early.usage_command,
+                ..SessionMeta::default()
+            },
         };
         (
             runner,
@@ -1704,6 +1701,12 @@ impl DefaultOptionsCache {
     }
 }
 
+struct DefaultOptionsContext<'a> {
+    cache: &'a DefaultOptionsCache,
+    key: DefaultOptionsKey,
+    generation: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModelSelectOutcome {
     Unchanged,
@@ -1719,6 +1722,35 @@ fn snapshot_matches_target(defaults: &SessionOptions, target: Option<&str>) -> b
     }
 }
 
+fn apply_effort_defaults(
+    options: &mut SessionOptions,
+    defaults: &mut SessionOptions,
+    target_known: bool,
+    need_default_effort: bool,
+    effort: &mut Option<String>,
+) -> Result<()> {
+    if need_default_effort {
+        ensure!(
+            target_known || defaults.models.is_empty(),
+            "Antigravity 未确认原会话的模型，无法确定默认推理强度"
+        );
+        *effort = defaults.current_effort.clone();
+        ensure!(
+            effort.is_some()
+                || (defaults.has_efforts
+                    && defaults.efforts.is_empty()
+                    && options.efforts.is_empty()),
+            "Antigravity 未返回所选模型的默认推理强度"
+        );
+    }
+    if !options.has_efforts {
+        options.efforts = std::mem::take(&mut defaults.efforts);
+        options.effort_config = defaults.effort_config.take();
+        options.has_efforts = defaults.has_efforts && (target_known || defaults.models.is_empty());
+    }
+    Ok(())
+}
+
 async fn open_probe_session<'a>(
     lease: &'a SessionLease,
     cwd: &Path,
@@ -1726,16 +1758,18 @@ async fn open_probe_session<'a>(
     ephemeral: &mut Vec<String>,
     on_ephemeral: &Option<EphemeralCleanup>,
     allow_rpc_fallback: bool,
+    options_cache: Option<&DefaultOptionsContext<'_>>,
 ) -> Result<Option<(SessionRunner<'a, fn(Value)>, SessionOptions)>> {
-    let cache = lease.client().default_options_cache();
-    let cache_key = DefaultOptionsKey::new(lease.client().options_cache_server(), cwd);
-    let generation = cache.generation();
+    let generation = options_cache.map(|ctx| ctx.cache.generation());
     match open_new_session(lease, cwd, None, None, cancel, on_ephemeral).await {
         Ok(opened) => {
             push_unique(ephemeral, opened.id.clone());
             let (runner, defaults, _, _) =
                 opened.into_runner(lease, None, cancel, None, ignore_event as fn(Value));
-            cache.put_if_current(generation, cache_key, &defaults);
+            if let (Some(ctx), Some(generation)) = (options_cache, generation) {
+                ctx.cache
+                    .put_if_current(generation, ctx.key.clone(), &defaults);
+            }
             Ok(Some((runner, defaults)))
         }
         Err(error) if is_rpc_error(&error) && allow_rpc_fallback => Ok(None),
@@ -1802,6 +1836,13 @@ impl SessionOptions {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn single_model(&self) -> Option<&str> {
+        match self.models.as_slice() {
+            [only] => Some(only.id.as_str()),
+            _ => None,
         }
     }
 
@@ -1880,19 +1921,13 @@ fn sanitize_session_title(raw: &str) -> Option<String> {
     let mut chars = 0usize;
     let mut pending_space = false;
     for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
+        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
             if !out.is_empty() {
                 pending_space = true;
             }
             continue;
         }
         if ch.is_control() {
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
             continue;
         }
         if pending_space {
@@ -1948,45 +1983,42 @@ fn emit_session_title(
     *last_title = Some(title);
 }
 
-enum SessionMetaUpdate {
-    Usage(u64, u64),
-    Title(String),
+#[derive(Default)]
+struct SessionMeta {
+    usage_command: Option<bool>,
+    last_usage: Option<(u64, u64)>,
+    last_session_title: Option<String>,
 }
 
-fn emit_session_meta(
-    emit: &mut impl FnMut(Value),
-    last_usage: &mut Option<(u64, u64)>,
-    last_session_title: &mut Option<String>,
-    meta: SessionMetaUpdate,
-) {
-    match meta {
-        SessionMetaUpdate::Usage(used, size) => emit_context_usage(emit, last_usage, used, size),
-        SessionMetaUpdate::Title(title) => emit_session_title(emit, last_session_title, title),
+impl SessionMeta {
+    fn emit_usage(&mut self, emit: &mut impl FnMut(Value), used: u64, size: u64) {
+        emit_context_usage(emit, &mut self.last_usage, used, size);
     }
-}
 
-fn apply_session_meta_event(
-    usage_command: &mut Option<bool>,
-    config_options: &mut Value,
-    event: SessionEvent,
-) -> Option<SessionMetaUpdate> {
-    let SessionEvent::Update(mut update) = event else {
-        return None;
-    };
-    match update["sessionUpdate"].as_str() {
-        Some("available_commands_update") => {
-            *usage_command = Some(parse_usage_command_available(&update));
-            None
+    fn emit_session_title(&mut self, emit: &mut impl FnMut(Value), title: String) {
+        emit_session_title(emit, &mut self.last_session_title, title);
+    }
+
+    fn handle_update(&mut self, update: &Value, emit: &mut impl FnMut(Value)) -> bool {
+        match update["sessionUpdate"].as_str() {
+            Some("available_commands_update") => {
+                self.usage_command = Some(parse_usage_command_available(update));
+                true
+            }
+            Some("usage_update") => {
+                if let Some((used, size)) = parse_context_usage(update) {
+                    self.emit_usage(emit, used, size);
+                }
+                true
+            }
+            Some("session_info_update") => {
+                if let Some(title) = parse_session_title(update) {
+                    self.emit_session_title(emit, title);
+                }
+                true
+            }
+            _ => false,
         }
-        Some("usage_update") => {
-            parse_context_usage(&update).map(|(used, size)| SessionMetaUpdate::Usage(used, size))
-        }
-        Some("session_info_update") => parse_session_title(&update).map(SessionMetaUpdate::Title),
-        Some("config_option_update") if update["configOptions"].is_array() => {
-            *config_options = update["configOptions"].take();
-            None
-        }
-        _ => None,
     }
 }
 
@@ -1995,11 +2027,27 @@ fn apply_open_event(
     config_options: &mut Value,
     event: SessionEvent,
 ) {
-    if let Some(meta) = apply_session_meta_event(&mut early.usage_command, config_options, event) {
-        match meta {
-            SessionMetaUpdate::Usage(used, size) => early.usages.push((used, size)),
-            SessionMetaUpdate::Title(title) => early.session_titles.push(title),
+    let SessionEvent::Update(mut update) = event else {
+        return;
+    };
+    match update["sessionUpdate"].as_str() {
+        Some("available_commands_update") => {
+            early.usage_command = Some(parse_usage_command_available(&update));
         }
+        Some("usage_update") => {
+            if let Some(usage) = parse_context_usage(&update) {
+                early.usages.push(usage);
+            }
+        }
+        Some("session_info_update") => {
+            if let Some(title) = parse_session_title(&update) {
+                early.session_titles.push(title);
+            }
+        }
+        Some("config_option_update") if update["configOptions"].is_array() => {
+            *config_options = update["configOptions"].take();
+        }
+        _ => {}
     }
 }
 
@@ -2128,7 +2176,7 @@ async fn open_new_session(
     cancel: &Cancellation,
     on_ephemeral: &Option<EphemeralCleanup>,
 ) -> Result<OpenedSession> {
-    let mut params = json!({"cwd": cwd, "mcpServers": acp_mcp_servers(board_mcp)});
+    let mut params = json!({"cwd": cwd});
     if let Some(append) = system_prompt_append.filter(|s| !s.is_empty()) {
         params["_meta"] = json!({
             "antigravity": {
@@ -2138,7 +2186,7 @@ async fn open_new_session(
             }
         });
     }
-    merge_eager_mcp_meta(&mut params, board_mcp);
+    attach_board_mcp(&mut params, board_mcp);
     let mut sub = lease
         .client()
         .subscribe_opening_with_board_mcp(board_mcp.is_some());
@@ -2183,11 +2231,10 @@ async fn open_fork_session(
         .subscribe_opening_with_board_mcp(board_mcp.is_some());
     let mut params = json!({
         "cwd": cwd,
-        "mcpServers": acp_mcp_servers(board_mcp),
         "sessionId": source_id,
         "_meta": {"jetbrains": {"air": {"fork": {"version": 1, "messageId": message_id}}}}
     });
-    merge_eager_mcp_meta(&mut params, board_mcp);
+    attach_board_mcp(&mut params, board_mcp);
     let result = send_cancellable_open(
         lease,
         "session/fork",
@@ -2233,10 +2280,9 @@ async fn open_restore_session(
         .subscribe_session_with_board_mcp(id, board_mcp.is_some());
     let mut params = json!({
         "cwd": cwd,
-        "mcpServers": acp_mcp_servers(board_mcp),
         "sessionId": id
     });
-    merge_eager_mcp_meta(&mut params, board_mcp);
+    attach_board_mcp(&mut params, board_mcp);
     let (mut pending, frame) = lease
         .client()
         .prepare(method, params)
@@ -2396,9 +2442,7 @@ impl PromptEventState<'_> {
     fn handle(
         &mut self,
         emit: &mut impl FnMut(Value),
-        usage_command: &mut Option<bool>,
-        last_usage: &mut Option<(u64, u64)>,
-        last_session_title: &mut Option<String>,
+        meta: &mut SessionMeta,
         event: SessionEvent,
     ) {
         match event {
@@ -2413,23 +2457,10 @@ impl PromptEventState<'_> {
                 }
             }
             SessionEvent::Update(update) => {
+                if meta.handle_update(&update, emit) {
+                    return;
+                }
                 let kind = update["sessionUpdate"].as_str();
-                if kind == Some("available_commands_update") {
-                    *usage_command = Some(parse_usage_command_available(&update));
-                    return;
-                }
-                if kind == Some("usage_update") {
-                    if let Some((used, size)) = parse_context_usage(&update) {
-                        emit_context_usage(emit, last_usage, used, size);
-                    }
-                    return;
-                }
-                if kind == Some("session_info_update") {
-                    if let Some(title) = parse_session_title(&update) {
-                        emit_session_title(emit, last_session_title, title);
-                    }
-                    return;
-                }
                 if !self.received
                     && matches!(
                         kind,
@@ -2484,9 +2515,7 @@ struct SessionRunner<'a, E> {
     control: Option<&'a mut TurnControl>,
     watchdog: PromptWatchdog,
     emit: E,
-    usage_command: Option<bool>,
-    last_usage: Option<(u64, u64)>,
-    last_session_title: Option<String>,
+    meta: SessionMeta,
 }
 
 impl<E> SessionRunner<'_, E> {
@@ -2503,11 +2532,23 @@ impl<E> SessionRunner<'_, E> {
 
 impl<E: FnMut(Value)> SessionRunner<'_, E> {
     fn emit_usage(&mut self, used: u64, size: u64) {
-        emit_context_usage(&mut self.emit, &mut self.last_usage, used, size);
+        self.meta.emit_usage(&mut self.emit, used, size);
     }
 
     fn emit_session_title(&mut self, title: String) {
-        emit_session_title(&mut self.emit, &mut self.last_session_title, title);
+        self.meta.emit_session_title(&mut self.emit, title);
+    }
+
+    fn apply_meta_event(&mut self, config_options: &mut Value, event: SessionEvent) {
+        let SessionEvent::Update(mut update) = event else {
+            return;
+        };
+        if !self.meta.handle_update(&update, &mut self.emit)
+            && update["sessionUpdate"] == "config_option_update"
+            && update["configOptions"].is_array()
+        {
+            *config_options = update["configOptions"].take();
+        }
     }
 
     async fn wait_for_usage_command(&mut self) -> Result<()> {
@@ -2516,7 +2557,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         tokio::pin!(cancelled);
         let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + OPTIONS_TIMEOUT);
         tokio::pin!(deadline);
-        while self.usage_command.is_none() {
+        while self.meta.usage_command.is_none() {
             let event = tokio::select! {
                 biased;
                 _ = &mut cancelled => bail!("已停止"),
@@ -2529,11 +2570,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             if let SessionEvent::Update(update) = event
                 && update["sessionUpdate"] == "available_commands_update"
             {
-                self.usage_command = Some(parse_usage_command_available(&update));
+                self.meta.usage_command = Some(parse_usage_command_available(&update));
             }
         }
         ensure!(
-            self.usage_command == Some(true),
+            self.meta.usage_command == Some(true),
             "Antigravity ACP 未提供 /usage"
         );
         Ok(())
@@ -2587,21 +2628,13 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + limit);
         tokio::pin!(deadline);
         let mut sub_open = true;
-        let mut handle = |usage_command: &mut Option<bool>,
-                          emit: &mut E,
-                          last_session_title: &mut Option<String>,
-                          event: SessionEvent| {
+        let mut handle = |meta: &mut SessionMeta, emit: &mut E, event: SessionEvent| {
             let SessionEvent::Update(update) = event else {
                 return;
             };
-            if update["sessionUpdate"] == "available_commands_update" {
-                *usage_command = Some(parse_usage_command_available(&update));
-            } else if update["sessionUpdate"] == "usage_update" {
+            if update["sessionUpdate"] == "usage_update" {
                 context = parse_context_usage(&update);
-            } else if update["sessionUpdate"] == "session_info_update" {
-                if let Some(title) = parse_session_title(&update) {
-                    emit_session_title(emit, last_session_title, title);
-                }
+            } else if meta.handle_update(&update, emit) {
             } else if update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["type"] == "text"
                 && let Some(chunk) = update["content"]["text"].as_str()
@@ -2623,12 +2656,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                         .context("Antigravity session/prompt 请求超时"));
                 }
                 event = self.sub.recv(), if sub_open => match event {
-                    Some(event) => handle(
-                        &mut self.usage_command,
-                        &mut self.emit,
-                        &mut self.last_session_title,
-                        event,
-                    ),
+                    Some(event) => handle(&mut self.meta, &mut self.emit, event),
                     None => sub_open = false,
                 },
                 res = pending.recv() => {
@@ -2637,12 +2665,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             }
         };
         for event in self.sub.drain_buffered() {
-            handle(
-                &mut self.usage_command,
-                &mut self.emit,
-                &mut self.last_session_title,
-                event,
-            );
+            handle(&mut self.meta, &mut self.emit, event);
         }
         ensure!(result.is_object(), "ACP 响应缺少有效 result");
         ensure!(
@@ -2680,20 +2703,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                     biased;
                     _ = &mut cancelled => break None,
                     event = self.sub.recv(), if sub_open => match event {
-                        Some(event) => {
-                            if let Some(meta) = apply_session_meta_event(
-                                &mut self.usage_command,
-                                &mut updated,
-                                event,
-                            ) {
-                                emit_session_meta(
-                                    &mut self.emit,
-                                    &mut self.last_usage,
-                                    &mut self.last_session_title,
-                                    meta,
-                                );
-                            }
-                        }
+                        Some(event) => self.apply_meta_event(&mut updated, event),
                         None => sub_open = false,
                     },
                     result = &mut call => break Some(result),
@@ -2706,18 +2716,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             None => bail!("已停止"),
         };
         for event in self.sub.drain_buffered() {
-            if let Some(meta) = apply_session_meta_event(
-                &mut self.usage_command,
-                &mut updated,
-                event,
-            ) {
-                emit_session_meta(
-                    &mut self.emit,
-                    &mut self.last_usage,
-                    &mut self.last_session_title,
-                    meta,
-                );
-            }
+            self.apply_meta_event(&mut updated, event);
         }
         ensure!(result.is_object(), "ACP 响应缺少有效 result");
         if !result["configOptions"].is_array() && updated.is_array() {
@@ -2729,10 +2728,9 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
     async fn restore_active(&mut self, method: &str, cwd: &Path) -> Result<Value> {
         let mut params = json!({
             "cwd": cwd,
-            "mcpServers": acp_mcp_servers(self.board_mcp.as_ref()),
             "sessionId": self.id
         });
-        merge_eager_mcp_meta(&mut params, self.board_mcp.as_ref());
+        attach_board_mcp(&mut params, self.board_mcp.as_ref());
         let result = self.request_options(method, params).await?;
         ensure!(
             result
@@ -2794,7 +2792,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "session configure takes distinct cwd, options, role, session mode, ephemeral tracking, and cache generation"
+        reason = "session configure takes distinct cwd, options, role, session mode, ephemeral tracking, and default-options cache context"
     )]
     async fn configure(
         &mut self,
@@ -2804,7 +2802,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         session: AgentSession<'_>,
         ephemeral: &mut Vec<String>,
         on_ephemeral: &Option<EphemeralCleanup>,
-        options_cache_generation: u64,
+        options_cache: Option<DefaultOptionsContext<'_>>,
     ) -> Result<()> {
         let lease = self.lease;
         let cancel = self.cancel;
@@ -2835,12 +2833,24 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         if options.has_models {
             options.validate_model(config.model())?;
         }
-        let cache = lease.client().default_options_cache();
-        let cache_key = DefaultOptionsKey::new(lease.client().options_cache_server(), cwd);
-        if !resumed {
-            cache.put_if_current(options_cache_generation, cache_key.clone(), options);
-        }
-        let mut cached_defaults = resumed.then(|| cache.get(&cache_key)).flatten();
+        let options_cache = if matches!(session, AgentSession::New) {
+            if let Some(ctx) = options_cache
+                && options.is_cacheable_default_snapshot()
+            {
+                ctx.cache.put_if_current(ctx.generation, ctx.key, options);
+            }
+            None
+        } else {
+            options_cache
+        };
+        let options_cache = options_cache.as_ref();
+        let mut checked_cache = false;
+        let mut cached_defaults = if resumed && (reset_model || missing_model) {
+            checked_cache = true;
+            options_cache.and_then(|ctx| ctx.cache.get(&ctx.key))
+        } else {
+            None
+        };
         let allow_rpc_fallback = !reset_model && !reset_effort;
         let mut probe = if resumed && (reset_model || missing_model) && cached_defaults.is_none() {
             open_probe_session(
@@ -2850,6 +2860,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 ephemeral,
                 on_ephemeral,
                 allow_rpc_fallback,
+                options_cache,
             )
             .await?
         } else {
@@ -2878,10 +2889,13 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                     options.has_models = defaults.has_models;
                 }
             }
-            let model_before_select = options
-                .current_model
-                .clone()
-                .or_else(|| previous_model.map(str::to_owned));
+            let switching_different_model = model.as_deref().is_some_and(|target| {
+                options
+                    .current_model
+                    .as_deref()
+                    .or(previous_model)
+                    .is_some_and(|prev| prev != target)
+            });
             let select_outcome = self.select_model(cwd, options, model.as_deref()).await?;
             if options.has_models || !resumed {
                 options.validate_model(model.as_deref())?;
@@ -2895,11 +2909,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                     refreshed_config: true
                 }
             ) && options.current_effort.is_some()
-                && model.as_deref().is_some_and(|target| {
-                    model_before_select
-                        .as_deref()
-                        .is_some_and(|prev| prev != target)
-                });
+                && switching_different_model;
             if reset_effort && !effort_reset_by_model_switch && options.current_model.is_none() {
                 self.refresh_options(cwd, options).await?;
             }
@@ -2908,39 +2918,31 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 && (!options.has_efforts || !options.efforts.is_empty());
             let need_missing_effort = effort.is_some() && !options.has_efforts;
             if resumed && (need_default_effort || need_missing_effort) {
-                let mut resolved_from_cache = false;
-                if probe.is_none()
-                    && let Some(defaults) = cached_defaults.take()
-                {
-                    let single_model = match defaults.models.as_slice() {
-                        [only] => Some(only.id.as_str()),
-                        _ => None,
-                    };
-                    let target = options.current_model.as_deref().or(single_model);
-                    if snapshot_matches_target(&defaults, target) {
-                        if defaults.has_models {
-                            defaults.validate_model(target)?;
-                        }
-                        if need_default_effort {
-                            effort = defaults.current_effort.clone();
-                            ensure!(
-                                effort.is_some()
-                                    || (defaults.has_efforts
-                                        && defaults.efforts.is_empty()
-                                        && options.efforts.is_empty()),
-                                "Antigravity 未返回所选模型的默认推理强度"
-                            );
-                        }
-                        if !options.has_efforts {
-                            options.efforts = defaults.efforts;
-                            options.effort_config = defaults.effort_config;
-                            options.has_efforts = defaults.has_efforts
-                                && (target.is_some() || defaults.models.is_empty());
-                        }
-                        resolved_from_cache = true;
-                    }
+                if probe.is_none() && !checked_cache {
+                    cached_defaults = options_cache.and_then(|ctx| ctx.cache.get(&ctx.key));
                 }
-                if !resolved_from_cache {
+                let mut cached_match = if probe.is_none() {
+                    cached_defaults.take().filter(|defaults| {
+                        let target = options.current_model.as_deref().or(defaults.single_model());
+                        snapshot_matches_target(defaults, target)
+                    })
+                } else {
+                    None
+                };
+                if let Some(defaults) = cached_match.as_mut() {
+                    let target = options.current_model.as_deref().or(defaults.single_model());
+                    if defaults.has_models {
+                        defaults.validate_model(target)?;
+                    }
+                    let target_known = target.is_some();
+                    apply_effort_defaults(
+                        options,
+                        defaults,
+                        target_known,
+                        need_default_effort,
+                        &mut effort,
+                    )?;
+                } else {
                     if probe.is_none() {
                         probe = open_probe_session(
                             lease,
@@ -2949,39 +2951,25 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                             ephemeral,
                             on_ephemeral,
                             allow_rpc_fallback,
+                            options_cache,
                         )
                         .await?;
                     }
                     if let Some((probe_runner, defaults)) = &mut probe {
-                        let single_model = match defaults.models.as_slice() {
-                            [only] => Some(only.id.clone()),
-                            _ => None,
-                        };
+                        let single_model = defaults.single_model().map(str::to_owned);
                         let target = options.current_model.as_deref().or(single_model.as_deref());
                         if defaults.has_models {
                             defaults.validate_model(target)?;
                         }
                         probe_runner.select_model(cwd, defaults, target).await?;
-                        if need_default_effort {
-                            ensure!(
-                                target.is_some() || defaults.models.is_empty(),
-                                "Antigravity 未确认原会话的模型，无法确定默认推理强度"
-                            );
-                            effort = defaults.current_effort.clone();
-                            ensure!(
-                                effort.is_some()
-                                    || (defaults.has_efforts
-                                        && defaults.efforts.is_empty()
-                                        && options.efforts.is_empty()),
-                                "Antigravity 未返回所选模型的默认推理强度"
-                            );
-                        }
-                        if !options.has_efforts {
-                            options.efforts = std::mem::take(&mut defaults.efforts);
-                            options.effort_config = defaults.effort_config.take();
-                            options.has_efforts = defaults.has_efforts
-                                && (target.is_some() || defaults.models.is_empty());
-                        }
+                        let target_known = target.is_some();
+                        apply_effort_defaults(
+                            options,
+                            defaults,
+                            target_known,
+                            need_default_effort,
+                            &mut effort,
+                        )?;
                     }
                 }
             }
@@ -3293,13 +3281,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                                 silence_armed = false;
                             }
                         }
-                        events.handle(
-                            &mut self.emit,
-                            &mut self.usage_command,
-                            &mut self.last_usage,
-                            &mut self.last_session_title,
-                            event,
-                        );
+                        events.handle(&mut self.emit, &mut self.meta, event);
                     }
                     None => sub_open = false,
                 },
@@ -3380,13 +3362,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         };
         if result.is_ok() {
             for event in self.sub.drain_buffered() {
-                events.handle(
-                    &mut self.emit,
-                    &mut self.usage_command,
-                    &mut self.last_usage,
-                    &mut self.last_session_title,
-                    event,
-                );
+                events.handle(&mut self.emit, &mut self.meta, event);
             }
         }
         let result = result.inspect(|result| emit_prompt_usage(result, &mut self.emit));
@@ -3530,7 +3506,33 @@ impl Manager {
                 prompt.session_prefix = Some(prompts::COORDINATOR_STATIC_PREFIX);
             }
             let cwd = std::path::absolute(args.dir)?;
-            let options_cache_generation = self.default_options_cache().generation();
+            let needs_options_cache = match session {
+                AgentSession::New => true,
+                AgentSession::Ephemeral => false,
+                AgentSession::Resume {
+                    model_override,
+                    effort_override,
+                    ..
+                }
+                | AgentSession::Fork {
+                    model_override,
+                    effort_override,
+                    ..
+                } => {
+                    model_override
+                        || effort_override
+                        || config.model().is_some()
+                        || config.effort().is_some()
+                }
+            };
+            let options_cache = needs_options_cache.then(|| {
+                let cache = self.default_options_cache();
+                DefaultOptionsContext {
+                    cache,
+                    key: DefaultOptionsKey::new(&server, &cwd),
+                    generation: cache.generation(),
+                }
+            });
             let lease = connect_session_cancellable(self, server, cancel).await?;
             let opened = open_session(
                 &lease,
@@ -3581,7 +3583,7 @@ impl Manager {
                         session,
                         &mut ephemeral,
                         &on_ephemeral,
-                        options_cache_generation,
+                        options_cache,
                     )
                     .await?;
                 if !matches!(session, AgentSession::Ephemeral) {
@@ -3612,7 +3614,7 @@ impl Manager {
                                 "kind": "usage_request",
                                 "correctionBytes": correction.len(),
                             }));
-                            runner.last_usage = None;
+                            runner.meta.last_usage = None;
                             let (fixed, _) = runner
                                 .prompt(
                                     vec![json!({"type": "text", "text": correction})],
@@ -3640,7 +3642,7 @@ impl Manager {
                 };
                 if let Some(cache) = quota
                     && !cancel.is_cancelled()
-                    && runner.usage_command == Some(true)
+                    && runner.meta.usage_command == Some(true)
                     && let Some(_refresh) = cache.begin_acp_refresh()
                     && let Ok(data) = runner.query_usage(TURN_USAGE_TIMEOUT).await
                 {

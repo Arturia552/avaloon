@@ -158,9 +158,6 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             "destructiveHint": false,
             "idempotentHint": true,
             "openWorldHint": false
-        },
-        "_meta": {
-            "antigravity/alwaysLoad": true
         }
     })];
 
@@ -238,9 +235,6 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                 "destructiveHint": false,
                 "idempotentHint": false,
                 "openWorldHint": false
-            },
-            "_meta": {
-                "antigravity/alwaysLoad": true
             }
         }));
     }
@@ -277,9 +271,6 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                 "destructiveHint": false,
                 "idempotentHint": true,
                 "openWorldHint": false
-            },
-            "_meta": {
-                "antigravity/alwaysLoad": true
             }
         }));
     }
@@ -331,9 +322,6 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             "destructiveHint": false,
             "idempotentHint": true,
             "openWorldHint": false
-        },
-        "_meta": {
-            "antigravity/alwaysLoad": true
         }
     }));
 
@@ -392,13 +380,13 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                 "destructiveHint": false,
                 "idempotentHint": true,
                 "openWorldHint": false
-            },
-            "_meta": {
-                "antigravity/alwaysLoad": true
             }
         }));
     }
 
+    for tool in &mut tools {
+        tool["_meta"] = json!({ "antigravity/alwaysLoad": true });
+    }
     tools
 }
 

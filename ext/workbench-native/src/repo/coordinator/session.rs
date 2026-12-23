@@ -78,6 +78,21 @@ impl Session {
         Ok((Self::from_saved(db, id, saved)?, Some(snapshot)))
     }
 
+    fn native_auto_title(
+        db: &Connection,
+        id: &str,
+        saved: &storage::CoordinatorState,
+    ) -> Result<Option<String>> {
+        if saved.protocol_version != NATIVE_DIRECT_PROTOCOL_VERSION {
+            return Ok(None);
+        }
+        Ok(
+            storage::load_usage(db, id, &saved.provider, &saved.thread)?
+                .as_ref()
+                .and_then(non_empty_auto_title),
+        )
+    }
+
     pub fn load_native(
         db: &Connection,
         id: &str,
@@ -93,15 +108,8 @@ impl Session {
             || saved.last_message_id >= source
             || uuid::Uuid::parse_str(&saved.thread).is_err()
         {
-            let auto_title = if saved.protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION {
-                storage::load_usage(db, id, &saved.provider, &saved.thread)?
-                    .as_ref()
-                    .and_then(non_empty_auto_title)
-            } else {
-                None
-            };
             return Ok(Self {
-                auto_title,
+                auto_title: Self::native_auto_title(db, id, &saved)?,
                 ..Self::default()
             });
         }
@@ -112,14 +120,7 @@ impl Session {
         let Some(saved) = storage::load(db, id)? else {
             return Ok(None);
         };
-        if saved.protocol_version != NATIVE_DIRECT_PROTOCOL_VERSION {
-            return Ok(None);
-        }
-        Ok(
-            storage::load_usage(db, id, &saved.provider, &saved.thread)?
-                .as_ref()
-                .and_then(non_empty_auto_title),
-        )
+        Self::native_auto_title(db, id, &saved)
     }
 
     pub fn window(&self) -> ContextWindow {
