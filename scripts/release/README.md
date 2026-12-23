@@ -144,12 +144,12 @@ base64 /path/to/avalonz-android-release.jks | tr -d '\n'
 
 `.github/workflows/release.yml` 固定以下构建与签名工具链版本：
 
-- NSH：`v0.10.0`
+- NSH：`v0.11.0`
 - Rust：`1.97`（Android 构建附带 `aarch64-linux-android` 目标）
 - Node.js：`24`
 - Inno Setup：`6.4.3`（Windows 托管运行器如缺失则自动安装）
 - JDK：Temurin `17`
-- Android SDK：Platform `35`、Build Tools `35.0.1`、NDK `27.2.12479018`
+- Android SDK：Platform `36`、Build Tools `36.0.0`、NDK `27.2.12479018`
 - Cosign：`v3.1.5`（经 `sigstore/cosign-installer@v4.1.4` 安装）
 
 ## 3. 公开仓库前安全核查与处理步骤
@@ -360,7 +360,7 @@ cosign verify-blob \
 
 本地打包仅用于开发验证，正式对外发布统一通过 GitHub Actions 执行。
 
-**Windows 本地打包**（需要 NSH 0.10.0、Rust、Windows C++ 构建工具；生成 `Avalonz-setup.exe` 还需安装 Inno Setup 6 并将 `ISCC.exe` 加入 `PATH`）：
+**Windows 本地打包**（需要 NSH 0.11.0、Rust、Windows C++ 构建工具；生成 `Avalonz-setup.exe` 还需安装 Inno Setup 6 并将 `ISCC.exe` 加入 `PATH`）：
 
 ```powershell
 # 可选：自定义内置更新公钥（留空则使用源码默认公钥）
@@ -371,7 +371,7 @@ npm run package:windows
 nsh package --target windows --out dist
 ```
 
-**Android 本地打包**（需要 NSH 0.10.0、Rust 及 `aarch64-linux-android` 目标、JDK 17、Android SDK/NDK）：
+**Android 本地打包**（需要 NSH 0.11.0、Rust 及 `aarch64-linux-android` 目标、JDK 17、Android SDK Platform 36 / Build Tools 36.0.0 / NDK）：
 
 ```powershell
 # 无正式签名密钥的本地预检打包（仅生成 arm64-v8a APK）

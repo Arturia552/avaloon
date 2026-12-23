@@ -6,7 +6,7 @@ rust-version = "1.97"
 publish = false
 
 [dependencies]
-nsh-core = "=0.10.0"
+nsh-core = "=0.11.0"
 anyhow = "1"
 dashmap = "6"
 jiff = "1"

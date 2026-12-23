@@ -8,7 +8,6 @@ use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
 use nsh_core::{
     element::{JsHost, JsIn, JsOwned, PropError, TsTypes},
-    file_dialog::OpenDialog,
     prelude::*,
 };
 use serde_json::{Value, json};
@@ -1039,10 +1038,10 @@ impl Workbench {
     }
     /// Picks a local directory, or returns null on cancellation.
     pub async fn pick_directory() -> Result<Option<String>, JsError> {
-        pick_paths(OpenDialog::folders())
+        file_dialog()
+            .open_folder()
             .await
             .map_err(error)?
-            .and_then(|mut paths| paths.pop())
             .map(|path| {
                 path.into_os_string()
                     .into_string()
@@ -1052,10 +1051,10 @@ impl Workbench {
     }
     /// Picks one or more files with the platform attachment dialog.
     pub async fn pick_files() -> Result<Vec<String>, JsError> {
-        Ok(pick_paths(OpenDialog::files().multiple(true))
+        Ok(file_dialog()
+            .open_files()
             .await
             .map_err(error)?
-            .unwrap_or_default()
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect())
