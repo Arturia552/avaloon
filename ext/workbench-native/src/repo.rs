@@ -19,7 +19,9 @@ use std::{
 
 pub(crate) mod board;
 mod candidate;
+pub mod capsule;
 pub(crate) mod commit;
+pub mod context_recall;
 pub(crate) mod coordinator;
 pub(crate) mod corrections;
 mod delivery;

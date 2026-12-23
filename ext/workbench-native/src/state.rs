@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 130;
+pub const SCHEMA: i64 = 131;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -411,7 +411,7 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=129)
+                    matches!(version, 120..=130)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
@@ -627,6 +627,240 @@ impl State {
                          CREATE INDEX IF NOT EXISTS repo_memories_root_kind ON repo_memories(root,kind,updated_at DESC);
                          CREATE INDEX IF NOT EXISTS repo_memories_supersedes ON repo_memories(root,supersedes_id) WHERE supersedes_id IS NOT NULL;
                          CREATE INDEX IF NOT EXISTS repo_memories_source_post ON repo_memories(source_post_id) WHERE source_post_id IS NOT NULL;",
+                    )?;
+                }
+                if version < 131 {
+                    tx.execute_batch(
+                        r#"CREATE TABLE IF NOT EXISTS session_capsules(
+                            requirement TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                            version INTEGER NOT NULL DEFAULT 1,
+                            watermark_message_id INTEGER NOT NULL DEFAULT 0,
+                            watermark_post_id INTEGER NOT NULL DEFAULT 0,
+                            watermark_timeline_id INTEGER NOT NULL DEFAULT 0,
+                            source TEXT NOT NULL CHECK(source IN ('deterministic','prefixed_handoff','reflector')),
+                            capsule TEXT NOT NULL CHECK(json_valid(capsule)),
+                            updated_at INTEGER NOT NULL
+                         ) STRICT;
+                         CREATE TABLE IF NOT EXISTS session_observations(
+                            id INTEGER PRIMARY KEY,
+                            requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                            kind TEXT NOT NULL CHECK(kind IN ('decision','constraint','fact','pitfall','progress','open_item')),
+                            priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('high','normal','low')),
+                            source_type TEXT NOT NULL CHECK(source_type IN ('message','board_post','task','verification','capsule','manual')),
+                            source_ref TEXT,
+                            content TEXT NOT NULL CHECK(length(content)>0),
+                            superseded_by_capsule_version INTEGER,
+                            created_at INTEGER NOT NULL
+                         ) STRICT;
+                         CREATE INDEX IF NOT EXISTS session_observations_active ON session_observations(requirement,id) WHERE superseded_by_capsule_version IS NULL;
+                         CREATE INDEX IF NOT EXISTS session_observations_source ON session_observations(requirement,source_type,source_ref) WHERE source_ref IS NOT NULL;
+
+                         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                            message_id UNINDEXED,
+                            requirement UNINDEXED,
+                            content,
+                            tokenize='trigram'
+                         );
+                         CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages WHEN length(NEW.content) > 0 BEGIN
+                            INSERT INTO messages_fts(rowid,message_id,requirement,content)
+                            VALUES(NEW.id,NEW.id,NEW.requirement,NEW.content);
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                            DELETE FROM messages_fts WHERE rowid=OLD.id;
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF requirement,content ON messages BEGIN
+                            DELETE FROM messages_fts WHERE rowid=OLD.id;
+                            INSERT INTO messages_fts(rowid,message_id,requirement,content)
+                            SELECT NEW.id,NEW.id,NEW.requirement,NEW.content WHERE length(NEW.content) > 0;
+                         END;
+
+                         CREATE VIRTUAL TABLE IF NOT EXISTS board_posts_fts USING fts5(
+                            post_id UNINDEXED,
+                            requirement UNINDEXED,
+                            body,
+                            tokenize='trigram'
+                         );
+                         CREATE TRIGGER IF NOT EXISTS board_posts_fts_ai AFTER INSERT ON board_posts BEGIN
+                            INSERT INTO board_posts_fts(rowid,post_id,requirement,body)
+                            VALUES(NEW.id,NEW.id,NEW.requirement,NEW.body);
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS board_posts_fts_ad AFTER DELETE ON board_posts BEGIN
+                            DELETE FROM board_posts_fts WHERE rowid=OLD.id;
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS board_posts_fts_au AFTER UPDATE OF requirement,body ON board_posts BEGIN
+                            DELETE FROM board_posts_fts WHERE rowid=OLD.id;
+                            INSERT INTO board_posts_fts(rowid,post_id,requirement,body)
+                            VALUES(NEW.id,NEW.id,NEW.requirement,NEW.body);
+                         END;
+
+                         CREATE VIRTUAL TABLE IF NOT EXISTS timeline_fts USING fts5(
+                            timeline_id UNINDEXED,
+                            requirement UNINDEXED,
+                            kind UNINDEXED,
+                            text,
+                            tokenize='trigram'
+                         );
+                         CREATE TRIGGER IF NOT EXISTS timeline_fts_ai AFTER INSERT ON timeline
+                         WHEN json_valid(NEW.event)
+                          AND json_extract(NEW.event,'$.kind') IN ('verification','verification_decision','verification_repair','integration_conflict','conflict_resolved','summary','command','error','delivery_reason')
+                         BEGIN
+                            INSERT INTO timeline_fts(rowid,timeline_id,requirement,kind,text)
+                            SELECT NEW.id,NEW.id,NEW.requirement,json_extract(NEW.event,'$.kind'),
+                                concat_ws(char(10),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.text'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.error'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.reason'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.message'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.summary'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.firstFailedCase'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.lastObservedState'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.failedCommand'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.command'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.output'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.paths'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.status'),'')),'')
+                                )
+                            WHERE length(concat_ws(char(10),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.text'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.error'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.reason'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.message'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.summary'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.firstFailedCase'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.lastObservedState'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.failedCommand'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.command'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.output'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.paths'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.status'),'')),'')
+                                )) > 0;
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS timeline_fts_ad AFTER DELETE ON timeline BEGIN
+                            DELETE FROM timeline_fts WHERE rowid=OLD.id;
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS timeline_fts_au AFTER UPDATE OF requirement,event ON timeline BEGIN
+                            DELETE FROM timeline_fts WHERE rowid=OLD.id;
+                            INSERT INTO timeline_fts(rowid,timeline_id,requirement,kind,text)
+                            SELECT NEW.id,NEW.id,NEW.requirement,json_extract(NEW.event,'$.kind'),
+                                concat_ws(char(10),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.text'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.error'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.reason'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.message'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.summary'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.firstFailedCase'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.lastObservedState'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.failedCommand'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.command'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.output'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.paths'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.status'),'')),'')
+                                )
+                            WHERE json_valid(NEW.event)
+                              AND json_extract(NEW.event,'$.kind') IN ('verification','verification_decision','verification_repair','integration_conflict','conflict_resolved','summary','command','error','delivery_reason')
+                              AND length(concat_ws(char(10),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.text'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.error'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.reason'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.message'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.summary'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.firstFailedCase'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.lastObservedState'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.failedCommand'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.command'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.output'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.paths'),'')),''),
+                                    nullif(trim(coalesce(json_extract(NEW.event,'$.status'),'')),'')
+                                )) > 0;
+                         END;
+
+                         CREATE VIRTUAL TABLE IF NOT EXISTS repo_memories_fts USING fts5(
+                            memory_id UNINDEXED,
+                            root UNINDEXED,
+                            title,
+                            body,
+                            tags,
+                            tokenize='trigram'
+                         );
+                         CREATE TRIGGER IF NOT EXISTS repo_memories_fts_ai AFTER INSERT ON repo_memories BEGIN
+                            INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
+                            VALUES(
+                                NEW.id,NEW.root,NEW.title,NEW.body,
+                                trim(replace(replace(replace(replace(NEW.tags,'[',''),']',''),'"',''),',',char(10)))
+                            );
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS repo_memories_fts_ad AFTER DELETE ON repo_memories BEGIN
+                            DELETE FROM repo_memories_fts WHERE memory_id=OLD.id;
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS repo_memories_fts_au AFTER UPDATE OF root,title,body,tags ON repo_memories BEGIN
+                            DELETE FROM repo_memories_fts WHERE memory_id=OLD.id;
+                            INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
+                            VALUES(
+                                NEW.id,NEW.root,NEW.title,NEW.body,
+                                trim(replace(replace(replace(replace(NEW.tags,'[',''),']',''),'"',''),',',char(10)))
+                            );
+                         END;
+
+                         CREATE TRIGGER IF NOT EXISTS sessions_fts_bd BEFORE DELETE ON sessions BEGIN
+                            DELETE FROM messages_fts WHERE requirement=OLD.id;
+                            DELETE FROM board_posts_fts WHERE requirement=OLD.id;
+                            DELETE FROM timeline_fts WHERE requirement=OLD.id;
+                         END;
+                         CREATE TRIGGER IF NOT EXISTS projects_fts_bd BEFORE DELETE ON projects BEGIN
+                            DELETE FROM repo_memories_fts WHERE root=OLD.root;
+                            DELETE FROM messages_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+                            DELETE FROM board_posts_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+                            DELETE FROM timeline_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+                         END;
+
+                         DELETE FROM messages_fts;
+                         INSERT INTO messages_fts(rowid,message_id,requirement,content)
+                         SELECT id,id,requirement,content FROM messages WHERE length(content) > 0;
+
+                         DELETE FROM board_posts_fts;
+                         INSERT INTO board_posts_fts(rowid,post_id,requirement,body)
+                         SELECT id,id,requirement,body FROM board_posts;
+
+                         DELETE FROM timeline_fts;
+                         INSERT INTO timeline_fts(rowid,timeline_id,requirement,kind,text)
+                         SELECT id,id,requirement,json_extract(event,'$.kind'),
+                            concat_ws(char(10),
+                                nullif(trim(coalesce(json_extract(event,'$.text'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.error'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.reason'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.message'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.summary'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.firstFailedCase'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.lastObservedState'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.failedCommand'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.command'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.output'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.paths'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.status'),'')),'')
+                            )
+                         FROM timeline
+                         WHERE json_valid(event)
+                           AND json_extract(event,'$.kind') IN ('verification','verification_decision','verification_repair','integration_conflict','conflict_resolved','summary','command','error','delivery_reason')
+                           AND length(concat_ws(char(10),
+                                nullif(trim(coalesce(json_extract(event,'$.text'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.error'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.reason'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.message'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.summary'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.firstFailedCase'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.lastObservedState'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.failedCommand'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.command'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.output'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.paths'),'')),''),
+                                nullif(trim(coalesce(json_extract(event,'$.status'),'')),'')
+                            )) > 0;
+
+                         DELETE FROM repo_memories_fts;
+                         INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
+                         SELECT id,root,title,body,
+                            trim(replace(replace(replace(replace(tags,'[',''),']',''),'"',''),',',char(10)))
+                         FROM repo_memories;"#,
                     )?;
                 }
                 ensure!(
@@ -1505,7 +1739,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 130);
+                assert_eq!(SCHEMA, 131);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -1570,6 +1804,8 @@ mod tests {
                         "board_post_files",
                         "board_cursors",
                         "repo_memories",
+                        "session_capsules",
+                        "session_observations",
                     ] {
                         assert_eq!(
                             table_columns(db, table)?,
@@ -1723,7 +1959,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 130);
+            assert_eq!(SCHEMA, 131);
             assert_fk_clean(db)?;
 
             for table in [
@@ -1731,6 +1967,12 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                 "board_post_files",
                 "board_cursors",
                 "repo_memories",
+                "session_capsules",
+                "session_observations",
+                "messages_fts",
+                "board_posts_fts",
+                "timeline_fts",
+                "repo_memories_fts",
             ] {
                 let exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
@@ -1912,7 +2154,21 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         let db = Connection::open(&db_path)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(
-            "DROP TABLE repo_memories;
+            "DROP TRIGGER IF EXISTS projects_fts_bd;
+             DROP TRIGGER IF EXISTS sessions_fts_bd;
+             DROP TRIGGER IF EXISTS messages_fts_ai;
+             DROP TRIGGER IF EXISTS messages_fts_ad;
+             DROP TRIGGER IF EXISTS messages_fts_au;
+             DROP TRIGGER IF EXISTS timeline_fts_ai;
+             DROP TRIGGER IF EXISTS timeline_fts_ad;
+             DROP TRIGGER IF EXISTS timeline_fts_au;
+             DROP TABLE IF EXISTS messages_fts;
+             DROP TABLE IF EXISTS board_posts_fts;
+             DROP TABLE IF EXISTS timeline_fts;
+             DROP TABLE IF EXISTS repo_memories_fts;
+             DROP TABLE IF EXISTS session_observations;
+             DROP TABLE IF EXISTS session_capsules;
+             DROP TABLE repo_memories;
              DROP TABLE board_post_files;
              DROP TABLE board_cursors;
              DROP TABLE board_posts;
@@ -2102,7 +2358,21 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         let db = Connection::open(&db_path)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(
-            "ALTER TABLE board_cursors DROP COLUMN last_delivered_post_id;
+            "DROP TRIGGER IF EXISTS projects_fts_bd;
+             DROP TRIGGER IF EXISTS sessions_fts_bd;
+             DROP TRIGGER IF EXISTS messages_fts_ai;
+             DROP TRIGGER IF EXISTS messages_fts_ad;
+             DROP TRIGGER IF EXISTS messages_fts_au;
+             DROP TRIGGER IF EXISTS timeline_fts_ai;
+             DROP TRIGGER IF EXISTS timeline_fts_ad;
+             DROP TRIGGER IF EXISTS timeline_fts_au;
+             DROP TABLE IF EXISTS messages_fts;
+             DROP TABLE IF EXISTS board_posts_fts;
+             DROP TABLE IF EXISTS timeline_fts;
+             DROP TABLE IF EXISTS repo_memories_fts;
+             DROP TABLE IF EXISTS session_observations;
+             DROP TABLE IF EXISTS session_capsules;
+             ALTER TABLE board_cursors DROP COLUMN last_delivered_post_id;
              DROP TABLE repo_memories;
              DROP TABLE board_post_files;
              DROP TABLE board_posts;
@@ -2218,6 +2488,234 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                 |r| r.get(0),
             )?;
             assert_eq!(count, 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn schema_upgrades_130_to_131_is_idempotent_backfills_fts_and_matches_fresh_schema() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fresh_dir = tempfile::tempdir()?;
+        let fresh_st = State::open(fresh_dir.path())?;
+
+        // Build a faithful schema-130 database without capsule/observation tables or FTS5 tables/triggers.
+        drop(State::open(dir.path())?);
+        let db_path = dir.path().join("workbench.sqlite");
+        let db = Connection::open(&db_path)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.execute_batch(
+            "DROP TRIGGER projects_fts_bd;
+             DROP TRIGGER sessions_fts_bd;
+             DROP TRIGGER messages_fts_ai;
+             DROP TRIGGER messages_fts_ad;
+             DROP TRIGGER messages_fts_au;
+             DROP TRIGGER board_posts_fts_ai;
+             DROP TRIGGER board_posts_fts_ad;
+             DROP TRIGGER board_posts_fts_au;
+             DROP TRIGGER timeline_fts_ai;
+             DROP TRIGGER timeline_fts_ad;
+             DROP TRIGGER timeline_fts_au;
+             DROP TRIGGER repo_memories_fts_ai;
+             DROP TRIGGER repo_memories_fts_ad;
+             DROP TRIGGER repo_memories_fts_au;
+             DROP TABLE messages_fts;
+             DROP TABLE board_posts_fts;
+             DROP TABLE timeline_fts;
+             DROP TABLE repo_memories_fts;
+             DROP TABLE session_observations;
+             DROP TABLE session_capsules;
+             INSERT INTO projects(root) VALUES('/repo130'), ('/repo-del');
+             INSERT INTO sessions(id, root, goal, state, rev, branch, base) VALUES
+               ('s130', '/repo130', 'schema 130 migration test', 'running', 1, 'main', 'base1'),
+               ('s-del', '/repo-del', 'session to cascade delete', 'running', 1, 'main', 'base1');
+             INSERT INTO messages(requirement, role, content) VALUES
+               ('s130', 'user', '排查 SQLite FTS5 trigram 中文索引问题'),
+               ('s130', 'assistant', ''),
+               ('s-del', 'user', '即将级联清理的会话消息');
+             INSERT INTO board_posts(
+               requirement, rev, author_kind, author_task_id, author_key, author_attempt,
+               kind, body, mentions, reply_to, supersedes, pinned, created_at
+             ) VALUES
+               ('s130', 1, 'coordinator', NULL, 'coordinator', NULL, 'contract', '共享契约：启用 trigram 检索', '[]', NULL, NULL, 1, 1000),
+               ('s-del', 1, 'coordinator', NULL, 'coordinator', NULL, 'notice', '即将删除的公告板帖子', '[]', NULL, NULL, 0, 1001);
+             INSERT INTO timeline(requirement, task, attempt, at, event) VALUES
+               ('s130', NULL, NULL, 2000, '{\"kind\":\"verification\",\"status\":\"failed\",\"command\":\"cargo test\",\"error\":\"assertion failed in recall_test\"}'),
+               ('s130', 't1', 'a1', 2001, '{\"kind\":\"summary\",\"text\":\"完成了胶囊底座初版\"}'),
+               ('s130', NULL, NULL, 2002, '{\"kind\":\"usage\",\"inputTokens\":100}'),
+               ('s130', NULL, NULL, 2003, '{\"kind\":\"acp\",\"text\":\"ignored acp payload\"}'),
+               ('s-del', NULL, NULL, 2004, '{\"kind\":\"error\",\"error\":\"待级联清理的错误日志\"}');
+             INSERT INTO repo_memories(
+               id, root, kind, status, title, body, tags, pinned, author_kind, author_key, created_at, updated_at
+             ) VALUES
+               ('mem-130', '/repo130', 'architecture', 'active', 'FTS5 回查架构', '独立 FTS5 虚表配合触发器同步', '[\"fts5\",\"sqlite\"]', 1, 'user', 'user', 3000, 3000),
+               ('mem-del', '/repo-del', 'pitfall', 'active', '待删仓库记忆', '删除项目时应级联清理 FTS', '[\"cleanup\"]', 0, 'user', 'user', 3001, 3001);",
+        )?;
+        db.pragma_update(None, "user_version", 130)?;
+        drop(db);
+
+        let table_columns = |conn: &Connection, table: &str| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(cols)
+        };
+        let schema131_objects = |conn: &Connection, kind: &str| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_schema
+                 WHERE type = ?1
+                   AND (name LIKE 'session_%' OR name LIKE '%_fts' OR name LIKE '%_fts_%')
+                   AND sql IS NOT NULL
+                 ORDER BY name",
+            )?;
+            let names = stmt
+                .query_map([kind], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(names)
+        };
+
+        let st = State::open(dir.path())?;
+        st.read(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_eq!(SCHEMA, 131);
+            assert_fk_clean(db)?;
+
+            fresh_st.read(|fresh_db| {
+                for table in [
+                    "session_capsules",
+                    "session_observations",
+                    "messages_fts",
+                    "board_posts_fts",
+                    "timeline_fts",
+                    "repo_memories_fts",
+                ] {
+                    assert_eq!(
+                        table_columns(db, table)?,
+                        table_columns(fresh_db, table)?,
+                        "column mismatch on {table} after 130->131 upgrade"
+                    );
+                }
+                for obj_type in ["table", "index", "trigger"] {
+                    assert_eq!(
+                        schema131_objects(db, obj_type)?,
+                        schema131_objects(fresh_db, obj_type)?,
+                        "sqlite_schema {obj_type} mismatch after 130->131 upgrade"
+                    );
+                }
+                Ok(())
+            })?;
+
+            // Verify backfill counts (empty message and non-text timeline kinds excluded).
+            let msg_fts: i64 = db.query_row("SELECT count(*) FROM messages_fts", [], |r| r.get(0))?;
+            assert_eq!(msg_fts, 2);
+            let post_fts: i64 =
+                db.query_row("SELECT count(*) FROM board_posts_fts", [], |r| r.get(0))?;
+            assert_eq!(post_fts, 2);
+            let tl_fts: i64 = db.query_row("SELECT count(*) FROM timeline_fts", [], |r| r.get(0))?;
+            assert_eq!(tl_fts, 3);
+            let mem_fts: i64 =
+                db.query_row("SELECT count(*) FROM repo_memories_fts", [], |r| r.get(0))?;
+            assert_eq!(mem_fts, 2);
+
+            // Verify FTS5 MATCH works immediately after backfill.
+            let matched_msg: i64 = db.query_row(
+                "SELECT count(*) FROM messages_fts WHERE requirement='s130' AND messages_fts MATCH '\"中文索引\"'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(matched_msg, 1);
+            let matched_tl: i64 = db.query_row(
+                "SELECT count(*) FROM timeline_fts WHERE requirement='s130' AND timeline_fts MATCH '\"recall_test\"'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(matched_tl, 1);
+            let matched_mem: i64 = db.query_row(
+                "SELECT count(*) FROM repo_memories_fts WHERE root='/repo130' AND repo_memories_fts MATCH '\"sqlite\"'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(matched_mem, 1);
+            Ok(())
+        })?;
+
+        // Insert capsule + observation rows, then re-run 130->131 migration to prove idempotency.
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO session_capsules(requirement,version,watermark_message_id,watermark_post_id,watermark_timeline_id,source,capsule,updated_at)
+                 VALUES('s130',1,1,1,2,'deterministic','{\"goal\":\"ok\"}',5000)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO session_observations(requirement,kind,priority,source_type,source_ref,content,created_at)
+                 VALUES('s130','decision','high','manual','m1','保留既有观察',5001)",
+                [],
+            )?;
+            Ok(())
+        })?;
+        drop(st);
+        drop(fresh_st);
+
+        let db = Connection::open(&db_path)?;
+        db.pragma_update(None, "user_version", 130)?;
+        drop(db);
+
+        let reopened = State::open(dir.path())?;
+        reopened.write_silent(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_fk_clean(db)?;
+
+            // Counts remain identical after repeated migration (no duplicates).
+            let msg_fts: i64 = db.query_row("SELECT count(*) FROM messages_fts", [], |r| r.get(0))?;
+            assert_eq!(msg_fts, 2);
+            let post_fts: i64 =
+                db.query_row("SELECT count(*) FROM board_posts_fts", [], |r| r.get(0))?;
+            assert_eq!(post_fts, 2);
+            let tl_fts: i64 = db.query_row("SELECT count(*) FROM timeline_fts", [], |r| r.get(0))?;
+            assert_eq!(tl_fts, 3);
+            let mem_fts: i64 =
+                db.query_row("SELECT count(*) FROM repo_memories_fts", [], |r| r.get(0))?;
+            assert_eq!(mem_fts, 2);
+
+            let caps: i64 =
+                db.query_row("SELECT count(*) FROM session_capsules WHERE requirement='s130'", [], |r| r.get(0))?;
+            assert_eq!(caps, 1);
+            let obs: i64 = db.query_row(
+                "SELECT count(*) FROM session_observations WHERE requirement='s130'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(obs, 1);
+
+            // Cascade delete of session cleans messages_fts / board_posts_fts / timeline_fts,
+            // and project delete cleans repo_memories_fts.
+            db.execute("DELETE FROM sessions WHERE id='s-del'", [])?;
+            db.execute("DELETE FROM projects WHERE root='/repo-del'", [])?;
+            assert_fk_clean(db)?;
+
+            let rem_msg: i64 = db.query_row(
+                "SELECT count(*) FROM messages_fts WHERE requirement='s-del'",
+                [],
+                |r| r.get(0),
+            )?;
+            let rem_post: i64 = db.query_row(
+                "SELECT count(*) FROM board_posts_fts WHERE requirement='s-del'",
+                [],
+                |r| r.get(0),
+            )?;
+            let rem_tl: i64 = db.query_row(
+                "SELECT count(*) FROM timeline_fts WHERE requirement='s-del'",
+                [],
+                |r| r.get(0),
+            )?;
+            let rem_mem: i64 = db.query_row(
+                "SELECT count(*) FROM repo_memories_fts WHERE root='/repo-del'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!((rem_msg, rem_post, rem_tl, rem_mem), (0, 0, 0, 0));
             Ok(())
         })
     }

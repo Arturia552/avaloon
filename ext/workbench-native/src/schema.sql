@@ -143,3 +143,187 @@ CREATE INDEX repo_memories_root_status ON repo_memories(root,status,pinned DESC,
 CREATE INDEX repo_memories_root_kind ON repo_memories(root,kind,updated_at DESC);
 CREATE INDEX repo_memories_supersedes ON repo_memories(root,supersedes_id) WHERE supersedes_id IS NOT NULL;
 CREATE INDEX repo_memories_source_post ON repo_memories(source_post_id) WHERE source_post_id IS NOT NULL;
+
+CREATE TABLE session_capsules(
+    requirement TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL DEFAULT 1,
+    watermark_message_id INTEGER NOT NULL DEFAULT 0,
+    watermark_post_id INTEGER NOT NULL DEFAULT 0,
+    watermark_timeline_id INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL CHECK(source IN ('deterministic','prefixed_handoff','reflector')),
+    capsule TEXT NOT NULL CHECK(json_valid(capsule)),
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE session_observations(
+    id INTEGER PRIMARY KEY,
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('decision','constraint','fact','pitfall','progress','open_item')),
+    priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('high','normal','low')),
+    source_type TEXT NOT NULL CHECK(source_type IN ('message','board_post','task','verification','capsule','manual')),
+    source_ref TEXT,
+    content TEXT NOT NULL CHECK(length(content)>0),
+    superseded_by_capsule_version INTEGER,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX session_observations_active ON session_observations(requirement,id) WHERE superseded_by_capsule_version IS NULL;
+CREATE INDEX session_observations_source ON session_observations(requirement,source_type,source_ref) WHERE source_ref IS NOT NULL;
+
+CREATE VIRTUAL TABLE messages_fts USING fts5(
+    message_id UNINDEXED,
+    requirement UNINDEXED,
+    content,
+    tokenize='trigram'
+);
+CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages WHEN length(NEW.content) > 0 BEGIN
+    INSERT INTO messages_fts(rowid,message_id,requirement,content)
+    VALUES(NEW.id,NEW.id,NEW.requirement,NEW.content);
+END;
+CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid=OLD.id;
+END;
+CREATE TRIGGER messages_fts_au AFTER UPDATE OF requirement,content ON messages BEGIN
+    DELETE FROM messages_fts WHERE rowid=OLD.id;
+    INSERT INTO messages_fts(rowid,message_id,requirement,content)
+    SELECT NEW.id,NEW.id,NEW.requirement,NEW.content WHERE length(NEW.content) > 0;
+END;
+
+CREATE VIRTUAL TABLE board_posts_fts USING fts5(
+    post_id UNINDEXED,
+    requirement UNINDEXED,
+    body,
+    tokenize='trigram'
+);
+CREATE TRIGGER board_posts_fts_ai AFTER INSERT ON board_posts BEGIN
+    INSERT INTO board_posts_fts(rowid,post_id,requirement,body)
+    VALUES(NEW.id,NEW.id,NEW.requirement,NEW.body);
+END;
+CREATE TRIGGER board_posts_fts_ad AFTER DELETE ON board_posts BEGIN
+    DELETE FROM board_posts_fts WHERE rowid=OLD.id;
+END;
+CREATE TRIGGER board_posts_fts_au AFTER UPDATE OF requirement,body ON board_posts BEGIN
+    DELETE FROM board_posts_fts WHERE rowid=OLD.id;
+    INSERT INTO board_posts_fts(rowid,post_id,requirement,body)
+    VALUES(NEW.id,NEW.id,NEW.requirement,NEW.body);
+END;
+
+CREATE VIRTUAL TABLE timeline_fts USING fts5(
+    timeline_id UNINDEXED,
+    requirement UNINDEXED,
+    kind UNINDEXED,
+    text,
+    tokenize='trigram'
+);
+CREATE TRIGGER timeline_fts_ai AFTER INSERT ON timeline
+WHEN json_valid(NEW.event)
+ AND json_extract(NEW.event,'$.kind') IN ('verification','verification_decision','verification_repair','integration_conflict','conflict_resolved','summary','command','error','delivery_reason')
+BEGIN
+    INSERT INTO timeline_fts(rowid,timeline_id,requirement,kind,text)
+    SELECT NEW.id,NEW.id,NEW.requirement,json_extract(NEW.event,'$.kind'),
+        concat_ws(char(10),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.text'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.error'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.reason'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.message'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.summary'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.firstFailedCase'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.lastObservedState'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.failedCommand'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.command'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.output'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.paths'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.status'),'')),'')
+        )
+    WHERE length(concat_ws(char(10),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.text'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.error'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.reason'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.message'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.summary'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.firstFailedCase'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.lastObservedState'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.failedCommand'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.command'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.output'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.paths'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.status'),'')),'')
+        )) > 0;
+END;
+CREATE TRIGGER timeline_fts_ad AFTER DELETE ON timeline BEGIN
+    DELETE FROM timeline_fts WHERE rowid=OLD.id;
+END;
+CREATE TRIGGER timeline_fts_au AFTER UPDATE OF requirement,event ON timeline BEGIN
+    DELETE FROM timeline_fts WHERE rowid=OLD.id;
+    INSERT INTO timeline_fts(rowid,timeline_id,requirement,kind,text)
+    SELECT NEW.id,NEW.id,NEW.requirement,json_extract(NEW.event,'$.kind'),
+        concat_ws(char(10),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.text'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.error'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.reason'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.message'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.summary'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.firstFailedCase'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.lastObservedState'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.failedCommand'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.command'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.output'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.paths'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.status'),'')),'')
+        )
+    WHERE json_valid(NEW.event)
+      AND json_extract(NEW.event,'$.kind') IN ('verification','verification_decision','verification_repair','integration_conflict','conflict_resolved','summary','command','error','delivery_reason')
+      AND length(concat_ws(char(10),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.text'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.error'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.reason'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.message'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.summary'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.firstFailedCase'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.lastObservedState'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.failedCommand'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.command'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.output'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.paths'),'')),''),
+            nullif(trim(coalesce(json_extract(NEW.event,'$.status'),'')),'')
+        )) > 0;
+END;
+
+CREATE VIRTUAL TABLE repo_memories_fts USING fts5(
+    memory_id UNINDEXED,
+    root UNINDEXED,
+    title,
+    body,
+    tags,
+    tokenize='trigram'
+);
+CREATE TRIGGER repo_memories_fts_ai AFTER INSERT ON repo_memories BEGIN
+    INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
+    VALUES(
+        NEW.id,NEW.root,NEW.title,NEW.body,
+        trim(replace(replace(replace(replace(NEW.tags,'[',''),']',''),'"',''),',',char(10)))
+    );
+END;
+CREATE TRIGGER repo_memories_fts_ad AFTER DELETE ON repo_memories BEGIN
+    DELETE FROM repo_memories_fts WHERE memory_id=OLD.id;
+END;
+CREATE TRIGGER repo_memories_fts_au AFTER UPDATE OF root,title,body,tags ON repo_memories BEGIN
+    DELETE FROM repo_memories_fts WHERE memory_id=OLD.id;
+    INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
+    VALUES(
+        NEW.id,NEW.root,NEW.title,NEW.body,
+        trim(replace(replace(replace(replace(NEW.tags,'[',''),']',''),'"',''),',',char(10)))
+    );
+END;
+
+CREATE TRIGGER sessions_fts_bd BEFORE DELETE ON sessions BEGIN
+    DELETE FROM messages_fts WHERE requirement=OLD.id;
+    DELETE FROM board_posts_fts WHERE requirement=OLD.id;
+    DELETE FROM timeline_fts WHERE requirement=OLD.id;
+END;
+
+CREATE TRIGGER projects_fts_bd BEFORE DELETE ON projects BEGIN
+    DELETE FROM repo_memories_fts WHERE root=OLD.root;
+    DELETE FROM messages_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+    DELETE FROM board_posts_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+    DELETE FROM timeline_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+END;

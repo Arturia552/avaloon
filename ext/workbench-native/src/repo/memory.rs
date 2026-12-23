@@ -742,15 +742,24 @@ pub fn list(db: &Connection, root: &str, query: &RepoMemoryQuery) -> Result<Vec<
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let needle = search.to_lowercase();
-        sql.push_str(
-            " AND (instr(lower(title), ?) > 0 \
-              OR instr(lower(body), ?) > 0 \
-              OR EXISTS(SELECT 1 FROM json_each(tags) t WHERE instr(lower(t.value), ?) > 0))",
-        );
-        values.push(SqlValue::Text(needle.clone()));
-        values.push(SqlValue::Text(needle.clone()));
-        values.push(SqlValue::Text(needle));
+        if crate::repo::context_recall::is_fts_trigram_phrase(search) {
+            let fts_expr = crate::repo::context_recall::fts_escape_phrase(search);
+            sql.push_str(
+                " AND id IN (SELECT memory_id FROM repo_memories_fts WHERE root = ? AND repo_memories_fts MATCH ?)",
+            );
+            values.push(SqlValue::Text(root.to_owned()));
+            values.push(SqlValue::Text(fts_expr));
+        } else {
+            let needle = search.to_lowercase();
+            sql.push_str(
+                " AND (instr(lower(title), ?) > 0 \
+                  OR instr(lower(body), ?) > 0 \
+                  OR EXISTS(SELECT 1 FROM json_each(tags) t WHERE instr(lower(t.value), ?) > 0))",
+            );
+            values.push(SqlValue::Text(needle.clone()));
+            values.push(SqlValue::Text(needle.clone()));
+            values.push(SqlValue::Text(needle));
+        }
     }
 
     if query.pinned_only {
@@ -1734,6 +1743,40 @@ mod tests {
             )?;
             assert_eq!(by_search.len(), 1);
             assert_eq!(by_search[0].id, m2.id);
+
+            // FTS5 trigram search matches tags and punctuation, and <3-char queries fall back cleanly.
+            let by_fts_tag = list(
+                db,
+                "/repo-a",
+                &RepoMemoryQuery {
+                    search: Some("schema".into()),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(by_fts_tag.len(), 1);
+            assert_eq!(by_fts_tag[0].id, m1.id);
+
+            let by_fts_punct = list(
+                db,
+                "/repo-a",
+                &RepoMemoryQuery {
+                    search: Some("--tests".into()),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(by_fts_punct.len(), 1);
+            assert_eq!(by_fts_punct[0].id, m2.id);
+
+            let by_short_fallback = list(
+                db,
+                "/repo-a",
+                &RepoMemoryQuery {
+                    search: Some("FK".into()),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(by_short_fallback.len(), 1);
+            assert_eq!(by_short_fallback[0].id, m1.id);
 
             // Update + archive clears pinned + cannot pin while archived + reactivate + delete.
             let updated = update(
