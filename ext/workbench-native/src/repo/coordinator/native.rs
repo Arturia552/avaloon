@@ -248,6 +248,7 @@ impl Analysis {
         &mut self,
         prepared: Prepared,
         reply: &str,
+        session_title: Option<String>,
     ) -> Result<()> {
         if reply.trim().is_empty() {
             let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
@@ -257,7 +258,7 @@ impl Analysis {
         let mut blocking = self.clone_for_blocking();
         blocking.provider_session = std::mem::take(&mut self.provider_session);
         let (provider_session, result) = tokio::task::spawn_blocking(move || {
-            let result = blocking.commit_native(&prepared, &reply);
+            let result = blocking.commit_native(&prepared, &reply, session_title.as_deref());
             drop(prepared);
             (blocking.provider_session, result)
         })
@@ -267,33 +268,60 @@ impl Analysis {
         result
     }
 
-    fn commit_native(&mut self, prepared: &Prepared, reply: &str) -> Result<()> {
+    fn commit_native(
+        &mut self,
+        prepared: &Prepared,
+        reply: &str,
+        session_title: Option<&str>,
+    ) -> Result<()> {
+        let mut provider_session = std::mem::take(&mut self.provider_session);
         let st = &self.st;
         let root = &self.root;
         let s = &self.session;
         let gate = st.gate("session", s);
         let _guard = gate.lock().expect("session lock poisoned");
-        st.write(root, |db| {
+        let write_result = st.write(root, |db| {
             let r = self.current(db)?;
             ensure!(!self.cancel.is_cancelled(), "已停止");
-            self.provider_session
-                .commit_native(db, self, &prepared.lead)?;
-            self.clear_running_message(db)?;
-            let title = if matches!(r["goal"].as_str(), Some("" | "新仓库会话")) {
-                native_direct_title(db, s)?.unwrap_or_default()
+            let current_goal = r["goal"].as_str().unwrap_or("");
+            let is_default_goal = matches!(current_goal, "" | "新仓库会话");
+            let matches_auto_title = provider_session
+                .auto_title
+                .as_deref()
+                .is_some_and(|auto| auto == current_goal);
+            let acp_title = session_title.map(str::trim).filter(|t| !t.is_empty());
+            let next_goal = if let Some(acp_title) = acp_title {
+                if is_default_goal || matches_auto_title {
+                    provider_session.auto_title = Some(acp_title.to_owned());
+                    Some(acp_title.to_owned())
+                } else {
+                    provider_session.auto_title = None;
+                    None
+                }
+            } else if is_default_goal {
+                let fallback = native_direct_title(db, s)?;
+                provider_session.auto_title = fallback.clone();
+                fallback
             } else {
-                String::new()
+                if !matches_auto_title {
+                    provider_session.auto_title = None;
+                }
+                None
             };
+            provider_session.commit_native(db, self, &prepared.lead)?;
+            self.clear_running_message(db)?;
             insert_analysis_reply(db, &r, reply, None, None)?;
             db.execute(
                 "UPDATE sessions
                  SET analyzing=0,analysis=NULL,analysis_started_at=NULL,error=NULL,
-                     goal=CASE WHEN goal IN ('','新仓库会话') THEN coalesce(nullif(?1,''),goal) ELSE goal END
+                     goal=coalesce(?1,goal)
                  WHERE id=?2",
-                params![title, s],
+                params![next_goal, s],
             )?;
             Ok(())
-        })?;
+        });
+        self.provider_session = provider_session;
+        write_result?;
         crate::gateway::repo_notice(root, s, "协调员已回复", reply_excerpt(reply));
         Ok(())
     }
@@ -316,7 +344,10 @@ impl Analysis {
                 self.current(db)?;
                 let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
                 let session = if recovery.is_some() {
-                    Session::default()
+                    Session {
+                        auto_title: Session::load_native_auto_title(db, s)?,
+                        ..Session::default()
+                    }
                 } else {
                     Session::load_native(db, s, source, &lead)?
                 };

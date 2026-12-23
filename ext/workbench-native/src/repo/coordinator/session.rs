@@ -14,12 +14,21 @@ fn explicit_setting(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty() && *v != "default")
 }
 
+fn non_empty_auto_title(usage: &Value) -> Option<String> {
+    usage["autoTitle"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Default)]
 pub(super) struct Session {
     pub thread: Option<String>,
     pub usage: Value,
     pub session_model: Option<String>,
     pub observed_session_model: Option<Option<String>>,
+    pub auto_title: Option<String>,
     pub model_override: bool,
     pub effort_override: bool,
 }
@@ -31,6 +40,7 @@ impl Session {
         let session_model = explicit_setting(usage["sessionModel"].as_str())
             .map(str::to_owned)
             .or_else(|| explicit_setting(saved.model.as_deref()).map(str::to_owned));
+        let auto_title = non_empty_auto_title(&usage);
         let model_override = usage["modelOverride"] == true;
         let effort_override = usage["effortOverride"] == true;
         Ok(Self {
@@ -38,6 +48,7 @@ impl Session {
             usage,
             session_model,
             observed_session_model: None,
+            auto_title,
             model_override,
             effort_override,
         })
@@ -82,9 +93,33 @@ impl Session {
             || saved.last_message_id >= source
             || uuid::Uuid::parse_str(&saved.thread).is_err()
         {
-            return Ok(Self::default());
+            let auto_title = if saved.protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION {
+                storage::load_usage(db, id, &saved.provider, &saved.thread)?
+                    .as_ref()
+                    .and_then(non_empty_auto_title)
+            } else {
+                None
+            };
+            return Ok(Self {
+                auto_title,
+                ..Self::default()
+            });
         }
         Self::from_saved(db, id, saved)
+    }
+
+    pub fn load_native_auto_title(db: &Connection, id: &str) -> Result<Option<String>> {
+        let Some(saved) = storage::load(db, id)? else {
+            return Ok(None);
+        };
+        if saved.protocol_version != NATIVE_DIRECT_PROTOCOL_VERSION {
+            return Ok(None);
+        }
+        Ok(
+            storage::load_usage(db, id, &saved.provider, &saved.thread)?
+                .as_ref()
+                .and_then(non_empty_auto_title),
+        )
     }
 
     pub fn window(&self) -> ContextWindow {
@@ -141,13 +176,22 @@ impl Session {
                 }
             }),
         };
-        let usage = json!({
+        let mut usage = json!({
             "used": self.usage["used"],
             "size": self.usage["size"],
             "sessionModel": session_model,
             "modelOverride": explicit_model.is_some(),
             "effortOverride": explicit_effort.is_some(),
         });
+        if protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION
+            && let Some(auto_title) = self
+                .auto_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        {
+            usage["autoTitle"] = json!(auto_title);
+        }
         ensure!(
             storage::save_usage(db, id, token, &lead.provider, thread, &usage)?,
             "分析已被替换"

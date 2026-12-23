@@ -228,7 +228,8 @@ impl Analysis {
             return match outcome.reply {
                 Ok(reply) => match prepared.mode {
                     PreparedMode::NativeDirect { .. } => {
-                        self.finish_native_direct(prepared, &reply).await
+                        self.finish_native_direct(prepared, &reply, outcome.session_title)
+                            .await
                     }
                     PreparedMode::Coordinator(_) => self.decide(prepared, &reply).await,
                 },

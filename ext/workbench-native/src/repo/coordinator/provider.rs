@@ -15,6 +15,7 @@ pub(super) enum Recovery {
 pub(super) struct Outcome {
     pub thread: Option<String>,
     pub session_model: Option<Option<String>>,
+    pub session_title: Option<String>,
     pub reply: Result<String>,
     pub recovery: Option<Recovery>,
     pub context_usage: Option<Value>,
@@ -83,6 +84,7 @@ pub(super) async fn invoke(
 ) -> Outcome {
     let mut thread = None;
     let mut session_model = None;
+    let mut session_title = None;
     let mut context_usage = None;
     let mut no_retry = false;
     let mut meter = usage::Meter::new(lead, session, &invocation);
@@ -107,6 +109,15 @@ pub(super) async fn invoke(
                                 .map(str::to_owned),
                         );
                     }
+                    Some("session_title") => {
+                        if let Some(title) = event["title"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                        {
+                            session_title = Some(title.to_owned());
+                        }
+                    }
                     Some("context_usage") => context_usage = Some(event.clone()),
                     Some("usage_request") if event["correctionBytes"].is_u64() => no_retry = true,
                     Some("turn_status") if event["status"] == "interrupted" => no_retry = true,
@@ -130,6 +141,7 @@ pub(super) async fn invoke(
     Outcome {
         thread,
         session_model,
+        session_title,
         reply,
         recovery,
         context_usage,

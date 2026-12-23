@@ -1450,6 +1450,7 @@ fn emit_prompt_usage(result: &Value, emit: &mut impl FnMut(Value)) {
 struct EarlySessionUpdates {
     usage_command: Option<bool>,
     usages: Vec<(u64, u64)>,
+    session_titles: Vec<String>,
 }
 
 struct OpenedSession {
@@ -1492,7 +1493,7 @@ impl OpenedSession {
         cancel: &'a Cancellation,
         control: Option<&'a mut TurnControl>,
         emit: E,
-    ) -> (SessionRunner<'a, E>, SessionOptions, Vec<(u64, u64)>, bool) {
+    ) -> (SessionRunner<'a, E>, SessionOptions, EarlySessionUpdates, bool) {
         let runner = SessionRunner {
             lease,
             id: self.id,
@@ -1504,11 +1505,12 @@ impl OpenedSession {
             emit,
             usage_command: self.early.usage_command,
             last_usage: None,
+            last_session_title: None,
         };
         (
             runner,
             self.options,
-            self.early.usages,
+            self.early,
             self.system_prompt_injected,
         )
     }
@@ -1871,6 +1873,49 @@ fn parse_usage_command_available(update: &Value) -> bool {
         .is_some_and(|commands| commands.iter().any(|cmd| cmd["name"] == "usage"))
 }
 
+const SESSION_TITLE_MAX_CHARS: usize = 80;
+
+fn sanitize_session_title(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if chars + 1 >= SESSION_TITLE_MAX_CHARS {
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        if chars >= SESSION_TITLE_MAX_CHARS {
+            break;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_session_title(update: &Value) -> Option<String> {
+    sanitize_session_title(update["title"].as_str()?)
+}
+
 fn emit_context_usage(
     emit: &mut impl FnMut(Value),
     last_usage: &mut Option<(u64, u64)>,
@@ -1888,28 +1933,60 @@ fn emit_context_usage(
     }));
 }
 
+fn emit_session_title(
+    emit: &mut impl FnMut(Value),
+    last_title: &mut Option<String>,
+    title: String,
+) {
+    if last_title.as_deref() == Some(title.as_str()) {
+        return;
+    }
+    emit(json!({
+        "kind": "session_title",
+        "title": &title,
+    }));
+    *last_title = Some(title);
+}
+
+enum SessionMetaUpdate {
+    Usage(u64, u64),
+    Title(String),
+}
+
+fn emit_session_meta(
+    emit: &mut impl FnMut(Value),
+    last_usage: &mut Option<(u64, u64)>,
+    last_session_title: &mut Option<String>,
+    meta: SessionMetaUpdate,
+) {
+    match meta {
+        SessionMetaUpdate::Usage(used, size) => emit_context_usage(emit, last_usage, used, size),
+        SessionMetaUpdate::Title(title) => emit_session_title(emit, last_session_title, title),
+    }
+}
+
 fn apply_session_meta_event(
     usage_command: &mut Option<bool>,
     config_options: &mut Value,
     event: SessionEvent,
-    on_usage: impl FnOnce(u64, u64),
-) {
+) -> Option<SessionMetaUpdate> {
     let SessionEvent::Update(mut update) = event else {
-        return;
+        return None;
     };
     match update["sessionUpdate"].as_str() {
         Some("available_commands_update") => {
             *usage_command = Some(parse_usage_command_available(&update));
+            None
         }
         Some("usage_update") => {
-            if let Some((used, size)) = parse_context_usage(&update) {
-                on_usage(used, size);
-            }
+            parse_context_usage(&update).map(|(used, size)| SessionMetaUpdate::Usage(used, size))
         }
+        Some("session_info_update") => parse_session_title(&update).map(SessionMetaUpdate::Title),
         Some("config_option_update") if update["configOptions"].is_array() => {
             *config_options = update["configOptions"].take();
+            None
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -1918,12 +1995,12 @@ fn apply_open_event(
     config_options: &mut Value,
     event: SessionEvent,
 ) {
-    apply_session_meta_event(
-        &mut early.usage_command,
-        config_options,
-        event,
-        |used, size| early.usages.push((used, size)),
-    );
+    if let Some(meta) = apply_session_meta_event(&mut early.usage_command, config_options, event) {
+        match meta {
+            SessionMetaUpdate::Usage(used, size) => early.usages.push((used, size)),
+            SessionMetaUpdate::Title(title) => early.session_titles.push(title),
+        }
+    }
 }
 
 enum CancelOpenMode {
@@ -2321,6 +2398,7 @@ impl PromptEventState<'_> {
         emit: &mut impl FnMut(Value),
         usage_command: &mut Option<bool>,
         last_usage: &mut Option<(u64, u64)>,
+        last_session_title: &mut Option<String>,
         event: SessionEvent,
     ) {
         match event {
@@ -2343,6 +2421,12 @@ impl PromptEventState<'_> {
                 if kind == Some("usage_update") {
                     if let Some((used, size)) = parse_context_usage(&update) {
                         emit_context_usage(emit, last_usage, used, size);
+                    }
+                    return;
+                }
+                if kind == Some("session_info_update") {
+                    if let Some(title) = parse_session_title(&update) {
+                        emit_session_title(emit, last_session_title, title);
                     }
                     return;
                 }
@@ -2402,6 +2486,7 @@ struct SessionRunner<'a, E> {
     emit: E,
     usage_command: Option<bool>,
     last_usage: Option<(u64, u64)>,
+    last_session_title: Option<String>,
 }
 
 impl<E> SessionRunner<'_, E> {
@@ -2419,6 +2504,10 @@ impl<E> SessionRunner<'_, E> {
 impl<E: FnMut(Value)> SessionRunner<'_, E> {
     fn emit_usage(&mut self, used: u64, size: u64) {
         emit_context_usage(&mut self.emit, &mut self.last_usage, used, size);
+    }
+
+    fn emit_session_title(&mut self, title: String) {
+        emit_session_title(&mut self.emit, &mut self.last_session_title, title);
     }
 
     async fn wait_for_usage_command(&mut self) -> Result<()> {
@@ -2498,7 +2587,10 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + limit);
         tokio::pin!(deadline);
         let mut sub_open = true;
-        let mut handle = |usage_command: &mut Option<bool>, event: SessionEvent| {
+        let mut handle = |usage_command: &mut Option<bool>,
+                          emit: &mut E,
+                          last_session_title: &mut Option<String>,
+                          event: SessionEvent| {
             let SessionEvent::Update(update) = event else {
                 return;
             };
@@ -2506,6 +2598,10 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 *usage_command = Some(parse_usage_command_available(&update));
             } else if update["sessionUpdate"] == "usage_update" {
                 context = parse_context_usage(&update);
+            } else if update["sessionUpdate"] == "session_info_update" {
+                if let Some(title) = parse_session_title(&update) {
+                    emit_session_title(emit, last_session_title, title);
+                }
             } else if update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["type"] == "text"
                 && let Some(chunk) = update["content"]["text"].as_str()
@@ -2527,7 +2623,12 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                         .context("Antigravity session/prompt 请求超时"));
                 }
                 event = self.sub.recv(), if sub_open => match event {
-                    Some(event) => handle(&mut self.usage_command, event),
+                    Some(event) => handle(
+                        &mut self.usage_command,
+                        &mut self.emit,
+                        &mut self.last_session_title,
+                        event,
+                    ),
                     None => sub_open = false,
                 },
                 res = pending.recv() => {
@@ -2536,7 +2637,12 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             }
         };
         for event in self.sub.drain_buffered() {
-            handle(&mut self.usage_command, event);
+            handle(
+                &mut self.usage_command,
+                &mut self.emit,
+                &mut self.last_session_title,
+                event,
+            );
         }
         ensure!(result.is_object(), "ACP 响应缺少有效 result");
         ensure!(
@@ -2574,12 +2680,20 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                     biased;
                     _ = &mut cancelled => break None,
                     event = self.sub.recv(), if sub_open => match event {
-                        Some(event) => apply_session_meta_event(
-                            &mut self.usage_command,
-                            &mut updated,
-                            event,
-                            |used, size| emit_context_usage(&mut self.emit, &mut self.last_usage, used, size),
-                        ),
+                        Some(event) => {
+                            if let Some(meta) = apply_session_meta_event(
+                                &mut self.usage_command,
+                                &mut updated,
+                                event,
+                            ) {
+                                emit_session_meta(
+                                    &mut self.emit,
+                                    &mut self.last_usage,
+                                    &mut self.last_session_title,
+                                    meta,
+                                );
+                            }
+                        }
                         None => sub_open = false,
                     },
                     result = &mut call => break Some(result),
@@ -2592,12 +2706,18 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             None => bail!("已停止"),
         };
         for event in self.sub.drain_buffered() {
-            apply_session_meta_event(
+            if let Some(meta) = apply_session_meta_event(
                 &mut self.usage_command,
                 &mut updated,
                 event,
-                |used, size| emit_context_usage(&mut self.emit, &mut self.last_usage, used, size),
-            );
+            ) {
+                emit_session_meta(
+                    &mut self.emit,
+                    &mut self.last_usage,
+                    &mut self.last_session_title,
+                    meta,
+                );
+            }
         }
         ensure!(result.is_object(), "ACP 响应缺少有效 result");
         if !result["configOptions"].is_array() && updated.is_array() {
@@ -3177,6 +3297,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                             &mut self.emit,
                             &mut self.usage_command,
                             &mut self.last_usage,
+                            &mut self.last_session_title,
                             event,
                         );
                     }
@@ -3263,6 +3384,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                     &mut self.emit,
                     &mut self.usage_command,
                     &mut self.last_usage,
+                    &mut self.last_session_title,
                     event,
                 );
             }
@@ -3433,21 +3555,23 @@ impl Manager {
                 }
                 bail!("已停止");
             }
-            let (mut runner, mut options, early_usages, system_prompt_injected) = opened
-                .into_runner(
-                    &lease,
-                    effective_board_mcp.cloned(),
-                    cancel,
-                    control.as_mut(),
-                    event,
-                );
+            let (mut runner, mut options, early, system_prompt_injected) = opened.into_runner(
+                &lease,
+                effective_board_mcp.cloned(),
+                cancel,
+                control.as_mut(),
+                event,
+            );
             runner.watchdog = watchdog;
             let turn_result: Result<String> = async {
                 if !matches!(session, AgentSession::Ephemeral) {
                     (runner.emit)(json!({"kind": "thread", "thread": runner.id}));
                 }
-                for (used, size) in early_usages {
+                for (used, size) in early.usages {
                     runner.emit_usage(used, size);
+                }
+                for title in early.session_titles {
+                    runner.emit_session_title(title);
                 }
                 runner
                     .configure(

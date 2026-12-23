@@ -3618,3 +3618,250 @@ mod probe_pool_tests {
         Ok(())
     }
 }
+
+mod auto_title_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_session_title_trims_collapses_newlines_filters_controls_and_truncates() {
+        assert_eq!(parse_session_title(&json!({})), None);
+        assert_eq!(parse_session_title(&json!({"title": null})), None);
+        assert_eq!(parse_session_title(&json!({"title": 123})), None);
+        assert_eq!(parse_session_title(&json!({"title": ""})), None);
+        assert_eq!(parse_session_title(&json!({"title": "   \r\n\t  "})), None);
+        assert_eq!(
+            parse_session_title(
+                &json!({"title": "\u{0000}\u{0007}\u{001b}\u{007f}\u{0080}\u{0085}\u{009b}\u{009f}"})
+            ),
+            None
+        );
+
+        assert_eq!(
+            parse_session_title(&json!({"title": "  修复登录问题  "})),
+            Some("修复登录问题".into())
+        );
+        assert_eq!(
+            parse_session_title(
+                &json!({"title": "  第一行\r\n第二行\n\n\t第三行\u{2028}第四行  "})
+            ),
+            Some("第一行 第二行 第三行 第四行".into())
+        );
+        assert_eq!(
+            parse_session_title(
+                &json!({"title": "Fix\u{0000}\u{0007}\u{000b}\u{000c}\u{001b}\u{007f}\u{0080}\u{0085}\u{009b}\u{009f} ACP\nTitle"})
+            ),
+            Some("Fix ACP Title".into())
+        );
+
+        let exact = "测".repeat(SESSION_TITLE_MAX_CHARS);
+        assert_eq!(
+            parse_session_title(&json!({"title": exact})),
+            Some(exact.clone())
+        );
+
+        let over = "测".repeat(SESSION_TITLE_MAX_CHARS + 25);
+        let truncated =
+            parse_session_title(&json!({"title": over})).expect("non-empty truncated title");
+        assert_eq!(truncated.chars().count(), SESSION_TITLE_MAX_CHARS);
+        assert_eq!(truncated, exact);
+
+        let boundary_space = format!("{} world", "a".repeat(SESSION_TITLE_MAX_CHARS - 1));
+        let clipped = parse_session_title(&json!({"title": boundary_space})).expect("clipped");
+        assert_eq!(clipped, "a".repeat(SESSION_TITLE_MAX_CHARS - 1));
+        assert!(!clipped.ends_with(' '));
+    }
+
+    #[test]
+    fn prompt_and_open_meta_handlers_sanitize_dedup_and_ignore_empty_session_info_update() {
+        let mut early = EarlySessionUpdates::default();
+        let mut config = Value::Null;
+        apply_open_event(
+            &mut early,
+            &mut config,
+            SessionEvent::Update(json!({
+                "sessionUpdate": "session_info_update",
+                "title": "  Early\r\nTitle\u{0007}  "
+            })),
+        );
+        apply_open_event(
+            &mut early,
+            &mut config,
+            SessionEvent::Update(json!({
+                "sessionUpdate": "session_info_update",
+                "title": "   \u{009b}  "
+            })),
+        );
+        apply_open_event(
+            &mut early,
+            &mut config,
+            SessionEvent::Update(json!({
+                "sessionUpdate": "session_info_update",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            })),
+        );
+        assert_eq!(early.session_titles, vec!["Early Title".to_owned()]);
+
+        let mut events = Vec::new();
+        let mut emit = |value: Value| events.push(value);
+        let mut usage_command = None;
+        let mut last_usage = None;
+        let mut last_title = None;
+        for title in early.session_titles {
+            emit_session_title(&mut emit, &mut last_title, title);
+        }
+
+        let mut state = PromptEventState {
+            cwd: Path::new("."),
+            structured: false,
+            auto_review_supported: false,
+            reply: String::new(),
+            message_id: None,
+            received: false,
+            calls: HashMap::new(),
+            reasoning: ReasoningAccumulator::default(),
+        };
+        for update in [
+            json!({"sessionUpdate": "session_info_update", "title": "Early Title"}),
+            json!({"sessionUpdate": "session_info_update", "title": "  \n\t\u{0000} "}),
+            json!({"sessionUpdate": "session_info_update"}),
+            json!({"sessionUpdate": "session_info_update", "title": "Next\nTitle\u{0080}"}),
+            json!({"sessionUpdate": "session_info_update", "title": "  Next   Title  "}),
+            json!({"sessionUpdate": "session_info_update", "title": "Early Title"}),
+        ] {
+            state.handle(
+                &mut emit,
+                &mut usage_command,
+                &mut last_usage,
+                &mut last_title,
+                SessionEvent::Update(update),
+            );
+        }
+        assert!(!state.received);
+        assert_eq!(
+            events,
+            vec![
+                json!({"kind": "session_title", "title": "Early Title"}),
+                json!({"kind": "session_title", "title": "Next Title"}),
+                json!({"kind": "session_title", "title": "Early Title"}),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_info_update_emits_deduped_titles_across_open_stream_drain_and_restore()
+    -> Result<()> {
+        let script = r#"
+            const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}));
+            const initResult = {
+                protocolVersion: 1,
+                agentInfo: { name: 'Antigravity ACP Server', version: '1.6.2' },
+                agentCapabilities: {
+                    sessionCapabilities: { close: {}, resume: {} },
+                }
+            };
+            const SID = '283efe9a-38da-4fa6-91df-caf472044b13';
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id, method, params} = JSON.parse(line);
+                if (method === 'initialize') return send({id, result: initResult});
+                if (method === 'session/new') {
+                    send({method:'session/update', params:{sessionId:SID, update:{sessionUpdate:'session_info_update', title:'  Early\nTitle\u0007  '}}});
+                    send({method:'session/update', params:{sessionId:SID, update:{sessionUpdate:'session_info_update', title:'Early Title'}}});
+                    send({method:'session/update', params:{sessionId:SID, update:{sessionUpdate:'session_info_update', title:'  \u009b  '}}});
+                    return send({id, result:{sessionId:SID}});
+                }
+                if (method === 'session/resume') {
+                    send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update', title:'Restored\r\nTitle\u0000'}}});
+                    return send({id, result:{sessionId:params.sessionId}});
+                }
+                if (method === 'session/prompt') {
+                    const text = (params.prompt || []).map(b => b.text || '').join('');
+                    if (text === 'new-turn') {
+                        send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update', title:'Early Title'}}});
+                        send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update'}}});
+                        send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update', title:'Streamed\nTitle\u0085'}}});
+                        send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update', title:'Streamed Title'}}});
+                        send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'ok-new'}}}});
+                        send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update', title:'  Drained\r\nTitle  '}}});
+                        send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update', title:'Drained Title'}}});
+                        return send({id, result:{stopReason:'end_turn'}});
+                    }
+                    send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update', title:'Restored Title'}}});
+                    send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'session_info_update', title:'Updated Restore Title'}}});
+                    send({method:'session/update', params:{sessionId:params.sessionId, update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'ok-resume'}}}});
+                    return send({id, result:{stopReason:'end_turn'}});
+                }
+                if (method === 'session/close') return send({id, result:{}});
+            });
+        "#;
+        let make_server = || {
+            let mut cmd = Command::new("node");
+            cmd.args(["-e", script]);
+            Config::from_command(Path::new("."), cmd)
+        };
+
+        let mut new_events = Vec::new();
+        let reply = call(
+            make_server(),
+            Invocation {
+                dir: Path::new("."),
+                system_prompt: None,
+                prompt: "new-turn",
+                schema: None,
+                images: &[],
+            },
+            &RoleConfig::default(),
+            AgentSession::New,
+            None,
+            &Cancellation::default(),
+            |event| new_events.push(event),
+        )
+        .await?;
+        assert_eq!(reply, "ok-new");
+        let new_titles: Vec<&str> = new_events
+            .iter()
+            .filter(|e| e["kind"] == "session_title")
+            .filter_map(|e| e["title"].as_str())
+            .collect();
+        assert_eq!(
+            new_titles,
+            vec!["Early Title", "Streamed Title", "Drained Title"]
+        );
+        assert!(
+            !new_events.iter().any(|e| {
+                e["kind"] == "acp" && e["update"]["sessionUpdate"] == "session_info_update"
+            }),
+            "session_info_update must not leak as raw acp event: {new_events:?}"
+        );
+
+        let mut resume_events = Vec::new();
+        let reply = call(
+            make_server(),
+            Invocation {
+                dir: Path::new("."),
+                system_prompt: None,
+                prompt: "resume-turn",
+                schema: None,
+                images: &[],
+            },
+            &RoleConfig::default(),
+            AgentSession::Resume {
+                thread: ORIGINAL,
+                session_model: None,
+                model_override: false,
+                effort_override: false,
+            },
+            None,
+            &Cancellation::default(),
+            |event| resume_events.push(event),
+        )
+        .await?;
+        assert_eq!(reply, "ok-resume");
+        let resume_titles: Vec<&str> = resume_events
+            .iter()
+            .filter(|e| e["kind"] == "session_title")
+            .filter_map(|e| e["title"].as_str())
+            .collect();
+        assert_eq!(resume_titles, vec!["Restored Title", "Updated Restore Title"]);
+        Ok(())
+    }
+}

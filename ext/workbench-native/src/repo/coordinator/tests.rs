@@ -1275,3 +1275,316 @@ fn board_escalation_supports_intervene_task_change_clarify_and_forbids_merge() -
     })?;
     Ok(())
 }
+
+fn run_scripted_turn(
+    st: &Arc<State>,
+    root: &str,
+    session_id: &str,
+    token: &str,
+    user_text: &str,
+) -> Result<()> {
+    let source = st.write(root, |db| {
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,analysis_state)
+             VALUES(?1,'user',?2,'running')",
+            params![session_id, user_text],
+        )?;
+        let source = db.last_insert_rowid();
+        db.execute(
+            "UPDATE sessions SET analyzing=1, analysis=?1, error=NULL WHERE id=?2",
+            params![token, session_id],
+        )?;
+        Ok(source)
+    })?;
+    let runtime = crate::process::runtime()?;
+    analyze(
+        st,
+        &runtime,
+        session_id.to_owned(),
+        root.to_owned(),
+        token.to_owned(),
+        source,
+        AnalysisKind::Normal,
+    );
+    st.drain(session_id);
+    Ok(())
+}
+
+#[test]
+fn native_direct_acp_auto_title_applies_upgrades_protects_rename_and_skips_coordinator_mode()
+-> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    assert!(crate::repo::skip_agent_event(&json!({
+        "kind": "session_title",
+        "title": "自动标题"
+    })));
+    assert!(
+        crate::repo::sanitize_agent_event(&json!({
+            "kind": "session_title",
+            "title": "自动标题"
+        }))
+        .is_none()
+    );
+
+    struct TurnScript {
+        thread: String,
+        titles: Vec<String>,
+        reply: String,
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let scripts = Arc::new(Mutex::new(VecDeque::<TurnScript>::new()));
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let scripts = Arc::clone(&scripts);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(move |_, _, _, _, _, _, emit| {
+            let turn = scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .context("missing scripted turn")?;
+            emit(json!({"kind": "thread", "thread": turn.thread}));
+            for title in turn.titles {
+                emit(json!({"kind": "session_title", "title": title}));
+            }
+            Ok(turn.reply)
+        }));
+    }
+
+    let agy_config = json!({"provider": "antigravity", "model": null, "effort": null}).to_string();
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        for (id, goal, read_only) in [
+            ("native_direct", "", 1),
+            ("native_upgrade", "新仓库会话", 1),
+            ("native_rename", "", 1),
+            ("native_legacy", "已有历史标题", 1),
+            ("coord_mode", "", 0),
+        ] {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
+                 VALUES(?1,?2,?3,'main','',?4,?5,?5)",
+                params![id, &root, goal, read_only, &agy_config],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let read_state = |st: &Arc<State>, sid: &str, thread: &str| -> Result<(String, Option<Value>, i64)> {
+        st.read(|db| {
+            let sess = crate::repo::session(db, sid)?;
+            assert!(
+                sess["error"].is_null(),
+                "{sid} failed unexpectedly: {}",
+                sess["error"]
+            );
+            let goal = sess["goal"].as_str().unwrap_or("").to_owned();
+            let usage = storage::load_usage(db, sid, "antigravity", thread)?;
+            let leaked_titles: i64 = db.query_row(
+                "SELECT count(*) FROM timeline
+                 WHERE requirement=? AND json_extract(event,'$.kind')='session_title'",
+                [sid],
+                |row| row.get(0),
+            )?;
+            Ok((goal, usage, leaked_titles))
+        })
+    };
+
+    // 1. First native direct turn applies ACP title directly (latest non-empty wins) and never logs to timeline.
+    let t1 = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t1.clone(),
+        titles: vec![
+            "初版标题".into(),
+            "修复登录接口鉴权漏洞".into(),
+            "   ".into(),
+        ],
+        reply: "已分析登录接口问题".into(),
+    });
+    run_scripted_turn(&st, &root, "native_direct", "tok-direct-1", "帮我看看登录接口")?;
+    let (goal, usage, leaked) = read_state(&st, "native_direct", &t1)?;
+    assert_eq!(goal, "修复登录接口鉴权漏洞");
+    assert_eq!(
+        usage.as_ref().and_then(|u| u["autoTitle"].as_str()),
+        Some("修复登录接口鉴权漏洞")
+    );
+    assert_eq!(leaked, 0);
+
+    // 2. Greeting fallback on turn 1 -> silent turn 2 keeps autoTitle -> turn 3 upgrades to ACP title -> turn 4 refreshes again.
+    let t2 = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t2.clone(),
+        titles: vec![],
+        reply: "你好，有什么可以帮你？".into(),
+    });
+    run_scripted_turn(&st, &root, "native_upgrade", "tok-up-1", "你好")?;
+    let (goal, usage, leaked) = read_state(&st, "native_upgrade", &t2)?;
+    assert_eq!(goal, "你好");
+    assert_eq!(
+        usage.as_ref().and_then(|u| u["autoTitle"].as_str()),
+        Some("你好")
+    );
+    assert_eq!(leaked, 0);
+
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t2.clone(),
+        titles: vec![],
+        reply: "请发一下报错日志".into(),
+    });
+    run_scripted_turn(&st, &root, "native_upgrade", "tok-up-2", "帮我查个问题")?;
+    let (goal, usage, _) = read_state(&st, "native_upgrade", &t2)?;
+    assert_eq!(goal, "你好");
+    assert_eq!(
+        usage.as_ref().and_then(|u| u["autoTitle"].as_str()),
+        Some("你好")
+    );
+
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t2.clone(),
+        titles: vec!["排查数据库连接池泄漏".into()],
+        reply: "定位到未关闭连接".into(),
+    });
+    run_scripted_turn(
+        &st,
+        &root,
+        "native_upgrade",
+        "tok-up-3",
+        "连接池一直涨不释放",
+    )?;
+    let (goal, usage, leaked) = read_state(&st, "native_upgrade", &t2)?;
+    assert_eq!(goal, "排查数据库连接池泄漏");
+    assert_eq!(
+        usage.as_ref().and_then(|u| u["autoTitle"].as_str()),
+        Some("排查数据库连接池泄漏")
+    );
+    assert_eq!(leaked, 0);
+
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t2.clone(),
+        titles: vec!["修复连接池连接归还逻辑".into()],
+        reply: "给出修复建议".into(),
+    });
+    run_scripted_turn(&st, &root, "native_upgrade", "tok-up-4", "怎么改最稳妥？")?;
+    let (goal, usage, _) = read_state(&st, "native_upgrade", &t2)?;
+    assert_eq!(goal, "修复连接池连接归还逻辑");
+    assert_eq!(
+        usage.as_ref().and_then(|u| u["autoTitle"].as_str()),
+        Some("修复连接池连接归还逻辑")
+    );
+
+    // 3. Manual rename strictly blocks subsequent ACP auto-title overrides (even if renamed back later).
+    let t3 = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t3.clone(),
+        titles: vec![],
+        reply: "你好！".into(),
+    });
+    run_scripted_turn(&st, &root, "native_rename", "tok-ren-1", "你好")?;
+    let (goal, _, _) = read_state(&st, "native_rename", &t3)?;
+    assert_eq!(goal, "你好");
+
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET goal='用户手动重命名标题' WHERE id='native_rename'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t3.clone(),
+        titles: vec!["ACP 尝试覆盖用户标题".into()],
+        reply: "好的，继续".into(),
+    });
+    run_scripted_turn(&st, &root, "native_rename", "tok-ren-2", "分析一下缓存策略")?;
+    let (goal, usage, leaked) = read_state(&st, "native_rename", &t3)?;
+    assert_eq!(goal, "用户手动重命名标题");
+    assert!(
+        usage.as_ref().is_none_or(|u| u["autoTitle"].is_null()),
+        "manual rename should clear autoTitle tracking: {usage:?}"
+    );
+    assert_eq!(leaked, 0);
+
+    // Renaming back to the old fallback text still stays protected.
+    st.write(&root, |db| {
+        db.execute("UPDATE sessions SET goal='你好' WHERE id='native_rename'", [])?;
+        Ok(())
+    })?;
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t3.clone(),
+        titles: vec!["再次尝试覆盖".into()],
+        reply: "明白".into(),
+    });
+    run_scripted_turn(&st, &root, "native_rename", "tok-ren-3", "继续排查")?;
+    let (goal, _, _) = read_state(&st, "native_rename", &t3)?;
+    assert_eq!(goal, "你好");
+
+    // 4. Existing non-default goal without autoTitle is never overwritten by ACP title.
+    let t4 = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t4.clone(),
+        titles: vec!["不应覆盖历史标题".into()],
+        reply: "已收到".into(),
+    });
+    run_scripted_turn(&st, &root, "native_legacy", "tok-leg-1", "继续")?;
+    let (goal, usage, _) = read_state(&st, "native_legacy", &t4)?;
+    assert_eq!(goal, "已有历史标题");
+    assert!(usage.as_ref().is_none_or(|u| u["autoTitle"].is_null()));
+
+    // 5. Coordinator orchestration mode completely ignores ACP session_title and only uses Decision.title.
+    let t5 = uuid::Uuid::new_v4().to_string();
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t5.clone(),
+        titles: vec!["ACP 自动标题不应影响编排模式".into()],
+        reply: json!({
+            "intent": "reply",
+            "title": "编排决策标题",
+            "message": "已了解需求",
+            "question": null,
+            "targetTaskId": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "tasks": [],
+            "boardPosts": []
+        })
+        .to_string(),
+    });
+    run_scripted_turn(&st, &root, "coord_mode", "tok-coord-1", "规划这个模块的重构")?;
+    let (goal, usage, leaked) = read_state(&st, "coord_mode", &t5)?;
+    assert_eq!(goal, "编排决策标题");
+    assert!(
+        usage.as_ref().is_none_or(|u| u["autoTitle"].is_null()),
+        "coordinator mode must not record autoTitle: {usage:?}"
+    );
+    assert_eq!(leaked, 0);
+
+    scripts.lock().unwrap().push_back(TurnScript {
+        thread: t5.clone(),
+        titles: vec!["二次 ACP 标题也不应影响编排模式".into()],
+        reply: json!({
+            "intent": "reply",
+            "title": "二次决策标题",
+            "message": "收到补充",
+            "question": null,
+            "targetTaskId": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "tasks": [],
+            "boardPosts": []
+        })
+        .to_string(),
+    });
+    run_scripted_turn(&st, &root, "coord_mode", "tok-coord-2", "补充一下约束")?;
+    let (goal, usage, leaked) = read_state(&st, "coord_mode", &t5)?;
+    assert_eq!(goal, "编排决策标题");
+    assert!(usage.as_ref().is_none_or(|u| u["autoTitle"].is_null()));
+    assert_eq!(leaked, 0);
+    Ok(())
+}

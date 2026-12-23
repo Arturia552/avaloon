@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn skip_agent_event(event: &Value) -> bool {
     matches!(
         event["kind"].as_str(),
-        Some("acp" | "usage_request" | "usage_partial")
+        Some("acp" | "usage_request" | "usage_partial" | "session_title")
     )
 }
 
