@@ -1,9 +1,9 @@
-import {Animated,cleanup,computed,createAnimatedValue,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
+import {Animated,cleanup,computed,createAnimatedValue,effect,keymap,linkedSignal,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
 import {matchRanges} from './matchRanges';
 import {Dialog,type CommandItem} from 'nsh/base';
 import {
   AppTab,AppTabs,Command,Glyph,IconButton,Spinner,StatusDot,
-  captionClass,color,dialogBackdropClass,dialogStyles,dialogSurface,focusRingClass,layoutSpace,space,spring,tabular,typeClass,
+  captionClass,color,createRetainedOpen,dialogBackdropClass,dialogStyles,dialogSurface,focusRingClass,layoutSpace,space,spring,tabular,typeClass,
   type CommandRef,type SemanticTone,type StatusDotProps,type SymbolName
 } from '../../shared/ui';
 import {
@@ -149,8 +149,18 @@ export function CommandPaletteDialog(p:{
   actions:()=>PaletteAction[];
   width:()=>number;
 }){
-  const query=linkedSignal(()=>{void p.open();return '';});
-  const category=linkedSignal<PaletteCategory>(()=>{void p.open();return 'all';});
+  const retained=createRetainedOpen(p.open);
+  let prevOpen=untracked(p.open);
+  const resetSeq=computed<number>((prev:number|undefined)=>{
+    const current=prev??0;
+    const isOpen=p.open();
+    const isRetained=retained.visible();
+    const reset=!isRetained || (isOpen && !prevOpen);
+    prevOpen=isOpen;
+    return reset?current+1:current;
+  });
+  const query=linkedSignal(()=>{void resetSeq();return '';});
+  const category=linkedSignal<PaletteCategory>(()=>{void resetSeq();return 'all';});
   const opacity=createAnimatedValue(1);
   const lift=createAnimatedValue(0);
   const scale=createAnimatedValue(1);
@@ -190,17 +200,21 @@ export function CommandPaletteDialog(p:{
     return ()=>{active=false;anim?.stop();};
   });
 
-  const tokens=computed(()=>query().trim().toLowerCase().split(/\s+/).filter(Boolean));
+  const tokens=computed(()=>retained.visible()?query().trim().toLowerCase().split(/\s+/).filter(Boolean):[]);
 
   const ps=p.peerStore;
   const federated=()=>!!ps?.federated();
-  const sources=computed(()=>federated() && ps
-    ? [{pcId:'local',pcName:'本机',store:ps.localRepo},
-        ...ps.peers().map(peer=>({pcId:peer.pcId,pcName:peer.name,store:ps.getStore(peer.pcId)}))]
-    : [{pcId:'local',pcName:'',store:p.repo()}]);
+  type SearchSource={pcId:string;pcName:string;store:RepoStore};
+  const sources=computed<SearchSource[]>(()=>{
+    if(!retained.visible())return [];
+    return federated() && ps
+      ? [{pcId:'local',pcName:'本机',store:ps.localRepo},
+          ...ps.peers().map(peer=>({pcId:peer.pcId,pcName:peer.name,store:ps.getStore(peer.pcId)}))]
+      : [{pcId:'local',pcName:'',store:p.repo()}];
+  });
 
   type MachineSearchSpec={
-    src:{pcId:string;pcName:string;store:RepoStore};
+    src:SearchSource;
     snaps:Record<string,RepoSnapshot>;
     offline:boolean;
     params:SessionSearchQuery;
@@ -209,8 +223,9 @@ export function CommandPaletteDialog(p:{
   let nextSpecToken=0;
   type SearchState={limit:number;machines:MachineSearchSpec[]}|null;
   const search=computed<SearchState>((previous:SearchState|undefined)=>{
+    if(!p.open() || !retained.visible())return null;
     const cat=category();
-    if(!p.open() || (cat!=='all' && cat!=='sessions'))return null;
+    if(cat!=='all' && cat!=='sessions')return null;
     ps?.snapshotVersion();
     const toks=tokens();
     const limit=cat==='all' && !toks.length?8:40;
@@ -234,7 +249,9 @@ export function CommandPaletteDialog(p:{
   let searchDisposed=false;
   let searchSyncSeq=0;
   effect(()=>{
-    const machines=search()?.machines??[];
+    const isOpen=p.open() && retained.visible();
+    const machines=isOpen?(search()?.machines??[]):[];
+    if(!machines.length && !active.size && !untracked(machineHits).size)return;
     const seq=++searchSyncSeq;
     queueMicrotask(()=>{
       if(searchDisposed || seq!==searchSyncSeq)return;
@@ -258,6 +275,8 @@ export function CommandPaletteDialog(p:{
           for(const machine of added)next.set(machine.token,undefined);
           return next;
         });
+      }else if(!machines.length && !active.size && untracked(machineHits).size){
+        machineHits.set(new Map());
       }
       for(const machine of added){
         const controller=new AbortController();
@@ -282,7 +301,11 @@ export function CommandPaletteDialog(p:{
   });
   cleanup(()=>{searchDisposed=true;searchSyncSeq++;for(const controller of active.values())controller.abort();active.clear();});
 
-  const built=computed(()=>{
+  type BuiltPalette={items:CommandItem[];meta:Map<string,PaletteEntryMeta>;searching:boolean};
+  const emptyBuilt:BuiltPalette={items:[],meta:new Map(),searching:false};
+  const built=computed<BuiltPalette>((previous:BuiltPalette|undefined)=>{
+    if(!retained.visible())return emptyBuilt;
+    if(!p.open())return previous??emptyBuilt;
     const cat=category();
     const toks=tokens();
     const items:CommandItem[]=[];
@@ -381,12 +404,19 @@ export function CommandPaletteDialog(p:{
   const listHeight=()=>Math.min(420,Math.max(160,windowSize().height-topOffset()-160));
 
   function handleSelect(id:string){
+    if(!p.open())return;
     built().meta.get(id)?.run();
+  }
+
+  function handleDialogClose(){
+    if(!untracked(p.open))cmdRef=undefined;
+    retained.onClose();
   }
 
   return <Dialog open={p.open()} animation={reduceMotion()?'none':'fade'} closeOnEscape closeOnBackdropPress
     accessibilityLabel="搜索与命令"
     onOpenChange={e=>{if(!e.open)p.onClose();}}
+    onClose={handleDialogClose}
     backdropClass={dialogBackdropClass}
     style={{
       width:'100%',height:'100%',
@@ -397,114 +427,116 @@ export function CommandPaletteDialog(p:{
       paddingLeft:space.lg,
       paddingRight:space.lg
     }}>
-    <View testID="command-palette-dialog" class="overflow-hidden"
-      style={{
-        ...dialogSurface(),
-        width:paletteWidth(),
-        maxHeight:Math.max(280,windowSize().height-topOffset()-40),
-        flexDirection:'column',
-        ...(reduceMotion()?{}:{opacity,transform:[{translateY:lift},{scale}]})
-      }}>
-      <Command
-        ref={ref=>{cmdRef=ref;}}
-        accessibilityLabel="搜索会话、仓库或命令"
-        searchAccessibilityLabel="搜索会话、仓库或命令"
-        placeholder="搜索会话、消息、仓库或命令"
-        searchable
-        filterable={false}
-        loading={built().searching}
-        autoFocus
-        separator={false}
-        query={query()}
-        onQueryChange={e=>query.set(e.query)}
-        onCancel={p.onClose}
-        onSelect={e=>handleSelect(e.id)}
-        items={built().items}
-        class="flex-1"
-        style={{minHeight:0,flexDirection:'column'}}
-        searchBarClass="flex-row items-center gap-2 px-5 py-3 min-h-[52px]"
-        searchPrefix={<Glyph name="search" size={16} tone="muted"/>}
-        searchSuffix={<If when={built().searching || !!query()}>
-          <View class="flex-row items-center gap-1">
-            <If when={built().searching}>
-              <Spinner size={14} tone="muted"/>
-            </If>
-            <If when={!!query()}>
-              <IconButton size="sm" icon="close" label="清空搜索" onPress={()=>{query.set('');cmdRef?.focus();}}/>
-            </If>
-          </View>
-        </If>}
-        searchClass="flex-1 bg-transparent text-foreground placeholder:text-muted-foreground"
-        searchStyle={{...dialogStyles.title,placeholderColor:color.muted}}
-        listClass="px-2 pb-2"
-        listStyle={platform.desktop?{height:listHeight()}:{maxHeight:listHeight()}}
-        itemClass={`group ${layoutSpace.rowPad} rounded-lg hover:bg-muted/75 focus:bg-accent active:bg-accent`+(reduceMotion()?'':' transition')+' '+focusRingClass}
-        renderGroup={g=><View class="px-3 pt-3 pb-1">
-          <Text class={captionClass} style={dialogStyles.description}>{g.heading}</Text>
-        </View>}
-        empty={<View class="py-10 px-4 items-center gap-2">
-          <Text class="text-foreground" style={dialogStyles.label}>无匹配结果</Text>
-          <Text class={captionClass} style={dialogStyles.description}>换个关键词或切换底部分类</Text>
-        </View>}
-        renderItem={entry=>{
-          const info=()=>built().meta.get(entry.id);
-          const shortcutText=()=>entry.shortcutLabel || (info()?.shortcut?keymap.label(info()!.shortcut!):'');
-          return <If when={info()}>{item=><View class="flex-row items-center gap-3" style={{minWidth:0}}>
-            <View class="w-5 items-center justify-center" style={{flexShrink:0}}>
-              <If when={item().kind==='session'} else={
-                <Glyph name={item().icon??'search'} size={15} tone="muted"/>
-              }>
-                <StatusDot tone={item().tone??'muted'} activity={item().activity}/>
+    <If when={retained.visible()}>
+      <View testID="command-palette-dialog" class="overflow-hidden"
+        style={{
+          ...dialogSurface(),
+          width:paletteWidth(),
+          maxHeight:Math.max(280,windowSize().height-topOffset()-40),
+          flexDirection:'column',
+          ...(reduceMotion()?{}:{opacity,transform:[{translateY:lift},{scale}]})
+        }}>
+        <Command
+          ref={ref=>{cmdRef=ref;}}
+          accessibilityLabel="搜索会话、仓库或命令"
+          searchAccessibilityLabel="搜索会话、仓库或命令"
+          placeholder="搜索会话、消息、仓库或命令"
+          searchable
+          filterable={false}
+          loading={built().searching}
+          autoFocus
+          separator={false}
+          query={query()}
+          onQueryChange={e=>query.set(e.query)}
+          onCancel={p.onClose}
+          onSelect={e=>handleSelect(e.id)}
+          items={built().items}
+          class="flex-1"
+          style={{minHeight:0,flexDirection:'column'}}
+          searchBarClass="flex-row items-center gap-2 px-5 py-3 min-h-[52px]"
+          searchPrefix={<Glyph name="search" size={16} tone="muted"/>}
+          searchSuffix={<If when={built().searching || !!query()}>
+            <View class="flex-row items-center gap-1">
+              <If when={built().searching}>
+                <Spinner size={14} tone="muted"/>
+              </If>
+              <If when={!!query()}>
+                <IconButton size="sm" icon="close" label="清空搜索" onPress={()=>{query.set('');cmdRef?.focus();}}/>
               </If>
             </View>
-            <View class="flex-1 gap-1" style={{minWidth:0}}>
-              <HighlightedText
-                text={item().title}
-                tokens={tokens()}
-                class="text-foreground"
-                style={{...dialogStyles.label,numberOfLines:1,textOverflow:'ellipsis'}}/>
-              <If when={!!item().subtitle}>
+          </If>}
+          searchClass="flex-1 bg-transparent text-foreground placeholder:text-muted-foreground"
+          searchStyle={{...dialogStyles.title,placeholderColor:color.muted}}
+          listClass="px-2 pb-2"
+          listStyle={platform.desktop?{height:listHeight()}:{maxHeight:listHeight()}}
+          itemClass={`group ${layoutSpace.rowPad} rounded-lg hover:bg-muted/75 focus:bg-accent active:bg-accent`+(reduceMotion()?'':' transition')+' '+focusRingClass}
+          renderGroup={g=><View class="px-3 pt-3 pb-1">
+            <Text class={captionClass} style={dialogStyles.description}>{g.heading}</Text>
+          </View>}
+          empty={<View class="py-10 px-4 items-center gap-2">
+            <Text class="text-foreground" style={dialogStyles.label}>无匹配结果</Text>
+            <Text class={captionClass} style={dialogStyles.description}>换个关键词或切换底部分类</Text>
+          </View>}
+          renderItem={entry=>{
+            const info=()=>built().meta.get(entry.id);
+            const shortcutText=()=>entry.shortcutLabel || (info()?.shortcut?keymap.label(info()!.shortcut!):'');
+            return <If when={info()}>{item=><View class="flex-row items-center gap-3" style={{minWidth:0}}>
+              <View class="w-5 items-center justify-center shrink-0">
+                <If when={item().kind==='session'} else={
+                  <Glyph name={item().icon??'search'} size={15} tone="muted"/>
+                }>
+                  <StatusDot tone={item().tone??'muted'} activity={item().activity}/>
+                </If>
+              </View>
+              <View class="flex-1 gap-1" style={{minWidth:0}}>
                 <HighlightedText
-                  text={item().subtitle}
+                  text={item().title}
                   tokens={tokens()}
-                  class={captionClass}
-                  hitClass="font-semibold text-foreground"
-                  style={{...dialogStyles.description,numberOfLines:1,textOverflow:'ellipsis'}}/>
-              </If>
-            </View>
-            <View class="flex-row items-center gap-2" style={{flexShrink:0}}>
-              <If when={!!item().badge}>
-                <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,maxWidth:140,numberOfLines:1,textOverflow:'ellipsis'}}>
-                  {item().badge}
-                </Text>
-              </If>
-              <If when={!!shortcutText()}>
-                <View class="px-2 rounded-full bg-secondary">
-                  <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
-                    {shortcutText()}
+                  class="text-foreground"
+                  style={{...dialogStyles.label,numberOfLines:1,textOverflow:'ellipsis'}}/>
+                <If when={!!item().subtitle}>
+                  <HighlightedText
+                    text={item().subtitle}
+                    tokens={tokens()}
+                    class={captionClass}
+                    hitClass="font-semibold text-foreground"
+                    style={{...dialogStyles.description,numberOfLines:1,textOverflow:'ellipsis'}}/>
+                </If>
+              </View>
+              <View class="flex-row items-center gap-2 shrink-0">
+                <If when={!!item().badge}>
+                  <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,maxWidth:140,numberOfLines:1,textOverflow:'ellipsis'}}>
+                    {item().badge}
                   </Text>
-                </View>
-              </If>
-            </View>
-          </View>}</If>;
-        }}
-        footer={<View class="flex-row items-center justify-between gap-2 px-5 py-2 border-t border-border/70">
-          <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="结果分类">
-            <AppTab testID="palette-cat-all" label="全部" accessibilityLabel="筛选 全部"
-              selected={category()==='all'} onPress={()=>category.set('all')}/>
-            <AppTab testID="palette-cat-sessions" label="会话" accessibilityLabel="筛选 会话"
-              selected={category()==='sessions'} onPress={()=>category.set('sessions')}/>
-            <AppTab testID="palette-cat-actions" label="操作" accessibilityLabel="筛选 操作"
-              selected={category()==='actions'} onPress={()=>category.set('actions')}/>
-            <AppTab testID="palette-cat-repos" label="仓库" accessibilityLabel="筛选 仓库"
-              selected={category()==='repos'} onPress={()=>category.set('repos')}/>
-          </AppTabs>
-          <If when={paletteWidth()>=460}>
-            <Text class={captionClass} style={dialogStyles.description}>
-              Enter 打开  Esc 关闭
-            </Text>
-          </If>
-        </View>}/>
-    </View>
+                </If>
+                <If when={!!shortcutText()}>
+                  <View class="px-2 rounded-full bg-secondary">
+                    <Text class={`${typeClass.micro} font-medium text-muted-foreground`} style={tabular}>
+                      {shortcutText()}
+                    </Text>
+                  </View>
+                </If>
+              </View>
+            </View>}</If>;
+          }}
+          footer={<View class="flex-row items-center justify-between gap-2 px-5 py-2 border-t border-border/70">
+            <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="结果分类">
+              <AppTab testID="palette-cat-all" label="全部" accessibilityLabel="筛选 全部"
+                selected={category()==='all'} onPress={()=>category.set('all')}/>
+              <AppTab testID="palette-cat-sessions" label="会话" accessibilityLabel="筛选 会话"
+                selected={category()==='sessions'} onPress={()=>category.set('sessions')}/>
+              <AppTab testID="palette-cat-actions" label="操作" accessibilityLabel="筛选 操作"
+                selected={category()==='actions'} onPress={()=>category.set('actions')}/>
+              <AppTab testID="palette-cat-repos" label="仓库" accessibilityLabel="筛选 仓库"
+                selected={category()==='repos'} onPress={()=>category.set('repos')}/>
+            </AppTabs>
+            <If when={paletteWidth()>=460}>
+              <Text class={captionClass} style={dialogStyles.description}>
+                Enter 打开  Esc 关闭
+              </Text>
+            </If>
+          </View>}/>
+      </View>
+    </If>
   </Dialog>;
 }
