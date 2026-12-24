@@ -12,10 +12,12 @@ import {AttachmentPreviewDialog,type PreviewImage,type PreviewRequest} from './c
 import {RepoInspector} from './components/RepoInspector';
 import {requirementActivity} from './components/inspectorShared';
 import {RepoTerminal} from './components/RepoTerminal';
-import {formatAgentModelShort,SessionAgentFields} from './components/SessionAgentFields';
 import {ToolbarTitle} from './components/ToolbarTitle';
 import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
-import {isRequirementActive,repoBasename,type BoardPost,type RepoInspectorTab,type RepoStore} from './store/repoStore';
+import {
+  isRequirementActive,repoBasename,
+  type BoardPost,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
+} from './store/repoStore';
 import type {RepoMemoryTab} from './store/repoMemoryStore';
 
 export const TERMINAL_HEIGHT_STORAGE_KEY='terminal-height';
@@ -88,6 +90,142 @@ export type MobileSessionActions={
   isHandedOff:()=>boolean;
 };
 
+export type DesktopTopbarItem='repoMemory'|'terminal'|'sessionAction'|'remoteStatus'|'more'|'inspector';
+export type DesktopMoreMenuItem='source'|'terminal'|'retro';
+export type MobileActionsIslandItem='inspector'|'more';
+export type MobileMoreMenuItem='repoMemory'|'terminal'|'handoff';
+
+export type WorkbenchTopbarRepo={
+  mobile:boolean;
+  repo:()=>RepoInfo|null|undefined;
+  selectedRequirement:()=>Requirement|null|undefined;
+  requirement:()=>string;
+  snapshot:()=>RepoSnapshot|null|undefined;
+  peerRole:()=>PeerRole;
+  activeInspector:()=>RepoInspectorItem|null;
+  canInspectTasks:()=>boolean;
+  sessionAttention:()=>SessionBoardAttention;
+};
+
+export function createWorkbenchTopbarState(options:{
+  repo:WorkbenchTopbarRepo;
+  compact:()=>boolean;
+  terminalOpen:()=>boolean;
+  canTerminal?:()=>boolean;
+  hasOpenRetro?:()=>boolean;
+  hasOpenRepoMemory?:()=>boolean;
+  hasRemoteStatus?:()=>boolean;
+  hasSessionToolbarAction?:()=>boolean;
+  mobileSessionActions?:MobileSessionActions;
+}){
+  const r=options.repo;
+  const repo=()=>r.repo();
+  const req=()=>r.selectedRequirement();
+  const rid=()=>r.requirement();
+  const canTerminal=options.canTerminal??computed(()=>platform.os!=='web' && !!repo() && r.peerRole()==='owner');
+  const canRetro=computed(()=>{
+    const cur=req();
+    if(!cur || isRequirementActive(cur.state) || isRequirementActive(cur.executionState))return false;
+    const id=rid();
+    const snap=r.snapshot();
+    return (snap?.tasks??[]).some(t=>t.requirement===id) || (snap?.messages??[]).some(m=>m.requirement===id);
+  });
+  const visibleInspector=computed(()=>{
+    const item=r.activeInspector();
+    if(!item)return null;
+    if(!r.canInspectTasks())return !r.mobile && item.kind==='source'?item:null;
+    return item;
+  });
+  const pendingMemoryCount=computed(()=>Math.max(0,Math.trunc(r.snapshot()?.pendingMemoryCount??0)));
+  const pendingMemoryBadge=computed(()=>{
+    const count=pendingMemoryCount();
+    if(count<=0)return undefined;
+    return count>99?'99+':count;
+  });
+
+  const showDesktopRepoMemory=computed(()=>!r.mobile && !!repo() && !!options.hasOpenRepoMemory?.());
+  const showDesktopSource=computed(()=>!r.mobile && !!repo());
+  const showDesktopMoreTerminal=computed(()=>!r.mobile && options.compact() && canTerminal());
+  const showDesktopRetro=computed(()=>!r.mobile && canRetro() && !!options.hasOpenRetro?.());
+  const showDesktopMore=computed(()=>showDesktopSource() || showDesktopMoreTerminal() || showDesktopRetro());
+  const showDesktopInspector=computed(()=>!r.mobile && !!repo() && !!rid() && r.canInspectTasks());
+  const desktopMoreSelected=computed(()=>(showDesktopMoreTerminal() && options.terminalOpen()) || r.activeInspector()?.kind==='source');
+
+  const showMobileInspector=computed(()=>!!repo() && !!rid() && r.canInspectTasks() && !options.terminalOpen());
+  const showMobileRepoMemory=computed(()=>!options.terminalOpen() && !!repo() && !!options.hasOpenRepoMemory?.());
+  const showMobileTerminal=computed(()=>!options.terminalOpen() && canTerminal());
+  const showHandoff=computed(()=>!options.terminalOpen() && !!options.mobileSessionActions?.canHandoff());
+  const hasHeavyMobileMenuItems=computed(()=>showMobileTerminal() || showHandoff());
+  const showMobileMore=computed(()=>showMobileRepoMemory() || hasHeavyMobileMenuItems());
+  const showMobileActionsIsland=computed(()=>showMobileInspector() || showMobileMore());
+  const handoffWarning=computed(()=>showHandoff() && !!options.mobileSessionActions?.isHandedOff());
+
+  const inspectorAttentionDot=computed<SemanticTone|undefined>(()=>{
+    const att=r.sessionAttention();
+    if(!att.hasAttention || !att.tone)return undefined;
+    if(visibleInspector()?.kind==='board')return undefined;
+    return att.tone;
+  });
+  const mobileMoreDot=computed<SemanticTone|undefined>(()=>{
+    if(handoffWarning() || (showMobileRepoMemory() && pendingMemoryCount()>0))return 'warning';
+    return undefined;
+  });
+
+  const desktopTopbarItems=computed<DesktopTopbarItem[]>(()=>{
+    if(r.mobile)return [];
+    const items:DesktopTopbarItem[]=[];
+    if(options.compact()){
+      if(options.hasRemoteStatus?.())items.push('remoteStatus');
+      if(options.hasSessionToolbarAction?.())items.push('sessionAction');
+      if(showDesktopRepoMemory())items.push('repoMemory');
+      if(showDesktopMore())items.push('more');
+      if(showDesktopInspector())items.push('inspector');
+    }else{
+      if(showDesktopRepoMemory())items.push('repoMemory');
+      if(canTerminal())items.push('terminal');
+      if(options.hasSessionToolbarAction?.())items.push('sessionAction');
+      if(options.hasRemoteStatus?.())items.push('remoteStatus');
+      if(showDesktopMore())items.push('more');
+      if(showDesktopInspector())items.push('inspector');
+    }
+    return items;
+  });
+
+  const desktopMoreItems=computed<DesktopMoreMenuItem[]>(()=>{
+    if(r.mobile)return [];
+    const items:DesktopMoreMenuItem[]=[];
+    if(showDesktopSource())items.push('source');
+    if(showDesktopMoreTerminal())items.push('terminal');
+    if(showDesktopRetro())items.push('retro');
+    return items;
+  });
+
+  const mobileActionsIslandItems=computed<MobileActionsIslandItem[]>(()=>{
+    if(!r.mobile)return [];
+    const items:MobileActionsIslandItem[]=[];
+    if(showMobileInspector())items.push('inspector');
+    if(showMobileMore())items.push('more');
+    return items;
+  });
+
+  const mobileMoreItems=computed<MobileMoreMenuItem[]>(()=>{
+    if(!r.mobile)return [];
+    const items:MobileMoreMenuItem[]=[];
+    if(showMobileRepoMemory())items.push('repoMemory');
+    if(showMobileTerminal())items.push('terminal');
+    if(showHandoff())items.push('handoff');
+    return items;
+  });
+
+  return {
+    canTerminal,canRetro,visibleInspector,pendingMemoryCount,pendingMemoryBadge,
+    showDesktopRepoMemory,showDesktopSource,showDesktopMoreTerminal,showDesktopRetro,showDesktopMore,showDesktopInspector,desktopMoreSelected,
+    showMobileInspector,showMobileRepoMemory,showMobileTerminal,showHandoff,hasHeavyMobileMenuItems,showMobileMore,showMobileActionsIsland,handoffWarning,
+    inspectorAttentionDot,mobileMoreDot,
+    desktopTopbarItems,desktopMoreItems,mobileActionsIslandItems,mobileMoreItems
+  };
+}
+
 export function RepositoryWorkbench(p:{
   repo:RepoStore;
   compact:()=>boolean;
@@ -99,6 +237,7 @@ export function RepositoryWorkbench(p:{
   mobileModalOpen?:()=>boolean;
   mobileMoreOpen?:Signal<boolean>;
   mobileAgentSheetOpen?:Signal<boolean>;
+  mobileOptionsSheetOpen?:Signal<boolean>;
   mobileSessionActions?:MobileSessionActions;
   onMobilePreviewChange?:(open:boolean)=>void;
   reading?:Signal<boolean>;
@@ -140,12 +279,26 @@ export function RepositoryWorkbench(p:{
   }
   const terminalActive=computed(()=>canTerminal() && terminalOpen());
   const desktopTerminalOpen=computed(()=>!r.mobile && terminalActive());
-  const visibleInspector=computed(()=>{
-    const item=r.activeInspector();
-    if(!item)return null;
-    if(!r.canInspectTasks())return !r.mobile && item.kind==='source'?item:null;
-    return item;
+  const topbar=createWorkbenchTopbarState({
+    repo:r,
+    compact:p.compact,
+    terminalOpen,
+    canTerminal,
+    hasOpenRetro:()=>!!p.onOpenRetro,
+    hasOpenRepoMemory:()=>!!p.onOpenRepoMemory,
+    hasRemoteStatus:()=>!!p.remoteStatus?.(),
+    hasSessionToolbarAction:()=>!!p.sessionToolbarAction,
+    mobileSessionActions:p.mobileSessionActions
   });
+  const visibleInspector=topbar.visibleInspector;
+  const canRetro=topbar.canRetro;
+  const pendingMemoryCount=topbar.pendingMemoryCount;
+  const pendingMemoryBadge=topbar.pendingMemoryBadge;
+  const inspectorAttentionDot=topbar.inspectorAttentionDot;
+  const mobileMoreDot=topbar.mobileMoreDot;
+  const showMore=topbar.showMobileMore;
+  const mobileAgentSheetOpen=r.mobile?p.mobileAgentSheetOpen:undefined;
+  const mobileOptionsSheetOpen=r.mobile?p.mobileOptionsSheetOpen:undefined;
   let prevHasInspector=untracked(()=>!!visibleInspector());
   let prevDiffExpanded=untracked(()=>r.canInspectTasks() && r.diffExpanded());
   const inspectorOpenSeq=computed<number>((prev:number|undefined)=>{
@@ -184,8 +337,6 @@ export function RepositoryWorkbench(p:{
       setTerminalOpen(false);
     });
   }
-  const canRetro=()=>!!req() && !isRequirementActive(req()!.state) && !isRequirementActive(req()!.executionState)
-    && ((r.snapshot()?.tasks??[]).some(t=>t.requirement===rid()) || (r.snapshot()?.messages??[]).some(m=>m.requirement===rid()));
   const canDock=p.canDock;
   const isWideDiff=()=>!mobileTerminalOpen() && canDock() && r.diffExpanded() && visibleInspector()?.kind==='diff';
   const inspectorSheetOpen=computed(()=>!!repo() && !mobileTerminalOpen() && !desktopTerminalMaximized() && !isWideDiff() && !canDock() && !!visibleInspector());
@@ -363,62 +514,17 @@ export function RepositoryWorkbench(p:{
   const mobileRemoteVisible=()=>!!mobileRemoteInfo() && mobileRemoteInfo()!.status!=='已加密连接';
   const mobileRemoteConnecting=()=>!!mobileRemoteInfo()?.status.startsWith('正在');
   const mobileActions=p.mobileSessionActions;
-  const showAgentSettings=()=>!terminalOpen() && !!repo() && r.editAgentOptions();
-  const isDelivered=computed(()=>{
-    const exec=req()?.executionState??req()?.state;
-    return exec==='merged' || exec==='applied';
-  });
-  const reviewerBusy=computed(()=>r.actionBusy('set-reviewer-config',r.activeRepo(),rid()));
-  const reviewerDisabled=computed(()=>isDelivered() || r.readOnly() || r.disconnected() || reviewerBusy());
-  const showInspector=()=>!!rid() && r.canInspectTasks() && !terminalOpen();
-  const pendingMemoryCount=computed(()=>Math.max(0,Math.trunc(r.snapshot()?.pendingMemoryCount??0)));
-  const pendingMemoryBadge=computed(()=>{
-    const count=pendingMemoryCount();
-    if(count<=0)return undefined;
-    return count>99?'99+':count;
-  });
-  const showDesktopRepoMemory=()=>!r.mobile && !!repo() && !!p.onOpenRepoMemory;
-  const showMobileRepoMemory=()=>!terminalOpen() && !!repo() && !!p.onOpenRepoMemory;
   const openRepoMemoryAuto=()=>{
     p.onOpenRepoMemory?.({tab:pendingMemoryCount()>0?'proposed':'active'});
   };
-  const showHandoff=()=>!terminalOpen() && !!mobileActions?.canHandoff();
-  const hasHeavyMobileMenuItems=()=>canTerminal() || showHandoff();
-  const showMore=computed(()=>showAgentSettings() || showInspector() || showMobileRepoMemory() || hasHeavyMobileMenuItems());
   const moreOpen=p.mobileMoreOpen??linkedSignal(()=>{
     void r.activeRepo();void rid();void r.newRequirementSeq();void showMore();
     return false;
   });
-  const agentSheetOpen=p.mobileAgentSheetOpen??linkedSignal(()=>{
-    void r.activeRepo();void rid();void r.newRequirementSeq();void showAgentSettings();
-    return false;
-  });
   const desktopMoreOpen=linkedSignal(()=>{
-    void r.activeRepo();void rid();void p.compact();
+    void r.activeRepo();void rid();void p.compact();void topbar.showDesktopMore();
     return false;
   });
-  const handoffWarning=()=>showHandoff() && !!mobileActions?.isHandedOff();
-  const inspectorAttentionDot=computed(()=>{
-    const att=r.sessionAttention();
-    if(!att.hasAttention || !att.tone)return undefined;
-    if(visibleInspector()?.kind==='board')return undefined;
-    return att.tone;
-  });
-  const mobileMoreDot=computed(()=>{
-    const att=inspectorAttentionDot();
-    if(att==='danger')return 'danger';
-    if(handoffWarning() || pendingMemoryCount()>0)return 'warning';
-    return att;
-  });
-  const showCompactDesktopSource=()=>!r.mobile && !!repo();
-  const showCompactDesktopRetro=()=>canRetro() && !!p.onOpenRetro;
-  const hasCompactDesktopMenuItems=()=>showCompactDesktopSource() || canTerminal() || showCompactDesktopRetro();
-  const showCompactDesktopMore=computed(()=>
-    p.compact() && (
-      hasCompactDesktopMenuItems()
-      || !!p.sessionToolbarAction
-    )
-  );
   const threadScrollY=createAnimatedValue(0);
   const headerClamp=threadScrollY.diffClamp(0,28,{snap:true});
   const headerTranslateY=headerClamp.interpolate({inputRange:[0,28],outputRange:[0,-6],extrapolate:'clamp'});
@@ -470,40 +576,49 @@ export function RepositoryWorkbench(p:{
         dot={mobileMoreDot()} dotTestID="mobile-header-more-dot"/>}>
       <AppScroll style={{minHeight:0,maxHeight:maxHeight(),flexShrink:1}}>
         <View testID="mobile-more-menu" class="p-2">
-          <If when={showInspector()}>
-            <MobileMenuItem icon="panelRight" label="检查器"
-              detail={r.sessionAttention().hasAttention?r.sessionAttention().badge:undefined}
-              warning={!!inspectorAttentionDot()}
-              hint={r.activeInspector()?'收起检查器':'打开检查器（任务、公告板与改动）'}
-              onPress={r.toggleTasksInspector}/>
-          </If>
-          <If when={showAgentSettings()}>
-            <MobileMenuItem icon="settings" label="模型与代理"
-              detail={formatAgentModelShort(r.agents().lead)}
-              hint={r.sessionReadOnly()?'切换对话代理与模型':'切换主代理、子代理、审查员与模型'}
-              disabled={r.busy() || r.disconnected()}
-              onPress={()=>agentSheetOpen.set(true)}/>
-          </If>
-          <If when={showMobileRepoMemory()}>
+          <If when={topbar.showMobileRepoMemory()}>
             <MobileMenuItem icon="skill" label="仓库记忆"
               detail={pendingMemoryCount()>0?`${pendingMemoryCount()} 条待审`:undefined}
               warning={pendingMemoryCount()>0}
               hint="查看和管理当前仓库的长期记忆与待审提议"
               onPress={openRepoMemoryAuto}/>
           </If>
-          <If when={(showInspector() || showAgentSettings() || showMobileRepoMemory()) && hasHeavyMobileMenuItems()}>
+          <If when={topbar.showMobileRepoMemory() && topbar.hasHeavyMobileMenuItems()}>
             <View accessible={false} class="my-1 mx-3 border-t border-border"/>
           </If>
-          <If when={canTerminal()}>
+          <If when={topbar.showMobileTerminal()}>
             <MobileMenuItem icon="terminal" label="终端" hint="打开仓库终端" onPress={openTerminal}/>
           </If>
-          <If when={showHandoff()}>
+          <If when={topbar.showHandoff()}>
             <MobileMenuItem icon="remote" label="跨机迁移 / 投递" hint="向其他 PC 迁移会话或投递补丁"
-              warning={handoffWarning()} onPress={mobileActions!.openHandoff}/>
+              warning={topbar.handoffWarning()} onPress={mobileActions!.openHandoff}/>
           </If>
         </View>
       </AppScroll>
     </AppPopover>;
+  }
+
+  function DesktopMoreMenu(opt:{touch?:boolean}){
+    return <AppMenu open={desktopMoreOpen()} onOpenChange={e=>desktopMoreOpen.set(e.open)}
+      placement="bottom" align="end" minWidth={204}
+      trigger={<IconButton size="md" touch={opt.touch} icon="more" label="更多操作"
+        expanded={desktopMoreOpen()} selected={topbar.desktopMoreSelected()}/>}>
+      <>
+        <If when={topbar.showDesktopSource()}>
+          <AppMenuItem size="sm" icon="fileCode"
+            label={r.activeInspector()?.kind==='source'?'收起源码':'浏览源码'}
+            onSelect={()=>{desktopMoreOpen.set(false);r.toggleSourceInspector();}}/>
+        </If>
+        <If when={topbar.showDesktopMoreTerminal()}>
+          <AppMenuItem size="sm" icon="terminal" label={desktopTerminalOpen()?'收起终端':'终端'}
+            onSelect={()=>{desktopMoreOpen.set(false);desktopTerminalOpen()?closeTerminalView():openTerminal();}}/>
+        </If>
+        <If when={topbar.showDesktopRetro()}>
+          <AppMenuItem size="sm" icon="retro" label="复盘"
+            onSelect={()=>{desktopMoreOpen.set(false);p.onOpenRetro?.();}}/>
+        </If>
+      </>
+    </AppMenu>;
   }
 
   function RepositoryWelcome(){
@@ -692,7 +807,7 @@ export function RepositoryWorkbench(p:{
                 <If when={!hasMobileSessionMeta()}>
                   <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
                 </If>
-                <If when={showMobileRepoMemory() && pendingMemoryCount()>0}>
+                <If when={topbar.showMobileRepoMemory() && pendingMemoryCount()>0}>
                   <View testID="mobile-header-pending-memory-island" class="items-center justify-center rounded-full overflow-hidden"
                     style={{minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
                     <Button
@@ -709,10 +824,23 @@ export function RepositoryWorkbench(p:{
                     </Button>
                   </View>
                 </If>
-                <If when={showMore()}>
+                <If when={topbar.showMobileActionsIsland()}>
                   <View testID="mobile-header-actions-island" class="flex-row items-center rounded-full overflow-hidden"
                     style={{minHeight:mobileIslandSize(),minWidth:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
-                    <MobileMoreMenu/>
+                    <If when={topbar.showMobileInspector()}>
+                      <Action variant="ghost" centered touch icon="panelRight" label="检查器"
+                        selected={!!visibleInspector()}
+                        dot={inspectorAttentionDot()}
+                        dotTestID="mobile-header-inspector-dot"
+                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'打开检查器（任务、公告板与改动）'}
+                        onPress={()=>{
+                          if(!visibleInspector() && keyboardFrame().height>0)r.blurComposer();
+                          batch(()=>{moreOpen.set(false);r.toggleTasksInspector();});
+                        }}/>
+                    </If>
+                    <If when={showMore()}>
+                      <MobileMoreMenu/>
+                    </If>
                   </View>
                 </If>
               </Toolbar>
@@ -799,14 +927,7 @@ export function RepositoryWorkbench(p:{
             <If when={isWideDiff()} else={
               <Toolbar axis="horizontal" accessibilityLabel="仓库操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
                 <If when={p.compact()} else={<>
-                  <If when={!r.mobile && !!repo()}>
-                    <IconButton size="md" icon="fileCode"
-                      label="浏览源码"
-                      hint={r.activeInspector()?.kind==='source'?'收起源码':'在检查器浏览源码'}
-                      selected={r.activeInspector()?.kind==='source'}
-                      onPress={()=>r.toggleSourceInspector()}/>
-                  </If>
-                  <If when={showDesktopRepoMemory()}>
+                  <If when={topbar.showDesktopRepoMemory()}>
                     <View testID="desktop-header-repo-memory">
                       <IconButton size="md" icon="skill"
                         label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审核)`:'仓库记忆'}
@@ -824,11 +945,10 @@ export function RepositoryWorkbench(p:{
                   </If>
                   {p.sessionToolbarAction?.()}
                   <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
-                  <If when={canRetro() && !!p.onOpenRetro}>
-                    <IconButton size="md" icon="retro" label="复盘"
-                      hint="查看耗时和改进建议" onPress={p.onOpenRetro}/>
+                  <If when={topbar.showDesktopMore()}>
+                    <DesktopMoreMenu/>
                   </If>
-                  <If when={!!rid() && r.canInspectTasks()}>
+                  <If when={topbar.showDesktopInspector()}>
                     <IconButton size="md" icon="panelRight" label="检查器"
                       dot={inspectorAttentionDot()}
                       hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板和改动'}
@@ -838,7 +958,7 @@ export function RepositoryWorkbench(p:{
                   <>
                     <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
                     {p.sessionToolbarAction?.()}
-                    <If when={showDesktopRepoMemory()}>
+                    <If when={topbar.showDesktopRepoMemory()}>
                       <View testID="desktop-compact-header-repo-memory">
                         <IconButton size="md" touch icon="skill"
                           label={pendingMemoryCount()>0?`仓库记忆 (${pendingMemoryCount()} 条待审核)`:'仓库记忆'}
@@ -849,28 +969,10 @@ export function RepositoryWorkbench(p:{
                           onPress={openRepoMemoryAuto}/>
                       </View>
                     </If>
-                    <If when={showCompactDesktopMore() && hasCompactDesktopMenuItems()}>
-                      <AppMenu open={desktopMoreOpen()} onOpenChange={e=>desktopMoreOpen.set(e.open)}
-                        placement="bottom" align="end" minWidth={204}
-                        trigger={<IconButton size="md" touch icon="more" label="更多操作"
-                          expanded={desktopMoreOpen()} selected={desktopTerminalOpen() || r.activeInspector()?.kind==='source'}/>}>
-                        <>
-                          <If when={showCompactDesktopSource()}>
-                            <AppMenuItem size="sm" icon="fileCode" label="浏览源码"
-                              onSelect={()=>{desktopMoreOpen.set(false);r.toggleSourceInspector();}}/>
-                          </If>
-                          <If when={canTerminal()}>
-                            <AppMenuItem size="sm" icon="terminal" label={desktopTerminalOpen()?'收起终端':'终端'}
-                              onSelect={()=>{desktopMoreOpen.set(false);desktopTerminalOpen()?closeTerminalView():openTerminal();}}/>
-                          </If>
-                          <If when={showCompactDesktopRetro()}>
-                            <AppMenuItem size="sm" icon="retro" label="复盘"
-                              onSelect={()=>{desktopMoreOpen.set(false);p.onOpenRetro?.();}}/>
-                          </If>
-                        </>
-                      </AppMenu>
+                    <If when={topbar.showDesktopMore()}>
+                      <DesktopMoreMenu touch/>
                     </If>
-                    <If when={!!rid() && r.canInspectTasks()}>
+                    <If when={topbar.showDesktopInspector()}>
                       <IconButton size="md" touch icon="panelRight" label="检查器"
                         dot={inspectorAttentionDot()}
                         hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板和改动'}
@@ -949,6 +1051,8 @@ export function RepositoryWorkbench(p:{
                     topOverlayOffset={headerHeight}
                     scrollValue={r.mobile?threadScrollY:undefined}
                     dockedInspectorOpen={showDock}
+                    mobileAgentSheetOpen={mobileAgentSheetOpen}
+                    mobileOptionsSheetOpen={mobileOptionsSheetOpen}
                     onPreview={openPreview}
                     autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
                 </MotionScope>
@@ -978,7 +1082,10 @@ export function RepositoryWorkbench(p:{
   function WideDiffComposer(){
     const drop=createComposerDrop(r);
     return <View {...drop.files} {...drop.refs}>
-      <RepoComposer review repo={r} compact={p.compact} gutter={gutter} onPreview={openPreview} dragOver={drop.dragOver}/>
+      <RepoComposer review repo={r} compact={p.compact} gutter={gutter}
+        agentSheetOpen={mobileAgentSheetOpen}
+        optionsSheetOpen={mobileOptionsSheetOpen}
+        onPreview={openPreview} dragOver={drop.dragOver}/>
     </View>;
   }
 
@@ -1107,23 +1214,6 @@ export function RepositoryWorkbench(p:{
           <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
             pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
         </MobileEdgeDrawer>
-      </If>
-      <If when={r.mobile && showAgentSettings()}>
-        <SessionAgentFields
-          hideTrigger
-          open={agentSheetOpen()}
-          onOpenChange={next=>agentSheetOpen.set(next)}
-          existing={!!rid()}
-          sessionReadOnly={r.sessionReadOnly()}
-          root={r.activeRepo()}
-          agentCatalog={r.agentCatalog}
-          value={r.agents()}
-          reviewer={r.reviewerConfig()}
-          onReviewerChange={r.setReviewerConfig}
-          reviewerBusy={reviewerBusy()}
-          reviewerDisabled={reviewerDisabled()}
-          change={r.setAgents}
-          disabled={r.busy() || r.disconnected()}/>
       </If>
       <AttachmentPreviewDialog repo={r} request={previewRequest} onClose={closePreview}/>
     </ErrorBoundary>

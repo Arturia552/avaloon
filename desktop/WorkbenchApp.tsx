@@ -20,7 +20,7 @@ import {CommandPaletteDialog,type PaletteAction} from './components/CommandPalet
 import {RetrospectiveDialog,type RetroTarget} from './components/RetrospectiveDialog';
 import {createAuthStore,type AuthTarget} from './store/authStore';
 import type {RepoMemoryTab} from './store/repoMemoryStore';
-import {boardAuthorLabel,createRepoStore,isRequirementActive,type BoardPost,type LayoutStorage,type RepoStore} from './store/repoStore';
+import {boardAuthorLabel,createRepoStore,isRequirementActive,type BoardPost,type LayoutStorage,type RepoInfo,type RepoStore,type Requirement} from './store/repoStore';
 import {createPeerStore,type PeerStore} from './store/peerStore';
 import {createQuotaStore,type QuotaStore,type QuotaTarget} from './store/quotaStore';
 
@@ -262,6 +262,63 @@ export function createDesktopTrayController(deps:{
     updateProgress,
     onTerminalLifecycleEvent,
     dispose
+  };
+}
+
+export type MobileComposerSheetsRepo={
+  repo:()=>RepoInfo|null|undefined;
+  activeRepo:()=>string;
+  requirement:()=>string;
+  newRequirementSeq:()=>number;
+  selectedRequirement:()=>Requirement|null|undefined;
+  editAgentOptions:()=>boolean;
+  sessionReadOnly:()=>boolean;
+};
+
+export function createMobileComposerSheetsState(options:{
+  mobile:boolean;
+  activeStore:()=>MobileComposerSheetsRepo;
+  terminalOpen:()=>boolean;
+}){
+  const showAgentSettings=computed(()=>{
+    const cur=options.activeStore();
+    return !options.terminalOpen() && !!cur.repo() && cur.editAgentOptions();
+  });
+  const agentSheetOpen=linkedSignal(()=>{
+    if(!options.mobile)return false;
+    const cur=options.activeStore();
+    void cur.activeRepo();void cur.requirement();void cur.newRequirementSeq();
+    if(!showAgentSettings())return false;
+    return false;
+  });
+  const showExecutionOptions=computed(()=>{
+    const cur=options.activeStore();
+    const req=cur.selectedRequirement();
+    const execution=req?.executionState??req?.state;
+    return !options.terminalOpen() && !!cur.repo() && !cur.sessionReadOnly() && execution!=='merged' && execution!=='applied';
+  });
+  const optionsSheetOpen=linkedSignal(()=>{
+    if(!options.mobile)return false;
+    const cur=options.activeStore();
+    void cur.activeRepo();void cur.requirement();void cur.newRequirementSeq();
+    if(!showExecutionOptions())return false;
+    return false;
+  });
+  return {
+    showAgentSettings,
+    showExecutionOptions,
+    agentSheetOpen,
+    optionsSheetOpen,
+    anyOpen:()=>agentSheetOpen() || optionsSheetOpen(),
+    closeTop:()=>{
+      if(agentSheetOpen()){agentSheetOpen.set(false);return true;}
+      if(optionsSheetOpen()){optionsSheetOpen.set(false);return true;}
+      return false;
+    },
+    closeAll:()=>{
+      agentSheetOpen.set(false);
+      optionsSheetOpen.set(false);
+    }
   };
 }
 
@@ -704,19 +761,11 @@ export function WorkbenchApp(p:{
     void cur.activeRepo();void cur.requirement();
     return false;
   });
-  const mobileShowAgentSettings=computed(()=>{
-    const cur=activeStore();
-    return !terminalOpen() && !!cur.repo() && cur.editAgentOptions();
-  });
-  const mobileAgentSheetOpen=linkedSignal(()=>{
-    if(!mobile)return false;
-    const cur=activeStore();
-    void cur.activeRepo();void cur.requirement();void cur.newRequirementSeq();
-    if(!mobileShowAgentSettings())return false;
-    return false;
-  });
+  const mobileComposerSheets=createMobileComposerSheetsState({mobile,activeStore,terminalOpen});
+  const mobileAgentSheetOpen=mobileComposerSheets.agentSheetOpen;
+  const mobileOptionsSheetOpen=mobileComposerSheets.optionsSheetOpen;
   const mobileStageDepth=mobile?createMobileStageDepth():undefined;
-  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || mobileAgentSheetOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!peerStore?.handoffDialog();
+  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || mobileComposerSheets.anyOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!peerStore?.handoffDialog();
   // The handoff item uses session visibility even while its menu is open.
   const sessionVisible=computed(()=>!otherModalOpen() && !(drawer() && compact()) && !terminalOpen());
   const mobileMoreOpen=linkedSignal(()=>{
@@ -840,7 +889,7 @@ export function WorkbenchApp(p:{
     back(){
       const cur=activeStore();
       if(authModal())closeAuthLogin();
-      else if(mobileAgentSheetOpen())mobileAgentSheetOpen.set(false);
+      else if(mobileComposerSheets.closeTop())return true;
       else if(mobileMoreOpen())mobileMoreOpen.set(false);
       else if(searchOpen())searchOpen.set(false);
       else if(memoryDialog())memoryDialog.set(null);
@@ -870,7 +919,7 @@ export function WorkbenchApp(p:{
       const cur=activeStore();
       batch(()=>{
         closeAuthLogin();
-        mobileAgentSheetOpen.set(false);
+        mobileComposerSheets.closeAll();
         mobileMoreOpen.set(false);
         drawer.set(false);
         terminalOpen.set(false);
@@ -1260,6 +1309,7 @@ export function WorkbenchApp(p:{
     mobileModalOpen={mobile?anyModalOpen:undefined}
     mobileMoreOpen={mobileMoreOpen}
     mobileAgentSheetOpen={mobile?mobileAgentSheetOpen:undefined}
+    mobileOptionsSheetOpen={mobile?mobileOptionsSheetOpen:undefined}
     mobileSessionActions={p.mobileSessionActions}
     onMobilePreviewChange={mobile?open=>mobilePreviewOpen.set(open):undefined}
     terminalOpen={terminalOpen}
