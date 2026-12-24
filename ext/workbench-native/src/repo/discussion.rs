@@ -639,13 +639,7 @@ pub(super) fn build_coordinator_context(
     );
     let raw_verification = rows(
         db,
-        "SELECT id,at,json_extract(event,'$.kind') kind,
-                json_extract(event,'$.candidate') candidate,
-                coalesce(json_extract(event,'$.text'),json_extract(event,'$.error')) reason,
-                json_extract(event,'$.command') command,
-                json_extract(event,'$.status') status,
-                json_extract(event,'$.firstFailedCase') firstFailedCase,
-                json_extract(event,'$.lastObservedState') lastObservedState
+        "SELECT id,at,event AS 'event:json'
          FROM (SELECT id,at,event FROM timeline
                WHERE requirement=?
                  AND json_extract(event,'$.kind') IN ('verification','verification_decision','integration_conflict')

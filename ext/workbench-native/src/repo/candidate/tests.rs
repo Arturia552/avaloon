@@ -335,3 +335,351 @@ fn dispatch_verification_repair_writes_board_repair_post_without_static_handoff(
         Ok(())
     })
 }
+
+fn sync_mcp_post(url: &str, token: &str, payload: &Value) -> Result<(u16, Value)> {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+
+    let parsed_url = url::Url::parse(url)?;
+    let host = parsed_url.host_str().context("missing host")?;
+    let port = parsed_url.port().context("missing port")?;
+    let body = serde_json::to_string(payload)?;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        parsed_url.path(),
+        body.len()
+    );
+    let mut stream = TcpStream::connect((host, port))?;
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8(raw)?;
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .context("missing HTTP header separator")?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .context("invalid HTTP status line")?;
+    let json_body = if resp_body.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(resp_body)?
+    };
+    Ok((status, json_body))
+}
+
+#[test]
+fn assess_verification_failure_mounts_readonly_observer_mcp_for_recall_and_revokes_after()
+-> Result<()> {
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir()?;
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir(&repo_dir)?;
+    let root = repo_dir.to_string_lossy().into_owned();
+    let mut st = State::open(&tmp.path().join("state"))?;
+
+    let full_log = format!(
+        "START_BUILD\n{}\nDEEP_CAUSE_SYMBOL_8821: null deref at src/engine.rs:88\n{}\nFINAL_TAIL: exit 101",
+        "x".repeat(4_000),
+        "y".repeat(4_000)
+    );
+    let full_chars = full_log.chars().count();
+    let timeline_id = st.write_silent(|db| {
+        db.execute("INSERT INTO projects(root) VALUES(?1)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,lead_config)
+             VALUES('s_assess',?1,'验证归因只读 MCP','building',1,'main','base',?2)",
+            params![
+                root,
+                r#"{"provider":"antigravity","model":null,"effort":null}"#
+            ],
+        )?;
+        crate::repo::log_with_output(
+            db,
+            "s_assess",
+            None,
+            Some("build:1"),
+            &json!({
+                "kind": "verification",
+                "scope": "build:1",
+                "candidate": "sha-assess",
+                "rev": 1,
+                "command": "cargo test --lib",
+                "failedCommand": "cargo test --lib",
+                "exitCode": 101,
+                "status": "failed",
+                "passed": false,
+                "firstFailedCase": "engine::tests::deref",
+                "keyTail": "FINAL_TAIL: exit 101",
+                "fullLogChars": full_chars,
+                "fullOutputChars": full_chars,
+                "hasFullLog": true,
+                "errorFingerprint": "fp-assess-1"
+            }),
+            Some(&full_log),
+        )
+    })?;
+
+    let saved_endpoint: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    {
+        let saved_endpoint = Arc::clone(&saved_endpoint);
+        Arc::get_mut(&mut st)
+            .expect("unique state")
+            .agent
+            .mock_session = Some(Box::new(
+            move |_cfg, invocation, session, board_mcp, _control, _cancel, _emit| {
+                assert!(matches!(session, process::AgentSession::Ephemeral));
+                let ep = board_mcp.context("expected read-only observer board MCP endpoint")?;
+                assert!(invocation.prompt.contains(&format!(
+                    "context_read(source=\"timeline\", id=\"{timeline_id}\")"
+                )));
+                assert!(!invocation.prompt.contains("DEEP_CAUSE_SYMBOL_8821"));
+
+                // 1. Observer can search full verification output via FTS5.
+                let (search_status, search_res) = sync_mcp_post(
+                    ep.url(),
+                    ep.token(),
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "context_search",
+                            "arguments": {
+                                "query": "DEEP_CAUSE_SYMBOL_8821",
+                                "sources": ["verification"]
+                            }
+                        }
+                    }),
+                )?;
+                assert_eq!(search_status, 200);
+                assert_eq!(search_res["result"]["isError"], false, "{search_res}");
+                let hits = search_res["result"]["structuredContent"]["hits"]
+                    .as_array()
+                    .context("missing hits")?;
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0]["id"], timeline_id.to_string());
+
+                // 2. Observer can losslessly read full timeline output by timeline_id.
+                let (read_status, read_res) = sync_mcp_post(
+                    ep.url(),
+                    ep.token(),
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "context_read",
+                            "arguments": {
+                                "source": "timeline",
+                                "id": timeline_id.to_string(),
+                                "offsetChars": 0,
+                                "maxChars": 12000
+                            }
+                        }
+                    }),
+                )?;
+                assert_eq!(read_status, 200);
+                assert_eq!(read_res["result"]["isError"], false, "{read_res}");
+                let content = read_res["result"]["structuredContent"]["content"]
+                    .as_str()
+                    .context("missing content")?;
+                assert!(content.contains("DEEP_CAUSE_SYMBOL_8821"));
+
+                // 3. Observer token is strictly read-only: board_post must fail.
+                let (post_status, post_res) = sync_mcp_post(
+                    ep.url(),
+                    ep.token(),
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "board_post",
+                            "arguments": {
+                                "kind": "notice",
+                                "body": "observer must not write"
+                            }
+                        }
+                    }),
+                )?;
+                assert_eq!(post_status, 200);
+                assert!(
+                    post_res["error"].is_object() || post_res["result"]["isError"] == true,
+                    "observer board_post should be denied: {post_res}"
+                );
+
+                *saved_endpoint.lock().expect("endpoint lock") =
+                    Some((ep.url().to_owned(), ep.token().to_owned()));
+                Ok(json!({
+                    "action": "repair",
+                    "reason": "修复 src/engine.rs:88 空指针解引用"
+                })
+                .to_string())
+            },
+        ));
+    }
+
+    let failure = json!({
+        "kind": "verification",
+        "timelineId": timeline_id,
+        "scope": "build:1",
+        "candidate": "sha-assess",
+        "rev": 1,
+        "command": "cargo test --lib",
+        "failedCommand": "cargo test --lib",
+        "exitCode": 101,
+        "firstFailedCase": "engine::tests::deref",
+        "keyTail": "FINAL_TAIL: exit 101",
+        "fullLogChars": full_chars,
+        "hasFullLog": true,
+        "errorFingerprint": "fp-assess-1"
+    });
+    let cancel = Cancellation::default();
+    let decision = assess_verification_failure(
+        &st,
+        &root,
+        "s_assess",
+        &repo_dir,
+        &failure,
+        &[],
+        &cancel,
+        |_| {},
+    )?;
+    assert!(matches!(decision.action, FailureAction::Repair));
+    assert!(decision.reason.contains("src/engine.rs:88"));
+
+    // Token guard must be revoked immediately after assess_verification_failure returns.
+    let (url, token) = saved_endpoint
+        .lock()
+        .expect("endpoint lock")
+        .clone()
+        .context("missing saved endpoint")?;
+    let (after_status, _) = sync_mcp_post(
+        &url,
+        &token,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "context_search",
+                "arguments": {"query": "DEEP_CAUSE_SYMBOL_8821"}
+            }
+        }),
+    )?;
+    assert_eq!(after_status, 401);
+    Ok(())
+}
+
+#[test]
+fn dispatch_verification_repair_records_source_verification_id_and_slim_summary_without_raw_4k_error()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let st = State::open(tmp.path())?;
+    st.write_silent(|db| {
+        db.execute("INSERT INTO projects VALUES('/repo')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,candidate)
+             VALUES('s_slim','/repo','结构化返修测试','building',1,'main','base-sha','cand-sha')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state)
+             VALUES('t_base','s_slim','impl',?1,0,'artifact_ready')",
+            [json!({
+                "key": "impl",
+                "title": "主实现",
+                "delivery": "实现逻辑",
+                "dependsOn": [],
+                "paths": ["src/lib.rs"],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "workspace": "worktree"
+            })
+            .to_string()],
+        )?;
+
+        let diagnostics: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "severity": "error",
+                    "file": format!("src/sig_{i}.rs"),
+                    "line": i + 20,
+                    "code": format!("E9{i:02}"),
+                    "message": format!("signature mismatch {i}: {}", "详细堆栈".repeat(90))
+                })
+            })
+            .collect();
+        let failure = json!({
+            "timelineId": 77,
+            "rev": 1,
+            "candidate": "cand-sha",
+            "scope": "build:slim",
+            "command": "cargo test --lib",
+            "failedCommand": "cargo test --lib auth",
+            "exitCode": 101,
+            "complete": true,
+            "full": false,
+            "failedPhase": "模块检查",
+            "firstFailedCase": "auth::tests::verify_sig",
+            "failedCases": ["auth::tests::verify_sig"],
+            "retryCases": ["auth::tests::verify_sig"],
+            "lastObservedState": "idle",
+            "diagnostics": diagnostics,
+            "keyTail": "thread 'auth::tests::verify_sig' panicked at src/sig_0.rs:20: invalid sig",
+            "error": format!("候选验证失败：cargo test --lib auth: 退出码 101: RAW_MIDDLE_BLOAT_9911 {}", "z".repeat(4_500)),
+            "fullLogChars": 85_000,
+            "hasFullLog": true,
+            "errorFingerprint": "deadbeef01234567"
+        });
+
+        let repair_post = dispatch_verification_repair(
+            db,
+            "s_slim",
+            &failure,
+            "修复签名校验失败".into(),
+        )?;
+        assert!(repair_post.body.contains("#77"));
+        assert!(repair_post.body.contains("context_read(source=\"timeline\", id=\"77\")"));
+        assert!(repair_post.body.contains("cargo test --lib"));
+        assert!(repair_post.body.contains("cargo test --lib auth"));
+        assert!(repair_post.body.contains("退出码：101"));
+        assert!(repair_post.body.contains("auth::tests::verify_sig"));
+        assert!(repair_post.body.contains("src/sig_0.rs:20"));
+        assert!(repair_post.body.contains("invalid sig"));
+        assert!(repair_post.body.contains("85000"));
+        assert!(!repair_post.body.contains("RAW_MIDDLE_BLOAT_9911"));
+
+        let repair_event: Value = db.query_row(
+            "SELECT event FROM timeline WHERE requirement='s_slim' AND json_extract(event,'$.kind')='verification_repair' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(repair_event["sourceVerificationId"], 77);
+        assert_eq!(repair_event["command"], "cargo test --lib");
+        assert_eq!(repair_event["failedCommand"], "cargo test --lib auth");
+        assert_eq!(repair_event["exitCode"], 101);
+        assert_eq!(repair_event["firstFailedCase"], "auth::tests::verify_sig");
+        assert_eq!(repair_event["fullLogChars"], 85_000);
+        assert_eq!(repair_event["hasFullLog"], true);
+        assert_eq!(repair_event["errorFingerprint"], "deadbeef01234567");
+        assert!(repair_event.get("error").is_none());
+        let tail = repair_event["keyTail"].as_str().context("missing keyTail")?;
+        assert!(tail.chars().count() <= crate::prompts::VERIFICATION_KEY_TAIL_MAX_CHARS);
+        assert!(tail.contains("invalid sig"));
+        let stored_diags = repair_event["diagnostics"]
+            .as_array()
+            .context("missing diagnostics")?;
+        assert!(!stored_diags.is_empty());
+        assert!(stored_diags.len() <= crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS);
+        Ok(())
+    })
+}

@@ -599,9 +599,16 @@ fn project_history(
         }
         let per_item = COORDINATOR_VERIFICATION_ITEM_MAX_CHARS.min(budget.verification / 2);
         *events = truncate_verification_logs(events, per_item, usize::MAX);
+        let field_cap = per_item / 4;
         events.retain_mut(|event| {
-            for key in ["command", "firstFailedCase", "lastObservedState"] {
-                cap_field(event, key, per_item / 4);
+            for key in [
+                "command",
+                "failedCommand",
+                "failedPhase",
+                "firstFailedCase",
+                "lastObservedState",
+            ] {
+                cap_field(event, key, field_cap);
             }
             event["id"]
                 .as_i64()

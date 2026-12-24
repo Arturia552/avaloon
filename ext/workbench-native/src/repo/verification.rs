@@ -126,6 +126,7 @@ struct FailureEvidence {
     cases: Vec<String>,
     seen: HashSet<String>,
     last_state: Option<String>,
+    observed_chars: usize,
 }
 
 impl FailureEvidence {
@@ -160,6 +161,7 @@ impl FailureEvidence {
     }
 
     fn observe(&mut self, line: &str) {
+        self.observed_chars = self.observed_chars.saturating_add(line.chars().count());
         let clean = strip_ansi(line);
         let line = clean.trim();
         let case = line
@@ -351,6 +353,7 @@ pub(crate) struct StepOutput {
     pub code: i32,
     pub passed: bool,
     pub log: String,
+    pub full_log_chars: Option<usize>,
     pub diagnostics: Vec<Value>,
 }
 
@@ -362,9 +365,9 @@ pub(crate) enum Step<'a> {
     Focused(&'a str, &'a [String]),
 }
 
-const NSH_TEST_LOG_MAX_CHARS: usize = 40_960;
-const NSH_TEST_MESSAGE_MAX_CHARS: usize = 1_200;
-const NSH_TEST_VALUE_MAX_CHARS: usize = 400;
+const NSH_TEST_LOG_MAX_CHARS: usize = super::timeline::MAX_TIMELINE_OUTPUT_CHARS;
+const NSH_TEST_MESSAGE_MAX_CHARS: usize = crate::prompts::VERIFICATION_DIAGNOSTIC_MESSAGE_MAX_CHARS;
+const NSH_TEST_VALUE_MAX_CHARS: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JsonReporterMode {
@@ -966,6 +969,7 @@ fn parse_nsh_test_json_report(
             code,
             passed: true,
             log: String::new(),
+            full_log_chars: Some(0),
             diagnostics: vec![],
         });
     }
@@ -985,7 +989,7 @@ fn parse_nsh_test_json_report(
     }
 
     let mut diagnostics = Vec::new();
-    let mut remaining = crate::prompts::VERIFICATION_LOG_MAX_CHARS;
+    let mut remaining = crate::prompts::VERIFICATION_DIAGNOSTICS_TOTAL_CHARS;
     let mut log = String::new();
     let _ = writeln!(log, "{}", summary.format_header(ok));
     for failure in &failures {
@@ -1001,11 +1005,7 @@ fn parse_nsh_test_json_report(
         if let Some(name) = &failure.name {
             let _ = write!(headline, " {name}");
         }
-        let bounded_msg = failure
-            .message
-            .as_deref()
-            .map(|m| crate::prompts::truncate_verification_log(m, NSH_TEST_MESSAGE_MAX_CHARS));
-        if let Some(msg) = &bounded_msg {
+        if let Some(msg) = failure.message.as_deref() {
             let mut lines = msg.lines();
             if let Some(first) = lines.next() {
                 let _ = write!(headline, ": {first}");
@@ -1032,7 +1032,11 @@ fn parse_nsh_test_json_report(
             let _ = writeln!(log, "  actual: {actual}");
         }
 
-        if remaining > 0 {
+        if remaining > 0 && diagnostics.len() < crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS {
+            let bounded_msg = failure
+                .message
+                .as_deref()
+                .map(|m| crate::prompts::truncate_verification_log(m, NSH_TEST_MESSAGE_MAX_CHARS));
             let mut item = Map::new();
             item.insert("source".into(), json!("nsh-test"));
             item.insert("severity".into(), json!("error"));
@@ -1097,10 +1101,13 @@ fn parse_nsh_test_json_report(
         }));
     }
 
+    let trimmed = log.trim_end();
+    let orig_chars = trimmed.chars().count();
     Some(StepOutput {
         code,
         passed: false,
-        log: crate::prompts::truncate_verification_log(log.trim_end(), NSH_TEST_LOG_MAX_CHARS),
+        log: crate::prompts::truncate_verification_log(trimmed, NSH_TEST_LOG_MAX_CHARS),
+        full_log_chars: Some(orig_chars),
         diagnostics,
     })
 }
@@ -1124,10 +1131,12 @@ fn fallback_text_output(
         (false, false) => format!("{out_trimmed}\n{err_trimmed}"),
         (true, true) => String::new(),
     };
+    let orig_chars = combined.chars().count();
     StepOutput {
         code: output.code,
         passed: output.code == 0,
         log: crate::prompts::truncate_verification_log(&combined, NSH_TEST_LOG_MAX_CHARS),
+        full_log_chars: Some(orig_chars),
         diagnostics: vec![],
     }
 }
@@ -1158,7 +1167,12 @@ fn run_single_nsh_test(
             cmd.args(["--reporter", "json"]);
         }
         configure(&mut cmd);
-        let output = process::run_separated_with_timeouts(cmd, cancel, timeouts)?;
+        let output = process::run_separated_bounded(
+            cmd,
+            cancel,
+            timeouts,
+            process::FULL_VERIFICATION_LOG_MAX_BYTES,
+        )?;
         if let Some(parsed) =
             parse_nsh_test_json_report(&output.stdout, output.code, &output.stderr, evidence)
         {
@@ -1192,13 +1206,14 @@ fn run_single_nsh_test(
 
     let mut cmd = nsh_command(args);
     configure(&mut cmd);
-    let out = process::run_observing_with_timeouts(
+    let out = process::run_observing_bounded(
         cmd,
         None,
         cancel,
         None,
         Some(&mut |line| evidence.observe(line)),
         timeouts,
+        process::FULL_VERIFICATION_LOG_MAX_BYTES,
     )?;
     if allow_changed_fallback
         && out.code != 0
@@ -1207,11 +1222,13 @@ fn run_single_nsh_test(
         *evidence = FailureEvidence::default();
         return Ok(NshTestAttempt::UnsupportedChanged { reporter_supported });
     }
+    let full_log_chars = out.log.chars().count().max(evidence.observed_chars);
     Ok(NshTestAttempt::Done {
         output: StepOutput {
             code: out.code,
             passed: out.code == 0,
             log: out.log,
+            full_log_chars: Some(full_log_chars),
             diagnostics: vec![],
         },
         reporter_supported,
@@ -1311,6 +1328,7 @@ fn run_nsh_test_step(
         code: 0,
         passed: true,
         log: String::new(),
+        full_log_chars: Some(0),
         diagnostics: vec![],
     })
 }
@@ -1324,18 +1342,21 @@ fn run_shell_step(
 ) -> Result<StepOutput> {
     let mut cmd = project::verification_shell(command);
     configure(&mut cmd);
-    let out = process::run_observing_with_timeouts(
+    let out = process::run_observing_bounded(
         cmd,
         None,
         cancel,
         None,
         Some(&mut |line| evidence.observe(line)),
         timeouts,
+        process::FULL_VERIFICATION_LOG_MAX_BYTES,
     )?;
+    let full_log_chars = out.log.chars().count().max(evidence.observed_chars);
     Ok(StepOutput {
         code: out.code,
         passed: out.code == 0,
         log: out.log,
+        full_log_chars: Some(full_log_chars),
         diagnostics: vec![],
     })
 }
@@ -1354,7 +1375,12 @@ impl Step<'_> {
             Self::Check(app) => {
                 let mut cmd = typecheck::check_command(app);
                 configure(&mut cmd);
-                let output = process::run_separated_with_timeouts(cmd, cancel, timeouts)?;
+                let output = process::run_separated_bounded(
+                    cmd,
+                    cancel,
+                    timeouts,
+                    process::FULL_VERIFICATION_LOG_MAX_BYTES,
+                )?;
                 Ok(typecheck::check_result(app, output))
             }
             Self::NshTest(command) => {
@@ -1373,18 +1399,21 @@ impl Step<'_> {
                 let mut cmd = Command::new(program);
                 cmd.args(*args);
                 configure(&mut cmd);
-                let out = process::run_observing_with_timeouts(
+                let out = process::run_observing_bounded(
                     cmd,
                     None,
                     cancel,
                     None,
                     Some(&mut |line| evidence.observe(line)),
                     timeouts,
+                    process::FULL_VERIFICATION_LOG_MAX_BYTES,
                 )?;
+                let full_log_chars = out.log.chars().count().max(evidence.observed_chars);
                 Ok(StepOutput {
                     code: out.code,
                     passed: out.code == 0,
                     log: out.log,
+                    full_log_chars: Some(full_log_chars),
                     diagnostics: vec![],
                 })
             }
@@ -1748,17 +1777,45 @@ pub(super) fn normalize_error_fingerprint(raw: &str) -> String {
     out
 }
 
-fn has_duplicate_failure(prior: &[Value], error: &str) -> bool {
-    let current = normalize_error_fingerprint(error);
-    if current.is_empty() {
-        return prior
-            .iter()
-            .any(|row| row["event"]["error"].as_str() == Some(error));
-    }
+pub(super) fn error_fingerprint(raw: &str) -> String {
+    let normalized = normalize_error_fingerprint(raw);
+    let source = if normalized.is_empty() {
+        raw
+    } else {
+        normalized.as_str()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(source.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn has_duplicate_failure(
+    prior: &[Value],
+    raw_error: &str,
+    current_fingerprint: Option<&str>,
+) -> bool {
+    let current_norm = normalize_error_fingerprint(raw_error);
+    let current_fp = current_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(error_fingerprint(raw_error)));
     prior.iter().any(|row| {
-        row["event"]["error"]
+        let event = row.get("event").filter(|v| v.is_object()).unwrap_or(row);
+        if let Some(prev_fp) = event["errorFingerprint"]
             .as_str()
-            .is_some_and(|prev| normalize_error_fingerprint(prev) == current)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return prev_fp == current_fp.as_ref();
+        }
+        if current_norm.is_empty() {
+            event["error"].as_str() == Some(raw_error)
+        } else {
+            event["error"]
+                .as_str()
+                .is_some_and(|prev| normalize_error_fingerprint(prev) == current_norm)
+        }
     })
 }
 
@@ -1768,6 +1825,43 @@ fn short_error_fingerprint(raw: &str) -> String {
     hasher.update(normalized.as_bytes());
     let digest = hasher.finalize();
     hex::encode(&digest[..6])
+}
+
+fn compact_verification_error(
+    failed_command: &str,
+    exit_code: Option<i32>,
+    key_tail: &str,
+    infra_error: Option<&str>,
+    first_failed_case: Option<&str>,
+    diagnostics: &[Value],
+) -> String {
+    let fallback_diag = diagnostics.first().and_then(|d| {
+        d["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let body = if !key_tail.is_empty() {
+        key_tail
+    } else if let Some(err) = infra_error.map(str::trim).filter(|s| !s.is_empty()) {
+        err
+    } else if let Some(msg) = fallback_diag {
+        msg
+    } else if let Some(case) = first_failed_case.map(str::trim).filter(|s| !s.is_empty()) {
+        case
+    } else {
+        ""
+    };
+    let body = crate::prompts::extract_verification_key_tail(
+        body,
+        crate::prompts::VERIFICATION_KEY_TAIL_MAX_CHARS,
+    );
+    match (exit_code, body.is_empty()) {
+        (Some(code), false) => format!("候选验证失败：{failed_command}: 退出码 {code}: {body}"),
+        (Some(code), true) => format!("候选验证失败：{failed_command}: 退出码 {code}"),
+        (None, false) => format!("候选验证失败：{failed_command}: {body}"),
+        (None, true) => format!("候选验证失败：{failed_command}"),
+    }
 }
 
 fn compact_verification_excerpt(raw: &str, max_chars: usize) -> String {
@@ -1859,6 +1953,15 @@ fn format_verification_failure_summary(rev: i64, failure: &Value) -> String {
         if !compact.is_empty() {
             parts.push(format!("诊断: {compact}"));
         }
+    } else if let Some(key_tail) = failure["keyTail"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let compact = compact_verification_excerpt(key_tail, 240);
+        if !compact.is_empty() {
+            parts.push(format!("详情: {compact}"));
+        }
     } else if let Some(raw_err) = failure["error"].as_str() {
         let tail = if let Some((_, after)) = raw_err.split_once("退出码 ") {
             after
@@ -1882,8 +1985,18 @@ fn record_verification_failure_observation(
     rev: i64,
     failure: &Value,
 ) {
-    let raw_error = failure["error"].as_str().unwrap_or("");
-    let fp = short_error_fingerprint(raw_error);
+    let fp = failure["errorFingerprint"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|fp| fp.chars().take(12).collect::<String>())
+        .unwrap_or_else(|| {
+            let raw_error = failure["error"]
+                .as_str()
+                .or_else(|| failure["keyTail"].as_str())
+                .unwrap_or("");
+            short_error_fingerprint(raw_error)
+        });
     let content = format_verification_failure_summary(rev, failure);
     let input = capsule::RecordObservationInput {
         kind: capsule::ObservationKind::Pitfall,
@@ -1993,20 +2106,22 @@ enum FailureResolution {
     Repair { reason: String },
 }
 
-fn resolve_verification_failure(
-    error: &str,
+fn resolve_verification_failure_with_fingerprint(
+    display_error: &str,
+    raw_error: &str,
+    current_fingerprint: Option<&str>,
     prior: &[Value],
     retries: usize,
     repair_count: usize,
     assess: impl FnOnce() -> Result<FailureDecision>,
 ) -> Result<FailureResolution> {
     ensure!(
-        !has_duplicate_failure(prior, error),
-        "原命令再次出现相同失败，已停止自动重试。\n{error}"
+        !has_duplicate_failure(prior, raw_error, current_fingerprint),
+        "原命令再次出现相同失败，已停止自动重试。\n{display_error}"
     );
     if retries >= MAX_VERIFY_RETRIES && repair_count >= MAX_VERIFY_REPAIRS {
         bail!(
-            "单轮验证重试（已达上限 {MAX_VERIFY_RETRIES} 次）与同 scope 自动返修（已达上限 {MAX_VERIFY_REPAIRS} 次）均已耗尽，已跳过归因并停止验证。\n{error}"
+            "单轮验证重试（已达上限 {MAX_VERIFY_RETRIES} 次）与同 scope 自动返修（已达上限 {MAX_VERIFY_REPAIRS} 次）均已耗尽，已跳过归因并停止验证。\n{display_error}"
         );
     }
     let decision = assess()?;
@@ -2014,7 +2129,7 @@ fn resolve_verification_failure(
         FailureAction::Retry => {
             ensure!(
                 retries < MAX_VERIFY_RETRIES,
-                "单轮验证重试已达上限（{MAX_VERIFY_RETRIES} 次），已停止自动重试。\n{error}"
+                "单轮验证重试已达上限（{MAX_VERIFY_RETRIES} 次），已停止自动重试。\n{display_error}"
             );
             Ok(FailureResolution::Retry {
                 reason: decision.reason,
@@ -2023,14 +2138,33 @@ fn resolve_verification_failure(
         FailureAction::Repair => {
             ensure!(
                 repair_count < MAX_VERIFY_REPAIRS,
-                "同 scope 自动返修已达上限（{MAX_VERIFY_REPAIRS} 次），已停止自动返修。\n{error}"
+                "同 scope 自动返修已达上限（{MAX_VERIFY_REPAIRS} 次），已停止自动返修。\n{display_error}"
             );
             Ok(FailureResolution::Repair {
                 reason: decision.reason,
             })
         }
-        FailureAction::Blocked => bail!("{}\n{error}", decision.reason),
+        FailureAction::Blocked => bail!("{}\n{display_error}", decision.reason),
     }
+}
+
+#[cfg(test)]
+fn resolve_verification_failure(
+    error: &str,
+    prior: &[Value],
+    retries: usize,
+    repair_count: usize,
+    assess: impl FnOnce() -> Result<FailureDecision>,
+) -> Result<FailureResolution> {
+    resolve_verification_failure_with_fingerprint(
+        error,
+        error,
+        None,
+        prior,
+        retries,
+        repair_count,
+        assess,
+    )
 }
 
 struct PlannedStep<'a> {
@@ -2049,7 +2183,10 @@ enum ExecutionBatch<'a> {
 struct StepFailure {
     phase: String,
     command: String,
-    error: anyhow::Error,
+    exit_code: Option<i32>,
+    full_log: String,
+    full_log_chars: usize,
+    infra_error: Option<String>,
     evidence: Box<FailureEvidence>,
 }
 
@@ -2518,11 +2655,29 @@ where
     if passed {
         evidence = FailureEvidence::default();
     }
-    let result = out.and_then(|out| {
-        evidence.diagnostics = out.diagnostics;
-        ensure!(out.passed, "退出码 {}: {}", out.code, out.log);
-        Ok(())
-    });
+    let failed_payload = match out {
+        Ok(out) => {
+            evidence.diagnostics = crate::prompts::compact_verification_diagnostics_vec(
+                &out.diagnostics,
+                crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS,
+                crate::prompts::VERIFICATION_DIAGNOSTICS_TOTAL_CHARS,
+            );
+            if out.passed {
+                None
+            } else {
+                let full_log_chars = out
+                    .full_log_chars
+                    .unwrap_or_else(|| out.log.chars().count())
+                    .max(evidence.observed_chars);
+                Some((Some(out.code), out.log, full_log_chars, None))
+            }
+        }
+        Err(err) => {
+            let err_text = format!("{err:#}");
+            let full_log_chars = err_text.chars().count().max(evidence.observed_chars);
+            Some((None, err_text.clone(), full_log_chars, Some(err_text)))
+        }
+    };
     drop(lock);
     (ctx.save)(phase_event(
         planned,
@@ -2532,14 +2687,19 @@ where
         if passed { "passed" } else { "failed" },
         &evidence,
     ))?;
-    match result {
-        Ok(()) => Ok(RoundOutcome::Passed),
-        Err(err) => Ok(RoundOutcome::Failed(StepFailure {
-            phase: planned.phase.to_owned(),
-            command: planned.command.to_string(),
-            error: err.context(format!("候选验证失败：{}", planned.command)),
-            evidence: Box::new(evidence),
-        })),
+    match failed_payload {
+        None => Ok(RoundOutcome::Passed),
+        Some((exit_code, full_log, full_log_chars, infra_error)) => {
+            Ok(RoundOutcome::Failed(StepFailure {
+                phase: planned.phase.to_owned(),
+                command: planned.command.to_string(),
+                exit_code,
+                full_log,
+                full_log_chars,
+                infra_error,
+                evidence: Box::new(evidence),
+            }))
+        }
     }
 }
 
@@ -2632,24 +2792,44 @@ where
     if passed {
         evidence = FailureEvidence::default();
     }
-    let step_result = out.and_then(|out| {
-        evidence.diagnostics = out.diagnostics;
-        ensure!(out.passed, "退出码 {}: {}", out.code, out.log);
-        Ok(())
-    });
-    let status = match step_result {
-        Ok(()) => "passed",
+    let failed_payload = match out {
+        Ok(out) => {
+            evidence.diagnostics = crate::prompts::compact_verification_diagnostics_vec(
+                &out.diagnostics,
+                crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS,
+                crate::prompts::VERIFICATION_DIAGNOSTICS_TOTAL_CHARS,
+            );
+            if out.passed {
+                None
+            } else {
+                let full_log_chars = out
+                    .full_log_chars
+                    .unwrap_or_else(|| out.log.chars().count())
+                    .max(evidence.observed_chars);
+                Some((Some(out.code), out.log, full_log_chars, None))
+            }
+        }
         Err(err) => {
+            let err_text = format!("{err:#}");
+            let full_log_chars = err_text.chars().count().max(evidence.observed_chars);
+            Some((None, err_text.clone(), full_log_chars, Some(err_text)))
+        }
+    };
+    let status = match failed_payload {
+        None => "passed",
+        Some((exit_code, full_log, full_log_chars, infra_error)) => {
             let is_collateral = if state.parent_cancel.is_cancelled() {
                 true
             } else {
                 let mut guard = state.abort.lock().expect("batch abort lock poisoned");
                 if guard.is_none() && !state.parent_cancel.is_cancelled() {
-                    let cmd = planned.command.to_string();
                     let failure = StepFailure {
                         phase: planned.phase.to_owned(),
-                        command: cmd.clone(),
-                        error: err.context(format!("候选验证失败：{cmd}")),
+                        command: planned.command.to_string(),
+                        exit_code,
+                        full_log,
+                        full_log_chars,
+                        infra_error,
                         evidence: Box::new(evidence.clone()),
                     };
                     *guard = Some(BatchAbort::StepFailure(failure));
@@ -2919,7 +3099,10 @@ where
         let RoundOutcome::Failed(StepFailure {
             phase,
             command: failed_command,
-            error: e,
+            exit_code,
+            full_log,
+            full_log_chars,
+            infra_error,
             evidence,
         }) = outcome
         else {
@@ -2982,7 +3165,42 @@ where
             }
             break;
         };
-        let error = format!("{e:#}");
+        let full_raw_error = match exit_code {
+            Some(code) => format!("候选验证失败：{failed_command}: 退出码 {code}: {full_log}"),
+            None => format!(
+                "候选验证失败：{failed_command}: {}",
+                infra_error.as_deref().unwrap_or(&full_log)
+            ),
+        };
+        let error_fp = error_fingerprint(&full_raw_error);
+        let key_tail_source = if full_log.trim().is_empty() {
+            infra_error.as_deref().unwrap_or("")
+        } else {
+            full_log.as_str()
+        };
+        let key_tail = crate::prompts::extract_verification_key_tail(
+            key_tail_source,
+            crate::prompts::VERIFICATION_KEY_TAIL_MAX_CHARS,
+        );
+        let has_full_log = !full_log.is_empty();
+        let effective_full_log_chars = if has_full_log {
+            full_log_chars.max(full_log.chars().count())
+        } else {
+            0
+        };
+        let compact_diagnostics = crate::prompts::compact_verification_diagnostics_vec(
+            &evidence.diagnostics,
+            crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS,
+            crate::prompts::VERIFICATION_DIAGNOSTICS_TOTAL_CHARS,
+        );
+        let compact_error = compact_verification_error(
+            &failed_command,
+            exit_code,
+            &key_tail,
+            infra_error.as_deref(),
+            evidence.cases.first().map(String::as_str),
+            &compact_diagnostics,
+        );
         let retry_cases = evidence
             .cases
             .iter()
@@ -2993,11 +3211,37 @@ where
                     .filter(|name| !evidence.seen.contains(*name)),
             )
             .collect::<Vec<_>>();
-        let failure = json!({"kind":"verification","scope":scope,"candidate":sha,"rev":rev,"command":command,
-            "passed":false,"status":"failed","error":error,"complete":tests.complete,"full":tests.full,"focusedOnly":tests.focused_only,
-            "failedPhase":phase,"failedCommand":failed_command,"diagnostics":evidence.diagnostics,"firstFailedCase":evidence.cases.first(),
-            "failedCases":evidence.cases,"retryCases":retry_cases,"lastObservedState":evidence.last_state,"environment":tests.environment,"configuration":tests.configuration});
-        let (prior, repair_count) = st.write(root, |db| {
+        let mut failure = json!({
+            "kind": "verification",
+            "scope": scope,
+            "candidate": sha,
+            "rev": rev,
+            "command": command,
+            "failedCommand": failed_command,
+            "exitCode": exit_code,
+            "passed": false,
+            "status": "failed",
+            "complete": tests.complete,
+            "full": tests.full,
+            "focusedOnly": tests.focused_only,
+            "failedPhase": phase,
+            "firstFailedCase": evidence.cases.first(),
+            "failedCases": evidence.cases,
+            "retryCases": retry_cases,
+            "lastObservedState": evidence.last_state,
+            "diagnostics": compact_diagnostics,
+            "keyTail": key_tail,
+            "error": compact_error,
+            "fullLogChars": effective_full_log_chars,
+            "hasFullLog": has_full_log,
+            "errorFingerprint": error_fp,
+            "environment": tests.environment,
+            "configuration": tests.configuration,
+        });
+        if has_full_log {
+            failure["fullOutputChars"] = json!(effective_full_log_chars);
+        }
+        let (prior, repair_count, timeline_id) = st.write(root, |db| {
             let r = session(db, s)?;
             ensure!(
                 !cancel.is_cancelled() && r["state"] == "building"
@@ -3009,56 +3253,94 @@ where
                     )?),
                 "候选已替换"
             );
-            let history = rows(db, "SELECT event AS 'event:json' FROM timeline WHERE requirement=? AND json_extract(event,'$.scope')=? AND json_extract(event,'$.kind')='verification' ORDER BY id", params![s, scope])?;
+            let mut history = rows(
+                db,
+                "SELECT id AS timelineId, event AS 'event:json' FROM timeline WHERE requirement=? AND json_extract(event,'$.scope')=? AND json_extract(event,'$.kind')='verification' ORDER BY id",
+                params![s, scope],
+            )?;
+            for row in &mut history {
+                let tid = row["timelineId"].clone();
+                if let Some(ev) = row["event"].as_object_mut() {
+                    ev.entry("timelineId").or_insert(tid);
+                }
+            }
             let repairs = scope_repair_count(db, s, scope)?;
-            log(db, s, None, Some(run), &failure)?;
-            record_verification_failure_observation(db, s, scope, rev, &failure);
-            Ok((history, repairs))
+            let timeline_id = crate::repo::log_with_output(
+                db,
+                s,
+                None,
+                Some(run),
+                &failure,
+                has_full_log.then_some(full_log.as_str()),
+            )?;
+            let mut obs_failure = failure.clone();
+            obs_failure["timelineId"] = json!(timeline_id);
+            record_verification_failure_observation(db, s, scope, rev, &obs_failure);
+            Ok((history, repairs, timeline_id))
         })?;
-        let resolution =
-            match resolve_verification_failure(&error, &prior, retries, repair_count, || {
+        failure["timelineId"] = json!(timeline_id);
+        if has_full_log {
+            failure["hasFullOutput"] = json!(true);
+        }
+        let resolution = match resolve_verification_failure_with_fingerprint(
+            &compact_error,
+            &full_raw_error,
+            Some(&error_fp),
+            &prior,
+            retries,
+            repair_count,
+            || {
                 save(json!({"kind":"stage","text":"协调员正在判断验证失败原因"}))?;
-                let decision =
-                    assess_verification_failure(st, s, dir, &failure, &prior, cancel, |event| {
+                let decision = assess_verification_failure(
+                    st,
+                    root,
+                    s,
+                    dir,
+                    &failure,
+                    &prior,
+                    cancel,
+                    |event| {
                         let _ = save(event);
-                    })
-                    .with_context(|| format!("验证失败分析未完成。\n{error}"))?;
+                    },
+                )
+                .with_context(|| format!("验证失败分析未完成。\n{compact_error}"))?;
                 ensure!(!cancel.is_cancelled(), "候选已替换");
                 Ok(decision)
-            }) {
-                Ok(resolution) => resolution,
-                Err(err) => {
-                    if !cancel.is_cancelled() {
-                        let headline = err
-                            .to_string()
-                            .lines()
-                            .next()
-                            .map(str::trim)
-                            .unwrap_or("")
-                            .to_owned();
-                        let summary = compact_verification_excerpt(&headline, 240);
-                        if !summary.is_empty() {
-                            let _ = st.write_silent(|db| {
-                                record_verification_note_observation(
-                                    db,
-                                    s,
-                                    scope,
-                                    rev,
-                                    capsule::ObservationKind::Pitfall,
-                                    "blocked",
-                                    format!("验证中止 (rev {rev})：{summary}"),
-                                );
-                                Ok(())
-                            });
-                        }
+            },
+        ) {
+            Ok(resolution) => resolution,
+            Err(err) => {
+                if !cancel.is_cancelled() {
+                    let headline = err
+                        .to_string()
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned();
+                    let summary = compact_verification_excerpt(&headline, 240);
+                    if !summary.is_empty() {
+                        let _ = st.write_silent(|db| {
+                            record_verification_note_observation(
+                                db,
+                                s,
+                                scope,
+                                rev,
+                                capsule::ObservationKind::Pitfall,
+                                "blocked",
+                                format!("验证中止 (rev {rev})：{summary}"),
+                            );
+                            Ok(())
+                        });
                     }
-                    return Err(err);
                 }
-            };
+                return Err(err);
+            }
+        };
         match resolution {
             FailureResolution::Retry { reason } => {
                 retries += 1;
-                project::check_candidate(dir, sha, cancel).with_context(|| error)?;
+                project::check_candidate(dir, sha, cancel).with_context(|| compact_error)?;
                 save(json!({"kind":"stage","text":format!("按原命令重试: {reason}")}))?;
             }
             FailureResolution::Repair { reason } => {
@@ -3172,6 +3454,7 @@ mod lock_and_parallel_tests {
             code: 0,
             passed: true,
             log: String::new(),
+            full_log_chars: Some(0),
             diagnostics: vec![],
         }
     }
@@ -3770,6 +4053,7 @@ mod lock_and_parallel_tests {
                             code: 1,
                             passed: false,
                             log: "real rustc error".into(),
+                            full_log_chars: None,
                             diagnostics: vec![],
                         })
                     } else {
@@ -4754,6 +5038,7 @@ mod tests {
                         code: 0,
                         passed: true,
                         log: String::new(),
+                        full_log_chars: None,
                         diagnostics: vec![],
                     })
                 },
@@ -4800,6 +5085,7 @@ mod tests {
                     passed: false,
                     log: "2026-12-20T10:00:00Z pid=1111 assertion failed at src/handoff.rs:42"
                         .into(),
+                    full_log_chars: None,
                     diagnostics: vec![],
                 })
             },
@@ -4873,11 +5159,310 @@ mod tests {
                     code: 0,
                     passed: true,
                     log: String::new(),
+                    full_log_chars: None,
                     diagnostics: vec![],
                 })
             },
         )?;
         assert!(matches!(resilient, VerificationOutcome::Ready(_)));
         Ok(())
+    }
+
+    #[test]
+    fn verification_failure_offloads_full_log_to_timeline_outputs_fts_and_preserves_metadata()
+    -> Result<()> {
+        let captured_prompt: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let saw_board_mcp = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tmp, mut st, repo_dir, sha) = setup_verification_fixture(Box::new(|_, _, _| {
+            unreachable!("mock_session takes precedence")
+        }))?;
+        {
+            let captured_prompt = Arc::clone(&captured_prompt);
+            let saw_board_mcp = Arc::clone(&saw_board_mcp);
+            let agent = &mut Arc::get_mut(&mut st).expect("unique state").agent;
+            agent.mock = None;
+            agent.mock_session = Some(Box::new(
+                move |_cfg, invocation, session, board_mcp, _control, _cancel, _emit| {
+                    assert!(matches!(session, process::AgentSession::Ephemeral));
+                    saw_board_mcp.store(board_mcp.is_some(), std::sync::atomic::Ordering::SeqCst);
+                    *captured_prompt.lock().expect("prompt lock") =
+                        Some(invocation.prompt.to_owned());
+                    Ok(json!({"action": "repair", "reason": "修复认证过期校验"}).to_string())
+                },
+            ));
+        }
+        let _keep_tmp = tmp;
+        let root = repo_dir.to_string_lossy().into_owned();
+        let cancel = Cancellation::default();
+
+        let middle_token = "MIDDLE_STACK_SECRET_TOKEN_9942 中文栈帧";
+        let full_log = format!(
+            "HEAD_START_LINE\n{}\n{middle_token}\n{}\nTAIL_ASSERTION_LINE: expected token valid",
+            "a".repeat(30_000),
+            "b".repeat(30_000)
+        );
+        let raw_diags: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({
+                    "severity": if i < 2 { "warning" } else { "error" },
+                    "file": format!("src/auth_{i}.rs"),
+                    "line": i + 1,
+                    "code": format!("E{i:04}"),
+                    "message": format!("diag {i}: {}", "详细报错".repeat(80)),
+                })
+            })
+            .collect();
+
+        let outcome = run_verification_with_runner(
+            super::super::CandidateRun {
+                st: &st,
+                root: &root,
+                session: "s1",
+                token: "run1",
+                attempt: "build:run1",
+                cancel: &cancel,
+            },
+            "build:offload-1",
+            &repo_dir,
+            &sha,
+            1,
+            CandidateTests::new(Some("cargo test --lib".into()), true, false),
+            2,
+            &{
+                let full_log = full_log.clone();
+                let raw_diags = raw_diags.clone();
+                move |_: &PlannedStep<'_>,
+                      _: &Path,
+                      _: &Cancellation,
+                      evidence: &mut FailureEvidence| {
+                    evidence.observe("test auth::tests::token_expiry ... FAILED");
+                    evidence.observe("last observed state: waiting_for_ack");
+                    Ok(StepOutput {
+                        code: 101,
+                        passed: false,
+                        log: full_log.clone(),
+                        full_log_chars: Some(700_000),
+                        diagnostics: raw_diags.clone(),
+                    })
+                }
+            },
+        )?;
+
+        assert!(saw_board_mcp.load(std::sync::atomic::Ordering::SeqCst));
+        let VerificationOutcome::Repair { failure, reason } = outcome else {
+            bail!("expected Repair outcome");
+        };
+        assert_eq!(reason, "修复认证过期校验");
+
+        let timeline_id = failure["timelineId"]
+            .as_i64()
+            .context("missing timelineId on failure")?;
+        assert!(timeline_id > 0);
+        assert_eq!(failure["exitCode"], 101);
+        assert_eq!(failure["firstFailedCase"], "auth::tests::token_expiry");
+        assert_eq!(failure["lastObservedState"], "waiting_for_ack");
+        assert_eq!(failure["hasFullLog"], true);
+        assert_eq!(failure["fullLogChars"], 700_000);
+        assert_eq!(failure["fullOutputChars"], 700_000);
+        assert_eq!(failure["hasFullOutput"], true);
+        assert_eq!(
+            failure["errorFingerprint"].as_str().map(str::len),
+            Some(64)
+        );
+        let key_tail = failure["keyTail"].as_str().context("missing keyTail")?;
+        assert!(key_tail.chars().count() <= crate::prompts::VERIFICATION_KEY_TAIL_MAX_CHARS);
+        assert!(key_tail.contains("TAIL_ASSERTION_LINE: expected token valid"));
+        assert!(!key_tail.contains(middle_token));
+
+        let prompt = captured_prompt
+            .lock()
+            .expect("prompt lock")
+            .clone()
+            .context("missing assessor prompt")?;
+        assert!(prompt.contains(&format!(
+            "context_read(source=\"timeline\", id=\"{timeline_id}\")"
+        )));
+        assert!(prompt.contains("context_search(sources=[\"verification\"])"));
+        assert!(!prompt.contains(middle_token));
+
+        st.read_snapshot(|db| {
+            let stored_event_raw: String = db.query_row(
+                "SELECT event FROM timeline WHERE id=?1",
+                [timeline_id],
+                |r| r.get(0),
+            )?;
+            assert!(!stored_event_raw.contains(middle_token));
+            let stored_event: Value = serde_json::from_str(&stored_event_raw)?;
+            assert_eq!(stored_event["hasFullOutput"], true);
+            assert_eq!(stored_event["fullOutputChars"], 700_000);
+            assert_eq!(stored_event["hasFullLog"], true);
+            assert_eq!(stored_event["fullLogChars"], 700_000);
+            let stored_diags = stored_event["diagnostics"]
+                .as_array()
+                .context("missing diagnostics")?;
+            assert!(stored_diags.len() <= crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS);
+            assert_eq!(stored_diags[0]["severity"], "error");
+
+            let stored_output: String = db.query_row(
+                "SELECT content FROM timeline_outputs WHERE timeline_id=?1",
+                [timeline_id],
+                |r| r.get(0),
+            )?;
+            assert_eq!(stored_output, full_log);
+
+            let scope = crate::repo::context_recall::RecallScope {
+                root: &root,
+                requirement: "s1",
+            };
+            let search_res = crate::repo::context_recall::search(
+                db,
+                scope,
+                &crate::repo::context_recall::ContextSearchQuery {
+                    query: "MIDDLE_STACK_SECRET_TOKEN_9942".into(),
+                    sources: vec![crate::repo::context_recall::RecallSearchSource::Verification],
+                    limit: Some(5),
+                    before_id: None,
+                    after_id: None,
+                },
+            )?;
+            assert!(search_res.used_fts);
+            assert_eq!(search_res.hits.len(), 1);
+            assert_eq!(
+                search_res.hits[0].source,
+                crate::repo::context_recall::RecallItemSource::Timeline
+            );
+            assert_eq!(search_res.hits[0].id, timeline_id.to_string());
+            assert!(search_res.hits[0].snippet.contains(middle_token));
+
+            let mut offset = 0usize;
+            let mut full_recalled = String::new();
+            loop {
+                let page = crate::repo::context_recall::read_item(
+                    db,
+                    scope,
+                    &crate::repo::context_recall::ContextReadRequest {
+                        source: crate::repo::context_recall::RecallItemSource::Timeline,
+                        id: Some(timeline_id.to_string()),
+                        offset_chars: offset,
+                        max_chars: Some(crate::repo::context_recall::MAX_READ_MAX_CHARS),
+                    },
+                )?;
+                full_recalled.push_str(&page.content);
+                match page.next_offset {
+                    Some(next) => offset = next,
+                    None => break,
+                }
+            }
+            assert!(full_recalled.contains(middle_token));
+            assert!(full_recalled.contains("TAIL_ASSERTION_LINE: expected token valid"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn duplicate_failure_prioritizes_error_fingerprint_and_falls_back_for_legacy_rows() {
+        let err_a = format!(
+            "候选验证失败：cargo test: 退出码 101: 2026-12-20T10:00:00Z pid=1111 {}\nUNIQUE_MID_A\nSAME_TAIL_END",
+            "x".repeat(4_000)
+        );
+        let err_a_noisy = format!(
+            "候选验证失败：cargo test: 退出码 101: 2026-12-21 11:22:33 PID: 9999 {}\nUNIQUE_MID_A\nSAME_TAIL_END",
+            "x".repeat(4_000)
+        );
+        let err_b = format!(
+            "候选验证失败：cargo test: 退出码 101: 2026-12-21 11:22:33 PID: 9999 {}\nUNIQUE_MID_B\nSAME_TAIL_END",
+            "x".repeat(4_000)
+        );
+        let fp_a = error_fingerprint(&err_a);
+        let fp_a_noisy = error_fingerprint(&err_a_noisy);
+        let fp_b = error_fingerprint(&err_b);
+        assert_eq!(fp_a, fp_a_noisy);
+        assert_ne!(fp_a, fp_b);
+
+        // Structured prior row with compact error (same tail) + full-log errorFingerprint.
+        let structured_prior = vec![json!({
+            "timelineId": 10,
+            "event": {
+                "kind": "verification",
+                "error": "候选验证失败：cargo test: 退出码 101: SAME_TAIL_END",
+                "errorFingerprint": fp_a,
+            }
+        })];
+        assert!(has_duplicate_failure(
+            &structured_prior,
+            &err_a_noisy,
+            Some(&fp_a_noisy),
+        ));
+        assert!(!has_duplicate_failure(
+            &structured_prior,
+            &err_b,
+            Some(&fp_b),
+        ));
+
+        // Legacy prior row without errorFingerprint still deduplicates via normalized error.
+        let legacy_prior = vec![json!({
+            "timelineId": 5,
+            "event": {
+                "kind": "verification",
+                "error": err_a,
+            }
+        })];
+        assert!(has_duplicate_failure(
+            &legacy_prior,
+            &err_a_noisy,
+            Some(&fp_a_noisy),
+        ));
+        assert!(!has_duplicate_failure(
+            &legacy_prior,
+            &err_b,
+            Some(&fp_b),
+        ));
+    }
+
+    #[test]
+    fn typecheck_check_result_preserves_full_log_above_40k_and_compacts_diagnostics() {
+        let mut diagnostics = Vec::new();
+        for i in 0..25 {
+            let marker = if i == 12 {
+                "MID_TS_ERR_7788"
+            } else {
+                "regular_ts_error"
+            };
+            diagnostics.push(json!({
+                "severity": if i == 0 { "warning" } else { "error" },
+                "code": format!("TS23{:02}", i),
+                "file": format!("src/file_{i}.ts"),
+                "line": i + 1,
+                "column": 3,
+                "message": format!("{marker}: {}", "type mismatch detail ".repeat(110)),
+            }));
+        }
+        let report = json!({
+            "version": 1,
+            "ok": false,
+            "errors": 24,
+            "warnings": 1,
+            "diagnostics": diagnostics,
+        });
+        let result = typecheck::check_result(
+            "web",
+            process::CapturedOutput {
+                code: 1,
+                stdout: serde_json::to_vec(&report).unwrap(),
+                stderr: String::new(),
+            },
+        );
+        assert!(!result.passed);
+        assert!(result.log.chars().count() > 40_960);
+        assert_eq!(result.full_log_chars, Some(result.log.chars().count()));
+        assert!(result.log.contains("MID_TS_ERR_7788"));
+        assert!(result.diagnostics.len() <= crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS);
+        assert_eq!(result.diagnostics[0]["severity"], "error");
+        let diag_total_chars: usize = result
+            .diagnostics
+            .iter()
+            .map(|d| d.to_string().chars().count())
+            .sum();
+        assert!(diag_total_chars <= crate::prompts::VERIFICATION_DIAGNOSTICS_TOTAL_CHARS);
     }
 }

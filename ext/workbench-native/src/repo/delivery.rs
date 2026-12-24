@@ -263,7 +263,7 @@ impl Simplification {
 
     fn prepare(
         &self,
-        st: &State,
+        st: &Arc<State>,
         cancel: &Cancellation,
     ) -> Result<Option<(String, Vec<CandidateTests>)>> {
         let d = &self.delivery;
@@ -502,7 +502,7 @@ impl Delivery {
         }
     }
 
-    fn work<'a>(&'a self, st: &'a State, cancel: &'a Cancellation) -> CandidateRun<'a> {
+    fn work<'a>(&'a self, st: &'a Arc<State>, cancel: &'a Cancellation) -> CandidateRun<'a> {
         CandidateRun {
             st,
             root: &self.root,
@@ -553,7 +553,7 @@ impl Delivery {
 
     fn integrate(
         &self,
-        st: &State,
+        st: &Arc<State>,
         r: &Value,
         dir: &Path,
         head: &str,
@@ -577,7 +577,7 @@ impl Delivery {
         fs::create_dir_all(dir.parent().context("缺少工作区父目录")?)?;
         project::git_cancellable(root, &["worktree", "add", "--detach", path, head], cancel)?;
         let integration = merge::Integration {
-            st,
+            st: st.as_ref(),
             worktree: Some(&self.token),
             stage: &|text| {
                 st.write(&self.root, |db| {
@@ -673,7 +673,7 @@ impl Delivery {
         })
     }
 
-    fn resolve(&self, st: &State, r: &Value, cancel: &Cancellation) -> Result<Outcome> {
+    fn resolve(&self, st: &Arc<State>, r: &Value, cancel: &Cancellation) -> Result<Outcome> {
         let path = field(r, "dir")?;
         let dir = Path::new(path);
         let sha = field(r, "candidate")?;
@@ -718,7 +718,7 @@ impl Delivery {
 
     fn prepare(
         &self,
-        st: &State,
+        st: &Arc<State>,
         cancel: &Cancellation,
         checks: Checks,
         failure_state: &mut &'static str,
@@ -901,7 +901,7 @@ impl Delivery {
 
     fn verify_module(
         &self,
-        st: &State,
+        st: &Arc<State>,
         dir: &Path,
         base: &str,
         sha: &str,
@@ -939,7 +939,7 @@ impl Delivery {
 
     fn verify(
         &self,
-        st: &State,
+        st: &Arc<State>,
         dir: &Path,
         sha: &str,
         tests: CandidateTests,

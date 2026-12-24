@@ -46,8 +46,13 @@ pub(super) enum VerificationOutcome {
     Repair { failure: Value, reason: String },
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verification failure assessment binds state, repo root, session, workspace dir, failure payload, prior history, cancellation, and progress callback"
+)]
 pub(super) fn assess_verification_failure(
-    st: &State,
+    st: &Arc<State>,
+    root: &str,
     s: &str,
     dir: &Path,
     failure: &Value,
@@ -61,18 +66,29 @@ pub(super) fn assess_verification_failure(
             failure,
             prior,
         });
-    let answer = st.agent.call(
+    let schema_val = schema::<FailureDecision>()?;
+    let (board_endpoint, _board_guard) = st.register_board_token(
+        crate::board_mcp::BoardTokenSpec::observer(root, s, "verification-assessor")
+            .with_limits(st.board_limits()),
+    )?;
+    let answer = process::runtime()?.block_on(st.agent.run_session_with_board_async(
         agents.lead,
         process::Invocation {
             dir,
             system_prompt: None,
             prompt: &prompt,
-            schema: Some(&schema::<FailureDecision>()?),
+            schema: Some(&schema_val),
             images: &[],
         },
+        process::AgentSession::Ephemeral,
+        None,
+        Some(&board_endpoint),
+        process::CodexPolicy::ReadOnly,
+        None,
+        None,
         cancel,
         report,
-    )?;
+    ))?;
     let decision: FailureDecision = serde_json::from_str(&answer)?;
     ensure!(
         !decision.reason.trim().is_empty(),
@@ -92,14 +108,23 @@ fn repair_error(failure: &Value) -> Option<&str> {
         "assertion ",
         "AssertionError",
     ];
-    let error = failure["error"].as_str()?;
-    let cause = if let Some(context) = error.strip_prefix("候选验证失败：") {
+    let raw = failure["error"]
+        .as_str()
+        .or_else(|| failure["keyTail"].as_str())
+        .or_else(|| {
+            failure["diagnostics"]
+                .as_array()?
+                .first()?
+                .get("message")?
+                .as_str()
+        })?;
+    let cause = if let Some(context) = raw.strip_prefix("候选验证失败：") {
         let command = failure["failedCommand"]
             .as_str()
             .or_else(|| failure["command"].as_str())?;
         context.strip_prefix(command)?.strip_prefix(": ")?
     } else {
-        error
+        raw
     };
     let exit = cause.split_once(": ").filter(|(status, _)| {
         status
@@ -179,15 +204,88 @@ pub(super) fn dispatch_verification_repair(
         [s],
     )?;
     let key = format!("repair-{}", id());
-    let mut repair_body = format!(
-        "候选验证失败返修（scope: {scope}）：{reason}\n交接要求：修复失败原因并保留原验证要求，工作台会重新执行原命令。"
-    );
-    if let Some(cmd) = failure["command"]
+    let source_verification_id = failure["timelineId"]
+        .as_i64()
+        .or_else(|| failure["id"].as_i64())
+        .filter(|&id| id > 0);
+    let exit_code = failure["exitCode"].as_i64().or_else(|| {
+        failure["error"].as_str().and_then(|raw| {
+            raw.split_once("退出码 ").and_then(|(_, rest)| {
+                rest.split([':', '\n', ' '])
+                    .next()
+                    .and_then(|code| code.parse::<i64>().ok())
+            })
+        })
+    });
+    let compact_diagnostics = failure["diagnostics"]
+        .as_array()
+        .map(|arr| {
+            crate::prompts::compact_verification_diagnostics_vec(
+                arr,
+                crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS,
+                crate::prompts::VERIFICATION_DIAGNOSTICS_TOTAL_CHARS,
+            )
+        })
+        .unwrap_or_default();
+    let key_tail = failure["keyTail"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
+        .map(|s| {
+            crate::prompts::extract_verification_key_tail(
+                s,
+                crate::prompts::VERIFICATION_KEY_TAIL_MAX_CHARS,
+            )
+        })
+        .or_else(|| {
+            failure["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    let body = raw
+                        .split_once("退出码 ")
+                        .and_then(|(_, rest)| rest.split_once(": ").map(|(_, body)| body))
+                        .unwrap_or(raw);
+                    crate::prompts::extract_verification_key_tail(
+                        body,
+                        crate::prompts::VERIFICATION_KEY_TAIL_MAX_CHARS,
+                    )
+                })
+        })
+        .filter(|s| !s.is_empty());
+    let full_log_chars = failure["fullLogChars"]
+        .as_u64()
+        .or_else(|| failure["fullOutputChars"].as_u64());
+    let has_full_log = failure["hasFullLog"]
+        .as_bool()
+        .or_else(|| failure["hasFullOutput"].as_bool())
+        .unwrap_or(false);
+
+    let mut repair_body = format!(
+        "候选验证失败返修（scope: {scope}）：{reason}\n交接要求：修复失败原因并保留原验证要求，工作台会重新执行原命令。"
+    );
+    if let Some(source_id) = source_verification_id {
+        repair_body.push_str(&format!(
+            "\n验证记录 ID：#{source_id}（如需完整堆栈请调用 context_read(source=\"timeline\", id=\"{source_id}\") 或 context_search(sources=[\"verification\"])）"
+        ));
+    }
+    let cmd = failure["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cmd) = cmd {
         repair_body.push_str(&format!("\n验证命令：{cmd}"));
+    }
+    if let Some(failed_cmd) = failure["failedCommand"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Some(*s) != cmd)
+    {
+        repair_body.push_str(&format!("\n失败命令：{failed_cmd}"));
+    }
+    if let Some(code) = exit_code {
+        repair_body.push_str(&format!("\n退出码：{code}"));
     }
     if let Some(case) = failure["firstFailedCase"]
         .as_str()
@@ -195,6 +293,43 @@ pub(super) fn dispatch_verification_repair(
         .filter(|s| !s.is_empty())
     {
         repair_body.push_str(&format!("\n首个失败用例：{case}"));
+    }
+    if let Some(state) = failure["lastObservedState"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        repair_body.push_str(&format!("\n最后观测状态：{state}"));
+    }
+    if !compact_diagnostics.is_empty() {
+        repair_body.push_str("\n精简诊断：");
+        for diag in compact_diagnostics.iter().take(3) {
+            let file = diag["file"].as_str().unwrap_or("").trim();
+            let code = diag["code"].as_str().unwrap_or("").trim();
+            let msg = diag["message"].as_str().unwrap_or("").trim();
+            let mut line = String::new();
+            if !file.is_empty() {
+                line.push_str(file);
+                if let Some(ln) = diag["line"].as_u64() {
+                    line.push_str(&format!(":{ln}"));
+                }
+                line.push(' ');
+            }
+            if !code.is_empty() {
+                line.push_str(&format!("[{code}] "));
+            }
+            line.push_str(msg);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                repair_body.push_str(&format!("\n- {trimmed}"));
+            }
+        }
+    }
+    if let Some(tail) = &key_tail {
+        repair_body.push_str(&format!("\n关键尾部：\n{tail}"));
+    }
+    if has_full_log && let Some(chars) = full_log_chars {
+        repair_body.push_str(&format!("\n完整日志长度：{chars} 字符"));
     }
     let repair_body = crate::prompts::truncate_head_tail_counted(
         &repair_body,
@@ -250,15 +385,26 @@ pub(super) fn dispatch_verification_repair(
         Some(field(&task, "id")?),
         None,
         &json!({
-            "kind":"verification_repair", "rev":rev, "candidate":failure["candidate"],
-            "command":failure["command"], "scope":scope,
-            "complete":failure["complete"], "full":failure["full"],"failedCases":failure["failedCases"],
-            "failedPhase":failure["failedPhase"], "failedCommand":failure["failedCommand"],
-            "diagnostics":failure["diagnostics"],
-            "error":failure["error"].as_str().map(|error| crate::prompts::truncate_verification_log(
-                error, crate::prompts::VERIFICATION_LOG_MAX_CHARS)),
-            "firstFailedCase":failure["firstFailedCase"], "lastObservedState":failure["lastObservedState"],
-            "retryCases":failure["retryCases"],
+            "kind": "verification_repair",
+            "rev": rev,
+            "candidate": failure["candidate"],
+            "sourceVerificationId": source_verification_id,
+            "command": failure["command"],
+            "failedCommand": failure["failedCommand"],
+            "exitCode": exit_code,
+            "scope": scope,
+            "complete": failure["complete"],
+            "full": failure["full"],
+            "failedCases": failure["failedCases"],
+            "failedPhase": failure["failedPhase"],
+            "firstFailedCase": failure["firstFailedCase"],
+            "lastObservedState": failure["lastObservedState"],
+            "retryCases": failure["retryCases"],
+            "diagnostics": compact_diagnostics,
+            "keyTail": key_tail,
+            "fullLogChars": full_log_chars,
+            "hasFullLog": has_full_log,
+            "errorFingerprint": failure["errorFingerprint"],
         }),
     )?;
     if let Some(previous) = failure["rev"].as_i64()
@@ -1047,7 +1193,7 @@ pub(super) fn record_conflict_resolved(
 
 #[derive(Clone, Copy)]
 pub(super) struct CandidateRun<'a> {
-    pub(super) st: &'a State,
+    pub(super) st: &'a Arc<State>,
     pub(super) root: &'a str,
     pub(super) session: &'a str,
     pub(super) token: &'a str,
@@ -1070,7 +1216,7 @@ pub(super) fn with_candidate_resolver<T>(
     let agents = st.read_snapshot(|db| crate::SessionRef::Repository(session).read_agents(db))?;
     let contracts = merge::contracts(st, session, &[], None)?;
     resolve(&merge::Resolver {
-        st,
+        st: st.as_ref(),
         worker: &agents.worker,
         contracts: &contracts,
         candidate: Some(merge::CandidateContext {

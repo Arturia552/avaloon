@@ -4221,3 +4221,232 @@ fn hot_extract_supersedes_only_seen_observation_ids_preserving_budget_skipped_lo
     })?;
     Ok(())
 }
+
+#[test]
+fn build_coordinator_context_and_project_history_project_verification_records_compatibly()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let st = State::open(tmp.path())?;
+    let (source, new_fail_id, legacy_fail_id, decision_id, pass_id) = st.write("/repo", |db| {
+        db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,candidate)
+             VALUES('s_ver_hist','/repo','验证历史结构化投影','artifact_ready',2,'main','base','cand-2')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('s_ver_hist','user','排查最近验证历史')",
+            [],
+        )?;
+        let source = db.last_insert_rowid();
+
+        let full_log = format!(
+            "HEAD\n{}\nHIDDEN_MIDDLE_STACK_3311\n{}\nTAIL_ERR: token check failed",
+            "a".repeat(25_000),
+            "b".repeat(25_000)
+        );
+        let full_chars = full_log.chars().count();
+        let new_fail_id = crate::repo::log_with_output(
+            db,
+            "s_ver_hist",
+            None,
+            Some("build:1"),
+            &json!({
+                "kind": "verification",
+                "status": "failed",
+                "passed": false,
+                "candidate": "cand-1",
+                "command": "cargo test --lib",
+                "failedCommand": "cargo test --lib auth",
+                "exitCode": 101,
+                "failedPhase": "模块检查",
+                "firstFailedCase": "auth::tests::token_check",
+                "failedCases": ["auth::tests::token_check"],
+                "lastObservedState": "idle",
+                "diagnostics": [{
+                    "severity": "error",
+                    "file": "src/auth.rs",
+                    "line": 42,
+                    "code": "E0001",
+                    "message": "token mismatch"
+                }],
+                "keyTail": "TAIL_ERR: token check failed",
+                "error": "候选验证失败：cargo test --lib auth: 退出码 101: TAIL_ERR: token check failed",
+                "fullLogChars": full_chars,
+                "fullOutputChars": full_chars,
+                "hasFullLog": true,
+                "errorFingerprint": "fp-structured-1"
+            }),
+            Some(&full_log),
+        )?;
+
+        // Legacy raw verification failure row without keyTail / exitCode / hasFullLog.
+        let legacy_raw_error = format!(
+            "候选验证失败：cargo test legacy: 退出码 2: test legacy::broken ... FAILED\n{}\nLEGACY_TAIL_900",
+            "m".repeat(5_500)
+        );
+        let legacy_fail_id = crate::repo::log_returning_id(
+            db,
+            "s_ver_hist",
+            None,
+            Some("build:0"),
+            &json!({
+                "kind": "verification",
+                "status": "failed",
+                "passed": false,
+                "candidate": "cand-0",
+                "command": "cargo test legacy",
+                "error": legacy_raw_error
+            }),
+        )?;
+
+        let decision_id = crate::repo::log_returning_id(
+            db,
+            "s_ver_hist",
+            None,
+            Some("build:2"),
+            &json!({
+                "kind": "verification_decision",
+                "candidate": "cand-2",
+                "command": "cargo test --lib",
+                "reused": false,
+                "text": "首次执行此次交付验证"
+            }),
+        )?;
+
+        let pass_id = crate::repo::log_returning_id(
+            db,
+            "s_ver_hist",
+            None,
+            Some("build:2"),
+            &json!({
+                "kind": "verification",
+                "status": "passed",
+                "passed": true,
+                "candidate": "cand-2",
+                "command": "cargo test --lib"
+            }),
+        )?;
+
+        Ok((source, new_fail_id, legacy_fail_id, decision_id, pass_id))
+    })?;
+
+    let mut ctx = st.read_snapshot(|db| {
+        let r = crate::repo::session(db, "s_ver_hist")?;
+        crate::repo::build_coordinator_context(db, "s_ver_hist", &r, source, &AnalysisKind::Normal)
+    })?;
+
+    let ver_items = ctx["verification"]
+        .as_array()
+        .context("missing verification array")?;
+    assert_eq!(ver_items.len(), 4);
+
+    // 1. New structured verification record.
+    assert_eq!(ver_items[0]["id"], new_fail_id);
+    assert_eq!(ver_items[0]["timelineId"], new_fail_id);
+    assert_eq!(ver_items[0]["exitCode"], 101);
+    assert_eq!(ver_items[0]["firstFailedCase"], "auth::tests::token_check");
+    assert_eq!(ver_items[0]["hasFullLog"], true);
+    assert_eq!(ver_items[0]["errorFingerprint"], "fp-structured-1");
+    assert!(ver_items[0].get("error").is_none());
+    let new_tail = ver_items[0]["keyTail"].as_str().context("new keyTail")?;
+    assert!(new_tail.chars().count() <= crate::prompts::COORDINATOR_VERIFICATION_ITEM_MAX_CHARS);
+    assert!(!ver_items[0].to_string().contains("HIDDEN_MIDDLE_STACK_3311"));
+
+    // 2. Legacy raw verification record is compatibly projected.
+    assert_eq!(ver_items[1]["id"], legacy_fail_id);
+    assert_eq!(ver_items[1]["timelineId"], legacy_fail_id);
+    assert_eq!(ver_items[1]["exitCode"], 2);
+    assert_eq!(ver_items[1]["firstFailedCase"], "legacy::broken");
+    assert_eq!(ver_items[1]["hasFullLog"], false);
+    assert!(ver_items[1]["fullLogChars"].as_u64().unwrap_or(0) > 5_000);
+    assert!(ver_items[1].get("error").is_none());
+    let leg_tail = ver_items[1]["keyTail"].as_str().context("legacy keyTail")?;
+    assert!(leg_tail.chars().count() <= crate::prompts::COORDINATOR_VERIFICATION_ITEM_MAX_CHARS);
+    assert!(leg_tail.contains("LEGACY_TAIL_900"));
+
+    // 3. verification_decision preserved compatibly.
+    assert_eq!(ver_items[2]["id"], decision_id);
+    assert_eq!(ver_items[2]["kind"], "verification_decision");
+    assert_eq!(ver_items[2]["reused"], false);
+    assert_eq!(ver_items[2]["reason"], "首次执行此次交付验证");
+
+    // 4. Passed verification record stays compact.
+    assert_eq!(ver_items[3]["id"], pass_id);
+    assert_eq!(ver_items[3]["timelineId"], pass_id);
+    assert_eq!(ver_items[3]["status"], "passed");
+    assert_eq!(ver_items[3]["passed"], true);
+
+    // Full + incremental coordinator_model_context projection preserves ids and elides unchanged entries.
+    fn prompt_for(context: &Value) -> crate::prompts::CoordinatorPrompt<'_> {
+        crate::prompts::CoordinatorPrompt {
+            mode: crate::prompts::CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context,
+        }
+    }
+    let full = crate::prompts::coordinator_model_context(
+        &prompt_for(&ctx),
+        None,
+        crate::prompts::context::ContextWindow {
+            size: 64_000,
+            used: 0,
+        },
+    );
+    assert_eq!(full.snapshot.max_verification_id(), pass_id);
+    let projected = full.payload["verification"]
+        .as_array()
+        .context("missing projected verification")?;
+    assert_eq!(projected.len(), 4);
+    assert_eq!(projected[0]["id"], new_fail_id);
+    assert_eq!(projected[1]["id"], legacy_fail_id);
+    assert!(projected[0].get("error").is_none());
+    assert!(projected[1].get("error").is_none());
+
+    ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": source + 1, "role": "user", "content": "继续"}));
+    let delta = crate::prompts::coordinator_model_context(
+        &prompt_for(&ctx),
+        Some(full.snapshot),
+        crate::prompts::context::ContextWindow {
+            size: 64_000,
+            used: 4_000,
+        },
+    );
+    assert!(delta.payload.get("verification").is_none());
+
+    // Capsule watermark trims pre-watermark verification records accurately by id.
+    ctx["sessionCapsule"] = json!({
+        "version": 1,
+        "source": "deterministic",
+        "watermarks": {"messageId": 0, "postId": 0, "timelineId": legacy_fail_id},
+        "goal": "验证历史结构化投影",
+        "decisions": [],
+        "constraints": [],
+        "progress": [],
+        "pitfalls": [],
+        "openItems": [],
+        "updatedAt": 100
+    });
+    let wm_full = crate::prompts::coordinator_model_context(
+        &prompt_for(&ctx),
+        None,
+        crate::prompts::context::ContextWindow {
+            size: 64_000,
+            used: 0,
+        },
+    );
+    let wm_ids: Vec<i64> = wm_full.payload["verification"]
+        .as_array()
+        .context("missing watermarked verification")?
+        .iter()
+        .filter_map(|v| v["id"].as_i64())
+        .collect();
+    assert_eq!(wm_ids, vec![decision_id, pass_id]);
+    Ok(())
+}

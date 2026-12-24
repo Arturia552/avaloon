@@ -116,6 +116,7 @@ pub(super) fn check_result(
         code,
         passed: false,
         log: String::new(),
+        full_log_chars: None,
         diagnostics: vec![],
     };
     let report = serde_json::from_slice::<Report>(&stdout)
@@ -128,9 +129,12 @@ pub(super) fn check_result(
         Ok(report) => report,
         Err(error) => {
             let text = String::from_utf8_lossy(&stdout);
+            let raw = format!("error: NSH 类型检查报告无效 ({error:#})\n{stderr}\n{text}");
+            let trimmed = raw.trim_end();
+            result.full_log_chars = Some(trimmed.chars().count());
             result.log = crate::prompts::truncate_verification_log(
-                &format!("error: NSH 类型检查报告无效 ({error:#})\n{stderr}\n{text}"),
-                40_960,
+                trimmed,
+                crate::repo::timeline::MAX_TIMELINE_OUTPUT_CHARS,
             );
             return result;
         }
@@ -164,7 +168,7 @@ pub(super) fn check_result(
     report
         .diagnostics
         .sort_by_key(|d| d.severity != Severity::Error);
-    let mut remaining = crate::prompts::VERIFICATION_LOG_MAX_CHARS;
+    let mut remaining = crate::prompts::VERIFICATION_DIAGNOSTICS_TOTAL_CHARS;
     for mut d in report.diagnostics {
         if let Some(file) = &mut d.file {
             *file = repo_file(app, file);
@@ -181,18 +185,28 @@ pub(super) fn check_result(
         result
             .log
             .push_str(&format!("{level}: {location} [{}] {}\n", d.code, d.message));
-        if remaining > 0 {
-            d.message = crate::prompts::truncate_verification_log(&d.message, 1200);
+        if remaining > 0
+            && result.diagnostics.len() < crate::prompts::VERIFICATION_DIAGNOSTICS_MAX_ITEMS
+        {
+            d.message = crate::prompts::truncate_verification_log(
+                &d.message,
+                crate::prompts::VERIFICATION_DIAGNOSTIC_MESSAGE_MAX_CHARS,
+            );
             let mut item = json!(d);
             item["app"] = json!(app);
             let size = item.to_string().chars().count();
             if size <= remaining {
                 result.diagnostics.push(item);
+                remaining = remaining.saturating_sub(size);
             }
-            remaining = remaining.saturating_sub(size);
         }
     }
-    result.log = crate::prompts::truncate_verification_log(result.log.trim_end(), 40_960);
+    let trimmed = result.log.trim_end();
+    result.full_log_chars = Some(trimmed.chars().count());
+    result.log = crate::prompts::truncate_verification_log(
+        trimmed,
+        crate::repo::timeline::MAX_TIMELINE_OUTPUT_CHARS,
+    );
     result
 }
 
