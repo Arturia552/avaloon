@@ -25,6 +25,8 @@ fn non_empty_auto_title(usage: &Value) -> Option<String> {
 #[derive(Default)]
 pub(super) struct Session {
     pub thread: Option<String>,
+    pub last_message_id: i64,
+    pub seen_capsule_version: i64,
     pub usage: Value,
     pub session_model: Option<String>,
     pub observed_session_model: Option<Option<String>>,
@@ -41,10 +43,13 @@ impl Session {
             .map(str::to_owned)
             .or_else(|| explicit_setting(saved.model.as_deref()).map(str::to_owned));
         let auto_title = non_empty_auto_title(&usage);
+        let seen_capsule_version = usage["seenCapsuleVersion"].as_i64().unwrap_or(0).max(0);
         let model_override = usage["modelOverride"] == true;
         let effort_override = usage["effortOverride"] == true;
         Ok(Self {
             thread: Some(saved.thread),
+            last_message_id: saved.last_message_id.max(0),
+            seen_capsule_version,
             usage,
             session_model,
             observed_session_model: None,
@@ -184,14 +189,18 @@ impl Session {
             "modelOverride": explicit_model.is_some(),
             "effortOverride": explicit_effort.is_some(),
         });
-        if protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION
-            && let Some(auto_title) = self
+        if protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION {
+            if let Some(auto_title) = self
                 .auto_title
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-        {
-            usage["autoTitle"] = json!(auto_title);
+            {
+                usage["autoTitle"] = json!(auto_title);
+            }
+            if self.seen_capsule_version > 0 {
+                usage["seenCapsuleVersion"] = json!(self.seen_capsule_version);
+            }
         }
         ensure!(
             storage::save_usage(db, id, token, &lead.provider, thread, &usage)?,

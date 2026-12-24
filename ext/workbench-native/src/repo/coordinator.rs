@@ -93,8 +93,8 @@ struct HotCapsulePlan {
     hot_session: Session,
     allow_llm_extract: bool,
     hot_watermarks: capsule::CapsuleWatermarks,
-    max_seen_observation_id: Option<i64>,
-    prior_message_id: i64,
+    seen_capsule_version: i64,
+    seen_observation_ids: Vec<i64>,
 }
 
 enum PrepareStep {
@@ -109,17 +109,6 @@ enum AskSession<'a> {
         hot_session: &'a Session,
         native: bool,
     },
-}
-
-fn prior_message_id(db: &Connection, s: &str, source: i64) -> Result<i64> {
-    if source <= 0 {
-        return Ok(0);
-    }
-    Ok(db.query_row(
-        "SELECT COALESCE(MAX(id), 0) FROM messages WHERE requirement = ?1 AND id < ?2",
-        params![s, source],
-        |row| row.get(0),
-    )?)
 }
 
 fn parse_extracted_capsule(raw: &str) -> Result<capsule::SessionCapsule> {
@@ -359,8 +348,8 @@ impl Analysis {
         ensure!(!self.cancel.is_cancelled(), "已停止");
         let blocking = self.clone_for_blocking();
         let hot_watermarks = plan.hot_watermarks;
-        let max_seen_obs = plan.max_seen_observation_id;
-        let prior_msg_id = plan.prior_message_id;
+        let seen_capsule_version = plan.seen_capsule_version;
+        let seen_obs_ids = plan.seen_observation_ids;
         tokio::task::spawn_blocking(move || {
             let gate = blocking.st.gate("session", &blocking.session);
             let _guard = gate.lock().expect("session lock poisoned");
@@ -384,43 +373,50 @@ impl Analysis {
                             .unwrap_or_else(|| "未命名会话".to_owned());
                     }
                     cap.watermarks = prev_wm.max_with(hot_watermarks);
+                    if let Some(latest) = prev.as_ref()
+                        && latest.version > seen_capsule_version
+                    {
+                        capsule::merge_capsule_preserving_newer(&mut cap, latest);
+                    }
                     let saved = capsule::save_capsule(
                         db,
                         &blocking.session,
                         capsule::CapsuleSource::PrefixedHandoff,
                         &cap,
                     )?;
-                    if let Some(max_obs_id) = max_seen_obs {
-                        capsule::supersede_active_observations(
+                    if !seen_obs_ids.is_empty() {
+                        capsule::supersede_observations_by_ids(
                             db,
                             &blocking.session,
-                            Some(max_obs_id),
+                            &seen_obs_ids,
                             saved.version,
                         )?;
                     }
                 } else {
-                    let max_active_obs_id =
+                    let active_obs_ids: Vec<i64> =
                         capsule::load_active_observations(db, &blocking.session)?
-                            .last()
-                            .map(|o| o.id);
+                            .into_iter()
+                            .map(|o| o.id)
+                            .collect();
                     let mut cap = capsule::synthesize_deterministic_capsule(
                         db,
                         &blocking.session,
                         capsule::CapsuleBudgetMode::Normal,
                     )?;
-                    cap.watermarks.message_id = prev_wm.message_id.max(prior_msg_id);
-                    cap.watermarks = prev_wm.max_with(cap.watermarks);
+                    // Deterministic fallback does not summarize ordinary conversation or non-signal
+                    // posts, so watermarks must stay pinned to the previously persisted boundary.
+                    cap.watermarks = prev_wm.clamped();
                     let saved = capsule::save_capsule(
                         db,
                         &blocking.session,
                         capsule::CapsuleSource::Deterministic,
                         &cap,
                     )?;
-                    if let Some(max_obs_id) = max_active_obs_id {
-                        capsule::supersede_active_observations(
+                    if !active_obs_ids.is_empty() {
+                        capsule::supersede_observations_by_ids(
                             db,
                             &blocking.session,
-                            Some(max_obs_id),
+                            &active_obs_ids,
                             saved.version,
                         )?;
                     }
@@ -447,30 +443,33 @@ impl Analysis {
             blocking.st.write_silent(|db| {
                 blocking.current(db)?;
                 ensure!(!blocking.cancel.is_cancelled(), "已停止");
-                let prior_msg_id = prior_message_id(db, &blocking.session, blocking.source)?;
-                let prev_wm = capsule::load_capsule(db, &blocking.session)?
-                    .map_or_default(|rec| rec.watermarks);
-                let max_active_obs_id = capsule::load_active_observations(db, &blocking.session)?
-                    .last()
-                    .map(|o| o.id);
+                // Preserve any persisted capsule in DB so Recovery::Compact renders it compactly
+                // in memory without downgrading PrefixedHandoff or Reflector capsules on disk.
+                if capsule::load_capsule(db, &blocking.session)?.is_some() {
+                    return Ok(());
+                }
+                let active_obs_ids: Vec<i64> =
+                    capsule::load_active_observations(db, &blocking.session)?
+                        .into_iter()
+                        .map(|o| o.id)
+                        .collect();
                 let mut cap = capsule::synthesize_deterministic_capsule(
                     db,
                     &blocking.session,
                     capsule::CapsuleBudgetMode::Compact,
                 )?;
-                cap.watermarks.message_id = prev_wm.message_id.max(prior_msg_id);
-                cap.watermarks = prev_wm.max_with(cap.watermarks);
+                cap.watermarks = capsule::CapsuleWatermarks::default();
                 let saved = capsule::save_capsule(
                     db,
                     &blocking.session,
                     capsule::CapsuleSource::Deterministic,
                     &cap,
                 )?;
-                if let Some(max_obs_id) = max_active_obs_id {
-                    capsule::supersede_active_observations(
+                if !active_obs_ids.is_empty() {
+                    capsule::supersede_observations_by_ids(
                         db,
                         &blocking.session,
-                        Some(max_obs_id),
+                        &active_obs_ids,
                         saved.version,
                     )?;
                 }
@@ -609,7 +608,7 @@ impl Analysis {
         } else {
             String::new()
         };
-        let (lead, mut session, confirmed, prev_wm, prior_msg_id) = st.read(|db| {
+        let (lead, mut session, confirmed, prev_wm) = st.read(|db| {
             let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
             if recovery.is_some() || self.kind.is_board_escalation() {
                 return Ok((
@@ -617,13 +616,11 @@ impl Analysis {
                     Session::default(),
                     None,
                     capsule::CapsuleWatermarks::default(),
-                    0,
                 ));
             }
             let (session, confirmed) = Session::load(db, s, source, &lead)?;
             let prev_wm = capsule::load_capsule(db, s)?.map_or_default(|rec| rec.watermarks);
-            let prior_msg_id = prior_message_id(db, s, source)?;
-            Ok((lead, session, confirmed, prev_wm, prior_msg_id))
+            Ok((lead, session, confirmed, prev_wm))
         })?;
         let input = CoordinatorPrompt {
             mode: self.kind.coordinator_mode(),
@@ -642,15 +639,21 @@ impl Analysis {
         } else {
             session.window()
         };
+        let confirmed_message_id = confirmed
+            .as_ref()
+            .map_or(0, ContextSnapshot::max_message_id);
         let confirmed_post_id = confirmed
             .as_ref()
             .map_or(0, ContextSnapshot::board_latest_post_id);
         let confirmed_timeline_id = confirmed
             .as_ref()
             .map_or(0, ContextSnapshot::max_verification_id);
-        let max_seen_observation_id = confirmed
+        let seen_capsule_version = confirmed
             .as_ref()
-            .and_then(ContextSnapshot::max_observation_id);
+            .map_or(0, ContextSnapshot::session_capsule_version);
+        let seen_observation_ids = confirmed
+            .as_ref()
+            .map_or_else(Vec::new, ContextSnapshot::seen_observation_ids);
         let model = coordinator_model_context(&input, confirmed, window);
         if model.rebuild
             && !capsule_rebuilt
@@ -676,12 +679,12 @@ impl Analysis {
                 hot_session: session,
                 allow_llm_extract,
                 hot_watermarks: capsule::CapsuleWatermarks {
-                    message_id: prev_wm.message_id.max(prior_msg_id),
+                    message_id: prev_wm.message_id.max(confirmed_message_id),
                     post_id: prev_wm.post_id.max(confirmed_post_id),
                     timeline_id: prev_wm.timeline_id.max(confirmed_timeline_id),
                 },
-                max_seen_observation_id,
-                prior_message_id: prior_msg_id,
+                seen_capsule_version,
+                seen_observation_ids,
             })));
         }
         if model.rebuild {

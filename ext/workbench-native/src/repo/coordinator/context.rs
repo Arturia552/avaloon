@@ -66,12 +66,19 @@ pub(crate) struct ContextSnapshot {
     #[serde(default)]
     session_capsule: String,
     #[serde(default)]
+    session_capsule_version: i64,
+    #[serde(default)]
     observations: BTreeMap<i64, String>,
     discussion: String,
     handoff: String,
 }
 
 impl ContextSnapshot {
+    #[must_use]
+    pub(crate) fn max_message_id(&self) -> i64 {
+        self.messages.keys().next_back().copied().unwrap_or(0).max(0)
+    }
+
     #[must_use]
     pub(crate) fn board_latest_post_id(&self) -> i64 {
         self.board.latest_post_id
@@ -83,8 +90,13 @@ impl ContextSnapshot {
     }
 
     #[must_use]
-    pub(crate) fn max_observation_id(&self) -> Option<i64> {
-        self.observations.keys().next_back().copied()
+    pub(crate) fn session_capsule_version(&self) -> i64 {
+        self.session_capsule_version
+    }
+
+    #[must_use]
+    pub(crate) fn seen_observation_ids(&self) -> Vec<i64> {
+        self.observations.keys().copied().collect()
     }
 }
 
@@ -430,12 +442,14 @@ fn project_session_capsule(
         } else if incremental && let Some(fields) = model.as_object_mut() {
             fields.remove("sessionCapsule");
         }
+        next.session_capsule_version = 0;
         return;
     }
     let capsule = model
         .get_mut("sessionCapsule")
         .expect("sessionCapsule object checked");
     budget_session_capsule(capsule, budget.capsule);
+    let version = capsule["version"].as_i64().unwrap_or(0).max(0);
     let current_digest = digest(capsule);
     if incremental && next.session_capsule == current_digest {
         if let Some(fields) = model.as_object_mut() {
@@ -443,6 +457,7 @@ fn project_session_capsule(
         }
     }
     next.session_capsule = current_digest;
+    next.session_capsule_version = version;
 }
 
 fn observation_priority_rank(item: &Value) -> u8 {
@@ -1726,9 +1741,11 @@ mod tests {
         // Cross-PC handoff prefix avoids duplicating capsule body already carried in payload.sessionCapsule.
         assert!(full.handoff.contains("候选改动统计"));
         assert!(!full.handoff.contains("重复胶囊正文"));
+        assert_eq!(full.snapshot.max_message_id(), 4);
         assert_eq!(full.snapshot.board_latest_post_id(), 11);
         assert_eq!(full.snapshot.max_verification_id(), 21);
-        assert_eq!(full.snapshot.max_observation_id(), Some(2));
+        assert_eq!(full.snapshot.session_capsule_version(), 1);
+        assert_eq!(full.snapshot.seen_observation_ids(), vec![1, 2]);
 
         // Incremental turn elides unchanged capsule/observations and does not resend pre-watermark items.
         context["messages"]
@@ -1754,6 +1771,8 @@ mod tests {
         );
         assert!(unchanged.payload.get("verification").is_none());
         assert!(unchanged.payload.get("board").is_none());
+        assert_eq!(unchanged.snapshot.session_capsule_version(), 1);
+        assert_eq!(unchanged.snapshot.max_message_id(), 5);
 
         // Updating observations (remove #1, update #2, add #3) and advancing capsule emits exact deltas.
         context["sessionCapsule"]["version"] = json!(2);
@@ -1774,6 +1793,8 @@ mod tests {
             },
         );
         assert_eq!(obs_delta.payload["sessionCapsule"]["version"], 2);
+        assert_eq!(obs_delta.snapshot.session_capsule_version(), 2);
+        assert_eq!(obs_delta.snapshot.seen_observation_ids(), vec![2, 3]);
         assert_eq!(obs_delta.payload["removedObservationIds"], json!([1]));
         let delta_obs_ids: Vec<i64> = obs_delta.payload["observations"]
             .as_array()
@@ -1799,6 +1820,8 @@ mod tests {
             },
         );
         assert_eq!(cleared.payload["sessionCapsule"], Value::Null);
+        assert_eq!(cleared.snapshot.session_capsule_version(), 0);
+        assert!(cleared.snapshot.seen_observation_ids().is_empty());
         assert!(cleared.payload.get("observations").is_none());
         assert_eq!(cleared.payload["removedObservationIds"], json!([2, 3]));
 
@@ -1853,7 +1876,7 @@ mod tests {
                 .is_some_and(|items| !items.is_empty())
         );
 
-        // Legacy ContextSnapshot JSON without sessionCapsule / observations deserializes cleanly.
+        // Legacy ContextSnapshot JSON without sessionCapsule / sessionCapsuleVersion / observations deserializes cleanly.
         let legacy_v6_with_mem: ContextSnapshot = serde_json::from_value(json!({
             "session": {},
             "tasks": {},
@@ -1867,7 +1890,9 @@ mod tests {
         }))
         .unwrap();
         assert!(legacy_v6_with_mem.session_capsule.is_empty());
+        assert_eq!(legacy_v6_with_mem.session_capsule_version(), 0);
         assert!(legacy_v6_with_mem.observations.is_empty());
+        assert_eq!(legacy_v6_with_mem.max_message_id(), 1);
         let migrated = coordinator_model_context(
             &input(&huge_ctx),
             Some(legacy_v6_with_mem),
@@ -1877,5 +1902,66 @@ mod tests {
             },
         );
         assert_eq!(migrated.payload["sessionCapsule"]["version"], 3);
+        assert_eq!(migrated.snapshot.session_capsule_version(), 3);
+
+        // Pre-fix v6 snapshot that already persisted sessionCapsule/observations without sessionCapsuleVersion.
+        let legacy_v6_no_version: ContextSnapshot = serde_json::from_value(json!({
+            "session": {},
+            "tasks": {},
+            "target": null,
+            "messages": {"1": 3, "4": 6},
+            "verification": {},
+            "board": {"latestPostId": 0, "contracts": {}, "blockers": {}, "posts": {}, "sleeping": {}},
+            "repoMemory": {"items": {}, "totalMatching": 0, "omittedCount": 0},
+            "sessionCapsule": "old-digest",
+            "observations": {"2": "obs-digest"},
+            "discussion": "",
+            "handoff": ""
+        }))
+        .unwrap();
+        assert_eq!(legacy_v6_no_version.session_capsule_version(), 0);
+        assert_eq!(legacy_v6_no_version.max_message_id(), 4);
+        assert_eq!(legacy_v6_no_version.seen_observation_ids(), vec![2]);
+    }
+
+    #[test]
+    fn observations_budget_skip_tracks_exact_seen_ids_without_marking_lower_skipped_ids() {
+        let context = json!({
+            "session": {"id": "s_obs", "rev": 1},
+            "previousDiscussion": null,
+            "messages": [
+                {"id": 10, "role": "user", "content": "初始消息"},
+                {"id": 12, "role": "user", "content": "当前消息"}
+            ],
+            "observations": [
+                {"id": 5, "kind": "progress", "priority": "low", "sourceType": "task", "content": "低优旧观察5：".to_owned() + &"旧".repeat(220)},
+                {"id": 6, "kind": "fact", "sourceType": "manual", "content": "普通旧观察6：".to_owned() + &"中".repeat(220)},
+                {"id": 19, "kind": "constraint", "priority": "high", "sourceType": "board_post", "content": "高优约束19：".to_owned() + &"约".repeat(220)},
+                {"id": 20, "kind": "constraint", "priority": "high", "sourceType": "board_post", "content": "高优约束20：".to_owned() + &"束".repeat(220)}
+            ],
+            "verification": [],
+            "tasks": [],
+            "targetTask": null
+        });
+        // Tight window keeps budget.observations at the 600-char floor (per-item cap = 200 chars,
+        // ~287 chars per high-priority JSON item), so id=19 and id=20 consume ~574 chars and
+        // leave only ~26 chars, forcing lower-ID id=5 and id=6 to be skipped by budget.
+        let full = coordinator_model_context(
+            &input(&context),
+            None,
+            ContextWindow {
+                size: 8_000,
+                used: 0,
+            },
+        );
+        let sent_ids: Vec<i64> = full.payload["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["id"].as_i64())
+            .collect();
+        assert_eq!(sent_ids, vec![19, 20]);
+        assert_eq!(full.snapshot.seen_observation_ids(), vec![19, 20]);
+        assert_eq!(full.snapshot.max_message_id(), 12);
     }
 }

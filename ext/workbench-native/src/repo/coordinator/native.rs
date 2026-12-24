@@ -2,7 +2,7 @@
 
 use super::{
     Analysis, HotCapsulePlan, PrepareStep, Prepared, PreparedMode, capsule, cleanup,
-    insert_analysis_reply, memory, prepare_attachments, prior_message_id, provider, reply_excerpt,
+    insert_analysis_reply, memory, prepare_attachments, provider, reply_excerpt,
     session::Session, storage,
 };
 use crate::{
@@ -390,10 +390,9 @@ impl Analysis {
         let inherited_auto_title = self.provider_session.auto_title.take();
         let (
             lead,
-            session,
+            mut session,
             mut current_message,
             session_capsule,
-            prior_msg_id,
             history,
             completed_tasks,
             repo_memory,
@@ -423,7 +422,6 @@ impl Analysis {
                 params![s, source],
             )?;
             let session_capsule = capsule::load_capsule(db, s)?;
-            let prior_msg_id = prior_message_id(db, s, source)?;
             let wm_msg_id = session_capsule
                 .as_ref()
                 .map_or(0, |rec| rec.watermarks.message_id);
@@ -510,7 +508,6 @@ impl Analysis {
                 session,
                 current_message,
                 session_capsule,
-                prior_msg_id,
                 history,
                 completed_tasks,
                 repo_memory,
@@ -547,6 +544,8 @@ impl Analysis {
                 let prev_wm = session_capsule
                     .as_ref()
                     .map_or_default(|rec| rec.watermarks);
+                let hot_message_id = prev_wm.message_id.max(session.last_message_id);
+                let seen_capsule_version = session.seen_capsule_version;
                 return Ok(PrepareStep::RebuildCapsule(Box::new(HotCapsulePlan {
                     lead,
                     policy: CodexPolicy::NativeDirect,
@@ -554,18 +553,21 @@ impl Analysis {
                     hot_session: session,
                     allow_llm_extract,
                     hot_watermarks: capsule::CapsuleWatermarks {
-                        message_id: prev_wm.message_id.max(prior_msg_id),
+                        message_id: hot_message_id,
                         post_id: prev_wm.post_id,
                         timeline_id: prev_wm.timeline_id,
                     },
-                    max_seen_observation_id: None,
-                    prior_message_id: prior_msg_id,
+                    seen_capsule_version,
+                    seen_observation_ids: Vec::new(),
                 })));
             }
         }
         let (prompt, sync_mode) = if session.thread.is_some() {
             (current_prompt, "resume")
         } else {
+            session.seen_capsule_version = session_capsule
+                .as_ref()
+                .map_or(0, |rec| rec.version.max(0));
             let (prompt, has_history) = build_native_fallback_prompt(
                 &repo_memory,
                 session_capsule.as_ref(),
