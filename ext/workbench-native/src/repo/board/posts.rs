@@ -356,6 +356,35 @@ fn record_board_post_observation(db: &Connection, post: &BoardPost) {
         return;
     }
 
+    if post.kind == BoardPostKind::Handoff
+        && let (Some(task_id), Some(attempt)) = (
+            post.author_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            post.author_attempt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+        && let Err(err) = db.execute(
+            "DELETE FROM session_observations
+             WHERE requirement = ?1
+               AND source_type = 'task'
+               AND source_ref = ?2
+               AND superseded_by_capsule_version IS NULL",
+            params![&post.requirement, format!("task:{task_id}:{attempt}:summary")],
+        )
+    {
+        log::warn!(
+            "清理同任务摘要观察条目失败 (session={}, post={}, task={}, attempt={}): {err:#}",
+            post.requirement,
+            post.id,
+            task_id,
+            attempt
+        );
+    }
+
     let input = RecordObservationInput {
         kind,
         priority,
@@ -1012,6 +1041,152 @@ mod observation_tests {
         assert_eq!(post.body, "即使观察失败仍须成功发帖");
         assert!(load_active_observations(&db, "s1")?.is_empty());
         assert_eq!(list_all_posts(&db, "s1")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_post_clears_matching_active_task_summary_observation_only() -> Result<()> {
+        use crate::repo::capsule::load_all_observations;
+
+        let db = setup_db()?;
+        let limits = BoardCircuitLimits::default();
+        db.execute(
+            "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, current_attempt)
+             VALUES('t-api', 's1', 'api', '{\"title\":\"后端接口\"}', 0, 'running', 'att-1'),
+                   ('t-ui', 's1', 'ui', '{\"title\":\"前端界面\"}', 1, 'running', 'att-1')",
+            [],
+        )?;
+
+        // Seed active task summary/error observations plus a superseded historical summary row.
+        record_observation(
+            &db,
+            "s1",
+            &RecordObservationInput {
+                kind: ObservationKind::Progress,
+                priority: ObservationPriority::Normal,
+                source_type: ObservationSourceType::Task,
+                source_ref: Some("task:t-api:att-1:summary".into()),
+                content: "任务 api 完成摘要：初版摘要".into(),
+            },
+        )?;
+        record_observation(
+            &db,
+            "s1",
+            &RecordObservationInput {
+                kind: ObservationKind::Pitfall,
+                priority: ObservationPriority::High,
+                source_type: ObservationSourceType::Task,
+                source_ref: Some("task:t-api:att-1:error".into()),
+                content: "任务 api 曾遇阻塞".into(),
+            },
+        )?;
+        record_observation(
+            &db,
+            "s1",
+            &RecordObservationInput {
+                kind: ObservationKind::Progress,
+                priority: ObservationPriority::Normal,
+                source_type: ObservationSourceType::Task,
+                source_ref: Some("task:t-api:att-0:summary".into()),
+                content: "上一轮 attempt 摘要".into(),
+            },
+        )?;
+        record_observation(
+            &db,
+            "s1",
+            &RecordObservationInput {
+                kind: ObservationKind::Progress,
+                priority: ObservationPriority::Normal,
+                source_type: ObservationSourceType::Task,
+                source_ref: Some("task:t-ui:att-1:summary".into()),
+                content: "其他任务摘要".into(),
+            },
+        )?;
+        db.execute(
+            "INSERT INTO session_observations(
+                requirement, kind, priority, source_type, source_ref, content,
+                superseded_by_capsule_version, created_at
+             ) VALUES('s1', 'progress', 'normal', 'task', 'task:t-api:att-1:summary', '已归档历史摘要', 1, 10)",
+            [],
+        )?;
+
+        // Non-handoff post from the same task/attempt must NOT delete task:t-api:att-1:summary.
+        create_post(
+            &db,
+            &BoardPostInput {
+                requirement: "s1".into(),
+                rev: Some(1),
+                author_kind: BoardAuthorKind::Worker,
+                author_task_id: Some("t-api".into()),
+                author_key: "api".into(),
+                author_attempt: Some("att-1".into()),
+                kind: BoardPostKind::Blocker,
+                body: "遇到临时阻塞".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        assert!(
+            load_active_observations(&db, "s1")?
+                .iter()
+                .any(|o| o.source_ref.as_deref() == Some("task:t-api:att-1:summary"))
+        );
+
+        // Handoff post from (t-api, att-1) clears only active task:t-api:att-1:summary and records post:{id}.
+        let handoff = create_post(
+            &db,
+            &BoardPostInput {
+                requirement: "s1".into(),
+                rev: Some(1),
+                author_kind: BoardAuthorKind::Worker,
+                author_task_id: Some("t-api".into()),
+                author_key: "api".into(),
+                author_attempt: Some("att-1".into()),
+                kind: BoardPostKind::Handoff,
+                body: "接口已交付".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+
+        let active = load_active_observations(&db, "s1")?;
+        assert!(
+            active
+                .iter()
+                .all(|o| o.source_ref.as_deref() != Some("task:t-api:att-1:summary")),
+            "matching active task summary observation must be cleared on handoff"
+        );
+        assert!(
+            active
+                .iter()
+                .any(|o| o.source_type == ObservationSourceType::BoardPost
+                    && o.source_ref.as_deref() == Some(format!("post:{}", handoff.id).as_str())
+                    && o.kind == ObservationKind::Progress)
+        );
+        // Unrelated active observations stay untouched.
+        for kept_ref in [
+            "task:t-api:att-1:error",
+            "task:t-api:att-0:summary",
+            "task:t-ui:att-1:summary",
+        ] {
+            assert!(
+                active.iter().any(|o| o.source_ref.as_deref() == Some(kept_ref)),
+                "unrelated observation {kept_ref} must remain active"
+            );
+        }
+        // Historical superseded observation row is never deleted.
+        assert!(
+            load_all_observations(&db, "s1")?.iter().any(|o| {
+                o.source_ref.as_deref() == Some("task:t-api:att-1:summary")
+                    && o.superseded_by_capsule_version == Some(1)
+            })
+        );
         Ok(())
     }
 }

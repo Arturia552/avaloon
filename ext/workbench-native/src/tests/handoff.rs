@@ -883,16 +883,228 @@ async fn handoff_transfers_capsule_and_observations_remaps_watermarks_and_priori
     assert!(!coord_hydration.contains("旧任务原始长摘要，已收入胶囊"));
     assert!(!coord_hydration.contains("活跃公告板契约："));
 
-    // Worker hydration also renders structured capsule and includes only post-watermark messages.
+    // Worker hydration renders compact structured capsule, post-capsule active observations,
+    // and only post-watermark messages within HANDOFF_MAX_CHARS (4000).
     let worker_hydration = crate::handoff::hydration_prompt_section(&st_b, rid, &root_b)?;
+    assert!(
+        worker_hydration.chars().count() <= 4_000,
+        "worker hydration must stay within HANDOFF_MAX_CHARS (4000), got {}",
+        worker_hydration.chars().count()
+    );
     assert!(worker_hydration.contains(&format!(
         "会话交接胶囊（水印: msg#{new_m1} / post#{new_p1} / tl#{new_tl}）："
     )));
+    assert!(worker_hydration.contains("胶囊后活跃观察："));
+    assert!(worker_hydration.contains(&format!(
+        "[board#{new_p2} coordinator] 胶囊后新裁决：保留 context_search 回查"
+    )));
+    assert!(worker_hydration.contains("tests::edge_case"));
     assert!(worker_hydration.contains("胶囊后新增对话："));
     assert!(worker_hydration.contains("胶囊后的增量用户指令"));
+    assert!(worker_hydration.contains("context_search / context_read"));
     assert!(!worker_hydration.contains("胶囊前历史消息，不应在 worker 胶囊水合中重复"));
     assert!(!worker_hydration.contains("旧契约冗长正文"));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_cross_pc_capsule_hydration_fits_worker_prompt_without_mid_truncation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let root_a = init_git_repo(&repo_a, "git diff --quiet HEAD")?;
+    let base = git(Path::new(&root_a), &["rev-parse", "HEAD"])?;
+    for idx in 0..20 {
+        fs::write(
+            Path::new(&root_a).join(format!("handoff_module_file_{idx:02}.rs")),
+            format!("pub const N_{idx}: usize = {idx};\n"),
+        )?;
+    }
+    git(Path::new(&root_a), &["add", "."])?;
+    git(Path::new(&root_a), &["commit", "-m", "large candidate"])?;
+    let cand = git(Path::new(&root_a), &["rev-parse", "HEAD"])?;
+
+    fs::create_dir_all(&repo_b)?;
+    git(&repo_b, &["init", "-b", "main"])?;
+    git(&repo_b, &["config", "core.autocrlf", "false"])?;
+    let root_b = git(&repo_b, &["rev-parse", "--show-toplevel"])?;
+
+    let st_a = State::open(&tmp.path().join("state-a"))?;
+    let st_b = State::open(&tmp.path().join("state-b"))?;
+    let (pc_b_id, _, _) = st_b.ensure_local_identity()?;
+    st_a.set_peer_transport(Arc::new(InProcessHandoffTransport {
+        target: st_b.clone(),
+    }));
+
+    st_b.write(&root_b, |db| {
+        db.execute("INSERT INTO projects(root) VALUES(?)", [&root_b])?;
+        db.execute("INSERT INTO listed_projects(root) VALUES(?)", [&root_b])?;
+        Ok(())
+    })?;
+
+    let rid = "sess-worker-prompt-budget";
+    let limits = repo::board::BoardCircuitLimits::default();
+    st_a.write(&root_a, |db| {
+        db.execute("INSERT INTO projects(root) VALUES(?)", [&root_a])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,candidate)
+             VALUES(?1,?2,'跨机 Worker 提示词 4000 字预算校验','running',2,'main',?3,?4)",
+            rusqlite::params![rid, &root_a, &base, &cand],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES(?1,'user','胶囊前旧对话')",
+            [rid],
+        )?;
+        let m1 = db.last_insert_rowid();
+        let capsule = repo::capsule::SessionCapsule {
+            goal: "跨机 Worker 提示词 4000 字预算校验".into(),
+            decisions: (0..10)
+                .map(|i| format!("决策 #{i}：{}", "架构说明".repeat(30)))
+                .collect(),
+            constraints: std::iter::once("INVARIANT_CONSTRAINT_INTACT".to_owned())
+                .chain((1..10).map(|i| format!("约束 #{i}：{}", "接口契约".repeat(30))))
+                .collect(),
+            progress: (0..10)
+                .map(|i| format!("进展 #{i}：{}", "模块实现".repeat(30)))
+                .collect(),
+            pitfalls: std::iter::once("INVARIANT_PITFALL_INTACT".to_owned())
+                .chain((1..8).map(|i| format!("踩坑 #{i}：{}", "问题记录".repeat(30))))
+                .collect(),
+            open_items: std::iter::once("INVARIANT_OPEN_ITEM_INTACT".to_owned())
+                .chain((1..8).map(|i| format!("待办 #{i}：{}", "后续工作".repeat(30))))
+                .collect(),
+            watermarks: repo::capsule::CapsuleWatermarks {
+                message_id: m1,
+                post_id: 0,
+                timeline_id: 0,
+            },
+        };
+        repo::capsule::save_capsule(
+            db,
+            rid,
+            repo::capsule::CapsuleSource::PrefixedHandoff,
+            &capsule,
+        )?;
+        let old_post = repo::board::create_post(
+            db,
+            &repo::board::BoardPostInput {
+                requirement: rid.into(),
+                rev: Some(2),
+                author_kind: repo::board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: repo::board::BoardPostKind::Contract,
+                body: "STALE_POST_SHOULD_DISAPPEAR".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        repo::board::create_post(
+            db,
+            &repo::board::BoardPostInput {
+                requirement: rid.into(),
+                rev: Some(2),
+                author_kind: repo::board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: repo::board::BoardPostKind::Contract,
+                body: "FRESH_POST_OBSERVATION_KEPT".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: Some(old_post.id),
+                pinned: true,
+            },
+            &limits,
+        )?;
+        repo::capsule::record_observation(
+            db,
+            rid,
+            &repo::capsule::RecordObservationInput {
+                kind: repo::capsule::ObservationKind::Pitfall,
+                priority: repo::capsule::ObservationPriority::High,
+                source_type: repo::capsule::ObservationSourceType::Verification,
+                source_ref: Some("verify:full:rev2:failed:11223344".into()),
+                content: "INCREMENTAL_VERIFY_FAILURE_KEPT".into(),
+            },
+        )?;
+        repo::capsule::record_observation(
+            db,
+            rid,
+            &repo::capsule::RecordObservationInput {
+                kind: repo::capsule::ObservationKind::Progress,
+                priority: repo::capsule::ObservationPriority::Normal,
+                source_type: repo::capsule::ObservationSourceType::Task,
+                source_ref: Some("task:t-peer:att-1:summary".into()),
+                content: "INCREMENTAL_PEER_PROGRESS_KEPT".into(),
+            },
+        )?;
+        for i in 0..3 {
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?1,'user',?2)",
+                rusqlite::params![rid, format!("较早增量消息 #{i}：{}", "补充细节".repeat(80))],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES(?1,'user','FINAL_CRITICAL_TAIL_USER_MSG')",
+            [rid],
+        )?;
+        Ok(())
+    })?;
+
+    let receipt = crate::handoff::transfer_session_async(
+        &st_a,
+        &json!({
+            "root": root_a,
+            "requirement": rid,
+            "targetPcId": pc_b_id,
+            "targetRoot": root_b,
+        }),
+    )
+    .await?;
+    assert_eq!(receipt["ok"], json!(true));
+
+    let worker_hydration = crate::handoff::hydration_prompt_section(&st_b, rid, &root_b)?;
+    assert!(
+        worker_hydration.chars().count() <= 4_000,
+        "worker hydration must fit HANDOFF_MAX_CHARS (4000), got {}",
+        worker_hydration.chars().count()
+    );
+
+    let source_msg = json!({"id": 99, "content": "继续实现剩余子任务", "attachments": []});
+    let (_, prompt) = crate::prompts::worker_invocation_prompt(
+        "codex",
+        &crate::prompts::WorkerPrompt {
+            mode: crate::prompts::WorkerSessionMode::Fresh,
+            workspace: repo::TaskWorkspace::Worktree,
+            nsh_restrictions: false,
+            skills: &[],
+            handoff_section: &worker_hydration,
+            pinned_memories: None,
+            board_context: None,
+            source_message: &source_msg,
+            task_spec_json: "{\"key\":\"worker-1\"}",
+        },
+    );
+    assert!(
+        !prompt.contains("...[已截断]..."),
+        "worker_sections must not head-tail truncate the capsule handoff section"
+    );
+    assert!(prompt.contains("INVARIANT_CONSTRAINT_INTACT"));
+    assert!(prompt.contains("INVARIANT_PITFALL_INTACT"));
+    assert!(prompt.contains("INVARIANT_OPEN_ITEM_INTACT"));
+    assert!(prompt.contains("胶囊后活跃观察："));
+    assert!(prompt.contains("INCREMENTAL_VERIFY_FAILURE_KEPT"));
+    assert!(prompt.contains("INCREMENTAL_PEER_PROGRESS_KEPT"));
+    assert!(prompt.contains("FRESH_POST_OBSERVATION_KEPT"));
+    assert!(!prompt.contains("STALE_POST_SHOULD_DISAPPEAR"));
+    assert!(prompt.contains("FINAL_CRITICAL_TAIL_USER_MSG"));
+    assert!(prompt.contains("context_search / context_read"));
     Ok(())
 }
 

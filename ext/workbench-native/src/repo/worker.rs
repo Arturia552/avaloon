@@ -393,14 +393,13 @@ fn format_sleep_stage(reason: Option<&str>) -> String {
     format!("休眠中：{short}")
 }
 
-fn auto_handoff_body(
+fn latest_attempt_summary(
     db: &Connection,
     s: &str,
     task: &str,
     attempt: &str,
-    sha: Option<&str>,
-) -> Result<String> {
-    let summary: Option<String> = db
+) -> Result<Option<String>> {
+    Ok(db
         .query_row(
             "SELECT json_extract(event, '$.text') FROM timeline
              WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
@@ -410,7 +409,31 @@ fn auto_handoff_body(
             |r| r.get(0),
         )
         .optional()?
-        .flatten();
+        .flatten())
+}
+
+fn record_attempt_summary_observation_if_no_handoff(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+) -> Result<()> {
+    if !board::has_attempt_handoff_post(db, s, task, attempt)?
+        && let Some(summary) = latest_attempt_summary(db, s, task, attempt)?
+    {
+        record_worker_summary_observation(db, s, task, attempt, &summary);
+    }
+    Ok(())
+}
+
+fn auto_handoff_body(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    sha: Option<&str>,
+) -> Result<String> {
+    let summary = latest_attempt_summary(db, s, task, attempt)?;
     if let Some(text) = summary.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         return Ok(
             crate::prompts::truncate_head_tail_counted(text, board::MAX_POST_BODY_CHARS)
@@ -797,8 +820,10 @@ fn finish_task_attempt_detailed(
         Ok(AttemptEnd::Completed(sha)) => {
             if board::pending_important(db, s, task)? {
                 board::clear_sleep_state(db, s, task)?;
+                record_attempt_summary_observation_if_no_handoff(db, s, task, attempt)?;
                 ("waiting", "等待公告板新帖续跑".to_owned(), sha, None)
             } else if has_pending_messages()? {
+                record_attempt_summary_observation_if_no_handoff(db, s, task, attempt)?;
                 ("waiting", "等待依赖".to_owned(), sha, None)
             } else {
                 board::clear_sleep_state(db, s, task)?;
@@ -819,7 +844,9 @@ fn finish_task_attempt_detailed(
                 Some(attempt),
                 &json!({"kind":"summary","text":pause.summary}),
             )?;
-            record_worker_summary_observation(db, s, task, attempt, &pause.summary);
+            if !board::has_attempt_handoff_post(db, s, task, attempt)? {
+                record_worker_summary_observation(db, s, task, attempt, &pause.summary);
+            }
             (
                 "resume_failed",
                 "提交文本待修正".to_owned(),
@@ -3034,9 +3061,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                         Some(&attempt),
                                         &json!({"kind": "summary", "text": summary}),
                                     )?;
-                                    record_worker_summary_observation(
-                                        db, &s, &tid, &attempt, &summary,
-                                    );
                                     Ok(())
                                 })
                             })
@@ -3117,9 +3141,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                         Some(&attempt),
                                         &json!({"kind": "summary", "text": summary}),
                                     )?;
-                                    record_worker_summary_observation(
-                                        db, &s, &tid, &attempt, &summary,
-                                    );
                                     Ok(())
                                 })
                             })
@@ -3260,9 +3281,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                         Some(&attempt),
                                         &json!({"kind":"summary","text":summary}),
                                     )?;
-                                    record_worker_summary_observation(
-                                        db, &s, &tid, &attempt, &summary,
-                                    );
                                     Ok(())
                                 })
                             })
@@ -3625,5 +3643,354 @@ mod observation_tests {
         assert_eq!(state, "failed");
         assert_eq!(err.as_deref(), Some("网络超时"));
         Ok(())
+    }
+
+    #[test]
+    fn auto_and_manual_handoff_completions_each_record_single_progress_observation() -> Result<()> {
+        let db = setup_db()?;
+
+        // 1. Auto-handoff completion: even if a summary timeline event (or stale summary obs) exists,
+        // finishing into artifact_ready leaves exactly 1 active Progress observation (the board_post handoff).
+        log(
+            &db,
+            "s1",
+            Some("t-api"),
+            Some("att-1"),
+            &json!({"kind": "summary", "text": "自动交接摘要：已完成 API 实现"}),
+        )?;
+        record_worker_summary_observation(&db, "s1", "t-api", "att-1", "待去重的旧摘要观察");
+        let auto_outcome = finish_task_attempt_detailed(
+            &db,
+            "s1",
+            "t-api",
+            "att-1",
+            false,
+            Ok(AttemptEnd::Completed(Some("abc12345".into()))),
+        )?;
+        let auto_post = auto_outcome
+            .auto_handoff
+            .context("expected auto handoff post")?;
+        let active = capsule::load_active_observations(&db, "s1")?;
+        let progress_obs: Vec<_> = active
+            .iter()
+            .filter(|o| o.kind == capsule::ObservationKind::Progress)
+            .collect();
+        assert_eq!(progress_obs.len(), 1);
+        assert_eq!(progress_obs[0].source_type, capsule::ObservationSourceType::BoardPost);
+        assert_eq!(
+            progress_obs[0].source_ref.as_deref(),
+            Some(format!("post:{}", auto_post.id).as_str())
+        );
+        assert!(progress_obs[0].content.contains("自动交接摘要：已完成 API 实现"));
+        assert!(
+            active
+                .iter()
+                .all(|o| o.source_ref.as_deref() != Some("task:t-api:att-1:summary"))
+        );
+
+        // 2. Manual handoff completion: worker posts handoff manually, then finishes into artifact_ready.
+        // Only the manual board_post handoff Progress observation exists (no task summary duplicate).
+        db.execute(
+            "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, current_attempt)
+             VALUES('t-ui', 's1', 'ui', '{\"title\":\"前端组件\"}', 1, 'running', 'att-ui-1')",
+            [],
+        )?;
+        let manual_post = board::create_post(
+            &db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: Some(1),
+                author_kind: board::BoardAuthorKind::Worker,
+                author_task_id: Some("t-ui".into()),
+                author_key: "ui".into(),
+                author_attempt: Some("att-ui-1".into()),
+                kind: board::BoardPostKind::Handoff,
+                body: "手动交接：前端组件联调完成".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &board::BoardCircuitLimits::default(),
+        )?;
+        log(
+            &db,
+            "s1",
+            Some("t-ui"),
+            Some("att-ui-1"),
+            &json!({"kind": "summary", "text": "前端执行摘要"}),
+        )?;
+        let manual_outcome = finish_task_attempt_detailed(
+            &db,
+            "s1",
+            "t-ui",
+            "att-ui-1",
+            false,
+            Ok(AttemptEnd::Completed(Some("def67890".into()))),
+        )?;
+        assert!(manual_outcome.auto_handoff.is_none());
+
+        let active = capsule::load_active_observations(&db, "s1")?;
+        let ui_progress: Vec<_> = active
+            .iter()
+            .filter(|o| {
+                o.kind == capsule::ObservationKind::Progress
+                    && (o.source_ref.as_deref() == Some(format!("post:{}", manual_post.id).as_str())
+                        || o.source_ref.as_deref() == Some("task:t-ui:att-ui-1:summary"))
+            })
+            .collect();
+        assert_eq!(ui_progress.len(), 1);
+        assert_eq!(ui_progress[0].source_type, capsule::ObservationSourceType::BoardPost);
+        assert_eq!(
+            ui_progress[0].source_ref.as_deref(),
+            Some(format!("post:{}", manual_post.id).as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pause_and_intermediate_waiting_without_handoff_preserve_task_summary_observation()
+    -> Result<()> {
+        let db = setup_db()?;
+
+        // 1. commit::Pause without a handoff post preserves task summary Progress + Pitfall error observations.
+        let pause_err: anyhow::Error = commit::Pause {
+            summary: "已完成核心代码修改但提交说明格式待补齐".into(),
+            reason: "缺少提交分隔符".into(),
+        }
+        .into();
+        let outcome = finish_task_attempt_detailed(&db, "s1", "t-api", "att-1", false, Err(pause_err))?;
+        assert!(outcome.auto_handoff.is_none());
+        let active = capsule::load_active_observations(&db, "s1")?;
+        assert!(active.iter().any(|o| {
+            o.kind == capsule::ObservationKind::Progress
+                && o.source_type == capsule::ObservationSourceType::Task
+                && o.source_ref.as_deref() == Some("task:t-api:att-1:summary")
+                && o.content.contains("已完成核心代码修改但提交说明格式待补齐")
+        }));
+        assert!(active.iter().any(|o| {
+            o.kind == capsule::ObservationKind::Pitfall
+                && o.source_ref.as_deref() == Some("task:t-api:att-1:error")
+        }));
+
+        // 2. Intermediate Completed -> waiting (queued task message, no handoff post) preserves task summary observation.
+        db.execute(
+            "UPDATE tasks SET state='running', current_attempt='att-2', error=NULL WHERE id='t-api'",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement, role, content, target_task_id, delivery_status)
+             VALUES('s1', 'user', '补充检查边界条件', 't-api', 'queuedForNextRun')",
+            [],
+        )?;
+        log(
+            &db,
+            "s1",
+            Some("t-api"),
+            Some("att-2"),
+            &json!({"kind": "summary", "text": "初版实现完成，等待补充要求"}),
+        )?;
+        let waiting_outcome = finish_task_attempt_detailed(
+            &db,
+            "s1",
+            "t-api",
+            "att-2",
+            false,
+            Ok(AttemptEnd::Completed(Some("sha-wait".into()))),
+        )?;
+        assert!(waiting_outcome.auto_handoff.is_none());
+        let state: String =
+            db.query_row("SELECT state FROM tasks WHERE id='t-api'", [], |r| r.get(0))?;
+        assert_eq!(state, "waiting");
+        assert!(
+            capsule::load_active_observations(&db, "s1")?.iter().any(|o| {
+                o.kind == capsule::ObservationKind::Progress
+                    && o.source_type == capsule::ObservationSourceType::Task
+                    && o.source_ref.as_deref() == Some("task:t-api:att-2:summary")
+                    && o.content.contains("初版实现完成，等待补充要求")
+            })
+        );
+
+        // 3. commit::Pause AFTER worker already posted a manual handoff post does NOT write a duplicate summary obs.
+        db.execute(
+            "UPDATE tasks SET state='running', current_attempt='att-3', error=NULL WHERE id='t-api'",
+            [],
+        )?;
+        let manual = board::create_post(
+            &db,
+            &board::BoardPostInput {
+                requirement: "s1".into(),
+                rev: Some(1),
+                author_kind: board::BoardAuthorKind::Worker,
+                author_task_id: Some("t-api".into()),
+                author_key: "api".into(),
+                author_attempt: Some("att-3".into()),
+                kind: board::BoardPostKind::Handoff,
+                body: "已在暂停前手动交接".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &board::BoardCircuitLimits::default(),
+        )?;
+        let pause_after_handoff: anyhow::Error = commit::Pause {
+            summary: "暂停摘要不应重复写入".into(),
+            reason: "提交说明待修正".into(),
+        }
+        .into();
+        finish_task_attempt_detailed(
+            &db,
+            "s1",
+            "t-api",
+            "att-3",
+            false,
+            Err(pause_after_handoff),
+        )?;
+        let active = capsule::load_active_observations(&db, "s1")?;
+        assert!(
+            active
+                .iter()
+                .all(|o| o.source_ref.as_deref() != Some("task:t-api:att-3:summary"))
+        );
+        assert!(
+            active
+                .iter()
+                .any(|o| o.source_ref.as_deref() == Some(format!("post:{}", manual.id).as_str()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_readonly_worker_completion_writes_single_progress_observation_for_auto_and_manual_handoff()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-b", "main"])?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )?;
+        let base = git(&repo, &["rev-parse", "HEAD"])?;
+        let root = git(&repo, &["rev-parse", "--show-toplevel"])?;
+        let mut st = State::open(&tmp.path().join("db"))?;
+        let state_slot: Arc<std::sync::OnceLock<std::sync::Weak<State>>> =
+            Arc::new(std::sync::OnceLock::new());
+        {
+            let state_slot = Arc::clone(&state_slot);
+            Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
+                let tail: Value = serde_json::from_str(
+                    invocation.prompt.lines().last().context("tail spec")?,
+                )?;
+                let key = tail["key"].as_str().context("missing task key")?;
+                if key == "manual_ro" {
+                    let st_ref = state_slot
+                        .get()
+                        .and_then(std::sync::Weak::upgrade)
+                        .context("missing test state")?;
+                    st_ref.write_silent(|db| {
+                        board::create_post(
+                            db,
+                            &board::BoardPostInput {
+                                requirement: "s_obs_dedup".into(),
+                                rev: Some(1),
+                                author_kind: board::BoardAuthorKind::Worker,
+                                author_task_id: Some("t_manual".into()),
+                                author_key: "manual_ro".into(),
+                                author_attempt: None,
+                                kind: board::BoardPostKind::Handoff,
+                                body: "手动交接：调研结论已整理".into(),
+                                mentions: vec![],
+                                reply_to: None,
+                                supersedes: None,
+                                pinned: false,
+                            },
+                            &board::BoardCircuitLimits::default(),
+                        )?;
+                        Ok(())
+                    })?;
+                    return Ok("手动交接任务执行摘要".into());
+                }
+                Ok("自动交接任务执行摘要".into())
+            }));
+        }
+        let _ = state_slot.set(Arc::downgrade(&st));
+        refresh_meta(&st, &root)?;
+        st.write(&root, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,skip_module_verification,skip_full_verification)
+                 VALUES('s_obs_dedup',?,'验证子任务完成观察去重','main',?,'running',1,1)",
+                params![root, base],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s_obs_dedup','user','执行只读任务')",
+                [],
+            )?;
+            let src = db.last_insert_rowid();
+            let auto_spec = json!({
+                "key": "auto_ro",
+                "title": "自动交接调研",
+                "delivery": "输出只读摘要",
+                "dependsOn": [],
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "workspace": "readonly"
+            });
+            let manual_spec = json!({
+                "key": "manual_ro",
+                "title": "手动交接调研",
+                "delivery": "发 handoff 帖并输出摘要",
+                "dependsOn": ["auto_ro"],
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "workspace": "readonly"
+            });
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+                 VALUES('t_auto','s_obs_dedup',?1,'auto_ro',?2,0,'waiting'),
+                       ('t_manual','s_obs_dedup',?1,'manual_ro',?3,1,'waiting')",
+                params![src, auto_spec.to_string(), manual_spec.to_string()],
+            )?;
+            Ok(())
+        })?;
+
+        schedule(&st, &root, "s_obs_dedup")?;
+        st.drain("s_obs_dedup");
+
+        st.read(|db| {
+            let active = capsule::load_active_observations(db, "s_obs_dedup")?;
+            let progress: Vec<_> = active
+                .iter()
+                .filter(|o| o.kind == capsule::ObservationKind::Progress)
+                .collect();
+            // Exactly 2 Progress observations total: 1 auto handoff (t_auto) + 1 manual handoff (t_manual).
+            assert_eq!(
+                progress.len(),
+                2,
+                "expected 1 Progress observation per completed task, got {progress:?}"
+            );
+            assert!(
+                progress
+                    .iter()
+                    .all(|o| o.source_type == capsule::ObservationSourceType::BoardPost),
+                "completed tasks with handoff posts must not keep duplicate task summary observations"
+            );
+            assert!(progress.iter().any(|o| o.content.contains("自动交接任务执行摘要")));
+            assert!(progress.iter().any(|o| o.content.contains("手动交接：调研结论已整理")));
+            Ok(())
+        })
     }
 }

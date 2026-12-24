@@ -23,6 +23,17 @@ const MAX_HYDRATION_OBSERVATIONS: usize = 16;
 const MAX_HYDRATION_OBSERVATION_ITEM_CHARS: usize = 240;
 const MAX_HYDRATION_OBSERVATIONS_TOTAL_CHARS: usize = 2_000;
 
+/// Matches `prompts::HANDOFF_MAX_CHARS` so worker hydration never triggers mid-capsule truncation.
+const WORKER_HYDRATION_MAX_CHARS: usize = 4_000;
+const WORKER_HYDRATION_GOAL_MAX_CHARS: usize = 200;
+const WORKER_HYDRATION_DIFF_STAT_MAX_CHARS: usize = 320;
+const WORKER_HYDRATION_OBSERVATIONS_MAX_CHARS: usize = 1_100;
+const WORKER_HYDRATION_OBSERVATION_ITEM_CHARS: usize = 180;
+const WORKER_HYDRATION_MESSAGES_MAX_CHARS: usize = 1_100;
+const WORKER_HYDRATION_MESSAGE_ITEM_CHARS: usize = 320;
+const CAPSULE_RECALL_HINT: &str =
+    "（水印前的完整对话、公告板与验证原文可通过 context_search / context_read 无损回查。）\n";
+
 fn truncate_hydration_body(body: &str, max_chars: usize) -> Cow<'_, str> {
     let trimmed = body.trim();
     match trimmed.char_indices().nth(max_chars) {
@@ -57,6 +68,441 @@ fn single_line_hydration_text(raw: &str, max_chars: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     truncate_exact_chars(&compact, max_chars)
+}
+
+fn render_worker_hydration_header(
+    from_pc: &str,
+    goal: &str,
+    base: &str,
+    candidate: Option<&str>,
+) -> String {
+    let from_pc_display = truncate_exact_chars(from_pc.trim(), 80);
+    let goal_display = single_line_hydration_text(goal, WORKER_HYDRATION_GOAL_MAX_CHARS);
+    let base_display = truncate_exact_chars(base.trim(), 64);
+    let mut header = format!(
+        "\n\n[跨机接力上下文（迁入自节点 `{from_pc_display}`，本机开启全新 CLI 会话）]\n会话目标：{goal_display}\n基线提交：{base_display}\n"
+    );
+    if let Some(cand) = candidate {
+        let cand_display = truncate_exact_chars(cand.trim(), 64);
+        header.push_str(&format!("当前候选提交：{cand_display}\n"));
+    }
+    header
+}
+
+fn format_bounded_diff_stat(raw_stat: &str, max_chars: usize) -> String {
+    const HEADING: &str = "候选改动统计：\n";
+    let heading_chars = HEADING.chars().count();
+    let trimmed = raw_stat.trim();
+    if trimmed.is_empty() || max_chars <= heading_chars + 1 {
+        return String::new();
+    }
+    let body_budget = max_chars - heading_chars - 1;
+    if trimmed.chars().count() <= body_budget {
+        return format!("{HEADING}{trimmed}\n");
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let body = if lines.len() >= 2 {
+        let summary = lines[lines.len() - 1];
+        let summary_chars = summary.chars().count();
+        // Reserve "...\n" (4 chars) plus the trailing diff summary line.
+        let tail_reserved = 4 + summary_chars;
+        if tail_reserved < body_budget {
+            let head_budget = body_budget - tail_reserved;
+            let mut head = String::new();
+            let mut used = 0usize;
+            for &line in &lines[..lines.len() - 1] {
+                let cost = line.chars().count() + 1;
+                if used + cost > head_budget {
+                    break;
+                }
+                head.push_str(line);
+                head.push('\n');
+                used += cost;
+            }
+            if !head.is_empty() {
+                format!("{head}...\n{summary}")
+            } else {
+                truncate_exact_chars(trimmed, body_budget)
+            }
+        } else {
+            truncate_exact_chars(trimmed, body_budget)
+        }
+    } else {
+        truncate_exact_chars(trimmed, body_budget)
+    };
+    let out = format!("{HEADING}{body}\n");
+    debug_assert!(out.chars().count() <= max_chars);
+    out
+}
+
+fn format_worker_observations(
+    observations: &mut [repo::capsule::SessionObservation],
+    max_chars: usize,
+) -> String {
+    const HEADING: &str = "胶囊后活跃观察：\n";
+    let heading_chars = HEADING.chars().count();
+    if observations.is_empty() || max_chars <= heading_chars + 1 {
+        return String::new();
+    }
+    observations.sort_by(|a, b| {
+        a.priority
+            .rank()
+            .cmp(&b.priority.rank())
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let body_budget = max_chars - heading_chars;
+    let mut out = String::from(HEADING);
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for obs in observations.iter().take(MAX_HYDRATION_OBSERVATIONS) {
+        let prefix = format!("- [{}] ", obs.kind.as_str());
+        let prefix_chars = prefix.chars().count();
+        let remaining = body_budget.saturating_sub(used);
+        if remaining <= prefix_chars + 1 {
+            break;
+        }
+        let full_text =
+            single_line_hydration_text(&obs.content, WORKER_HYDRATION_OBSERVATION_ITEM_CHARS);
+        if full_text.is_empty() {
+            continue;
+        }
+        let allowed_text_chars = remaining - prefix_chars - 1;
+        let text = if full_text.chars().count() <= allowed_text_chars {
+            full_text
+        } else if count == 0 || allowed_text_chars >= 40 {
+            truncate_exact_chars(&full_text, allowed_text_chars)
+        } else {
+            break;
+        };
+        let line = format!("{prefix}{text}\n");
+        let cost = line.chars().count();
+        if used + cost > body_budget {
+            break;
+        }
+        out.push_str(&line);
+        used += cost;
+        count += 1;
+    }
+    if count == 0 {
+        return String::new();
+    }
+    debug_assert!(out.chars().count() <= max_chars);
+    out
+}
+
+fn format_worker_message_entry(m: &Value, max_chars: usize) -> Option<String> {
+    let role = m["role"].as_str().unwrap_or("user");
+    let content = m["content"].as_str().unwrap_or("").trim();
+    let summary = m["discussion"]["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if content.is_empty() && summary.is_none() {
+        return None;
+    }
+    let mut entry = String::new();
+    if !content.is_empty() {
+        let prefix = format!("- [{role}]: ");
+        let prefix_chars = prefix.chars().count();
+        if max_chars <= prefix_chars + 1 {
+            return None;
+        }
+        let summary_reserve = if summary.is_some() {
+            (max_chars / 3).min(120)
+        } else {
+            0
+        };
+        let content_budget = (max_chars - prefix_chars - 1).saturating_sub(summary_reserve);
+        let bounded = truncate_exact_chars(content, content_budget.max(1));
+        entry.push_str(&prefix);
+        entry.push_str(&bounded);
+        entry.push('\n');
+    }
+    if let Some(summary) = summary {
+        let used = entry.chars().count();
+        let prefix = "  已达成共识摘要：";
+        let prefix_chars = prefix.chars().count();
+        let remaining = max_chars.saturating_sub(used);
+        if remaining > prefix_chars + 1 {
+            let bounded = truncate_exact_chars(summary, remaining - prefix_chars - 1);
+            entry.push_str(prefix);
+            entry.push_str(&bounded);
+            entry.push('\n');
+        }
+    }
+    if entry.is_empty() || entry.chars().count() > max_chars {
+        return None;
+    }
+    Some(entry)
+}
+
+fn format_worker_messages(messages: &[Value], max_chars: usize, heading: &str) -> String {
+    let heading_chars = heading.chars().count();
+    if messages.is_empty() || max_chars <= heading_chars + 1 {
+        return String::new();
+    }
+    let body_budget = max_chars - heading_chars;
+    let non_empty_count = messages
+        .iter()
+        .filter(|m| {
+            !m["content"].as_str().unwrap_or("").trim().is_empty()
+                || m["discussion"]["summary"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .count();
+    let per_item_cap = if non_empty_count <= 1 {
+        body_budget
+    } else {
+        WORKER_HYDRATION_MESSAGE_ITEM_CHARS
+    };
+    let mut kept_rev = Vec::new();
+    let mut used = 0usize;
+    for m in messages.iter().rev() {
+        let remaining = body_budget.saturating_sub(used);
+        if remaining == 0 {
+            break;
+        }
+        let item_budget = remaining.min(per_item_cap);
+        if !kept_rev.is_empty() && item_budget < 48 {
+            break;
+        }
+        if let Some(entry) = format_worker_message_entry(m, item_budget) {
+            let cost = entry.chars().count();
+            if used + cost <= body_budget {
+                used += cost;
+                kept_rev.push(entry);
+            } else {
+                break;
+            }
+        }
+    }
+    if kept_rev.is_empty() {
+        return String::new();
+    }
+    kept_rev.reverse();
+    let mut out = String::from(heading);
+    for entry in kept_rev {
+        out.push_str(&entry);
+    }
+    debug_assert!(out.chars().count() <= max_chars);
+    out
+}
+
+fn format_bounded_list_section(heading: &str, items: &[String], max_chars: usize) -> String {
+    let heading_chars = heading.chars().count();
+    if items.is_empty() || max_chars <= heading_chars + 1 {
+        return String::new();
+    }
+    let body_budget = max_chars - heading_chars;
+    let mut out = String::from(heading);
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for item in items {
+        let remaining = body_budget.saturating_sub(used);
+        if remaining <= 2 {
+            break;
+        }
+        let line_text = item.trim_end_matches('\n');
+        let line_chars = line_text.chars().count();
+        let line = if line_chars + 1 <= remaining {
+            format!("{line_text}\n")
+        } else if count == 0 || remaining >= 48 {
+            format!("{}\n", truncate_exact_chars(line_text, remaining - 1))
+        } else {
+            break;
+        };
+        let cost = line.chars().count();
+        if used + cost > body_budget {
+            break;
+        }
+        out.push_str(&line);
+        used += cost;
+        count += 1;
+    }
+    if count == 0 {
+        return String::new();
+    }
+    debug_assert!(out.chars().count() <= max_chars);
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker capsule hydration combines session header metadata, diff stat, compact capsule, active observations, and post-watermark messages under one shared budget"
+)]
+fn render_worker_capsule_hydration(
+    from_pc: &str,
+    goal: &str,
+    base: &str,
+    candidate: Option<&str>,
+    diff_stat: Option<&str>,
+    capsule: &repo::capsule::SessionCapsule,
+    active_observations: &mut [repo::capsule::SessionObservation],
+    messages: &[Value],
+) -> String {
+    let header = render_worker_hydration_header(from_pc, goal, base, candidate);
+    let rendered_capsule = repo::capsule::format_capsule_for_prompt(
+        capsule,
+        repo::capsule::CapsuleBudgetMode::Compact,
+    );
+    let fixed_chars = header.chars().count()
+        + rendered_capsule.chars().count()
+        + 1
+        + CAPSULE_RECALL_HINT.chars().count();
+    let mut remaining = WORKER_HYDRATION_MAX_CHARS.saturating_sub(fixed_chars);
+
+    let diff_section = match diff_stat {
+        Some(stat) => {
+            let budget = WORKER_HYDRATION_DIFF_STAT_MAX_CHARS.min(remaining);
+            format_bounded_diff_stat(stat, budget)
+        }
+        None => String::new(),
+    };
+    remaining = remaining.saturating_sub(diff_section.chars().count());
+
+    let msg_preview = format_worker_messages(
+        messages,
+        remaining.min(WORKER_HYDRATION_MESSAGES_MAX_CHARS),
+        "胶囊后新增对话：\n",
+    );
+    let msg_preview_chars = msg_preview.chars().count();
+    let has_obs = active_observations
+        .iter()
+        .any(|obs| !obs.content.trim().is_empty());
+
+    let obs_budget = if has_obs && msg_preview_chars > 0 {
+        let msg_reserve =
+            msg_preview_chars.min((remaining * 2 / 5).min(WORKER_HYDRATION_MESSAGES_MAX_CHARS));
+        remaining
+            .saturating_sub(msg_reserve)
+            .min(WORKER_HYDRATION_OBSERVATIONS_MAX_CHARS)
+    } else if has_obs {
+        remaining.min(WORKER_HYDRATION_OBSERVATIONS_MAX_CHARS)
+    } else {
+        0
+    };
+    let obs_section = format_worker_observations(active_observations, obs_budget);
+    remaining = remaining.saturating_sub(obs_section.chars().count());
+
+    let msg_budget = remaining.min(WORKER_HYDRATION_MESSAGES_MAX_CHARS);
+    let msg_section = if msg_preview_chars <= msg_budget {
+        msg_preview
+    } else {
+        format_worker_messages(messages, msg_budget, "胶囊后新增对话：\n")
+    };
+
+    let mut out = String::with_capacity(
+        header.len()
+            + diff_section.len()
+            + rendered_capsule.len()
+            + 1
+            + obs_section.len()
+            + msg_section.len()
+            + CAPSULE_RECALL_HINT.len(),
+    );
+    out.push_str(&header);
+    out.push_str(&diff_section);
+    out.push_str(&rendered_capsule);
+    out.push('\n');
+    out.push_str(&obs_section);
+    out.push_str(&msg_section);
+    out.push_str(CAPSULE_RECALL_HINT);
+    debug_assert!(out.chars().count() <= WORKER_HYDRATION_MAX_CHARS);
+    out
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounded legacy worker hydration mirrors the no-capsule section inputs while strictly enforcing HANDOFF_MAX_CHARS"
+)]
+fn render_worker_legacy_hydration(
+    from_pc: &str,
+    goal: &str,
+    base: &str,
+    candidate: Option<&str>,
+    diff_stat: Option<&str>,
+    task_summaries: &[Value],
+    active_contracts: &[repo::board::BoardPost],
+    active_handoffs: &[repo::board::BoardPost],
+    messages: &[Value],
+) -> String {
+    let header = render_worker_hydration_header(from_pc, goal, base, candidate);
+    let mut remaining = WORKER_HYDRATION_MAX_CHARS.saturating_sub(header.chars().count());
+
+    let diff_section = match diff_stat {
+        Some(stat) => {
+            let budget = WORKER_HYDRATION_DIFF_STAT_MAX_CHARS.min(remaining);
+            format_bounded_diff_stat(stat, budget)
+        }
+        None => String::new(),
+    };
+    remaining = remaining.saturating_sub(diff_section.chars().count());
+
+    let msg_preview = format_worker_messages(messages, remaining, "迁移前关键对话摘要：\n");
+    let msg_reserve = msg_preview.chars().count().min((remaining / 4).min(600));
+    let mut non_msg_budget = remaining.saturating_sub(msg_reserve);
+
+    let contract_items: Vec<String> = active_contracts
+        .iter()
+        .map(|post| {
+            let body = truncate_hydration_body(&post.body, 360);
+            format!("- [#{} {}]: {body}", post.id, post.author_key)
+        })
+        .collect();
+    let contracts_section =
+        format_bounded_list_section("活跃公告板契约：\n", &contract_items, non_msg_budget.min(1_100));
+    non_msg_budget = non_msg_budget.saturating_sub(contracts_section.chars().count());
+
+    let handoff_items: Vec<String> = active_handoffs
+        .iter()
+        .map(|post| {
+            let body = truncate_hydration_body(&post.body, 320);
+            format!("- [#{} {}]: {body}", post.id, post.author_key)
+        })
+        .collect();
+    let handoffs_section =
+        format_bounded_list_section("活跃公告板交接帖：\n", &handoff_items, non_msg_budget.min(900));
+    non_msg_budget = non_msg_budget.saturating_sub(handoffs_section.chars().count());
+
+    let task_items: Vec<String> = task_summaries
+        .iter()
+        .map(|t| {
+            let key = t["plan_key"].as_str().unwrap_or("");
+            let state = t["state"].as_str().unwrap_or("");
+            let summary = single_line_hydration_text(t["summary"].as_str().unwrap_or("无摘要"), 180);
+            format!("- `{key}` ({state}): {summary}")
+        })
+        .collect();
+    let tasks_section =
+        format_bounded_list_section("既有子任务进展：\n", &task_items, non_msg_budget.min(600));
+
+    let used_non_msg = contracts_section.chars().count()
+        + handoffs_section.chars().count()
+        + tasks_section.chars().count();
+    let msg_budget = remaining.saturating_sub(used_non_msg);
+    let msg_section = if msg_preview.chars().count() <= msg_budget {
+        msg_preview
+    } else {
+        format_worker_messages(messages, msg_budget, "迁移前关键对话摘要：\n")
+    };
+
+    let mut out = String::with_capacity(
+        header.len()
+            + diff_section.len()
+            + tasks_section.len()
+            + contracts_section.len()
+            + handoffs_section.len()
+            + msg_section.len(),
+    );
+    out.push_str(&header);
+    out.push_str(&diff_section);
+    out.push_str(&tasks_section);
+    out.push_str(&contracts_section);
+    out.push_str(&handoffs_section);
+    out.push_str(&msg_section);
+    debug_assert!(out.chars().count() <= WORKER_HYDRATION_MAX_CHARS);
+    out
 }
 
 fn remap_watermark(old_watermark: i64, id_map: &HashMap<i64, i64>) -> i64 {
@@ -823,21 +1269,17 @@ fn build_hydration_prompt_section(
                 )?
                 .query_map([s], |r| r.get(0))?
                 .collect::<rusqlite::Result<HashSet<i64>>>()?;
-            let active_observations = if include_messages == HydrationMessages::Omit {
-                repo::capsule::load_active_observations(db, s)?
-                    .into_iter()
-                    .filter(|obs| {
-                        if obs.source_type == repo::capsule::ObservationSourceType::BoardPost
-                            && let Some(pid) = parse_board_post_ref_id(obs.source_ref.as_deref())
-                        {
-                            return active_board_post_ids.contains(&pid);
-                        }
-                        true
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let active_observations = repo::capsule::load_active_observations(db, s)?
+                .into_iter()
+                .filter(|obs| {
+                    if obs.source_type == repo::capsule::ObservationSourceType::BoardPost
+                        && let Some(pid) = parse_board_post_ref_id(obs.source_ref.as_deref())
+                    {
+                        return active_board_post_ids.contains(&pid);
+                    }
+                    true
+                })
+                .collect();
             let active_contracts = if include_messages == HydrationMessages::Omit {
                 repo::board::active_contracts(db, s)?
                     .into_iter()
@@ -952,24 +1394,46 @@ fn build_hydration_prompt_section(
         return Ok(String::new());
     };
 
-    let mut out = format!(
-        "\n\n[跨机接力上下文（迁入自节点 `{from_pc}`，本机开启全新 CLI 会话）]\n会话目标：{goal}\n基线提交：{base}\n"
-    );
-    if let Some(ref cand) = candidate {
-        out.push_str(&format!("当前候选提交：{cand}\n"));
+    let diff_stat = candidate.as_deref().and_then(|cand| {
         let repo_path = Path::new(root);
         if repo_has_commit(repo_path, &base)
             && repo_has_commit(repo_path, cand)
             && let Ok(stat) = git(repo_path, &["diff", "--stat", &base, cand, "--"])
-            && !stat.trim().is_empty()
         {
-            out.push_str("候选改动统计：\n");
-            out.push_str(stat.trim());
-            out.push('\n');
+            let trimmed = stat.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
         }
-    }
+        None
+    });
 
     if let Some(capsule_rec) = session_capsule {
+        if include_messages == HydrationMessages::Include {
+            return Ok(render_worker_capsule_hydration(
+                &from_pc,
+                &goal,
+                &base,
+                candidate.as_deref(),
+                diff_stat.as_deref(),
+                &capsule_rec.capsule,
+                &mut active_observations,
+                &messages,
+            ));
+        }
+
+        let mut out = format!(
+            "\n\n[跨机接力上下文（迁入自节点 `{from_pc}`，本机开启全新 CLI 会话）]\n会话目标：{goal}\n基线提交：{base}\n"
+        );
+        if let Some(ref cand) = candidate {
+            out.push_str(&format!("当前候选提交：{cand}\n"));
+            if let Some(ref stat) = diff_stat {
+                out.push_str("候选改动统计：\n");
+                out.push_str(stat);
+                out.push('\n');
+            }
+        }
+
         let rendered_capsule = repo::capsule::format_capsule_for_prompt(
             &capsule_rec.capsule,
             repo::capsule::CapsuleBudgetMode::Normal,
@@ -1037,26 +1501,20 @@ fn build_hydration_prompt_section(
                 out.push_str(&format!("- [#{} {}]: {body}\n", post.id, post.author_key));
             }
         }
-        if !messages.is_empty() {
-            out.push_str("胶囊后新增对话：\n");
-            for m in &messages {
-                let role = m["role"].as_str().unwrap_or("user");
-                let content = m["content"].as_str().unwrap_or("").trim();
-                if !content.is_empty() {
-                    out.push_str(&format!("- [{role}]: {content}\n"));
-                }
-                if let Some(summary) = m["discussion"]["summary"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    out.push_str(&format!("  已达成共识摘要：{summary}\n"));
-                }
-            }
-        }
-        out.push_str(
-            "（水印前的完整对话、公告板与验证原文可通过 context_search / context_read 无损回查。）\n",
-        );
+        out.push_str(CAPSULE_RECALL_HINT);
         return Ok(out);
+    }
+
+    let mut out = format!(
+        "\n\n[跨机接力上下文（迁入自节点 `{from_pc}`，本机开启全新 CLI 会话）]\n会话目标：{goal}\n基线提交：{base}\n"
+    );
+    if let Some(ref cand) = candidate {
+        out.push_str(&format!("当前候选提交：{cand}\n"));
+        if let Some(ref stat) = diff_stat {
+            out.push_str("候选改动统计：\n");
+            out.push_str(stat);
+            out.push('\n');
+        }
     }
 
     if !task_summaries.is_empty() {
@@ -1097,6 +1555,19 @@ fn build_hydration_prompt_section(
                 out.push_str(&format!("  已达成共识摘要：{summary}\n"));
             }
         }
+    }
+    if include_messages == HydrationMessages::Include && out.chars().count() > WORKER_HYDRATION_MAX_CHARS {
+        return Ok(render_worker_legacy_hydration(
+            &from_pc,
+            &goal,
+            &base,
+            candidate.as_deref(),
+            diff_stat.as_deref(),
+            &task_summaries,
+            &active_contracts,
+            &active_handoffs,
+            &messages,
+        ));
     }
     Ok(out)
 }
@@ -3449,5 +3920,312 @@ mod tests {
             assert_eq!(repo::board::list_all_posts(db, rid)?.len(), 2);
             Ok(())
         })
+    }
+
+    #[test]
+    fn worker_capsule_hydration_includes_active_observations_filters_stale_board_refs_and_stays_within_4000_chars()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir)?;
+        git(&repo_dir, &["init", "-b", "main"])?;
+        git(&repo_dir, &["config", "user.name", "Test"])?;
+        git(&repo_dir, &["config", "user.email", "test@example.com"])?;
+        fs::write(repo_dir.join("base.txt"), "base\n")?;
+        git(&repo_dir, &["add", "."])?;
+        git(&repo_dir, &["commit", "-m", "base"])?;
+        let base = git(&repo_dir, &["rev-parse", "HEAD"])?;
+
+        // Produce a long multi-file candidate diff stat (> 800 chars).
+        for idx in 0..24 {
+            fs::write(
+                repo_dir.join(format!("module_component_service_impl_{idx:02}.rs")),
+                format!("pub fn f_{idx}() -> usize {{ {idx} }}\n"),
+            )?;
+        }
+        git(&repo_dir, &["add", "."])?;
+        git(&repo_dir, &["commit", "-m", "candidate"])?;
+        let cand = git(&repo_dir, &["rev-parse", "HEAD"])?;
+        let root = git(&repo_dir, &["rev-parse", "--show-toplevel"])?;
+
+        let st = State::open(&tmp.path().join("state"))?;
+        let rid = "s-worker-budget";
+        let limits = repo::board::BoardCircuitLimits::default();
+
+        let (active_dec_id, superseded_post_id, disabled_post_id) = st.write(&root, |db| {
+            db.execute("INSERT INTO projects(root) VALUES(?)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,candidate,handoff_from_pc)
+                 VALUES(?1,?2,'Worker 跨机胶囊水合预算验证','running',2,'main',?3,?4,'pc-source')",
+                params![rid, &root, &base, &cand],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled,current_attempt)
+                 VALUES('t-active',?1,'api','{\"title\":\"后端接口\"}',0,'artifact_ready',1,'att-1'),
+                       ('t-disabled',?1,'old','{\"title\":\"已禁用任务\"}',1,'stopped',0,'att-old')",
+                [rid],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?1,'user','水印前旧对话，不得出现在水合尾部')",
+                [rid],
+            )?;
+            let pre_wm_msg_id = db.last_insert_rowid();
+
+            // Build a bloated capsule (> 5000 raw chars -> Normal ~5000, Compact <= 2400).
+            let capsule = repo::capsule::SessionCapsule {
+                goal: "Worker 跨机胶囊水合预算验证".into(),
+                decisions: (0..12)
+                    .map(|i| format!("已确认决策 #{i}：保持契约字段一致 {}", "决定细节".repeat(25)))
+                    .collect(),
+                constraints: std::iter::once("CRITICAL_CONSTRAINT_MUST_SURVIVE".to_owned())
+                    .chain((1..12).map(|i| format!("硬性约束 #{i}：{}", "约束说明".repeat(25))))
+                    .collect(),
+                progress: (0..12)
+                    .map(|i| format!("阶段进展 #{i}：{}", "进展描述".repeat(25)))
+                    .collect(),
+                pitfalls: std::iter::once("CRITICAL_PITFALL_MUST_SURVIVE".to_owned())
+                    .chain((1..10).map(|i| format!("已知踩坑 #{i}：{}", "踩坑细节".repeat(25))))
+                    .collect(),
+                open_items: std::iter::once("CRITICAL_OPEN_ITEM_MUST_SURVIVE".to_owned())
+                    .chain((1..10).map(|i| format!("待办事项 #{i}：{}", "待办详情".repeat(25))))
+                    .collect(),
+                watermarks: repo::capsule::CapsuleWatermarks {
+                    message_id: pre_wm_msg_id,
+                    post_id: 0,
+                    timeline_id: 0,
+                },
+            };
+            let saved = repo::capsule::save_capsule(
+                db,
+                rid,
+                repo::capsule::CapsuleSource::PrefixedHandoff,
+                &capsule,
+            )?;
+
+            // Post-capsule active observations: verification failure, sibling task error & completion,
+            // active board decision, plus a superseded board post and a disabled task board post.
+            let old_contract = repo::board::create_post(
+                db,
+                &repo::board::BoardPostInput {
+                    requirement: rid.into(),
+                    rev: Some(2),
+                    author_kind: repo::board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: repo::board::BoardPostKind::Contract,
+                    body: "SUPERSEDED_CONTRACT_MUST_BE_FILTERED".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: true,
+                },
+                &limits,
+            )?;
+            let active_decision = repo::board::create_post(
+                db,
+                &repo::board::BoardPostInput {
+                    requirement: rid.into(),
+                    rev: Some(2),
+                    author_kind: repo::board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: repo::board::BoardPostKind::Decision,
+                    body: "ACTIVE_DECISION_OBS_VISIBLE".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    supersedes: Some(old_contract.id),
+                    pinned: false,
+                },
+                &limits,
+            )?;
+            // Re-insert an active observation pointing at the superseded post to prove hydration filters it out.
+            db.execute(
+                "INSERT INTO session_observations(requirement,kind,priority,source_type,source_ref,content,created_at)
+                 VALUES(?1,'constraint','high','board_post',?2,'SUPERSEDED_CONTRACT_MUST_BE_FILTERED',?3)",
+                params![rid, format!("post:{}", old_contract.id), now()],
+            )?;
+            // Disabled task handoff post observation must also be filtered out by hydration.
+            let disabled_post_id: i64 = db.query_row(
+                "INSERT INTO board_posts(requirement,rev,author_kind,author_task_id,author_key,author_attempt,kind,body,mentions,pinned,created_at)
+                 VALUES(?1,2,'worker','t-disabled','old','att-old','handoff','DISABLED_TASK_POST_MUST_BE_FILTERED','[]',0,?2)
+                 RETURNING id",
+                params![rid, now()],
+                |r| r.get(0),
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::Progress,
+                    priority: repo::capsule::ObservationPriority::High,
+                    source_type: repo::capsule::ObservationSourceType::BoardPost,
+                    source_ref: Some(format!("post:{disabled_post_id}")),
+                    content: "DISABLED_TASK_POST_MUST_BE_FILTERED".into(),
+                },
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::Pitfall,
+                    priority: repo::capsule::ObservationPriority::High,
+                    source_type: repo::capsule::ObservationSourceType::Verification,
+                    source_ref: Some("verify:build:rev2:failed:deadbeef".into()),
+                    content: "VERIFY_FAIL_OBS_VISIBLE".into(),
+                },
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::Pitfall,
+                    priority: repo::capsule::ObservationPriority::High,
+                    source_type: repo::capsule::ObservationSourceType::Task,
+                    source_ref: Some("task:t-active:att-0:error".into()),
+                    content: "SIBLING_TASK_ERROR_OBS_VISIBLE".into(),
+                },
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::Progress,
+                    priority: repo::capsule::ObservationPriority::Normal,
+                    source_type: repo::capsule::ObservationSourceType::Task,
+                    source_ref: Some("task:t-active:att-1:summary".into()),
+                    content: "SIBLING_TASK_DONE_OBS_VISIBLE".into(),
+                },
+            )?;
+            assert_eq!(saved.version, 1);
+
+            // Post-watermark messages: older verbose ones followed by the newest critical tail instruction.
+            for idx in 0..4 {
+                db.execute(
+                    "INSERT INTO messages(requirement,role,content) VALUES(?1,'user',?2)",
+                    params![
+                        rid,
+                        format!("较早的胶囊后消息 #{idx}：{}", "历史讨论内容".repeat(70))
+                    ],
+                )?;
+            }
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?1,'user','LATEST_POST_WATERMARK_INSTRUCTION')",
+                [rid],
+            )?;
+            Ok((active_decision.id, old_contract.id, disabled_post_id))
+        })?;
+        let _ = (superseded_post_id, disabled_post_id);
+
+        let worker_hydration = hydration_prompt_section(&st, rid, &root)?;
+        let char_len = worker_hydration.chars().count();
+        assert!(
+            char_len <= WORKER_HYDRATION_MAX_CHARS,
+            "worker hydration exceeded 4000 chars: {char_len}"
+        );
+        // Verify worker_sections' head-tail truncation is a no-op (no mid-capsule chopping).
+        let (passed_through, _) =
+            crate::prompts::truncate_head_tail_counted(worker_hydration.trim(), WORKER_HYDRATION_MAX_CHARS);
+        assert!(
+            matches!(passed_through, Cow::Borrowed(_)),
+            "worker hydration must fit HANDOFF_MAX_CHARS without head-tail truncation"
+        );
+        assert!(!worker_hydration.contains("...[已截断]..."));
+
+        // Compact capsule retains critical constraints, pitfalls, and open_items intact.
+        assert!(worker_hydration.contains("CRITICAL_CONSTRAINT_MUST_SURVIVE"));
+        assert!(worker_hydration.contains("CRITICAL_PITFALL_MUST_SURVIVE"));
+        assert!(worker_hydration.contains("CRITICAL_OPEN_ITEM_MUST_SURVIVE"));
+
+        // Active post-capsule observations are included while stale board_post references are excluded.
+        assert!(worker_hydration.contains("胶囊后活跃观察："));
+        assert!(worker_hydration.contains("VERIFY_FAIL_OBS_VISIBLE"));
+        assert!(worker_hydration.contains("SIBLING_TASK_ERROR_OBS_VISIBLE"));
+        assert!(worker_hydration.contains("SIBLING_TASK_DONE_OBS_VISIBLE"));
+        assert!(worker_hydration.contains(&format!(
+            "[board#{active_dec_id} coordinator] ACTIVE_DECISION_OBS_VISIBLE"
+        )));
+        assert!(!worker_hydration.contains("SUPERSEDED_CONTRACT_MUST_BE_FILTERED"));
+        assert!(!worker_hydration.contains("DISABLED_TASK_POST_MUST_BE_FILTERED"));
+
+        // Post-watermark tail message and recall hint survive intact; pre-watermark message is absent.
+        assert!(worker_hydration.contains("胶囊后新增对话："));
+        assert!(worker_hydration.contains("LATEST_POST_WATERMARK_INSTRUCTION"));
+        assert!(!worker_hydration.contains("水印前旧对话，不得出现在水合尾部"));
+        assert!(worker_hydration.contains("context_search / context_read"));
+
+        // Coordinator hydration keeps Normal capsule budget and omits post-watermark messages.
+        let coord_hydration = coordinator_hydration_prompt_section(&st, rid, &root)?;
+        assert!(coord_hydration.chars().count() > WORKER_HYDRATION_MAX_CHARS);
+        assert!(!coord_hydration.contains("胶囊后新增对话："));
+        assert!(coord_hydration.contains("CRITICAL_CONSTRAINT_MUST_SURVIVE"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn worker_legacy_hydration_without_capsule_also_stays_within_4000_chars() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir)?;
+        git(&repo_dir, &["init", "-b", "main"])?;
+        git(&repo_dir, &["config", "user.name", "Test"])?;
+        git(&repo_dir, &["config", "user.email", "test@example.com"])?;
+        fs::write(repo_dir.join("base.txt"), "base\n")?;
+        git(&repo_dir, &["add", "."])?;
+        git(&repo_dir, &["commit", "-m", "base"])?;
+        let base = git(&repo_dir, &["rev-parse", "HEAD"])?;
+        let root = git(&repo_dir, &["rev-parse", "--show-toplevel"])?;
+
+        let st = State::open(&tmp.path().join("state"))?;
+        let rid = "s-worker-legacy-budget";
+        let limits = repo::board::BoardCircuitLimits::default();
+
+        st.write(&root, |db| {
+            db.execute("INSERT INTO projects(root) VALUES(?)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,handoff_from_pc)
+                 VALUES(?1,?2,'无胶囊超长遗留水合测试','running',1,'main',?3,'pc-legacy')",
+                params![rid, &root, &base],
+            )?;
+            for i in 0..4 {
+                repo::board::create_post(
+                    db,
+                    &repo::board::BoardPostInput {
+                        requirement: rid.into(),
+                        rev: Some(1),
+                        author_kind: repo::board::BoardAuthorKind::Coordinator,
+                        author_task_id: None,
+                        author_key: "coordinator".into(),
+                        author_attempt: None,
+                        kind: repo::board::BoardPostKind::Contract,
+                        body: format!("LEGACY_CONTRACT_{i} {}", "契约细则".repeat(260)),
+                        mentions: vec![],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: true,
+                    },
+                    &limits,
+                )?;
+            }
+            for i in 0..4 {
+                db.execute(
+                    "INSERT INTO messages(requirement,role,content) VALUES(?1,'user',?2)",
+                    params![rid, format!("旧消息 #{i} {}", "正文".repeat(300))],
+                )?;
+            }
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?1,'user','LEGACY_LATEST_TAIL_MESSAGE')",
+                [rid],
+            )?;
+            Ok(())
+        })?;
+
+        let worker_hydration = hydration_prompt_section(&st, rid, &root)?;
+        assert!(worker_hydration.chars().count() <= WORKER_HYDRATION_MAX_CHARS);
+        assert!(worker_hydration.contains("LEGACY_CONTRACT_0"));
+        assert!(worker_hydration.contains("LEGACY_LATEST_TAIL_MESSAGE"));
+        Ok(())
     }
 }
