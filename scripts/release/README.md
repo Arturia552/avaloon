@@ -145,7 +145,7 @@ base64 /path/to/avalonz-android-release.jks | tr -d '\n'
 `.github/workflows/release.yml` 固定以下构建与签名工具链版本：
 
 - NSH：`v0.11.0`
-- Rust：`1.97`（Android 构建附带 `aarch64-linux-android` 目标）
+- Rust：`1.100.1`（Android 构建附带 `aarch64-linux-android` 目标）
 - Node.js：`24`
 - Inno Setup：`6.4.3`（Windows 托管运行器如缺失则自动安装）
 - JDK：Temurin `17`
