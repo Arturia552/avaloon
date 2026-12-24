@@ -1,11 +1,12 @@
 use crate::state::{State, field, id};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage,
     codecs::jpeg::JpegEncoder, metadata::Orientation,
 };
 use nsh_core::prelude::{JsError, JsObject, PropEnum, blocking, module};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -571,6 +572,684 @@ fn preview_stored_image(
     image_response(mime, &STANDARD.decode(data)?, b, binary)
 }
 
+/// Parsed form of a user- or agent-supplied local path or `file://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParsedLocalPath {
+    Absolute(PathBuf),
+    Relative(PathBuf),
+}
+
+/// Safe desktop dispatch mode for `/open-local-path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalOpenAction {
+    Open,
+    Reveal,
+}
+
+impl LocalOpenAction {
+    pub(crate) const fn mode_str(self) -> &'static str {
+        match self {
+            Self::Open => "opened",
+            Self::Reveal => "revealed",
+        }
+    }
+}
+
+/// Passive document and image suffixes safe to hand directly to the OS default viewer.
+const PASSIVE_LOCAL_OPEN_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "txt", "log", "pdf", "csv", "json", "yaml", "yml", "toml", "xml", "svg",
+    "png", "jpg", "jpeg", "webp", "gif", "bmp",
+];
+
+/// Directory bundle extensions (such as macOS `.app`) that execute when opened directly.
+const EXECUTABLE_BUNDLE_EXTENSIONS: &[&str] = &[
+    "app", "action", "workflow", "prefpane", "kext", "mpkg", "pkg",
+];
+
+pub(crate) fn optional_non_empty_str<'a>(b: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match b.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => bail!("字段 {key} 无效"),
+    }
+}
+
+pub(crate) fn canonicalize_local_path(path: &Path) -> std::io::Result<PathBuf> {
+    nsh_core::access::canonicalize(path)
+}
+
+pub(crate) fn canonical_paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut a_it = a.components();
+        let mut b_it = b.components();
+        loop {
+            match (a_it.next(), b_it.next()) {
+                (None, None) => return true,
+                (Some(ca), Some(cb)) => {
+                    if !ca.as_os_str().eq_ignore_ascii_case(cb.as_os_str()) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+pub(crate) fn canonical_path_within(base: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut base_it = base.components();
+        let mut target_it = target.components();
+        loop {
+            match (base_it.next(), target_it.next()) {
+                (None, _) => return true,
+                (Some(_), None) => return false,
+                (Some(a), Some(b)) => {
+                    if !a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        target.starts_with(base)
+    }
+}
+
+pub(crate) fn path_has_git_dir_component(path: &Path) -> bool {
+    path.components()
+        .any(|part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")))
+}
+
+fn is_git_internal_relative(base: &Path, target: &Path) -> bool {
+    let mut base_it = base.components();
+    let mut target_it = target.components();
+    for b_comp in &mut base_it {
+        let Some(t_comp) = target_it.next() else {
+            return false;
+        };
+        #[cfg(windows)]
+        let matched = b_comp.as_os_str().eq_ignore_ascii_case(t_comp.as_os_str());
+        #[cfg(not(windows))]
+        let matched = b_comp == t_comp;
+        if !matched {
+            return false;
+        }
+    }
+    target_it.any(|part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn percent_decode_utf8(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            ensure!(decoded != 0, "路径包含非法空字节");
+            out.push(decoded);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8(out).context("路径百分号编码不是有效的 UTF-8")?;
+    ensure!(!text.chars().any(char::is_control), "路径包含非法控制字符");
+    Ok(text)
+}
+
+fn starts_with_file_scheme(s: &str) -> bool {
+    s.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+}
+
+fn has_other_url_scheme(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(colon) = bytes.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    if colon < 2 {
+        return false;
+    }
+    bytes[0].is_ascii_alphabetic()
+        && bytes[1..colon]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+pub(crate) fn is_windows_drive_absolute(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+fn is_windows_drive_relative(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && !matches!(b[2], b'/' | b'\\')
+}
+
+fn normalize_windows_drive_path(s: &str, allow_pipe: bool) -> Cow<'_, str> {
+    let b = s.as_bytes();
+    if b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && (b[2] == b':' || (allow_pipe && b[2] == b'|'))
+        && (b.len() == 3 || matches!(b[3], b'/' | b'\\'))
+    {
+        let drive = char::from(b[1]);
+        let rest = &s[3..];
+        if rest.is_empty() {
+            return Cow::Owned(format!("{drive}:/"));
+        }
+        return Cow::Owned(format!("{drive}:{rest}"));
+    }
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && (b[1] == b':' || (allow_pipe && b[1] == b'|'))
+    {
+        let drive = char::from(b[0]);
+        return Cow::Owned(format!("{drive}:/"));
+    }
+    Cow::Borrowed(s)
+}
+
+pub(crate) fn strip_query_and_fragment(s: &str) -> &str {
+    let offset = if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        4
+    } else {
+        0
+    };
+    let tail = &s[offset..];
+    let bytes = tail.as_bytes();
+    let mut cut = tail.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'?' {
+            cut = i;
+            break;
+        }
+        if b == b'#' {
+            let next = bytes.get(i + 1).copied();
+            if !matches!(next, Some(b'/' | b'\\')) {
+                cut = i;
+                break;
+            }
+        }
+    }
+    &s[..offset + cut]
+}
+
+fn strip_line_col_suffix(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let last_colon = bytes.iter().rposition(|&b| b == b':')?;
+    let suffix = &s[last_colon + 1..];
+    if suffix.is_empty() {
+        return None;
+    }
+    let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let cut = if let Some((start, end)) = suffix.split_once('-') {
+        if !is_digits(start) || !is_digits(end) {
+            return None;
+        }
+        last_colon
+    } else if is_digits(suffix) {
+        let before = &s[..last_colon];
+        if let Some(prev_colon) = before.as_bytes().iter().rposition(|&b| b == b':')
+            && prev_colon > 1
+            && is_digits(&before[prev_colon + 1..])
+        {
+            prev_colon
+        } else {
+            last_colon
+        }
+    } else {
+        return None;
+    };
+    if cut <= 1 || (cut == 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(&s[..cut])
+}
+
+fn parse_file_url(raw: &str) -> Result<PathBuf> {
+    ensure!(
+        raw.as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:/")),
+        "file:// URL 无效"
+    );
+    let url = url::Url::parse(raw).context("file:// URL 无效")?;
+    ensure!(url.scheme() == "file", "file:// URL 无效");
+    ensure!(
+        url.username().is_empty() && url.password().is_none() && url.port().is_none(),
+        "不支持带认证或端口的 file:// URL"
+    );
+    if let Some(host) = url.host_str() {
+        ensure!(
+            host.is_empty() || host.eq_ignore_ascii_case("localhost"),
+            "仅支持本机 file:// 路径"
+        );
+    }
+    let decoded = percent_decode_utf8(url.path())?;
+    let normalized = normalize_windows_drive_path(&decoded, true);
+    ensure!(!normalized.is_empty(), "file:// URL 路径为空");
+    Ok(PathBuf::from(normalized.into_owned()))
+}
+
+fn parse_relative_path(raw: &str) -> Result<PathBuf> {
+    let slash = raw.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for comp in Path::new(&slash).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                ensure!(!seg.is_empty(), "路径无效");
+                ensure!(
+                    !seg.eq_ignore_ascii_case(".git"),
+                    "禁止访问 .git 内部文件: {raw}"
+                );
+                out.push(seg);
+            }
+            Component::ParentDir => bail!("路径不允许包含上级目录跳转: {raw}"),
+            Component::RootDir | Component::Prefix(_) => bail!("无效的相对路径: {raw}"),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        Ok(PathBuf::from("."))
+    } else {
+        Ok(out)
+    }
+}
+
+fn parse_local_path_with_decode(raw: &str, decode_percent: bool) -> Result<ParsedLocalPath> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
+        "路径无效"
+    );
+    if starts_with_file_scheme(trimmed) {
+        return Ok(ParsedLocalPath::Absolute(parse_file_url(trimmed)?));
+    }
+    ensure!(!has_other_url_scheme(trimmed), "不支持的路径协议");
+    let stripped = strip_query_and_fragment(trimmed);
+    ensure!(!stripped.is_empty(), "路径无效");
+    let text = if decode_percent {
+        Cow::Owned(percent_decode_utf8(stripped)?)
+    } else {
+        Cow::Borrowed(stripped)
+    };
+    let normalized = normalize_windows_drive_path(text.as_ref(), false);
+    ensure!(
+        !is_windows_drive_relative(normalized.as_ref()),
+        "不支持相对盘符路径"
+    );
+    if is_windows_drive_absolute(normalized.as_ref())
+        || normalized.starts_with('/')
+        || normalized.starts_with(r"\\?\")
+        || normalized.starts_with(r"\\.\")
+        || Path::new(normalized.as_ref()).is_absolute()
+    {
+        return Ok(ParsedLocalPath::Absolute(PathBuf::from(
+            normalized.into_owned(),
+        )));
+    }
+    Ok(ParsedLocalPath::Relative(parse_relative_path(
+        normalized.as_ref(),
+    )?))
+}
+
+/// Parses a `file://` URL, absolute local path, or safe relative path.
+pub(crate) fn parse_local_path(raw: &str) -> Result<ParsedLocalPath> {
+    parse_local_path_with_decode(raw, true)
+}
+
+fn managed_worktree_parents(st: &State, canon_root: &Path) -> Vec<PathBuf> {
+    let mut parents = Vec::with_capacity(2);
+    if let (Some(parent), Some(name)) = (canon_root.parent(), canon_root.file_name()) {
+        let wt_root = parent.join(".worktrees").join(name);
+        parents.push(canonicalize_local_path(&wt_root).unwrap_or(wt_root));
+    }
+    let canon_state = canonicalize_local_path(&st.dir).unwrap_or_else(|_| st.dir.clone());
+    let legacy_root = canon_state.join("worktrees");
+    parents.push(canonicalize_local_path(&legacy_root).unwrap_or(legacy_root));
+    parents
+}
+
+fn is_managed_session_worktree(
+    managed_parents: &[PathBuf],
+    canon_root: &Path,
+    canon_dir: &Path,
+) -> bool {
+    if canonical_paths_equal(canon_dir, canon_root) || canon_dir.file_name().is_none() {
+        return false;
+    }
+    let Some(parent) = canon_dir.parent() else {
+        return false;
+    };
+    managed_parents
+        .iter()
+        .any(|allowed| canonical_paths_equal(parent, allowed))
+}
+
+/// Returns canonicalized search roots in priority order: session candidate/managed worktrees first,
+/// falling back to the repository root.
+pub(crate) fn session_search_roots(
+    db: &Connection,
+    st: &State,
+    root: &str,
+    requirement: Option<&str>,
+) -> Result<Vec<PathBuf>> {
+    let root_trimmed = root.trim();
+    ensure!(!root_trimmed.is_empty(), "缺少仓库根目录");
+    let canon_root = canonicalize_local_path(Path::new(root_trimmed))
+        .with_context(|| format!("无法访问仓库根目录 {root_trimmed}"))?;
+    ensure!(canon_root.is_dir(), "仓库根目录不是目录");
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !roots
+            .iter()
+            .any(|existing| canonical_paths_equal(existing, &dir))
+        {
+            roots.push(dir);
+        }
+    };
+
+    if let Some(req) = requirement.map(str::trim).filter(|s| !s.is_empty())
+        && let Some((sess_root, sess_dir)) = db
+            .query_row(
+                "SELECT root, dir FROM sessions WHERE id = ?",
+                [req],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+    {
+        let root_matches = sess_root == root_trimmed
+            || canonicalize_local_path(Path::new(&sess_root))
+                .ok()
+                .is_some_and(|p| canonical_paths_equal(&p, &canon_root));
+        if root_matches {
+            let managed_parents = managed_worktree_parents(st, &canon_root);
+            let mut candidates = Vec::new();
+            if let Some(dir) = sess_dir {
+                candidates.push(dir);
+            }
+            let mut wt_stmt = db.prepare_cached(
+                "SELECT dir FROM worktrees
+                 WHERE requirement = ?
+                 ORDER BY CASE WHEN task IS NULL THEN 0 ELSE 1 END, rowid DESC",
+            )?;
+            for dir in wt_stmt.query_map([req], |r| r.get::<_, String>(0))? {
+                candidates.push(dir?);
+            }
+            let mut task_stmt = db.prepare_cached(
+                "SELECT dir FROM tasks
+                 WHERE requirement = ? AND dir IS NOT NULL
+                 ORDER BY ordinal DESC, created_at DESC",
+            )?;
+            for dir in task_stmt.query_map([req], |r| r.get::<_, String>(0))? {
+                candidates.push(dir?);
+            }
+            for raw_dir in candidates {
+                let trimmed = raw_dir.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let dir_path = Path::new(trimmed);
+                if !dir_path.is_absolute() || !dir_path.is_dir() {
+                    continue;
+                }
+                let Ok(canon_dir) = canonicalize_local_path(dir_path) else {
+                    continue;
+                };
+                if canon_dir.is_dir()
+                    && is_managed_session_worktree(&managed_parents, &canon_root, &canon_dir)
+                {
+                    push_unique(canon_dir);
+                }
+            }
+        }
+    }
+
+    push_unique(canon_root);
+    Ok(roots)
+}
+
+fn is_not_found_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn resolve_parsed_local_path(
+    parsed: &ParsedLocalPath,
+    raw: &str,
+    search_roots: Option<&[PathBuf]>,
+) -> Result<PathBuf> {
+    match parsed {
+        ParsedLocalPath::Absolute(abs) => {
+            ensure!(abs.is_absolute(), "路径不是当前系统的绝对路径: {raw}");
+            canonicalize_local_path(abs).with_context(|| format!("无法访问路径 {raw}"))
+        }
+        ParsedLocalPath::Relative(rel) => {
+            let roots = search_roots.context("解析相对路径需要提供仓库根目录")?;
+            for base in roots {
+                let candidate = base.join(rel);
+                match canonicalize_local_path(&candidate) {
+                    Ok(target) => {
+                        ensure!(
+                            canonical_path_within(base, &target),
+                            "路径位于仓库外: {raw}"
+                        );
+                        ensure!(
+                            !is_git_internal_relative(base, &target),
+                            "禁止访问 .git 内部文件: {raw}"
+                        );
+                        return Ok(target);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("无法访问路径 {raw}"));
+                    }
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("路径不存在: {raw}"),
+            ))
+            .with_context(|| format!("无法访问路径 {raw}"))
+        }
+    }
+}
+
+fn strip_parsed_line_col(parsed: &ParsedLocalPath) -> Option<ParsedLocalPath> {
+    match parsed {
+        ParsedLocalPath::Absolute(path) => {
+            let stripped = strip_line_col_suffix(path.to_str()?)?;
+            Some(ParsedLocalPath::Absolute(PathBuf::from(stripped)))
+        }
+        ParsedLocalPath::Relative(path) => {
+            let stripped = strip_line_col_suffix(path.to_str()?)?;
+            parse_relative_path(stripped)
+                .ok()
+                .map(ParsedLocalPath::Relative)
+        }
+    }
+}
+
+/// Resolves a `file://` URL, absolute local path, or repository/worktree-relative path
+/// to an existing canonicalized local path using an existing DB connection.
+pub(crate) fn resolve_local_path_in_db(
+    db: &Connection,
+    st: &State,
+    raw: &str,
+    root: Option<&str>,
+    requirement: Option<&str>,
+) -> Result<PathBuf> {
+    let primary = parse_local_path_with_decode(raw, true)?;
+    let needs_roots = matches!(primary, ParsedLocalPath::Relative(_));
+    let roots = if needs_roots {
+        let root_str = root.context("解析相对路径需要提供仓库根目录")?;
+        Some(session_search_roots(db, st, root_str, requirement)?)
+    } else {
+        None
+    };
+
+    let primary_err = match resolve_parsed_local_path(&primary, raw, roots.as_deref()) {
+        Ok(resolved) => return Ok(resolved),
+        Err(err) if is_not_found_error(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    if !starts_with_file_scheme(raw.trim())
+        && let Ok(literal) = parse_local_path_with_decode(raw, false)
+        && literal != primary
+        && let Ok(resolved) = resolve_parsed_local_path(&literal, raw, roots.as_deref())
+    {
+        return Ok(resolved);
+    }
+
+    if let Some(without_line) = strip_parsed_line_col(&primary)
+        && let Ok(resolved) = resolve_parsed_local_path(&without_line, raw, roots.as_deref())
+    {
+        return Ok(resolved);
+    }
+
+    Err(primary_err)
+}
+
+/// Resolves a `file://` URL, absolute local path, or repository/worktree-relative path
+/// to an existing canonicalized local path.
+pub(crate) fn resolve_local_path(
+    st: &State,
+    raw: &str,
+    root: Option<&str>,
+    requirement: Option<&str>,
+) -> Result<PathBuf> {
+    let primary = parse_local_path_with_decode(raw, true)?;
+    if matches!(primary, ParsedLocalPath::Relative(_)) {
+        return st.read_snapshot(|db| resolve_local_path_in_db(db, st, raw, root, requirement));
+    }
+
+    let primary_err = match resolve_parsed_local_path(&primary, raw, None) {
+        Ok(resolved) => return Ok(resolved),
+        Err(err) if is_not_found_error(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    if !starts_with_file_scheme(raw.trim())
+        && let Ok(literal) = parse_local_path_with_decode(raw, false)
+        && literal != primary
+        && let Ok(resolved) = resolve_parsed_local_path(&literal, raw, None)
+    {
+        return Ok(resolved);
+    }
+
+    if let Some(without_line) = strip_parsed_line_col(&primary)
+        && let Ok(resolved) = resolve_parsed_local_path(&without_line, raw, None)
+    {
+        return Ok(resolved);
+    }
+
+    Err(primary_err)
+}
+
+/// Pure safety classifier determining whether a target should be opened directly or revealed in
+/// the file manager.
+pub(crate) fn classify_local_open_target(path: &Path, is_dir: bool) -> LocalOpenAction {
+    let ext = path.extension().and_then(|e| e.to_str());
+    if is_dir {
+        if ext.is_some_and(|e| {
+            EXECUTABLE_BUNDLE_EXTENSIONS
+                .iter()
+                .any(|bundle| e.eq_ignore_ascii_case(bundle))
+        }) {
+            return LocalOpenAction::Reveal;
+        }
+        return LocalOpenAction::Open;
+    }
+    if ext.is_some_and(|e| {
+        PASSIVE_LOCAL_OPEN_EXTENSIONS
+            .iter()
+            .any(|allowed| e.eq_ignore_ascii_case(allowed))
+    }) {
+        LocalOpenAction::Open
+    } else {
+        LocalOpenAction::Reveal
+    }
+}
+
+/// Validates an existing canonicalized local path and classifies its safe desktop open action.
+pub(crate) fn classify_local_open_path(path: &Path) -> Result<LocalOpenAction> {
+    let meta = fs::metadata(path).with_context(|| format!("无法访问路径 {}", path.display()))?;
+    ensure!(
+        meta.is_dir() || meta.is_file(),
+        "目标不是有效的文件或目录: {}",
+        path.display()
+    );
+    Ok(classify_local_open_target(path, meta.is_dir()))
+}
+
+/// Renders a JSON or binary preview for an already-resolved canonical local image path.
+pub(crate) fn preview_local_file(
+    p: &Path,
+    b: &Value,
+    binary: bool,
+) -> Result<crate::remote_storage::Response> {
+    ensure!(!path_has_git_dir_component(p), "禁止访问 .git 内部文件");
+    let want_binary = binary && b["binary"] == true;
+    let max_dimension = parse_max_dimension(b);
+    let mime = image_mime(p).context("文件不是图片")?;
+    let bytes = read_attachment(p)?;
+    if max_dimension > 0
+        && let Some((thumb_mime, thumb_bytes)) = thumbnail_image(&bytes, max_dimension)
+    {
+        if want_binary {
+            return Ok(crate::remote_storage::Response::Binary(pack_binary_image(
+                thumb_mime,
+                &thumb_bytes,
+            )?));
+        }
+        return Ok(crate::remote_storage::Response::Json(json!({
+            "mime": thumb_mime,
+            "dataUrl": format!("data:{thumb_mime};base64,{}", STANDARD.encode(thumb_bytes)),
+        })));
+    }
+    validate_image(Cursor::new(&bytes), p)?;
+    if want_binary {
+        return Ok(crate::remote_storage::Response::Binary(pack_binary_image(
+            mime, &bytes,
+        )?));
+    }
+    Ok(crate::remote_storage::Response::Json(json!({
+        "mime": mime,
+        "dataUrl": format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+    })))
+}
+
 pub(crate) fn preview_response(
     st: &State,
     b: &Value,
@@ -603,40 +1282,10 @@ pub(crate) fn preview_response(
             max_dimension,
         );
     }
-    let p = Path::new(path);
-    if !want_binary && max_dimension == 0 {
-        let (data, mime, _) = content(p)?;
-        ensure!(mime.starts_with("image/"), "文件不是图片");
-        return Ok(crate::remote_storage::Response::Json(
-            json!({"mime":mime,"dataUrl":format!("data:{mime};base64,{data}")}),
-        ));
-    }
-    let mime = image_mime(p).context("文件不是图片")?;
-    let bytes = read_attachment(p)?;
-    if max_dimension > 0
-        && let Some((thumb_mime, thumb_bytes)) = thumbnail_image(&bytes, max_dimension)
-    {
-        if want_binary {
-            return Ok(crate::remote_storage::Response::Binary(pack_binary_image(
-                thumb_mime,
-                &thumb_bytes,
-            )?));
-        }
-        return Ok(crate::remote_storage::Response::Json(json!({
-            "mime": thumb_mime,
-            "dataUrl": format!("data:{thumb_mime};base64,{}", STANDARD.encode(thumb_bytes)),
-        })));
-    }
-    validate_image(Cursor::new(&bytes), p)?;
-    if want_binary {
-        return Ok(crate::remote_storage::Response::Binary(pack_binary_image(
-            mime, &bytes,
-        )?));
-    }
-    Ok(crate::remote_storage::Response::Json(json!({
-        "mime": mime,
-        "dataUrl": format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
-    })))
+    let root = optional_non_empty_str(b, "root")?;
+    let requirement = optional_non_empty_str(b, "requirement")?;
+    let resolved = resolve_local_path(st, path, root, requirement)?;
+    preview_local_file(&resolved, b, binary)
 }
 fn check_local_attachment(path: &Path) -> (bool, Option<&'static str>) {
     if path.as_os_str().is_empty() || !path.is_absolute() {
@@ -1144,5 +1793,295 @@ mod tests {
         )?;
         assert_eq!(wrong_scope["results"][0]["available"], false);
         Ok(())
+    }
+
+    #[test]
+    fn parse_local_path_handles_file_urls_windows_unix_and_rejects_unsafe_inputs() {
+        let abs_cases = [
+            ("file:///D:/path/img.png", "D:/path/img.png"),
+            ("file://localhost/D:/path/img.png", "D:/path/img.png"),
+            (
+                "file://LOCALHOST/D:/path/img.png?v=1#L10-L20",
+                "D:/path/img.png",
+            ),
+            ("file://D:/path/img.png", "D:/path/img.png"),
+            (
+                "file:///D%3A/my%20dir/%E4%B8%AD%E6%96%87.png?raw=1#fig",
+                "D:/my dir/中文.png",
+            ),
+            (
+                "file:///Users/alice/shot%201.png#L5",
+                "/Users/alice/shot 1.png",
+            ),
+            (
+                "file:///Users/alice/file%231.png#L5",
+                "/Users/alice/file#1.png",
+            ),
+            ("/D:/path/img.png", "D:/path/img.png"),
+            ("/d:/path/doc.md#L10-L20", "d:/path/doc.md"),
+            ("D:/path/img.png?v=2#top", "D:/path/img.png"),
+            (r"D:\path\img.png#L10", r"D:\path\img.png"),
+            (r"\\?\D:\path\img.png?v=1", r"\\?\D:\path\img.png"),
+            ("/Users/alice/img.png#heading", "/Users/alice/img.png"),
+        ];
+        for (input, expected) in abs_cases {
+            let parsed = parse_local_path(input)
+                .unwrap_or_else(|e| panic!("expected ok for {input:?}: {e:#}"));
+            assert_eq!(
+                parsed,
+                ParsedLocalPath::Absolute(PathBuf::from(expected)),
+                "input {input:?}"
+            );
+        }
+
+        let rel_cases = [
+            ("assets/a.png", "assets/a.png"),
+            ("./.local/out.png?raw=1#L1", ".local/out.png"),
+            ("assets/my%20shot.png", "assets/my shot.png"),
+            (r"assets\sub\a.png", "assets/sub/a.png"),
+        ];
+        for (input, expected) in rel_cases {
+            let parsed = parse_local_path(input)
+                .unwrap_or_else(|e| panic!("expected relative ok for {input:?}: {e:#}"));
+            assert_eq!(
+                parsed,
+                ParsedLocalPath::Relative(PathBuf::from(expected)),
+                "input {input:?}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "   ",
+            "#anchor",
+            "file://evil.example/share/img.png",
+            "file:relative.png",
+            "file:///D:/a%00b.png",
+            "file:///D:/%FF.png",
+            "http://example.com/a.png",
+            "https://example.com/a.png",
+            "javascript:alert(1)",
+            "data:image/png;base64,abc",
+            "repo-file:123",
+            "board-file:123",
+            "../outside.png",
+            "assets/../../outside.png",
+            "assets/%2e%2e/outside.png",
+            ".git/config",
+            ".git/fake.png",
+            "sub/.GIT/logo.png",
+            "%2egit/logo.png",
+            "D:relative.png",
+        ] {
+            assert!(
+                parse_local_path(rejected).is_err(),
+                "expected rejection for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_response_supports_file_url_and_worktree_priority_relative_paths() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let state_dir = base.path().join("state");
+        let st = State::open(&state_dir)?;
+
+        let repo = base.path().join("demo-repo");
+        let wt_parent = base.path().join(".worktrees").join("demo-repo");
+        let cand_wt = wt_parent.join("candidate-11111111");
+        let worker_wt = wt_parent.join("worker-22222222");
+        let outside = base.path().join("outside").join("my shots");
+        fs::create_dir_all(repo.join("assets"))?;
+        fs::create_dir_all(repo.join(".git"))?;
+        fs::create_dir_all(cand_wt.join("assets"))?;
+        fs::create_dir_all(worker_wt.join("assets"))?;
+        fs::create_dir_all(&outside)?;
+
+        let root_png = sample_png(64, 64);
+        let cand_png = sample_png(128, 80);
+        let worker_png = sample_png(96, 96);
+        let outside_png = sample_png(260, 140);
+
+        fs::write(repo.join("assets").join("shared.png"), &root_png)?;
+        fs::write(repo.join("assets").join("root-only.png"), &root_png)?;
+        fs::write(repo.join(".git").join("hidden.png"), &root_png)?;
+        fs::write(repo.join("notes.txt"), "plain")?;
+        fs::write(cand_wt.join("assets").join("shared.png"), &cand_png)?;
+        fs::write(worker_wt.join("assets").join("worker-only.png"), &worker_png)?;
+        let outside_file = outside.join("图 1.png");
+        fs::write(&outside_file, &outside_png)?;
+
+        let repo_canon = canonicalize_local_path(&repo)?;
+        let cand_canon = canonicalize_local_path(&cand_wt)?;
+        let worker_canon = canonicalize_local_path(&worker_wt)?;
+        let outside_canon = canonicalize_local_path(&outside_file)?;
+
+        let repo_str = repo_canon.to_string_lossy().into_owned();
+        let cand_str = cand_canon.to_string_lossy().into_owned();
+        let worker_str = worker_canon.to_string_lossy().into_owned();
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES(?)", [&repo_str])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,dir)
+                 VALUES('s1',?,'preview','running',1,'main','base',?)",
+                rusqlite::params![&repo_str, &cand_str],
+            )?;
+            db.execute(
+                "INSERT INTO worktrees(id,requirement,dir,base,task) VALUES('wt-cand','s1',?,'base',NULL)",
+                [&cand_str],
+            )?;
+            db.execute(
+                "INSERT INTO worktrees(id,requirement,dir,base,task) VALUES('wt-work','s1',?,'base','t1')",
+                [&worker_str],
+            )?;
+            Ok(())
+        })?;
+
+        // Candidate worktree takes priority over repository root for relative paths.
+        let shared = attachment(
+            &st,
+            "/attachments/preview",
+            &json!({ "path": "assets/shared.png", "root": repo_str, "requirement": "s1" }),
+        )?;
+        assert_eq!(
+            shared["dataUrl"],
+            format!("data:image/png;base64,{}", STANDARD.encode(&cand_png))
+        );
+
+        // Session managed worker worktree resolves when absent from candidate worktree.
+        let worker_res = attachment(
+            &st,
+            "/attachments/preview",
+            &json!({ "path": "./assets/worker-only.png", "root": repo_str, "requirement": "s1" }),
+        )?;
+        assert_eq!(
+            worker_res["dataUrl"],
+            format!("data:image/png;base64,{}", STANDARD.encode(&worker_png))
+        );
+
+        // Falls back to repository root when absent from session worktrees.
+        let root_res = attachment(
+            &st,
+            "/attachments/preview",
+            &json!({ "path": "assets/root-only.png", "root": repo_str, "requirement": "s1" }),
+        )?;
+        assert_eq!(
+            root_res["dataUrl"],
+            format!("data:image/png;base64,{}", STANDARD.encode(&root_png))
+        );
+
+        // file:// URL with percent-encoded UTF-8, spaces, query, and fragment works for JSON,
+        // thumbnail, and binary frames.
+        let file_url = url::Url::from_file_path(&outside_canon)
+            .expect("valid file url")
+            .to_string();
+        let url_with_frag = format!("{file_url}?v=1#L10-L20");
+        let localhost_url = file_url.replacen("file:///", "file://localhost/", 1);
+        for variant in [&url_with_frag, &localhost_url] {
+            let res = attachment(&st, "/attachments/preview", &json!({ "path": variant }))?;
+            assert_eq!(res["mime"], "image/png");
+            assert_eq!(
+                res["dataUrl"],
+                format!("data:image/png;base64,{}", STANDARD.encode(&outside_png))
+            );
+        }
+
+        let crate::remote_storage::Response::Binary(packed) = preview_response(
+            &st,
+            &json!({ "path": url_with_frag, "maxDimension": 100, "binary": true }),
+            true,
+        )?
+        else {
+            panic!("expected binary response");
+        };
+        let mime_len = usize::from(packed[0]);
+        let decoded = image::load_from_memory(&packed[1 + mime_len..])?;
+        assert!(decoded.width() <= 100 && decoded.height() <= 100);
+
+        #[cfg(windows)]
+        {
+            let slash_drive = format!("/{}", outside_canon.to_string_lossy().replace('\\', "/"));
+            let win_res = attachment(&st, "/attachments/preview", &json!({ "path": slash_drive }))?;
+            assert_eq!(win_res["mime"], "image/png");
+        }
+
+        // Reject traversal, .git internals, and non-image files.
+        for bad in [
+            json!({ "path": "../outside/my shots/图 1.png", "root": repo_str, "requirement": "s1" }),
+            json!({ "path": ".git/hidden.png", "root": repo_str, "requirement": "s1" }),
+            json!({ "path": repo.join(".git").join("hidden.png") }),
+            json!({ "path": "notes.txt", "root": repo_str, "requirement": "s1" }),
+            json!({ "path": "assets/root-only.png" }),
+        ] {
+            assert!(
+                attachment(&st, "/attachments/preview", &bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classify_local_open_target_distinguishes_passive_files_dirs_and_executables() {
+        assert_eq!(
+            classify_local_open_target(Path::new("/tmp/docs"), true),
+            LocalOpenAction::Open
+        );
+        for bundle in ["Evil.app", "Run.workflow", "Inst.pkg"] {
+            assert_eq!(
+                classify_local_open_target(Path::new(bundle), true),
+                LocalOpenAction::Reveal,
+                "bundle {bundle}"
+            );
+        }
+        for passive in [
+            "README.md",
+            "guide.markdown",
+            "notes.txt",
+            "build.log",
+            "report.PDF",
+            "table.csv",
+            "config.json",
+            "ci.yaml",
+            "ci.yml",
+            "Cargo.toml",
+            "pom.xml",
+            "icon.svg",
+            "shot.PNG",
+            "photo.jpg",
+            "photo.jpeg",
+            "anim.webp",
+            "anim.gif",
+            "img.bmp",
+        ] {
+            assert_eq!(
+                classify_local_open_target(Path::new(passive), false),
+                LocalOpenAction::Open,
+                "passive {passive}"
+            );
+        }
+        for unsafe_or_unknown in [
+            "app.exe",
+            "run.bat",
+            "run.cmd",
+            "setup.ps1",
+            "index.js",
+            "macro.vbs",
+            "setup.msi",
+            "deploy.sh",
+            "script.py",
+            "main.rs",
+            "page.html",
+            "shortcut.lnk",
+            "blob.unknown",
+            "Makefile",
+        ] {
+            assert_eq!(
+                classify_local_open_target(Path::new(unsafe_or_unknown), false),
+                LocalOpenAction::Reveal,
+                "reveal {unsafe_or_unknown}"
+            );
+        }
     }
 }

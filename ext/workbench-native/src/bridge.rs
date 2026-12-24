@@ -491,6 +491,52 @@ fn stop_candidate_value(body: &Value) -> Result<Value, JsError> {
     repo::stop_candidate(st, body).map_err(anyhow_error)
 }
 
+fn resolve_local_open_target(
+    st: &State,
+    body: &Value,
+) -> Result<(PathBuf, files::LocalOpenAction)> {
+    anyhow::ensure!(body.is_object(), "请求格式无效");
+    let raw_path = field(body, "path")?;
+    let root = files::optional_non_empty_str(body, "root")?;
+    let requirement = files::optional_non_empty_str(body, "requirement")?;
+    let target = files::resolve_local_path(st, raw_path, root, requirement)?;
+    let action = files::classify_local_open_path(&target)?;
+    Ok((target, action))
+}
+
+async fn open_local_path_value(payload: Value) -> Result<Value, JsError> {
+    let body = normalize_payload(payload);
+    let st = bridge_state().await?;
+    let (target, action) = blocking(move || resolve_local_open_target(&st, &body))
+        .await
+        .map_err(error)?
+        .map_err(anyhow_error)?;
+    match action {
+        files::LocalOpenAction::Open => {
+            open_path(target.clone())
+                .await
+                .map_err(|e| error(format!("打开本地路径失败: {e}")))?;
+        }
+        files::LocalOpenAction::Reveal => {
+            if let Err(reveal_err) = reveal_path(target.clone()).await {
+                if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    open_path(parent.to_path_buf()).await.map_err(|e| {
+                        error(format!(
+                            "定位本地路径失败: {reveal_err}; 打开父目录失败: {e}"
+                        ))
+                    })?;
+                } else {
+                    return Err(error(format!("定位本地路径失败: {reveal_err}")));
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "mode": action.mode_str(),
+        "path": target.to_string_lossy(),
+    }))
+}
+
 fn dispatch_local(st: &Arc<State>, path: &str, body: &Value) -> Result<Value> {
     #[cfg(windows)]
     match path {
@@ -811,6 +857,15 @@ impl Workbench {
                 return Ok(stop_candidate_value(&parsed)?.to_string());
             }
         }
+        if path == "/open-local-path" {
+            let parsed: Value = if payload.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&payload).map_err(|e| error_code("ERR_INVALID_ARGUMENT", e))?
+            };
+            let value = open_local_path_value(parsed).await?;
+            return serde_json::to_string(&value).map_err(error);
+        }
         let payload = if payload.trim().is_empty() {
             "{}".into()
         } else {
@@ -824,6 +879,9 @@ impl Workbench {
         let body = normalize_payload(payload);
         if path == "/coordinator" && body["action"] == "stop-candidate" {
             return stop_candidate_value(&body);
+        }
+        if path == "/open-local-path" {
+            return open_local_path_value(body).await;
         }
         value_request(bridge_state().await?, path, body).await
     }
@@ -1192,6 +1250,117 @@ mod tests {
                     .map(|supported| json!(supported))
                     .as_ref(),
                 "raw={raw_version:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_local_open_target_classifies_files_dirs_file_urls_and_worktree_relative_paths()
+    -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let st = State::open(&base.path().join("state"))?;
+
+        let repo = base.path().join("proj");
+        let cand_wt = base
+            .path()
+            .join(".worktrees")
+            .join("proj")
+            .join("candidate-abcdef01");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(repo.join("docs"))?;
+        std::fs::create_dir_all(repo.join(".git"))?;
+        std::fs::create_dir_all(&cand_wt)?;
+        std::fs::create_dir_all(&outside)?;
+
+        std::fs::write(repo.join("README.md"), "# root")?;
+        std::fs::write(cand_wt.join("README.md"), "# candidate")?;
+        std::fs::write(repo.join(".git").join("config"), "[core]")?;
+        std::fs::write(repo.join("run.sh"), "#!/bin/sh\necho hi\n")?;
+        std::fs::write(repo.join("tool.py"), "print(1)\n")?;
+        std::fs::write(repo.join("setup.ps1"), "Write-Host hi\n")?;
+        std::fs::write(repo.join("app.exe"), b"MZ")?;
+        std::fs::write(repo.join("blob.unknown"), b"data")?;
+        std::fs::write(repo.join("Makefile"), "all:\n")?;
+        let pdf_file = outside.join("report.pdf");
+        std::fs::write(&pdf_file, b"%PDF-1.4")?;
+
+        let repo_canon = files::canonicalize_local_path(&repo)?;
+        let cand_canon = files::canonicalize_local_path(&cand_wt)?;
+        let docs_canon = files::canonicalize_local_path(&repo.join("docs"))?;
+        let pdf_canon = files::canonicalize_local_path(&pdf_file)?;
+        let repo_str = repo_canon.to_string_lossy().into_owned();
+        let cand_str = cand_canon.to_string_lossy().into_owned();
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES(?)", [&repo_str])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,dir)
+                 VALUES('s1',?,'open','running',1,'main','base',?)",
+                rusqlite::params![&repo_str, &cand_str],
+            )?;
+            Ok(())
+        })?;
+
+        // Directory opens directly.
+        let (dir_target, dir_action) =
+            resolve_local_open_target(&st, &json!({ "path": "docs", "root": repo_str }))?;
+        assert_eq!(dir_target, docs_canon);
+        assert_eq!(dir_action, files::LocalOpenAction::Open);
+        assert_eq!(dir_action.mode_str(), "opened");
+
+        // Passive markdown with #L... fragment prefers candidate worktree and opens directly.
+        let (md_target, md_action) = resolve_local_open_target(
+            &st,
+            &json!({ "path": "README.md#L10-L20", "root": repo_str, "requirement": "s1" }),
+        )?;
+        assert_eq!(
+            md_target,
+            files::canonicalize_local_path(&cand_wt.join("README.md"))?
+        );
+        assert_eq!(md_action, files::LocalOpenAction::Open);
+
+        // Outside passive PDF via file:// URL with query & fragment opens directly.
+        let pdf_url = format!(
+            "{}?page=1#L2",
+            url::Url::from_file_path(&pdf_canon).expect("pdf url")
+        );
+        let (pdf_target, pdf_action) = resolve_local_open_target(&st, &json!({ "path": pdf_url }))?;
+        assert_eq!(pdf_target, pdf_canon);
+        assert_eq!(pdf_action, files::LocalOpenAction::Open);
+
+        // Executables, scripts, unknown extensions, and extensionless files are revealed only.
+        for file_name in [
+            "run.sh",
+            "tool.py",
+            "setup.ps1",
+            "app.exe",
+            "blob.unknown",
+            "Makefile",
+        ] {
+            let (_, action) =
+                resolve_local_open_target(&st, &json!({ "path": file_name, "root": repo_str }))?;
+            assert_eq!(
+                action,
+                files::LocalOpenAction::Reveal,
+                "expected reveal for {file_name}"
+            );
+            assert_eq!(action.mode_str(), "revealed");
+        }
+
+        // Missing path, traversal, .git, and unsupported schemes are rejected.
+        for bad in [
+            json!({ "path": "missing.md", "root": repo_str }),
+            json!({ "path": "../outside/report.pdf", "root": repo_str }),
+            json!({ "path": ".git/config", "root": repo_str }),
+            json!({ "path": "https://example.com" }),
+            json!({ "path": "repo-file:abc" }),
+            json!({}),
+        ] {
+            assert!(
+                resolve_local_open_target(&st, &bad).is_err(),
+                "expected error for {bad}"
             );
         }
 

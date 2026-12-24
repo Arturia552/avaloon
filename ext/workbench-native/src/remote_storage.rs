@@ -7,7 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -252,55 +253,484 @@ fn root_visible(db: &Connection, root: &str) -> Result<bool> {
     )?)
 }
 
+enum AuthorizedPreview {
+    StoredHandle,
+    LocalFile(PathBuf),
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|win| win.eq_ignore_ascii_case(needle_lower.as_bytes()))
+}
+
+fn haystack_may_contain_image_ext(haystack: &str) -> bool {
+    ["png", "jpg", "jpeg", "gif", "bmp", "webp"]
+        .iter()
+        .any(|ext| contains_ascii_ci(haystack, ext))
+}
+
+fn build_image_reference_candidates(raw_path: &str, resolved: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.iter().any(|existing| existing == &s) {
+            out.push(s);
+        }
+    };
+    if let Some(native) = resolved.to_str() {
+        push_unique(native.to_owned());
+        let slash = native.replace('\\', "/");
+        push_unique(slash.clone());
+        if crate::files::is_windows_drive_absolute(&slash) {
+            push_unique(format!("/{slash}"));
+        }
+        let trimmed_slash = slash.trim_start_matches('/');
+        push_unique(format!("file:///{trimmed_slash}"));
+        push_unique(format!("file://localhost/{trimmed_slash}"));
+        if slash.contains(' ') {
+            let space_encoded = slash.replace(' ', "%20");
+            if crate::files::is_windows_drive_absolute(&space_encoded) {
+                push_unique(format!("/{space_encoded}"));
+            }
+            let trimmed_enc = space_encoded.trim_start_matches('/');
+            push_unique(format!("file:///{trimmed_enc}"));
+            push_unique(format!("file://localhost/{trimmed_enc}"));
+        }
+    }
+    if let Ok(file_url) = url::Url::from_file_path(resolved) {
+        let encoded = file_url.as_str().to_owned();
+        if let Some(rest) = encoded.strip_prefix("file:///") {
+            push_unique(format!("file://localhost/{rest}"));
+        }
+        push_unique(encoded);
+    }
+    let raw_trimmed = raw_path.trim();
+    if matches!(
+        crate::files::parse_local_path(raw_trimmed),
+        Ok(crate::files::ParsedLocalPath::Absolute(_))
+    ) {
+        push_unique(raw_trimmed.to_owned());
+        let stripped = crate::files::strip_query_and_fragment(raw_trimmed);
+        if !stripped.is_empty() {
+            push_unique(stripped.to_owned());
+        }
+    }
+    out
+}
+
+fn match_has_path_boundaries(haystack: &str, start: usize, end: usize, needle: &str) -> bool {
+    let before_ok = if start == 0 {
+        true
+    } else {
+        let prev = haystack[..start].chars().next_back().unwrap_or(' ');
+        if prev.is_alphanumeric() || matches!(prev, '_' | '-' | '.' | '%') {
+            false
+        } else if needle.starts_with('/')
+            || needle.starts_with('\\')
+            || needle
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
+        {
+            !matches!(prev, '/' | '\\' | ':')
+        } else {
+            !matches!(prev, '/' | '\\')
+        }
+    };
+    if !before_ok {
+        return false;
+    }
+    if end == haystack.len() {
+        return true;
+    }
+    let mut chars = haystack[end..].chars();
+    let next = chars.next().unwrap_or(' ');
+    if next.is_alphanumeric() || matches!(next, '_' | '-' | '/' | '\\' | '%') {
+        false
+    } else if next == '.' {
+        !chars.next().is_some_and(char::is_alphanumeric)
+    } else {
+        true
+    }
+}
+
+fn contains_candidate_with_boundaries(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // ASCII case-folding preserves UTF-8 byte offsets 1-to-1.
+        let hay_lower = haystack.to_ascii_lowercase();
+        let needle_lower = needle.to_ascii_lowercase();
+        let mut offset = 0;
+        while let Some(rel) = hay_lower[offset..].find(&needle_lower) {
+            let start = offset + rel;
+            let end = start + needle_lower.len();
+            if match_has_path_boundaries(haystack, start, end, needle) {
+                return true;
+            }
+            offset = start + 1;
+            while offset < hay_lower.len() && !hay_lower.is_char_boundary(offset) {
+                offset += 1;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let mut offset = 0;
+        while let Some(rel) = haystack[offset..].find(needle) {
+            let start = offset + rel;
+            let end = start + needle.len();
+            if match_has_path_boundaries(haystack, start, end, needle) {
+                return true;
+            }
+            offset = start + 1;
+            while offset < haystack.len() && !haystack.is_char_boundary(offset) {
+                offset += 1;
+            }
+        }
+        false
+    }
+}
+
+fn token_resolves_to_image(token: &str, resolved: &Path) -> bool {
+    let trimmed = token.trim().trim_end_matches([
+        '.', ',', ';', '。', '，', '、', '；', '：', '）', '】', '」', '』', '”', '’',
+    ]);
+    if trimmed.is_empty() || !haystack_may_contain_image_ext(trimmed) {
+        return false;
+    }
+    let Ok(crate::files::ParsedLocalPath::Absolute(parsed)) = crate::files::parse_local_path(trimmed)
+    else {
+        return false;
+    };
+    if !parsed.is_absolute() {
+        return false;
+    }
+    if crate::files::canonical_paths_equal(&parsed, resolved) {
+        return true;
+    }
+    crate::files::canonicalize_local_path(&parsed)
+        .is_ok_and(|canon| crate::files::canonical_paths_equal(&canon, resolved))
+}
+
+fn extracted_links_reference_image(haystack: &str, resolved: &Path) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b']' && bytes[i + 1] == b'(' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'<' {
+                let start = j + 1;
+                if let Some(close_rel) = bytes[start..]
+                    .iter()
+                    .position(|&b| b == b'>' || b == b'\n' || b == b'\r')
+                {
+                    let end = start + close_rel;
+                    if bytes[end] == b'>'
+                        && token_resolves_to_image(&haystack[start..end], resolved)
+                    {
+                        return true;
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            } else {
+                let start = j;
+                let mut depth = 0usize;
+                let mut end = start;
+                while end < bytes.len() {
+                    match bytes[end] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        b if b.is_ascii_whitespace() => break,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                if end > start && token_resolves_to_image(&haystack[start..end], resolved) {
+                    return true;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let mut pos = 0;
+    while pos + 7 <= bytes.len() {
+        if bytes[pos..pos + 7].eq_ignore_ascii_case(b"file://") {
+            let mut end = pos + 7;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_whitespace()
+                    || matches!(b, b')' | b']' | b'>' | b'"' | b'\'' | b'`' | b',' | b';')
+                {
+                    break;
+                }
+                end += 1;
+            }
+            if haystack.is_char_boundary(pos)
+                && haystack.is_char_boundary(end)
+                && token_resolves_to_image(&haystack[pos..end], resolved)
+            {
+                return true;
+            }
+            pos = end;
+            continue;
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn text_references_image(haystack: &str, candidates: &[String], resolved: &Path) -> bool {
+    if haystack.is_empty() || !haystack_may_contain_image_ext(haystack) {
+        return false;
+    }
+    candidates
+        .iter()
+        .any(|needle| contains_candidate_with_boundaries(haystack, needle))
+        || extracted_links_reference_image(haystack, resolved)
+}
+
+fn json_value_references_image(value: &Value, candidates: &[String], resolved: &Path) -> bool {
+    match value {
+        Value::String(s) => text_references_image(s, candidates, resolved),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_value_references_image(item, candidates, resolved)),
+        Value::Object(map) => map
+            .values()
+            .any(|val| json_value_references_image(val, candidates, resolved)),
+        _ => false,
+    }
+}
+
+fn json_or_text_references_image(raw: &str, candidates: &[String], resolved: &Path) -> bool {
+    if raw.is_empty() || !haystack_may_contain_image_ext(raw) {
+        return false;
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => json_value_references_image(&value, candidates, resolved),
+        Err(_) => text_references_image(raw, candidates, resolved),
+    }
+}
+
+fn session_references_image(
+    db: &Connection,
+    requirement: &str,
+    raw_path: &str,
+    resolved: &Path,
+) -> Result<bool> {
+    let candidates = build_image_reference_candidates(raw_path, resolved);
+
+    // Exclude remote user messages (`author_device IS NOT NULL`) so a remote device cannot
+    // self-vouch arbitrary host image paths outside the repository via `/coordinator` discuss.
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT content FROM messages
+             WHERE requirement=? AND NOT (role='user' AND author_device IS NOT NULL)
+               AND length(content)>0",
+        )?;
+        let mut rows = stmt.query([requirement])?;
+        while let Some(row) = rows.next()? {
+            let content: String = row.get(0)?;
+            if text_references_image(&content, &candidates, resolved) {
+                return Ok(true);
+            }
+        }
+    }
+
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT body FROM board_posts WHERE requirement=? AND length(body)>0",
+        )?;
+        let mut rows = stmt.query([requirement])?;
+        while let Some(row) = rows.next()? {
+            let body: String = row.get(0)?;
+            if text_references_image(&body, &candidates, resolved) {
+                return Ok(true);
+            }
+        }
+    }
+
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT event FROM timeline WHERE requirement=? AND length(event)>0",
+        )?;
+        let mut rows = stmt.query([requirement])?;
+        while let Some(row) = rows.next()? {
+            let event: String = row.get(0)?;
+            if json_or_text_references_image(&event, &candidates, resolved) {
+                return Ok(true);
+            }
+        }
+    }
+
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT content FROM timeline_outputs WHERE requirement=? AND length(content)>0",
+        )?;
+        let mut rows = stmt.query([requirement])?;
+        while let Some(row) = rows.next()? {
+            let content: String = row.get(0)?;
+            if text_references_image(&content, &candidates, resolved) {
+                return Ok(true);
+            }
+        }
+    }
+
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT error FROM tasks WHERE requirement=? AND error IS NOT NULL AND length(error)>0",
+        )?;
+        let mut rows = stmt.query([requirement])?;
+        while let Some(row) = rows.next()? {
+            let error: String = row.get(0)?;
+            if text_references_image(&error, &candidates, resolved) {
+                return Ok(true);
+            }
+        }
+    }
+
+    if let Some((analysis, question)) = db
+        .query_row(
+            "SELECT analysis, question FROM sessions WHERE id=?",
+            [requirement],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+    {
+        if analysis
+            .as_deref()
+            .is_some_and(|text| text_references_image(text, &candidates, resolved))
+            || question
+                .as_deref()
+                .is_some_and(|text| text_references_image(text, &candidates, resolved))
+        {
+            return Ok(true);
+        }
+    }
+
+    {
+        let mut stmt = db.prepare_cached(
+            "SELECT summary, findings FROM candidate_reviews WHERE requirement=?",
+        )?;
+        let mut rows = stmt.query([requirement])?;
+        while let Some(row) = rows.next()? {
+            let summary: Option<String> = row.get(0)?;
+            let findings: String = row.get(1)?;
+            if summary
+                .as_deref()
+                .is_some_and(|text| text_references_image(text, &candidates, resolved))
+                || json_or_text_references_image(&findings, &candidates, resolved)
+            {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 fn authorized_preview_path(
     db: &Connection,
-    handle: &str,
-) -> Result<Option<String>> {
-    if let Some(board_id) = handle.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX) {
+    st: &State,
+    body: &Value,
+) -> Result<AuthorizedPreview> {
+    let raw_path = field(body, "path")?;
+    if let Some(board_id) = raw_path.strip_prefix(crate::repo::board::BOARD_FILE_PREFIX) {
         ensure!(!board_id.is_empty(), "无效的公告板附件标识");
         crate::repo::board::attachments::load_file_for_listed_project(db, board_id)?
             .context("无权读取公告板附件")?;
-        return Ok(None);
+        return Ok(AuthorizedPreview::StoredHandle);
     }
-    let id = handle
-        .strip_prefix("repo-file:")
-        .context("需要仓库附件标识")?;
-    let slot = if let Some(reference) = id.strip_prefix("legacy/") {
-        Some(reference.split_once('/').context("需要消息附件标识")?)
-    } else if let Some(reference) = id.strip_prefix("legacy:") {
-        Some(reference.split_once(':').context("需要消息附件标识")?)
-    } else {
-        None
-    };
-    let path: Option<String> = if let Some((message, index)) = slot {
-        let index: usize = index.parse().context("无效附件索引")?;
-        // Only native desktop sends recorded local paths. Imported messages cannot vouch for a path on this host.
-        let raw: String = db.query_row(
-            "SELECT m.attachments FROM messages m
-             JOIN sessions s ON s.id=m.requirement JOIN listed_projects USING(root)
-             WHERE m.id=? AND m.role='user' AND m.author_device IS NULL AND s.handoff_from_pc IS NULL",
-            [message.parse::<i64>()?],
-            |r| r.get(0)
-        ).context("无权读取仓库附件")?;
-        let attachments = crate::repo::viewmodel::parse_attachments(Some(&raw));
-        let item = attachments.get(index).context("图片不可用")?;
-        let path = field(item, "path")?;
-        let local = Path::new(path);
-        ensure!(
-            local.is_absolute() && crate::files::image_mime(local).is_some(),
-            "附件不是桌面图片"
-        );
-        Some(path.to_owned())
-    } else {
+    if let Some(id) = raw_path.strip_prefix(crate::uploads::REPO_FILE_PREFIX) {
+        let slot = if let Some(reference) = id.strip_prefix("legacy/") {
+            Some(reference.split_once('/').context("需要消息附件标识")?)
+        } else if let Some(reference) = id.strip_prefix("legacy:") {
+            Some(reference.split_once(':').context("需要消息附件标识")?)
+        } else {
+            None
+        };
+        if let Some((message, index)) = slot {
+            let index: usize = index.parse().context("无效附件索引")?;
+            // Only native desktop sends recorded local paths. Imported messages cannot vouch for a path on this host.
+            let raw: String = db
+                .query_row(
+                    "SELECT m.attachments FROM messages m
+                     JOIN sessions s ON s.id=m.requirement JOIN listed_projects USING(root)
+                     WHERE m.id=? AND m.role='user' AND m.author_device IS NULL AND s.handoff_from_pc IS NULL",
+                    [message.parse::<i64>()?],
+                    |r| r.get(0),
+                )
+                .context("无权读取仓库附件")?;
+            let attachments = crate::repo::viewmodel::parse_attachments(Some(&raw));
+            let item = attachments.get(index).context("图片不可用")?;
+            let path = field(item, "path")?;
+            let local = Path::new(path);
+            ensure!(
+                local.is_absolute() && crate::files::image_mime(local).is_some(),
+                "附件不是桌面图片"
+            );
+            return Ok(AuthorizedPreview::LocalFile(local.to_path_buf()));
+        }
         db.query_row(
             "SELECT 1 FROM message_files f JOIN messages m ON m.id=f.message
              JOIN sessions s ON s.id=m.requirement JOIN listed_projects USING(root) WHERE f.id=?",
             [id],
-            |_| Ok(None),
+            |_| Ok(()),
         )
-        .context("无权读取仓库附件")?
-    };
-    Ok(path)
+        .context("无权读取仓库附件")?;
+        return Ok(AuthorizedPreview::StoredHandle);
+    }
+
+    let canonical_root = authorized_root(db, field(body, "root")?)?;
+    let requirement = crate::files::optional_non_empty_str(body, "requirement")?;
+    if let Some(rid) = requirement {
+        authorize_session(db, &canonical_root, rid)?;
+    }
+
+    let resolved = crate::files::resolve_local_path_in_db(
+        db,
+        st,
+        raw_path,
+        Some(&canonical_root),
+        requirement,
+    )?;
+    ensure!(
+        !crate::files::path_has_git_dir_component(&resolved),
+        "禁止访问 .git 内部文件"
+    );
+    let meta = fs::metadata(&resolved).context("图片不存在或无法访问")?;
+    ensure!(meta.is_file(), "目标不是普通文件");
+    ensure!(crate::files::image_mime(&resolved).is_some(), "文件不是图片");
+
+    let allowed_roots =
+        crate::files::session_search_roots(db, st, &canonical_root, requirement)?;
+    let in_allowed_root = allowed_roots
+        .iter()
+        .any(|base| crate::files::canonical_path_within(base, &resolved));
+    let referenced_in_session = !in_allowed_root
+        && match requirement {
+            Some(rid) => session_references_image(db, rid, raw_path, &resolved)?,
+            None => false,
+        };
+    ensure!(in_allowed_root || referenced_in_session, "无权读取图片");
+    Ok(AuthorizedPreview::LocalFile(resolved))
 }
 
 fn authorize_reused_repo_file(
@@ -443,9 +873,10 @@ pub fn request_response_with_conn(
         let dispatched = bridge::dispatch_with_conn(st, route, &body, Some(device.id), conn_id)?;
         return Ok(Response::Json(dispatched));
     }
-    let (grant, upload_image) = st.read_snapshot(|db| {
+    let (grant, upload_image, preview_local_file) = st.read_snapshot(|db| {
         let grant = authorize_grant(db, device)?;
         ensure!(body.is_object(), "请求格式无效");
+        let mut preview_local = None;
         match route {
             "/projects" => {}
             "/agent-options" => {
@@ -620,15 +1051,16 @@ pub fn request_response_with_conn(
                 if body.get("handle").is_some() {
                     let img =
                         crate::uploads::read_image(db, st, device.id, field(&body, "handle")?)?;
-                    return Ok((grant, Some(img)));
+                    return Ok((grant, Some(img), None));
                 }
-                if let Some(local) = authorized_preview_path(db, field(&body, "path")?)? {
-                    body["path"] = json!(local);
+                if let AuthorizedPreview::LocalFile(local) = authorized_preview_path(db, st, &body)?
+                {
+                    preview_local = Some(local);
                 }
             }
             _ => bail!("此操作仅限桌面"),
         }
-        Ok((grant, None))
+        Ok((grant, None, preview_local))
     })?;
 
     if let Some((mime, bytes)) = upload_image {
@@ -645,6 +1077,9 @@ pub fn request_response_with_conn(
         )?));
     }
     if route == "/attachments/preview" {
+        if let Some(local) = preview_local_file {
+            return crate::files::preview_local_file(&local, &body, binary);
+        }
         return crate::files::preview_response(st, &body, binary);
     }
 
@@ -1470,6 +1905,314 @@ mod tests {
         projects(&st, "/projects/remove", &json!({"root": root_a}))?;
         let revoked = request(&st, &mobile, "/memory/list", json!({"root": root_a})).unwrap_err();
         assert_eq!(revoked.to_string(), "仓库不在桌面列表中");
+        Ok(())
+    }
+
+    #[test]
+    fn remote_preview_authorizes_repo_worktree_and_session_referenced_images_while_blocking_unauthorized()
+    -> Result<()> {
+        use crate::repo::board::{
+            self, BoardAuthorKind, BoardCircuitLimits, BoardPostInput, BoardPostKind,
+        };
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let make_png = |r: u8, g: u8, b: u8| -> Result<Vec<u8>> {
+            let mut out = Cursor::new(Vec::new());
+            RgbImage::from_pixel(160, 100, Rgb([r, g, b])).write_to(&mut out, ImageFormat::Png)?;
+            Ok(out.into_inner())
+        };
+
+        let base = tempfile::tempdir()?;
+        let state_dir = base.path().join("state");
+        let st = State::open(&state_dir)?;
+
+        let listed_repo = base.path().join("listed-repo");
+        let unlisted_repo = base.path().join("unlisted-repo");
+        let cand_wt = base
+            .path()
+            .join(".worktrees")
+            .join("listed-repo")
+            .join("candidate-12345678");
+        let outside = base.path().join("outside").join("agent output");
+        fs::create_dir_all(listed_repo.join("assets"))?;
+        fs::create_dir_all(listed_repo.join(".git"))?;
+        fs::create_dir_all(listed_repo.join("src"))?;
+        fs::create_dir_all(unlisted_repo.join("assets"))?;
+        fs::create_dir_all(cand_wt.join("assets"))?;
+        fs::create_dir_all(&outside)?;
+
+        let repo_png = make_png(10, 20, 30)?;
+        let wt_png = make_png(40, 50, 60)?;
+        let msg_png = make_png(70, 80, 90)?;
+        let board_png = make_png(100, 110, 120)?;
+        let timeline_png = make_png(130, 140, 150)?;
+        let other_png = make_png(160, 170, 180)?;
+        let secret_png = make_png(190, 200, 210)?;
+
+        fs::write(listed_repo.join("assets").join("repo.png"), &repo_png)?;
+        fs::write(listed_repo.join(".git").join("hidden.png"), &secret_png)?;
+        fs::write(listed_repo.join("src").join("lib.rs"), "pub fn hi() {}")?;
+        fs::write(
+            unlisted_repo.join("assets").join("unlisted.png"),
+            &secret_png,
+        )?;
+        fs::write(cand_wt.join("assets").join("wt.png"), &wt_png)?;
+
+        let msg_img = outside.join("会话 图.png");
+        let board_img = outside.join("board.png");
+        let timeline_img = outside.join("timeline.png");
+        let other_img = outside.join("other_session.png");
+        let secret_img = outside.join("unreferenced.png");
+        let injected_img = outside.join("remote_injected.png");
+        let outside_txt = outside.join("note.txt");
+        fs::write(&msg_img, &msg_png)?;
+        fs::write(&board_img, &board_png)?;
+        fs::write(&timeline_img, &timeline_png)?;
+        fs::write(&other_img, &other_png)?;
+        fs::write(&secret_img, &secret_png)?;
+        fs::write(&injected_img, &secret_png)?;
+        fs::write(&outside_txt, "not an image")?;
+
+        let listed_root = crate::files::canonicalize_local_path(&listed_repo)?
+            .to_string_lossy()
+            .into_owned();
+        let unlisted_root = crate::files::canonicalize_local_path(&unlisted_repo)?
+            .to_string_lossy()
+            .into_owned();
+        let cand_dir = crate::files::canonicalize_local_path(&cand_wt)?
+            .to_string_lossy()
+            .into_owned();
+        let msg_canon = crate::files::canonicalize_local_path(&msg_img)?;
+        let board_canon = crate::files::canonicalize_local_path(&board_img)?;
+        let timeline_canon = crate::files::canonicalize_local_path(&timeline_img)?;
+        let other_canon = crate::files::canonicalize_local_path(&other_img)?;
+        let secret_canon = crate::files::canonicalize_local_path(&secret_img)?;
+        let injected_canon = crate::files::canonicalize_local_path(&injected_img)?;
+        let git_hidden_canon =
+            crate::files::canonicalize_local_path(&listed_repo.join(".git").join("hidden.png"))?;
+        let outside_txt_canon = crate::files::canonicalize_local_path(&outside_txt)?;
+
+        let msg_file_url = url::Url::from_file_path(&msg_canon)
+            .expect("msg file url")
+            .to_string();
+        let board_slash = board_canon.to_string_lossy().replace('\\', "/");
+        let timeline_native = timeline_canon.to_string_lossy().into_owned();
+        let other_url = url::Url::from_file_path(&other_canon)
+            .expect("other file url")
+            .to_string();
+        let injected_url = url::Url::from_file_path(&injected_canon)
+            .expect("injected file url")
+            .to_string();
+        let git_hidden_url = url::Url::from_file_path(&git_hidden_canon)
+            .expect("git hidden url")
+            .to_string();
+        let outside_txt_url = url::Url::from_file_path(&outside_txt_canon)
+            .expect("outside txt url")
+            .to_string();
+
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO projects(root) VALUES(?), (?)",
+                params![&listed_root, &unlisted_root],
+            )?;
+            db.execute("INSERT INTO listed_projects(root) VALUES(?)", [&listed_root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,dir) VALUES
+                   ('s1',?,'listed-1','running',1,'main','base',?),
+                   ('s2',?,'listed-2','running',1,'main','base',NULL),
+                   ('su',?,'unlisted','running',1,'main','base',NULL)",
+                params![&listed_root, &cand_dir, &listed_root, &unlisted_root],
+            )?;
+            db.execute(
+                "INSERT INTO worktrees(id,requirement,dir,base,task) VALUES('wt1','s1',?,'base',NULL)",
+                [&cand_dir],
+            )?;
+            db.execute_batch(
+                "INSERT INTO remote_devices(id,name,public_key,kind,created_at,last_seen_at) VALUES
+                   ('phone','Phone','pk-phone','mobile',1,1),
+                   ('owner','Owner PC','pk-owner','owner_pc',1,1);",
+            )?;
+            // Lead message referencing generated image, plus git/txt paths that must still stay blocked.
+            let lead_md = format!(
+                "已生成预览：![图]({msg_file_url}?v=1)\n内部：{git_hidden_url}\n文本：{outside_txt_url}"
+            );
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s1','lead',?)",
+                [&lead_md],
+            )?;
+            // Remote user message must not self-vouch arbitrary host image files.
+            let remote_md = format!("请看 {injected_url}");
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,author_device) VALUES('s1','user',?,'phone')",
+                [&remote_md],
+            )?;
+            // Other session message referencing other_img.
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s2','lead',?)",
+                [&format!("![other]({other_url})")],
+            )?;
+            // Board post referencing board_img.
+            board::create_post(
+                db,
+                &BoardPostInput {
+                    requirement: "s1".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Worker,
+                    author_task_id: None,
+                    author_key: "ui-worker".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Handoff,
+                    body: format!("截图已输出到 {board_slash}"),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &BoardCircuitLimits::default(),
+            )?;
+            // Timeline JSON event referencing timeline_img (verifies JSON escaping decode).
+            let evt = json!({
+                "kind": "summary",
+                "text": format!("saved screenshot to {timeline_native}"),
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO timeline(requirement,at,event) VALUES('s1',100,?)",
+                [&evt],
+            )?;
+            Ok(())
+        })?;
+
+        let mobile = Device {
+            id: "phone",
+            public_key: "pk-phone",
+        };
+        let owner = Device {
+            id: "owner",
+            public_key: "pk-owner",
+        };
+
+        for device in [mobile, owner] {
+            // (a) Repository relative image allowed.
+            let repo_res = request(
+                &st,
+                &device,
+                "/attachments/preview",
+                json!({ "path": "assets/repo.png", "root": listed_root }),
+            )?;
+            assert_eq!(
+                repo_res["dataUrl"],
+                format!("data:image/png;base64,{}", STANDARD.encode(&repo_png))
+            );
+
+            // (a) Session managed worktree relative image allowed (and binary thumbnail works).
+            let Response::Binary(packed) = request_response(
+                &st,
+                &device,
+                "/attachments/preview",
+                json!({
+                    "path": "assets/wt.png",
+                    "root": listed_root,
+                    "requirement": "s1",
+                    "maxDimension": 80,
+                    "binary": true
+                }),
+                true,
+            )?
+            else {
+                panic!("expected binary response");
+            };
+            let mime_len = usize::from(packed[0]);
+            let decoded = image::load_from_memory(&packed[1 + mime_len..])?;
+            assert!(decoded.width() <= 80 && decoded.height() <= 80);
+
+            // (b) Session-referenced outside images in messages / board_posts / timeline allowed.
+            for (path_val, expected_bytes) in [
+                (format!("{msg_file_url}#L1"), &msg_png),
+                (board_canon.to_string_lossy().into_owned(), &board_png),
+                (timeline_native.clone(), &timeline_png),
+            ] {
+                let res = request(
+                    &st,
+                    &device,
+                    "/attachments/preview",
+                    json!({ "path": path_val, "root": listed_root, "requirement": "s1" }),
+                )?;
+                assert_eq!(
+                    res["dataUrl"],
+                    format!("data:image/png;base64,{}", STANDARD.encode(expected_bytes))
+                );
+            }
+
+            // Rejections: unreferenced outside image, cross-session image, missing requirement for
+            // outside image, remote-user self-vouched image, unlisted repo, mismatched requirement,
+            // .git internals, parent traversal, and non-image files.
+            for (label, body) in [
+                (
+                    "unreferenced outside",
+                    json!({ "path": secret_canon.to_string_lossy(), "root": listed_root, "requirement": "s1" }),
+                ),
+                (
+                    "other session image",
+                    json!({ "path": other_url, "root": listed_root, "requirement": "s1" }),
+                ),
+                (
+                    "outside image without requirement",
+                    json!({ "path": msg_file_url, "root": listed_root }),
+                ),
+                (
+                    "remote user self-vouched image",
+                    json!({ "path": injected_url, "root": listed_root, "requirement": "s1" }),
+                ),
+                (
+                    "unlisted repo",
+                    json!({ "path": "assets/unlisted.png", "root": unlisted_root }),
+                ),
+                (
+                    "cross-repo requirement",
+                    json!({ "path": "assets/repo.png", "root": listed_root, "requirement": "su" }),
+                ),
+                (
+                    "relative .git image",
+                    json!({ "path": ".git/hidden.png", "root": listed_root, "requirement": "s1" }),
+                ),
+                (
+                    "absolute .git image even if referenced",
+                    json!({ "path": git_hidden_url, "root": listed_root, "requirement": "s1" }),
+                ),
+                (
+                    "parent traversal",
+                    json!({ "path": "../outside/agent output/board.png", "root": listed_root, "requirement": "s1" }),
+                ),
+                (
+                    "non-image repo file",
+                    json!({ "path": "src/lib.rs", "root": listed_root, "requirement": "s1" }),
+                ),
+                (
+                    "non-image outside file even if referenced",
+                    json!({ "path": outside_txt_url, "root": listed_root, "requirement": "s1" }),
+                ),
+            ] {
+                assert!(
+                    request(&st, &device, "/attachments/preview", body).is_err(),
+                    "expected rejection for {label} ({})",
+                    device.id
+                );
+            }
+
+            // /open-local-path remains desktop-only and rejected over remote_storage.
+            let open_err = request(
+                &st,
+                &device,
+                "/open-local-path",
+                json!({ "path": listed_root }),
+            )
+            .unwrap_err();
+            assert_eq!(open_err.to_string(), "此操作仅限桌面");
+        }
+
         Ok(())
     }
 }
