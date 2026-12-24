@@ -13,6 +13,10 @@ use crate::{
             BoardSleepInput, COORDINATOR_KEY, MAX_BOARD_ATTACHMENTS, MAX_POST_BODY_CHARS,
             MAX_READ_LIMIT, MAX_SLEEP_REASON_CHARS,
         },
+        context_recall::{
+            self, ContextReadRequest, ContextSearchQuery, RecallItemSource, RecallScope,
+            RecallSearchSource,
+        },
         memory::{
             self, ProposeRepoMemoryInput, RepoMemoryKind, RepoMemoryQuery, RepoMemoryStatus,
         },
@@ -33,6 +37,8 @@ pub(crate) const BOARD_MCP_TOOL_NAMES: &[&str] = &[
     "board_sleep",
     "memory_read",
     "memory_propose",
+    "context_search",
+    "context_read",
 ];
 
 /// Maximum number of MCP `image` content blocks appended to a single `board_read` response.
@@ -75,6 +81,10 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
     let all_kinds: Vec<&str> = BoardPostKind::ALL.iter().map(|k| k.as_str()).collect();
     let all_memory_kinds: Vec<&str> = RepoMemoryKind::ALL.iter().map(|k| k.as_str()).collect();
     let all_memory_statuses: Vec<&str> = RepoMemoryStatus::ALL.iter().map(|s| s.as_str()).collect();
+    let all_recall_search_sources: Vec<&str> =
+        RecallSearchSource::ALL.iter().map(|s| s.as_str()).collect();
+    let all_recall_item_sources: Vec<&str> =
+        RecallItemSource::ALL.iter().map(|s| s.as_str()).collect();
 
     let mut read_props = serde_json::Map::new();
     read_props.insert(
@@ -384,6 +394,101 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         }));
     }
 
+    tools.push(json!({
+        "name": "context_search",
+        "description": "Search lossless historical session records (messages, board posts, verification/timeline events) and active repository memories within the current session and repository scope. Uses FTS5 trigram search with automatic short-term fallback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": context_recall::MAX_QUERY_CHARS,
+                    "description": "Search query text (supports CJK, English, code symbols, and short 1-2 character terms)."
+                },
+                "sources": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": all_recall_search_sources
+                    },
+                    "description": "Optional corpus filters. Omit or pass an empty array to search all buckets."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": context_recall::MAX_SEARCH_LIMIT,
+                    "description": format!(
+                        "Maximum number of search hits to return (1..={}, defaults to {}).",
+                        context_recall::MAX_SEARCH_LIMIT,
+                        context_recall::DEFAULT_SEARCH_LIMIT
+                    )
+                },
+                "beforeId": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional inclusive upper ID bound for messages, board, verification, and timeline records."
+                },
+                "afterId": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional exclusive lower ID bound for messages, board, verification, and timeline records."
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "context_read",
+        "description": "Read the full lossless content of a specific session record, repository memory, or current session capsule with UTF-8 character pagination.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "enum": all_recall_item_sources,
+                    "description": "Record source bucket to read from."
+                },
+                "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Record identifier returned by context_search (required for message, board_post, timeline, memory; optional for capsule)."
+                },
+                "offsetChars": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Zero-based UTF-8 character offset into the full item content. Defaults to 0."
+                },
+                "maxChars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": context_recall::MAX_READ_MAX_CHARS,
+                    "description": format!(
+                        "Maximum UTF-8 characters to return per page (1..={}, defaults to {}).",
+                        context_recall::MAX_READ_MAX_CHARS,
+                        context_recall::DEFAULT_READ_MAX_CHARS
+                    )
+                }
+            },
+            "required": ["source"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    }));
+
     for tool in &mut tools {
         tool["_meta"] = json!({ "antigravity/alwaysLoad": true });
     }
@@ -469,6 +574,31 @@ struct MemoryProposeToolArgs {
     supersedes_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContextSearchToolArgs {
+    query: String,
+    #[serde(default)]
+    sources: Vec<RecallSearchSource>,
+    limit: Option<usize>,
+    #[serde(alias = "before_id")]
+    before_id: Option<i64>,
+    #[serde(alias = "after_id")]
+    after_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContextReadToolArgs {
+    source: RecallItemSource,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, alias = "offset_chars")]
+    offset_chars: usize,
+    #[serde(alias = "max_chars")]
+    max_chars: Option<usize>,
+}
+
 pub(super) async fn handle_tools_call(
     st: &Arc<State>,
     record: &Arc<BoardTokenSpec>,
@@ -525,6 +655,8 @@ pub(super) async fn handle_tools_call(
         "board_sleep" => exec_board_sleep(&st, &record, arguments),
         "memory_read" => exec_memory_read(&st, &record, arguments),
         "memory_propose" => exec_memory_propose(&st, &record, arguments),
+        "context_search" => exec_context_search(&st, &record, arguments),
+        "context_read" => exec_context_read(&st, &record, arguments),
         _ => unreachable!(),
     })
     .await;
@@ -879,6 +1011,114 @@ fn exec_memory_propose(st: &Arc<State>, record: &BoardTokenSpec, arguments: Valu
             "pendingProposalCount": pending_proposal_count,
             "maxPendingProposals": memory::MAX_PENDING_PROPOSALS_PER_REPO,
         })),
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn exec_context_search(
+    st: &Arc<State>,
+    record: &BoardTokenSpec,
+    arguments: Value,
+) -> Result<Value> {
+    let args: ContextSearchToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("context_search 参数无效: {err}"))),
+    };
+    if args.query.trim().is_empty() {
+        return Ok(tool_err("context_search 参数无效: query 不能为空"));
+    }
+    if args.query.contains('\0') {
+        return Ok(tool_err("context_search 参数无效: query 包含非法空字符"));
+    }
+    if args.query.chars().count() > context_recall::MAX_QUERY_CHARS {
+        return Ok(tool_err(format!(
+            "context_search 参数无效: query 超过字数上限 ({})",
+            context_recall::MAX_QUERY_CHARS
+        )));
+    }
+    if let Some(limit) = args.limit
+        && !(1..=context_recall::MAX_SEARCH_LIMIT).contains(&limit)
+    {
+        return Ok(tool_err(format!(
+            "context_search 参数无效: limit 必须在 1..={} 之间",
+            context_recall::MAX_SEARCH_LIMIT
+        )));
+    }
+    if let Some(before_id) = args.before_id
+        && before_id < 1
+    {
+        return Ok(tool_err("context_search 参数无效: beforeId 必须 >= 1"));
+    }
+    if let Some(after_id) = args.after_id
+        && after_id < 0
+    {
+        return Ok(tool_err("context_search 参数无效: afterId 不能为负数"));
+    }
+    if let (Some(before_id), Some(after_id)) = (args.before_id, args.after_id)
+        && before_id <= after_id
+    {
+        return Ok(tool_err(
+            "context_search 参数无效: beforeId 必须大于 afterId",
+        ));
+    }
+
+    let query = ContextSearchQuery {
+        query: args.query,
+        sources: args.sources,
+        limit: args.limit,
+        before_id: args.before_id,
+        after_id: args.after_id,
+    };
+    let read_result = st.read_snapshot(|db| {
+        context_recall::search(
+            db,
+            RecallScope {
+                root: &record.root,
+                requirement: &record.requirement,
+            },
+            &query,
+        )
+    });
+    match read_result {
+        Ok(res) => tool_ok(serde_json::to_value(res)?),
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn exec_context_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    let args: ContextReadToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("context_read 参数无效: {err}"))),
+    };
+    if args.id.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Ok(tool_err("context_read 参数无效: id 不能为空字符串"));
+    }
+    if let Some(max_chars) = args.max_chars
+        && !(1..=context_recall::MAX_READ_MAX_CHARS).contains(&max_chars)
+    {
+        return Ok(tool_err(format!(
+            "context_read 参数无效: maxChars 必须在 1..={} 之间",
+            context_recall::MAX_READ_MAX_CHARS
+        )));
+    }
+    let req = ContextReadRequest {
+        source: args.source,
+        id: args.id,
+        offset_chars: args.offset_chars,
+        max_chars: args.max_chars,
+    };
+    let read_result = st.read_snapshot(|db| {
+        context_recall::read_item(
+            db,
+            RecallScope {
+                root: &record.root,
+                requirement: &record.requirement,
+            },
+            &req,
+        )
+    });
+    match read_result {
+        Ok(res) => tool_ok(serde_json::to_value(res)?),
         Err(err) => Ok(tool_err(err.to_string())),
     }
 }

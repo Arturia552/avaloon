@@ -1579,7 +1579,7 @@ fn is_whitelisted_board_tool_permission(params: &Value) -> bool {
     };
     // Never auto-approve shell commands or file mutations even if titles mention workbench_board.
     if let Some(kind) = tool_call.get("kind").and_then(non_empty_trimmed)
-        && !matches!(kind, "other" | "read" | "fetch" | "mcp")
+        && !matches!(kind, "other" | "read" | "search" | "fetch" | "mcp")
     {
         return false;
     }
@@ -2028,6 +2028,46 @@ mod tests {
                         ],
                     },
                     {
+                        id: 'p-context-search-qualified',
+                        toolCall: {
+                            toolCallId: 'tc-ctx-1',
+                            kind: 'search',
+                            name: 'mcp__workbench_board__context_search',
+                            rawInput: { query: 'DatabaseError::Timeout', limit: 10 },
+                        },
+                        options: [
+                            { optionId: 'opt-ctx-search', name: 'Allow once', kind: 'allow_once' },
+                        ],
+                    },
+                    {
+                        id: 'p-context-read-dispatch',
+                        toolCall: {
+                            toolCallId: 'tc-ctx-2',
+                            kind: 'read',
+                            name: 'call_mcp_tool',
+                            rawInput: {
+                                ServerName: 'workbench_board',
+                                ToolName: 'context_read',
+                                Arguments: { source: 'capsule', maxChars: 4000 },
+                            },
+                        },
+                        options: [
+                            { optionId: 'opt-ctx-read', name: 'Allow once', kind: 'allow_once' },
+                        ],
+                    },
+                    {
+                        id: 'p-context-read-forbidden-key',
+                        toolCall: {
+                            toolCallId: 'tc-ctx-3',
+                            kind: 'read',
+                            name: 'mcp__workbench_board__context_read',
+                            rawInput: { path: '/etc/passwd' },
+                        },
+                        options: [
+                            { optionId: 'opt-ctx-bad', name: 'Allow once', kind: 'allow_once' },
+                        ],
+                    },
+                    {
                         id: 'p-spoof-exec',
                         toolCall: { toolCallId: 'tc-4', kind: 'execute', title: 'mcp__workbench_board__board_read' },
                         options: [{ optionId: 'opt-exec', name: 'Allow once', kind: 'allow_once' }],
@@ -2093,7 +2133,16 @@ mod tests {
             replies["p-board-meta"],
             json!({"outcome": {"outcome": "selected", "optionId": "opt-meta-once"}})
         );
+        assert_eq!(
+            replies["p-context-search-qualified"],
+            json!({"outcome": {"outcome": "selected", "optionId": "opt-ctx-search"}})
+        );
+        assert_eq!(
+            replies["p-context-read-dispatch"],
+            json!({"outcome": {"outcome": "selected", "optionId": "opt-ctx-read"}})
+        );
         for blocked in [
+            "p-context-read-forbidden-key",
             "p-spoof-exec",
             "p-other-server",
             "p-unknown-board-tool",
@@ -2105,9 +2154,9 @@ mod tests {
                 "case {blocked} must be cancelled"
             );
         }
-        // Only the 4 cancelled requests emit PermissionCancelled events (approved calls do not).
+        // Only the 5 cancelled requests emit PermissionCancelled events (approved calls do not).
         let cancelled = sub_board.drain_buffered();
-        assert_eq!(cancelled.len(), 4, "{cancelled:?}");
+        assert_eq!(cancelled.len(), 5, "{cancelled:?}");
 
         // Session WITHOUT board MCP enabled cancels every single permission request, including workbench_board.
         let mut sub_plain = client.subscribe_session("S_plain");
@@ -2126,7 +2175,133 @@ mod tests {
                 "plain session must cancel {case_id}"
             );
         }
-        assert_eq!(sub_plain.drain_buffered().len(), 7);
+        assert_eq!(sub_plain.drain_buffered().len(), 10);
+    }
+
+    #[test]
+    fn context_recall_tools_follow_acp_permission_whitelist_rules() {
+        for tool in ["context_search", "context_read"] {
+            assert!(
+                is_board_tool_name(tool),
+                "{tool} must be registered in BOARD_MCP_TOOL_NAMES"
+            );
+        }
+
+        // Qualified names, explicit _meta server, and call_mcp_tool dispatch are approved across safe read-only kinds.
+        let allowed_cases = [
+            json!({
+                "toolCall": {
+                    "kind": "search",
+                    "name": "mcp__workbench_board__context_search",
+                    "rawInput": { "query": "std::sync::Arc", "sources": ["messages"], "limit": 10, "beforeId": 50, "afterId": 1 }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "name": "mcp__workbench_board__context_read",
+                    "rawInput": { "source": "message", "id": "42", "offsetChars": 0, "maxChars": 4000 }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": "workbench_board:context_search"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "fetch",
+                    "title": "workbench_board/context_read"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "title": "context_read",
+                    "_meta": { "mcp": { "server": "workbench_board", "tool": "context_read" } }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "name": "call_mcp_tool",
+                    "rawInput": { "ServerName": "workbench_board", "ToolName": "context_search" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "name": "call_mcp_tool",
+                    "rawInput": { "serverName": "workbench_board", "toolName": "context_read" }
+                }
+            }),
+        ];
+        for params in &allowed_cases {
+            assert!(
+                is_whitelisted_board_tool_permission(params),
+                "expected allowed permission for {params}"
+            );
+        }
+
+        // Dangerous kinds, forbidden input keys, foreign servers, and bare unqualified names must be rejected.
+        let denied_cases = [
+            json!({
+                "toolCall": { "kind": "execute", "name": "mcp__workbench_board__context_search" }
+            }),
+            json!({
+                "toolCall": { "kind": "edit", "name": "mcp__workbench_board__context_read" }
+            }),
+            json!({
+                "toolCall": { "kind": "delete", "name": "mcp__workbench_board__context_read" }
+            }),
+            json!({
+                "toolCall": { "kind": "move", "name": "mcp__workbench_board__context_search" }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "name": "mcp__workbench_board__context_read",
+                    "rawInput": { "file_path": "/etc/passwd" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "search",
+                    "name": "mcp__workbench_board__context_search",
+                    "rawInput": { "command": "rg secret" }
+                }
+            }),
+            json!({
+                "toolCall": { "kind": "search", "name": "mcp__other_server__context_search" }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "title": "context_read",
+                    "_meta": { "mcp": { "server": "other_server", "tool": "context_read" } }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "name": "call_mcp_tool",
+                    "rawInput": { "ServerName": "other_server", "ToolName": "context_read" }
+                }
+            }),
+            json!({
+                "toolCall": { "kind": "read", "name": "context_read" }
+            }),
+            json!({
+                "toolCall": { "kind": "search", "name": "context_search" }
+            }),
+        ];
+        for params in &denied_cases {
+            assert!(
+                !is_whitelisted_board_tool_permission(params),
+                "expected denied permission for {params}"
+            );
+        }
     }
 
     #[tokio::test]

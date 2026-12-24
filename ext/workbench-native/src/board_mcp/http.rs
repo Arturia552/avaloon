@@ -108,7 +108,7 @@ pub(crate) enum BoardPrincipal {
         attempt: String,
         workspace: TaskWorkspace,
     },
-    /// Read-only observer (such as candidate review): may only call `board_read` (without advancing cursors) and `memory_read`.
+    /// Read-only observer (such as candidate review or native chat): may only call `board_read` (without advancing cursors), `memory_read`, `context_search`, and `context_read`.
     Observer { actor_key: String },
 }
 
@@ -279,7 +279,7 @@ impl BoardTokenSpec {
     fn initialize_instructions(&self) -> String {
         match &self.principal {
             BoardPrincipal::Coordinator => format!(
-                "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose enabled).",
+                "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose, context search/read enabled).",
                 self.requirement
             ),
             BoardPrincipal::Worker {
@@ -293,12 +293,12 @@ impl BoardTokenSpec {
                     TaskWorkspace::Worktree => "worktree",
                 };
                 format!(
-                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read enabled).",
+                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read, context search/read enabled).",
                     self.requirement
                 )
             }
             BoardPrincipal::Observer { actor_key } => format!(
-                "Session board MCP for session {} as read-only observer {actor_key} (board_read and memory_read only).",
+                "Session board MCP for session {} as read-only observer {actor_key} (board_read, memory_read, context_search, and context_read only).",
                 self.requirement
             ),
         }
