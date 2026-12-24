@@ -2,7 +2,7 @@ use super::{
     AgentSession, BoardMcpEndpoint, COMMAND_ERROR_TAIL_CHARS, Cancellation, CodexPolicy,
     ExecutionTimeouts, FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, SessionPurpose,
     StopTarget, TaskControl, TaskControlEvent, TaskInstruction, TaskRunError, TimeoutKind,
-    command_error_tail,
+    bound_command_output, command_error_tail,
     command_event::{CommandEvent, CommandOutcome},
     encode_image,
 };
@@ -536,6 +536,28 @@ impl ToolCall {
         })
     }
 
+    fn combined_full_output(&self, fallback: Option<&str>) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        for candidate in [
+            self.output.as_deref(),
+            self.stderr.as_deref(),
+            self.detail.as_deref(),
+            fallback,
+        ] {
+            let Some(text) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !parts.contains(&text) {
+                parts.push(text);
+            }
+        }
+        match parts.as_slice() {
+            [] => None,
+            [only] => Some((*only).to_owned()),
+            many => Some(many.join("\n")),
+        }
+    }
+
     fn event(&self, id: &str, outcome: Option<CommandOutcome>, fallback: Option<&str>) -> Value {
         let outcome = if self.is_command() && self.escalated() {
             outcome.map(|_| CommandOutcome::Declined)
@@ -549,6 +571,7 @@ impl ToolCall {
             .and_then(|_| self.failure_error());
         let error = failure.as_deref().or(fallback);
         let mut progress = if self.is_command() {
+            let full_output = self.combined_full_output(fallback);
             CommandEvent {
                 command: self.command.as_deref().unwrap_or(&self.label),
                 status: self.status.as_deref(),
@@ -558,12 +581,13 @@ impl ToolCall {
                     .output
                     .as_deref()
                     .or_else(|| self.stderr.as_deref().filter(|_| exit == Some(0))),
+                full_output: full_output.as_deref(),
             }
             .progress(id, duration, outcome)
         } else {
             let error = exit
                 .filter(|&code| code != 0)
-                .map(|_| error.unwrap_or("ACP 未提供失败详情"));
+                .map(|_| command_error_tail(error.unwrap_or("ACP 未提供失败详情")));
             json!({"kind":"tool","op":id,"text":self.label,"exit":exit,"duration":duration,"error":error})
         };
         if let Some(auto_review) = &self.auto_review {
@@ -696,7 +720,7 @@ fn record_permission_cancelled(
         if call.detail.is_none()
             && let Some(reason) = first_non_empty(params, &["reason", "message", "description"])
         {
-            call.detail = Some(command_error_tail(reason).to_owned());
+            call.detail = Some(bound_command_output(reason).0.into_owned());
         }
         false
     };
@@ -729,7 +753,7 @@ fn tool_progress(calls: &mut HashMap<String, ToolCall>, update: &Value, cwd: &Pa
         .or_else(|| non_empty_str(&update["error"]["message"]))
         .or_else(|| non_empty_str(&update["error"]));
     if let Some(stderr) = non_empty_str(&output["stderr"]) {
-        call.stderr = Some(command_error_tail(stderr).to_owned());
+        call.stderr = Some(bound_command_output(stderr).0.into_owned());
     }
     let text = first_non_empty(output, &["stdout", "output", "message"])
         .or_else(|| non_empty_str(output))
@@ -742,10 +766,10 @@ fn tool_progress(calls: &mut HashMap<String, ToolCall>, update: &Value, cwd: &Pa
                 .find_map(|item| non_empty_str(&item["content"]["text"]))
         });
     if let Some(detail) = error {
-        call.detail = Some(command_error_tail(detail).to_owned());
+        call.detail = Some(bound_command_output(detail).0.into_owned());
     }
     if let Some(text) = text {
-        call.output = Some(command_error_tail(text).to_owned());
+        call.output = Some(bound_command_output(text).0.into_owned());
     }
     let outcome = call.status.as_deref().and_then(CommandOutcome::from_status);
     if outcome.is_none() && !new && !review_changed && !display_changed {
@@ -3538,11 +3562,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 CommandOutcome::Failed
             };
             for (id, call) in events.calls {
-                (self.emit)(call.event(
-                    &id,
-                    Some(outcome),
-                    Some(command_error_tail(&fallback_error)),
-                ));
+                (self.emit)(call.event(&id, Some(outcome), Some(&fallback_error)));
             }
         }
         self.settle_board_appends().await?;
@@ -4134,6 +4154,186 @@ fn prepare_prompt(args: &Invocation<'_>) -> Result<Prompt> {
 }
 
 mod server;
+
+#[cfg(test)]
+mod command_output_tests {
+    use super::*;
+    use crate::process::MAX_CAPTURED_COMMAND_OUTPUT_CHARS;
+
+    #[test]
+    fn command_large_raw_output_stdout_preserves_full_output_and_inline_tail() {
+        let cwd = Path::new(".");
+        let mut calls = HashMap::new();
+        let stdout = format!("STDOUT_HEAD_{}_STDOUT_TAIL", "s".repeat(1200));
+
+        let events = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-stdout",
+                "kind": "execute",
+                "title": "Run tests",
+                "rawInput": {"command": "cargo test"},
+                "status": "completed",
+                "rawOutput": {"exitCode": 0, "stdout": stdout}
+            }),
+            cwd,
+        );
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event["kind"], "command");
+        assert_eq!(event["exit"], 0);
+        let inline = event["output"].as_str().expect("inline stdout tail");
+        assert_eq!(inline.chars().count(), COMMAND_ERROR_TAIL_CHARS);
+        assert_eq!(inline, command_error_tail(&stdout));
+        assert_eq!(event["_fullOutput"].as_str(), Some(stdout.as_str()));
+        assert_eq!(
+            event["fullOutputChars"].as_u64(),
+            Some(stdout.chars().count() as u64)
+        );
+    }
+
+    #[test]
+    fn command_large_raw_output_stderr_and_error_preserve_full_output_and_cap_overflow() {
+        let cwd = Path::new(".");
+
+        // 1. Large stderr on failed command.
+        let mut calls = HashMap::new();
+        let stderr = format!("STDERR_HEAD_{}_STDERR_TAIL", "e".repeat(1000));
+        let stderr_events = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-stderr",
+                "kind": "execute",
+                "rawInput": {"command": "cargo check"},
+                "status": "failed",
+                "rawOutput": {"exitCode": 1, "stderr": stderr}
+            }),
+            cwd,
+        );
+        let stderr_event = &stderr_events[0];
+        assert_eq!(
+            stderr_event["error"].as_str(),
+            Some(command_error_tail(&stderr))
+        );
+        assert_eq!(stderr_event["_fullOutput"].as_str(), Some(stderr.as_str()));
+        assert_eq!(
+            stderr_event["fullOutputChars"].as_u64(),
+            Some(stderr.chars().count() as u64)
+        );
+
+        // 2. Large rawOutput.error plus stdout and stderr combined.
+        let mut combined_calls = HashMap::new();
+        let stdout = format!("OUT_HEAD_{}_OUT_TAIL", "o".repeat(700));
+        let err_detail = format!("ERR_HEAD_{}_ERR_TAIL", "d".repeat(700));
+        let combined_events = tool_progress(
+            &mut combined_calls,
+            &json!({
+                "toolCallId": "tc-combined",
+                "kind": "execute",
+                "rawInput": {"command": "npm test"},
+                "status": "failed",
+                "rawOutput": {
+                    "exitCode": 1,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "error": {"message": err_detail}
+                }
+            }),
+            cwd,
+        );
+        let combined = &combined_events[0];
+        assert_eq!(
+            combined["output"].as_str(),
+            Some(command_error_tail(&stdout))
+        );
+        assert_eq!(
+            combined["error"].as_str(),
+            Some(command_error_tail(&err_detail))
+        );
+        let expected_full = format!("{stdout}\n{stderr}\n{err_detail}");
+        assert_eq!(
+            combined["_fullOutput"].as_str(),
+            Some(expected_full.as_str())
+        );
+        assert_eq!(
+            combined["fullOutputChars"].as_u64(),
+            Some(expected_full.chars().count() as u64)
+        );
+
+        // 3. Huge stdout exceeding MAX_CAPTURED_COMMAND_OUTPUT_CHARS is capped cleanly.
+        let mut huge_calls = HashMap::new();
+        let huge = format!(
+            "HUGE_HEAD_{}_HUGE_TAIL",
+            "x".repeat(MAX_CAPTURED_COMMAND_OUTPUT_CHARS + 2048)
+        );
+        let huge_events = tool_progress(
+            &mut huge_calls,
+            &json!({
+                "toolCallId": "tc-huge",
+                "kind": "execute",
+                "rawInput": {"command": "cat huge.log"},
+                "status": "completed",
+                "rawOutput": {"exitCode": 0, "stdout": huge}
+            }),
+            cwd,
+        );
+        let huge_event = &huge_events[0];
+        let huge_inline = huge_event["output"].as_str().expect("inline tail");
+        assert_eq!(huge_inline.chars().count(), COMMAND_ERROR_TAIL_CHARS);
+        assert!(huge_inline.ends_with("_HUGE_TAIL"));
+        let huge_full = huge_event["_fullOutput"]
+            .as_str()
+            .expect("capped _fullOutput");
+        assert!(huge_full.starts_with("HUGE_HEAD_"));
+        assert!(huge_full.contains("\n...[已截断]...\n"));
+        assert!(huge_full.ends_with("_HUGE_TAIL"));
+        assert_eq!(huge_full.chars().count(), MAX_CAPTURED_COMMAND_OUTPUT_CHARS);
+        assert_eq!(
+            huge_event["fullOutputChars"].as_u64(),
+            Some(MAX_CAPTURED_COMMAND_OUTPUT_CHARS as u64)
+        );
+    }
+
+    #[test]
+    fn command_short_raw_output_omits_full_output_and_tool_errors_stay_bounded() {
+        let cwd = Path::new(".");
+        let mut calls = HashMap::new();
+        let exact_600 = "a".repeat(COMMAND_ERROR_TAIL_CHARS);
+        let short_events = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-short",
+                "kind": "execute",
+                "rawInput": {"command": "echo ok"},
+                "status": "completed",
+                "rawOutput": {"exitCode": 0, "stdout": exact_600}
+            }),
+            cwd,
+        );
+        assert_eq!(short_events[0]["output"].as_str(), Some(exact_600.as_str()));
+        assert!(short_events[0].get("_fullOutput").is_none());
+        assert!(short_events[0].get("fullOutputChars").is_none());
+
+        let long_tool_error = format!("TOOL_HEAD_{}_TOOL_TAIL", "z".repeat(900));
+        let tool_events = tool_progress(
+            &mut calls,
+            &json!({
+                "toolCallId": "tc-tool",
+                "kind": "other",
+                "title": "custom_tool",
+                "status": "failed",
+                "rawOutput": {"error": long_tool_error}
+            }),
+            cwd,
+        );
+        assert_eq!(tool_events[0]["kind"], "tool");
+        assert_eq!(
+            tool_events[0]["error"].as_str(),
+            Some(command_error_tail(&long_tool_error))
+        );
+        assert!(tool_events[0].get("_fullOutput").is_none());
+    }
+}
 
 #[cfg(test)]
 mod tests;

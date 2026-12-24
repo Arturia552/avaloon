@@ -358,24 +358,146 @@ impl TaskControl {
     }
 }
 
-#[derive(Default)]
+const DEFAULT_LOG_HEAD_BYTES: usize = 8 * 1024;
+const DEFAULT_LOG_TAIL_BYTES: usize = 32 * 1024;
+/// Maximum raw output bytes captured verbatim for verification commands before head/tail truncation.
+#[allow(dead_code)]
+pub const FULL_VERIFICATION_LOG_MAX_BYTES: usize = 512 * 1024;
+const DEFAULT_LOG_TRUNCATED_MARKER: &[u8] = b"\n...\n";
+const BOUNDED_LOG_TRUNCATED_MARKER: &[u8] = "\n...[已截断]...\n".as_bytes();
+
+fn trim_trailing_incomplete_utf8(bytes: &mut Vec<u8>) {
+    let mut idx = bytes.len();
+    let floor = bytes.len().saturating_sub(4);
+    while idx > floor {
+        idx -= 1;
+        let byte = bytes[idx];
+        if (byte & 0b1100_0000) != 0b1000_0000 {
+            let expected = if byte < 0x80 {
+                1
+            } else if (byte & 0b1110_0000) == 0b1100_0000 {
+                2
+            } else if (byte & 0b1111_0000) == 0b1110_0000 {
+                3
+            } else if (byte & 0b1111_1000) == 0b1111_0000 {
+                4
+            } else {
+                return;
+            };
+            if bytes.len() - idx < expected {
+                bytes.truncate(idx);
+            }
+            return;
+        }
+    }
+}
+
+fn trim_leading_utf8_continuations(bytes: &mut VecDeque<u8>) {
+    for _ in 0..3 {
+        if bytes
+            .front()
+            .is_some_and(|byte| (*byte & 0b1100_0000) == 0b1000_0000)
+        {
+            bytes.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
 struct Log {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total: usize,
+    head_limit: usize,
+    tail_limit: usize,
+    marker: &'static [u8],
+    strict_cap: Option<usize>,
 }
-impl Log {
-    fn push(&mut self, bytes: &[u8]) {
-        self.total += bytes.len();
-        let n = (8192 - self.head.len()).min(bytes.len());
-        self.head.extend_from_slice(&bytes[..n]);
-        self.tail.extend(&bytes[n..]);
-        self.tail.drain(..self.tail.len().saturating_sub(32768));
-    }
-    fn text(mut self) -> String {
-        if self.total > self.head.len() + self.tail.len() {
-            self.head.extend_from_slice(b"\n...\n");
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+            head_limit: DEFAULT_LOG_HEAD_BYTES,
+            tail_limit: DEFAULT_LOG_TAIL_BYTES,
+            marker: DEFAULT_LOG_TRUNCATED_MARKER,
+            strict_cap: None,
         }
+    }
+}
+
+impl Log {
+    fn bounded(max_bytes: usize) -> Self {
+        let head_limit = if max_bytes == 0 {
+            0
+        } else {
+            (max_bytes * 2 / 5).max(1)
+        };
+        let tail_limit = max_bytes.saturating_sub(head_limit);
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+            head_limit,
+            tail_limit,
+            marker: BOUNDED_LOG_TRUNCATED_MARKER,
+            strict_cap: Some(max_bytes),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.total = self.total.saturating_add(bytes.len());
+        let n = self
+            .head_limit
+            .saturating_sub(self.head.len())
+            .min(bytes.len());
+        self.head.extend_from_slice(&bytes[..n]);
+        let rest = &bytes[n..];
+        if self.tail_limit == 0 || rest.is_empty() {
+            return;
+        }
+        if rest.len() >= self.tail_limit {
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - self.tail_limit..]);
+        } else {
+            let overflow = (self.tail.len() + rest.len()).saturating_sub(self.tail_limit);
+            if overflow > 0 {
+                self.tail.drain(..overflow);
+            }
+            self.tail.extend(rest);
+        }
+    }
+
+    fn text(mut self) -> String {
+        if self.total <= self.head.len() + self.tail.len() {
+            self.head.extend(self.tail);
+            return String::from_utf8_lossy(&self.head).into_owned();
+        }
+        if let Some(max_bytes) = self.strict_cap {
+            if max_bytes == 0 {
+                return String::new();
+            }
+            if max_bytes <= self.marker.len() {
+                self.head.extend(self.tail);
+                self.head.truncate(max_bytes);
+                trim_trailing_incomplete_utf8(&mut self.head);
+                return String::from_utf8_lossy(&self.head).into_owned();
+            }
+            let budget = max_bytes - self.marker.len();
+            let keep_head = (budget * 2 / 5).max(1).min(self.head.len());
+            let keep_tail = (budget - keep_head).min(self.tail.len());
+            self.head.truncate(keep_head);
+            let drop_tail = self.tail.len().saturating_sub(keep_tail);
+            if drop_tail > 0 {
+                self.tail.drain(..drop_tail);
+            }
+        }
+        trim_trailing_incomplete_utf8(&mut self.head);
+        trim_leading_utf8_continuations(&mut self.tail);
+        self.head.extend_from_slice(self.marker);
         self.head.extend(self.tail);
         String::from_utf8_lossy(&self.head).into_owned()
     }
@@ -1086,6 +1208,26 @@ pub(crate) async fn run_separated_with_timeouts_async(
     cancel: &Cancellation,
     timeouts: ExecutionTimeouts,
 ) -> Result<CapturedOutput> {
+    run_separated_with_log_async(cmd, cancel, timeouts, Log::default()).await
+}
+
+/// Runs a command with separated stdout/stderr pipes, watchdogs, and a bounded stderr capture budget.
+#[allow(dead_code)]
+pub(crate) async fn run_separated_bounded_async(
+    cmd: Command,
+    cancel: &Cancellation,
+    timeouts: ExecutionTimeouts,
+    max_stderr_bytes: usize,
+) -> Result<CapturedOutput> {
+    run_separated_with_log_async(cmd, cancel, timeouts, Log::bounded(max_stderr_bytes)).await
+}
+
+async fn run_separated_with_log_async(
+    cmd: Command,
+    cancel: &Cancellation,
+    timeouts: ExecutionTimeouts,
+    mut stderr: Log,
+) -> Result<CapturedOutput> {
     let (child, mut pipes) = ProcessTree::spawn(cmd, Stdio::null(), cancel).await?;
     let (activity_tx, activity_rx) = watch::channel(tokio::time::Instant::now());
     let touch = || {
@@ -1094,7 +1236,6 @@ pub(crate) async fn run_separated_with_timeouts_async(
         }
     };
     let mut stdout = Vec::new();
-    let mut stderr = Log::default();
     let outcome = {
         let read_stdout = async {
             let mut buf = [0u8; 8192];
@@ -1151,10 +1292,32 @@ pub(crate) fn run_separated_with_timeouts(
     runtime()?.block_on(run_separated_with_timeouts_async(cmd, cancel, timeouts))
 }
 
+/// Runs a command synchronously with separated stdout/stderr pipes, watchdogs, and a bounded stderr capture budget.
+#[allow(dead_code)]
+pub(crate) fn run_separated_bounded(
+    cmd: Command,
+    cancel: &Cancellation,
+    timeouts: ExecutionTimeouts,
+    max_stderr_bytes: usize,
+) -> Result<CapturedOutput> {
+    runtime()?.block_on(run_separated_bounded_async(
+        cmd,
+        cancel,
+        timeouts,
+        max_stderr_bytes,
+    ))
+}
+
 pub(super) const COMMAND_ERROR_TAIL_CHARS: usize = 600;
+/// Maximum character count preserved for transient full command output before FTS storage.
+pub(crate) const MAX_CAPTURED_COMMAND_OUTPUT_CHARS: usize = 256 * 1024;
 
 fn command_error_tail(output: &str) -> &str {
     crate::prompts::take_suffix_chars(output, COMMAND_ERROR_TAIL_CHARS)
+}
+
+pub(super) fn bound_command_output(output: &str) -> (std::borrow::Cow<'_, str>, usize) {
+    crate::prompts::truncate_head_tail_counted(output, MAX_CAPTURED_COMMAND_OUTPUT_CHARS)
 }
 
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
@@ -1352,13 +1515,14 @@ pub async fn run_piped_async(
     line: Option<&mut (dyn FnMut(&str) + Send)>,
     observer: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<Output> {
-    run_piped_with_timeouts(
+    run_piped_with_log(
         cmd,
         input,
         cancel,
         line,
         observer,
         ExecutionTimeouts::none(),
+        Log::default(),
     )
     .await
 }
@@ -1372,7 +1536,30 @@ pub async fn run_piped_with_timeouts_async(
     observer: Option<&mut (dyn FnMut(&str) + Send)>,
     timeouts: ExecutionTimeouts,
 ) -> Result<Output> {
-    run_piped_with_timeouts(cmd, input, cancel, line, observer, timeouts).await
+    run_piped_with_log(cmd, input, cancel, line, observer, timeouts, Log::default()).await
+}
+
+/// Runs a piped command asynchronously with watchdogs and a bounded raw output capture budget.
+#[allow(dead_code)]
+pub async fn run_piped_bounded_async(
+    cmd: Command,
+    input: Option<&[u8]>,
+    cancel: &Cancellation,
+    line: Option<&mut (dyn FnMut(&str) + Send)>,
+    observer: Option<&mut (dyn FnMut(&str) + Send)>,
+    timeouts: ExecutionTimeouts,
+    max_log_bytes: usize,
+) -> Result<Output> {
+    run_piped_with_log(
+        cmd,
+        input,
+        cancel,
+        line,
+        observer,
+        timeouts,
+        Log::bounded(max_log_bytes),
+    )
+    .await
 }
 
 pub fn run_observing(
@@ -1396,6 +1583,28 @@ pub fn run_observing_with_timeouts(
 ) -> Result<Output> {
     runtime()?.block_on(run_piped_with_timeouts_async(
         cmd, input, cancel, line, observer, timeouts,
+    ))
+}
+
+/// Runs a piped command synchronously with watchdogs and a bounded raw output capture budget.
+#[allow(dead_code)]
+pub fn run_observing_bounded(
+    cmd: Command,
+    input: Option<&[u8]>,
+    cancel: &Cancellation,
+    line: Option<&mut (dyn FnMut(&str) + Send)>,
+    observer: Option<&mut (dyn FnMut(&str) + Send)>,
+    timeouts: ExecutionTimeouts,
+    max_log_bytes: usize,
+) -> Result<Output> {
+    runtime()?.block_on(run_piped_bounded_async(
+        cmd,
+        input,
+        cancel,
+        line,
+        observer,
+        timeouts,
+        max_log_bytes,
     ))
 }
 
@@ -1493,13 +1702,14 @@ mod streaming_tests {
     }
 }
 
-async fn run_piped_with_timeouts(
+async fn run_piped_with_log(
     cmd: Command,
     input: Option<&[u8]>,
     cancel: &Cancellation,
     mut line: Option<&mut (dyn FnMut(&str) + Send)>,
     observer: Option<&mut (dyn FnMut(&str) + Send)>,
     timeouts: ExecutionTimeouts,
+    log: Log,
 ) -> Result<Output> {
     let mode = if input.is_some() {
         Stdio::piped()
@@ -1520,7 +1730,7 @@ async fn run_piped_with_timeouts(
             activity_tx.send_replace(tokio::time::Instant::now());
         }
     };
-    let captured = std::sync::Mutex::new((Log::default(), observer, [Vec::new(), Vec::new()]));
+    let captured = std::sync::Mutex::new((log, observer, [Vec::new(), Vec::new()]));
     let outcome = {
         let capture = |pipe: usize, bytes: &[u8]| {
             let mut capture = captured.lock().expect("output log lock poisoned");
@@ -3347,6 +3557,172 @@ mod agy_probe_pool_tests {
         );
 
         st.acp_servers.close_all();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bounded_log_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_log_preserves_middle_stack_within_verification_limit() {
+        let mut log = Log::bounded(FULL_VERIFICATION_LOG_MAX_BYTES);
+        let head_marker = "HEAD_MARKER_START\n";
+        let middle_stack = "MIDDLE_STACK_FRAME: panic at src/core.rs:42 中文堆栈\n";
+        let tail_marker = "TAIL_MARKER_END\n";
+        let filler_before = "a".repeat(200 * 1024);
+        let filler_after = "b".repeat(200 * 1024);
+
+        log.push(head_marker.as_bytes());
+        log.push(filler_before.as_bytes());
+        log.push(middle_stack.as_bytes());
+        log.push(filler_after.as_bytes());
+        log.push(tail_marker.as_bytes());
+
+        let text = log.text();
+        assert!(text.starts_with(head_marker));
+        assert!(text.contains(middle_stack));
+        assert!(text.ends_with(tail_marker));
+        assert!(!text.contains("...[已截断]..."));
+        assert!(!text.contains('\u{FFFD}'));
+        assert_eq!(
+            text.len(),
+            head_marker.len()
+                + filler_before.len()
+                + middle_stack.len()
+                + filler_after.len()
+                + tail_marker.len()
+        );
+    }
+
+    #[test]
+    fn bounded_log_exact_limit_preserves_utf8_across_head_tail_seam() {
+        let limit = 1024;
+        // 409 bytes head_limit, 615 bytes tail_limit; place a 3-byte CJK char across byte 409.
+        let mut payload = "x".repeat(408);
+        payload.push_str("中文字");
+        payload.push_str(&"y".repeat(limit - payload.len()));
+        assert_eq!(payload.len(), limit);
+
+        let mut log = Log::bounded(limit);
+        for chunk in payload.as_bytes().chunks(64) {
+            log.push(chunk);
+        }
+        let text = log.text();
+        assert_eq!(text, payload);
+        assert!(!text.contains("...[已截断]..."));
+    }
+
+    #[test]
+    fn bounded_log_truncates_head_and_tail_with_marker_when_exceeding_limit() {
+        let mut log = Log::bounded(FULL_VERIFICATION_LOG_MAX_BYTES);
+        let head_marker = "VERIFY_HEAD_BEGIN\n";
+        let dropped_middle = "DROPPED_MIDDLE_MARKER_999\n";
+        let tail_marker = "VERIFY_TAIL_END\n";
+        let chunk_a = "汉".repeat(100 * 1024); // 300 KiB
+        let chunk_b = "字".repeat(120 * 1024); // 360 KiB
+
+        log.push(head_marker.as_bytes());
+        log.push(chunk_a.as_bytes());
+        log.push(dropped_middle.as_bytes());
+        log.push(chunk_b.as_bytes());
+        log.push(tail_marker.as_bytes());
+
+        let text = log.text();
+        assert!(text.starts_with(head_marker));
+        assert!(text.ends_with(tail_marker));
+        assert!(text.contains("\n...[已截断]...\n"));
+        assert!(!text.contains(dropped_middle));
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(
+            text.len() <= FULL_VERIFICATION_LOG_MAX_BYTES,
+            "bounded log exceeded limit: {} > {}",
+            text.len(),
+            FULL_VERIFICATION_LOG_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn default_log_keeps_legacy_head_tail_behavior() {
+        let mut log = Log::default();
+        let head = "H".repeat(DEFAULT_LOG_HEAD_BYTES);
+        let middle = "LEGACY_MIDDLE_DROPPED";
+        let tail = "T".repeat(DEFAULT_LOG_TAIL_BYTES);
+        log.push(head.as_bytes());
+        log.push(middle.as_bytes());
+        log.push(tail.as_bytes());
+
+        let text = log.text();
+        assert!(text.starts_with(&head));
+        assert!(text.contains("\n...\n"));
+        assert!(!text.contains(middle));
+        assert!(text.ends_with(&tail));
+    }
+
+    #[tokio::test]
+    async fn run_piped_bounded_async_preserves_middle_stack_and_caps_overflow() -> Result<()> {
+        let make_cmd = |bytes_each_side: usize| {
+            let mut cmd = Command::new("node");
+            cmd.args([
+                "-e",
+                r#"
+                    const side = Number(process.argv[1]);
+                    process.stdout.write('HEAD_LINE\n' + 'a'.repeat(side) + '\nMIDDLE_STACK_FRAME_42\n' + 'b'.repeat(side) + '\nTAIL_LINE\n');
+                "#,
+                &bytes_each_side.to_string(),
+            ]);
+            cmd
+        };
+
+        // ~120 KiB total: exceeds default 40 KiB Log, fits within 512 KiB verification limit.
+        let bounded = run_piped_bounded_async(
+            make_cmd(60 * 1024),
+            None,
+            &Cancellation::default(),
+            None,
+            None,
+            ExecutionTimeouts::none(),
+            FULL_VERIFICATION_LOG_MAX_BYTES,
+        )
+        .await?;
+        assert_eq!(bounded.code, 0);
+        assert!(bounded.log.contains("HEAD_LINE"));
+        assert!(bounded.log.contains("MIDDLE_STACK_FRAME_42"));
+        assert!(bounded.log.contains("TAIL_LINE"));
+        assert!(!bounded.log.contains("...[已截断]..."));
+
+        // Default run_piped_async preserves legacy 40 KiB behavior and drops the middle.
+        let legacy = run_piped_async(
+            make_cmd(60 * 1024),
+            None,
+            &Cancellation::default(),
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(legacy.code, 0);
+        assert!(legacy.log.contains("HEAD_LINE"));
+        assert!(!legacy.log.contains("MIDDLE_STACK_FRAME_42"));
+        assert!(legacy.log.contains("TAIL_LINE"));
+
+        // ~640 KiB total: exceeds 512 KiB limit, keeps head + tail with truncation marker.
+        let overflow = run_piped_bounded_async(
+            make_cmd(320 * 1024),
+            None,
+            &Cancellation::default(),
+            None,
+            None,
+            ExecutionTimeouts::none(),
+            FULL_VERIFICATION_LOG_MAX_BYTES,
+        )
+        .await?;
+        assert_eq!(overflow.code, 0);
+        assert!(overflow.log.contains("HEAD_LINE"));
+        assert!(!overflow.log.contains("MIDDLE_STACK_FRAME_42"));
+        assert!(overflow.log.contains("\n...[已截断]...\n"));
+        assert!(overflow.log.contains("TAIL_LINE"));
+        assert!(overflow.log.len() <= FULL_VERIFICATION_LOG_MAX_BYTES);
         Ok(())
     }
 }

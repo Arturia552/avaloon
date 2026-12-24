@@ -1,6 +1,6 @@
 use super::{
     command_error_tail,
-    command_event::{CommandEvent, CommandOutcome},
+    command_event::{CommandEvent, CommandOutcome, CommandOutputBuffer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -112,6 +112,7 @@ struct Stream {
     phase: Option<String>,
     command: Option<String>,
     text: String,
+    command_output: CommandOutputBuffer,
     last_sent: Option<(Instant, usize)>,
 }
 
@@ -292,12 +293,14 @@ impl<'a> CodexTurn<'a> {
                 let Some(command) = stream.command.as_deref() else {
                     continue;
                 };
+                let output = stream.command_output.render();
                 let event = CommandEvent {
                     command,
                     status: None,
                     code: None,
                     error: None,
-                    output: Some(&stream.text),
+                    output: Some(output.as_str()),
+                    full_output: None,
                 };
                 let op = format!("codex:{}:item:{id}", self.turn);
                 let duration = self
@@ -349,8 +352,7 @@ impl<'a> CodexTurn<'a> {
         }
         let stream = self.streams.entry(id.to_owned()).or_default();
         if method == "item/commandExecution/outputDelta" {
-            stream.text.push_str(delta);
-            stream.text = command_error_tail(&stream.text).to_owned();
+            stream.command_output.push_str(delta);
             return;
         }
         stream.text.push_str(delta);
@@ -498,6 +500,7 @@ impl<'a> CodexTurn<'a> {
                         reported
                     }
                 });
+                let streamed_output = stream.command_output.into_string();
                 let event = CommandEvent {
                     command,
                     status,
@@ -508,7 +511,8 @@ impl<'a> CodexTurn<'a> {
                     output: item["aggregatedOutput"]
                         .as_str()
                         .filter(|s| !s.trim().is_empty())
-                        .or(Some(&stream.text)),
+                        .or(Some(streamed_output.as_str())),
+                    full_output: None,
                 };
                 emit(event.progress(&op, duration, outcome));
             }
@@ -613,5 +617,216 @@ mod tests {
                 if valid { "completed" } else { "failed" }
             );
         }
+    }
+
+    #[test]
+    fn command_execution_streaming_deltas_emit_tail_and_full_output() {
+        let mut turn = CodexTurn::new("thread", "turn", None);
+        let mut events = Vec::new();
+        send(
+            &mut turn,
+            &mut events,
+            "item/started",
+            json!({"item": {"id": "cmd-1", "type": "commandExecution", "command": "cargo test", "status": "inProgress"}}),
+        );
+        let head = "HEADER_STACK_LINE\n";
+        let middle = format!("MIDDLE_FAILURE_DETAIL_{}\n", "栈".repeat(400));
+        let tail = format!("{}_END_MARKER", "t".repeat(350));
+        let full = format!("{head}{middle}{tail}");
+        assert!(full.chars().count() > super::super::COMMAND_ERROR_TAIL_CHARS);
+
+        for chunk in [head, middle.as_str(), tail.as_str()] {
+            send(
+                &mut turn,
+                &mut events,
+                "item/commandExecution/outputDelta",
+                json!({"itemId": "cmd-1", "delta": chunk}),
+            );
+        }
+        send(
+            &mut turn,
+            &mut events,
+            "item/completed",
+            json!({"item": {"id": "cmd-1", "type": "commandExecution", "command": "cargo test", "status": "failed", "exitCode": 101}}),
+        );
+
+        let completed = events
+            .iter()
+            .find(|e| e["kind"] == "command" && e["exit"] == 101)
+            .expect("completed command event");
+        let inline = completed["output"].as_str().expect("inline tail output");
+        assert_eq!(
+            inline.chars().count(),
+            super::super::COMMAND_ERROR_TAIL_CHARS
+        );
+        assert_eq!(inline, command_error_tail(&full));
+        assert_eq!(completed["_fullOutput"].as_str(), Some(full.as_str()));
+        assert_eq!(
+            completed["fullOutputChars"].as_u64(),
+            Some(full.chars().count() as u64)
+        );
+    }
+
+    #[test]
+    fn command_execution_aggregated_and_streaming_outputs_cap_at_max_chars() {
+        let max_chars = super::super::MAX_CAPTURED_COMMAND_OUTPUT_CHARS;
+
+        // 1. Large aggregatedOutput exceeding MAX_CAPTURED_COMMAND_OUTPUT_CHARS.
+        let mut turn = CodexTurn::new("thread", "turn", None);
+        let mut events = Vec::new();
+        let huge = format!("AGG_HEAD_{}_AGG_TAIL", "x".repeat(max_chars + 4096));
+        send(
+            &mut turn,
+            &mut events,
+            "item/completed",
+            json!({"item": {
+                "id": "cmd-agg",
+                "type": "commandExecution",
+                "command": "cargo test --all",
+                "status": "failed",
+                "exitCode": 1,
+                "aggregatedOutput": huge,
+            }}),
+        );
+        let event = events
+            .iter()
+            .find(|e| e["kind"] == "command")
+            .expect("aggregated command event");
+        let inline = event["output"].as_str().expect("inline output");
+        assert_eq!(
+            inline.chars().count(),
+            super::super::COMMAND_ERROR_TAIL_CHARS
+        );
+        assert!(inline.ends_with("_AGG_TAIL"));
+        let captured = event["_fullOutput"].as_str().expect("captured _fullOutput");
+        assert!(captured.starts_with("AGG_HEAD_"));
+        assert!(captured.contains("\n...[已截断]...\n"));
+        assert!(captured.ends_with("_AGG_TAIL"));
+        assert_eq!(captured.chars().count(), max_chars);
+        assert_eq!(event["fullOutputChars"].as_u64(), Some(max_chars as u64));
+
+        // 2. Streaming outputDelta exceeding MAX_CAPTURED_COMMAND_OUTPUT_CHARS.
+        let mut turn_stream = CodexTurn::new("thread", "turn", None);
+        let mut stream_events = Vec::new();
+        send(
+            &mut turn_stream,
+            &mut stream_events,
+            "item/started",
+            json!({"item": {"id": "cmd-stream", "type": "commandExecution", "command": "run", "status": "inProgress"}}),
+        );
+        send(
+            &mut turn_stream,
+            &mut stream_events,
+            "item/commandExecution/outputDelta",
+            json!({"itemId": "cmd-stream", "delta": "STREAM_HEAD_"}),
+        );
+        let chunk = "y".repeat(8192);
+        for _ in 0..((max_chars / 8192) + 4) {
+            send(
+                &mut turn_stream,
+                &mut stream_events,
+                "item/commandExecution/outputDelta",
+                json!({"itemId": "cmd-stream", "delta": chunk}),
+            );
+        }
+        send(
+            &mut turn_stream,
+            &mut stream_events,
+            "item/commandExecution/outputDelta",
+            json!({"itemId": "cmd-stream", "delta": "_STREAM_TAIL"}),
+        );
+        send(
+            &mut turn_stream,
+            &mut stream_events,
+            "item/completed",
+            json!({"item": {"id": "cmd-stream", "type": "commandExecution", "command": "run", "status": "completed", "exitCode": 0}}),
+        );
+        let stream_done = stream_events
+            .iter()
+            .find(|e| e["kind"] == "command" && e["exit"] == 0)
+            .expect("completed streamed command event");
+        let stream_inline = stream_done["output"].as_str().expect("inline tail");
+        assert_eq!(
+            stream_inline.chars().count(),
+            super::super::COMMAND_ERROR_TAIL_CHARS
+        );
+        assert!(stream_inline.ends_with("_STREAM_TAIL"));
+        let stream_full = stream_done["_fullOutput"]
+            .as_str()
+            .expect("bounded streamed _fullOutput");
+        assert!(stream_full.starts_with("STREAM_HEAD_"));
+        assert!(stream_full.contains("\n...[已截断]...\n"));
+        assert!(stream_full.ends_with("_STREAM_TAIL"));
+        assert_eq!(stream_full.chars().count(), max_chars);
+        assert_eq!(
+            stream_done["fullOutputChars"].as_u64(),
+            Some(max_chars as u64)
+        );
+    }
+
+    #[test]
+    fn command_execution_short_output_does_not_attach_full_output() {
+        let mut turn = CodexTurn::new("thread", "turn", None);
+        let mut events = Vec::new();
+        let exact = "z".repeat(super::super::COMMAND_ERROR_TAIL_CHARS);
+        send(
+            &mut turn,
+            &mut events,
+            "item/completed",
+            json!({"item": {
+                "id": "cmd-short",
+                "type": "commandExecution",
+                "command": "echo ok",
+                "status": "completed",
+                "exitCode": 0,
+                "aggregatedOutput": exact,
+            }}),
+        );
+        let event = events
+            .iter()
+            .find(|e| e["kind"] == "command")
+            .expect("short command event");
+        assert_eq!(event["output"].as_str(), Some(exact.as_str()));
+        assert!(event.get("_fullOutput").is_none());
+        assert!(event.get("fullOutputChars").is_none());
+    }
+
+    #[test]
+    fn interrupted_command_preserves_streamed_full_output() {
+        let mut turn = CodexTurn::new("thread", "turn", None);
+        let mut events = Vec::new();
+        send(
+            &mut turn,
+            &mut events,
+            "item/started",
+            json!({"item": {"id": "cmd-int", "type": "commandExecution", "command": "long-run", "status": "inProgress"}}),
+        );
+        let full = format!("INT_HEAD_{}_INT_TAIL", "k".repeat(900));
+        send(
+            &mut turn,
+            &mut events,
+            "item/commandExecution/outputDelta",
+            json!({"itemId": "cmd-int", "delta": full}),
+        );
+        let result = send(
+            &mut turn,
+            &mut events,
+            "turn/completed",
+            json!({"turn": {"id": "turn", "status": "interrupted"}}),
+        );
+        assert!(result.expect("terminal turn").is_err());
+        let cancelled = events
+            .iter()
+            .find(|e| e["kind"] == "command" && e["outcome"] == "cancelled")
+            .expect("cancelled command event");
+        assert_eq!(
+            cancelled["output"].as_str(),
+            Some(command_error_tail(&full))
+        );
+        assert_eq!(cancelled["_fullOutput"].as_str(), Some(full.as_str()));
+        assert_eq!(
+            cancelled["fullOutputChars"].as_u64(),
+            Some(full.chars().count() as u64)
+        );
     }
 }
