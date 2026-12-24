@@ -1,11 +1,12 @@
 use super::{
-    FailureAction, FailureDecision, VerificationOutcome, assess_verification_failure, log, project,
-    rows, session, typecheck,
+    FailureAction, FailureDecision, VerificationOutcome, assess_verification_failure, capsule, log,
+    project, rows, session, typecheck,
 };
 use crate::process::{self, Cancellation};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashSet},
@@ -1761,6 +1762,222 @@ fn has_duplicate_failure(prior: &[Value], error: &str) -> bool {
     })
 }
 
+fn short_error_fingerprint(raw: &str) -> String {
+    let normalized = normalize_error_fingerprint(raw);
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..6])
+}
+
+fn compact_verification_excerpt(raw: &str, max_chars: usize) -> String {
+    static ANSI: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])")
+            .expect("valid ansi regex")
+    });
+    let stripped = ANSI.replace_all(raw, "");
+    let mut out = String::new();
+    for token in stripped.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(token);
+        if out.char_indices().nth(max_chars).is_some() {
+            break;
+        }
+    }
+    match out.char_indices().nth(max_chars) {
+        Some((idx, _)) if max_chars > 3 => {
+            let cut = out
+                .char_indices()
+                .nth(max_chars - 3)
+                .map_or(idx, |(pos, _)| pos);
+            format!("{}...", out[..cut].trim_end())
+        }
+        Some((idx, _)) => out[..idx].to_owned(),
+        None => out,
+    }
+}
+
+fn format_verification_failure_summary(rev: i64, failure: &Value) -> String {
+    let phase = failure["failedPhase"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("验证");
+    let mut parts = vec![format!("验证失败 [{phase}] (rev {rev})")];
+    if let Some(cmd) = failure["failedCommand"]
+        .as_str()
+        .or_else(|| failure["command"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("命令: {}", compact_verification_excerpt(cmd, 120)));
+    }
+    if let Some(case) = failure["firstFailedCase"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let total = failure["failedCases"]
+            .as_array()
+            .map_or(1, Vec::len)
+            .max(1);
+        if total > 1 {
+            parts.push(format!("失败用例: {case} (共 {total} 项)"));
+        } else {
+            parts.push(format!("失败用例: {case}"));
+        }
+    }
+    if let Some(state) = failure["lastObservedState"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("最后状态: {state}"));
+    }
+    let diag = failure["diagnostics"].as_array().and_then(|arr| {
+        arr.iter()
+            .find(|d| d["severity"] == "error")
+            .or_else(|| arr.first())
+    });
+    if let Some(d) = diag {
+        let file = d["file"].as_str().unwrap_or("").trim();
+        let code = d["code"].as_str().unwrap_or("").trim();
+        let msg = d["message"].as_str().unwrap_or("").trim();
+        let mut detail = String::new();
+        if !file.is_empty() {
+            detail.push_str(file);
+            detail.push(' ');
+        }
+        if !code.is_empty() {
+            detail.push_str(code);
+            detail.push(' ');
+        }
+        detail.push_str(msg);
+        let compact = compact_verification_excerpt(&detail, 220);
+        if !compact.is_empty() {
+            parts.push(format!("诊断: {compact}"));
+        }
+    } else if let Some(raw_err) = failure["error"].as_str() {
+        let tail = if let Some((_, after)) = raw_err.split_once("退出码 ") {
+            after
+                .split_once(": ")
+                .map_or(raw_err, |(_, rest)| rest)
+        } else {
+            raw_err
+        };
+        let compact = compact_verification_excerpt(tail, 240);
+        if !compact.is_empty() {
+            parts.push(format!("详情: {compact}"));
+        }
+    }
+    parts.join(" | ")
+}
+
+fn record_verification_failure_observation(
+    db: &Connection,
+    requirement: &str,
+    scope: &str,
+    rev: i64,
+    failure: &Value,
+) {
+    let raw_error = failure["error"].as_str().unwrap_or("");
+    let fp = short_error_fingerprint(raw_error);
+    let content = format_verification_failure_summary(rev, failure);
+    let input = capsule::RecordObservationInput {
+        kind: capsule::ObservationKind::Pitfall,
+        priority: capsule::ObservationPriority::High,
+        source_type: capsule::ObservationSourceType::Verification,
+        source_ref: Some(format!("verify:{scope}:rev{rev}:failed:{fp}")),
+        content,
+    };
+    if let Err(err) = capsule::record_observation(db, requirement, &input) {
+        log::warn!(
+            "记录验证失败观察条目失败 (session={requirement}, scope={scope}, rev={rev}): {err:#}"
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verification pass summary combines session, scope, candidate sha, rev, command, mode flags, and deferred checks"
+)]
+fn record_verification_passed_observation(
+    db: &Connection,
+    requirement: &str,
+    scope: &str,
+    sha: &str,
+    rev: i64,
+    command: Option<&str>,
+    full: bool,
+    focused_only: bool,
+    checks: &[&str],
+) {
+    let label = if focused_only {
+        "失败用例复测通过"
+    } else if full {
+        "全量验证通过"
+    } else if command.is_some() {
+        "模块验证通过"
+    } else {
+        "子任务类型补验通过"
+    };
+    let short_sha = &sha[..sha.len().min(8)];
+    let target = match command.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cmd) => compact_verification_excerpt(cmd, 180),
+        None => checks.join(", "),
+    };
+    let content = if target.is_empty() {
+        format!("{label} (rev {rev}, {short_sha})")
+    } else {
+        format!("{label} (rev {rev}, {short_sha})：{target}")
+    };
+    let input = capsule::RecordObservationInput {
+        kind: capsule::ObservationKind::Progress,
+        priority: if full {
+            capsule::ObservationPriority::High
+        } else {
+            capsule::ObservationPriority::Normal
+        },
+        source_type: capsule::ObservationSourceType::Verification,
+        source_ref: Some(format!("verify:{scope}:rev{rev}:passed")),
+        content,
+    };
+    if let Err(err) = capsule::record_observation(db, requirement, &input) {
+        log::warn!(
+            "记录验证通过观察条目失败 (session={requirement}, scope={scope}, rev={rev}): {err:#}"
+        );
+    }
+}
+
+fn record_verification_note_observation(
+    db: &Connection,
+    requirement: &str,
+    scope: &str,
+    rev: i64,
+    kind: capsule::ObservationKind,
+    tag: &str,
+    content: String,
+) {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let input = capsule::RecordObservationInput {
+        kind,
+        priority: capsule::ObservationPriority::High,
+        source_type: capsule::ObservationSourceType::Verification,
+        source_ref: Some(format!("verify:{scope}:rev{rev}:{tag}")),
+        content: trimmed.to_owned(),
+    };
+    if let Err(err) = capsule::record_observation(db, requirement, &input) {
+        log::warn!(
+            "记录验证状态观察条目失败 (session={requirement}, scope={scope}, rev={rev}, tag={tag}): {err:#}"
+        );
+    }
+}
+
 pub(super) fn scope_repair_count(db: &Connection, s: &str, scope: &str) -> Result<usize> {
     let count: i64 = db.query_row(
         "SELECT COUNT(*) FROM timeline WHERE requirement=? AND json_extract(event,'$.kind')='verification_repair' AND json_extract(event,'$.scope')=?",
@@ -2707,14 +2924,36 @@ where
         }) = outcome
         else {
             project::check_candidate(dir, sha, cancel)?;
-            ensure!(
-                tests.environment == project::verification_environment(dir, cancel)?,
-                "验证期间项目声明的环境已改变"
-            );
-            ensure!(
-                tests.configuration == configuration()?,
-                "验证期间会话代理配置已改变"
-            );
+            if tests.environment != project::verification_environment(dir, cancel)? {
+                let _ = st.write_silent(|db| {
+                    record_verification_note_observation(
+                        db,
+                        s,
+                        scope,
+                        rev,
+                        capsule::ObservationKind::Pitfall,
+                        "conflict:env",
+                        format!("验证环境冲突 (rev {rev})：验证期间项目声明的环境已改变"),
+                    );
+                    Ok(())
+                });
+                bail!("验证期间项目声明的环境已改变");
+            }
+            if tests.configuration != configuration()? {
+                let _ = st.write_silent(|db| {
+                    record_verification_note_observation(
+                        db,
+                        s,
+                        scope,
+                        rev,
+                        capsule::ObservationKind::Pitfall,
+                        "conflict:config",
+                        format!("验证配置冲突 (rev {rev})：验证期间会话代理配置已改变"),
+                    );
+                    Ok(())
+                });
+                bail!("验证期间会话代理配置已改变");
+            }
             let mut cache = typecheck::DeclarationCache::new(dir, cancel);
             for &app in checks.iter().chain(&suite_apps) {
                 save(
@@ -2724,6 +2963,22 @@ where
                 if let Err(error) = cache.remember(app) {
                     log::warn!("无法缓存 {app} 的类型声明: {error:#}");
                 }
+            }
+            if let Err(err) = st.write_silent(|db| {
+                record_verification_passed_observation(
+                    db,
+                    s,
+                    scope,
+                    sha,
+                    rev,
+                    command,
+                    tests.full,
+                    tests.focused_only,
+                    &checks,
+                );
+                Ok(())
+            }) {
+                log::warn!("写入验证通过观察条目失败 (session={s}, scope={scope}): {err:#}");
             }
             break;
         };
@@ -2757,10 +3012,11 @@ where
             let history = rows(db, "SELECT event AS 'event:json' FROM timeline WHERE requirement=? AND json_extract(event,'$.scope')=? AND json_extract(event,'$.kind')='verification' ORDER BY id", params![s, scope])?;
             let repairs = scope_repair_count(db, s, scope)?;
             log(db, s, None, Some(run), &failure)?;
+            record_verification_failure_observation(db, s, scope, rev, &failure);
             Ok((history, repairs))
         })?;
         let resolution =
-            resolve_verification_failure(&error, &prior, retries, repair_count, || {
+            match resolve_verification_failure(&error, &prior, retries, repair_count, || {
                 save(json!({"kind":"stage","text":"协调员正在判断验证失败原因"}))?;
                 let decision =
                     assess_verification_failure(st, s, dir, &failure, &prior, cancel, |event| {
@@ -2769,7 +3025,36 @@ where
                     .with_context(|| format!("验证失败分析未完成。\n{error}"))?;
                 ensure!(!cancel.is_cancelled(), "候选已替换");
                 Ok(decision)
-            })?;
+            }) {
+                Ok(resolution) => resolution,
+                Err(err) => {
+                    if !cancel.is_cancelled() {
+                        let headline = err
+                            .to_string()
+                            .lines()
+                            .next()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_owned();
+                        let summary = compact_verification_excerpt(&headline, 240);
+                        if !summary.is_empty() {
+                            let _ = st.write_silent(|db| {
+                                record_verification_note_observation(
+                                    db,
+                                    s,
+                                    scope,
+                                    rev,
+                                    capsule::ObservationKind::Pitfall,
+                                    "blocked",
+                                    format!("验证中止 (rev {rev})：{summary}"),
+                                );
+                                Ok(())
+                            });
+                        }
+                    }
+                    return Err(err);
+                }
+            };
         match resolution {
             FailureResolution::Retry { reason } => {
                 retries += 1;
@@ -2777,6 +3062,21 @@ where
                 save(json!({"kind":"stage","text":format!("按原命令重试: {reason}")}))?;
             }
             FailureResolution::Repair { reason } => {
+                if !cancel.is_cancelled() {
+                    let summary = compact_verification_excerpt(&reason, 260);
+                    let _ = st.write_silent(|db| {
+                        record_verification_note_observation(
+                            db,
+                            s,
+                            scope,
+                            rev,
+                            capsule::ObservationKind::OpenItem,
+                            "repair",
+                            format!("验证触发自动返修 (rev {rev})：{summary}"),
+                        );
+                        Ok(())
+                    });
+                }
                 return Ok(VerificationOutcome::Repair { failure, reason });
             }
         }
@@ -4422,5 +4722,162 @@ mod tests {
         assert_eq!(steps[1].0, r#"nsh check --format json "./desktop""#);
         assert!(matches!(steps[1].1, Step::Check("desktop")));
         assert!(has_typecheck(trailing_tests));
+    }
+
+    #[test]
+    fn verification_hooks_record_pass_fail_dedup_repair_and_never_block() -> Result<()> {
+        let (_tmp, st, repo_dir, sha) = setup_verification_fixture(Box::new(|_, _, _| {
+            Ok(json!({"action":"repair","reason":"修复边界断言并补齐空值处理"}).to_string())
+        }))?;
+        let root = repo_dir.to_string_lossy().into_owned();
+        let cancel = Cancellation::default();
+
+        // 1. Passing verification records Progress observation and deduplicates on same (scope, rev).
+        for _ in 0..2 {
+            let outcome = run_verification_with_runner(
+                super::super::CandidateRun {
+                    st: &st,
+                    root: &root,
+                    session: "s1",
+                    token: "run1",
+                    attempt: "build:run1",
+                    cancel: &cancel,
+                },
+                "build:obs-pass",
+                &repo_dir,
+                &sha,
+                1,
+                CandidateTests::new(Some("cargo check --tests".into()), true, true),
+                2,
+                &|_: &PlannedStep<'_>, _: &Path, _: &Cancellation, _: &mut FailureEvidence| {
+                    Ok(StepOutput {
+                        code: 0,
+                        passed: true,
+                        log: String::new(),
+                        diagnostics: vec![],
+                    })
+                },
+            )?;
+            assert!(matches!(outcome, VerificationOutcome::Ready(_)));
+        }
+        let pass_obs = st.read_snapshot(|db| capsule::load_active_observations(db, "s1"))?;
+        assert_eq!(pass_obs.len(), 1);
+        assert_eq!(pass_obs[0].kind, capsule::ObservationKind::Progress);
+        assert_eq!(pass_obs[0].priority, capsule::ObservationPriority::High);
+        assert_eq!(
+            pass_obs[0].source_type,
+            capsule::ObservationSourceType::Verification
+        );
+        assert_eq!(
+            pass_obs[0].source_ref.as_deref(),
+            Some("verify:build:obs-pass:rev1:passed")
+        );
+        assert!(pass_obs[0].content.contains("全量验证通过"));
+
+        // 2. Failing verification records Pitfall + Repair OpenItem, and duplicate normalized error deduplicates.
+        let outcome = run_verification_with_runner(
+            super::super::CandidateRun {
+                st: &st,
+                root: &root,
+                session: "s1",
+                token: "run1",
+                attempt: "build:run1",
+                cancel: &cancel,
+            },
+            "build:obs-fail",
+            &repo_dir,
+            &sha,
+            1,
+            CandidateTests::new(Some("cargo check --tests".into()), true, false),
+            2,
+            &|_: &PlannedStep<'_>,
+              _: &Path,
+              _: &Cancellation,
+              evidence: &mut FailureEvidence| {
+                evidence.observe("test capsule::tests::watermark_remap ... FAILED");
+                Ok(StepOutput {
+                    code: 1,
+                    passed: false,
+                    log: "2026-12-20T10:00:00Z pid=1111 assertion failed at src/handoff.rs:42"
+                        .into(),
+                    diagnostics: vec![],
+                })
+            },
+        )?;
+        assert!(matches!(outcome, VerificationOutcome::Repair { .. }));
+
+        // Re-recording an equivalent failure with different timestamp/pid deduplicates idempotently.
+        st.write_silent(|db| {
+            record_verification_failure_observation(
+                db,
+                "s1",
+                "build:obs-fail",
+                1,
+                &json!({
+                    "failedPhase": "模块检查",
+                    "failedCommand": "cargo check --tests",
+                    "firstFailedCase": "capsule::tests::watermark_remap",
+                    "error": "候选验证失败：cargo check --tests: 退出码 1: 2026-12-21 12:34:56 PID: 9999 assertion failed at src/handoff.rs:42",
+                }),
+            );
+            Ok(())
+        })?;
+
+        let all_obs = st.read_snapshot(|db| capsule::load_active_observations(db, "s1"))?;
+        assert_eq!(all_obs.len(), 3);
+        let fail_obs = all_obs
+            .iter()
+            .find(|o| {
+                o.source_ref
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("verify:build:obs-fail:rev1:failed:"))
+            })
+            .context("missing verification failure observation")?;
+        assert_eq!(fail_obs.kind, capsule::ObservationKind::Pitfall);
+        assert!(fail_obs.content.contains("capsule::tests::watermark_remap"));
+
+        let repair_obs = all_obs
+            .iter()
+            .find(|o| o.source_ref.as_deref() == Some("verify:build:obs-fail:rev1:repair"))
+            .context("missing verification repair observation")?;
+        assert_eq!(repair_obs.kind, capsule::ObservationKind::OpenItem);
+        assert!(repair_obs.content.contains("修复边界断言并补齐空值处理"));
+
+        // 3. Simulated DB failure on session_observations must not block verification pass.
+        st.write_silent(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_verify_obs BEFORE INSERT ON session_observations
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated verification observation failure');
+                 END;",
+            )?;
+            Ok(())
+        })?;
+        let resilient = run_verification_with_runner(
+            super::super::CandidateRun {
+                st: &st,
+                root: &root,
+                session: "s1",
+                token: "run1",
+                attempt: "build:run1",
+                cancel: &cancel,
+            },
+            "build:obs-resilient",
+            &repo_dir,
+            &sha,
+            1,
+            CandidateTests::new(Some("cargo check --tests".into()), true, false),
+            2,
+            &|_: &PlannedStep<'_>, _: &Path, _: &Cancellation, _: &mut FailureEvidence| {
+                Ok(StepOutput {
+                    code: 0,
+                    passed: true,
+                    log: String::new(),
+                    diagnostics: vec![],
+                })
+            },
+        )?;
+        assert!(matches!(resilient, VerificationOutcome::Ready(_)));
+        Ok(())
     }
 }

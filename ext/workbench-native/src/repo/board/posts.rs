@@ -11,7 +11,13 @@ use super::{
         normalize_mentions, row_to_post,
     },
 };
-use crate::state::{State, now};
+use crate::{
+    repo::capsule::{
+        MAX_OBSERVATION_CHARS, ObservationKind, ObservationPriority, ObservationSourceType,
+        RecordObservationInput, record_observation,
+    },
+    state::{State, now},
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use std::sync::Arc;
@@ -278,7 +284,7 @@ pub fn create_post_with_attachments(
         attachments::save_post_attachments(db, id, files)?
     };
 
-    Ok(BoardPost {
+    let post = BoardPost {
         id,
         requirement: input.requirement.clone(),
         rev,
@@ -294,7 +300,76 @@ pub fn create_post_with_attachments(
         pinned: input.pinned,
         created_at,
         attachments: saved_attachments,
-    })
+    };
+    record_board_post_observation(db, &post);
+    Ok(post)
+}
+
+fn bounded_body_excerpt(body: &str) -> &str {
+    let trimmed = body.trim();
+    match trimmed.char_indices().nth(MAX_OBSERVATION_CHARS) {
+        Some((idx, _)) => &trimmed[..idx],
+        None => trimmed,
+    }
+}
+
+fn record_board_post_observation(db: &Connection, post: &BoardPost) {
+    if let Some(superseded_id) = post.supersedes
+        && let Err(err) = db.execute(
+            "DELETE FROM session_observations
+             WHERE requirement = ?1
+               AND source_type = 'board_post'
+               AND source_ref = ?2
+               AND superseded_by_capsule_version IS NULL",
+            params![&post.requirement, format!("post:{superseded_id}")],
+        )
+    {
+        log::warn!(
+            "清理被替代公告板观察条目失败 (session={}, post={}, supersedes={}): {err:#}",
+            post.requirement,
+            post.id,
+            superseded_id
+        );
+    }
+
+    let (kind, priority) = match post.kind {
+        BoardPostKind::Contract => (ObservationKind::Constraint, ObservationPriority::High),
+        BoardPostKind::Decision => (ObservationKind::Decision, ObservationPriority::High),
+        BoardPostKind::Handoff => (
+            ObservationKind::Progress,
+            if post.pinned {
+                ObservationPriority::High
+            } else {
+                ObservationPriority::Normal
+            },
+        ),
+        BoardPostKind::Blocker => (ObservationKind::Pitfall, ObservationPriority::High),
+        BoardPostKind::Question
+        | BoardPostKind::Answer
+        | BoardPostKind::Request
+        | BoardPostKind::Status
+        | BoardPostKind::Notice => return,
+    };
+
+    let excerpt = bounded_body_excerpt(&post.body);
+    if excerpt.is_empty() {
+        return;
+    }
+
+    let input = RecordObservationInput {
+        kind,
+        priority,
+        source_type: ObservationSourceType::BoardPost,
+        source_ref: Some(format!("post:{}", post.id)),
+        content: format!("[board#{} {}] {excerpt}", post.id, post.author_key),
+    };
+    if let Err(err) = record_observation(db, &post.requirement, &input) {
+        log::warn!(
+            "记录公告板观察条目失败 (session={}, post={}): {err:#}",
+            post.requirement,
+            post.id
+        );
+    }
 }
 
 /// Queries posts from `requirement` with optional cursor incremental reading and filters.
@@ -798,5 +873,145 @@ pub fn publish_post_with_attachments(
             }
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use crate::repo::capsule::load_active_observations;
+
+    fn setup_db() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../../schema.sql"))?;
+        db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+             VALUES('s1', '/repo', '公告板观察钩子测试', 'running', 1, 'main', 'base1')",
+            [],
+        )?;
+        Ok(db)
+    }
+
+    fn post_input(kind: BoardPostKind, body: &str, supersedes: Option<i64>, pinned: bool) -> BoardPostInput {
+        BoardPostInput {
+            requirement: "s1".into(),
+            rev: Some(1),
+            author_kind: BoardAuthorKind::Coordinator,
+            author_task_id: None,
+            author_key: "coordinator".into(),
+            author_attempt: None,
+            kind,
+            body: body.into(),
+            mentions: Vec::new(),
+            reply_to: None,
+            supersedes,
+            pinned,
+        }
+    }
+
+    #[test]
+    fn board_post_hook_records_high_signal_kinds_dedups_and_clears_superseded() -> Result<()> {
+        let db = setup_db()?;
+        let limits = BoardCircuitLimits::default();
+
+        // Non-high-signal kinds do not pollute session_observations.
+        for kind in [
+            BoardPostKind::Question,
+            BoardPostKind::Answer,
+            BoardPostKind::Request,
+            BoardPostKind::Status,
+            BoardPostKind::Notice,
+        ] {
+            create_post(&db, &post_input(kind, "低信号帖", None, false), &limits)?;
+        }
+        assert!(load_active_observations(&db, "s1")?.is_empty());
+
+        let c1 = create_post(
+            &db,
+            &post_input(BoardPostKind::Contract, "契约 v1", None, true),
+            &limits,
+        )?;
+        let d1 = create_post(
+            &db,
+            &post_input(BoardPostKind::Decision, "裁决：统一使用 camelCase", None, false),
+            &limits,
+        )?;
+        let h1 = create_post(
+            &db,
+            &post_input(BoardPostKind::Handoff, "交接：接口已完成", None, false),
+            &limits,
+        )?;
+        let b1 = create_post(
+            &db,
+            &post_input(BoardPostKind::Blocker, "阻塞：缺少迁移脚本", None, false),
+            &limits,
+        )?;
+
+        let active = load_active_observations(&db, "s1")?;
+        assert_eq!(active.len(), 4);
+        assert_eq!(active[0].kind, ObservationKind::Constraint);
+        assert_eq!(active[0].priority, ObservationPriority::High);
+        assert_eq!(active[0].source_type, ObservationSourceType::BoardPost);
+        assert_eq!(active[0].source_ref.as_deref(), Some(format!("post:{}", c1.id).as_str()));
+        assert!(active[0].content.contains(&format!("[board#{} coordinator]", c1.id)));
+
+        assert_eq!(active[1].kind, ObservationKind::Decision);
+        assert_eq!(active[1].priority, ObservationPriority::High);
+        assert_eq!(active[1].source_ref.as_deref(), Some(format!("post:{}", d1.id).as_str()));
+
+        assert_eq!(active[2].kind, ObservationKind::Progress);
+        assert_eq!(active[2].priority, ObservationPriority::Normal);
+        assert_eq!(active[2].source_ref.as_deref(), Some(format!("post:{}", h1.id).as_str()));
+
+        assert_eq!(active[3].kind, ObservationKind::Pitfall);
+        assert_eq!(active[3].priority, ObservationPriority::High);
+        assert_eq!(active[3].source_ref.as_deref(), Some(format!("post:{}", b1.id).as_str()));
+
+        // Re-invoking the hook for the same post is idempotent.
+        record_board_post_observation(&db, &c1);
+        record_board_post_observation(&db, &b1);
+        assert_eq!(load_active_observations(&db, "s1")?.len(), 4);
+
+        // Superseding c1 replaces its active observation with c2.
+        let c2 = create_post(
+            &db,
+            &post_input(BoardPostKind::Contract, "契约 v2", Some(c1.id), true),
+            &limits,
+        )?;
+        let after = load_active_observations(&db, "s1")?;
+        assert_eq!(after.len(), 4);
+        assert!(
+            after
+                .iter()
+                .all(|obs| obs.source_ref.as_deref() != Some(format!("post:{}", c1.id).as_str()))
+        );
+        assert!(
+            after
+                .iter()
+                .any(|obs| obs.source_ref.as_deref() == Some(format!("post:{}", c2.id).as_str())
+                    && obs.content.contains("契约 v2"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn board_post_hook_failure_logs_without_blocking_post_creation() -> Result<()> {
+        let db = setup_db()?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_obs_insert BEFORE INSERT ON session_observations
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated observation write failure');
+             END;",
+        )?;
+        let post = create_post(
+            &db,
+            &post_input(BoardPostKind::Contract, "即使观察失败仍须成功发帖", None, true),
+            &BoardCircuitLimits::default(),
+        )?;
+        assert_eq!(post.body, "即使观察失败仍须成功发帖");
+        assert!(load_active_observations(&db, "s1")?.is_empty());
+        assert_eq!(list_all_posts(&db, "s1")?.len(), 1);
+        Ok(())
     }
 }

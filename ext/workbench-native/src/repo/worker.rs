@@ -11,11 +11,104 @@ pub(super) fn can_resume_tasks(db: &Connection, s: &str) -> Result<bool> {
     )?)
 }
 
-fn pause_resume(db: &Connection, task: &str, error: &str) -> Result<()> {
+fn task_observation_label(db: &Connection, requirement: &str, task_id: &str) -> String {
+    let meta: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT plan_key, definition->>'$.title' FROM tasks WHERE id = ?1 AND requirement = ?2",
+            params![task_id, requirement],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match meta {
+        Some((plan_key, Some(title))) => {
+            let title = title.trim();
+            if !title.is_empty() && title != plan_key.as_str() {
+                format!("{plan_key}({title})")
+            } else {
+                plan_key
+            }
+        }
+        Some((plan_key, None)) => plan_key,
+        None => task_id.to_owned(),
+    }
+}
+
+fn bounded_worker_excerpt(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    match trimmed.char_indices().nth(capsule::MAX_OBSERVATION_CHARS) {
+        Some((idx, _)) => &trimmed[..idx],
+        None => trimmed,
+    }
+}
+
+fn record_worker_summary_observation(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    attempt: &str,
+    summary: &str,
+) {
+    let excerpt = bounded_worker_excerpt(summary);
+    if excerpt.is_empty() {
+        return;
+    }
+    let label = task_observation_label(db, requirement, task_id);
+    let input = capsule::RecordObservationInput {
+        kind: capsule::ObservationKind::Progress,
+        priority: capsule::ObservationPriority::Normal,
+        source_type: capsule::ObservationSourceType::Task,
+        source_ref: Some(format!("task:{task_id}:{attempt}:summary")),
+        content: format!("任务 {label} 完成摘要：{excerpt}"),
+    };
+    if let Err(err) = capsule::record_observation(db, requirement, &input) {
+        log::warn!(
+            "记录任务摘要观察条目失败 (session={requirement}, task={task_id}, attempt={attempt}): {err:#}"
+        );
+    }
+}
+
+fn record_worker_error_observation(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    attempt: Option<&str>,
+    error: &str,
+) {
+    let excerpt = bounded_worker_excerpt(error);
+    if excerpt.is_empty() {
+        return;
+    }
+    let label = task_observation_label(db, requirement, task_id);
+    let source_ref = match attempt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(att) => format!("task:{task_id}:{att}:error"),
+        None => format!("task:{task_id}:error"),
+    };
+    let input = capsule::RecordObservationInput {
+        kind: capsule::ObservationKind::Pitfall,
+        priority: capsule::ObservationPriority::High,
+        source_type: capsule::ObservationSourceType::Task,
+        source_ref: Some(source_ref),
+        content: format!("任务 {label} 执行失败：{excerpt}"),
+    };
+    if let Err(err) = capsule::record_observation(db, requirement, &input) {
+        log::warn!("记录任务失败观察条目失败 (session={requirement}, task={task_id}): {err:#}");
+    }
+}
+
+fn pause_resume(
+    db: &Connection,
+    requirement: &str,
+    task: &str,
+    attempt: Option<&str>,
+    error: &str,
+) -> Result<()> {
     db.execute(
         "UPDATE tasks SET state='resume_failed',stage='会话恢复暂停',error=? WHERE id=?",
         params![error, task],
     )?;
+    record_worker_error_observation(db, requirement, task, attempt, error);
     Ok(())
 }
 
@@ -726,6 +819,7 @@ fn finish_task_attempt_detailed(
                 Some(attempt),
                 &json!({"kind":"summary","text":pause.summary}),
             )?;
+            record_worker_summary_observation(db, s, task, attempt, &pause.summary);
             (
                 "resume_failed",
                 "提交文本待修正".to_owned(),
@@ -735,7 +829,7 @@ fn finish_task_attempt_detailed(
         }
         Err(e) if resuming => {
             board::clear_sleep_state(db, s, task)?;
-            pause_resume(db, task, &format!("恢复任务会话失败: {e}"))?;
+            pause_resume(db, s, task, Some(attempt), &format!("恢复任务会话失败: {e}"))?;
             return Ok(FinishAttemptOutcome {
                 pause_notice: None,
                 auto_handoff: None,
@@ -750,6 +844,9 @@ fn finish_task_attempt_detailed(
         "UPDATE tasks SET state=?,stage=?,artifact=coalesce(?,artifact),error=? WHERE id=?",
         params![state, stage, sha, error, task],
     )?;
+    if let Some(ref err_msg) = error {
+        record_worker_error_observation(db, s, task, Some(attempt), err_msg);
+    }
     db.execute(
         "UPDATE worktrees SET artifact=? WHERE id=?",
         params![sha, attempt],
@@ -1672,6 +1769,8 @@ fn finish_stop_check(
             "UPDATE task_runs SET expected_head=NULL WHERE attempt=?",
             [attempt],
         )?;
+    } else if let Some(err_msg) = error {
+        record_worker_error_observation(db, s, task, Some(attempt), err_msg);
     }
     Ok(true)
 }
@@ -1916,7 +2015,13 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 };
                 let (dir, session_plan) = if let Some((previous, run)) = previous_run {
                     if run["provider"] != worker.provider {
-                        pause_resume(db, &tid, "原会话与当前子代理的 CLI 不一致。可选择新开会话。")?;
+                        pause_resume(
+                            db,
+                            s,
+                            &tid,
+                            None,
+                            "原会话与当前子代理的 CLI 不一致。可选择新开会话。",
+                        )?;
                         released_unused_slot |= active_slot.release_quietly();
                         continue;
                     }
@@ -1980,12 +2085,24 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     } else {
                         // Without lastTurnId the server forks the latest turn, including later repairs.
                         if cli == process::Cli::Codex && run["already_resumed"] == 1 && run["last_turn"].is_null() {
-                            pause_resume(db, &tid, "原 Codex 会话已续跑，缺少指定轮次标识，无法从该次任务派生。可选择新开会话。")?;
+                            pause_resume(
+                                db,
+                                s,
+                                &tid,
+                                None,
+                                "原 Codex 会话已续跑，缺少指定轮次标识，无法从该次任务派生。可选择新开会话。",
+                            )?;
                             released_unused_slot |= active_slot.release_quietly();
                             continue;
                         }
                         if cli == process::Cli::Antigravity && run["last_turn"].as_str().is_none_or(|id| id.trim().is_empty()) {
-                            pause_resume(db, &tid, "原 Antigravity 任务缺少回复 messageId，无法精确派生任务会话。可选择新开会话。")?;
+                            pause_resume(
+                                db,
+                                s,
+                                &tid,
+                                None,
+                                "原 Antigravity 任务缺少回复 messageId，无法精确派生任务会话。可选择新开会话。",
+                            )?;
                             released_unused_slot |= active_slot.release_quietly();
                             continue;
                         }
@@ -2916,7 +3033,11 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                         Some(&tid),
                                         Some(&attempt),
                                         &json!({"kind": "summary", "text": summary}),
-                                    )
+                                    )?;
+                                    record_worker_summary_observation(
+                                        db, &s, &tid, &attempt, &summary,
+                                    );
+                                    Ok(())
                                 })
                             })
                             .await
@@ -2995,7 +3116,11 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                         Some(&tid),
                                         Some(&attempt),
                                         &json!({"kind": "summary", "text": summary}),
-                                    )
+                                    )?;
+                                    record_worker_summary_observation(
+                                        db, &s, &tid, &attempt, &summary,
+                                    );
+                                    Ok(())
                                 })
                             })
                             .await
@@ -3134,7 +3259,11 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                         Some(&tid),
                                         Some(&attempt),
                                         &json!({"kind":"summary","text":summary}),
-                                    )
+                                    )?;
+                                    record_worker_summary_observation(
+                                        db, &s, &tid, &attempt, &summary,
+                                    );
+                                    Ok(())
                                 })
                             })
                             .await
@@ -3391,5 +3520,110 @@ mod session_purpose_tests {
                 process::SessionPurpose::Standard(process::CodexPolicy::ReadOnly)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    fn setup_db() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+             VALUES('s1', '/repo', 'Worker 观察钩子测试', 'running', 1, 'main', 'base1')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, current_attempt)
+             VALUES('t-api', 's1', 'api', '{\"title\":\"后端接口\"}', 0, 'running', 'att-1')",
+            [],
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn worker_summary_and_error_hooks_record_dedup_and_never_block() -> Result<()> {
+        let db = setup_db()?;
+
+        // Summary hook records Progress observation and deduplicates on (task, attempt, summary).
+        record_worker_summary_observation(&db, "s1", "t-api", "att-1", "   ");
+        assert!(capsule::load_active_observations(&db, "s1")?.is_empty());
+
+        record_worker_summary_observation(&db, "s1", "t-api", "att-1", "已完成 REST 接口实现");
+        record_worker_summary_observation(&db, "s1", "t-api", "att-1", "已完成 REST 接口实现");
+        let obs = capsule::load_active_observations(&db, "s1")?;
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].kind, capsule::ObservationKind::Progress);
+        assert_eq!(obs[0].priority, capsule::ObservationPriority::Normal);
+        assert_eq!(obs[0].source_type, capsule::ObservationSourceType::Task);
+        assert_eq!(obs[0].source_ref.as_deref(), Some("task:t-api:att-1:summary"));
+        assert!(obs[0].content.contains("api(后端接口)"));
+        assert!(obs[0].content.contains("已完成 REST 接口实现"));
+
+        // Failing attempt records High Pitfall observation without overwriting summary.
+        finish_task_attempt_detailed(
+            &db,
+            "s1",
+            "t-api",
+            "att-1",
+            false,
+            Err(anyhow::anyhow!("类型校验失败：缺少导出字段")),
+        )?;
+        let obs = capsule::load_active_observations(&db, "s1")?;
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs[1].kind, capsule::ObservationKind::Pitfall);
+        assert_eq!(obs[1].priority, capsule::ObservationPriority::High);
+        assert_eq!(obs[1].source_ref.as_deref(), Some("task:t-api:att-1:error"));
+        assert!(obs[1].content.contains("类型校验失败：缺少导出字段"));
+
+        // Resume failure via pause_resume also records Pitfall observation.
+        db.execute(
+            "UPDATE tasks SET state='running', current_attempt='att-2', error=NULL WHERE id='t-api'",
+            [],
+        )?;
+        finish_task_attempt_detailed(
+            &db,
+            "s1",
+            "t-api",
+            "att-2",
+            true,
+            Err(anyhow::anyhow!("原工作区已清理")),
+        )?;
+        let obs = capsule::load_active_observations(&db, "s1")?;
+        assert_eq!(obs.len(), 3);
+        assert_eq!(obs[2].kind, capsule::ObservationKind::Pitfall);
+        assert_eq!(obs[2].source_ref.as_deref(), Some("task:t-api:att-2:error"));
+        assert!(obs[2].content.contains("恢复任务会话失败"));
+
+        // Simulated DB error on session_observations must not block finish_task_attempt_detailed.
+        db.execute_batch(
+            "CREATE TRIGGER fail_worker_obs BEFORE INSERT ON session_observations
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated worker observation failure');
+             END;",
+        )?;
+        db.execute(
+            "UPDATE tasks SET state='running', current_attempt='att-3', error=NULL WHERE id='t-api'",
+            [],
+        )?;
+        finish_task_attempt_detailed(
+            &db,
+            "s1",
+            "t-api",
+            "att-3",
+            false,
+            Err(anyhow::anyhow!("网络超时")),
+        )?;
+        let (state, err): (String, Option<String>) = db.query_row(
+            "SELECT state, error FROM tasks WHERE id='t-api'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(state, "failed");
+        assert_eq!(err.as_deref(), Some("网络超时"));
+        Ok(())
     }
 }

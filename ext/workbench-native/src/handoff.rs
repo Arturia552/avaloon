@@ -19,12 +19,211 @@ use std::{
 };
 
 const MAX_HYDRATION_POST_CHARS: usize = 2_000;
+const MAX_HYDRATION_OBSERVATIONS: usize = 16;
+const MAX_HYDRATION_OBSERVATION_ITEM_CHARS: usize = 240;
+const MAX_HYDRATION_OBSERVATIONS_TOTAL_CHARS: usize = 2_000;
 
 fn truncate_hydration_body(body: &str, max_chars: usize) -> Cow<'_, str> {
     let trimmed = body.trim();
     match trimmed.char_indices().nth(max_chars) {
         Some((idx, _)) => Cow::Owned(format!("{}...", trimmed[..idx].trim_end())),
         None => Cow::Borrowed(trimmed),
+    }
+}
+
+fn truncate_exact_chars(text: &str, max_chars: usize) -> String {
+    if text.char_indices().nth(max_chars).is_none() {
+        return text.to_owned();
+    }
+    if max_chars <= 3 {
+        let cut = text
+            .char_indices()
+            .nth(max_chars)
+            .map_or(text.len(), |(idx, _)| idx);
+        return text[..cut].to_owned();
+    }
+    let cut = text
+        .char_indices()
+        .nth(max_chars - 3)
+        .map_or(text.len(), |(idx, _)| idx);
+    format!("{}...", text[..cut].trim_end())
+}
+
+fn single_line_hydration_text(raw: &str, max_chars: usize) -> String {
+    let compact = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_exact_chars(&compact, max_chars)
+}
+
+fn remap_watermark(old_watermark: i64, id_map: &HashMap<i64, i64>) -> i64 {
+    if old_watermark <= 0 {
+        return 0;
+    }
+    if let Some(&exact) = id_map.get(&old_watermark) {
+        return exact;
+    }
+    id_map
+        .iter()
+        .filter(|&(&old_id, _)| old_id <= old_watermark)
+        .max_by_key(|&(&old_id, _)| old_id)
+        .map_or(0, |(_, &new_id)| new_id)
+}
+
+fn parse_prefixed_id<'a>(raw: &'a str, prefixes: &[&'a str]) -> Option<(&'a str, i64, &'a str)> {
+    for &prefix in prefixes {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            let digits_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_end == 0 {
+                continue;
+            }
+            let suffix = &rest[digits_end..];
+            if !suffix.is_empty() && !suffix.starts_with([':', '/', '#']) {
+                continue;
+            }
+            if let Ok(parsed) = rest[..digits_end].parse::<i64>() {
+                return Some((prefix, parsed, suffix));
+            }
+        }
+    }
+    None
+}
+
+fn parse_board_post_ref_id(raw: Option<&str>) -> Option<i64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((_, post_id, _)) = parse_prefixed_id(
+        trimmed,
+        &["post:", "board_post:", "board:", "post#", "board#"],
+    ) {
+        return Some(post_id);
+    }
+    trimmed.parse::<i64>().ok()
+}
+
+fn remap_observation_source_ref(
+    source_type: repo::capsule::ObservationSourceType,
+    raw: Option<&str>,
+    message_ids: &HashMap<i64, i64>,
+    board_post_ids: &HashMap<i64, i64>,
+    timeline_ids: &HashMap<i64, i64>,
+) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prefix, old_id, suffix)) = parse_prefixed_id(
+        trimmed,
+        &["post:", "board_post:", "board:", "post#", "board#"],
+    ) {
+        return board_post_ids
+            .get(&old_id)
+            .map(|new_id| format!("{prefix}{new_id}{suffix}"));
+    }
+    if let Some((prefix, old_id, suffix)) =
+        parse_prefixed_id(trimmed, &["message:", "msg:", "message#", "msg#"])
+    {
+        return message_ids
+            .get(&old_id)
+            .map(|new_id| format!("{prefix}{new_id}{suffix}"));
+    }
+    if let Some((prefix, old_id, suffix)) =
+        parse_prefixed_id(trimmed, &["timeline:", "tl:", "timeline#", "tl#"])
+    {
+        return timeline_ids
+            .get(&old_id)
+            .map(|new_id| format!("{prefix}{new_id}{suffix}"));
+    }
+    if let Ok(old_id) = trimmed.parse::<i64>() {
+        return match source_type {
+            repo::capsule::ObservationSourceType::BoardPost => {
+                board_post_ids.get(&old_id).map(i64::to_string)
+            }
+            repo::capsule::ObservationSourceType::Message => {
+                message_ids.get(&old_id).map(i64::to_string)
+            }
+            repo::capsule::ObservationSourceType::Verification => {
+                timeline_ids.get(&old_id).map(i64::to_string)
+            }
+            repo::capsule::ObservationSourceType::Task
+            | repo::capsule::ObservationSourceType::Capsule
+            | repo::capsule::ObservationSourceType::Manual => Some(trimmed.to_owned()),
+        };
+    }
+    Some(trimmed.to_owned())
+}
+
+fn remap_inline_refs(
+    text: &str,
+    message_ids: &HashMap<i64, i64>,
+    board_post_ids: &HashMap<i64, i64>,
+    timeline_ids: &HashMap<i64, i64>,
+) -> String {
+    if !text.contains('[')
+        || (message_ids.is_empty() && board_post_ids.is_empty() && timeline_ids.is_empty())
+    {
+        return text.to_owned();
+    }
+    let tags: [(&str, &HashMap<i64, i64>); 3] = [
+        ("[board#", board_post_ids),
+        ("[msg#", message_ids),
+        ("[tl#", timeline_ids),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open_idx) = rest.find('[') {
+        out.push_str(&rest[..open_idx]);
+        let candidate = &rest[open_idx..];
+        let mut matched = false;
+        for (tag, id_map) in tags {
+            if let Some(after_tag) = candidate.strip_prefix(tag) {
+                let digits_len = after_tag.bytes().take_while(u8::is_ascii_digit).count();
+                if digits_len > 0 {
+                    let after_digits = &after_tag[digits_len..];
+                    if (after_digits.is_empty() || after_digits.starts_with([' ', ']']))
+                        && let Ok(old_id) = after_tag[..digits_len].parse::<i64>()
+                        && let Some(&new_id) = id_map.get(&old_id)
+                    {
+                        out.push_str(tag);
+                        out.push_str(&new_id.to_string());
+                        rest = after_digits;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push('[');
+            rest = &candidate[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn remap_capsule_inline_refs(
+    capsule: &mut repo::capsule::SessionCapsule,
+    message_ids: &HashMap<i64, i64>,
+    board_post_ids: &HashMap<i64, i64>,
+    timeline_ids: &HashMap<i64, i64>,
+) {
+    capsule.goal = remap_inline_refs(&capsule.goal, message_ids, board_post_ids, timeline_ids);
+    for bucket in [
+        &mut capsule.decisions,
+        &mut capsule.constraints,
+        &mut capsule.progress,
+        &mut capsule.pitfalls,
+        &mut capsule.open_items,
+    ] {
+        for item in bucket.iter_mut() {
+            *item = remap_inline_refs(item, message_ids, board_post_ids, timeline_ids);
+        }
     }
 }
 
@@ -554,6 +753,19 @@ pub(crate) fn coordinator_hydration_prompt_section(
     build_hydration_prompt_section(st, s, root, HydrationMessages::Omit)
 }
 
+struct HydrationContext {
+    from_pc: String,
+    goal: String,
+    base: String,
+    candidate: Option<String>,
+    session_capsule: Option<repo::capsule::SessionCapsuleRecord>,
+    active_observations: Vec<repo::capsule::SessionObservation>,
+    messages: Vec<Value>,
+    task_summaries: Vec<Value>,
+    active_contracts: Vec<repo::board::BoardPost>,
+    active_handoffs: Vec<repo::board::BoardPost>,
+}
+
 fn build_hydration_prompt_section(
     st: &State,
     s: &str,
@@ -576,6 +788,97 @@ fn build_hydration_prompt_section(
             return Ok(None);
         }
         let candidate = candidate.filter(|c| !c.is_empty());
+        let session_capsule = repo::capsule::load_capsule(db, s)?;
+
+        if let Some(capsule_rec) = session_capsule {
+            let wm = capsule_rec.watermarks;
+            let msgs = if include_messages == HydrationMessages::Include {
+                rows(
+                    db,
+                    "SELECT role,substr(content,1,1200) AS content,discussion AS 'discussion:json'
+                     FROM (SELECT * FROM messages WHERE requirement=?1 AND target_task_id IS NULL AND id > ?2 ORDER BY id DESC LIMIT 10)
+                     ORDER BY id",
+                    params![s, wm.message_id],
+                )?
+            } else {
+                Vec::new()
+            };
+            let active_board_post_ids: HashSet<i64> = db
+                .prepare_cached(
+                    "SELECT p.id FROM board_posts p
+                     WHERE p.requirement = ?1
+                       AND NOT EXISTS(
+                           SELECT 1 FROM board_posts newer
+                           WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+                       )
+                       AND (
+                           p.author_task_id IS NULL
+                           OR EXISTS(
+                               SELECT 1 FROM tasks t
+                               WHERE t.id = p.author_task_id
+                                 AND t.requirement = p.requirement
+                                 AND t.enabled = 1
+                           )
+                       )",
+                )?
+                .query_map([s], |r| r.get(0))?
+                .collect::<rusqlite::Result<HashSet<i64>>>()?;
+            let active_observations = if include_messages == HydrationMessages::Omit {
+                repo::capsule::load_active_observations(db, s)?
+                    .into_iter()
+                    .filter(|obs| {
+                        if obs.source_type == repo::capsule::ObservationSourceType::BoardPost
+                            && let Some(pid) = parse_board_post_ref_id(obs.source_ref.as_deref())
+                        {
+                            return active_board_post_ids.contains(&pid);
+                        }
+                        true
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let active_contracts = if include_messages == HydrationMessages::Omit {
+                repo::board::active_contracts(db, s)?
+                    .into_iter()
+                    .filter(|post| post.id > wm.post_id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let active_handoffs = if include_messages == HydrationMessages::Omit {
+                repo::board::read_posts(
+                    db,
+                    s,
+                    &repo::board::BoardReadQuery {
+                        after_id: Some(wm.post_id),
+                        kinds: vec![repo::board::BoardPostKind::Handoff],
+                        include_superseded: false,
+                        limit: Some(repo::board::MAX_READ_LIMIT),
+                        ..Default::default()
+                    },
+                )?
+                .posts
+                .into_iter()
+                .filter(|post| active_board_post_ids.contains(&post.id))
+                .collect()
+            } else {
+                Vec::new()
+            };
+            return Ok(Some(HydrationContext {
+                from_pc,
+                goal,
+                base,
+                candidate,
+                session_capsule: Some(capsule_rec),
+                active_observations,
+                messages: msgs,
+                task_summaries: Vec::new(),
+                active_contracts,
+                active_handoffs,
+            }));
+        }
+
         let msgs = if include_messages == HydrationMessages::Include {
             rows(
                 db,
@@ -619,28 +922,32 @@ fn build_hydration_prompt_section(
                 .is_none_or(|tid| enabled_task_ids.contains(tid))
         })
         .collect();
-        Ok(Some((
+        Ok(Some(HydrationContext {
             from_pc,
             goal,
             base,
             candidate,
-            msgs,
-            summaries,
+            session_capsule: None,
+            active_observations: Vec::new(),
+            messages: msgs,
+            task_summaries: summaries,
             active_contracts,
             active_handoffs,
-        )))
+        }))
     })?;
 
-    let Some((
+    let Some(HydrationContext {
         from_pc,
         goal,
         base,
         candidate,
+        session_capsule,
+        mut active_observations,
         messages,
         task_summaries,
         active_contracts,
         active_handoffs,
-    )) = loaded
+    }) = loaded
     else {
         return Ok(String::new());
     };
@@ -661,6 +968,97 @@ fn build_hydration_prompt_section(
             out.push('\n');
         }
     }
+
+    if let Some(capsule_rec) = session_capsule {
+        let rendered_capsule = repo::capsule::format_capsule_for_prompt(
+            &capsule_rec.capsule,
+            repo::capsule::CapsuleBudgetMode::Normal,
+        );
+        out.push_str(&rendered_capsule);
+        out.push('\n');
+
+        let mut covered_post_ids = HashSet::new();
+        if !active_observations.is_empty() {
+            active_observations.sort_by(|a, b| {
+                a.priority
+                    .rank()
+                    .cmp(&b.priority.rank())
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            let mut lines = Vec::new();
+            let mut total_chars = 0usize;
+            for obs in active_observations.iter().take(MAX_HYDRATION_OBSERVATIONS) {
+                let text =
+                    single_line_hydration_text(&obs.content, MAX_HYDRATION_OBSERVATION_ITEM_CHARS);
+                if text.is_empty() {
+                    continue;
+                }
+                let line = format!("- [{}] {text}\n", obs.kind.as_str());
+                let cost = line.chars().count();
+                if !lines.is_empty() && total_chars + cost > MAX_HYDRATION_OBSERVATIONS_TOTAL_CHARS
+                {
+                    break;
+                }
+                total_chars += cost;
+                lines.push(line);
+                if obs.source_type == repo::capsule::ObservationSourceType::BoardPost
+                    && let Some(pid) = parse_board_post_ref_id(obs.source_ref.as_deref())
+                {
+                    covered_post_ids.insert(pid);
+                }
+            }
+            if !lines.is_empty() {
+                out.push_str("胶囊后活跃观察：\n");
+                for line in lines {
+                    out.push_str(&line);
+                }
+            }
+        }
+
+        let tail_contracts: Vec<&repo::board::BoardPost> = active_contracts
+            .iter()
+            .filter(|post| !covered_post_ids.contains(&post.id))
+            .collect();
+        if !tail_contracts.is_empty() {
+            out.push_str("胶囊后新增公告板契约：\n");
+            for post in tail_contracts {
+                let body = truncate_hydration_body(&post.body, MAX_HYDRATION_POST_CHARS);
+                out.push_str(&format!("- [#{} {}]: {body}\n", post.id, post.author_key));
+            }
+        }
+        let tail_handoffs: Vec<&repo::board::BoardPost> = active_handoffs
+            .iter()
+            .filter(|post| !covered_post_ids.contains(&post.id))
+            .collect();
+        if !tail_handoffs.is_empty() {
+            out.push_str("胶囊后新增公告板交接帖：\n");
+            for post in tail_handoffs {
+                let body = truncate_hydration_body(&post.body, MAX_HYDRATION_POST_CHARS);
+                out.push_str(&format!("- [#{} {}]: {body}\n", post.id, post.author_key));
+            }
+        }
+        if !messages.is_empty() {
+            out.push_str("胶囊后新增对话：\n");
+            for m in &messages {
+                let role = m["role"].as_str().unwrap_or("user");
+                let content = m["content"].as_str().unwrap_or("").trim();
+                if !content.is_empty() {
+                    out.push_str(&format!("- [{role}]: {content}\n"));
+                }
+                if let Some(summary) = m["discussion"]["summary"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    out.push_str(&format!("  已达成共识摘要：{summary}\n"));
+                }
+            }
+        }
+        out.push_str(
+            "（水印前的完整对话、公告板与验证原文可通过 context_search / context_read 无损回查。）\n",
+        );
+        return Ok(out);
+    }
+
     if !task_summaries.is_empty() {
         out.push_str("既有子任务进展：\n");
         for t in &task_summaries {
@@ -892,7 +1290,7 @@ fn export_session_package(
         }
         let timeline = rows(
             db,
-            "SELECT task,attempt,at,
+            "SELECT id,task,attempt,at,
                     CASE WHEN task IS NULL AND event->>'$.kind' IN ('coordinator_call','turn_status')
                          THEN json_remove(event,'$.thread','$.turnId')
                          ELSE event END AS event FROM timeline
@@ -917,6 +1315,8 @@ fn export_session_package(
                 ..Default::default()
             },
         )?;
+        let session_capsule = repo::capsule::load_capsule(db, requirement)?;
+        let session_observations = repo::capsule::load_active_observations(db, requirement)?;
 
         // Map task.source old message ID to messageIndex so foreign keys remap cleanly.
         let mapped_tasks: Vec<Value> = tasks
@@ -953,6 +1353,8 @@ fn export_session_package(
             "boardPosts": board_posts,
             "boardPostFiles": board_post_files,
             "repoMemories": repo_memories,
+            "sessionCapsule": session_capsule,
+            "sessionObservations": session_observations,
         });
         Ok((pkg, wants, prev_state))
     })
@@ -1447,6 +1849,14 @@ pub(crate) fn receive_session(
             ],
         )?;
 
+        db.execute(
+            "DELETE FROM session_capsules WHERE requirement=?",
+            [requirement],
+        )?;
+        db.execute(
+            "DELETE FROM session_observations WHERE requirement=?",
+            [requirement],
+        )?;
         db.execute("DELETE FROM board_cursors WHERE requirement=?", [requirement])?;
         db.execute("DELETE FROM board_posts WHERE requirement=?", [requirement])?;
         db.execute("DELETE FROM worktrees WHERE requirement=?", [requirement])?;
@@ -1685,6 +2095,7 @@ pub(crate) fn receive_session(
             )?;
         }
 
+        let mut timeline_ids: HashMap<i64, i64> = HashMap::new();
         {
             let mut stmt = db.prepare_cached(
                 "INSERT INTO timeline(requirement,task,attempt,at,event) VALUES(?,?,?,?,?)",
@@ -1701,6 +2112,105 @@ pub(crate) fn receive_session(
                     ev.get("attempt").and_then(Value::as_str),
                     ev["at"].as_i64().unwrap_or_else(now),
                     event_raw,
+                ])?;
+                let new_id = db.last_insert_rowid();
+                if let Some(old_id) = ev.get("id").and_then(Value::as_i64) {
+                    timeline_ids.insert(old_id, new_id);
+                }
+            }
+        }
+
+        if let Some(raw_capsule) = pkg.get("sessionCapsule").filter(|v| !v.is_null()) {
+            let mut record: repo::capsule::SessionCapsuleRecord =
+                serde_json::from_value(raw_capsule.clone())
+                    .context("迁移会话中的 sessionCapsule 格式无效")?;
+            let source_wm = record.watermarks.max_with(record.capsule.watermarks);
+            let remapped_wm = repo::capsule::CapsuleWatermarks {
+                message_id: remap_watermark(source_wm.message_id, &message_ids),
+                post_id: remap_watermark(source_wm.post_id, &board_post_ids),
+                timeline_id: remap_watermark(source_wm.timeline_id, &timeline_ids),
+            };
+            record.watermarks = remapped_wm;
+            record.capsule.watermarks = remapped_wm;
+            remap_capsule_inline_refs(
+                &mut record.capsule,
+                &message_ids,
+                &board_post_ids,
+                &timeline_ids,
+            );
+            let capsule_json = serde_json::to_string(&record.capsule)?;
+            db.execute(
+                "INSERT INTO session_capsules(
+                    requirement, version, watermark_message_id, watermark_post_id,
+                    watermark_timeline_id, source, capsule, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    requirement,
+                    record.version.max(1),
+                    remapped_wm.message_id,
+                    remapped_wm.post_id,
+                    remapped_wm.timeline_id,
+                    record.source.as_str(),
+                    capsule_json,
+                    record.updated_at.max(0),
+                ],
+            )?;
+        }
+
+        if let Some(raw_observations) = pkg.get("sessionObservations").filter(|v| !v.is_null()) {
+            let mut observations: Vec<repo::capsule::SessionObservation> =
+                serde_json::from_value(raw_observations.clone())
+                    .context("迁移会话中的 sessionObservations 格式无效")?;
+            observations.retain(|obs| obs.superseded_by_capsule_version.is_none());
+            observations.sort_by_key(|obs| obs.id);
+            let mut stmt = db.prepare_cached(
+                "INSERT INTO session_observations(
+                    requirement, kind, priority, source_type, source_ref, content,
+                    superseded_by_capsule_version, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            )?;
+            let mut seen_refs: HashSet<(repo::capsule::ObservationSourceType, String)> =
+                HashSet::new();
+            let mut seen_unkeyed: HashSet<(
+                repo::capsule::ObservationKind,
+                repo::capsule::ObservationSourceType,
+                String,
+            )> = HashSet::new();
+            for obs in observations {
+                let remapped_ref = remap_observation_source_ref(
+                    obs.source_type,
+                    obs.source_ref.as_deref(),
+                    &message_ids,
+                    &board_post_ids,
+                    &timeline_ids,
+                );
+                let remapped_content = remap_inline_refs(
+                    &obs.content,
+                    &message_ids,
+                    &board_post_ids,
+                    &timeline_ids,
+                );
+                let normalized = remapped_content.replace("\r\n", "\n").replace('\r', "\n");
+                let trimmed = normalized.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let content = truncate_exact_chars(trimmed, repo::capsule::MAX_OBSERVATION_CHARS);
+                if let Some(ref sref) = remapped_ref {
+                    if !seen_refs.insert((obs.source_type, sref.clone())) {
+                        continue;
+                    }
+                } else if !seen_unkeyed.insert((obs.kind, obs.source_type, content.clone())) {
+                    continue;
+                }
+                stmt.execute(params![
+                    requirement,
+                    obs.kind.as_str(),
+                    obs.priority.as_str(),
+                    obs.source_type.as_str(),
+                    remapped_ref.as_deref(),
+                    content,
+                    obs.created_at.max(0),
                 ])?;
             }
         }
@@ -2455,6 +2965,488 @@ mod tests {
             let files = repo::board::attachments::load_session_files(db, "s-handoff")?;
             assert_eq!(files.len(), 2);
             assert_eq!(files[0].post_id, posts[0].id);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn watermark_and_source_ref_remapping_handles_exact_floor_missing_and_inline_refs() {
+        let msg_map = HashMap::from([(10, 101), (15, 102)]);
+        let post_map = HashMap::from([(2, 207), (5, 209)]);
+        let tl_map = HashMap::from([(1, 50), (3, 51), (5, 52)]);
+
+        // Watermark remapping: zero/negative, exact, filtered floor, overshoot, undershoot, empty map.
+        assert_eq!(remap_watermark(0, &tl_map), 0);
+        assert_eq!(remap_watermark(-5, &tl_map), 0);
+        assert_eq!(remap_watermark(3, &tl_map), 51);
+        assert_eq!(remap_watermark(4, &tl_map), 51);
+        assert_eq!(remap_watermark(99, &tl_map), 52);
+        assert_eq!(remap_watermark(1, &HashMap::from([(2, 50)])), 0);
+        assert_eq!(remap_watermark(10, &HashMap::new()), 0);
+
+        // source_ref remapping across all ObservationSourceType variants.
+        use repo::capsule::ObservationSourceType;
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::BoardPost,
+                Some("post:2"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            Some("post:207".into())
+        );
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::BoardPost,
+                Some("board_post:5"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            Some("board_post:209".into())
+        );
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::BoardPost,
+                Some("2"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            Some("207".into())
+        );
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::BoardPost,
+                Some("post:999"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            None
+        );
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::Message,
+                Some("msg:15"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            Some("msg:102".into())
+        );
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::Message,
+                Some("message:999"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            None
+        );
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::Verification,
+                Some("timeline:3"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            Some("timeline:51".into())
+        );
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::Verification,
+                Some("verify:build:s1:rev1:failed:deadbeef1234"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            Some("verify:build:s1:rev1:failed:deadbeef1234".into())
+        );
+        assert_eq!(
+            remap_observation_source_ref(
+                ObservationSourceType::Task,
+                Some("task:t-api:att-1:summary"),
+                &msg_map,
+                &post_map,
+                &tl_map,
+            ),
+            Some("task:t-api:att-1:summary".into())
+        );
+
+        // Inline reference remapping rewrites exact mapped tokens without corrupting unmapped or prefix-similar IDs.
+        let text = "约束 [board#2 coordinator] 参考 [msg#10] 和 [tl#3]，保留 [board#20 other] 与 [unknown#2]";
+        assert_eq!(
+            remap_inline_refs(text, &msg_map, &post_map, &tl_map),
+            "约束 [board#207 coordinator] 参考 [msg#101] 和 [tl#51]，保留 [board#20 other] 与 [unknown#2]"
+        );
+    }
+
+    #[test]
+    fn handoff_exports_and_restores_capsule_observations_with_remapping_and_legacy_compat()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        for dir in [&repo_a, &repo_b] {
+            fs::create_dir(dir)?;
+            git(dir, &["init", "-b", "main"])?;
+            git(dir, &["config", "user.name", "Test"])?;
+            git(dir, &["config", "user.email", "test@example.com"])?;
+        }
+        fs::write(repo_a.join("a.txt"), "base\n")?;
+        git(&repo_a, &["add", "."])?;
+        git(&repo_a, &["commit", "-m", "base"])?;
+        let base = git(&repo_a, &["rev-parse", "HEAD"])?;
+        let root_a = git(&repo_a, &["rev-parse", "--show-toplevel"])?;
+        let root_b = git(&repo_b, &["rev-parse", "--show-toplevel"])?;
+        let bundle = create_incremental_bundle(&repo_a, std::slice::from_ref(&base), &[])?;
+
+        let st_a = State::open(&tmp.path().join("state-a"))?;
+        let st_b = State::open(&tmp.path().join("state-b"))?;
+        let rid = "s-capsule-handoff";
+
+        // Seed noise rows on PC B so all target IDs shift away from source IDs, plus stale capsule/observations.
+        st_b.write(&root_b, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root_b])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+                 VALUES('s-noise',?2,'占位','running',1,'main',?3),
+                       (?1,?2,'旧遗留','handed_off',1,'main',?3)",
+                params![rid, &root_b, &base],
+            )?;
+            for i in 1..=5 {
+                db.execute(
+                    "INSERT INTO messages(id,requirement,role,content) VALUES(?1,'s-noise','user','noise')",
+                    [200 + i],
+                )?;
+                db.execute(
+                    "INSERT INTO board_posts(id,requirement,rev,author_kind,author_key,kind,body,mentions,pinned,created_at)
+                     VALUES(?1,'s-noise',1,'coordinator','coordinator','notice','noise','[]',0,10)",
+                    [300 + i],
+                )?;
+                db.execute(
+                    "INSERT INTO timeline(id,requirement,at,event) VALUES(?1,'s-noise',10,'{\"kind\":\"stage\",\"text\":\"noise\"}')",
+                    [400 + i],
+                )?;
+            }
+            repo::capsule::save_capsule(
+                db,
+                rid,
+                repo::capsule::CapsuleSource::Deterministic,
+                &repo::capsule::SessionCapsule {
+                    goal: "待清理的旧胶囊".into(),
+                    ..Default::default()
+                },
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::Fact,
+                    priority: repo::capsule::ObservationPriority::Low,
+                    source_type: repo::capsule::ObservationSourceType::Manual,
+                    source_ref: Some("stale:old".into()),
+                    content: "待清理的旧观察".into(),
+                },
+            )?;
+            Ok(())
+        })?;
+
+        let limits = repo::board::BoardCircuitLimits::default();
+        let (old_m1, old_m2, old_p1, old_p2, old_tl_verify) = st_a.write(&root_a, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root_a])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+                 VALUES(?1,?2,'跨机胶囊迁移测试','running',2,'main',?3)",
+                params![rid, &root_a, &base],
+            )?;
+            db.execute(
+                "INSERT INTO messages(id,requirement,role,content) VALUES(11,?1,'user','首条需求'), (12,?1,'user','补充要求')",
+                [rid],
+            )?;
+            let p1 = repo::board::create_post(
+                db,
+                &repo::board::BoardPostInput {
+                    requirement: rid.into(),
+                    rev: Some(1),
+                    author_kind: repo::board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: repo::board::BoardPostKind::Contract,
+                    body: "契约：导出包向后兼容".into(),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: true,
+                },
+                &limits,
+            )?;
+            repo::log(
+                db,
+                rid,
+                None,
+                Some("build:1"),
+                &json!({"kind":"verification","passed":true,"command":"cargo check --tests"}),
+            )?;
+            let tl_verify = db.last_insert_rowid();
+            // Filtered event (thread) is omitted from export; watermark on it must floor-remap to tl_verify.
+            repo::log(
+                db,
+                rid,
+                None,
+                None,
+                &json!({"kind":"thread","thread":"local-only-thread"}),
+            )?;
+            let tl_thread = db.last_insert_rowid();
+            repo::log(
+                db,
+                rid,
+                None,
+                Some("build:2"),
+                &json!({"kind":"summary","text":"胶囊之后的新进展"}),
+            )?;
+
+            // Save v1 then v2 so version == 2 is verified on target PC.
+            let cap_v1 = repo::capsule::SessionCapsule {
+                goal: "初版目标".into(),
+                ..Default::default()
+            };
+            repo::capsule::save_capsule(
+                db,
+                rid,
+                repo::capsule::CapsuleSource::Deterministic,
+                &cap_v1,
+            )?;
+            let cap_v2 = repo::capsule::SessionCapsule {
+                goal: "跨机胶囊迁移测试".into(),
+                decisions: vec!["采用水印 floor 映射".into()],
+                constraints: vec![format!("[board#{} coordinator] 契约：导出包向后兼容", p1.id)],
+                progress: vec![format!("[tl#{tl_verify}] 验证通过：cargo check --tests")],
+                pitfalls: vec![],
+                open_items: vec!["[msg#11] 核对首条需求".into()],
+                watermarks: repo::capsule::CapsuleWatermarks {
+                    message_id: 11,
+                    post_id: p1.id,
+                    timeline_id: tl_thread,
+                },
+            };
+            let saved = repo::capsule::save_capsule(
+                db,
+                rid,
+                repo::capsule::CapsuleSource::PrefixedHandoff,
+                &cap_v2,
+            )?;
+            assert_eq!(saved.version, 2);
+            repo::capsule::supersede_active_observations(db, rid, None, saved.version)?;
+
+            // Active observations recorded AFTER v2 capsule:
+            let p2 = repo::board::create_post(
+                db,
+                &repo::board::BoardPostInput {
+                    requirement: rid.into(),
+                    rev: Some(2),
+                    author_kind: repo::board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: repo::board::BoardPostKind::Decision,
+                    body: "裁决：优先渲染胶囊".into(),
+                    mentions: Vec::new(),
+                    reply_to: Some(p1.id),
+                    supersedes: None,
+                    pinned: false,
+                },
+                &limits,
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::OpenItem,
+                    priority: repo::capsule::ObservationPriority::Normal,
+                    source_type: repo::capsule::ObservationSourceType::Message,
+                    source_ref: Some("msg:12".into()),
+                    content: "[msg#12] 用户补充要求".into(),
+                },
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::Progress,
+                    priority: repo::capsule::ObservationPriority::Normal,
+                    source_type: repo::capsule::ObservationSourceType::Verification,
+                    source_ref: Some(format!("timeline:{tl_verify}")),
+                    content: format!("[tl#{tl_verify}] 复查验证记录"),
+                },
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::Progress,
+                    priority: repo::capsule::ObservationPriority::Normal,
+                    source_type: repo::capsule::ObservationSourceType::Task,
+                    source_ref: Some("task:t-api:att-1:summary".into()),
+                    content: "任务 api 已交付".into(),
+                },
+            )?;
+            repo::capsule::record_observation(
+                db,
+                rid,
+                &repo::capsule::RecordObservationInput {
+                    kind: repo::capsule::ObservationKind::Fact,
+                    priority: repo::capsule::ObservationPriority::Low,
+                    source_type: repo::capsule::ObservationSourceType::BoardPost,
+                    source_ref: Some("post:99999".into()),
+                    content: "指向已删除帖子的观察".into(),
+                },
+            )?;
+            Ok((11_i64, 12_i64, p1.id, p2.id, tl_verify))
+        })?;
+
+        let (pkg, _, _) = export_session_package(&st_a, &root_a, rid)?;
+        assert_eq!(pkg["sessionCapsule"]["version"], 2);
+        assert_eq!(pkg["sessionCapsule"]["source"], "prefixed_handoff");
+        // Only active observations (5) are exported; superseded p1 observation is excluded.
+        let exported_obs = pkg["sessionObservations"]
+            .as_array()
+            .context("missing sessionObservations")?;
+        assert_eq!(exported_obs.len(), 5);
+
+        receive_session(
+            &st_b,
+            &json!({
+                "sourcePcId": "pc-a",
+                "targetRoot": root_b,
+                "package": pkg.clone(),
+            }),
+            Some(bundle.clone()),
+        )?;
+
+        st_b.read(|db| {
+            assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+
+            let msgs: Vec<i64> = db
+                .prepare("SELECT id FROM messages WHERE requirement=?1 ORDER BY id ASC")?
+                .query_map([rid], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(msgs.len(), 2);
+            let (new_m1, new_m2) = (msgs[0], msgs[1]);
+            assert_ne!(new_m1, old_m1);
+            assert_ne!(new_m2, old_m2);
+
+            let posts = repo::board::list_all_posts(db, rid)?;
+            assert_eq!(posts.len(), 2);
+            let (new_p1, new_p2) = (posts[0].id, posts[1].id);
+            assert_ne!(new_p1, old_p1);
+            assert_ne!(new_p2, old_p2);
+
+            let tls: Vec<i64> = db
+                .prepare("SELECT id FROM timeline WHERE requirement=?1 AND json_extract(event,'$.kind')!='handoff' ORDER BY id ASC")?
+                .query_map([rid], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(tls.len(), 2);
+            let new_tl_verify = tls[0];
+            assert_ne!(new_tl_verify, old_tl_verify);
+
+            let cap = repo::capsule::load_capsule(db, rid)?.context("missing imported capsule")?;
+            assert_eq!(cap.version, 2);
+            assert_eq!(cap.source, repo::capsule::CapsuleSource::PrefixedHandoff);
+            assert_eq!(cap.watermarks.message_id, new_m1);
+            assert_eq!(cap.watermarks.post_id, new_p1);
+            assert_eq!(cap.watermarks.timeline_id, new_tl_verify);
+            assert_eq!(cap.capsule.watermarks, cap.watermarks);
+            assert!(
+                cap.capsule
+                    .constraints
+                    .iter()
+                    .any(|c| c.contains(&format!("[board#{new_p1} coordinator]")))
+            );
+            assert!(
+                cap.capsule
+                    .progress
+                    .iter()
+                    .any(|p| p.contains(&format!("[tl#{new_tl_verify}]")))
+            );
+            assert!(
+                cap.capsule
+                    .open_items
+                    .iter()
+                    .any(|o| o.contains(&format!("[msg#{new_m1}]")))
+            );
+
+            let obs = repo::capsule::load_active_observations(db, rid)?;
+            assert_eq!(obs.len(), 5);
+            assert!(obs.iter().any(|o| {
+                o.source_ref.as_deref() == Some(format!("post:{new_p2}").as_str())
+                    && o.content.contains(&format!("[board#{new_p2} coordinator]"))
+            }));
+            assert!(obs.iter().any(|o| {
+                o.source_ref.as_deref() == Some(format!("msg:{new_m2}").as_str())
+                    && o.content.contains(&format!("[msg#{new_m2}]"))
+            }));
+            assert!(obs.iter().any(|o| {
+                o.source_ref.as_deref() == Some(format!("timeline:{new_tl_verify}").as_str())
+                    && o.content.contains(&format!("[tl#{new_tl_verify}]"))
+            }));
+            assert!(obs.iter().any(|o| {
+                o.source_ref.as_deref() == Some("task:t-api:att-1:summary")
+            }));
+            assert!(obs.iter().any(|o| {
+                o.content == "指向已删除帖子的观察" && o.source_ref.is_none()
+            }));
+            Ok(())
+        })?;
+
+        // Re-importing the same package is idempotent.
+        receive_session(
+            &st_b,
+            &json!({
+                "sourcePcId": "pc-a",
+                "targetRoot": root_b,
+                "package": pkg.clone(),
+            }),
+            Some(bundle.clone()),
+        )?;
+        st_b.read(|db| {
+            assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            assert_eq!(repo::capsule::load_capsule(db, rid)?.unwrap().version, 2);
+            assert_eq!(repo::capsule::load_active_observations(db, rid)?.len(), 5);
+            Ok(())
+        })?;
+
+        // Legacy package (no sessionCapsule, no sessionObservations, no timeline.id) imports cleanly and clears stale rows.
+        let mut legacy_pkg = pkg;
+        let obj = legacy_pkg.as_object_mut().unwrap();
+        obj.remove("sessionCapsule");
+        obj.remove("sessionObservations");
+        if let Some(items) = obj.get_mut("timeline").and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(ev_obj) = item.as_object_mut() {
+                    ev_obj.remove("id");
+                }
+            }
+        }
+        receive_session(
+            &st_b,
+            &json!({
+                "sourcePcId": "pc-a",
+                "targetRoot": root_b,
+                "package": legacy_pkg,
+            }),
+            Some(bundle),
+        )?;
+        st_b.read(|db| {
+            assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            assert!(repo::capsule::load_capsule(db, rid)?.is_none());
+            assert!(repo::capsule::load_active_observations(db, rid)?.is_empty());
+            assert_eq!(repo::board::list_all_posts(db, rid)?.len(), 2);
             Ok(())
         })
     }
