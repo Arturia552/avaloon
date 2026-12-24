@@ -21,9 +21,9 @@ pub(super) struct Outcome {
     pub context_usage: Option<Value>,
 }
 
-fn recovery(error: &anyhow::Error, resumed: bool, opened: bool) -> Option<Recovery> {
-    let message = error.to_string().to_ascii_lowercase();
-    if [
+pub(crate) fn is_context_overflow_error(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}").to_ascii_lowercase();
+    [
         "contextwindowexceeded",
         "context_length_exceeded",
         "context_window_exceeded",
@@ -38,12 +38,16 @@ fn recovery(error: &anyhow::Error, resumed: bool, opened: bool) -> Option<Recove
     ]
     .iter()
     .any(|s| message.contains(s))
-    {
+}
+
+fn recovery(error: &anyhow::Error, resumed: bool, opened: bool) -> Option<Recovery> {
+    if is_context_overflow_error(error) {
         return Some(Recovery::Compact);
     }
     if !resumed {
         return None;
     }
+    let message = error.to_string().to_ascii_lowercase();
     let rejected = !opened
         && [
             "session/load 失败",

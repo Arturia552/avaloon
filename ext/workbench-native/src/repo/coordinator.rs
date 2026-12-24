@@ -41,6 +41,7 @@ pub(crate) use escalation::{
 };
 use protocol::DecisionProtocol;
 pub(crate) use protocol::PROTOCOL_VERSION;
+pub(crate) use provider::is_context_overflow_error;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use session::Session;

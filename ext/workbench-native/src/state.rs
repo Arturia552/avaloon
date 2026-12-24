@@ -1510,6 +1510,24 @@ impl State {
         let (_, sender) = job.task.as_ref()?;
         sender.notify(instruction, &job.cancel)
     }
+    pub(crate) fn rebind_task_control(
+        &self,
+        owner: &str,
+        task: &str,
+        attempt: &str,
+    ) -> Option<TaskControl> {
+        let mut jobs = self.jobs.lock().expect("job lock poisoned");
+        let job = jobs
+            .iter_mut()
+            .rev()
+            .find(|job| job.owner == owner && job.task_id() == Some(task))?;
+        if job.key != attempt || job.cancel.is_cancelled() {
+            return None;
+        }
+        let (sender, control) = TaskControl::channel(&job.cancel);
+        job.task = Some((task.to_owned(), sender));
+        Some(control)
+    }
     pub fn register_candidate(
         self: &Arc<Self>,
         root: &str,

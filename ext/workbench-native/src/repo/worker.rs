@@ -935,6 +935,14 @@ fn resolve_attempt_artifact(
     .map_err(Into::into)
 }
 
+pub(crate) const MAX_WORKER_COMPACT_RECOVERIES: usize = 2;
+
+const WORKER_ROLLOVER_STATUS_MAX_CHARS: usize = 800;
+const WORKER_ROLLOVER_DIFF_MAX_CHARS: usize = 1_200;
+const WORKER_COMPACT_STATUS_MAX_CHARS: usize = 350;
+const WORKER_COMPACT_DIFF_MAX_CHARS: usize = 550;
+const WORKER_ROLLOVER_TIMELINE_EVENTS: usize = 12;
+
 fn load_previous_run(db: &Connection, requirement: &str, attempt: &str) -> Result<Option<Value>> {
     Ok(rows(
         db,
@@ -956,6 +964,15 @@ fn load_previous_run(db: &Connection, requirement: &str, attempt: &str) -> Resul
                    AND (e.event->>'$.status'='completed'
                         OR (c.provider='codex' AND e.event->>'$.status' IN ('failed','interrupted')))
                  ORDER BY e.id DESC LIMIT 1) last_turn,
+                (SELECT e.event FROM timeline e
+                 WHERE e.requirement=t.requirement AND e.task=c.task AND e.attempt=c.attempt
+                   AND e.event->>'$.kind'='context_usage'
+                   AND e.id > coalesce((
+                       SELECT max(r.id) FROM timeline r
+                       WHERE r.requirement=t.requirement AND r.task=c.task AND r.attempt=c.attempt
+                         AND r.event->>'$.kind'='worker_context_rollover'
+                   ), 0)
+                 ORDER BY e.id DESC LIMIT 1) AS 'last_context_usage:json',
                 t.enabled,t.current_attempt,t.dir task_dir,
                 coalesce(t.definition->>'$.workspace','worktree') prev_workspace
          FROM task_runs c
@@ -965,6 +982,721 @@ fn load_previous_run(db: &Connection, requirement: &str, attempt: &str) -> Resul
         params![attempt, requirement],
     )?
     .pop())
+}
+
+fn run_context_window(run: &Value) -> crate::prompts::context::ContextWindow {
+    let usage = &run["last_context_usage"];
+    crate::prompts::context::ContextWindow {
+        size: usage["size"].as_u64().unwrap_or_default(),
+        used: usage["used"].as_u64().unwrap_or_default(),
+    }
+}
+
+fn attach_stop_recorder(
+    control: &mut process::TaskControl,
+    st: &Arc<State>,
+    task: &str,
+    attempt: &str,
+    provider: &str,
+) {
+    let st = Arc::clone(st);
+    let task = task.to_owned();
+    let attempt = attempt.to_owned();
+    let provider = provider.to_owned();
+    control.record_stops(Box::new(move |target, event| {
+        st.write_silent(|db| record_stop_target(db, &task, &attempt, &provider, target, event))
+    }));
+}
+
+fn board_delivery_watermark(db: &Connection, s: &str, tid: &str) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT coalesce(max(last_read_post_id, last_delivered_post_id), 0)
+             FROM board_cursors WHERE requirement = ?1 AND task_id = ?2",
+            params![s, tid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn current_attempt_task_inputs(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+) -> Result<Vec<Value>> {
+    rows(
+        db,
+        "SELECT id,content,task_instruction AS instruction,attachments AS 'attachments:json',
+                correction AS 'correction:json'
+         FROM messages
+         WHERE requirement=?1 AND target_task_id=?2 AND delivery_attempt=?3
+           AND delivery_status IN ('queuedForNextRun', 'agentReceived')
+         ORDER BY id",
+        params![s, task, attempt],
+    )
+}
+
+fn trim_compact_mentions_batch(posts: &mut Vec<board::BoardPost>) {
+    let mut budget = crate::prompts::WORKER_COMPACT_BOARD_MENTIONS_CHARS;
+    for (i, post) in posts.iter().enumerate() {
+        let cost = post
+            .body
+            .trim()
+            .chars()
+            .take(crate::prompts::WORKER_COMPACT_BOARD_POST_MAX_CHARS)
+            .count();
+        if cost > budget {
+            posts.truncate(i);
+            break;
+        }
+        budget -= cost;
+    }
+}
+
+fn parse_worker_handoff_summary(raw: &str) -> Result<crate::prompts::WorkerHandoffSummary> {
+    let parsed: crate::prompts::WorkerHandoffSummary = serde_json::from_str(raw.trim())?;
+    ensure!(parsed.has_content(), "提取的子代理交接摘要为空");
+    Ok(parsed)
+}
+
+fn format_tree_file_changes(files: &[project::TreeFileChange], max_chars: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for file in files {
+        let _ = writeln!(out, "- [{}] {}", file.kind, file.path);
+    }
+    crate::prompts::truncate_head_tail_counted(out.trim(), max_chars)
+        .0
+        .into_owned()
+}
+
+fn format_timeline_files_event(files: &[Value], max_chars: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for file in files {
+        let Some(path) = file["path"].as_str().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let kind = file["kind"].as_str().unwrap_or("update");
+        let _ = writeln!(out, "- [{kind}] {path}");
+    }
+    crate::prompts::truncate_head_tail_counted(out.trim(), max_chars)
+        .0
+        .into_owned()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "workspace state snapshot spans worktree git commands, direct tree diffs, and readonly fallback"
+)]
+async fn collect_workspace_rollover_state(
+    st: &Arc<State>,
+    root: &str,
+    s: &str,
+    tid: &str,
+    attempt: &str,
+    dir: &Path,
+    base: &str,
+    spec_paths: &[String],
+    previous_attempt: Option<&str>,
+    workspace: &WorkerWorkspace,
+    budget_mode: crate::prompts::WorkerBudgetMode,
+    cancel: &Cancellation,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    let (status_cap, diff_cap) = match budget_mode {
+        crate::prompts::WorkerBudgetMode::Normal => (
+            WORKER_ROLLOVER_STATUS_MAX_CHARS,
+            WORKER_ROLLOVER_DIFF_MAX_CHARS,
+        ),
+        crate::prompts::WorkerBudgetMode::Compact => (
+            WORKER_COMPACT_STATUS_MAX_CHARS,
+            WORKER_COMPACT_DIFF_MAX_CHARS,
+        ),
+    };
+    match workspace {
+        WorkerWorkspace::Readonly => {
+            Ok("只读工作区模式（未修改仓库文件），以下结合前序调研与执行摘要续作。".to_owned())
+        }
+        WorkerWorkspace::Worktree { start_head, .. } => {
+            let status = project::git_cancellable_async(
+                dir,
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--short",
+                    "--untracked-files=normal",
+                ],
+                cancel,
+            )
+            .await
+            .unwrap_or_default();
+            let diff_since_start = project::git_cancellable_async(
+                dir,
+                &["--no-optional-locks", "diff", "--stat", start_head, "--"],
+                cancel,
+            )
+            .await
+            .unwrap_or_default();
+            let diff_since_base = if !base.is_empty() && base != start_head.as_str() {
+                project::git_cancellable_async(
+                    dir,
+                    &[
+                        "--no-optional-locks",
+                        "diff",
+                        "--stat",
+                        base,
+                        start_head,
+                        "--",
+                    ],
+                    cancel,
+                )
+                .await
+                .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut out = String::new();
+            let status = status.trim();
+            if status.is_empty() {
+                out.push_str("git status: 当前无未提交改动。\n");
+            } else {
+                let (clipped, _) = crate::prompts::truncate_head_tail_counted(status, status_cap);
+                let _ = writeln!(out, "git status --short:\n{clipped}");
+            }
+            let diff_since_start = diff_since_start.trim();
+            if !diff_since_start.is_empty() {
+                let short_head = &start_head[..start_head.len().min(8)];
+                let (clipped, _) =
+                    crate::prompts::truncate_head_tail_counted(diff_since_start, diff_cap);
+                let _ = writeln!(
+                    out,
+                    "相对本轮起点 ({short_head}) 的差异统计 (git diff --stat):\n{clipped}"
+                );
+            }
+            let diff_since_base = diff_since_base.trim();
+            if !diff_since_base.is_empty() {
+                let short_base = &base[..base.len().min(8)];
+                let short_head = &start_head[..start_head.len().min(8)];
+                let base_cap = if diff_since_start.is_empty() {
+                    diff_cap
+                } else {
+                    diff_cap / 2
+                };
+                let (clipped, _) =
+                    crate::prompts::truncate_head_tail_counted(diff_since_base, base_cap);
+                let _ = writeln!(
+                    out,
+                    "前序已提交相对基线 ({short_base}..{short_head}) 的差异统计 (git diff --stat):\n{clipped}"
+                );
+            }
+            Ok(out.trim().to_owned())
+        }
+        WorkerWorkspace::Direct(baseline) => {
+            let st = Arc::clone(st);
+            let root = root.to_owned();
+            let s = s.to_owned();
+            let tid = tid.to_owned();
+            let attempt = attempt.to_owned();
+            let before_tree = baseline.before_tree.clone();
+            let snapshot_id = baseline.snapshot_id;
+            let baseline_paths = baseline.paths.clone();
+            let spec_paths = spec_paths.to_vec();
+            let previous_attempt = previous_attempt.map(str::to_owned);
+            let cancel = cancel.clone();
+            let max_chars = status_cap + diff_cap;
+            tokio::task::spawn_blocking(move || -> Result<String> {
+                ensure!(!cancel.is_cancelled(), "任务已停止");
+                let snapshot_gate = st.gate("direct-snapshot", &root);
+                let _snapshot_guard = snapshot_gate
+                    .lock()
+                    .expect("direct snapshot lock poisoned");
+                ensure!(!cancel.is_cancelled(), "任务已停止");
+                let repo_root = Path::new(&root);
+                let current_tree = project::snapshot_working_tree(repo_root)?;
+                let scope_paths = if baseline_paths.is_none()
+                    && has_concurrent_direct_activity(&st, &root, &tid, &attempt, snapshot_id)?
+                {
+                    project::normalize_scope_paths(&spec_paths)
+                } else {
+                    baseline_paths
+                };
+                let changed = project::diff_trees_name_status(
+                    repo_root,
+                    &before_tree,
+                    &current_tree,
+                    scope_paths.as_deref(),
+                )?;
+                if !changed.is_empty() {
+                    let formatted = format_tree_file_changes(&changed, max_chars);
+                    return Ok(format!(
+                        "主工作区相对 DirectBaseline 的已变更文件：\n{formatted}"
+                    ));
+                }
+                if let Some(prev_att) = previous_attempt.as_deref()
+                    && prev_att != attempt
+                {
+                    let prev_files: Option<Value> = st.read(|db| {
+                        Ok(db
+                            .query_row(
+                                "SELECT event->'$.files' FROM timeline
+                                 WHERE requirement=?1 AND task=?2 AND attempt=?3
+                                   AND json_extract(event,'$.kind')='files'
+                                 ORDER BY id DESC LIMIT 1",
+                                params![s, tid, prev_att],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .flatten())
+                    })?;
+                    if let Some(Value::Array(items)) = prev_files
+                        && !items.is_empty()
+                    {
+                        let formatted = format_timeline_files_event(&items, max_chars);
+                        return Ok(format!(
+                            "主工作区本轮基线后暂无新增改动；前序轮次改动文件：\n{formatted}"
+                        ));
+                    }
+                }
+                Ok("主工作区相对 DirectBaseline 暂无新增改动。".to_owned())
+            })
+            .await
+            .context("采集主工作区交接差异任务异常退出")?
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "synthesizes deterministic rollover summary from task timeline summaries, activity events, and delivered mentions"
+)]
+fn build_deterministic_worker_summary(
+    db: &Connection,
+    s: &str,
+    tid: &str,
+    task_key: &str,
+    source_attempt: Option<&str>,
+    attempt_start_board_watermark: i64,
+    include_delivered_mentions: bool,
+    budget_mode: crate::prompts::WorkerBudgetMode,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    let (summary_cap, item_cap, total_cap) = match budget_mode {
+        crate::prompts::WorkerBudgetMode::Normal => (1_200, 220, 2_500),
+        crate::prompts::WorkerBudgetMode::Compact => (550, 140, 1_100),
+    };
+    let mut out = String::new();
+
+    let latest_summary = match source_attempt {
+        Some(att) => latest_attempt_summary(db, s, tid, att)?,
+        None => None,
+    }
+    .or_else(|| {
+        db.query_row(
+            "SELECT json_extract(event, '$.text') FROM timeline
+             WHERE requirement = ?1 AND task = ?2
+               AND json_extract(event, '$.kind') = 'summary'
+             ORDER BY id DESC LIMIT 1",
+            params![s, tid],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+    });
+    if let Some(summary) = latest_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let (clipped, _) = crate::prompts::truncate_head_tail_counted(summary, summary_cap);
+        let _ = writeln!(out, "前序摘要：\n{clipped}");
+    }
+
+    if let Some(att) = source_attempt {
+        let mut events = rows(
+            db,
+            "SELECT event AS 'event:json' FROM timeline
+             WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
+               AND json_extract(event, '$.kind') IN ('plan','commentary','partial_answer','final_answer','command','files','error')
+             ORDER BY id DESC LIMIT ?4",
+            params![s, tid, att, WORKER_ROLLOVER_TIMELINE_EVENTS as i64],
+        )?;
+        events.reverse();
+        let mut bullets = Vec::new();
+        for row in events {
+            let ev = &row["event"];
+            let line = match ev["kind"].as_str() {
+                Some("command") => {
+                    let cmd = ev["command"].as_str().unwrap_or("").trim();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    let status = if let Some(outcome) = ev["outcome"].as_str() {
+                        outcome.to_owned()
+                    } else if let Some(code) = ev["exit"].as_i64() {
+                        format!("exit={code}")
+                    } else {
+                        "running".to_owned()
+                    };
+                    let err = ev["error"].as_str().map(str::trim).unwrap_or("");
+                    if err.is_empty() {
+                        format!("命令 `{cmd}` ({status})")
+                    } else {
+                        format!("命令 `{cmd}` ({status}): {err}")
+                    }
+                }
+                Some("files") => {
+                    let Some(files) = ev["files"].as_array() else {
+                        continue;
+                    };
+                    let names: Vec<String> = files
+                        .iter()
+                        .filter_map(|f| {
+                            let path = f["path"].as_str()?;
+                            let kind = f["kind"].as_str().unwrap_or("update");
+                            Some(format!("{kind}:{path}"))
+                        })
+                        .take(8)
+                        .collect();
+                    if names.is_empty() {
+                        continue;
+                    }
+                    format!("记录文件变更：{}", names.join(", "))
+                }
+                Some("error") => {
+                    let text = ev["error"]
+                        .as_str()
+                        .or_else(|| ev["text"].as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    format!("错误：{text}")
+                }
+                Some(kind @ ("plan" | "commentary" | "partial_answer" | "final_answer")) => {
+                    let text = ev["text"].as_str().map(str::trim).unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let label = match kind {
+                        "plan" => "计划",
+                        "final_answer" => "阶段结论",
+                        _ => "进展",
+                    };
+                    format!("{label}：{text}")
+                }
+                _ => continue,
+            };
+            let (clipped, _) = crate::prompts::truncate_chars_counted(&line, item_cap);
+            bullets.push(format!("- {clipped}"));
+        }
+        if !bullets.is_empty() {
+            let _ = writeln!(out, "近期执行轨迹：\n{}", bullets.join("\n"));
+        }
+    }
+
+    if include_delivered_mentions {
+        let delivered_watermark = board_delivery_watermark(db, s, tid)?;
+        if delivered_watermark > attempt_start_board_watermark {
+            let normalized_key = board::normalize_key(task_key)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| task_key.to_owned());
+            let current_ctx = board::worker_board_context(db, s, tid)?;
+            let already_present: HashSet<i64> = current_ctx
+                .active_contracts
+                .iter()
+                .chain(&current_ctx.pinned_posts)
+                .chain(&current_ctx.upstream_handoffs)
+                .chain(&current_ctx.unread_mentions)
+                .map(|p| p.id)
+                .collect();
+            let own_post_ids: HashSet<i64> = db
+                .prepare_cached(
+                    "SELECT id FROM board_posts WHERE requirement=?1 AND (author_task_id=?2 OR author_key=?3)",
+                )?
+                .query_map(params![s, tid, normalized_key], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let read = board::read_posts(
+                db,
+                s,
+                &board::BoardReadQuery {
+                    after_id: Some(attempt_start_board_watermark),
+                    include_superseded: false,
+                    advance_cursor: false,
+                    limit: Some(30),
+                    ..Default::default()
+                },
+            )?;
+            let mut carried = Vec::new();
+            for post in read.posts {
+                if post.id > delivered_watermark || already_present.contains(&post.id) {
+                    continue;
+                }
+                if post.author_task_id.as_deref() == Some(tid) || post.author_key == normalized_key {
+                    continue;
+                }
+                let targets_me = post
+                    .mentions
+                    .iter()
+                    .any(|m| m == &normalized_key || m == "all")
+                    || post.reply_to.is_some_and(|id| own_post_ids.contains(&id));
+                if !targets_me {
+                    continue;
+                }
+                let (body, _) = crate::prompts::truncate_chars_counted(post.body.trim(), item_cap);
+                carried.push(format!(
+                    "- [#{} | {} | by {}]：{body}",
+                    post.id, post.kind, post.author_key
+                ));
+            }
+            if !carried.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "本轮此前已投递的公告板提及（新线程须继续落实）：\n{}",
+                    carried.join("\n")
+                );
+            }
+        }
+    }
+
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        Ok("暂无前序文字摘要，请结合当前工作区状态、公告板上下文与任务定义直接续作。".to_owned())
+    } else {
+        Ok(crate::prompts::truncate_head_tail_counted(trimmed, total_cap)
+            .0
+            .into_owned())
+    }
+}
+
+struct RolloverRecordParams<'a> {
+    trigger: &'static str,
+    source: &'static str,
+    reason: &'static str,
+    stage_label: &'a str,
+    workspace: TaskWorkspace,
+    used: Option<u64>,
+    size: Option<u64>,
+    previous_thread: Option<&'a str>,
+    recovery_count: usize,
+    error: Option<&'a str>,
+}
+
+fn record_worker_rollover(
+    st: &State,
+    root: &str,
+    s: &str,
+    tid: &str,
+    attempt: &str,
+    params: &RolloverRecordParams<'_>,
+) -> Result<Option<String>> {
+    let (old_thread, orphaned_agy) = st.write(root, |db| -> Result<_> {
+        let existing: Option<(String, String)> = db
+            .query_row(
+                "SELECT thread, provider FROM task_runs WHERE attempt=?",
+                [attempt],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        db.execute("DELETE FROM task_runs WHERE attempt=?", [attempt])?;
+        let mut old_thread = None;
+        let mut orphaned_agy = None;
+        if let Some((thread, provider)) = existing {
+            if provider == "antigravity"
+                && !db
+                    .prepare("SELECT 1 FROM task_runs WHERE provider='antigravity' AND thread=?")?
+                    .exists([&thread])?
+            {
+                orphaned_agy = Some(thread.clone());
+            }
+            old_thread = Some(thread);
+        }
+        let mut event = json!({
+            "kind": "worker_context_rollover",
+            "trigger": params.trigger,
+            "source": params.source,
+            "reason": params.reason,
+            "workspace": params.workspace,
+            "recoveryCount": params.recovery_count,
+        });
+        if let Some(used) = params.used {
+            event["used"] = json!(used);
+        }
+        if let Some(size) = params.size {
+            event["size"] = json!(size);
+        }
+        if let Some(prev) = params.previous_thread.or(old_thread.as_deref()) {
+            event["previousThread"] = json!(prev);
+        }
+        if let Some(err) = params.error.map(str::trim).filter(|e| !e.is_empty()) {
+            let (clipped, _) = crate::prompts::truncate_chars_counted(err, 400);
+            event["error"] = json!(clipped);
+        }
+        log(db, s, Some(tid), Some(attempt), &event)?;
+        set_task_stage(db, s, tid, attempt, params.stage_label)?;
+        Ok((old_thread, orphaned_agy))
+    })?;
+    if let Some(agy_thread) = orphaned_agy {
+        st.agent.clean_agy_conversations(&[agy_thread]);
+    }
+    Ok(old_thread)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rebuilds fresh-thread worker message, attachments, board context, skills, and prompt atomically on rollover"
+)]
+fn build_worker_prompt_bundle(
+    st: &State,
+    root: &str,
+    s: &str,
+    tid: &str,
+    attempt: &str,
+    dir: &Path,
+    round_image_dir: &Path,
+    spec: &TaskSpec,
+    provider: &str,
+    nsh_restrictions: bool,
+    has_handoff_from: bool,
+    allowed_user_skills: &HashSet<String>,
+    repair: Option<&Value>,
+    existing_message: Option<Value>,
+    existing_effective_skills: Option<Vec<String>>,
+    session_mode: crate::prompts::WorkerSessionMode,
+    budget_mode: crate::prompts::WorkerBudgetMode,
+    is_fresh: bool,
+    rollover_section: &str,
+) -> Result<(Vec<String>, Option<String>, String, i64, Vec<String>, bool)> {
+    fs::create_dir_all(round_image_dir)?;
+    let (mut message, effective_skills, reloaded_has_inputs) = match (
+        existing_message,
+        existing_effective_skills,
+    ) {
+        (Some(msg), Some(skills)) => (msg, skills, false),
+        _ => {
+            let (mut message, current_inputs, all_received) = st.read(|db| {
+                let message = one(
+                    db,
+                    "SELECT m.id,m.content,m.attachments AS 'attachments:json'
+                     FROM tasks t JOIN messages m ON m.id=t.source WHERE t.id=?",
+                    [tid],
+                )?;
+                let current_inputs = current_attempt_task_inputs(db, s, tid, attempt)?;
+                let all_received = received_task_inputs(db, s, tid, false)?;
+                Ok((message, current_inputs, all_received))
+            })?;
+            let current_ids: HashSet<i64> = current_inputs
+                .iter()
+                .filter_map(|m| m["id"].as_i64())
+                .collect();
+            let previous_inputs: Vec<Value> = all_received
+                .into_iter()
+                .filter(|m| m["id"].as_i64().is_none_or(|id| !current_ids.contains(&id)))
+                .collect();
+            let mut source_mentions = message["content"]
+                .as_str()
+                .map(crate::skills::mentioned_names)
+                .unwrap_or_default();
+            let has_current_inputs = !current_inputs.is_empty();
+            let correction_ids: Vec<_> = current_inputs
+                .iter()
+                .filter(|m| m["correction"].is_object() && m["correction"]["result"].is_null())
+                .map(|m| m["id"].clone())
+                .collect();
+            if !correction_ids.is_empty() {
+                message["correctionIds"] = Value::Array(correction_ids);
+            }
+            append_task_inputs(
+                st,
+                &mut message,
+                "priorTaskInputs",
+                previous_inputs,
+                round_image_dir,
+                &mut source_mentions,
+            )?;
+            append_task_inputs(
+                st,
+                &mut message,
+                "taskInputs",
+                current_inputs,
+                round_image_dir,
+                &mut source_mentions,
+            )?;
+            let effective_skills =
+                effective_task_skills(&spec.skills, &source_mentions, allowed_user_skills);
+            if let Some(repair) = repair {
+                message["verificationRepair"] = repair.clone();
+            }
+            (message, effective_skills, has_current_inputs)
+        }
+    };
+    let images = prepare_attachments(st, &mut message, round_image_dir, true)?;
+    let mut skill_refs = Vec::new();
+    for name in &effective_skills {
+        if let Some(body) =
+            files::resolve_skill_body(Some(st), &[dir, Path::new(root)], &[], name)?
+        {
+            skill_refs.push(crate::prompts::SkillReference::new(name.clone(), body));
+        }
+    }
+    let handoff_section = if has_handoff_from && is_fresh {
+        crate::handoff::hydration_prompt_section(st, s, root).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (mut board_context, pinned_memories) = st.read(|db| {
+        let board_context = board::worker_board_context(db, s, tid)?;
+        let pinned_memories = memory::pinned_memories_for_worker(
+            db,
+            root,
+            memory::DEFAULT_WORKER_PINNED_MAX_ITEMS,
+            memory::DEFAULT_WORKER_PINNED_MAX_CHARS,
+        )?;
+        Ok((board_context, pinned_memories))
+    })?;
+    match budget_mode {
+        crate::prompts::WorkerBudgetMode::Normal => {
+            board::delivery_batch(&mut board_context.unread_mentions);
+        }
+        crate::prompts::WorkerBudgetMode::Compact => {
+            trim_compact_mentions_batch(&mut board_context.unread_mentions);
+        }
+    }
+    let initial_board_post_id = board_context
+        .unread_mentions
+        .last()
+        .map_or(0, |post| post.id);
+    let task_spec_json = serde_json::to_string(spec)?;
+    let (system_prompt, prompt) = crate::prompts::worker_invocation_prompt(
+        provider,
+        &crate::prompts::WorkerPrompt {
+            mode: session_mode,
+            budget_mode,
+            workspace: spec.workspace,
+            nsh_restrictions,
+            skills: &skill_refs,
+            handoff_section: &handoff_section,
+            rollover_section,
+            pinned_memories: Some(&pinned_memories),
+            board_context: Some(&board_context),
+            source_message: &message,
+            task_spec_json: &task_spec_json,
+        },
+    );
+    Ok((
+        images,
+        system_prompt,
+        prompt,
+        initial_board_post_id,
+        effective_skills,
+        reloaded_has_inputs,
+    ))
 }
 
 const WORKER_BATCH_LIMIT: usize = 32;
@@ -2295,38 +3027,43 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
     {
         let (root, s) = (root.to_owned(), s.to_owned());
         let (job, mut control) = st.register_task(&s, &tid, &attempt);
-        {
-            let st = Arc::clone(st);
-            let task = tid.clone();
-            let attempt = attempt.clone();
-            let provider = worker.provider.clone();
-            control.record_stops(Box::new(move |target, event| {
-                st.write_silent(|db| {
-                    record_stop_target(db, &task, &attempt, &provider, target, event)
-                })
-            }));
-        }
+        attach_stop_recorder(&mut control, st, &tid, &attempt, &worker.provider);
         job.start_async(&runtime, move |st, cancel| async move {
             let tree_guard = if spec.workspace == TaskWorkspace::Worktree {
                 Some(st.worktree_gate(&dir).lock_owned().await)
             } else {
                 None
             };
-            let topics = st.events.subscribe();
-            let is_fresh = matches!(session_plan, TaskSessionPlan::New);
+            let mut active_session_plan = session_plan;
+            let mut is_fresh = matches!(active_session_plan, TaskSessionPlan::New);
             let fresh_without_reuse = is_fresh && spec.reuse_attempt.is_none();
             let mut resuming = !is_fresh;
             let mut image_dir: Option<tempfile::TempDir> = None;
             let result = async {
-                let (mut message, created_image_dir, has_inputs, effective_skills, has_handoff_from) = {
+                let (
+                    message,
+                    created_image_dir,
+                    mut has_inputs,
+                    mut effective_skills,
+                    has_handoff_from,
+                    allowed_user_skills,
+                    attempt_start_board_watermark,
+                ) = {
                     let st = Arc::clone(&st);
                     let s = s.clone();
                     let tid = tid.clone();
                     let attempt = attempt.clone();
                     let spec_skills = spec.skills.clone();
-                    let repair = repair;
+                    let repair = repair.clone();
                     tokio::task::spawn_blocking(move || -> Result<_> {
-                        let (mut message, additions, previous_inputs, allowed_user_skills, has_handoff_from) = st.write_silent(|db| {
+                        let (
+                            mut message,
+                            additions,
+                            previous_inputs,
+                            allowed_user_skills,
+                            has_handoff_from,
+                            attempt_start_board_watermark,
+                        ) = st.write_silent(|db| {
                             let sess = session(db, &s)?;
                             let has_handoff_from = sess["handoff_from_pc"].is_string();
                             let message = one(db, "SELECT m.id,m.content,m.attachments AS 'attachments:json' FROM tasks t JOIN messages m ON m.id=t.source WHERE t.id=?", [&tid])?;
@@ -2345,13 +3082,24 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     }
                                 }
                             }
-                            Ok((message, additions, previous_inputs, allowed, has_handoff_from))
+                            let attempt_start_board_watermark =
+                                board_delivery_watermark(db, &s, &tid)?;
+                            Ok((
+                                message,
+                                additions,
+                                previous_inputs,
+                                allowed,
+                                has_handoff_from,
+                                attempt_start_board_watermark,
+                            ))
                         })?;
                         let mut source_mentions = message["content"]
                             .as_str()
                             .map(crate::skills::mentioned_names)
                             .unwrap_or_default();
                         let image_dir = tempfile::tempdir()?;
+                        let round_dir = image_dir.path().join("round-0");
+                        fs::create_dir(&round_dir)?;
                         let has_inputs = !additions.is_empty();
                         let correction_ids: Vec<_> = additions
                             .iter()
@@ -2361,14 +3109,22 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         if !correction_ids.is_empty() {
                             message["correctionIds"] = Value::Array(correction_ids);
                         }
-                        append_task_inputs(&st, &mut message, "priorTaskInputs", previous_inputs, image_dir.path(), &mut source_mentions)?;
-                        append_task_inputs(&st, &mut message, "taskInputs", additions, image_dir.path(), &mut source_mentions)?;
+                        append_task_inputs(&st, &mut message, "priorTaskInputs", previous_inputs, &round_dir, &mut source_mentions)?;
+                        append_task_inputs(&st, &mut message, "taskInputs", additions, &round_dir, &mut source_mentions)?;
                         let effective_skills =
                             effective_task_skills(&spec_skills, &source_mentions, &allowed_user_skills);
                         if let Some(repair) = repair {
                             message["verificationRepair"] = repair;
                         }
-                        Ok((message, image_dir, has_inputs, effective_skills, has_handoff_from))
+                        Ok((
+                            message,
+                            image_dir,
+                            has_inputs,
+                            effective_skills,
+                            has_handoff_from,
+                            allowed_user_skills,
+                            attempt_start_board_watermark,
+                        ))
                     })
                     .await
                     .context("准备任务输入任务异常退出")??
@@ -2484,7 +3240,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         }
 
                         set_task_stage_async(&st, &root, &s, &tid, &attempt, "准备工作区").await?;
-                        if let TaskSessionPlan::Resume(run) = &session_plan {
+                        if let TaskSessionPlan::Resume(run) = &active_session_plan {
                             let st = Arc::clone(&st);
                             let root = PathBuf::from(&root);
                             let dir = dir.clone();
@@ -2509,7 +3265,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             if let TaskSessionPlan::Fork {
                                 source_artifact: Some(sha),
                                 ..
-                            } = &session_plan
+                            } = &active_session_plan
                                 && !fresh_inputs.iter().any(|existing| existing == sha)
                             {
                                 fresh_inputs.push(sha.clone());
@@ -2553,7 +3309,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 }
                             }
                         }
-                        if !matches!(session_plan, TaskSessionPlan::Resume(_))
+                        if !matches!(active_session_plan, TaskSessionPlan::Resume(_))
                             && !fresh_inputs.is_empty()
                         {
                             let st = Arc::clone(&st);
@@ -2652,7 +3408,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             .await
                             .context("准备任务验证限制任务异常退出")??
                         };
-                        let before = match &session_plan {
+                        let before = match &active_session_plan {
                             TaskSessionPlan::Resume(run) if run["checkpoint"].is_null() => {
                                 field(run, "untracked")?.to_owned()
                             }
@@ -2672,329 +3428,754 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         }
                     }
                 };
-                let (images, system_prompt, prompt, initial_board_post_id) = {
+                let nsh_restrictions = match &workspace {
+                    WorkerWorkspace::Worktree { commands, .. } => commands.nsh_restrictions,
+                    WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => false,
+                };
+                let provider = worker.provider.clone();
+                let mut topics = st.events.subscribe();
+                let (mut images, mut system_prompt, mut prompt, mut initial_board_post_id) = {
                     let st = Arc::clone(&st);
                     let root = root.clone();
                     let s = s.clone();
                     let tid = tid.clone();
+                    let attempt = attempt.clone();
                     let dir = dir.clone();
-                    let image_path = image_dir.as_ref().expect("image dir").path().to_path_buf();
-                    let effective_skills = effective_skills.clone();
+                    let round_dir = image_dir.as_ref().expect("image dir").path().join("round-0");
                     let spec = spec.clone();
-                    let provider = worker.provider.clone();
-                    let nsh_restrictions = match &workspace {
-                        WorkerWorkspace::Worktree { commands, .. } => commands.nsh_restrictions,
-                        WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => false,
+                    let provider = provider.clone();
+                    let allowed_user_skills = allowed_user_skills.clone();
+                    let repair = repair.clone();
+                    let existing_skills = effective_skills.clone();
+                    let session_mode = if resuming {
+                        crate::prompts::WorkerSessionMode::Resume
+                    } else {
+                        crate::prompts::WorkerSessionMode::Fresh
                     };
                     tokio::task::spawn_blocking(move || -> Result<_> {
-                        let images = prepare_attachments(&st, &mut message, &image_path, true)?;
-                        let mut skill_refs = Vec::new();
-                        for name in &effective_skills {
-                            if let Some(body) = files::resolve_skill_body(
-                                Some(&st),
-                                &[&dir, Path::new(&root)],
-                                &[],
-                                name,
-                            )? {
-                                skill_refs
-                                    .push(crate::prompts::SkillReference::new(name.clone(), body));
-                            }
-                        }
-                        let handoff_section = if has_handoff_from && is_fresh {
-                            crate::handoff::hydration_prompt_section(&st, &s, &root)
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        let (mut board_context, pinned_memories) = st.read(|db| {
-                            let board_context = board::worker_board_context(db, &s, &tid)?;
-                            let pinned_memories = memory::pinned_memories_for_worker(
-                                db,
+                        let (images, system_prompt, prompt, initial_board_post_id, _, _) =
+                            build_worker_prompt_bundle(
+                                &st,
                                 &root,
-                                memory::DEFAULT_WORKER_PINNED_MAX_ITEMS,
-                                memory::DEFAULT_WORKER_PINNED_MAX_CHARS,
-                            )?;
-                            Ok((board_context, pinned_memories))
-                        })?;
-                        board::delivery_batch(&mut board_context.unread_mentions);
-                        let initial_board_post_id = board_context.unread_mentions.last().map_or(0, |post| post.id);
-                        let task_spec_json = serde_json::to_string(&spec)?;
-                        let (system_prompt, prompt) = crate::prompts::worker_invocation_prompt(
-                            &provider,
-                            &crate::prompts::WorkerPrompt {
-                                mode: if resuming {
-                                    crate::prompts::WorkerSessionMode::Resume
-                                } else {
-                                    crate::prompts::WorkerSessionMode::Fresh
-                                },
-                                workspace: spec.workspace,
+                                &s,
+                                &tid,
+                                &attempt,
+                                &dir,
+                                &round_dir,
+                                &spec,
+                                &provider,
                                 nsh_restrictions,
-                                skills: &skill_refs,
-                                handoff_section: &handoff_section,
-                                pinned_memories: Some(&pinned_memories),
-                                board_context: Some(&board_context),
-                                source_message: &message,
-                                task_spec_json: &task_spec_json,
-                            },
-                        );
+                                has_handoff_from,
+                                &allowed_user_skills,
+                                repair.as_ref(),
+                                Some(message),
+                                Some(existing_skills),
+                                session_mode,
+                                crate::prompts::WorkerBudgetMode::Normal,
+                                is_fresh,
+                                "",
+                            )?;
                         Ok((images, system_prompt, prompt, initial_board_post_id))
                     })
                     .await
                     .context("构建任务提示词任务异常退出")??
                 };
-                let purpose = worker_session_purpose(spec.workspace, &effective_skills);
-                let mut received = false;
-                let provider = worker.provider.clone();
-                let explicit = |value: &Option<String>| provider == "antigravity" && value.as_deref().is_some_and(|v| v != "default");
-                let model_override = explicit(&worker.model);
-                let effort_override = explicit(&worker.effort);
-                let (prev_model_override, prev_effort_override, prev_session_model) = match &session_plan {
-                    TaskSessionPlan::Fork { run, .. } => (
-                        run["model_override"] == 1,
-                        run["effort_override"] == 1,
-                        run["session_model"].as_str().map(str::to_owned),
-                    ),
-                    _ => (false, false, None),
-                };
-                let pending_model_override = model_override || prev_model_override;
-                let pending_effort_override = effort_override || prev_effort_override;
-                let fork_parent = match &session_plan {
-                    TaskSessionPlan::Fork { run, .. } => Some(run),
-                    _ => None,
-                };
-                let fork_turn = fork_parent.and_then(|run| run["last_turn"].as_str());
-                let save_s = s.clone();
-                let save_tid = tid.clone();
-                let save_attempt = attempt.clone();
-                let save_before = match &workspace {
-                    WorkerWorkspace::Worktree { before, .. } => before.clone(),
-                    WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => String::new(),
-                };
-                let save_provider = provider.clone();
-                let save_is_resume = matches!(session_plan, TaskSessionPlan::Resume(_));
-                let save_codex_fork_usage = fork_parent
-                    .filter(|_| provider == "codex")
-                    .map(|parent| parent["usage"].as_str().map(str::to_owned));
-                let save_model = if provider == "codex" {
-                    worker.model.clone()
-                } else {
-                    prev_session_model
-                };
-                let save_inputs = json!(inputs);
-                let mut last_context_usage_id = None;
-                let save = move |db: &Connection, event: &mut Value| -> Result<()> {
-                    if event["kind"] == "turn_received" {
-                        acknowledge_task_inputs(db, &save_s, &save_tid, &save_attempt)?;
-                        board::mark_live_mentions_delivered(db, &save_s, &save_tid, &save_attempt, initial_board_post_id)
-                    } else if event["kind"] == "thread" {
-                        let thread = field(event, "thread")?;
-                        if save_provider == "codex" && !save_is_resume {
-                            ensure!(
-                                !db.prepare("SELECT 1 FROM task_runs WHERE provider='codex' AND thread=?")?
-                                    .exists([thread])?,
-                                "Codex 返回了已被使用的会话标识"
-                            );
-                        }
-                        let inherited = if let Some(usage) = save_codex_fork_usage.as_ref() {
-                            db.execute(
-                                "UPDATE timeline SET event=json_set(event,'$.thread',?,'$.inheritedUsage',json(?))
-                                 WHERE requirement=? AND attempt=? AND event->>'$.kind'='codex_fork'",
-                                params![thread, usage.as_deref(), save_s, save_attempt],
-                            )?;
-                            usage.as_deref()
-                        } else {
-                            None
-                        };
-                        // Until configuration succeeds either the previous or the requested override may be active.
-                        db.execute(
-                            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider,model_override,effort_override,session_model,usage) VALUES(?,?,?,?,?,?,?,?,?,?)
-                                ON CONFLICT(attempt) DO UPDATE SET untracked=excluded.untracked,expected_head=NULL,
-                                model_override=max(model_override,excluded.model_override),effort_override=max(effort_override,excluded.effort_override),
-                                session_model=CASE WHEN excluded.provider='codex' THEN excluded.session_model ELSE session_model END",
-                            params![
-                                save_attempt,
-                                save_tid,
-                                thread,
-                                save_before,
-                                save_inputs,
-                                save_provider,
-                                pending_model_override,
-                                pending_effort_override,
-                                save_model.as_deref(),
-                                inherited
-                            ],
-                        )?;
-                        Ok(())
-                    } else if event["kind"] == "session_config" && save_provider == "antigravity" {
-                        db.execute(
-                            "UPDATE task_runs SET model_override=?,effort_override=?,session_model=? WHERE attempt=?",
-                            params![
-                                model_override,
-                                effort_override,
-                                event["model"].as_str(),
-                                save_attempt
-                            ],
-                        )?;
-                        Ok(())
-                    } else if event["kind"] == "context_usage" {
-                        log_context_usage(
-                            db,
-                            &save_s,
-                            Some(&save_tid),
-                            Some(&save_attempt),
-                            event,
-                            &mut last_context_usage_id,
-                        )
-                    } else {
-                        if save_provider == "codex" && event["kind"] == "usage" {
-                            task_usage(db, &save_attempt, event, is_fresh)?;
-                        }
-                        log(db, &save_s, Some(&save_tid), Some(&save_attempt), event)
+
+                let mut abandoned_codex_threads: HashSet<String> = HashSet::new();
+                let proactive_rollover = match &active_session_plan {
+                    TaskSessionPlan::Resume(run) => {
+                        let window = run_context_window(run);
+                        let current_chars = prompt.chars().count() as u64;
+                        window
+                            .should_rebuild(current_chars)
+                            .then(|| (window, run.clone(), false))
                     }
+                    TaskSessionPlan::Fork { run, .. } => {
+                        let window = run_context_window(run);
+                        let current_chars = prompt.chars().count() as u64;
+                        window
+                            .should_rebuild(current_chars)
+                            .then(|| (window, run.clone(), true))
+                    }
+                    TaskSessionPlan::New => None,
                 };
-                let mode = match &session_plan {
-                    TaskSessionPlan::Resume(run) => process::AgentSession::Resume {
-                        thread: field(run, "thread")?,
-                        session_model: run["session_model"].as_str(),
-                        model_override: run["model_override"] == 1,
-                        effort_override: run["effort_override"] == 1,
-                    },
-                    TaskSessionPlan::Fork { run, .. } => process::AgentSession::Fork {
-                        thread: field(run, "thread")?,
-                        session_model: run["session_model"].as_str(),
-                        model_override: run["model_override"] == 1,
-                        effort_override: run["effort_override"] == 1,
-                    },
-                    TaskSessionPlan::New => process::AgentSession::New,
-                };
-                let (board_endpoint, board_token_guard) = st.register_board_token(
-                    crate::board_mcp::BoardTokenSpec::worker(
-                        root.clone(),
-                        s.clone(),
-                        tid.clone(),
-                        spec.key.clone(),
-                        attempt.clone(),
-                        spec.workspace,
-                    )
-                    .with_limits(st.board_limits()),
-                )?;
-                let (event_tx, event_writer) = WorkerEvents::spawn(
-                    Arc::clone(&st),
-                    root.clone(),
-                    (provider == "codex").then(|| cancel.clone()),
-                    save,
-                );
-                let (finished, done) = tokio::sync::oneshot::channel();
-                let run = async {
-                    let (reply, write_result) =
-                        run_with_worker_events(event_tx, event_writer, |event_tx| {
-                            let provider = &provider;
-                            let received = &mut received;
-                            let report = move |mut event: Value| {
-                                if provider == "codex" && event["kind"] == "usage_partial" {
-                                    event["kind"] = json!("usage");
-                                }
-                                if event["kind"] == "turn_received" {
-                                    *received = true;
-                                    if !has_inputs && initial_board_post_id == 0 {
-                                        return;
-                                    }
-                                }
-                                event_tx.push(event);
-                            };
-                            let worker_commands = match &workspace {
-                                WorkerWorkspace::Worktree { commands, .. } => Some(commands),
-                                WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => None,
-                            };
-                            st.agent.run_session_with_board_async(
+                if let Some((window, prev_run, was_fork)) = proactive_rollover {
+                    let prev_attempt = prev_run["attempt"].as_str().map(str::to_owned);
+                    let prev_thread = prev_run["thread"].as_str().map(str::to_owned);
+                    let already_resumed = prev_run["already_resumed"] == 1;
+                    let allow_hot_extract =
+                        !was_fork && !already_resumed && window.allows_hot_capsule_extract();
+                    let mut extracted_summary: Option<crate::prompts::WorkerHandoffSummary> = None;
+                    if allow_hot_extract {
+                        set_task_stage_async(&st, &root, &s, &tid, &attempt, "提炼上下文交接摘要")
+                            .await?;
+                        let extract_prompt =
+                            crate::prompts::worker_handoff_extract_prompt(spec.workspace);
+                        let extract_schema = crate::prompts::worker_handoff_schema()?;
+                        let extract_session = process::AgentSession::Resume {
+                            thread: field(&prev_run, "thread")?,
+                            session_model: prev_run["session_model"].as_str(),
+                            model_override: prev_run["model_override"] == 1,
+                            effort_override: prev_run["effort_override"] == 1,
+                        };
+                        let extract_result = st
+                            .agent
+                            .run_session_with_board_async(
                                 worker.clone(),
                                 process::Invocation {
                                     dir: &dir,
-                                    system_prompt: system_prompt.as_deref(),
-                                    prompt: &prompt,
-                                    schema: None,
-                                    images: &images,
+                                    system_prompt: None,
+                                    prompt: &extract_prompt,
+                                    schema: Some(&extract_schema),
+                                    images: &[],
                                 },
-                                mode,
-                                worker_commands,
-                                Some(&board_endpoint),
-                                purpose,
-                                fork_turn,
-                                Some(control),
+                                extract_session,
+                                None,
+                                None,
+                                process::CodexPolicy::SourceQuestion,
+                                None,
+                                None,
                                 &cancel,
-                                report,
+                                |_| {},
                             )
-                        })
-                        .await;
-                    drop(finished);
-                    (reply, write_result)
-                };
-                let image_path = image_dir.as_ref().expect("image dir").path();
-                let ((reply, write_result), intervention) = tokio::join!(
-                    run,
-                    watch_task_signals(
+                            .await;
+                        ensure!(!cancel.is_cancelled(), "任务已停止");
+                        match extract_result {
+                            Ok(raw) => match parse_worker_handoff_summary(&raw) {
+                                Ok(summary) => extracted_summary = Some(summary),
+                                Err(err) => {
+                                    log::warn!(
+                                        "Worker 热线程交接摘要解析失败，降级为确定性合成 (task={tid}, attempt={attempt}): {err:#}"
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                log::warn!(
+                                    "Worker 热线程交接摘要提取失败，降级为确定性合成 (task={tid}, attempt={attempt}): {err:#}"
+                                );
+                            }
+                        }
+                    }
+
+                    let workspace_state = collect_workspace_rollover_state(
                         &st,
                         &root,
                         &s,
                         &tid,
-                        &spec.key,
                         &attempt,
-                        image_path,
-                        initial_board_post_id,
-                        &mut active_slot,
-                        topics,
-                        done,
+                        &dir,
+                        &base,
+                        &spec.paths,
+                        prev_attempt.as_deref(),
+                        &workspace,
+                        crate::prompts::WorkerBudgetMode::Normal,
+                        &cancel,
                     )
-                );
-                drop(board_token_guard);
-                ensure!(!cancel.is_cancelled(), "任务已停止");
-                let run_error = reply
-                    .as_ref()
-                    .err()
-                    .and_then(|e| e.downcast_ref::<process::TaskRunError>())
-                    .copied();
-                if run_error == Some(process::TaskRunError::RecheckStop) {
-                    return Ok(AttemptEnd::RecheckStop);
-                }
-                write_result?;
-                if let Some(end) = intervention? {
-                    return Ok(end);
-                }
-                let reply = match reply {
-                    Ok(reply) => reply,
-                    Err(local_err) => {
-                        let has_queued_correction = {
-                            let st = Arc::clone(&st);
-                            let s = s.clone();
-                            let tid = tid.clone();
-                            let attempt = attempt.clone();
-                            tokio::task::spawn_blocking(move || {
-                                st.read(|db| {
-                                    Ok(db
-                                        .prepare(
-                                            "SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
-                                             AND correction IS NOT NULL AND delivery_status='queuedForNextRun'
-                                             AND delivery_attempt IS NOT ?",
-                                        )?
-                                        .exists(params![s, tid, attempt])?)
-                                })
+                    .await?;
+                    let handoff_summary = if let Some(ref extracted) = extracted_summary {
+                        crate::prompts::format_worker_handoff_summary(extracted, 2_500)
+                    } else {
+                        let st = Arc::clone(&st);
+                        let s = s.clone();
+                        let tid = tid.clone();
+                        let task_key = spec.key.clone();
+                        let prev_att = prev_attempt.clone();
+                        tokio::task::spawn_blocking(move || {
+                            st.read(|db| {
+                                build_deterministic_worker_summary(
+                                    db,
+                                    &s,
+                                    &tid,
+                                    &task_key,
+                                    prev_att.as_deref(),
+                                    attempt_start_board_watermark,
+                                    false,
+                                    crate::prompts::WorkerBudgetMode::Normal,
+                                )
                             })
-                            .await
-                            .context("检查排队修正任务异常退出")??
+                        })
+                        .await
+                        .context("构建确定性交接摘要任务异常退出")??
+                    };
+                    let rollover_source = if extracted_summary.is_some() {
+                        "hot_extract"
+                    } else {
+                        "deterministic"
+                    };
+                    let (rollover_reason, reason_label) = if was_fork {
+                        ("fork_threshold", "派生原线程已达 75% 阈值，直接确定性合成交接")
+                    } else if already_resumed {
+                        (
+                            "already_resumed_threshold",
+                            "原线程已续跑且达 75% 阈值，直接确定性合成交接",
+                        )
+                    } else if !window.allows_hot_capsule_extract() {
+                        (
+                            "above_hot_ceiling",
+                            "原线程上下文已达 92% 以上，跳过热提取并确定性合成交接",
+                        )
+                    } else if extracted_summary.is_some() {
+                        (
+                            "proactive_threshold",
+                            "原线程达 75% 阈值，已完成热线程交接摘要提取",
+                        )
+                    } else {
+                        (
+                            "proactive_threshold_fallback",
+                            "原线程达 75% 阈值，已降级为确定性交接摘要",
+                        )
+                    };
+                    let rollover_section = crate::prompts::format_worker_rollover_section(
+                        &crate::prompts::WorkerRolloverSection {
+                            reason_label,
+                            workspace_state: &workspace_state,
+                            handoff_summary: &handoff_summary,
+                            budget_mode: crate::prompts::WorkerBudgetMode::Normal,
+                        },
+                    );
+                    let recorded_old = {
+                        let st = Arc::clone(&st);
+                        let root = root.clone();
+                        let s = s.clone();
+                        let tid = tid.clone();
+                        let attempt = attempt.clone();
+                        let prev_thread = prev_thread.clone();
+                        let ws = spec.workspace;
+                        tokio::task::spawn_blocking(move || {
+                            record_worker_rollover(
+                                &st,
+                                &root,
+                                &s,
+                                &tid,
+                                &attempt,
+                                &RolloverRecordParams {
+                                    trigger: "proactive",
+                                    source: rollover_source,
+                                    reason: rollover_reason,
+                                    stage_label: "上下文交接新开线程",
+                                    workspace: ws,
+                                    used: Some(window.used),
+                                    size: Some(window.size),
+                                    previous_thread: prev_thread.as_deref(),
+                                    recovery_count: 0,
+                                    error: None,
+                                },
+                            )
+                        })
+                        .await
+                        .context("记录上下文交接事件任务异常退出")??
+                    };
+                    if provider == "codex" {
+                        if let Some(th) = prev_thread {
+                            abandoned_codex_threads.insert(th);
+                        }
+                        if let Some(th) = recorded_old {
+                            abandoned_codex_threads.insert(th);
+                        }
+                    }
+                    active_session_plan = TaskSessionPlan::New;
+                    is_fresh = true;
+                    resuming = false;
+                    topics = st.events.subscribe();
+                    let (
+                        next_images,
+                        next_system,
+                        next_prompt,
+                        next_board_id,
+                        next_skills,
+                        reloaded_inputs,
+                    ) = {
+                        let st = Arc::clone(&st);
+                        let root = root.clone();
+                        let s = s.clone();
+                        let tid = tid.clone();
+                        let attempt = attempt.clone();
+                        let dir = dir.clone();
+                        let round_dir = image_dir
+                            .as_ref()
+                            .expect("image dir")
+                            .path()
+                            .join("rollover-proactive");
+                        let spec = spec.clone();
+                        let provider = provider.clone();
+                        let allowed_user_skills = allowed_user_skills.clone();
+                        let repair = repair.clone();
+                        tokio::task::spawn_blocking(move || {
+                            build_worker_prompt_bundle(
+                                &st,
+                                &root,
+                                &s,
+                                &tid,
+                                &attempt,
+                                &dir,
+                                &round_dir,
+                                &spec,
+                                &provider,
+                                nsh_restrictions,
+                                has_handoff_from,
+                                &allowed_user_skills,
+                                repair.as_ref(),
+                                None,
+                                None,
+                                crate::prompts::WorkerSessionMode::Fresh,
+                                crate::prompts::WorkerBudgetMode::Normal,
+                                true,
+                                &rollover_section,
+                            )
+                        })
+                        .await
+                        .context("重建交接任务提示词任务异常退出")??
+                    };
+                    images = next_images;
+                    system_prompt = next_system;
+                    prompt = next_prompt;
+                    initial_board_post_id = next_board_id;
+                    effective_skills = next_skills;
+                    has_inputs = has_inputs || reloaded_inputs;
+                }
+
+                let explicit = |value: &Option<String>| {
+                    provider == "antigravity" && value.as_deref().is_some_and(|v| v != "default")
+                };
+                let model_override = explicit(&worker.model);
+                let effort_override = explicit(&worker.effort);
+                let mut compact_recoveries: usize = 0;
+                let mut current_control = Some(control);
+                let (reply, received, final_initial_board_post_id) = loop {
+                    let control = current_control.take().context("任务控制通道不可用")?;
+                    let purpose = worker_session_purpose(spec.workspace, &effective_skills);
+                    let mut received = false;
+                    let (prev_model_override, prev_effort_override, prev_session_model) =
+                        match &active_session_plan {
+                            TaskSessionPlan::Fork { run, .. } => (
+                                run["model_override"] == 1,
+                                run["effort_override"] == 1,
+                                run["session_model"].as_str().map(str::to_owned),
+                            ),
+                            _ => (false, false, None),
                         };
-                        if has_queued_correction {
-                            return Ok(if run_error == Some(process::TaskRunError::NotStarted) {
-                                AttemptEnd::Retry
+                    let pending_model_override = model_override || prev_model_override;
+                    let pending_effort_override = effort_override || prev_effort_override;
+                    let fork_parent = match &active_session_plan {
+                        TaskSessionPlan::Fork { run, .. } => Some(run),
+                        _ => None,
+                    };
+                    let fork_turn = fork_parent.and_then(|run| run["last_turn"].as_str());
+                    let save_s = s.clone();
+                    let save_tid = tid.clone();
+                    let save_attempt = attempt.clone();
+                    let save_before = match &workspace {
+                        WorkerWorkspace::Worktree { before, .. } => before.clone(),
+                        WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => String::new(),
+                    };
+                    let save_provider = provider.clone();
+                    let save_is_resume = matches!(active_session_plan, TaskSessionPlan::Resume(_));
+                    let save_is_fresh = is_fresh;
+                    let save_abandoned = abandoned_codex_threads.clone();
+                    let save_codex_fork_usage = fork_parent
+                        .filter(|_| provider == "codex")
+                        .map(|parent| parent["usage"].as_str().map(str::to_owned));
+                    let save_model = if provider == "codex" {
+                        worker.model.clone()
+                    } else {
+                        prev_session_model
+                    };
+                    let save_inputs = json!(inputs);
+                    let save_board_post_id = initial_board_post_id;
+                    let mut last_context_usage_id = None;
+                    let save = move |db: &Connection, event: &mut Value| -> Result<()> {
+                        if event["kind"] == "turn_received" {
+                            acknowledge_task_inputs(db, &save_s, &save_tid, &save_attempt)?;
+                            board::mark_live_mentions_delivered(
+                                db,
+                                &save_s,
+                                &save_tid,
+                                &save_attempt,
+                                save_board_post_id,
+                            )
+                        } else if event["kind"] == "thread" {
+                            let thread = field(event, "thread")?;
+                            if save_provider == "codex" && !save_is_resume {
+                                ensure!(
+                                    !save_abandoned.contains(thread)
+                                        && !db
+                                            .prepare(
+                                                "SELECT 1 FROM task_runs WHERE provider='codex' AND thread=?",
+                                            )?
+                                            .exists([thread])?,
+                                    "Codex 返回了已被使用的会话标识"
+                                );
+                            }
+                            let inherited = if let Some(usage) = save_codex_fork_usage.as_ref() {
+                                db.execute(
+                                    "UPDATE timeline SET event=json_set(event,'$.thread',?,'$.inheritedUsage',json(?))
+                                     WHERE requirement=? AND attempt=? AND event->>'$.kind'='codex_fork'",
+                                    params![thread, usage.as_deref(), save_s, save_attempt],
+                                )?;
+                                usage.as_deref()
                             } else {
-                                AttemptEnd::RecheckStop
-                            });
+                                None
+                            };
+                            // Until configuration succeeds either the previous or the requested override may be active.
+                            db.execute(
+                                "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider,model_override,effort_override,session_model,usage) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                                    ON CONFLICT(attempt) DO UPDATE SET
+                                        thread=CASE WHEN ?11 THEN excluded.thread ELSE thread END,
+                                        untracked=excluded.untracked,
+                                        inputs=excluded.inputs,
+                                        expected_head=NULL,
+                                        provider=excluded.provider,
+                                        model_override=CASE WHEN ?11 THEN excluded.model_override ELSE max(model_override,excluded.model_override) END,
+                                        effort_override=CASE WHEN ?11 THEN excluded.effort_override ELSE max(effort_override,excluded.effort_override) END,
+                                        session_model=CASE WHEN ?11 OR excluded.provider='codex' THEN excluded.session_model ELSE session_model END,
+                                        usage=CASE WHEN ?11 THEN excluded.usage ELSE usage END",
+                                params![
+                                    save_attempt,
+                                    save_tid,
+                                    thread,
+                                    save_before,
+                                    save_inputs,
+                                    save_provider,
+                                    pending_model_override,
+                                    pending_effort_override,
+                                    save_model.as_deref(),
+                                    inherited,
+                                    save_is_fresh,
+                                ],
+                            )?;
+                            Ok(())
+                        } else if event["kind"] == "session_config"
+                            && save_provider == "antigravity"
+                        {
+                            db.execute(
+                                "UPDATE task_runs SET model_override=?,effort_override=?,session_model=? WHERE attempt=?",
+                                params![
+                                    model_override,
+                                    effort_override,
+                                    event["model"].as_str(),
+                                    save_attempt
+                                ],
+                            )?;
+                            Ok(())
+                        } else if event["kind"] == "context_usage" {
+                            log_context_usage(
+                                db,
+                                &save_s,
+                                Some(&save_tid),
+                                Some(&save_attempt),
+                                event,
+                                &mut last_context_usage_id,
+                            )
+                        } else {
+                            if save_provider == "codex" && event["kind"] == "usage" {
+                                task_usage(db, &save_attempt, event, save_is_fresh)?;
+                            }
+                            log(db, &save_s, Some(&save_tid), Some(&save_attempt), event)
                         }
-                        if run_error == Some(process::TaskRunError::NotStarted) {
-                            bail!("{local_err:#}");
+                    };
+                    let mode = match &active_session_plan {
+                        TaskSessionPlan::Resume(run) => process::AgentSession::Resume {
+                            thread: field(run, "thread")?,
+                            session_model: run["session_model"].as_str(),
+                            model_override: run["model_override"] == 1,
+                            effort_override: run["effort_override"] == 1,
+                        },
+                        TaskSessionPlan::Fork { run, .. } => process::AgentSession::Fork {
+                            thread: field(run, "thread")?,
+                            session_model: run["session_model"].as_str(),
+                            model_override: run["model_override"] == 1,
+                            effort_override: run["effort_override"] == 1,
+                        },
+                        TaskSessionPlan::New => process::AgentSession::New,
+                    };
+                    let (board_endpoint, board_token_guard) = st.register_board_token(
+                        crate::board_mcp::BoardTokenSpec::worker(
+                            root.clone(),
+                            s.clone(),
+                            tid.clone(),
+                            spec.key.clone(),
+                            attempt.clone(),
+                            spec.workspace,
+                        )
+                        .with_limits(st.board_limits()),
+                    )?;
+                    let (event_tx, event_writer) = WorkerEvents::spawn(
+                        Arc::clone(&st),
+                        root.clone(),
+                        (provider == "codex").then(|| cancel.clone()),
+                        save,
+                    );
+                    let (finished, done) = tokio::sync::oneshot::channel();
+                    let run = async {
+                        let (reply, write_result) =
+                            run_with_worker_events(event_tx, event_writer, |event_tx| {
+                                let provider = &provider;
+                                let received = &mut received;
+                                let report = move |mut event: Value| {
+                                    if provider == "codex" && event["kind"] == "usage_partial" {
+                                        event["kind"] = json!("usage");
+                                    }
+                                    if event["kind"] == "turn_received" {
+                                        *received = true;
+                                        if !has_inputs && initial_board_post_id == 0 {
+                                            return;
+                                        }
+                                    }
+                                    event_tx.push(event);
+                                };
+                                let worker_commands = match &workspace {
+                                    WorkerWorkspace::Worktree { commands, .. } => Some(commands),
+                                    WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => None,
+                                };
+                                st.agent.run_session_with_board_async(
+                                    worker.clone(),
+                                    process::Invocation {
+                                        dir: &dir,
+                                        system_prompt: system_prompt.as_deref(),
+                                        prompt: &prompt,
+                                        schema: None,
+                                        images: &images,
+                                    },
+                                    mode,
+                                    worker_commands,
+                                    Some(&board_endpoint),
+                                    purpose,
+                                    fork_turn,
+                                    Some(control),
+                                    &cancel,
+                                    report,
+                                )
+                            })
+                            .await;
+                        drop(finished);
+                        (reply, write_result)
+                    };
+                    let image_path = image_dir.as_ref().expect("image dir").path();
+                    let ((reply, write_result), intervention) = tokio::join!(
+                        run,
+                        watch_task_signals(
+                            &st,
+                            &root,
+                            &s,
+                            &tid,
+                            &spec.key,
+                            &attempt,
+                            image_path,
+                            initial_board_post_id,
+                            &mut active_slot,
+                            topics,
+                            done,
+                        )
+                    );
+                    drop(board_token_guard);
+                    write_result?;
+                    ensure!(!cancel.is_cancelled(), "任务已停止");
+                    let run_error = reply
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<process::TaskRunError>())
+                        .copied();
+                    if run_error == Some(process::TaskRunError::RecheckStop) {
+                        return Ok(AttemptEnd::RecheckStop);
+                    }
+                    if let Some(end) = intervention? {
+                        return Ok(end);
+                    }
+                    match reply {
+                        Ok(reply) => break (reply, received, initial_board_post_id),
+                        Err(local_err) => {
+                            let has_queued_correction = {
+                                let st = Arc::clone(&st);
+                                let s = s.clone();
+                                let tid = tid.clone();
+                                let attempt = attempt.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    st.read(|db| {
+                                        Ok(db
+                                            .prepare(
+                                                "SELECT 1 FROM messages WHERE requirement=? AND target_task_id=?
+                                                 AND correction IS NOT NULL AND delivery_status='queuedForNextRun'
+                                                 AND delivery_attempt IS NOT ?",
+                                            )?
+                                            .exists(params![s, tid, attempt])?)
+                                    })
+                                })
+                                .await
+                                .context("检查排队修正任务异常退出")??
+                            };
+                            if has_queued_correction {
+                                return Ok(if run_error == Some(process::TaskRunError::NotStarted) {
+                                    AttemptEnd::Retry
+                                } else {
+                                    AttemptEnd::RecheckStop
+                                });
+                            }
+                            if coordinator::is_context_overflow_error(&local_err)
+                                && compact_recoveries < MAX_WORKER_COMPACT_RECOVERIES
+                            {
+                                compact_recoveries += 1;
+                                let mut rebound = st
+                                    .rebind_task_control(&s, &tid, &attempt)
+                                    .ok_or_else(|| anyhow::anyhow!("任务已停止"))?;
+                                attach_stop_recorder(&mut rebound, &st, &tid, &attempt, &provider);
+                                let workspace_state = collect_workspace_rollover_state(
+                                    &st,
+                                    &root,
+                                    &s,
+                                    &tid,
+                                    &attempt,
+                                    &dir,
+                                    &base,
+                                    &spec.paths,
+                                    None,
+                                    &workspace,
+                                    crate::prompts::WorkerBudgetMode::Compact,
+                                    &cancel,
+                                )
+                                .await?;
+                                let handoff_summary = {
+                                    let st = Arc::clone(&st);
+                                    let s = s.clone();
+                                    let tid = tid.clone();
+                                    let task_key = spec.key.clone();
+                                    let attempt = attempt.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        st.read(|db| {
+                                            build_deterministic_worker_summary(
+                                                db,
+                                                &s,
+                                                &tid,
+                                                &task_key,
+                                                Some(&attempt),
+                                                attempt_start_board_watermark,
+                                                true,
+                                                crate::prompts::WorkerBudgetMode::Compact,
+                                            )
+                                        })
+                                    })
+                                    .await
+                                    .context("合成超限紧凑交接摘要任务异常退出")??
+                                };
+                                let reason_label = format!(
+                                    "上下文超限触发紧凑恢复（第 {compact_recoveries}/{MAX_WORKER_COMPACT_RECOVERIES} 次）"
+                                );
+                                let rollover_section =
+                                    crate::prompts::format_worker_rollover_section(
+                                        &crate::prompts::WorkerRolloverSection {
+                                            reason_label: &reason_label,
+                                            workspace_state: &workspace_state,
+                                            handoff_summary: &handoff_summary,
+                                            budget_mode: crate::prompts::WorkerBudgetMode::Compact,
+                                        },
+                                    );
+                                let err_text = format!("{local_err:#}");
+                                let recorded_old = {
+                                    let st = Arc::clone(&st);
+                                    let root = root.clone();
+                                    let s = s.clone();
+                                    let tid = tid.clone();
+                                    let attempt = attempt.clone();
+                                    let ws = spec.workspace;
+                                    let recovery_count = compact_recoveries;
+                                    tokio::task::spawn_blocking(move || {
+                                        record_worker_rollover(
+                                            &st,
+                                            &root,
+                                            &s,
+                                            &tid,
+                                            &attempt,
+                                            &RolloverRecordParams {
+                                                trigger: "compact_recovery",
+                                                source: "deterministic",
+                                                reason: "context_overflow",
+                                                stage_label: "上下文超限压缩续作",
+                                                workspace: ws,
+                                                used: None,
+                                                size: None,
+                                                previous_thread: None,
+                                                recovery_count,
+                                                error: Some(&err_text),
+                                            },
+                                        )
+                                    })
+                                    .await
+                                    .context("记录上下文超限恢复事件任务异常退出")??
+                                };
+                                if provider == "codex"
+                                    && let Some(th) = recorded_old
+                                {
+                                    abandoned_codex_threads.insert(th);
+                                }
+                                active_session_plan = TaskSessionPlan::New;
+                                is_fresh = true;
+                                resuming = false;
+                                topics = st.events.subscribe();
+                                let (
+                                    next_images,
+                                    next_system,
+                                    next_prompt,
+                                    next_board_id,
+                                    next_skills,
+                                    reloaded_inputs,
+                                ) = {
+                                    let st = Arc::clone(&st);
+                                    let root = root.clone();
+                                    let s = s.clone();
+                                    let tid = tid.clone();
+                                    let attempt = attempt.clone();
+                                    let dir = dir.clone();
+                                    let round_dir = image_dir
+                                        .as_ref()
+                                        .expect("image dir")
+                                        .path()
+                                        .join(format!("compact-{compact_recoveries}"));
+                                    let spec = spec.clone();
+                                    let provider = provider.clone();
+                                    let allowed_user_skills = allowed_user_skills.clone();
+                                    let repair = repair.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        build_worker_prompt_bundle(
+                                            &st,
+                                            &root,
+                                            &s,
+                                            &tid,
+                                            &attempt,
+                                            &dir,
+                                            &round_dir,
+                                            &spec,
+                                            &provider,
+                                            nsh_restrictions,
+                                            has_handoff_from,
+                                            &allowed_user_skills,
+                                            repair.as_ref(),
+                                            None,
+                                            None,
+                                            crate::prompts::WorkerSessionMode::Fresh,
+                                            crate::prompts::WorkerBudgetMode::Compact,
+                                            true,
+                                            &rollover_section,
+                                        )
+                                    })
+                                    .await
+                                    .context("重建超限恢复提示词任务异常退出")??
+                                };
+                                images = next_images;
+                                system_prompt = next_system;
+                                prompt = next_prompt;
+                                initial_board_post_id = next_board_id;
+                                effective_skills = next_skills;
+                                has_inputs = has_inputs || reloaded_inputs;
+                                current_control = Some(rebound);
+                                continue;
+                            }
+                            if run_error == Some(process::TaskRunError::NotStarted) {
+                                bail!("{local_err:#}");
+                            }
+                            return Err(local_err);
                         }
-                        return Err(local_err);
                     }
                 };
+                let initial_board_post_id = final_initial_board_post_id;
                 resuming = false;
                 let (decision, reply) = {
                     let st = Arc::clone(&st);
