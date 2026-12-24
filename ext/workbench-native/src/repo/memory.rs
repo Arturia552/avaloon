@@ -736,6 +736,7 @@ pub fn list(db: &Connection, root: &str, query: &RepoMemoryQuery) -> Result<Vec<
         values.push(SqlValue::Text(tag));
     }
 
+    let mut rust_search_lower: Option<String> = None;
     if let Some(search) = query
         .search
         .as_deref()
@@ -749,7 +750,7 @@ pub fn list(db: &Connection, root: &str, query: &RepoMemoryQuery) -> Result<Vec<
             );
             values.push(SqlValue::Text(root.to_owned()));
             values.push(SqlValue::Text(fts_expr));
-        } else {
+        } else if search.is_ascii() {
             let needle = search.to_lowercase();
             sql.push_str(
                 " AND (instr(lower(title), ?) > 0 \
@@ -759,6 +760,8 @@ pub fn list(db: &Connection, root: &str, query: &RepoMemoryQuery) -> Result<Vec<
             values.push(SqlValue::Text(needle.clone()));
             values.push(SqlValue::Text(needle.clone()));
             values.push(SqlValue::Text(needle));
+        } else {
+            rust_search_lower = Some(search.to_lowercase());
         }
     }
 
@@ -766,14 +769,35 @@ pub fn list(db: &Connection, root: &str, query: &RepoMemoryQuery) -> Result<Vec<
         sql.push_str(" AND pinned = 1");
     }
 
-    sql.push_str(" ORDER BY pinned DESC, updated_at DESC, created_at DESC, id ASC LIMIT ?");
-    values.push(SqlValue::Integer(limit as i64));
+    sql.push_str(" ORDER BY pinned DESC, updated_at DESC, created_at DESC, id ASC");
+    if rust_search_lower.is_none() {
+        sql.push_str(" LIMIT ?");
+        values.push(SqlValue::Integer(limit as i64));
+    }
 
     let mut stmt = db.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params_from_iter(values), row_to_memory)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    if let Some(needle) = rust_search_lower {
+        let mut rows = stmt.query(params_from_iter(values))?;
+        let mut out = Vec::with_capacity(limit.min(32));
+        while let Some(row) = rows.next()? {
+            let mem = row_to_memory(row)?;
+            let matched = mem.title.to_lowercase().contains(&needle)
+                || mem.body.to_lowercase().contains(&needle)
+                || mem.tags.iter().any(|t| t.to_lowercase().contains(&needle));
+            if matched {
+                out.push(mem);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    } else {
+        let rows = stmt
+            .query_map(params_from_iter(values), row_to_memory)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
 }
 
 /// Creates a new repository memory entry after validating metadata and foreign references.
@@ -2236,6 +2260,83 @@ mod tests {
                     skipped: 2,
                 }
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn list_search_handles_unicode_fallback_limit_and_special_character_tags() -> Result<()> {
+        let (_dir, st) = setup_state()?;
+        st.write_silent(|db| {
+            let target = create(
+                db,
+                "/repo-a",
+                &CreateRepoMemoryInput {
+                    kind: RepoMemoryKind::Convention,
+                    title: "Übung Époque Привет Ωmega İstanbul ΛΟΓΟΣ".into(),
+                    body: "覆盖非 ASCII 大小写与特殊字符标签检索".into(),
+                    tags: vec![
+                        "arr[0]".into(),
+                        r"c:\work".into(),
+                        "a,b".into(),
+                        "say\"hi".into(),
+                    ],
+                    pinned: false,
+                    status: Some(RepoMemoryStatus::Active),
+                    source_session_id: None,
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            // Insert newer pinned fillers to ensure Rust Unicode filter runs before limit truncation.
+            for idx in 0..5 {
+                create(
+                    db,
+                    "/repo-a",
+                    &CreateRepoMemoryInput {
+                        kind: RepoMemoryKind::Workflow,
+                        title: format!("Pinned filler #{idx}"),
+                        body: "无关置顶条目".into(),
+                        tags: vec!["filler".into()],
+                        pinned: true,
+                        status: Some(RepoMemoryStatus::Active),
+                        source_session_id: None,
+                        source_post_id: None,
+                        supersedes_id: None,
+                        author_kind: None,
+                        author_key: None,
+                    },
+                )?;
+            }
+
+            for needle in ["Üb", "üb", "É", "é", "Пр", "пр", "Ω", "ω", "İst", "ΛΟΓΟΣ", "λογος"] {
+                let hits = list(
+                    db,
+                    "/repo-a",
+                    &RepoMemoryQuery {
+                        search: Some(needle.into()),
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(hits.len(), 1, "expected 1 hit for {needle:?}");
+                assert_eq!(hits[0].id, target.id);
+            }
+
+            for tag in ["arr[0]", r"c:\work", "a,b", "say\"hi"] {
+                let hits = list(
+                    db,
+                    "/repo-a",
+                    &RepoMemoryQuery {
+                        search: Some(tag.into()),
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(hits.len(), 1, "expected FTS5 tag hit for {tag:?}");
+                assert_eq!(hits[0].id, target.id);
+            }
             Ok(())
         })
     }

@@ -255,15 +255,55 @@ pub struct ContextReadResult {
     pub has_more: bool,
 }
 
-/// Returns whether `term` can be safely and accurately queried through SQLite FTS5 `trigram`.
+fn is_fts_case_fold_safe_char(ch: char) -> bool {
+    if ch == '\0' {
+        return false;
+    }
+    if ch.is_ascii() {
+        return true;
+    }
+    // Reject characters where Rust's `str::to_lowercase()` and SQLite FTS5's
+    // `sqlite3Fts5UnicodeFold` diverge: multi-scalar lowercase expansion (U+0130 'İ'),
+    // pre-lowercased combining dot above (U+0307), context-sensitive Greek sigma
+    // (U+03A3/U+03C2/U+03C3), sharp s (U+00DF/U+1E9E), and CaseFolding-only symbol variants.
+    if matches!(
+        ch,
+        '\u{00B5}'
+            | '\u{00DF}'
+            | '\u{0130}'
+            | '\u{0131}'
+            | '\u{017F}'
+            | '\u{0307}'
+            | '\u{03A3}'
+            | '\u{03C2}'
+            | '\u{03C3}'
+            | '\u{03D0}'
+            | '\u{03D1}'
+            | '\u{03D5}'
+            | '\u{03D6}'
+            | '\u{03F0}'
+            | '\u{03F1}'
+            | '\u{03F5}'
+            | '\u{1E9B}'
+            | '\u{1E9E}'
+            | '\u{1FBE}'
+    ) {
+        return false;
+    }
+    ch.to_lowercase().count() == 1
+}
+
+/// Returns whether `term` (original, un-lowercased) can be safely and accurately queried through
+/// SQLite FTS5 `trigram`.
 ///
-/// Requires at least 3 Unicode scalar values, no NUL bytes, and simple 1-to-1 Unicode lowercase
-/// folding so FTS5 trigram matches agree with substring matching.
+/// Requires at least 3 Unicode scalar values, no NUL bytes, and characters whose Unicode case
+/// folding in SQLite FTS5 agrees with Rust `str::to_lowercase()`.
 #[must_use]
 pub(crate) fn is_fts_trigram_phrase(term: &str) -> bool {
-    term.chars().count() >= 3
-        && !term.contains('\0')
-        && term.chars().all(|ch| ch.to_lowercase().count() == 1)
+    let char_count = term.chars().count();
+    char_count >= 3
+        && term.chars().all(is_fts_case_fold_safe_char)
+        && term.to_lowercase().chars().count() == char_count
 }
 
 /// Wraps `term` as a literal FTS5 double-quoted phrase, escaping embedded quotes safely so
@@ -285,7 +325,8 @@ pub(crate) fn fts_escape_phrase(term: &str) -> String {
 struct ParsedQuery {
     normalized: String,
     fts_expr: Option<String>,
-    short_terms_lower: Vec<String>,
+    sql_short_terms_lower: Vec<String>,
+    rust_short_terms_lower: Vec<String>,
     all_terms_lower: Vec<String>,
 }
 
@@ -300,7 +341,8 @@ fn parse_query(raw: &str) -> Result<ParsedQuery> {
 
     let mut seen = HashSet::new();
     let mut fts_terms = Vec::new();
-    let mut short_terms_lower = Vec::new();
+    let mut sql_short_terms_lower = Vec::new();
+    let mut rust_short_terms_lower = Vec::new();
     let mut all_terms_lower = Vec::new();
 
     for token in trimmed.split_whitespace() {
@@ -313,8 +355,10 @@ fn parse_query(raw: &str) -> Result<ParsedQuery> {
         }
         if is_fts_trigram_phrase(token) {
             fts_terms.push(fts_escape_phrase(token));
+        } else if token.is_ascii() {
+            sql_short_terms_lower.push(lower.clone());
         } else {
-            short_terms_lower.push(lower.clone());
+            rust_short_terms_lower.push(lower.clone());
         }
         all_terms_lower.push(lower);
     }
@@ -324,8 +368,40 @@ fn parse_query(raw: &str) -> Result<ParsedQuery> {
     Ok(ParsedQuery {
         normalized: trimmed.to_owned(),
         fts_expr,
-        short_terms_lower,
+        sql_short_terms_lower,
+        rust_short_terms_lower,
         all_terms_lower,
+    })
+}
+
+fn matches_all_terms_lower(text: &str, terms_lower: &[String]) -> bool {
+    if terms_lower.is_empty() {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    terms_lower.iter().all(|term| lower.contains(term.as_str()))
+}
+
+fn parse_tags_json(tags_raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(tags_raw).unwrap_or_default()
+}
+
+fn memory_matches_all_terms_lower(
+    title: &str,
+    body: &str,
+    tags: &[String],
+    terms_lower: &[String],
+) -> bool {
+    if terms_lower.is_empty() {
+        return true;
+    }
+    let title_lower = title.to_lowercase();
+    let body_lower = body.to_lowercase();
+    let tags_lower: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
+    terms_lower.iter().all(|term| {
+        title_lower.contains(term.as_str())
+            || body_lower.contains(term.as_str())
+            || tags_lower.iter().any(|tag| tag.contains(term.as_str()))
     })
 }
 
@@ -457,12 +533,6 @@ fn search_messages(
         values.push(SqlValue::Text(fts.clone()));
         values.push(SqlValue::Text(requirement.to_owned()));
         values.push(SqlValue::Text(requirement.to_owned()));
-        for term in &parsed.short_terms_lower {
-            sql.push_str(" AND instr(lower(m.content), ?) > 0");
-            values.push(SqlValue::Text(term.clone()));
-        }
-        append_id_bounds(&mut sql, &mut values, "m.id", query);
-        sql.push_str(" ORDER BY bm25(messages_fts) ASC, m.id DESC LIMIT ?");
     } else {
         sql.push_str(
             "SELECT m.id, m.role, m.content, m.created_at, 0.0
@@ -470,21 +540,33 @@ fn search_messages(
              WHERE m.requirement = ?",
         );
         values.push(SqlValue::Text(requirement.to_owned()));
-        for term in &parsed.all_terms_lower {
-            sql.push_str(" AND instr(lower(m.content), ?) > 0");
-            values.push(SqlValue::Text(term.clone()));
-        }
-        append_id_bounds(&mut sql, &mut values, "m.id", query);
-        sql.push_str(" ORDER BY m.id DESC LIMIT ?");
     }
-    values.push(SqlValue::Integer(bucket_limit as i64));
+    for term in &parsed.sql_short_terms_lower {
+        sql.push_str(" AND instr(lower(m.content), ?) > 0");
+        values.push(SqlValue::Text(term.clone()));
+    }
+    append_id_bounds(&mut sql, &mut values, "m.id", query);
+    if parsed.fts_expr.is_some() {
+        sql.push_str(" ORDER BY bm25(messages_fts) ASC, m.id DESC");
+    } else {
+        sql.push_str(" ORDER BY m.id DESC");
+    }
+    let has_rust_filter = !parsed.rust_short_terms_lower.is_empty();
+    if !has_rust_filter {
+        sql.push_str(" LIMIT ?");
+        values.push(SqlValue::Integer(bucket_limit as i64));
+    }
 
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query(params_from_iter(values))?;
+    let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let role: String = row.get(1)?;
         let content: String = row.get(2)?;
+        if has_rust_filter && !matches_all_terms_lower(&content, &parsed.rust_short_terms_lower) {
+            continue;
+        }
         let created_at: Option<i64> = row.get(3)?;
         let bm25: f64 = row.get(4)?;
         let total_chars = content.chars().count();
@@ -502,6 +584,10 @@ fn search_messages(
                 created_at,
             },
         });
+        matched += 1;
+        if matched >= bucket_limit {
+            break;
+        }
     }
     Ok(())
 }
@@ -526,12 +612,6 @@ fn search_board(
         values.push(SqlValue::Text(fts.clone()));
         values.push(SqlValue::Text(requirement.to_owned()));
         values.push(SqlValue::Text(requirement.to_owned()));
-        for term in &parsed.short_terms_lower {
-            sql.push_str(" AND instr(lower(p.body), ?) > 0");
-            values.push(SqlValue::Text(term.clone()));
-        }
-        append_id_bounds(&mut sql, &mut values, "p.id", query);
-        sql.push_str(" ORDER BY bm25(board_posts_fts) ASC, p.id DESC LIMIT ?");
     } else {
         sql.push_str(
             "SELECT p.id, p.kind, p.author_key, p.body, p.created_at, 0.0
@@ -539,22 +619,34 @@ fn search_board(
              WHERE p.requirement = ?",
         );
         values.push(SqlValue::Text(requirement.to_owned()));
-        for term in &parsed.all_terms_lower {
-            sql.push_str(" AND instr(lower(p.body), ?) > 0");
-            values.push(SqlValue::Text(term.clone()));
-        }
-        append_id_bounds(&mut sql, &mut values, "p.id", query);
-        sql.push_str(" ORDER BY p.id DESC LIMIT ?");
     }
-    values.push(SqlValue::Integer(bucket_limit as i64));
+    for term in &parsed.sql_short_terms_lower {
+        sql.push_str(" AND instr(lower(p.body), ?) > 0");
+        values.push(SqlValue::Text(term.clone()));
+    }
+    append_id_bounds(&mut sql, &mut values, "p.id", query);
+    if parsed.fts_expr.is_some() {
+        sql.push_str(" ORDER BY bm25(board_posts_fts) ASC, p.id DESC");
+    } else {
+        sql.push_str(" ORDER BY p.id DESC");
+    }
+    let has_rust_filter = !parsed.rust_short_terms_lower.is_empty();
+    if !has_rust_filter {
+        sql.push_str(" LIMIT ?");
+        values.push(SqlValue::Integer(bucket_limit as i64));
+    }
 
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query(params_from_iter(values))?;
+    let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let kind: String = row.get(1)?;
         let author_key: String = row.get(2)?;
         let body: String = row.get(3)?;
+        if has_rust_filter && !matches_all_terms_lower(&body, &parsed.rust_short_terms_lower) {
+            continue;
+        }
         let created_at: i64 = row.get(4)?;
         let bm25: f64 = row.get(5)?;
         let total_chars = body.chars().count();
@@ -572,6 +664,10 @@ fn search_board(
                 created_at: Some(created_at),
             },
         });
+        matched += 1;
+        if matched >= bucket_limit {
+            break;
+        }
     }
     Ok(())
 }
@@ -604,10 +700,6 @@ fn search_timeline(
         values.push(SqlValue::Text(fts.clone()));
         values.push(SqlValue::Text(requirement.to_owned()));
         values.push(SqlValue::Text(requirement.to_owned()));
-        for term in &parsed.short_terms_lower {
-            sql.push_str(" AND instr(lower(timeline_fts.text), ?) > 0");
-            values.push(SqlValue::Text(term.clone()));
-        }
     } else {
         sql.push_str(
             "SELECT t.id, timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at, 0.0
@@ -616,10 +708,10 @@ fn search_timeline(
              WHERE t.requirement = ?",
         );
         values.push(SqlValue::Text(requirement.to_owned()));
-        for term in &parsed.all_terms_lower {
-            sql.push_str(" AND instr(lower(timeline_fts.text), ?) > 0");
-            values.push(SqlValue::Text(term.clone()));
-        }
+    }
+    for term in &parsed.sql_short_terms_lower {
+        sql.push_str(" AND instr(lower(timeline_fts.text), ?) > 0");
+        values.push(SqlValue::Text(term.clone()));
     }
 
     match kind_filter {
@@ -633,18 +725,27 @@ fn search_timeline(
     }
     append_id_bounds(&mut sql, &mut values, "t.id", query);
     if parsed.fts_expr.is_some() {
-        sql.push_str(" ORDER BY bm25(timeline_fts) ASC, t.id DESC LIMIT ?");
+        sql.push_str(" ORDER BY bm25(timeline_fts) ASC, t.id DESC");
     } else {
-        sql.push_str(" ORDER BY t.id DESC LIMIT ?");
+        sql.push_str(" ORDER BY t.id DESC");
     }
-    values.push(SqlValue::Integer(bucket_limit as i64));
+    let has_rust_filter = !parsed.rust_short_terms_lower.is_empty();
+    if !has_rust_filter {
+        sql.push_str(" LIMIT ?");
+        values.push(SqlValue::Integer(bucket_limit as i64));
+    }
 
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query(params_from_iter(values))?;
+    let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let kind: String = row.get(1)?;
         let indexed_text: String = row.get(2)?;
+        if has_rust_filter && !matches_all_terms_lower(&indexed_text, &parsed.rust_short_terms_lower)
+        {
+            continue;
+        }
         let raw_event: String = row.get(3)?;
         let task_id: Option<String> = row.get(4)?;
         let at: i64 = row.get(5)?;
@@ -666,6 +767,10 @@ fn search_timeline(
                 created_at: Some(at),
             },
         });
+        matched += 1;
+        if matched >= bucket_limit {
+            break;
+        }
     }
     Ok(())
 }
@@ -693,19 +798,6 @@ fn search_memories(
         values.push(SqlValue::Text(fts.clone()));
         values.push(SqlValue::Text(root.to_owned()));
         values.push(SqlValue::Text(root.to_owned()));
-        for term in &parsed.short_terms_lower {
-            sql.push_str(
-                " AND (instr(lower(m.title), ?) > 0 \
-                   OR instr(lower(m.body), ?) > 0 \
-                   OR instr(lower(repo_memories_fts.tags), ?) > 0)",
-            );
-            values.push(SqlValue::Text(term.clone()));
-            values.push(SqlValue::Text(term.clone()));
-            values.push(SqlValue::Text(term.clone()));
-        }
-        sql.push_str(
-            " ORDER BY bm25(repo_memories_fts, 0.0, 0.0, 2.0, 1.0, 1.5) ASC, m.pinned DESC, m.updated_at DESC LIMIT ?",
-        );
     } else {
         sql.push_str(
             "SELECT m.id, m.kind, m.title, m.body, m.tags, m.updated_at, 0.0
@@ -713,42 +805,59 @@ fn search_memories(
              WHERE m.root = ? AND m.status = 'active'",
         );
         values.push(SqlValue::Text(root.to_owned()));
-        for term in &parsed.all_terms_lower {
-            sql.push_str(
-                " AND (instr(lower(m.title), ?) > 0 \
-                   OR instr(lower(m.body), ?) > 0 \
-                   OR EXISTS(SELECT 1 FROM json_each(m.tags) jt WHERE instr(lower(jt.value), ?) > 0))",
-            );
-            values.push(SqlValue::Text(term.clone()));
-            values.push(SqlValue::Text(term.clone()));
-            values.push(SqlValue::Text(term.clone()));
-        }
-        sql.push_str(" ORDER BY m.pinned DESC, m.updated_at DESC LIMIT ?");
     }
-    values.push(SqlValue::Integer(bucket_limit as i64));
+    for term in &parsed.sql_short_terms_lower {
+        sql.push_str(
+            " AND (instr(lower(m.title), ?) > 0 \
+               OR instr(lower(m.body), ?) > 0 \
+               OR EXISTS(SELECT 1 FROM json_each(m.tags) jt WHERE instr(lower(jt.value), ?) > 0))",
+        );
+        values.push(SqlValue::Text(term.clone()));
+        values.push(SqlValue::Text(term.clone()));
+        values.push(SqlValue::Text(term.clone()));
+    }
+    if parsed.fts_expr.is_some() {
+        sql.push_str(
+            " ORDER BY bm25(repo_memories_fts, 0.0, 0.0, 2.0, 1.0, 1.5) ASC, m.pinned DESC, m.updated_at DESC",
+        );
+    } else {
+        sql.push_str(" ORDER BY m.pinned DESC, m.updated_at DESC");
+    }
+    let has_rust_filter = !parsed.rust_short_terms_lower.is_empty();
+    if !has_rust_filter {
+        sql.push_str(" LIMIT ?");
+        values.push(SqlValue::Integer(bucket_limit as i64));
+    }
 
     let mut stmt = db.prepare(&sql)?;
     let mut rows = stmt.query(params_from_iter(values))?;
+    let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let kind: String = row.get(1)?;
         let title: String = row.get(2)?;
         let body: String = row.get(3)?;
         let tags_raw: String = row.get(4)?;
+        let parsed_tags = parse_tags_json(&tags_raw);
+        if has_rust_filter
+            && !memory_matches_all_terms_lower(
+                &title,
+                &body,
+                &parsed_tags,
+                &parsed.rust_short_terms_lower,
+            )
+        {
+            continue;
+        }
         let updated_at: i64 = row.get(5)?;
         let bm25: f64 = row.get(6)?;
         let total_chars = body.chars().count();
         let snippet_src = if find_earliest_char_match(&body, &parsed.all_terms_lower).is_some() {
             body
+        } else if parsed_tags.is_empty() {
+            format!("{title}\n{body}")
         } else {
-            let tags_clean = tags_raw
-                .replace(['[', ']', '"'], "")
-                .replace(',', " ");
-            if tags_clean.trim().is_empty() {
-                format!("{title}\n{body}")
-            } else {
-                format!("{title} [{tags_clean}]\n{body}")
-            }
+            format!("{title} [{}]\n{body}", parsed_tags.join(" "))
         };
         let snippet = build_centered_snippet(&snippet_src, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
         out.push(ScoredHit {
@@ -764,6 +873,10 @@ fn search_memories(
                 created_at: Some(updated_at),
             },
         });
+        matched += 1;
+        if matched >= bucket_limit {
+            break;
+        }
     }
     Ok(())
 }
@@ -1687,6 +1800,166 @@ mod tests {
             )?;
             assert!(cap.content.contains("验证胶囊读取"));
             assert!(!cap.has_more);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn search_handles_non_ascii_short_and_unicode_case_folding_plus_special_memory_tags()
+    -> Result<()> {
+        // Verify trigram safety classification on raw tokens.
+        assert!(!is_fts_trigram_phrase("Üb"));
+        assert!(!is_fts_trigram_phrase("É"));
+        assert!(!is_fts_trigram_phrase("Пр"));
+        assert!(!is_fts_trigram_phrase("Ω"));
+        assert!(!is_fts_trigram_phrase("İst"));
+        assert!(!is_fts_trigram_phrase("İa"));
+        assert!(!is_fts_trigram_phrase("i\u{0307}st"));
+        assert!(!is_fts_trigram_phrase("ΛΟΓΟΣ"));
+        assert!(!is_fts_trigram_phrase("λογος"));
+        assert!(!is_fts_trigram_phrase("λογοσ"));
+        assert!(is_fts_trigram_phrase("std::sync::Arc"));
+        assert!(is_fts_trigram_phrase("无损回查"));
+        assert!(is_fts_trigram_phrase("arr[0]"));
+        assert!(is_fts_trigram_phrase(r"c:\work"));
+        assert!(is_fts_trigram_phrase("a,b"));
+
+        let (_dir, st) = setup_state()?;
+        st.write_silent(|db| {
+            // Insert target Unicode records before several newer non-matching rows to verify limit-after-filter.
+            db.execute(
+                "INSERT INTO messages(requirement, role, content, created_at) VALUES
+                   ('s-a1', 'user', 'Übung Époque Привет Ωmega İstanbul ΛΟΓΟΣ DatabaseError', 100)",
+                [],
+            )?;
+            for i in 0..8 {
+                db.execute(
+                    "INSERT INTO messages(requirement, role, content, created_at) VALUES
+                       ('s-a1', 'user', ?1, ?2)",
+                    params![format!("DatabaseError filler message #{i}"), 200 + i],
+                )?;
+            }
+            let _post = board::create_post(
+                db,
+                &BoardPostInput {
+                    requirement: "s-a1".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Notice,
+                    body: "公告板含 Übung 与 İstanbul 及 ΛΟΓΟΣ".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &BoardCircuitLimits::default(),
+            )?;
+            db.execute(
+                "INSERT INTO timeline(requirement, task, attempt, at, event) VALUES
+                   ('s-a1', NULL, NULL, 300, '{\"kind\":\"verification\",\"status\":\"failed\",\"command\":\"cargo test\",\"error\":\"Übung fail in İstanbul with ΛΟΓΟΣ\"}')",
+                [],
+            )?;
+            let _mem = memory::create(
+                db,
+                "/repo-a",
+                &CreateRepoMemoryInput {
+                    kind: RepoMemoryKind::Convention,
+                    title: "Übung 与 İstanbul 标签".into(),
+                    body: "包含 Époque、Привет、Ωmega 与 ΛΟΓΟΣ".into(),
+                    tags: vec![
+                        "arr[0]".into(),
+                        r"c:\work".into(),
+                        "a,b".into(),
+                        "say\"hi".into(),
+                    ],
+                    pinned: false,
+                    status: Some(RepoMemoryStatus::Active),
+                    source_session_id: Some("s-a1".into()),
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+
+            let scope = RecallScope {
+                root: "/repo-a",
+                requirement: "s-a1",
+            };
+
+            // Short & special-folding non-ASCII queries must match uppercase text across all sources.
+            for term in ["Üb", "üb", "İst", "ΛΟΓΟΣ", "λογος"] {
+                let res = search(
+                    db,
+                    scope,
+                    &ContextSearchQuery {
+                        query: term.into(),
+                        limit: Some(10),
+                        ..Default::default()
+                    },
+                )?;
+                assert!(!res.used_fts, "expected non-FTS fallback for {term:?}");
+                assert_eq!(
+                    res.hits.len(),
+                    4,
+                    "expected message+board+timeline+memory hits for {term:?}, got {:?}",
+                    res.hits
+                );
+            }
+
+            // Single-char / 2-char non-ASCII queries matching message & memory (with limit=1 despite newer fillers).
+            for term in ["É", "é", "Пр", "пр", "Ω", "ω"] {
+                let res = search(
+                    db,
+                    scope,
+                    &ContextSearchQuery {
+                        query: term.into(),
+                        sources: vec![RecallSearchSource::Messages],
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                )?;
+                assert!(!res.used_fts);
+                assert_eq!(res.hits.len(), 1, "expected 1 message hit for {term:?}");
+            }
+
+            // Mixed FTS + non-ASCII fallback query skips non-matching filler rows before applying limit.
+            let mixed = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "DatabaseError Üb".into(),
+                    sources: vec![RecallSearchSource::Messages],
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )?;
+            assert!(mixed.used_fts);
+            assert_eq!(mixed.hits.len(), 1);
+            assert!(mixed.hits[0].snippet.contains("Übung"));
+
+            // Special-character tags are indexed via json_each and rendered cleanly from JSON in snippets.
+            for tag in ["arr[0]", r"c:\work", "a,b", "say\"hi"] {
+                let res = search(
+                    db,
+                    scope,
+                    &ContextSearchQuery {
+                        query: tag.into(),
+                        sources: vec![RecallSearchSource::Memories],
+                        ..Default::default()
+                    },
+                )?;
+                assert!(res.used_fts, "expected FTS for tag {tag:?}");
+                assert_eq!(res.hits.len(), 1, "expected memory hit for tag {tag:?}");
+                assert!(
+                    res.hits[0].snippet.contains(tag),
+                    "snippet {:?} must preserve parsed JSON tag {tag:?}",
+                    res.hits[0].snippet
+                );
+            }
             Ok(())
         })
     }

@@ -3,7 +3,7 @@
 
 use crate::state::now;
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -698,6 +698,135 @@ pub fn supersede_active_observations(
     Ok(changed)
 }
 
+/// Marks the specified active observation IDs for `requirement` as superseded by
+/// `capsule_version`, returning the number of updated rows.
+///
+/// Only touches the exact `ids` provided so lower-ID observations skipped by prompt budgets
+/// remain active. Returns `Ok(0)` immediately when `ids` is empty.
+///
+/// # Errors
+/// Returns an error if `capsule_version <= 0` or the SQLite update fails.
+pub fn supersede_observations_by_ids(
+    db: &Connection,
+    requirement: &str,
+    ids: &[i64],
+    capsule_version: i64,
+) -> Result<usize> {
+    ensure!(capsule_version > 0, "胶囊版本号必须大于 0");
+    if ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut unique = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if seen.insert(id) {
+            unique.push(id);
+        }
+    }
+
+    const CHUNK_SIZE: usize = 500;
+    let mut changed = 0usize;
+    for chunk in unique.chunks(CHUNK_SIZE) {
+        let mut sql = String::from(
+            "UPDATE session_observations
+             SET superseded_by_capsule_version = ?
+             WHERE requirement = ?
+               AND superseded_by_capsule_version IS NULL
+               AND id IN (",
+        );
+        let mut values = Vec::with_capacity(chunk.len() + 2);
+        values.push(SqlValue::Integer(capsule_version));
+        values.push(SqlValue::Text(requirement.to_owned()));
+        for (idx, &obs_id) in chunk.iter().enumerate() {
+            if idx > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+            values.push(SqlValue::Integer(obs_id));
+        }
+        sql.push(')');
+        changed += db.execute(&sql, params_from_iter(values))?;
+    }
+    Ok(changed)
+}
+
+/// Merges newer persisted capsule items and watermarks from `latest` into `extracted`,
+/// then re-converges `extracted` under [`CapsuleBudgetMode::Normal`].
+///
+/// Interleaves each bucket starting from `latest.capsule` so recently reflected observations
+/// (already marked superseded in SQLite) cannot be dropped when `extracted` approaches budget
+/// limits, while also retaining `extracted`'s primary distilled entries.
+pub fn merge_capsule_preserving_newer(
+    extracted: &mut SessionCapsule,
+    latest: &SessionCapsuleRecord,
+) {
+    if normalize_single_line(&extracted.goal).is_empty() {
+        extracted.goal = latest.capsule.goal.clone();
+    }
+    extracted.watermarks = extracted
+        .watermarks
+        .max_with(latest.watermarks)
+        .max_with(latest.capsule.watermarks);
+
+    merge_bucket_preserving_newer(&mut extracted.decisions, &latest.capsule.decisions);
+    merge_bucket_preserving_newer(&mut extracted.constraints, &latest.capsule.constraints);
+    merge_bucket_preserving_newer(&mut extracted.progress, &latest.capsule.progress);
+    merge_bucket_preserving_newer(&mut extracted.pitfalls, &latest.capsule.pitfalls);
+    merge_bucket_preserving_newer(&mut extracted.open_items, &latest.capsule.open_items);
+
+    converge_capsule_in_place(extracted, CapsuleBudgetMode::Normal);
+}
+
+fn merge_bucket_preserving_newer(extracted: &mut Vec<String>, latest: &[String]) {
+    let old_extracted = std::mem::take(extracted);
+    let mut latest_it = latest.iter();
+    let mut extracted_it = old_extracted.into_iter();
+    let capacity = latest.len() + extracted_it.len();
+    let mut seen = HashSet::with_capacity(capacity);
+    let mut out = Vec::with_capacity(capacity);
+    let mut latest_done = false;
+    let mut extracted_done = false;
+
+    while !latest_done || !extracted_done {
+        if !latest_done {
+            loop {
+                match latest_it.next() {
+                    Some(raw) => {
+                        let clean = normalize_single_line(raw);
+                        if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                            out.push(clean);
+                            break;
+                        }
+                    }
+                    None => {
+                        latest_done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !extracted_done {
+            loop {
+                match extracted_it.next() {
+                    Some(raw) => {
+                        let clean = normalize_single_line(&raw);
+                        if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                            out.push(clean);
+                            break;
+                        }
+                    }
+                    None => {
+                        extracted_done = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    *extracted = out;
+}
+
 fn upsert_observation_row(
     db: &Connection,
     requirement: &str,
@@ -877,14 +1006,15 @@ pub fn reflect_observations(
         [requirement],
         |r| r.get(0),
     )?;
-    let watermarks = current_watermarks(db, requirement)?;
-    let merged_watermarks = existing
+    // Preserve existing watermarks unchanged (all zero when no prior capsule exists) because
+    // Reflector only compresses observations and never reads raw messages/posts/timeline.
+    let watermarks = existing
         .as_ref()
-        .map_or(watermarks, |prev| prev.watermarks.max_with(watermarks));
+        .map_or_else(CapsuleWatermarks::default, |prev| prev.watermarks.clamped());
 
     let mut capsule = SessionCapsule {
         goal: resolve_goal(&session_goal, existing.as_ref()),
-        watermarks: merged_watermarks,
+        watermarks,
         ..SessionCapsule::default()
     };
 
@@ -1099,21 +1229,41 @@ fn collect_timeline_and_message_signals(
         match val["kind"].as_str().unwrap_or("") {
             "verification" => {
                 let passed = val["passed"].as_bool().unwrap_or(false);
+                let status = val["status"].as_str().unwrap_or("");
                 let cmd = val["command"]
                     .as_str()
                     .map(normalize_single_line)
                     .unwrap_or_default();
-                if passed {
-                    capsule.progress.push(format!(
-                        "[tl#{tl_id}] 验证通过：{}",
+                if status == "unverified" {
+                    let detail = if cmd.is_empty() {
+                        "未配置或跳过完整验证".to_owned()
+                    } else {
                         truncate_utf8_chars(&cmd, 120)
-                    ));
+                    };
+                    capsule
+                        .progress
+                        .push(format!("[tl#{tl_id}] 未完整验证：{detail}"));
+                } else if passed || status == "passed" {
+                    let detail = if cmd.is_empty() {
+                        "已通过".to_owned()
+                    } else {
+                        truncate_utf8_chars(&cmd, 120)
+                    };
+                    capsule
+                        .progress
+                        .push(format!("[tl#{tl_id}] 验证通过：{detail}"));
                 } else {
                     let detail = val["firstFailedCase"]
                         .as_str()
-                        .or_else(|| val["error"].as_str())
                         .map(normalize_single_line)
-                        .unwrap_or_else(|| cmd.clone());
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            val["error"]
+                                .as_str()
+                                .map(normalize_single_line)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or(cmd);
                     let line = format!(
                         "[tl#{tl_id}] 验证失败：{}",
                         truncate_utf8_chars(&detail, 180)
@@ -1211,10 +1361,11 @@ pub fn synthesize_deterministic_capsule(
     )?;
     let existing = load_capsule(db, requirement)?;
     let active_obs = load_active_observations(db, requirement)?;
-    let now_wm = current_watermarks(db, requirement)?;
+    // Preserve existing watermarks unchanged so unsummarized messages, non-signal posts,
+    // and timeline entries remain visible after deterministic fallback synthesis.
     let watermarks = existing
         .as_ref()
-        .map_or(now_wm, |prev| prev.watermarks.max_with(now_wm));
+        .map_or_else(CapsuleWatermarks::default, |prev| prev.watermarks.clamped());
 
     let mut capsule = SessionCapsule {
         goal: resolve_goal(&goal, existing.as_ref()),
@@ -1700,9 +1851,7 @@ mod tests {
             )?;
 
             let normal = synthesize_deterministic_capsule(db, "s1", CapsuleBudgetMode::Normal)?;
-            assert!(normal.watermarks.message_id > 0);
-            assert!(normal.watermarks.post_id > 0);
-            assert!(normal.watermarks.timeline_id > 0);
+            assert_eq!(normal.watermarks, CapsuleWatermarks::default());
             let normal_prompt = format_capsule_for_prompt(&normal, CapsuleBudgetMode::Normal);
             assert!(normal_prompt.chars().count() <= NORMAL_CAPSULE_MAX_CHARS);
             assert!(normal_prompt.contains("核心契约：严格隔离 root 与 requirement"));
@@ -1747,5 +1896,344 @@ mod tests {
             assert!(compact_huge.contains("硬性约束 #0"));
             Ok(())
         })
+    }
+
+    #[test]
+    fn reflector_and_deterministic_capsule_never_advance_watermarks() -> Result<()> {
+        let (_dir, st) = setup_state()?;
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO messages(requirement, role, content) VALUES
+                   ('s1', 'user', '普通对话 1'),
+                   ('s1', 'assistant', '普通回复 2')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO board_posts(
+                    requirement, rev, author_kind, author_key, kind, body, mentions, pinned, created_at
+                 ) VALUES
+                   ('s1', 1, 'worker', 'w1', 'status', '非高信号进度帖', '[]', 0, 100)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO timeline(requirement, task, attempt, at, event) VALUES
+                   ('s1', NULL, NULL, 200, '{\"kind\":\"error\",\"error\":\"未读错误\"}')",
+                [],
+            )?;
+            let table_wm = current_watermarks(db, "s1")?;
+            assert!(table_wm.message_id > 0 && table_wm.post_id > 0 && table_wm.timeline_id > 0);
+
+            // Without a prior capsule, both reflect_observations and synthesize_deterministic_capsule keep watermarks at 0.
+            record_observation(
+                db,
+                "s1",
+                &RecordObservationInput {
+                    kind: ObservationKind::Decision,
+                    priority: ObservationPriority::High,
+                    source_type: ObservationSourceType::Manual,
+                    source_ref: Some("m:1".into()),
+                    content: "首个观察".into(),
+                },
+            )?;
+            let det0 = synthesize_deterministic_capsule(db, "s1", CapsuleBudgetMode::Normal)?;
+            assert_eq!(det0.watermarks, CapsuleWatermarks::default());
+
+            let refl0 = reflect_observations(db, "s1")?.expect("reflected");
+            assert_eq!(refl0.watermarks, CapsuleWatermarks::default());
+            assert_eq!(refl0.capsule.watermarks, CapsuleWatermarks::default());
+
+            // With an existing capsule at pinned watermarks, newer table rows must not advance them.
+            let pinned_wm = CapsuleWatermarks {
+                message_id: 1,
+                post_id: 1,
+                timeline_id: 1,
+            };
+            save_capsule(
+                db,
+                "s1",
+                CapsuleSource::PrefixedHandoff,
+                &SessionCapsule {
+                    goal: "既有热提取胶囊".into(),
+                    decisions: vec!["保留水印".into()],
+                    watermarks: pinned_wm,
+                    ..SessionCapsule::default()
+                },
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement, role, content) VALUES('s1', 'user', '水印后的新消息')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO board_posts(
+                    requirement, rev, author_kind, author_key, kind, body, mentions, pinned, created_at
+                 ) VALUES('s1', 1, 'worker', 'w1', 'answer', '水印后的答复帖', '[]', 0, 101)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO timeline(requirement, task, attempt, at, event) VALUES
+                   ('s1', NULL, NULL, 201, '{\"kind\":\"integration_conflict\",\"paths\":[\"a.rs\"]}')",
+                [],
+            )?;
+            record_observation(
+                db,
+                "s1",
+                &RecordObservationInput {
+                    kind: ObservationKind::Constraint,
+                    priority: ObservationPriority::High,
+                    source_type: ObservationSourceType::Manual,
+                    source_ref: Some("m:2".into()),
+                    content: "新增约束".into(),
+                },
+            )?;
+
+            let det1 = synthesize_deterministic_capsule(db, "s1", CapsuleBudgetMode::Compact)?;
+            assert_eq!(det1.watermarks, pinned_wm);
+
+            let refl1 = reflect_observations(db, "s1")?.expect("reflected with existing");
+            assert_eq!(refl1.watermarks, pinned_wm);
+            assert_eq!(refl1.capsule.watermarks, pinned_wm);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn deterministic_capsule_distinguishes_unverified_from_real_verification_failure() -> Result<()> {
+        let (_dir, st) = setup_state()?;
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO timeline(requirement, task, attempt, at, event) VALUES
+                   ('s1', NULL, NULL, 200, '{\"kind\":\"verification\",\"passed\":false,\"status\":\"unverified\",\"command\":\"cargo test -- focused\"}'),
+                   ('s1', NULL, NULL, 201, '{\"kind\":\"verification\",\"passed\":false,\"status\":\"unverified\",\"command\":null}')",
+                [],
+            )?;
+
+            let cap = synthesize_deterministic_capsule(db, "s1", CapsuleBudgetMode::Normal)?;
+            assert!(
+                cap.pitfalls.is_empty(),
+                "unverified must not produce pitfalls: {:?}",
+                cap.pitfalls
+            );
+            assert!(
+                !cap.open_items.iter().any(|item| item.contains("验证失败")),
+                "unverified must not produce fake failure open_items: {:?}",
+                cap.open_items
+            );
+            assert!(
+                cap.progress.iter().any(|item| item.contains("未完整验证")),
+                "unverified should be recorded in progress: {:?}",
+                cap.progress
+            );
+
+            // Real failure still surfaces in both pitfalls and open_items.
+            db.execute(
+                "INSERT INTO timeline(requirement, task, attempt, at, event) VALUES
+                   ('s1', NULL, NULL, 202, '{\"kind\":\"verification\",\"passed\":false,\"status\":\"failed\",\"command\":\"cargo test\",\"firstFailedCase\":\"tests::real_failure\"}')",
+                [],
+            )?;
+            let with_fail = synthesize_deterministic_capsule(db, "s1", CapsuleBudgetMode::Normal)?;
+            assert!(
+                with_fail
+                    .pitfalls
+                    .iter()
+                    .any(|item| item.contains("验证失败") && item.contains("tests::real_failure"))
+            );
+            assert!(
+                with_fail
+                    .open_items
+                    .iter()
+                    .any(|item| item.contains("验证失败") && item.contains("tests::real_failure"))
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn supersede_observations_by_ids_only_marks_exact_session_ids() -> Result<()> {
+        let (_dir, st) = setup_state()?;
+        st.write_silent(|db| {
+            let o1 = record_observation(
+                db,
+                "s1",
+                &RecordObservationInput {
+                    kind: ObservationKind::Fact,
+                    priority: ObservationPriority::Low,
+                    source_type: ObservationSourceType::Manual,
+                    source_ref: Some("o:1".into()),
+                    content: "低优旧观察 1".into(),
+                },
+            )?;
+            let o2 = record_observation(
+                db,
+                "s1",
+                &RecordObservationInput {
+                    kind: ObservationKind::Fact,
+                    priority: ObservationPriority::Normal,
+                    source_type: ObservationSourceType::Manual,
+                    source_ref: Some("o:2".into()),
+                    content: "普通观察 2".into(),
+                },
+            )?;
+            let o3 = record_observation(
+                db,
+                "s1",
+                &RecordObservationInput {
+                    kind: ObservationKind::Constraint,
+                    priority: ObservationPriority::High,
+                    source_type: ObservationSourceType::Manual,
+                    source_ref: Some("o:3".into()),
+                    content: "高优新观察 3".into(),
+                },
+            )?;
+            let other = record_observation(
+                db,
+                "s2",
+                &RecordObservationInput {
+                    kind: ObservationKind::Constraint,
+                    priority: ObservationPriority::High,
+                    source_type: ObservationSourceType::Manual,
+                    source_ref: Some("o:other".into()),
+                    content: "另一会话观察".into(),
+                },
+            )?;
+
+            assert!(supersede_observations_by_ids(db, "s1", &[o3.id], 0).is_err());
+            assert_eq!(supersede_observations_by_ids(db, "s1", &[], 1)?, 0);
+            assert_eq!(load_active_observations(db, "s1")?.len(), 3);
+
+            // Superseding only o3 (plus duplicate & foreign session ID) keeps lower-ID o1/o2 active.
+            let updated =
+                supersede_observations_by_ids(db, "s1", &[o3.id, o3.id, other.id], 2)?;
+            assert_eq!(updated, 1);
+
+            let active_s1: Vec<i64> = load_active_observations(db, "s1")?
+                .into_iter()
+                .map(|o| o.id)
+                .collect();
+            assert_eq!(active_s1, vec![o1.id, o2.id]);
+            assert_eq!(load_active_observations(db, "s2")?.len(), 1);
+
+            // Re-superseding already-superseded ID returns 0 and preserves original version.
+            assert_eq!(supersede_observations_by_ids(db, "s1", &[o3.id], 5)?, 0);
+            let all_s1 = load_all_observations(db, "s1")?;
+            let o3_row = all_s1.iter().find(|o| o.id == o3.id).expect("o3 exists");
+            assert_eq!(o3_row.superseded_by_capsule_version, Some(2));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn merge_capsule_preserving_newer_retains_reflector_updates_watermarks_and_budget() {
+        let latest = SessionCapsuleRecord {
+            requirement: "s1".into(),
+            version: 3,
+            watermarks: CapsuleWatermarks {
+                message_id: 10,
+                post_id: 9,
+                timeline_id: 12,
+            },
+            source: CapsuleSource::Reflector,
+            capsule: SessionCapsule {
+                goal: "既有目标".into(),
+                decisions: vec!["Reflector 新裁决".into(), "共享裁决".into()],
+                constraints: vec!["Reflector 高优契约".into()],
+                progress: vec!["Reflector 任务完成".into()],
+                pitfalls: vec!["Reflector 验证失败".into()],
+                open_items: vec!["Reflector 新待办".into()],
+                watermarks: CapsuleWatermarks {
+                    message_id: 10,
+                    post_id: 9,
+                    timeline_id: 12,
+                },
+            },
+            updated_at: 500,
+        };
+
+        let mut extracted = SessionCapsule {
+            goal: "   ".into(),
+            decisions: vec!["共享裁决".into(), "热线程新裁决".into()],
+            constraints: vec!["热线程约束".into()],
+            progress: vec!["热线程进展".into()],
+            pitfalls: vec!["热线程踩坑".into()],
+            open_items: vec!["热线程待办".into()],
+            watermarks: CapsuleWatermarks {
+                message_id: 25,
+                post_id: 4,
+                timeline_id: 30,
+            },
+        };
+
+        merge_capsule_preserving_newer(&mut extracted, &latest);
+
+        assert_eq!(extracted.goal, "既有目标");
+        assert_eq!(
+            extracted.watermarks,
+            CapsuleWatermarks {
+                message_id: 25,
+                post_id: 9,
+                timeline_id: 30,
+            }
+        );
+        assert_eq!(extracted.decisions.len(), 3);
+        assert!(extracted.decisions.iter().any(|d| d == "Reflector 新裁决"));
+        assert!(extracted.decisions.iter().any(|d| d == "热线程新裁决"));
+        assert!(extracted.constraints.iter().any(|c| c == "Reflector 高优契约"));
+        assert!(extracted.constraints.iter().any(|c| c == "热线程约束"));
+        assert!(extracted.pitfalls.iter().any(|p| p == "Reflector 验证失败"));
+        assert!(extracted.pitfalls.iter().any(|p| p == "热线程踩坑"));
+
+        // Even under budget saturation, top Reflector items and top extracted items both survive within Normal cap.
+        let huge_latest = SessionCapsuleRecord {
+            capsule: SessionCapsule {
+                goal: "超长最新目标".repeat(40),
+                decisions: (0..20)
+                    .map(|i| format!("Reflector 决策 #{i}：{}", "重要说明".repeat(20)))
+                    .collect(),
+                constraints: (0..20)
+                    .map(|i| format!("Reflector 约束 #{i}：{}", "核心契约".repeat(20)))
+                    .collect(),
+                progress: (0..20)
+                    .map(|i| format!("Reflector 进展 #{i}：{}", "完成记录".repeat(20)))
+                    .collect(),
+                pitfalls: (0..20)
+                    .map(|i| format!("Reflector 踩坑 #{i}：{}", "失败详情".repeat(20)))
+                    .collect(),
+                open_items: (0..20)
+                    .map(|i| format!("Reflector 待办 #{i}：{}", "未决事项".repeat(20)))
+                    .collect(),
+                watermarks: latest.watermarks,
+            },
+            ..latest
+        };
+        let mut huge_extracted = SessionCapsule {
+            goal: "热线程目标".into(),
+            decisions: (0..20)
+                .map(|i| format!("热线程决策 #{i}：{}", "提取说明".repeat(20)))
+                .collect(),
+            constraints: (0..20)
+                .map(|i| format!("热线程约束 #{i}：{}", "提取契约".repeat(20)))
+                .collect(),
+            progress: (0..20)
+                .map(|i| format!("热线程进展 #{i}：{}", "提取进展".repeat(20)))
+                .collect(),
+            pitfalls: (0..20)
+                .map(|i| format!("热线程踩坑 #{i}：{}", "提取踩坑".repeat(20)))
+                .collect(),
+            open_items: (0..20)
+                .map(|i| format!("热线程待办 #{i}：{}", "提取待办".repeat(20)))
+                .collect(),
+            watermarks: CapsuleWatermarks {
+                message_id: 30,
+                post_id: 5,
+                timeline_id: 40,
+            },
+        };
+
+        merge_capsule_preserving_newer(&mut huge_extracted, &huge_latest);
+        let rendered = format_capsule_for_prompt(&huge_extracted, CapsuleBudgetMode::Normal);
+        assert!(rendered.chars().count() <= NORMAL_CAPSULE_MAX_CHARS);
+        assert!(rendered.contains("Reflector 约束 #0"));
+        assert!(rendered.contains("热线程约束 #0"));
+        assert!(rendered.contains("Reflector 踩坑 #0"));
+        assert!(rendered.contains("热线程踩坑 #0"));
     }
 }

@@ -36,22 +36,42 @@ enum MessageSearchStrategy {
 impl MessageSearchStrategy {
     fn from_tokens(raw_tokens: &[String]) -> Self {
         let mut seen = HashSet::new();
-        let tokens: Vec<String> = raw_tokens
-            .iter()
-            .map(|t| t.to_lowercase())
-            .filter(|t| !t.is_empty() && seen.insert(t.clone()))
-            .collect();
-        if tokens.is_empty() {
+        let mut escaped = Vec::new();
+        let mut all_fts_safe = true;
+        let mut count = 0usize;
+
+        for raw in raw_tokens {
+            if raw.is_empty() {
+                continue;
+            }
+            // Validate trigram safety on the original, un-lowercased token before case folding
+            // so 1-to-many expansions ("İa") and Greek sigma ("ΛΟΓΟΣ") never slip into FTS5.
+            let raw_safe = is_fts_trigram_phrase(raw);
+            let lower = raw.to_lowercase();
+            if lower.is_empty() || !seen.insert(lower) {
+                if !raw_safe {
+                    all_fts_safe = false;
+                }
+                continue;
+            }
+            count += 1;
+            if raw_safe {
+                escaped.push(fts_escape_phrase(raw));
+            } else {
+                all_fts_safe = false;
+            }
+        }
+
+        if count == 0 {
             return Self::Empty;
         }
-        if tokens.iter().all(|t| is_fts_trigram_phrase(t)) {
-            let escaped: Vec<String> = tokens.iter().map(|t| fts_escape_phrase(t)).collect();
+        if all_fts_safe {
             let and_expr = escaped.join(" ");
             let or_expr = escaped.join(" OR ");
             Self::Fts {
                 and_expr,
                 or_expr,
-                single_token: tokens.len() == 1,
+                single_token: count == 1,
             }
         } else {
             Self::LinearFallback
@@ -140,8 +160,23 @@ impl MessageCursor<anyhow::Error> for SqliteMessageCursor<'_> {
                         .db
                         .prepare_cached("SELECT content FROM messages WHERE id = ?1")?;
                     let mut rows = stmt.query([msg_id])?;
-                    if let Some(msg) = rows.next()? {
-                        let _ = visit(msg.get_ref(0)?.as_str()?)?;
+                    if let Some(msg) = rows.next()?
+                        && visit(msg.get_ref(0)?.as_str()?)?.is_break()
+                    {
+                        return Ok(());
+                    }
+                    // If the newest FTS5 match returned Continue(()) (e.g. Unicode folding
+                    // disagreement), continue scanning remaining session messages.
+                    let mut rest = self.db.prepare_cached(
+                        "SELECT content FROM messages
+                         WHERE requirement = ?1 AND id != ?2
+                         ORDER BY id DESC",
+                    )?;
+                    let mut rest_rows = rest.query(params![self.requirement, msg_id])?;
+                    while let Some(msg) = rest_rows.next()? {
+                        if visit(msg.get_ref(0)?.as_str()?)?.is_break() {
+                            break;
+                        }
                     }
                     return Ok(());
                 }
@@ -350,6 +385,104 @@ mod tests {
             )?;
             assert_eq!(mixed_short.as_array().unwrap().len(), 1);
             assert_eq!(mixed_short[0]["id"], "s2");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn from_tokens_checks_raw_unicode_and_newest_full_respects_continue_control_flow() -> Result<()>
+    {
+        // Original un-lowercased tokens with 1-to-many lowercase expansion or Greek sigma fall back.
+        assert!(matches!(
+            MessageSearchStrategy::from_tokens(&["İa".into()]),
+            MessageSearchStrategy::LinearFallback
+        ));
+        assert!(matches!(
+            MessageSearchStrategy::from_tokens(&["ΛΟΓΟΣ".into()]),
+            MessageSearchStrategy::LinearFallback
+        ));
+        assert!(matches!(
+            MessageSearchStrategy::from_tokens(&["λογοσ".into()]),
+            MessageSearchStrategy::LinearFallback
+        ));
+        assert!(matches!(
+            MessageSearchStrategy::from_tokens(&["std::sync::Arc".into(), "STD::SYNC::ARC".into()]),
+            MessageSearchStrategy::Fts {
+                single_token: true,
+                ..
+            }
+        ));
+
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+            db.execute("INSERT INTO listed_projects(root) VALUES('/repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, rev, branch, base) VALUES
+                   ('s-unicode', '/repo', 'Unicode 搜索回退', 'draft', 1, 'main', 'base1'),
+                   ('s-cursor', '/repo', '快速路径回退', 'draft', 1, 'main', 'base1')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement, role, content) VALUES
+                   ('s-unicode', 'user', '包含 İa 短词与旧消息 λογοσ'),
+                   ('s-unicode', 'assistant', '最新消息包含 ΛΟΓΟΣ'),
+                   ('s-cursor', 'user', 'older candidate alpha_match'),
+                   ('s-cursor', 'assistant', 'newest candidate alpha_match')",
+                [],
+            )?;
+
+            for token in ["İa", "ΛΟΓΟΣ", "λογοσ", "λογος"] {
+                let res = query(
+                    db,
+                    &json!({
+                        "roots": [{"root": "/repo", "branch": "main"}],
+                        "tokens": [token],
+                        "limit": 10
+                    }),
+                    None,
+                )?;
+                let hits = res.as_array().unwrap();
+                assert_eq!(hits.len(), 1, "expected 1 hit for {token:?}");
+                assert_eq!(hits[0]["id"], "s-unicode");
+            }
+
+            // Exercise newest_full fast path directly when visit returns Continue(()) on the newest hit.
+            let strategy = MessageSearchStrategy::from_tokens(&["alpha_match".into()]);
+            let MessageSearchStrategy::Fts {
+                ref and_expr,
+                ref or_expr,
+                single_token,
+            } = strategy
+            else {
+                panic!("expected Fts strategy for alpha_match");
+            };
+            let root_fts = RootFtsIndex::build(db, "/repo", and_expr, or_expr, single_token)?;
+            assert!(root_fts.newest_full.contains_key("s-cursor"));
+
+            let mut cursor = SqliteMessageCursor {
+                db,
+                requirement: "s-cursor",
+                strategy: &strategy,
+                root_fts: Some(&root_fts),
+            };
+            let mut visited = Vec::new();
+            cursor.for_each_message(&mut |body| {
+                visited.push(body.to_owned());
+                if body.contains("older") {
+                    Ok(ControlFlow::Break(()))
+                } else {
+                    Ok(ControlFlow::Continue(()))
+                }
+            })?;
+            assert_eq!(
+                visited,
+                vec![
+                    "newest candidate alpha_match".to_owned(),
+                    "older candidate alpha_match".to_owned(),
+                ]
+            );
             Ok(())
         })
     }

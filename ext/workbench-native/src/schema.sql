@@ -300,7 +300,7 @@ CREATE TRIGGER repo_memories_fts_ai AFTER INSERT ON repo_memories BEGIN
     INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
     VALUES(
         NEW.id,NEW.root,NEW.title,NEW.body,
-        trim(replace(replace(replace(replace(NEW.tags,'[',''),']',''),'"',''),',',char(10)))
+        coalesce((SELECT group_concat(value, char(10)) FROM json_each(NEW.tags)), '')
     );
 END;
 CREATE TRIGGER repo_memories_fts_ad AFTER DELETE ON repo_memories BEGIN
@@ -311,7 +311,7 @@ CREATE TRIGGER repo_memories_fts_au AFTER UPDATE OF root,title,body,tags ON repo
     INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
     VALUES(
         NEW.id,NEW.root,NEW.title,NEW.body,
-        trim(replace(replace(replace(replace(NEW.tags,'[',''),']',''),'"',''),',',char(10)))
+        coalesce((SELECT group_concat(value, char(10)) FROM json_each(NEW.tags)), '')
     );
 END;
 

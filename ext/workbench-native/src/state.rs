@@ -782,22 +782,25 @@ impl State {
                             tags,
                             tokenize='trigram'
                          );
-                         CREATE TRIGGER IF NOT EXISTS repo_memories_fts_ai AFTER INSERT ON repo_memories BEGIN
+                         DROP TRIGGER IF EXISTS repo_memories_fts_ai;
+                         CREATE TRIGGER repo_memories_fts_ai AFTER INSERT ON repo_memories BEGIN
                             INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
                             VALUES(
                                 NEW.id,NEW.root,NEW.title,NEW.body,
-                                trim(replace(replace(replace(replace(NEW.tags,'[',''),']',''),'"',''),',',char(10)))
+                                coalesce((SELECT group_concat(value, char(10)) FROM json_each(NEW.tags)), '')
                             );
                          END;
-                         CREATE TRIGGER IF NOT EXISTS repo_memories_fts_ad AFTER DELETE ON repo_memories BEGIN
+                         DROP TRIGGER IF EXISTS repo_memories_fts_ad;
+                         CREATE TRIGGER repo_memories_fts_ad AFTER DELETE ON repo_memories BEGIN
                             DELETE FROM repo_memories_fts WHERE memory_id=OLD.id;
                          END;
-                         CREATE TRIGGER IF NOT EXISTS repo_memories_fts_au AFTER UPDATE OF root,title,body,tags ON repo_memories BEGIN
+                         DROP TRIGGER IF EXISTS repo_memories_fts_au;
+                         CREATE TRIGGER repo_memories_fts_au AFTER UPDATE OF root,title,body,tags ON repo_memories BEGIN
                             DELETE FROM repo_memories_fts WHERE memory_id=OLD.id;
                             INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
                             VALUES(
                                 NEW.id,NEW.root,NEW.title,NEW.body,
-                                trim(replace(replace(replace(replace(NEW.tags,'[',''),']',''),'"',''),',',char(10)))
+                                coalesce((SELECT group_concat(value, char(10)) FROM json_each(NEW.tags)), '')
                             );
                          END;
 
@@ -859,7 +862,7 @@ impl State {
                          DELETE FROM repo_memories_fts;
                          INSERT INTO repo_memories_fts(memory_id,root,title,body,tags)
                          SELECT id,root,title,body,
-                            trim(replace(replace(replace(replace(tags,'[',''),']',''),'"',''),',',char(10)))
+                            coalesce((SELECT group_concat(value, char(10)) FROM json_each(repo_memories.tags)), '')
                          FROM repo_memories;"#,
                     )?;
                 }
@@ -2504,7 +2507,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         let db = Connection::open(&db_path)?;
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(
-            "DROP TRIGGER projects_fts_bd;
+            r#"DROP TRIGGER projects_fts_bd;
              DROP TRIGGER sessions_fts_bd;
              DROP TRIGGER messages_fts_ai;
              DROP TRIGGER messages_fts_ad;
@@ -2539,16 +2542,16 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                ('s130', 1, 'coordinator', NULL, 'coordinator', NULL, 'contract', '共享契约：启用 trigram 检索', '[]', NULL, NULL, 1, 1000),
                ('s-del', 1, 'coordinator', NULL, 'coordinator', NULL, 'notice', '即将删除的公告板帖子', '[]', NULL, NULL, 0, 1001);
              INSERT INTO timeline(requirement, task, attempt, at, event) VALUES
-               ('s130', NULL, NULL, 2000, '{\"kind\":\"verification\",\"status\":\"failed\",\"command\":\"cargo test\",\"error\":\"assertion failed in recall_test\"}'),
-               ('s130', 't1', 'a1', 2001, '{\"kind\":\"summary\",\"text\":\"完成了胶囊底座初版\"}'),
-               ('s130', NULL, NULL, 2002, '{\"kind\":\"usage\",\"inputTokens\":100}'),
-               ('s130', NULL, NULL, 2003, '{\"kind\":\"acp\",\"text\":\"ignored acp payload\"}'),
-               ('s-del', NULL, NULL, 2004, '{\"kind\":\"error\",\"error\":\"待级联清理的错误日志\"}');
+               ('s130', NULL, NULL, 2000, '{"kind":"verification","status":"failed","command":"cargo test","error":"assertion failed in recall_test"}'),
+               ('s130', 't1', 'a1', 2001, '{"kind":"summary","text":"完成了胶囊底座初版"}'),
+               ('s130', NULL, NULL, 2002, '{"kind":"usage","inputTokens":100}'),
+               ('s130', NULL, NULL, 2003, '{"kind":"acp","text":"ignored acp payload"}'),
+               ('s-del', NULL, NULL, 2004, '{"kind":"error","error":"待级联清理的错误日志"}');
              INSERT INTO repo_memories(
                id, root, kind, status, title, body, tags, pinned, author_kind, author_key, created_at, updated_at
              ) VALUES
-               ('mem-130', '/repo130', 'architecture', 'active', 'FTS5 回查架构', '独立 FTS5 虚表配合触发器同步', '[\"fts5\",\"sqlite\"]', 1, 'user', 'user', 3000, 3000),
-               ('mem-del', '/repo-del', 'pitfall', 'active', '待删仓库记忆', '删除项目时应级联清理 FTS', '[\"cleanup\"]', 0, 'user', 'user', 3001, 3001);",
+               ('mem-130', '/repo130', 'architecture', 'active', 'FTS5 回查架构', '独立 FTS5 虚表配合触发器同步', '["fts5","sqlite","arr[0]","c:\\work","a,b","say\"hi"]', 1, 'user', 'user', 3000, 3000),
+               ('mem-del', '/repo-del', 'pitfall', 'active', '待删仓库记忆', '删除项目时应级联清理 FTS', '["cleanup"]', 0, 'user', 'user', 3001, 3001);"#,
         )?;
         db.pragma_update(None, "user_version", 130)?;
         drop(db);
@@ -2572,6 +2575,29 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                 .query_map([kind], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(names)
+        };
+
+        let schema131_triggers_sql = |conn: &Connection| -> Result<Vec<(String, String)>> {
+            let mut stmt = conn.prepare(
+                "SELECT name, sql FROM sqlite_schema
+                 WHERE type = 'trigger'
+                   AND (name LIKE 'session_%' OR name LIKE '%_fts' OR name LIKE '%_fts_%')
+                   AND sql IS NOT NULL
+                 ORDER BY name",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let name: String = r.get(0)?;
+                    let sql: String = r.get(1)?;
+                    let normalized = sql
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .replacen("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1);
+                    Ok((name, normalized))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         };
 
         let st = State::open(dir.path())?;
@@ -2603,6 +2629,11 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                         "sqlite_schema {obj_type} mismatch after 130->131 upgrade"
                     );
                 }
+                assert_eq!(
+                    schema131_triggers_sql(db)?,
+                    schema131_triggers_sql(fresh_db)?,
+                    "trigger SQL mismatch between fresh schema and 130->131 upgraded schema"
+                );
                 Ok(())
             })?;
 
@@ -2618,7 +2649,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                 db.query_row("SELECT count(*) FROM repo_memories_fts", [], |r| r.get(0))?;
             assert_eq!(mem_fts, 2);
 
-            // Verify FTS5 MATCH works immediately after backfill.
+            // Verify FTS5 MATCH works immediately after backfill, including special-character tags.
             let matched_msg: i64 = db.query_row(
                 "SELECT count(*) FROM messages_fts WHERE requirement='s130' AND messages_fts MATCH '\"中文索引\"'",
                 [],
@@ -2631,12 +2662,20 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                 |r| r.get(0),
             )?;
             assert_eq!(matched_tl, 1);
-            let matched_mem: i64 = db.query_row(
-                "SELECT count(*) FROM repo_memories_fts WHERE root='/repo130' AND repo_memories_fts MATCH '\"sqlite\"'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(matched_mem, 1);
+            for expr in [
+                "\"sqlite\"",
+                "\"arr[0]\"",
+                r#""c:\work""#,
+                "\"a,b\"",
+                "\"say\"\"hi\"",
+            ] {
+                let matched_mem: i64 = db.query_row(
+                    "SELECT count(*) FROM repo_memories_fts WHERE root='/repo130' AND repo_memories_fts MATCH ?1",
+                    [expr],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(matched_mem, 1, "expected backfilled tag match for {expr}");
+            }
             Ok(())
         })?;
 
@@ -2688,6 +2727,37 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                 |r| r.get(0),
             )?;
             assert_eq!(obs, 1);
+
+            // Verify repo_memories_fts triggers (insert + update) preserve special-character tags.
+            db.execute(
+                r#"INSERT INTO repo_memories(
+                     id, root, kind, status, title, body, tags, pinned, author_kind, author_key, created_at, updated_at
+                   ) VALUES('mem-trig', '/repo130', 'convention', 'active', '触发器标签测试', '正文', '["vec[1]","d:\\tmp"]', 0, 'user', 'user', 4000, 4000)"#,
+                [],
+            )?;
+            let matched_ins: i64 = db.query_row(
+                r#"SELECT count(*) FROM repo_memories_fts WHERE root='/repo130' AND repo_memories_fts MATCH '"d:\tmp"'"#,
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(matched_ins, 1);
+
+            db.execute(
+                r#"UPDATE repo_memories SET tags = '["x,y","q\"r"]' WHERE id = 'mem-trig'"#,
+                [],
+            )?;
+            let old_tag: i64 = db.query_row(
+                r#"SELECT count(*) FROM repo_memories_fts WHERE root='/repo130' AND repo_memories_fts MATCH '"d:\tmp"'"#,
+                [],
+                |r| r.get(0),
+            )?;
+            let new_tag: i64 = db.query_row(
+                r#"SELECT count(*) FROM repo_memories_fts WHERE root='/repo130' AND repo_memories_fts MATCH '"x,y"'"#,
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!((old_tag, new_tag), (0, 1));
+            db.execute("DELETE FROM repo_memories WHERE id = 'mem-trig'", [])?;
 
             // Cascade delete of session cleans messages_fts / board_posts_fts / timeline_fts,
             // and project delete cleans repo_memories_fts.
