@@ -1,6 +1,6 @@
 import {batch,computed,linkedSignal,platform,signal,Text,untracked,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
-import {APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,Glyph,ProviderGlyph,Spinner,captionClass,createRetainedOpen,focusRingClass,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tooltip,typeClass,typeScale} from '../../shared/ui';
+import {APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,Glyph,ProviderGlyph,Spinner,captionClass,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tooltip,typeClass,typeScale} from '../../shared/ui';
 import type {AgentConfig,AgentSelection} from '../../shared/agents';
 import type {RepoStore} from '../store/repoStore';
 import {AgentModelPicker,createAgentModelCatalog,displayEffort,formatAgentModelShort,formatModelShortName,providerLabels} from './AgentModelPicker';
@@ -24,6 +24,16 @@ function triggerSummary(selection:AgentSelection,includeFallback=false){
   }
   if(lead.effort)parts.push(displayEffort(lead.effort));
   return parts.join(' · ');
+}
+
+export function formatQuietBarAgentSummary(selection:AgentSelection){
+  return triggerSummary(selection,true);
+}
+
+export function quietBarTouchHitSlop(visualHeight:number,target:number|undefined=mobileTouchSize()){
+  if(!target)return undefined;
+  const y=Math.max(0,Math.ceil((target-visualHeight)/2));
+  return {top:y,bottom:y,left:2,right:2};
 }
 
 type OptionSource={agentCatalog:RepoStore['agentCatalog'];root:string;existing?:boolean};
@@ -79,6 +89,7 @@ export function SessionAgentFields(p:OptionSource & {
   sessionReadOnly:boolean;
   disabled:boolean;
   compact?:boolean;
+  quietBar?:boolean;
   topBar?:boolean;
   topBarStacked?:boolean;
   topBarBottomInteractive?:boolean;
@@ -96,7 +107,8 @@ export function SessionAgentFields(p:OptionSource & {
     p.onOpenChange?.(next);
   };
   const touch=!platform.desktop;
-  const usesSheet=()=>!!p.hideTrigger || (touch && (!!p.compact || !!p.topBar));
+  const quietBar=()=>!!p.quietBar;
+  const usesSheet=()=>!!p.hideTrigger || (touch && (!!p.compact || !!p.topBar || quietBar()));
   let prevOpenState=untracked(open);
   const tabResetSeq=computed<number>((prev:number|undefined)=>{
     const current=prev??0;
@@ -112,20 +124,23 @@ export function SessionAgentFields(p:OptionSource & {
   });
   const popoverWidth=()=>Math.min(DESKTOP_POPOVER_MAX_WIDTH,Math.max(0,windowSize().width-space.md*2));
   const stackedTopBar=()=>!!p.topBar && !!p.topBarStacked;
-  const compactPill=()=>!!p.existing && !p.topBar;
+  const compactPill=()=>!!p.existing && !p.topBar && !quietBar();
+  const quietBarHeight=()=>touch?28:26;
   const triggerClass=()=>stackedTopBar()
     ? ('flex-row items-center gap-1 pl-0 pr-1 bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass)
     : p.topBar
       ? ('flex-row items-center gap-2 px-2 bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass)
-      : compactPill()
-        ? ('flex-row items-center justify-center gap-1 px-2.5 rounded-full bg-secondary/75 border border-border/60 hover:bg-muted active:bg-accent '+focusRingClass)
-        : ('flex-row items-center justify-center gap-1 px-2 hover:bg-muted active:bg-accent '+focusRingClass);
+      : quietBar()
+        ? ('group flex-row items-center gap-1 px-2 rounded-lg '+focusRingClass)
+        : compactPill()
+          ? ('flex-row items-center justify-center gap-1 px-2.5 rounded-full bg-secondary/75 border border-border/60 hover:bg-muted active:bg-accent '+focusRingClass)
+          : ('flex-row items-center justify-center gap-1 px-2 hover:bg-muted active:bg-accent '+focusRingClass);
   const triggerStyle=()=>({
-    minHeight:stackedTopBar()?20:p.topBar?(mobileTouchSize()??44):compactPill()?(p.compact?28:26):p.compact?36:32,
+    minHeight:stackedTopBar()?20:p.topBar?(mobileTouchSize()??44):quietBar()?quietBarHeight():compactPill()?(p.compact?28:26):p.compact?36:32,
     minWidth:stackedTopBar()?0:p.topBar?(mobileTouchSize()??44):0,
     alignSelf:p.topBar?'flex-start' as const:undefined,
     maxWidth:'100%' as const,
-    borderRadius:stackedTopBar()?radius.sm:compactPill()?999:radius.composerInner,
+    borderRadius:stackedTopBar()?radius.sm:quietBar()?radius.md:compactPill()?999:radius.composerInner,
     flexShrink:1,
     ...pressTransition()
   });
@@ -137,6 +152,9 @@ export function SessionAgentFields(p:OptionSource & {
       const top=Math.max(10,Math.ceil(extra/2));
       const bottom=p.topBarBottomInteractive?2:Math.max(10,extra-top);
       return {top,bottom,left:4,right:8};
+    }
+    if(touch && quietBar()){
+      return quietBarTouchHitSlop(quietBarHeight());
     }
     if(compactPill() && (touch || p.compact)){
       const target=mobileTouchSize()??36;
@@ -180,6 +198,7 @@ export function SessionAgentFields(p:OptionSource & {
 
   function openPicker(){
     if(p.disabled)return;
+    if(touch && quietBar())hapticSelection();
     batch(()=>{
       tab.set('lead');
       setOpen(true);
@@ -187,18 +206,26 @@ export function SessionAgentFields(p:OptionSource & {
   }
 
   function triggerContent(){
-    const summary=()=>triggerSummary(p.value,!!p.topBar || compactPill());
+    const summary=()=>triggerSummary(p.value,!!p.topBar || compactPill() || quietBar());
     return <>
       <View accessibilityLabel={providerLabels[p.value.lead.provider]} class="shrink-0">
-        <ProviderGlyph provider={p.value.lead.provider} size={compactPill()?13:stackedTopBar()?16:p.topBar?18:15} tone={p.disabled?'muted':'default'}/>
+        <ProviderGlyph provider={p.value.lead.provider}
+          size={quietBar()?(touch?14:13):compactPill()?13:stackedTopBar()?16:p.topBar?18:15}
+          tone={p.disabled?'muted':quietBar() && !open()?'muted':'default'}/>
       </View>
       <If when={!!summary()}>
-        <Text class={p.topBar?`${typeClass.heading} text-foreground`:compactPill()?`${typeClass.micro} font-medium text-foreground`:`${typeClass.caption} font-medium text-foreground`}
+        <Text class={p.topBar
+          ? `${typeClass.heading} text-foreground`
+          : quietBar()
+            ? `${typeClass.caption} font-medium ${open()?'text-foreground':'text-muted-foreground group-hover:text-foreground'}`
+            : compactPill()
+              ? `${typeClass.micro} font-medium text-foreground`
+              : `${typeClass.caption} font-medium text-foreground`}
           style={{numberOfLines:1,textOverflow:'ellipsis',flexShrink:1,minWidth:0}}>
           {summary()}
         </Text>
       </If>
-      <If when={showWorker() && !!p.value.worker && !compactPill()}>
+      <If when={showWorker() && !!p.value.worker && !compactPill() && !quietBar()}>
         <View class={(stackedTopBar()?'px-1 rounded bg-secondary':'px-2 rounded bg-secondary')+' shrink-0'}>
           <Text class={(stackedTopBar()?typeClass.micro:typeClass.caption)+' font-medium text-muted-foreground'}
             style={{numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -207,7 +234,7 @@ export function SessionAgentFields(p:OptionSource & {
         </View>
       </If>
       <View class="shrink-0">
-        <Glyph name={open()?'chevronUp':'chevronDown'} size={compactPill()?11:stackedTopBar()?12:13} tone="muted"/>
+        <Glyph name={open()?'chevronUp':'chevronDown'} size={quietBar() || compactPill()?11:stackedTopBar()?12:13} tone="muted" animate={false}/>
       </View>
     </>;
   }
@@ -289,17 +316,26 @@ export function SessionAgentFields(p:OptionSource & {
     </View>;
   }
 
+  const triggerTestID=()=>quietBar()?'composer-agent-trigger':compactPill()?'composer-agent-summary-pill':undefined;
+  const triggerHintText=()=>triggerSummary(p.value,!!p.topBar || compactPill() || quietBar())||providerLabels[p.value.lead.provider];
+
   return <If when={usesSheet()} else={
     <AppPopover open={open()} onOpenChange={e=>{if(p.disabled && e.open)return;batch(()=>{if(e.open)tab.set('lead');setOpen(e.open);});}}
       placement={p.topBar?'bottom':'top'} align="start" offset={p.topBar?space.sm:(p.popoverOffset?.()??space.sm)} margin={space.md}
       width={popoverWidth()} padding={0}
-      trigger={<Button testID={compactPill()?'composer-agent-summary-pill':undefined}
+      trigger={<Button testID={triggerTestID()}
         disabled={p.disabled} expanded={open()} hasPopup accessibilityLabel="模型与代理设置"
-        accessibilityHint={triggerSummary(p.value,!!p.topBar || compactPill())||providerLabels[p.value.lead.provider]}
+        accessibilityHint={triggerHintText()}
         tooltip={open()?undefined:tooltip(hint())}
         hitSlop={triggerHitSlop()}
         class={triggerClass()}
-        classList={{'bg-muted':open() && !p.topBar,'bg-accent/55':open() && !!p.topBar,'opacity-50':p.disabled}}
+        classList={{
+          'bg-transparent hover:bg-muted/70 active:bg-accent/75':!open() && quietBar(),
+          'bg-muted/85':open() && quietBar(),
+          'bg-muted':open() && !p.topBar && !quietBar(),
+          'bg-accent/55':open() && !!p.topBar,
+          'opacity-50':p.disabled
+        }}
         activeStyle={pressScale()}
         style={triggerStyle()}>
         {triggerContent()}
@@ -309,12 +345,18 @@ export function SessionAgentFields(p:OptionSource & {
   }>
     <>
       <If when={!p.hideTrigger}>
-        <Button testID={compactPill()?'composer-agent-summary-pill':undefined}
+        <Button testID={triggerTestID()}
           disabled={p.disabled} expanded={open()} hasPopup accessibilityLabel="模型与代理设置"
-          accessibilityHint={triggerSummary(p.value,!!p.topBar || compactPill())||providerLabels[p.value.lead.provider]}
+          accessibilityHint={triggerHintText()}
           hitSlop={triggerHitSlop()} onPress={openPicker}
           class={triggerClass()}
-          classList={{'bg-muted':open() && !p.topBar,'bg-accent/55':open() && !!p.topBar,'opacity-50':p.disabled}}
+          classList={{
+            'bg-transparent hover:bg-muted/70 active:bg-accent/75':!open() && quietBar(),
+            'bg-muted/85':open() && quietBar(),
+            'bg-muted':open() && !p.topBar && !quietBar(),
+            'bg-accent/55':open() && !!p.topBar,
+            'opacity-50':p.disabled
+          }}
           activeStyle={pressScale()}
           style={triggerStyle()}>
           {triggerContent()}

@@ -4,7 +4,7 @@ import {sameAnalysisGroups} from './components/coordinatorThinkingModel';
 import {TaskStatusHint,TaskWorkspaceBadge,createImageListPrefetcher,diffTaskId,formatTaskSleepSummary,requirementActivity,stageToneClass,stripShellWrapper,taskStage} from './components/inspectorShared';
 import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
-import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef} from 'nsh';
+import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef,type Signal} from 'nsh';
 import {activityTitle,hasNonWorktreeWorkspace,isAgentOperation,taskWorkspace,type TaskSpec} from '../shared/tasks';
 import {Button} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
@@ -275,6 +275,8 @@ export function createComposerDrop(r:RepoStore){
 export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()=>number;topOverlayOffset?:()=>number;
   dockedInspectorOpen?:()=>boolean;
   autoFocusBlocked?:()=>boolean;scrollValue?:AnimatedValue;
+  mobileAgentSheetOpen?:Signal<boolean>;
+  mobileOptionsSheetOpen?:Signal<boolean>;
   onPreview:OpenPreviewFn}){
   const r=p.repo;
   const drop=createComposerDrop(r);
@@ -730,7 +732,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const measuredComposerHeight=signal(0);
   const panelWidth=signal(0);
   const narrowTaskRow=computed(()=>p.compact() || (panelWidth()>0 && panelWidth()<Math.round(540*textScale())));
-  const composerDockHeight=computed(()=>measuredComposerHeight() || ((r.mobile?74:96)+composerBottomInset()));
+  const composerDockHeight=computed(()=>measuredComposerHeight() || ((r.mobile?104:124)+composerBottomInset()));
   const composerBreathingGap=space.md;
   const threadPaddingTop=computed(()=>(hasHandedOffBanner()?0:topOffset())+space.sm);
   const threadPaddingBottom=computed(()=>composerDockHeight()+composerBreathingGap);
@@ -1558,6 +1560,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           <RepoComposer repo={r} compact={p.compact} gutter={gutter} dragOver={drop.dragOver}
             floating
             bottomInset={composerBottomInset}
+            agentSheetOpen={p.mobileAgentSheetOpen}
+            optionsSheetOpen={p.mobileOptionsSheetOpen}
             autoFocusRequest={autoFocusRequest}
             onPreview={p.onPreview} autoFocusBlocked={p.autoFocusBlocked}
             onAutoFocusHandled={handleAutoFocusHandled}
@@ -1590,6 +1594,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       </View>
       <View {...drop.refs}>
         <RepoComposer repo={r} compact={p.compact} gutter={gutter} centered={()=>true} dragOver={drop.dragOver}
+          agentSheetOpen={p.mobileAgentSheetOpen}
+          optionsSheetOpen={p.mobileOptionsSheetOpen}
           autoFocusRequest={autoFocusRequest}
           onPreview={p.onPreview} autoFocusBlocked={p.autoFocusBlocked}
           onAutoFocusHandled={handleAutoFocusHandled}/>

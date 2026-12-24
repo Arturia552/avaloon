@@ -1,16 +1,15 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,lifecycle,linkedSignal,motions,Overlay,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type ViewRef} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,lifecycle,linkedSignal,motions,Overlay,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type Signal,type ViewRef} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   applyPickedSkill,hasLeadingSkillMention,inferCaret,removeSkillMention,skillAtCaret,skillCatalogTtlMs,splitLeadingSkills,type ChatSkill,type SkillWorkflow
 } from '../../shared/skills';
 import {
-  Action,AppDialog,AppMenu,AppMenuItem,AppMenuSeparator,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusDot,StatusHint,captionClass,chatLayout,chatType,codeFont,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,springLayout,tabular,textScale,tooltip,typeClass,typeScale,type TypeMetric
+  Action,AppMenu,AppMenuItem,AppOverlay,AppScroll,Glyph,PrismComposerShell,Spinner,StatusHint,captionClass,chatLayout,chatType,codeFont,easeOutCurve,floatingComposerSurface,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileGlassIslandSurface,mobileTouchSize,motion,pressScale,pressTransition,radius,space,spring,springLayout,tabular,tooltip,typeClass,typeScale,type TypeMetric
 } from '../../shared/ui';
 import {SkillPicker} from '../SkillPicker';
 import {ComposerAttachments,ComposerUploadStatus} from './ComposerAttachments';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
-import {SessionAgentFields} from './SessionAgentFields';
-import {createSessionSettingsState,SessionSettingsMenuItems,SessionSettingsPopover,type SkipVerificationTarget} from './SessionSettingsPopover';
+import {ComposerSettingsBar} from './ComposerSettingsBar';
 import {ComposerSkillTags,SkillInput} from './SkillInput';
 import {createComposerPredictController} from '../store/composerPredictStore';
 import {parseCodeReferenceTarget} from '../store/diffReference';
@@ -22,57 +21,6 @@ export function formatOptionReply(options:string[],note:string){
   const picked=options.length>1?options.map(label=>'- '+label).join('\n'):(options[0]??'');
   return [picked,note].filter(s=>s.trim()).join('\n\n');
 }
-
-export function createMobileSkipTagPress(session:()=>string|null,activate:()=>void){
-  let pressed:string|null=null;
-  let release:ReturnType<typeof setTimeout>|undefined;
-  function reset(){
-    clearTimeout(release);
-    release=undefined;
-    pressed=null;
-  }
-  effect(()=>{
-    session();
-    return reset;
-  });
-  return {
-    onPressDown(){
-      reset();
-      pressed=session();
-    },
-    onPressUp(){
-      // A release can precede onPress, but cancellation also ends with onPressUp.
-      if(pressed && release===undefined)release=setTimeout(reset,0);
-    },
-    onPress(){
-      const key=pressed;
-      reset();
-      if(key && key===session())activate();
-    }
-  };
-}
-
-type RestoreSource='tag'|'menu';
-type RestoreTarget='all'|SkipVerificationTarget;
-type RestoreRequest={key:string;source:RestoreSource;target:RestoreTarget};
-
-const restoreDialogCopy:Record<RestoreTarget,{label:string;title:string;description:string}>={
-  all:{
-    label:'恢复自动验证',
-    title:'恢复当前会话的自动验证？',
-    description:'整合和合并候选时将自动执行验证。'
-  },
-  module:{
-    label:'恢复模块检查',
-    title:'恢复当前会话的模块检查？',
-    description:'候选整合与简化时将自动执行模块检查。'
-  },
-  full:{
-    label:'恢复全量测试',
-    title:'恢复当前会话的全量测试？',
-    description:'合并候选到分支时将自动执行全量测试。'
-  }
-};
 
 const COMPOSER_INPUT_PAD_Y=space.xs;
 const COMPOSER_INPUT_PAD_TOTAL=COMPOSER_INPUT_PAD_Y*2;
@@ -153,6 +101,8 @@ export function RepoComposer(p:{
   review?:boolean;
   floating?:boolean|(()=>boolean);
   bottomInset?:()=>number;
+  agentSheetOpen?:Signal<boolean>;
+  optionsSheetOpen?:Signal<boolean>;
   dragOver?:()=>'code'|'file'|null;
   autoFocusRequest?:()=>number;
   autoFocusBlocked?:()=>boolean;
@@ -237,96 +187,16 @@ export function RepoComposer(p:{
   });
 
   const req=()=>r.selectedRequirement();
-  const {
-    execution,isDelivered,
-    skipModuleVerification,skipFullVerification,skipAnyVerification,
-    skipBusy,skipDisabled
-  }=createSessionSettingsState(r);
-  const hasSessionSettings=computed(()=>!!r.repo());
+  const execution=()=>req()?.executionState??req()?.state;
   const canSelectTask=computed(()=>!r.readOnly() && !r.sessionReadOnly() && r.enabledSessionTasks().length>0);
   const canAddContent=computed(()=>!r.picking() && !r.busy() && !r.disconnected());
   const canOpenAddMenu=computed(()=>(!r.mobile || lifecycle()==='active') &&
-    !r.picking() && (canAddContent() || hasSessionSettings() || canSelectTask()));
+    !r.picking() && (canAddContent() || canSelectTask()));
   const addMenuOpen=linkedSignal(()=>{
     void canOpenAddMenu();
     return false;
   });
-  const showSkipTag=computed(()=>hasSessionSettings() && !isDelivered() && skipAnyVerification());
-  const skipTagStatic=computed(()=>skipDisabled() || r.busy() || r.disconnected());
-  const skipTagId=r.mobile?'composer-verification-status':'composer-skip-verification-tag';
-  const skipTagLabel=computed(()=>{
-    const mod=skipModuleVerification(),full=skipFullVerification();
-    if(mod && full)return r.mobile?'已免验证':'已开启跳过验证';
-    if(mod)return r.mobile?'已跳过模块检查':'已开启跳过模块检查';
-    if(full)return r.mobile?'已跳过全量测试':'已开启跳过全量测试';
-    return '';
-  });
-  const skipTagActionLabel=()=>r.mobile?skipTagLabel():skipTagLabel()+'，点击关闭';
-  const canRestoreTag=computed(()=>showSkipTag() && !skipTagStatic());
-  const canRestoreMenuModule=computed(()=>hasSessionSettings() && !isDelivered() && skipModuleVerification() && !skipDisabled());
-  const canRestoreMenuFull=computed(()=>hasSessionSettings() && !isDelivered() && skipFullVerification() && !skipDisabled());
-  const readOnlyBusy=computed(()=>r.actionBusy('set-read-only',r.activeRepo(),r.requirement()));
-  const switchBackError=computed(()=>r.sessionReadOnly()?r.sessionModeError(false):'');
-  const switchBackDisabled=computed(()=>r.busy() || r.disconnected() || readOnlyBusy() || !!switchBackError());
-  const canRestore=(source:RestoreSource,target:RestoreTarget)=>{
-    if(source==='tag')return canRestoreTag();
-    if(target==='module')return canRestoreMenuModule();
-    if(target==='full')return canRestoreMenuFull();
-    return showSkipTag() && !skipDisabled();
-  };
-  let lastRestore:RestoreRequest|null=null;
-  const restoreRequest=linkedSignal<RestoreRequest|null>(()=>{
-    const key=r.draftKey();
-    const tagOk=canRestoreTag();
-    const menuModuleOk=canRestoreMenuModule();
-    const menuFullOk=canRestoreMenuFull();
-    if(!r.mobile){
-      lastRestore=null;
-      return null;
-    }
-    const pending=lastRestore;
-    const ok=pending
-      ? (pending.source==='tag'
-          ? tagOk
-          : pending.target==='module'
-            ? menuModuleOk
-            : pending.target==='full'
-              ? menuFullOk
-              : (menuModuleOk || menuFullOk))
-      : false;
-    if(!pending || pending.key!==key || !ok){
-      lastRestore=null;
-      return null;
-    }
-    return pending;
-  });
-  const restoreDialogTarget=computed<RestoreTarget>((previous:RestoreTarget|undefined)=>restoreRequest()?.target??previous??'all');
-  const restoreDialog=computed(()=>restoreDialogCopy[restoreDialogTarget()]);
-  function setRestoreRequest(next:RestoreRequest|null){
-    lastRestore=next;
-    restoreRequest.set(next);
-  }
-  function requestRestore(source:RestoreSource,target:RestoreTarget){
-    if(restoreRequest() || !canRestore(source,target))return;
-    addMenuOpen.set(false);
-    setRestoreRequest({key:r.draftKey(),source,target});
-  }
-  function restoreVerification(){
-    const request=restoreRequest();
-    if(r.mobile && (!request || request.key!==r.draftKey()))return;
-    const source=request?.source??'tag';
-    const target=request?.target??'all';
-    setRestoreRequest(null);
-    if(!canRestore(source,target))return;
-    if(source==='menu')hapticSelection();
-    else hapticImpact('light');
-    if(target==='module')void r.setSkipVerification({module:false});
-    else if(target==='full')void r.setSkipVerification({full:false});
-    else void r.setSkipVerification(false);
-  }
-  const skipTagPress=r.mobile
-    ?createMobileSkipTagPress(()=>canRestore('tag','all') && !addMenuOpen() && !restoreRequest()?r.draftKey():null,()=>requestRestore('tag','all'))
-    :{onPress:restoreVerification};
+  const settingsPopupOpen=signal(false);
   const highlightedCodeRefId=()=>(r as RepoStore & {highlightedCodeRefId?:()=>string}).highlightedCodeRefId?.()??'';
   const inactive=()=>!isRequirementActive(req()?.state);
   const parsedLeading=computed(()=>{
@@ -342,7 +212,6 @@ export function RepoComposer(p:{
     composing
   });
   const inputHeight=composerHeight.inputHeight;
-  const popoverOffset=()=>inputHeight()+COMPOSER_INPUT_PAD_TOTAL+space.lg;
   const attachments=()=>r.draftAttachments();
   const codeRefs=()=>r.draftRefs();
   const selectedOptions=():SelectedOption[]=>p.selectedOptions
@@ -359,11 +228,6 @@ export function RepoComposer(p:{
         ? {top:4,bottom:4,left:2,right:4}
         : {top:3,bottom:3,left:2,right:2};
   };
-  const skipTagHitSlop=()=>{
-    const touch=mobileTouchSize();
-    if(!touch)return isCompactChip()?{top:2,bottom:2,left:2,right:2}:undefined;
-    return {top:4,bottom:4,left:2,right:2};
-  };
   const codeRefJumpHitSlop=()=>{
     const touch=mobileTouchSize();
     if(!touch)return isCompactChip()?{top:3,bottom:3,left:2,right:0}:undefined;
@@ -371,9 +235,8 @@ export function RepoComposer(p:{
   };
   const draftTask=()=>r.sessionReadOnly()?undefined:r.draftTask();
   const hasDraft=computed(()=>!!r.draftValue().trim() || attachments().length>0 || codeRefs().length>0 || optionLabels().length>0);
-  const reviewIdle=()=>p.review && !composerFocused() && !editing() && !hasDraft() && !draftTask() && !stopAction();
-  const skipTagMask=computed(()=>showSkipTag()?(skipModuleVerification()?1:0)+(skipFullVerification()?2:0):0);
-  const chipSummary=computed(()=>selectedOptions().length+':'+codeRefs().length+':'+attachments().length+':'+(draftTask()?.id??'')+':'+skipTagMask());
+  const reviewIdle=()=>!!p.review && !composerFocused() && !editing() && !hasDraft() && !draftTask() && !stopAction() && !settingsPopupOpen();
+  const chipSummary=computed(()=>selectedOptions().length+':'+codeRefs().length+':'+attachments().length+':'+(draftTask()?.id??''));
   let lastChipDraftKey=untracked(()=>r.draftKey());
   let lastChipSummary=untracked(chipSummary);
   effect(()=>{
@@ -423,7 +286,6 @@ export function RepoComposer(p:{
       return ()=>{alive=false;};
     }
   });
-  const mobileNarrowInset=space.xl;
   const mobileKeyboardOpen=computed(()=>r.mobile && keyboardFrame().height>0);
   const mobileTrayCount=computed(()=>
     selectedOptions().length
@@ -450,7 +312,6 @@ export function RepoComposer(p:{
     if(attachments().length>0)parts.push(attachments().length+' 个附件');
     if(draftTask())parts.push('定向任务');
     if(r.mobile && parsedLeading().skills.length>0)parts.push(parsedLeading().skills.length+' 项技能');
-    if(showSkipTag())parts.push(skipTagLabel());
     return parts.join(' / ');
   });
   const mobileTrayToggleHitSlop=()=>{
@@ -458,21 +319,6 @@ export function RepoComposer(p:{
     if(!touch)return undefined;
     return {top:6,bottom:4,left:2,right:2};
   };
-  const mobileShouldExpand=computed(()=>editing() || hasDraft() || !!draftTask());
-  const mobileExpanded=computed(()=>!r.mobile || mobileShouldExpand());
-  let lastExpandDraftKey=untracked(()=>r.draftKey());
-  let lastMobileExpanded=untracked(mobileExpanded);
-  if(r.mobile)effect(()=>{
-    const key=r.draftKey(),next=mobileExpanded();
-    const switched=key!==lastExpandDraftKey;
-    const changed=next!==lastMobileExpanded;
-    lastExpandDraftKey=key;
-    lastMobileExpanded=next;
-    if(!changed)return;
-    if(!switched && (next || !untracked(r.discussing))){
-      springLayout('fluid');
-    }
-  });
   const stopAction=computed(()=>{
     if(r.mobile && r.actionBusy('stop-analysis'))return 'stop-analysis';
     if(hasDraft() || r.discussing())return null;
@@ -763,9 +609,9 @@ export function RepoComposer(p:{
   return <View onFocusIn={()=>composerFocused.set(true)} onFocusOut={()=>composerFocused.set(false)} style={{
     alignSelf:'center',width:'100%',
     maxWidth:isCentered()?chatLayout.column:undefined,
-    paddingHorizontal:(p.compact()?space.md:p.gutter())+(r.mobile && !mobileExpanded() && textScale()===1?mobileNarrowInset:0),
+    paddingHorizontal:r.mobile || p.compact()?space.md:p.gutter(),
     paddingTop:isCentered()?0:space.sm,
-    paddingBottom:(p.review?space.sm:isCentered()?space.md:space.lg)+bottomInset(),
+    paddingBottom:(p.review || r.mobile?space.sm:space.md)+bottomInset(),
     ...(isFloating()?{pointerEvents:'box-none'}:{})
   }}>
     <If when={r.composerError()}>
@@ -846,30 +692,6 @@ export function RepoComposer(p:{
             ? floatingComposerSurface({active:editing(),busy:composerBusy(),dragOver:isDragOver(),mobile:r.mobile})
             : (!reduceMotion()?{transitionProperty:'border-color, background-color',transitionDuration:motion.fast,transitionTimingFunction:easeOutCurve}:{}))
         }}>
-        <If when={r.sessionReadOnly()}>
-          <View testID="session-read-only" class="flex-row flex-wrap items-center justify-between gap-2 px-2 pt-1" style={{minWidth:0}}>
-            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-              <View style={{flexShrink:0}}><StatusDot tone="lead"/></View>
-              <Text accessibilityLiveRegion="polite" class={`${typeClass.caption} font-medium text-action-soft-foreground`} style={{flexShrink:0}}>
-                原生对话
-              </Text>
-              <If when={!r.mobile && !p.compact()}>
-                <Text class={captionClass} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                  {switchBackError() || '空闲时可随时切回编排模式'}
-                </Text>
-              </If>
-            </View>
-            <If when={!r.readOnly()}>
-              <Action variant="chip" size="sm" compact centered touch={isCompactChip()}
-                label="切回编排模式"
-                busy={readOnlyBusy()}
-                busyLabel="切换中"
-                disabled={switchBackDisabled()}
-                hint={switchBackError() || '切回编排模式，支持任务规划与多代理执行'}
-                onPress={()=>{hapticSelection();void r.setSessionReadOnly(false);}}/>
-            </If>
-          </View>
-        </If>
         <If when={isDragOver()}>
           <Text class={`${typeClass.label} text-ring px-2`}>{p.dragOver?.()==='code'?'松开引用代码':'松开添加附件'}</Text>
         </If>
@@ -941,55 +763,24 @@ export function RepoComposer(p:{
                 </View>
               </View>
             </If>
-            <If when={!!draftTask() || showSkipTag()}>
-              <View class="flex-row flex-wrap items-center gap-2 px-1 pt-1" style={{minWidth:0}}>
-                <If when={showSkipTag()}>
-                  <If when={skipTagStatic()} else={
-                    <Button testID={skipTagId}
-                      accessibilityLabel={skipTagActionLabel()}
-                      accessibilityHint={r.mobile?'确认后恢复自动验证':'恢复全部自动验证'}
-                      tooltip={tooltip('当前会话'+skipTagActionLabel())}
-                      hitSlop={skipTagHitSlop()}
-                      {...skipTagPress}
-                      class={'flex-row items-center gap-1 px-2 py-1 rounded-lg bg-warning/15 hover:bg-warning/20 active:bg-warning/25 '+focusRingClass}
-                      activeStyle={pressScale()}
-                      style={{alignSelf:'flex-start',minHeight:24,maxWidth:'100%',...pressTransition()}}>
-                      <View style={{flexShrink:0}}><StatusDot tone="warning"/></View>
-                      <Text class={`${typeClass.caption} font-semibold text-warning`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                        {skipTagLabel()}
-                      </Text>
-                      <View style={{flexShrink:0}}><Glyph name={r.mobile?'chevronRight':'close'} size={11} tone="warning"/></View>
-                    </Button>
-                  }>
-                    <View testID={skipTagId}
-                      accessibilityLabel={skipTagLabel()}
-                      class="flex-row items-center gap-1 px-2 py-1 rounded-lg bg-warning/15"
-                      style={{alignSelf:'flex-start',minHeight:24,maxWidth:'100%',opacity:skipBusy()?0.75:1}}>
-                      <View style={{flexShrink:0}}><StatusDot tone="warning"/></View>
-                      <Text class={`${typeClass.caption} font-semibold text-warning`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                        {skipTagLabel()}
-                      </Text>
-                    </View>
-                  </If>
-                </If>
-                <If when={draftTask()}>
-                  {task=><View testID="composer-task-tag" class="flex-row items-center gap-1 rounded-lg bg-task-avatar/85 pl-2 pr-1"
-                    style={{alignSelf:'flex-start',maxWidth:'100%',minHeight:isCompactChip()?28:24}}>
-                    <View style={{flexShrink:0}}><Glyph name="tree" size={13} tone="muted"/></View>
-                    <Text class={`${typeClass.caption} font-medium text-task-ink`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{task().title}</Text>
-                    <Button accessibilityLabel={'移除任务 '+task().title}
-                      tooltip={tooltip('移除任务 '+task().title)}
-                      disabled={r.readOnly()}
-                      hitSlop={chipCloseSlop()}
-                      onPress={()=>{if(!r.readOnly()){hapticImpact('light');r.removeDraftTask();}}}
-                      class={'items-center justify-center rounded-full hover:bg-task-ink/15 active:bg-task-ink/25 disabled:opacity-45 '+focusRingClass}
-                      activeStyle={pressScale(true)}
-                      style={{width:chipCloseSize(),height:chipCloseSize(),flexShrink:0,...pressTransition(true)}}>
-                      <Glyph name="close" size={isCompactChip()?11:10} tone="muted"/>
-                    </Button>
-                  </View>}
-                </If>
-              </View>
+            <If when={draftTask()}>
+              {task=><View class="flex-row flex-wrap items-center gap-2 px-1 pt-1" style={{minWidth:0}}>
+                <View testID="composer-task-tag" class="flex-row items-center gap-1 rounded-lg bg-task-avatar/85 pl-2 pr-1"
+                  style={{alignSelf:'flex-start',maxWidth:'100%',minHeight:isCompactChip()?28:24}}>
+                  <View style={{flexShrink:0}}><Glyph name="tree" size={13} tone="muted"/></View>
+                  <Text class={`${typeClass.caption} font-medium text-task-ink`} style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{task().title}</Text>
+                  <Button accessibilityLabel={'移除任务 '+task().title}
+                    tooltip={tooltip('移除任务 '+task().title)}
+                    disabled={r.readOnly()}
+                    hitSlop={chipCloseSlop()}
+                    onPress={()=>{if(!r.readOnly()){hapticImpact('light');r.removeDraftTask();}}}
+                    class={'items-center justify-center rounded-full hover:bg-task-ink/15 active:bg-task-ink/25 disabled:opacity-45 '+focusRingClass}
+                    activeStyle={pressScale(true)}
+                    style={{width:chipCloseSize(),height:chipCloseSize(),flexShrink:0,...pressTransition(true)}}>
+                    <Glyph name="close" size={isCompactChip()?11:10} tone="muted"/>
+                  </Button>
+                </View>
+              </View>}
             </If>
             <If when={codeRefs().length>0}>
               <View testID="composer-code-refs" class="flex-row flex-wrap items-center gap-2 px-1 pt-1">
@@ -1073,9 +864,6 @@ export function RepoComposer(p:{
             activeStyle={pressScale()}
             style={{minHeight:28,...pressTransition()}}>
             <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
-              <If when={showSkipTag()}>
-                <View style={{flexShrink:0}}><StatusDot tone="warning"/></View>
-              </If>
               <Text class={`${typeClass.caption} font-medium text-foreground`}
                 style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {mobileTraySummary()}
@@ -1097,18 +885,6 @@ export function RepoComposer(p:{
             <Action variant="ghost" centered touch={p.compact()} shape="composer" icon="skill"
               label="插入技能" hint="插入技能 ($)" disabled={r.busy() || r.disconnected()}
               onPress={triggerSkillPicker}/>
-            <If when={hasSessionSettings()}>
-              <SessionSettingsPopover repo={r} compact={p.compact} offset={popoverOffset}/>
-            </If>
-            <If when={r.editAgentOptions()}>
-              <SessionAgentFields existing={!!r.requirement()} sessionReadOnly={r.sessionReadOnly()} root={r.activeRepo()} agentCatalog={r.agentCatalog} value={r.agents()} compact={p.compact()}
-                reviewer={r.reviewerConfig()}
-                onReviewerChange={r.setReviewerConfig}
-                reviewerBusy={r.actionBusy('set-reviewer-config',r.activeRepo(),r.requirement())}
-                reviewerDisabled={isDelivered() || r.readOnly() || r.disconnected()}
-                popoverOffset={popoverOffset}
-                change={r.setAgents} disabled={r.busy()}/>
-            </If>
             <View class="flex-1 pl-1" style={{minWidth:0}}>
               <If when={r.pasting()}>
                 <StatusHint label="正在粘贴截图" style={{alignSelf:'flex-start'}}
@@ -1139,11 +915,9 @@ export function RepoComposer(p:{
               if(e.open)composerInput?.blur();
               addMenuOpen.set(e.open);
             }}
-              placement="top" align="start" minWidth={268} trigger={
+              placement="top" align="start" minWidth={200} trigger={
                 <Action variant="ghost" touch centered shape="composer" icon="plus"
-                  label={hasSessionSettings()?(showSkipTag()?'添加内容与会话设置，'+skipTagLabel():'添加内容与会话设置'):'添加内容'}
-                  dot={showSkipTag()?'warning':undefined}
-                  dotTestID="session-settings-warning-dot"
+                  label="添加内容"
                   disabled={!canOpenAddMenu()}/>
               }>
               <>
@@ -1151,13 +925,6 @@ export function RepoComposer(p:{
                 <AppMenuItem icon="skill" label="插入技能" disabled={!canAddContent()} onSelect={()=>{addMenuOpen.set(false);triggerSkillPicker();}}/>
                 <If when={canSelectTask()}>
                   <AppMenuItem icon="tree" label="选择子任务" onSelect={()=>{addMenuOpen.set(false);r.openInspector({kind:'tasks'});}}/>
-                </If>
-                <If when={hasSessionSettings()}>
-                  <>
-                    <AppMenuSeparator/>
-                    <Text class={`px-3 py-1 ${typeClass.caption} font-medium text-muted-foreground`}>会话设置</Text>
-                    <SessionSettingsMenuItems repo={r} open={addMenuOpen} onRestore={target=>requestRestore('menu',target)}/>
-                  </>
                 </If>
               </>
             </AppMenu>
@@ -1167,19 +934,13 @@ export function RepoComposer(p:{
         </If>
       </View>
     </PrismComposerShell>
+      <ComposerSettingsBar
+        repo={r}
+        hidden={reviewIdle}
+        agentSheetOpen={p.agentSheetOpen}
+        optionsSheetOpen={p.optionsSheetOpen}
+        onPopupOpenChange={open=>settingsPopupOpen.set(open)}/>
     </View>
-    <If when={r.mobile}>
-      <AppDialog open={!!restoreRequest()} accessibilityLabel={restoreDialog().label} onOpenChange={e=>{if(!e.open)setRestoreRequest(null);}}>
-        <View class={`${layoutSpace.cardPadMobile} ${layoutSpace.cardGap}`}>
-          <Text role="header" accessibilityLevel={2} class={`${typeClass.title} text-foreground`}>{restoreDialog().title}</Text>
-          <Text class={`${typeClass.body} text-muted-foreground`}>{restoreDialog().description}</Text>
-          <View class="flex-row flex-wrap justify-end gap-2">
-            <Action touch variant="ghost" label="取消" onPress={()=>setRestoreRequest(null)}/>
-            <Action touch variant="primary" label="确认恢复" onPress={restoreVerification}/>
-          </View>
-        </View>
-      </AppDialog>
-    </If>
     <If when={editing() && !pickerOpen() && (composerAnchor() || composerBox())}>
       <View accessible={false} style={{position:'absolute',width:0,height:0,pointerEvents:'none'}}>
         <Overlay anchor={(composerAnchor() || composerBox())!} style={{width:0,height:0}} onPressOutside={()=>composerInput?.blur()}/>
