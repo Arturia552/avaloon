@@ -17,15 +17,17 @@ mod tests;
 use super::{
     AnalysisKind, CandidateAction, Decision, DiscussionStatus, Intent, ReviewRepair,
     ScheduleDependencyConflicts, analysis_session, awaiting_merge_command, board,
-    board_escalation_eligible, build_coordinator_context, candidate, coordinator_skill_references,
-    delivery, insert_analysis_reply, install_with_posts, log, log_agent_event, memory,
-    next_pending_analysis, pending_plan, prepare_attachments, publish_decision_board_posts,
+    board_escalation_eligible, build_coordinator_context, candidate, capsule,
+    coordinator_skill_references, delivery, insert_analysis_reply, install_with_posts, log,
+    log_agent_event, memory, next_pending_analysis, pending_plan, prepare_attachments,
+    publish_decision_board_posts, record_confirmed_discussion_observation, record_plan_observation,
     repair_dependencies, reply_excerpt, route_escalation_task_message, route_task_message,
     schedule, session_read_only, validate_decision_board_posts_in_db, validate_merge_request,
     validate_schedule,
 };
 use crate::{
     AgentConfig, State,
+    board_mcp::BoardTokenSpec,
     process::{AgentSession, Cancellation, CodexPolicy, Invocation},
     prompts::{
         CoordinatorPrompt,
@@ -82,6 +84,54 @@ struct Prepared {
     images: Vec<String>,
     lead: AgentConfig,
     mode: PreparedMode,
+}
+
+struct HotCapsulePlan {
+    lead: AgentConfig,
+    policy: CodexPolicy,
+    native: bool,
+    hot_session: Session,
+    allow_llm_extract: bool,
+    hot_watermarks: capsule::CapsuleWatermarks,
+    max_seen_observation_id: Option<i64>,
+    prior_message_id: i64,
+}
+
+enum PrepareStep {
+    Ready(Prepared),
+    RebuildCapsule(Box<HotCapsulePlan>),
+}
+
+enum AskSession<'a> {
+    Main(&'a Prepared),
+    Capsule {
+        lead: &'a AgentConfig,
+        hot_session: &'a Session,
+        native: bool,
+    },
+}
+
+fn prior_message_id(db: &Connection, s: &str, source: i64) -> Result<i64> {
+    if source <= 0 {
+        return Ok(0);
+    }
+    Ok(db.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM messages WHERE requirement = ?1 AND id < ?2",
+        params![s, source],
+        |row| row.get(0),
+    )?)
+}
+
+fn parse_extracted_capsule(raw: &str) -> Result<capsule::SessionCapsule> {
+    let parsed: capsule::SessionCapsule = serde_json::from_str(raw.trim())?;
+    let has_content = !parsed.goal.trim().is_empty()
+        || !parsed.decisions.is_empty()
+        || !parsed.constraints.is_empty()
+        || !parsed.progress.is_empty()
+        || !parsed.pitfalls.is_empty()
+        || !parsed.open_items.is_empty();
+    ensure!(has_content, "提取的会话胶囊为空");
+    Ok(parsed)
 }
 
 fn compact_repo_memory_item(item: &memory::ContextMemoryItem) -> Value {
@@ -188,20 +238,30 @@ impl Analysis {
 
     async fn run(&mut self) -> Result<()> {
         let mut recovery = None;
+        let mut capsule_rebuilt = false;
         loop {
+            ensure!(!self.cancel.is_cancelled(), "已停止");
             let mut blocking = self.clone_for_blocking();
             blocking.provider_session = std::mem::take(&mut self.provider_session);
-            let (prepared, provider_session) = tokio::task::spawn_blocking(move || {
-                let prepared = blocking.prepare(recovery)?;
-                Ok::<_, anyhow::Error>((prepared, blocking.provider_session))
+            let (step, provider_session) = tokio::task::spawn_blocking(move || {
+                let step = blocking.prepare_step(recovery, capsule_rebuilt)?;
+                Ok::<_, anyhow::Error>((step, blocking.provider_session))
             })
             .await
             .context("准备协调员上下文任务异常退出")??;
             self.provider_session = provider_session;
+            let prepared = match step {
+                PrepareStep::Ready(prepared) => prepared,
+                PrepareStep::RebuildCapsule(plan) => {
+                    self.extract_and_save_capsule(*plan).await?;
+                    capsule_rebuilt = true;
+                    continue;
+                }
+            };
             let outcome = match &prepared.mode {
                 PreparedMode::Coordinator(coord) => {
                     self.ask(
-                        &prepared,
+                        AskSession::Main(&prepared),
                         CodexPolicy::Coordinator,
                         coord.system_prompt.as_deref(),
                         &coord.prompt,
@@ -210,8 +270,14 @@ impl Analysis {
                     .await
                 }
                 PreparedMode::NativeDirect { prompt, .. } => {
-                    self.ask(&prepared, CodexPolicy::NativeDirect, None, prompt, None)
-                        .await
+                    self.ask(
+                        AskSession::Main(&prepared),
+                        CodexPolicy::NativeDirect,
+                        None,
+                        prompt,
+                        None,
+                    )
+                    .await
                 }
             };
             let outcome = match outcome {
@@ -224,6 +290,9 @@ impl Analysis {
             if recovery.is_none() && outcome.recovery.is_some() {
                 recovery = outcome.recovery;
                 let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
+                if recovery == Some(provider::Recovery::Compact) {
+                    self.synthesize_compact_capsule().await?;
+                }
                 continue;
             }
             return match outcome.reply {
@@ -240,6 +309,177 @@ impl Analysis {
                 }
             };
         }
+    }
+
+    async fn extract_and_save_capsule(&mut self, plan: HotCapsulePlan) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        if plan.native && self.provider_session.auto_title.is_none() {
+            self.provider_session.auto_title = plan.hot_session.auto_title.clone();
+        }
+
+        let mut extracted: Option<capsule::SessionCapsule> = None;
+        if plan.allow_llm_extract {
+            let schema = capsule::session_capsule_schema()?;
+            let prompt =
+                crate::prompts::session_capsule_extract_prompt(plan.hot_watermarks, plan.native);
+            let outcome = self
+                .ask(
+                    AskSession::Capsule {
+                        lead: &plan.lead,
+                        hot_session: &plan.hot_session,
+                        native: plan.native,
+                    },
+                    plan.policy,
+                    None,
+                    &prompt,
+                    Some(&schema),
+                )
+                .await;
+            if self.cancel.is_cancelled() {
+                anyhow::bail!("已停止");
+            }
+            match outcome {
+                Ok(outcome) => match outcome.reply {
+                    Ok(raw) => match parse_extracted_capsule(&raw) {
+                        Ok(cap) => extracted = Some(cap),
+                        Err(err) => {
+                            log::warn!("热线程胶囊提取解析失败，降级为确定性合成: {err}");
+                        }
+                    },
+                    Err(err) => {
+                        log::warn!("热线程胶囊提取失败，降级为确定性合成: {err}");
+                    }
+                },
+                Err(err) => {
+                    log::warn!("热线程胶囊提取调用异常，降级为确定性合成: {err}");
+                }
+            }
+        }
+
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        let blocking = self.clone_for_blocking();
+        let hot_watermarks = plan.hot_watermarks;
+        let max_seen_obs = plan.max_seen_observation_id;
+        let prior_msg_id = plan.prior_message_id;
+        tokio::task::spawn_blocking(move || {
+            let gate = blocking.st.gate("session", &blocking.session);
+            let _guard = gate.lock().expect("session lock poisoned");
+            let removed = blocking.st.write_silent(|db| {
+                let r = blocking.current(db)?;
+                ensure!(!blocking.cancel.is_cancelled(), "已停止");
+                let prev = capsule::load_capsule(db, &blocking.session)?;
+                let prev_wm = prev.as_ref().map_or_default(|rec| rec.watermarks);
+                if let Some(mut cap) = extracted {
+                    if cap.goal.trim().is_empty() {
+                        cap.goal = r["goal"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|g| !g.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                prev.as_ref()
+                                    .map(|rec| rec.capsule.goal.clone())
+                                    .filter(|g| !g.trim().is_empty())
+                            })
+                            .unwrap_or_else(|| "未命名会话".to_owned());
+                    }
+                    cap.watermarks = prev_wm.max_with(hot_watermarks);
+                    let saved = capsule::save_capsule(
+                        db,
+                        &blocking.session,
+                        capsule::CapsuleSource::PrefixedHandoff,
+                        &cap,
+                    )?;
+                    if let Some(max_obs_id) = max_seen_obs {
+                        capsule::supersede_active_observations(
+                            db,
+                            &blocking.session,
+                            Some(max_obs_id),
+                            saved.version,
+                        )?;
+                    }
+                } else {
+                    let max_active_obs_id =
+                        capsule::load_active_observations(db, &blocking.session)?
+                            .last()
+                            .map(|o| o.id);
+                    let mut cap = capsule::synthesize_deterministic_capsule(
+                        db,
+                        &blocking.session,
+                        capsule::CapsuleBudgetMode::Normal,
+                    )?;
+                    cap.watermarks.message_id = prev_wm.message_id.max(prior_msg_id);
+                    cap.watermarks = prev_wm.max_with(cap.watermarks);
+                    let saved = capsule::save_capsule(
+                        db,
+                        &blocking.session,
+                        capsule::CapsuleSource::Deterministic,
+                        &cap,
+                    )?;
+                    if let Some(max_obs_id) = max_active_obs_id {
+                        capsule::supersede_active_observations(
+                            db,
+                            &blocking.session,
+                            Some(max_obs_id),
+                            saved.version,
+                        )?;
+                    }
+                }
+                storage::delete(db, &blocking.session, Some(&blocking.token))
+            })?;
+            cleanup(&blocking.st, removed);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("保存会话交接胶囊任务异常退出")??;
+        Ok(())
+    }
+
+    async fn synthesize_compact_capsule(&mut self) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        if self.kind.is_board_escalation() {
+            return Ok(());
+        }
+        let blocking = self.clone_for_blocking();
+        tokio::task::spawn_blocking(move || {
+            let gate = blocking.st.gate("session", &blocking.session);
+            let _guard = gate.lock().expect("session lock poisoned");
+            blocking.st.write_silent(|db| {
+                blocking.current(db)?;
+                ensure!(!blocking.cancel.is_cancelled(), "已停止");
+                let prior_msg_id = prior_message_id(db, &blocking.session, blocking.source)?;
+                let prev_wm = capsule::load_capsule(db, &blocking.session)?
+                    .map_or_default(|rec| rec.watermarks);
+                let max_active_obs_id = capsule::load_active_observations(db, &blocking.session)?
+                    .last()
+                    .map(|o| o.id);
+                let mut cap = capsule::synthesize_deterministic_capsule(
+                    db,
+                    &blocking.session,
+                    capsule::CapsuleBudgetMode::Compact,
+                )?;
+                cap.watermarks.message_id = prev_wm.message_id.max(prior_msg_id);
+                cap.watermarks = prev_wm.max_with(cap.watermarks);
+                let saved = capsule::save_capsule(
+                    db,
+                    &blocking.session,
+                    capsule::CapsuleSource::Deterministic,
+                    &cap,
+                )?;
+                if let Some(max_obs_id) = max_active_obs_id {
+                    capsule::supersede_active_observations(
+                        db,
+                        &blocking.session,
+                        Some(max_obs_id),
+                        saved.version,
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .context("合成紧凑会话胶囊任务异常退出")??;
+        Ok(())
     }
 
     async fn decide(&mut self, prepared: Prepared, reply: &str) -> Result<()> {
@@ -282,14 +522,28 @@ impl Analysis {
         analysis_session(db, &self.session, &self.token, &self.kind)
     }
 
+    #[cfg(test)]
     fn prepare(&mut self, recovery: Option<provider::Recovery>) -> Result<Prepared> {
+        match self.prepare_step(recovery, true)? {
+            PrepareStep::Ready(prepared) => Ok(prepared),
+            PrepareStep::RebuildCapsule(_) => {
+                unreachable!("capsule_rebuilt=true never requests RebuildCapsule")
+            }
+        }
+    }
+
+    fn prepare_step(
+        &mut self,
+        recovery: Option<provider::Recovery>,
+        capsule_rebuilt: bool,
+    ) -> Result<PrepareStep> {
         let st = &self.st;
         let s = &self.session;
         let source = self.source;
         ensure!(!self.cancel.is_cancelled(), "已停止");
         let is_native_direct = st.read(|db| Ok(session_read_only(&self.current(db)?)))?;
         if is_native_direct {
-            return self.prepare_native_direct(recovery);
+            return self.prepare_native_direct_step(recovery, capsule_rebuilt);
         }
         let (mut context, user_texts, has_handoff_from) = st.read(|db| {
             let r = self.current(db)?;
@@ -355,13 +609,21 @@ impl Analysis {
         } else {
             String::new()
         };
-        let (lead, mut session, confirmed) = st.read(|db| {
+        let (lead, mut session, confirmed, prev_wm, prior_msg_id) = st.read(|db| {
             let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
             if recovery.is_some() || self.kind.is_board_escalation() {
-                return Ok((lead, Session::default(), None));
+                return Ok((
+                    lead,
+                    Session::default(),
+                    None,
+                    capsule::CapsuleWatermarks::default(),
+                    0,
+                ));
             }
             let (session, confirmed) = Session::load(db, s, source, &lead)?;
-            Ok((lead, session, confirmed))
+            let prev_wm = capsule::load_capsule(db, s)?.map_or_default(|rec| rec.watermarks);
+            let prior_msg_id = prior_message_id(db, s, source)?;
+            Ok((lead, session, confirmed, prev_wm, prior_msg_id))
         })?;
         let input = CoordinatorPrompt {
             mode: self.kind.coordinator_mode(),
@@ -380,7 +642,48 @@ impl Analysis {
         } else {
             session.window()
         };
+        let confirmed_post_id = confirmed
+            .as_ref()
+            .map_or(0, ContextSnapshot::board_latest_post_id);
+        let confirmed_timeline_id = confirmed
+            .as_ref()
+            .map_or(0, ContextSnapshot::max_verification_id);
+        let max_seen_observation_id = confirmed
+            .as_ref()
+            .and_then(ContextSnapshot::max_observation_id);
         let model = coordinator_model_context(&input, confirmed, window);
+        if model.rebuild
+            && !capsule_rebuilt
+            && recovery.is_none()
+            && !self.kind.is_board_escalation()
+            && session.thread.is_some()
+        {
+            let allow_llm_extract = session.window().allows_hot_capsule_extract();
+            if allow_llm_extract {
+                let gate = st.gate("session", s);
+                let _guard = gate.lock().expect("session lock poisoned");
+                st.write_silent(|db| {
+                    self.current(db)?;
+                    ensure!(!self.cancel.is_cancelled(), "已停止");
+                    ensure!(storage::invalidate(db, s, &self.token)?, "分析已被替换");
+                    Ok(())
+                })?;
+            }
+            return Ok(PrepareStep::RebuildCapsule(Box::new(HotCapsulePlan {
+                lead,
+                policy: CodexPolicy::Coordinator,
+                native: false,
+                hot_session: session,
+                allow_llm_extract,
+                hot_watermarks: capsule::CapsuleWatermarks {
+                    message_id: prev_wm.message_id.max(prior_msg_id),
+                    post_id: prev_wm.post_id.max(confirmed_post_id),
+                    timeline_id: prev_wm.timeline_id.max(confirmed_timeline_id),
+                },
+                max_seen_observation_id,
+                prior_message_id: prior_msg_id,
+            })));
+        }
         if model.rebuild {
             session = Session::default();
         }
@@ -420,46 +723,92 @@ impl Analysis {
         })?;
         cleanup(st, removed);
         self.provider_session = session;
-        Ok(prepared)
+        Ok(PrepareStep::Ready(prepared))
     }
 
     async fn ask(
         &mut self,
-        prepared: &Prepared,
+        target: AskSession<'_>,
         policy: CodexPolicy,
         system_prompt: Option<&str>,
         prompt: &str,
         schema: Option<&str>,
     ) -> Result<provider::Outcome> {
-        let mode = if self.kind.is_board_escalation() {
-            AgentSession::Ephemeral
-        } else {
-            self.provider_session.mode()
+        let (lead, images, mode, record_opened, call_meta, board_token_spec, update_session) =
+            match target {
+                AskSession::Main(prepared) => {
+                    let mode = if self.kind.is_board_escalation() {
+                        AgentSession::Ephemeral
+                    } else {
+                        self.provider_session.mode()
+                    };
+                    let (call_meta, board_token_spec) = match &prepared.mode {
+                        PreparedMode::Coordinator(coord) => {
+                            let call_meta = if self.repair_conflicts.is_none() {
+                                usage::CallMeta::Decision {
+                                    modules: coord.prompt_bytes.clone(),
+                                    sync_mode: coord.sync_mode,
+                                }
+                            } else {
+                                usage::CallMeta::Repair {
+                                    sync_mode: Some(coord.sync_mode),
+                                }
+                            };
+                            let mut spec = BoardTokenSpec::coordinator(&self.root, &self.session)
+                                .with_limits(self.st.board_limits());
+                            if let Some(rev) = coord.context["session"]["rev"].as_i64() {
+                                spec = spec.with_rev(rev);
+                            }
+                            (call_meta, Some(spec))
+                        }
+                        PreparedMode::NativeDirect { sync_mode, .. } => (
+                            usage::CallMeta::NativeDirect {
+                                sync_mode: *sync_mode,
+                            },
+                            Some(
+                                BoardTokenSpec::observer(&self.root, &self.session, "native")
+                                    .with_limits(self.st.board_limits()),
+                            ),
+                        ),
+                    };
+                    (
+                        &prepared.lead,
+                        prepared.images.as_slice(),
+                        mode,
+                        matches!(mode, AgentSession::New),
+                        call_meta,
+                        board_token_spec,
+                        true,
+                    )
+                }
+                AskSession::Capsule {
+                    lead,
+                    hot_session,
+                    native,
+                } => (
+                    lead,
+                    &[][..],
+                    hot_session.mode(),
+                    false,
+                    usage::CallMeta::Capsule { native },
+                    None,
+                    false,
+                ),
+            };
+        let (board_endpoint, _board_guard) = match board_token_spec {
+            Some(spec) => {
+                let (endpoint, guard) = self.st.register_board_token(spec)?;
+                (Some(endpoint), Some(guard))
+            }
+            None => (None, None),
         };
+        let capsule_only = !update_session;
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let writer_st = Arc::clone(&self.st);
         let writer_root = self.root.clone();
         let writer_session = self.session.clone();
         let writer_token = self.token.clone();
-        let writer_provider = prepared.lead.provider.clone();
-        let record_opened = matches!(mode, AgentSession::New);
-        let call_meta = match &prepared.mode {
-            PreparedMode::Coordinator(coord) => {
-                if self.repair_conflicts.is_none() {
-                    usage::CallMeta::Decision {
-                        modules: coord.prompt_bytes.clone(),
-                        sync_mode: coord.sync_mode,
-                    }
-                } else {
-                    usage::CallMeta::Repair {
-                        sync_mode: Some(coord.sync_mode),
-                    }
-                }
-            }
-            PreparedMode::NativeDirect { sync_mode, .. } => usage::CallMeta::NativeDirect {
-                sync_mode: *sync_mode,
-            },
-        };
+        let writer_provider = lead.provider.clone();
         let writer = tokio::spawn(async move {
             let mut registered: Result<bool> = Ok(true);
             while let Some(event) = event_rx.recv().await {
@@ -510,42 +859,50 @@ impl Analysis {
         });
         let mut outcome = provider::invoke(
             &self.st.agent,
-            &prepared.lead,
+            lead,
             Invocation {
                 dir: Path::new(&self.root),
                 system_prompt,
                 prompt,
                 schema,
-                images: &prepared.images,
+                images,
             },
             mode,
             policy,
+            board_endpoint.as_ref(),
             &self.cancel,
             |event| {
-                if !super::skip_agent_event(event) {
+                if capsule_only {
+                    if event["kind"] == "coordinator_call" {
+                        let _ = event_tx.send(event.clone());
+                    }
+                } else if !super::skip_agent_event(event) {
                     let _ = event_tx.send(event.clone());
                 }
             },
         )
         .await;
+        drop(_board_guard);
         drop(event_tx);
         let registered = writer
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("协调员事件写入任务异常退出: {e}")));
-        if let Some(thread) = outcome.thread.take() {
-            if !self.kind.is_board_escalation() {
-                if !registered? {
-                    cleanup(&self.st, Some((prepared.lead.provider.clone(), thread)));
-                    anyhow::bail!("分析已被替换");
+        if update_session {
+            if let Some(thread) = outcome.thread.take() {
+                if !self.kind.is_board_escalation() {
+                    if !registered? {
+                        cleanup(&self.st, Some((lead.provider.clone(), thread)));
+                        anyhow::bail!("分析已被替换");
+                    }
+                    self.provider_session.thread = Some(thread);
                 }
-                self.provider_session.thread = Some(thread);
             }
-        }
-        if let Some(model) = outcome.session_model.take() {
-            self.provider_session.observed_session_model = Some(model);
-        }
-        if let Some(usage) = outcome.context_usage.take() {
-            self.provider_session.usage = usage;
+            if let Some(model) = outcome.session_model.take() {
+                self.provider_session.observed_session_model = Some(model);
+            }
+            if let Some(usage) = outcome.context_usage.take() {
+                self.provider_session.usage = usage;
+            }
         }
         ensure!(!self.cancel.is_cancelled(), "已停止");
         Ok(outcome)
@@ -605,7 +962,7 @@ impl Analysis {
         let schema = protocol::review_repair_schema()?;
         let reply = self
             .ask(
-                prepared,
+                AskSession::Main(prepared),
                 CodexPolicy::Coordinator,
                 None,
                 &prompt,
@@ -797,6 +1154,7 @@ impl Analysis {
                 let mut plan = serde_json::to_value(&*d)?;
                 plan["sourceMessage"] = json!(source);
                 db.execute("UPDATE sessions SET plan=? WHERE id=?", params![plan, s])?;
+                record_plan_observation(db, s, source, d);
             }
             Intent::Execute => {
                 if matches!(*self.kind, AnalysisKind::Normal) && d.verify_existing(r) {
@@ -806,6 +1164,19 @@ impl Analysis {
                 stopped = stop;
                 created_posts = posts;
             }
+        }
+        if let Some(round) = d
+            .discussion
+            .as_ref()
+            .filter(|r| r.status == DiscussionStatus::Confirmed)
+        {
+            record_confirmed_discussion_observation(
+                db,
+                s,
+                source,
+                &round.summary,
+                &round.confirmed_items,
+            );
         }
         if awaiting_merge_command(r)
             && matches!(

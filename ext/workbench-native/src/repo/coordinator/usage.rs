@@ -23,6 +23,9 @@ pub(super) enum CallMeta {
     NativeDirect {
         sync_mode: &'static str,
     },
+    Capsule {
+        native: bool,
+    },
 }
 
 pub(super) fn outcome<T>(result: &Result<T>, cancel: &Cancellation) -> &'static str {
@@ -192,6 +195,19 @@ pub(super) fn record_call(
             call["protocolVersion"] = json!(NATIVE_DIRECT_USAGE_PROTOCOL);
             call["syncMode"] = json!(sync_mode);
             call["purpose"] = json!("native");
+        }
+        CallMeta::Capsule { native } => {
+            call["protocolVersion"] = if *native {
+                json!(NATIVE_DIRECT_USAGE_PROTOCOL)
+            } else {
+                Value::String(format!("decision-v{}", super::PROTOCOL_VERSION))
+            };
+            call["syncMode"] = json!("capsule");
+            if !call["promptBytes"]["correction"].is_null() {
+                call["purpose"] = json!("correction");
+            } else {
+                call["purpose"] = json!("capsule");
+            }
         }
     }
     if call["provider"] == "codex" {

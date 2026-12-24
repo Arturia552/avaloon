@@ -18,6 +18,7 @@ pub(super) fn confirm_discussion(
             "UPDATE messages SET discussion=json_set(discussion,'$.started',json('true')),delivery_seq=(SELECT n+1 FROM sequence) WHERE id=?",
             [expected],
         )?;
+        record_confirmed_discussion_value(db, s, expected, &round);
         return Ok(());
     }
     ensure!(
@@ -38,6 +39,8 @@ pub(super) fn confirm_discussion(
         "INSERT INTO messages(requirement,role,content,discussion,author_device,author_name,created_at) VALUES(?,'user',?,?,?,?,?)",
         params![s, text, round, author_device, author_name, now()],
     )?;
+    let msg_id = db.last_insert_rowid();
+    record_confirmed_discussion_value(db, s, msg_id, &round);
     Ok(())
 }
 
@@ -118,7 +121,164 @@ pub(super) fn prepare_plan_from_discussion(
         "INSERT INTO messages(requirement,role,content,discussion,author_device,author_name,created_at) VALUES(?,'user',?,?,?,?,?)",
         params![s, text, discussion, author_device, author_name, now()],
     )?;
-    Ok(db.last_insert_rowid())
+    let msg_id = db.last_insert_rowid();
+    if let Some(confirmed) = discussion.as_ref() {
+        record_confirmed_discussion_value(db, s, msg_id, confirmed);
+    }
+    Ok(msg_id)
+}
+
+fn format_confirmed_discussion_observation(
+    summary: &str,
+    confirmed_items: &[String],
+) -> Option<String> {
+    let items: Vec<&str> = confirmed_items
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let summary = summary.trim();
+    if items.is_empty() && summary.is_empty() {
+        return None;
+    }
+    if !items.is_empty() && !summary.is_empty() {
+        let excerpt = crate::prompts::truncate_chars_counted(summary, 280).0;
+        Some(format!("已确认讨论共识：{} | 摘要：{}", items.join("；"), excerpt))
+    } else if !items.is_empty() {
+        Some(format!("已确认讨论共识：{}", items.join("；")))
+    } else {
+        Some(format!("已确认讨论摘要：{summary}"))
+    }
+}
+
+fn record_confirmed_discussion_value(db: &Connection, s: &str, message_id: i64, round: &Value) {
+    let summary = round["summary"].as_str().unwrap_or("");
+    let confirmed_items: Vec<String> = round["confirmedItems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    record_confirmed_discussion_observation(db, s, message_id, summary, &confirmed_items);
+}
+
+pub(super) fn record_confirmed_discussion_observation(
+    db: &Connection,
+    s: &str,
+    message_id: i64,
+    summary: &str,
+    confirmed_items: &[String],
+) {
+    let Some(content) = format_confirmed_discussion_observation(summary, confirmed_items) else {
+        return;
+    };
+    let input = capsule::RecordObservationInput {
+        kind: capsule::ObservationKind::Decision,
+        priority: capsule::ObservationPriority::High,
+        source_type: capsule::ObservationSourceType::Message,
+        source_ref: Some(format!("msg:{message_id}:discussion")),
+        content,
+    };
+    if let Err(err) = capsule::record_observation(db, s, &input) {
+        log::warn!("记录讨论确认观察条目失败: {err}");
+    }
+}
+
+pub(super) fn record_plan_observation(db: &Connection, s: &str, source: i64, decision: &Decision) {
+    let title = decision.title.trim();
+    let tasks_desc: Vec<String> = decision
+        .tasks
+        .iter()
+        .take(8)
+        .map(|task| {
+            let ws = match task.workspace {
+                TaskWorkspace::Readonly => "readonly",
+                TaskWorkspace::Direct => "direct",
+                TaskWorkspace::Worktree => "worktree",
+            };
+            let task_title = task.title.trim();
+            if task_title.is_empty() || task_title == task.key {
+                format!("{}[{ws}]", task.key)
+            } else {
+                format!("{}({task_title})[{ws}]", task.key)
+            }
+        })
+        .collect();
+    let content = if !tasks_desc.is_empty() {
+        let extra = if decision.tasks.len() > tasks_desc.len() {
+            format!(" 等 {} 项", decision.tasks.len())
+        } else {
+            String::new()
+        };
+        if title.is_empty() {
+            format!("提交待确认计划：{}{extra}", tasks_desc.join("、"))
+        } else {
+            format!("提交待确认计划「{title}」：{}{extra}", tasks_desc.join("、"))
+        }
+    } else {
+        let msg = decision.message.trim();
+        if title.is_empty() && msg.is_empty() {
+            return;
+        }
+        if title.is_empty() {
+            format!("提交待确认计划：{msg}")
+        } else if msg.is_empty() {
+            format!("提交待确认计划「{title}」")
+        } else {
+            format!("提交待确认计划「{title}」：{msg}")
+        }
+    };
+    let input = capsule::RecordObservationInput {
+        kind: capsule::ObservationKind::Decision,
+        priority: capsule::ObservationPriority::Normal,
+        source_type: capsule::ObservationSourceType::Message,
+        source_ref: Some(format!("msg:{source}:plan")),
+        content,
+    };
+    if let Err(err) = capsule::record_observation(db, s, &input) {
+        log::warn!("记录计划观察条目失败: {err}");
+    }
+}
+
+pub(super) fn compact_session_capsule(record: &capsule::SessionCapsuleRecord) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("version".into(), json!(record.version));
+    map.insert("source".into(), json!(record.source));
+    map.insert("watermarks".into(), json!(record.watermarks));
+    map.insert("goal".into(), json!(record.capsule.goal));
+    if !record.capsule.decisions.is_empty() {
+        map.insert("decisions".into(), json!(record.capsule.decisions));
+    }
+    if !record.capsule.constraints.is_empty() {
+        map.insert("constraints".into(), json!(record.capsule.constraints));
+    }
+    if !record.capsule.progress.is_empty() {
+        map.insert("progress".into(), json!(record.capsule.progress));
+    }
+    if !record.capsule.pitfalls.is_empty() {
+        map.insert("pitfalls".into(), json!(record.capsule.pitfalls));
+    }
+    if !record.capsule.open_items.is_empty() {
+        map.insert("openItems".into(), json!(record.capsule.open_items));
+    }
+    map.insert("updatedAt".into(), json!(record.updated_at));
+    Value::Object(map)
+}
+
+pub(super) fn compact_observation(obs: &capsule::SessionObservation) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), json!(obs.id));
+    map.insert("kind".into(), json!(obs.kind));
+    if obs.priority != capsule::ObservationPriority::Normal {
+        map.insert("priority".into(), json!(obs.priority));
+    }
+    map.insert("sourceType".into(), json!(obs.source_type));
+    if let Some(source_ref) = &obs.source_ref {
+        map.insert("sourceRef".into(), json!(source_ref));
+    }
+    map.insert("content".into(), json!(obs.content));
+    Value::Object(map)
 }
 
 /// 派工依赖冲突时，协调员返回的下游任务替换方案。
@@ -423,6 +583,11 @@ pub(super) fn build_coordinator_context(
             .optional()?
             .flatten(),
     };
+    let session_capsule = capsule::load_capsule(db, s)?;
+    let active_observations = capsule::load_active_observations(db, s)?;
+    let wm_message_id = session_capsule
+        .as_ref()
+        .map_or(0, |rec| rec.watermarks.message_id);
     let message_limit = match kind {
         AnalysisKind::ReviewFindings(_) => 1,
         AnalysisKind::BoardEscalation { .. } => 6,
@@ -432,10 +597,10 @@ pub(super) fn build_coordinator_context(
     let latest_lead_id: Option<i64> = if message_limit > 1 && source > 0 {
         db.query_row(
             "SELECT id FROM messages
-             WHERE requirement=? AND id<? AND role!='user'
+             WHERE requirement=? AND id<? AND id>? AND role!='user'
                AND (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
              ORDER BY id DESC LIMIT 1",
-            params![s, source, source],
+            params![s, source, wm_message_id, source],
             |row| row.get(0),
         )
         .optional()?
@@ -529,6 +694,17 @@ pub(super) fn build_coordinator_context(
     context["messages"] = Value::Array(messages);
     context["verification"] = Value::Array(verification);
     context["tasks"] = Value::Array(tasks);
+    if let Some(record) = session_capsule.as_ref() {
+        context["sessionCapsule"] = compact_session_capsule(record);
+    }
+    if !active_observations.is_empty() {
+        context["observations"] = Value::Array(
+            active_observations
+                .iter()
+                .map(compact_observation)
+                .collect(),
+        );
+    }
     let escalation_post_id = match kind {
         AnalysisKind::BoardEscalation { post_id, .. } => *post_id,
         _ => None,

@@ -37,6 +37,11 @@ const COORDINATOR_MEMORY_RULES: &str = concat!(
     "子代理仅自动注入已置顶的核心仓库记忆，可按需通过 memory_read 检索其余记忆并通过 memory_propose 提交待审记忆提议；若某条非置顶记忆对任务关键，请在 delivery 或 boardPosts 中显式提醒。",
 );
 
+const COORDINATOR_RECALL_RULES: &str = concat!(
+    "上下文中的 sessionCapsule 是截至 watermarks（messageId/postId/timelineId）提炼的结构化会话交接胶囊，observations 是胶囊后记录的高信号增量观察条目；水印前的历史消息、公告板旧帖与验证记录不再重复内联。",
+    "如需核对被截断内容或水印前的完整历史消息、公告板帖子、验证/时间线日志、当前会话胶囊或仓库记忆原文，请调用回环 MCP 的 context_search（支持 FTS5 trigram 与短词检索）定位条目，再调用 context_read 按字符偏移分页读取无损原文。",
+);
+
 const COORDINATOR_HISTORY_RULES: &str = concat!(
     "现有任务默认保留，cancelTasks 只列本轮明确撤回或替换的任务 ID，tasks 只列新增或替换项。",
     "原任务整体返修时替换该任务，reuseAttempt 填原 current_attempt，delivery 写本轮改动。",
@@ -113,9 +118,10 @@ const WORKER_BOARD_PROTOCOL: &str = concat!(
 );
 
 const WORKER_MEMORY_PROTOCOL: &str = concat!(
-    "仓库长期记忆协议：",
+    "仓库长期记忆与无损回查协议：",
     "提示词仅自动注入当前仓库已置顶的核心记忆；如需查阅其余架构、契约、裁决、约定、踩坑或流程记忆，请调用 memory_read 按类别、标签或关键词按需检索；",
     "当你在任务中发现值得跨会话长期沉淀的稳定结论（如架构不变量、模块契约、高频踩坑或团队约定）时，可调用 memory_propose 提交待审记忆提议供用户审核；一次性任务进展与当前会话交接仍发会话公告板 handoff/status 帖，避免重复或低价值提议。",
+    "如需回查被截断或更早的历史对话、公告板帖、验证/时间线日志、当前会话胶囊或仓库记忆原文，可调用 context_search 检索并用 context_read 按字符分页无损读取。",
 );
 
 const WORKER_NSH_CONSTRAINTS: &str = "工作台会在本任务提交时用 tsc 检查 TS/TSX。缺少匹配声明时将自动安排候选补验。请勿运行 nsh 检查、构建或其脚本别名。修改 Rust 后可执行 cargo check --tests --manifest-path <受影响的 Cargo.toml>。";
@@ -1029,6 +1035,8 @@ fn coordinator_sections(
     if scene != CandidateDelivery {
         prefix_and_skills.push('\n');
         prefix_and_skills.push_str(COORDINATOR_MEMORY_RULES);
+        prefix_and_skills.push('\n');
+        prefix_and_skills.push_str(COORDINATOR_RECALL_RULES);
     }
 
     if model.payload["incremental"] == true {
@@ -1037,6 +1045,7 @@ fn coordinator_sections(
             "消息、验证事件和任务按 id 更新，removedTaskIds 表示已撤销或删除的任务。",
             "board 按帖子 id 增量更新，supersededPostIds 表示已失效或被替代的旧帖，wokenTaskIds 表示已结束休眠的任务。",
             "repoMemory 按记忆 id 增量更新，removedIds 表示已失效、归档或移除的仓库记忆。",
+            "sessionCapsule 变更时整体替换（null 表示清空），observations 按 id 增量更新，removedObservationIds 表示已被胶囊吸收或移除的观察条目。",
             "targetTask 变更只切换本轮目标，最新消息为本轮需求。"
         ));
     }
@@ -1895,6 +1904,29 @@ pub(crate) fn composer_predict_invocation_prompt(
     .into_invocation(provider)
 }
 
+/// Builds the warm-thread structured handoff capsule extraction prompt sent before 75% rebuild.
+#[must_use]
+pub(crate) fn session_capsule_extract_prompt(
+    watermarks: crate::repo::capsule::CapsuleWatermarks,
+    native: bool,
+) -> String {
+    let role_hint = if native {
+        "当前为原生对话会话，请提炼本线程迄今已讨论的目标、已确认结论、硬性约束、已完成进展、已知踩坑与待办事项。"
+    } else {
+        "当前为仓库协调员会话，请提炼本线程迄今的目标、已确认决策、硬性约束与契约、已完成进展、已知踩坑或阻塞以及待办事项。"
+    };
+    format!(
+        "当前会话上下文即将达到重建阈值，系统将在新线程中接续对话。\n\
+         {role_hint}\n\
+         要求：\n\
+         - 仅基于当前线程已有上下文提炼，不要调用任何工具、命令、MCP、插件、联网搜索或读取/修改工作区文件。{READ_ONLY_RULES}{READ_ONLY_VERIFICATION}\n\
+         - 严格按给定的 JSON Schema 输出 SessionCapsule 对象，不加说明或代码围栏。\n\
+         - 条目简洁去重，优先保留不可违背的约束、关键决策、踩坑结论与未决事项，整体控制在 4500 字以内。\n\
+         - watermarks 固定填写 {{\"messageId\":{},\"postId\":{},\"timelineId\":{}}}。",
+        watermarks.message_id, watermarks.post_id, watermarks.timeline_id
+    )
+}
+
 /// Builds the ACP structured-output schema instruction block.
 #[must_use]
 pub(crate) fn acp_schema_instruction(schema: &str) -> String {
@@ -2155,6 +2187,10 @@ mod tests {
         assert!(rules.contains("repoMemory"));
         assert!(rules.contains("memory_read"));
         assert!(rules.contains("memory_propose"));
+        assert!(rules.contains("context_search"));
+        assert!(rules.contains("context_read"));
+        assert!(rules.contains("sessionCapsule"));
+        assert!(rules.contains("observations"));
         assert!(!rules.contains("handoff 写接口与分工"));
         assert!(!rules.contains("在 handoff 写清边界"));
 
@@ -2166,6 +2202,9 @@ mod tests {
         let delta_sections = coordinator_sections(&input, &delta);
         assert!(delta_sections.prefix_and_skills.contains("repoMemory 按记忆 id 增量更新"));
         assert!(delta_sections.prefix_and_skills.contains("removedIds"));
+        assert!(delta_sections.prefix_and_skills.contains("sessionCapsule 变更时整体替换"));
+        assert!(delta_sections.prefix_and_skills.contains("observations 按 id 增量更新"));
+        assert!(delta_sections.prefix_and_skills.contains("removedObservationIds"));
 
         let esc_input = CoordinatorPrompt {
             mode: CoordinatorMode::BoardEscalation,

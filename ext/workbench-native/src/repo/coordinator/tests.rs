@@ -23,6 +23,7 @@ fn native_fallback_prompt_protects_latest_assistant_reply_in_normal_and_compact_
     let mid_latest = labeled("MID_HEAD:", 'b', ":MID_REC", 3_200);
     let (prompt_mid, has_history) = build_native_fallback_prompt(
         &empty_memory,
+        None,
         vec![
             json!({"id": 1, "role": "assistant", "content": older}),
             json!({"id": 2, "role": "assistant", "content": mid_latest}),
@@ -40,6 +41,7 @@ fn native_fallback_prompt_protects_latest_assistant_reply_in_normal_and_compact_
     let long_latest = labeled("LONG_HEAD:", 'c', ":FINAL_REC", 5_200);
     let (prompt_long, has_history) = build_native_fallback_prompt(
         &empty_memory,
+        None,
         vec![
             json!({"id": 1, "role": "lead", "content": older}),
             json!({"id": 2, "role": "lead", "content": long_latest}),
@@ -56,6 +58,7 @@ fn native_fallback_prompt_protects_latest_assistant_reply_in_normal_and_compact_
 
     let (prompt_compact, has_history) = build_native_fallback_prompt(
         &empty_memory,
+        None,
         vec![
             json!({"id": 1, "role": "lead", "content": older}),
             json!({"id": 2, "role": "lead", "content": long_latest}),
@@ -1831,6 +1834,1053 @@ fn native_direct_compact_recovery_preserves_auto_title_after_fallback_delete() -
         let usage = storage::load_usage(db, "compact_renamed", "antigravity", &t_ren_recovered)?
             .context("missing renamed usage")?;
         assert!(usage["autoTitle"].is_null());
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn mcp_post_sync(
+    endpoint: &crate::board_mcp::BoardMcpEndpoint,
+    body: &Value,
+) -> Result<(u16, Value)> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let stripped = endpoint
+        .url()
+        .strip_prefix("http://")
+        .context("expected http loopback URL")?;
+    let (addr, path) = stripped
+        .split_once('/')
+        .map_or((stripped, "/"), |(a, p)| (a, p));
+    let req_path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let payload = serde_json::to_vec(body)?;
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let req = format!(
+        "POST {req_path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        endpoint.bearer_header_value(),
+        payload.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.write_all(&payload)?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("malformed HTTP response")?;
+    let head = std::str::from_utf8(&raw[..split])?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .context("missing HTTP status")?;
+    let resp_body = &raw[split + 4..];
+    let parsed = if resp_body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(resp_body)?
+    };
+    Ok((status, parsed))
+}
+
+#[test]
+fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revoke_on_exit()
+-> Result<()> {
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let captured_endpoints = Arc::new(Mutex::new(Vec::<crate::board_mcp::BoardMcpEndpoint>::new()));
+    let observed_tools = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let observed_recalls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let captured_endpoints = Arc::clone(&captured_endpoints);
+        let observed_tools = Arc::clone(&observed_tools);
+        let observed_recalls = Arc::clone(&observed_recalls);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(move |_, invocation, _, board_mcp, _, _, emit| {
+            let ep = board_mcp.context("expected BoardMcpEndpoint injected into turn")?;
+            captured_endpoints.lock().unwrap().push(ep.clone());
+
+            let (status, list_resp) = mcp_post_sync(
+                ep,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            )?;
+            assert_eq!(status, 200);
+            let names: Vec<String> = list_resp["result"]["tools"]
+                .as_array()
+                .context("tools array")?
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect();
+            let is_coord = invocation.schema.is_some();
+            observed_tools.lock().unwrap().push(names.clone());
+
+            let (status, search_resp) = mcp_post_sync(
+                ep,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "context_search",
+                        "arguments": {
+                            "query": "ALPHA_NEEDLE_42",
+                            "sources": ["messages"]
+                        }
+                    }
+                }),
+            )?;
+            assert_eq!(status, 200);
+            let hit_id = search_resp["result"]["structuredContent"]["hits"][0]["id"]
+                .as_str()
+                .context("missing recall hit id")?
+                .to_owned();
+            let (status, read_resp) = mcp_post_sync(
+                ep,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "context_read",
+                        "arguments": {
+                            "source": "message",
+                            "id": hit_id,
+                            "offsetChars": 0,
+                            "maxChars": 4000
+                        }
+                    }
+                }),
+            )?;
+            assert_eq!(status, 200);
+            let content = read_resp["result"]["structuredContent"]["content"]
+                .as_str()
+                .context("missing context_read content")?
+                .to_owned();
+            observed_recalls.lock().unwrap().push(content);
+
+            if is_coord {
+                // Coordinator token can publish a board post stamped with session rev.
+                let (status, post_resp) = mcp_post_sync(
+                    ep,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "board_post",
+                            "arguments": {
+                                "kind": "notice",
+                                "body": "协调员通过回环 MCP 发布公告"
+                            }
+                        }
+                    }),
+                )?;
+                assert_eq!(status, 200);
+                assert_eq!(post_resp["result"]["isError"], false);
+                assert_eq!(post_resp["result"]["structuredContent"]["post"]["rev"], 4);
+                emit(json!({"kind": "thread", "thread": uuid::Uuid::new_v4().to_string()}));
+                Ok(json!({
+                    "intent": "reply",
+                    "title": "MCP 接线验证",
+                    "message": "已完成无损回查",
+                    "question": null,
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "tasks": [],
+                    "boardPosts": []
+                })
+                .to_string())
+            } else {
+                // Native observer token is strictly read-only and must reject board_post.
+                let (status, post_resp) = mcp_post_sync(
+                    ep,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "board_post",
+                            "arguments": {
+                                "kind": "notice",
+                                "body": "observer 禁止发帖"
+                            }
+                        }
+                    }),
+                )?;
+                assert_eq!(status, 200);
+                assert_eq!(post_resp["result"]["isError"], true);
+                emit(json!({"kind": "thread", "thread": uuid::Uuid::new_v4().to_string()}));
+                Ok("原生对话已完成只读无损回查".into())
+            }
+        }));
+    }
+
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
+             VALUES('coord_mcp',?,'协调员 MCP 测试','draft',4,'main','',0),
+                   ('native_mcp',?,'原生 MCP 测试','draft',2,'main','',1)",
+            [&root],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content)
+             VALUES('coord_mcp','user','历史关键标记 ALPHA_NEEDLE_42 在协调员原文里'),
+                   ('native_mcp','user','历史关键标记 ALPHA_NEEDLE_42 在原生对话原文里')",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    run_scripted_turn(&st, &root, "coord_mcp", "tok-c1", "请核对历史原文")?;
+    run_scripted_turn(&st, &root, "native_mcp", "tok-n1", "请核对原生历史原文")?;
+
+    let tools = observed_tools.lock().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(tools[0].contains(&"board_post".to_owned()));
+    assert!(tools[0].contains(&"memory_propose".to_owned()));
+    assert!(tools[0].contains(&"context_search".to_owned()));
+    assert!(tools[0].contains(&"context_read".to_owned()));
+    assert!(!tools[0].contains(&"board_sleep".to_owned()));
+
+    assert_eq!(
+        tools[1],
+        vec!["board_read", "memory_read", "context_search", "context_read"]
+    );
+
+    let recalls = observed_recalls.lock().unwrap();
+    assert!(recalls[0].contains("ALPHA_NEEDLE_42 在协调员原文里"));
+    assert!(recalls[1].contains("ALPHA_NEEDLE_42 在原生对话原文里"));
+
+    // Both RAII BoardTokenGuards must have revoked their Bearer tokens immediately after invoke.
+    let endpoints = captured_endpoints.lock().unwrap();
+    assert_eq!(endpoints.len(), 2);
+    for ep in endpoints.iter() {
+        let (status, _) = mcp_post_sync(
+            ep,
+            &json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}}),
+        )?;
+        assert_eq!(status, 401, "revoked token must return HTTP 401");
+    }
+    Ok(())
+}
+
+#[test]
+fn coordinator_75_percent_rebuild_runs_hot_capsule_extract_and_trims_watermark_tail() -> Result<()>
+{
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let hot_thread = uuid::Uuid::new_v4().to_string();
+    let new_thread = uuid::Uuid::new_v4().to_string();
+    let call_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rebuilt_payload = Arc::new(Mutex::new(Option::<Value>::None));
+
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let hot_thread = hot_thread.clone();
+        let new_thread = new_thread.clone();
+        let call_idx = Arc::clone(&call_idx);
+        let rebuilt_payload = Arc::clone(&rebuilt_payload);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(
+            move |_, invocation, session, board_mcp, _, _, emit| {
+                let idx = call_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if idx == 0 {
+                    // Call 0: hot-thread prefixed-handoff capsule extraction (no MCP, SessionCapsule schema).
+                    assert!(
+                        matches!(session, AgentSession::Resume { thread, .. } if thread == hot_thread),
+                        "expected hot extraction on existing live thread"
+                    );
+                    assert!(
+                        board_mcp.is_none(),
+                        "hot capsule extraction must not inject board MCP"
+                    );
+                    let schema_str = invocation
+                        .schema
+                        .context("hot capsule extraction must pass session_capsule_schema")?;
+                    let schema_doc: Value = serde_json::from_str(schema_str)?;
+                    assert!(schema_doc["properties"].get("watermarks").is_some());
+                    emit(json!({"kind": "thread", "thread": hot_thread}));
+                    emit(json!({"kind": "usage", "input": 120, "cached": 80, "output": 45}));
+                    Ok(json!({
+                        "goal": "热线程提炼目标",
+                        "decisions": ["决策：保持 v6 协议"],
+                        "constraints": ["约束：严格隔离会话"],
+                        "progress": ["已完成前半程"],
+                        "pitfalls": ["避坑：不要吞掉取消信号"],
+                        "openItems": ["继续处理新诉求"],
+                        "watermarks": {"messageId": 999999, "postId": 999999, "timelineId": 999999}
+                    })
+                    .to_string())
+                } else {
+                    // Call 1: rebuilt fresh thread with coordinator MCP token, sessionCapsule, and watermark-filtered tail.
+                    assert!(matches!(session, AgentSession::New));
+                    assert!(board_mcp.is_some());
+                    let payload: Value = serde_json::from_str(
+                        invocation.prompt.lines().last().context("missing payload")?,
+                    )?;
+                    *rebuilt_payload.lock().unwrap() = Some(payload);
+                    emit(json!({"kind": "thread", "thread": new_thread}));
+                    emit(json!({"kind": "usage", "input": 200, "cached": 0, "output": 60}));
+                    Ok(json!({
+                        "intent": "reply",
+                        "title": "重建后回复",
+                        "message": "已基于胶囊接续处理",
+                        "question": null,
+                        "fullTest": false,
+                        "reviewTests": false,
+                        "tasks": [],
+                        "boardPosts": []
+                    })
+                    .to_string())
+                }
+            },
+        ));
+    }
+
+    let (msg1_id, msg2_id, post1_id, post2_id, obs1_id, obs2_id) = st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+             VALUES('coord_75',?,'原始目标','draft',1,'main','')",
+            [&root],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('coord_75','user','旧消息1')",
+            [],
+        )?;
+        let msg1 = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('coord_75','lead','旧回复2')",
+            [],
+        )?;
+        let msg2 = db.last_insert_rowid();
+
+        let limits = board::BoardCircuitLimits::default();
+        let p1 = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "coord_75".into(),
+                rev: Some(1),
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Notice,
+                body: "旧公告板帖子".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        let p2 = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "coord_75".into(),
+                rev: Some(1),
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Notice,
+                body: "热线程未见的新公告板帖子".into(),
+                mentions: vec![],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        let obs1 = capsule::record_observation(
+            db,
+            "coord_75",
+            &capsule::RecordObservationInput {
+                kind: capsule::ObservationKind::Decision,
+                priority: capsule::ObservationPriority::High,
+                source_type: capsule::ObservationSourceType::Manual,
+                source_ref: Some("obs:old".into()),
+                content: "热线程已见观察".into(),
+            },
+        )?;
+        let obs2 = capsule::record_observation(
+            db,
+            "coord_75",
+            &capsule::RecordObservationInput {
+                kind: capsule::ObservationKind::Fact,
+                priority: capsule::ObservationPriority::Normal,
+                source_type: capsule::ObservationSourceType::Manual,
+                source_ref: Some("obs:new".into()),
+                content: "热线程未见的新观察".into(),
+            },
+        )?;
+
+        // Seed confirmed ContextSnapshot that saw p1 and obs1, at 76% context usage.
+        let snapshot_json = json!({
+            "session": {},
+            "tasks": {},
+            "target": null,
+            "messages": { msg1.to_string(): 4, msg2.to_string(): 4 },
+            "verification": {},
+            "board": {"latestPostId": p1.id, "contracts": {}, "blockers": {}, "posts": {}, "sleeping": {}},
+            "repoMemory": {"items": {}, "totalMatching": 0, "omittedCount": 0},
+            "sessionCapsule": "",
+            "observations": { obs1.id.to_string(): "digest-obs1" },
+            "discussion": "",
+            "handoff": ""
+        });
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('coord_75','codex',NULL,?1,?2,?3,?4,1)",
+            params![hot_thread, PROTOCOL_VERSION, msg1, snapshot_json.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+             VALUES('coord_75','codex',?1,?2)",
+            params![
+                hot_thread,
+                json!({"used": 76_000, "size": 100_000}).to_string()
+            ],
+        )?;
+        Ok((msg1, msg2, p1.id, p2.id, obs1.id, obs2.id))
+    })?;
+
+    run_scripted_turn(&st, &root, "coord_75", "tok-75", "触发 75% 主动重建的新消息")?;
+    assert_eq!(call_idx.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let payload = rebuilt_payload
+        .lock()
+        .unwrap()
+        .clone()
+        .context("missing rebuilt payload")?;
+    assert_eq!(payload["sessionCapsule"]["goal"], "热线程提炼目标");
+    assert_eq!(payload["sessionCapsule"]["source"], "prefixed_handoff");
+    // Host must clamp watermarks to what the hot thread actually saw (never trusting inflated 999999).
+    assert_eq!(payload["sessionCapsule"]["watermarks"]["messageId"], msg2_id);
+    assert_eq!(payload["sessionCapsule"]["watermarks"]["postId"], post1_id);
+    // Pre-watermark messages (msg1, msg2) and post1 are trimmed; post2 and current message survive.
+    let msg_ids: Vec<i64> = payload["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert_eq!(msg_ids.len(), 1);
+    assert!(msg_ids[0] > msg2_id);
+    assert!(!msg_ids.contains(&msg1_id));
+    let post_ids: Vec<i64> = payload["board"]["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_i64())
+        .collect();
+    assert_eq!(post_ids, vec![post2_id]);
+    // obs1 (seen by hot thread) was superseded; obs2 (unseen) remains active in rebuilt payload.
+    let obs_ids: Vec<i64> = payload["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["id"].as_i64())
+        .collect();
+    assert_eq!(obs_ids, vec![obs2_id]);
+
+    st.read(|db| {
+        let sess = crate::repo::session(db, "coord_75")?;
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        let saved_cap = capsule::load_capsule(db, "coord_75")?.context("missing saved capsule")?;
+        assert_eq!(saved_cap.source, capsule::CapsuleSource::PrefixedHandoff);
+        assert_eq!(saved_cap.version, 1);
+        let active_obs = capsule::load_active_observations(db, "coord_75")?;
+        assert_eq!(active_obs.len(), 1);
+        assert_eq!(active_obs[0].id, obs2_id);
+        assert_ne!(active_obs[0].id, obs1_id);
+
+        let calls = usage::calls(db, "coord_75", "tok-75")?;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["purpose"], "capsule");
+        assert_eq!(calls[0]["syncMode"], "capsule");
+        assert_eq!(
+            calls[0]["protocolVersion"],
+            format!("decision-v{PROTOCOL_VERSION}")
+        );
+        assert_eq!(calls[1]["purpose"], "decision");
+        let summary = usage::analysis(db, "coord_75", "tok-75")?.context("missing analysis")?;
+        assert_eq!(summary["calls"], 2);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn coordinator_75_percent_rebuild_falls_back_on_over_92_or_error_and_never_swallows_cancel()
+-> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    enum MockStep {
+        HotFail(String),
+        HotCancel,
+        MainReply(String),
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let steps = Arc::new(Mutex::new(VecDeque::<MockStep>::new()));
+    let observed_modes = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let steps = Arc::clone(&steps);
+        let observed_modes = Arc::clone(&observed_modes);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(
+            move |_, _, session, board_mcp, _, cancel, emit| {
+                let step = steps
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .context("unexpected extra mock call")?;
+                observed_modes.lock().unwrap().push(match session {
+                    AgentSession::New => "new",
+                    AgentSession::Resume { .. } => "resume",
+                    AgentSession::Fork { .. } => "fork",
+                    AgentSession::Ephemeral => "ephemeral",
+                });
+                match step {
+                    MockStep::HotFail(err) => {
+                        assert!(board_mcp.is_none());
+                        anyhow::bail!("{err}");
+                    }
+                    MockStep::HotCancel => {
+                        assert!(board_mcp.is_none());
+                        cancel.cancel();
+                        anyhow::bail!("已停止");
+                    }
+                    MockStep::MainReply(msg) => {
+                        assert!(board_mcp.is_some());
+                        emit(json!({"kind": "thread", "thread": uuid::Uuid::new_v4().to_string()}));
+                        Ok(json!({
+                            "intent": "reply",
+                            "title": "降级完成",
+                            "message": msg,
+                            "question": null,
+                            "fullTest": false,
+                            "reviewTests": false,
+                            "tasks": [],
+                            "boardPosts": []
+                        })
+                        .to_string())
+                    }
+                }
+            },
+        ));
+    }
+
+    let seed_session = |st: &Arc<State>, sid: &str, used: u64| -> Result<()> {
+        let hot = uuid::Uuid::new_v4().to_string();
+        st.write(&root, |db| {
+            db.execute("INSERT OR IGNORE INTO projects VALUES(?)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+                 VALUES(?1,?2,'降级与取消测试','draft',1,'main','')",
+                params![sid, &root],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?1,'user','先前消息')",
+                [sid],
+            )?;
+            let prev_msg = db.last_insert_rowid();
+            let snap = json!({
+                "session": {}, "tasks": {}, "target": null,
+                "messages": { prev_msg.to_string(): 4 },
+                "verification": {},
+                "board": {"latestPostId": 0, "contracts": {}, "blockers": {}, "posts": {}, "sleeping": {}},
+                "repoMemory": {"items": {}, "totalMatching": 0, "omittedCount": 0},
+                "discussion": "", "handoff": ""
+            });
+            db.execute(
+                "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+                 VALUES(?1,'codex',NULL,?2,?3,?4,?5,1)",
+                params![sid, hot, PROTOCOL_VERSION, prev_msg, snap.to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+                 VALUES(?1,'codex',?2,?3)",
+                params![sid, hot, json!({"used": used, "size": 100_000}).to_string()],
+            )?;
+            Ok(())
+        })
+    };
+
+    // Case A: used >= 92% skips hot extraction and synthesizes deterministic capsule directly.
+    seed_session(&st, "coord_over92", 93_000)?;
+    steps
+        .lock()
+        .unwrap()
+        .push_back(MockStep::MainReply("92%以上直接降级成功".into()));
+    run_scripted_turn(&st, &root, "coord_over92", "tok-92", "超 92% 触发重建")?;
+    assert_eq!(*observed_modes.lock().unwrap(), vec!["new"]);
+    st.read(|db| {
+        let cap = capsule::load_capsule(db, "coord_over92")?.context("missing deterministic cap")?;
+        assert_eq!(cap.source, capsule::CapsuleSource::Deterministic);
+        Ok(())
+    })?;
+
+    // Case B: used == 80% (< 92%) hot extraction errors -> falls back to deterministic capsule.
+    observed_modes.lock().unwrap().clear();
+    seed_session(&st, "coord_hot_err", 80_000)?;
+    steps
+        .lock()
+        .unwrap()
+        .push_back(MockStep::HotFail("context_window_exceeded".into()));
+    steps
+        .lock()
+        .unwrap()
+        .push_back(MockStep::MainReply("热提取失败后降级成功".into()));
+    run_scripted_turn(&st, &root, "coord_hot_err", "tok-err", "热提取失败回退")?;
+    assert_eq!(*observed_modes.lock().unwrap(), vec!["resume", "new"]);
+    st.read(|db| {
+        let sess = crate::repo::session(db, "coord_hot_err")?;
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        let cap = capsule::load_capsule(db, "coord_hot_err")?.context("missing fallback cap")?;
+        assert_eq!(cap.source, capsule::CapsuleSource::Deterministic);
+        Ok(())
+    })?;
+
+    // Case C: cancellation during hot extraction MUST NOT fall back or run main turn.
+    observed_modes.lock().unwrap().clear();
+    seed_session(&st, "coord_cancel", 80_000)?;
+    steps.lock().unwrap().push_back(MockStep::HotCancel);
+    run_scripted_turn(&st, &root, "coord_cancel", "tok-cancel", "中途取消")?;
+    assert_eq!(*observed_modes.lock().unwrap(), vec!["resume"]);
+    st.read(|db| {
+        let sess = crate::repo::session(db, "coord_cancel")?;
+        assert_eq!(sess["error"], "已停止");
+        assert!(
+            capsule::load_capsule(db, "coord_cancel")?.is_none(),
+            "cancelled hot extraction must not persist fallback capsule"
+        );
+        assert!(
+            storage::load(db, "coord_cancel")?.is_none(),
+            "invalidated hot thread must be discarded after cancel"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn coordinator_commit_records_deterministic_observations_for_plan_and_confirmed_discussion()
+-> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let replies = Arc::new(Mutex::new(VecDeque::<Value>::new()));
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let replies = Arc::clone(&replies);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(move |_, _, _, _, _, _, emit| {
+            emit(json!({"kind": "thread", "thread": uuid::Uuid::new_v4().to_string()}));
+            Ok(replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .context("missing reply")?
+                .to_string())
+        }));
+    }
+
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+             VALUES('obs_plan',?,'观察写入测试','draft',1,'main',''),
+                   ('obs_disc',?,'讨论确认测试','draft',1,'main','')",
+            [&root],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,discussion)
+             VALUES('obs_disc','lead','请确认讨论摘要',?1)",
+            [json!({
+                "status": "awaitingConfirmation",
+                "confirmedItems": ["使用 Schema 131", "保持 PROTOCOL_VERSION = 6"],
+                "summary": "完整的共识方案摘要"
+            })
+            .to_string()],
+        )?;
+        Ok(())
+    })?;
+
+    // 1. Coordinator committing Intent::Plan writes deterministic plan observation.
+    replies.lock().unwrap().push_back(json!({
+        "intent": "plan",
+        "title": "无损回查接线计划",
+        "message": "已生成待确认计划",
+        "question": null,
+        "fullTest": false,
+        "reviewTests": false,
+        "tasks": [{
+            "key": "wire-mcp",
+            "title": "接入回环 MCP",
+            "delivery": "完成接线",
+            "dependsOn": [],
+            "paths": ["src/repo/coordinator.rs"],
+            "workspace": "worktree"
+        }],
+        "boardPosts": []
+    }));
+    run_scripted_turn(&st, &root, "obs_plan", "tok-plan", "给我出一份计划")?;
+    st.read(|db| {
+        let obs = capsule::load_active_observations(db, "obs_plan")?;
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].kind, capsule::ObservationKind::Decision);
+        assert_eq!(obs[0].source_type, capsule::ObservationSourceType::Message);
+        assert!(obs[0].source_ref.as_deref().is_some_and(|r| r.ends_with(":plan")));
+        assert!(obs[0].content.contains("无损回查接线计划"));
+        assert!(obs[0].content.contains("wire-mcp"));
+        Ok(())
+    })?;
+
+    // 2. Coordinator committing DiscussionStatus::Confirmed writes deterministic high-priority observation.
+    replies.lock().unwrap().push_back(json!({
+        "intent": "reply",
+        "title": "确认共识",
+        "message": "已确认方案共识",
+        "question": null,
+        "discussion": {
+            "status": "confirmed",
+            "confirmedItems": ["使用 Schema 131", "保持 PROTOCOL_VERSION = 6"],
+            "summary": "完整的共识方案摘要",
+            "started": false
+        },
+        "fullTest": false,
+        "reviewTests": false,
+        "tasks": [],
+        "boardPosts": []
+    }));
+    run_scripted_turn(&st, &root, "obs_disc", "tok-disc", "我确认上面的方案摘要")?;
+    st.read(|db| {
+        let obs = capsule::load_active_observations(db, "obs_disc")?;
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].kind, capsule::ObservationKind::Decision);
+        assert_eq!(obs[0].priority, capsule::ObservationPriority::High);
+        assert!(
+            obs[0]
+                .source_ref
+                .as_deref()
+                .is_some_and(|r| r.ends_with(":discussion"))
+        );
+        assert!(obs[0].content.contains("使用 Schema 131"));
+        assert!(obs[0].content.contains("保持 PROTOCOL_VERSION = 6"));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn native_direct_75_percent_rebuild_compact_recovery_and_fallback_capsule_injection() -> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    // 1. Direct build_native_fallback_prompt verifies structured capsule + post-watermark tail + recall hint.
+    let empty_memory = memory::MemoryContextSlice::default();
+    let sample_capsule = capsule::SessionCapsuleRecord {
+        requirement: "native_cap".into(),
+        version: 2,
+        watermarks: capsule::CapsuleWatermarks {
+            message_id: 2,
+            post_id: 1,
+            timeline_id: 10,
+        },
+        source: capsule::CapsuleSource::PrefixedHandoff,
+        capsule: capsule::SessionCapsule {
+            goal: "原生会话胶囊恢复".into(),
+            decisions: vec!["优先注入胶囊".into()],
+            constraints: vec!["严禁丢失约束".into()],
+            progress: vec!["已完成分析".into()],
+            pitfalls: vec![],
+            open_items: vec!["继续实现".into()],
+            watermarks: capsule::CapsuleWatermarks {
+                message_id: 2,
+                post_id: 1,
+                timeline_id: 10,
+            },
+        },
+        updated_at: 100,
+    };
+    let (fb_prompt, has_history) = build_native_fallback_prompt(
+        &empty_memory,
+        Some(&sample_capsule),
+        vec![
+            json!({"id": 1, "role": "user", "content": "PRE_WATERMARK_MSG_1"}),
+            json!({"id": 2, "role": "assistant", "content": "PRE_WATERMARK_MSG_2"}),
+            json!({"id": 3, "role": "assistant", "content": "POST_WATERMARK_TAIL_3"}),
+        ],
+        &[
+            json!({"plan_key": "old", "title": "旧任务", "workspace": "readonly", "summary": "OLD_TASK_SUMMARY", "summary_id": 9}),
+            json!({"plan_key": "new", "title": "新任务", "workspace": "direct", "summary": "NEW_TASK_SUMMARY", "summary_id": 12}),
+        ],
+        "当前新提问".into(),
+        false,
+    );
+    assert!(has_history);
+    assert!(fb_prompt.contains("会话交接胶囊（水印: msg#2 / post#1 / tl#10）"));
+    assert!(fb_prompt.contains("context_search"));
+    assert!(fb_prompt.contains("context_read"));
+    assert!(!fb_prompt.contains("PRE_WATERMARK_MSG_1"));
+    assert!(!fb_prompt.contains("PRE_WATERMARK_MSG_2"));
+    assert!(fb_prompt.contains("POST_WATERMARK_TAIL_3"));
+    assert!(!fb_prompt.contains("OLD_TASK_SUMMARY"));
+    assert!(fb_prompt.contains("NEW_TASK_SUMMARY"));
+    assert!(fb_prompt.ends_with("\n\n当前新提问"));
+
+    // 2. End-to-end NativeDirect 75% hot rebuild (< 92%) + >= 92% deterministic fallback + Recovery::Compact.
+    enum NativeMockStep {
+        HotCapsule {
+            expect_thread: String,
+            reply: String,
+        },
+        MainReply {
+            expect_new: bool,
+            thread: String,
+            outcome: std::result::Result<String, String>,
+        },
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let scripts = Arc::new(Mutex::new(VecDeque::<NativeMockStep>::new()));
+    let captured_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let scripts = Arc::clone(&scripts);
+        let captured_prompts = Arc::clone(&captured_prompts);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(
+            move |_, invocation, session, board_mcp, _, _, emit| {
+                let step = scripts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .context("missing native mock step")?;
+                match step {
+                    NativeMockStep::HotCapsule {
+                        expect_thread,
+                        reply,
+                    } => {
+                        assert!(
+                            matches!(session, AgentSession::Resume { thread, .. } if thread == expect_thread)
+                        );
+                        assert!(board_mcp.is_none());
+                        assert!(invocation.schema.is_some());
+                        emit(json!({"kind": "thread", "thread": expect_thread}));
+                        emit(json!({"kind": "usage", "input": 90, "cached": 60, "output": 40}));
+                        Ok(reply)
+                    }
+                    NativeMockStep::MainReply {
+                        expect_new,
+                        thread,
+                        outcome,
+                    } => {
+                        if expect_new {
+                            assert!(matches!(session, AgentSession::New));
+                        } else {
+                            assert!(matches!(session, AgentSession::Resume { .. }));
+                        }
+                        assert!(board_mcp.is_some());
+                        assert!(invocation.schema.is_none());
+                        captured_prompts
+                            .lock()
+                            .unwrap()
+                            .push(invocation.prompt.to_owned());
+                        emit(json!({"kind": "thread", "thread": thread}));
+                        emit(json!({"kind": "usage", "input": 150, "cached": 0, "output": 50}));
+                        outcome.map_err(|e| anyhow::anyhow!(e))
+                    }
+                }
+            },
+        ));
+    }
+
+    let agy_cfg = json!({"provider": "antigravity", "model": null, "effort": null}).to_string();
+    let hot_75 = uuid::Uuid::new_v4().to_string();
+    let hot_92 = uuid::Uuid::new_v4().to_string();
+    let hot_compact = uuid::Uuid::new_v4().to_string();
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        for (sid, goal, hot, used) in [
+            ("nat_75", "自动原生标题", &hot_75, 80_000u64),
+            ("nat_92", "超92原生会话", &hot_92, 95_000u64),
+            ("nat_compact", "紧凑回退原生会话", &hot_compact, 10_000u64),
+        ] {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
+                 VALUES(?1,?2,?3,'main','',1,?4,?4)",
+                params![sid, &root, goal, &agy_cfg],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?1,'user','历史旧问')",
+                [sid],
+            )?;
+            let m1 = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?1,'assistant','历史旧答')",
+                [sid],
+            )?;
+            db.execute(
+                "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+                 VALUES(?1,'antigravity',NULL,?2,?3,?4,'{}',1)",
+                params![sid, hot, session::NATIVE_DIRECT_PROTOCOL_VERSION, m1],
+            )?;
+            db.execute(
+                "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+                 VALUES(?1,'antigravity',?2,?3)",
+                params![
+                    sid,
+                    hot,
+                    json!({"used": used, "size": 100_000, "autoTitle": goal}).to_string()
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    // A. NativeDirect 75% (< 92%) hot capsule extract + rebuild + autoTitle preserved + CallMeta::Capsule(native=true).
+    let rebuilt_75 = uuid::Uuid::new_v4().to_string();
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(NativeMockStep::HotCapsule {
+            expect_thread: hot_75,
+            reply: json!({
+                "goal": "原生热胶囊目标",
+                "decisions": ["结论A"],
+                "constraints": ["约束B"],
+                "progress": ["进展C"],
+                "pitfalls": [],
+                "openItems": ["继续追问"],
+                "watermarks": {"messageId": 0, "postId": 0, "timelineId": 0}
+            })
+            .to_string(),
+        });
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(NativeMockStep::MainReply {
+            expect_new: true,
+            thread: rebuilt_75.clone(),
+            outcome: Ok("原生重建后完成答复".into()),
+        });
+    run_scripted_turn(&st, &root, "nat_75", "tok-n75", "75% 滚动后的新问题")?;
+    {
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("原生热胶囊目标"));
+        assert!(prompts[0].contains("context_search"));
+        assert!(!prompts[0].contains("历史旧问"));
+        assert!(prompts[0].ends_with("\n\n75% 滚动后的新问题"));
+    }
+    st.read(|db| {
+        let cap = capsule::load_capsule(db, "nat_75")?.context("missing nat_75 capsule")?;
+        assert_eq!(cap.source, capsule::CapsuleSource::PrefixedHandoff);
+        let usage_row = storage::load_usage(db, "nat_75", "antigravity", &rebuilt_75)?
+            .context("missing nat_75 usage")?;
+        assert_eq!(usage_row["autoTitle"], "自动原生标题");
+        let calls = usage::calls(db, "nat_75", "tok-n75")?;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["purpose"], "capsule");
+        assert_eq!(calls[0]["protocolVersion"], usage::NATIVE_DIRECT_USAGE_PROTOCOL);
+        assert_eq!(calls[1]["purpose"], "native");
+        Ok(())
+    })?;
+
+    // B. NativeDirect >= 92% skips hot extraction and falls back to deterministic capsule.
+    captured_prompts.lock().unwrap().clear();
+    let rebuilt_92 = uuid::Uuid::new_v4().to_string();
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(NativeMockStep::MainReply {
+            expect_new: true,
+            thread: rebuilt_92,
+            outcome: Ok("超92%降级回复".into()),
+        });
+    run_scripted_turn(&st, &root, "nat_92", "tok-n92", "92% 以上新问题")?;
+    {
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("会话交接胶囊"));
+        assert!(prompts[0].contains("context_search"));
+    }
+    st.read(|db| {
+        let cap = capsule::load_capsule(db, "nat_92")?.context("missing nat_92 capsule")?;
+        assert_eq!(cap.source, capsule::CapsuleSource::Deterministic);
+        Ok(())
+    })?;
+
+    // C. NativeDirect runtime Recovery::Compact synthesizes Compact deterministic capsule without hot extraction.
+    captured_prompts.lock().unwrap().clear();
+    let recovered_compact = uuid::Uuid::new_v4().to_string();
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(NativeMockStep::MainReply {
+            expect_new: false,
+            thread: hot_compact,
+            outcome: Err("context_length_exceeded".into()),
+        });
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(NativeMockStep::MainReply {
+            expect_new: true,
+            thread: recovered_compact,
+            outcome: Ok("Compact 胶囊恢复完成".into()),
+        });
+    run_scripted_turn(&st, &root, "nat_compact", "tok-nc", "触发超限回退")?;
+    {
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("会话交接胶囊"));
+        assert!(prompts[1].contains("context_search"));
+        assert!(prompts[1].ends_with("\n\n触发超限回退"));
+    }
+    st.read(|db| {
+        let sess = crate::repo::session(db, "nat_compact")?;
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        let cap = capsule::load_capsule(db, "nat_compact")?.context("missing compact capsule")?;
+        assert_eq!(cap.source, capsule::CapsuleSource::Deterministic);
         Ok(())
     })?;
     Ok(())

@@ -1,7 +1,7 @@
 use super::usage;
 use crate::{
     AgentConfig,
-    process::{Agent, AgentSession, Cancellation, CodexPolicy, Invocation},
+    process::{Agent, AgentSession, BoardMcpEndpoint, Cancellation, CodexPolicy, Invocation},
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -73,12 +73,17 @@ fn recovery(error: &anyhow::Error, resumed: bool, opened: bool) -> Option<Recove
     (rejected || missing).then_some(Recovery::New)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards invocation, session, policy, optional board MCP endpoint, cancellation, and event callback"
+)]
 pub(super) async fn invoke(
     agent: &Agent,
     lead: &AgentConfig,
     invocation: Invocation<'_>,
     session: AgentSession<'_>,
     policy: CodexPolicy,
+    board_mcp: Option<&BoardMcpEndpoint>,
     cancel: &Cancellation,
     mut on_event: impl FnMut(&Value) + Send,
 ) -> Outcome {
@@ -89,11 +94,12 @@ pub(super) async fn invoke(
     let mut no_retry = false;
     let mut meter = usage::Meter::new(lead, session, &invocation);
     let reply = agent
-        .run_session_async(
+        .run_session_with_board_async(
             lead.clone(),
             invocation,
             session,
             None,
+            board_mcp,
             policy,
             None,
             None,

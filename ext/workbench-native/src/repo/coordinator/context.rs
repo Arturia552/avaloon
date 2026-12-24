@@ -16,6 +16,7 @@ const BOARD_ESCALATION_CONTEXT_MAX_CHARS: usize = 12_000;
 const REPO_MEMORY_CONTEXT_MAX_CHARS: usize = crate::repo::memory::DEFAULT_CONTEXT_MAX_CHARS;
 const REPO_MEMORY_REVIEW_CONTEXT_MAX_CHARS: usize = 3_000;
 const REPO_MEMORY_ESCALATION_CONTEXT_MAX_CHARS: usize = 4_000;
+const OBSERVATIONS_CONTEXT_MAX_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -62,14 +63,58 @@ pub(crate) struct ContextSnapshot {
     board: BoardSnapshot,
     #[serde(default)]
     repo_memory: RepoMemorySnapshot,
+    #[serde(default)]
+    session_capsule: String,
+    #[serde(default)]
+    observations: BTreeMap<i64, String>,
     discussion: String,
     handoff: String,
+}
+
+impl ContextSnapshot {
+    #[must_use]
+    pub(crate) fn board_latest_post_id(&self) -> i64 {
+        self.board.latest_post_id
+    }
+
+    #[must_use]
+    pub(crate) fn max_verification_id(&self) -> i64 {
+        self.verification.keys().next_back().copied().unwrap_or(0)
+    }
+
+    #[must_use]
+    pub(crate) fn max_observation_id(&self) -> Option<i64> {
+        self.observations.keys().next_back().copied()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ContextWindow {
     pub size: u64,
     pub used: u64,
+}
+
+impl ContextWindow {
+    /// Returns whether adding `current_chars` reaches the 75% proactive thread rebuild threshold.
+    #[must_use]
+    pub(crate) fn should_rebuild(self, current_chars: u64) -> bool {
+        if self.size == 0 {
+            return false;
+        }
+        let threshold = ((u128::from(self.size) * 3) / 4) as u64;
+        self.used.saturating_add(current_chars) >= threshold
+    }
+
+    /// Returns whether the live hot thread still has headroom (`used < 92%` of `size`) for a
+    /// prefixed-handoff capsule extraction turn before rebuilding.
+    #[must_use]
+    pub(crate) fn allows_hot_capsule_extract(self) -> bool {
+        if self.size == 0 {
+            return false;
+        }
+        let ceiling = ((u128::from(self.size) * 92) / 100) as u64;
+        self.used < ceiling
+    }
 }
 
 #[derive(Debug)]
@@ -103,6 +148,8 @@ struct Budget {
     verification: usize,
     board: usize,
     repo_memory: usize,
+    capsule: usize,
+    observations: usize,
     handoff: usize,
 }
 
@@ -148,6 +195,15 @@ impl Budget {
             } else {
                 share(15).clamp(512, REPO_MEMORY_CONTEXT_MAX_CHARS)
             },
+            capsule: if available <= 12_000 {
+                crate::repo::capsule::COMPACT_CAPSULE_MAX_CHARS
+            } else {
+                share(25).clamp(
+                    crate::repo::capsule::COMPACT_CAPSULE_MAX_CHARS,
+                    crate::repo::capsule::NORMAL_CAPSULE_MAX_CHARS,
+                )
+            },
+            observations: share(12).clamp(600, OBSERVATIONS_CONTEXT_MAX_CHARS),
             handoff: share(6).min(super::HANDOFF_MAX_CHARS),
         }
     }
@@ -270,10 +326,211 @@ fn retain_latest(items: &mut Vec<Value>, mut remaining: usize) -> usize {
     used
 }
 
-fn project_history(model: &mut Value, next: &mut ContextSnapshot, budget: &Budget) {
+fn capsule_watermarks(payload: &Value) -> crate::repo::capsule::CapsuleWatermarks {
+    let Some(wm) = payload
+        .get("sessionCapsule")
+        .and_then(|capsule| capsule.get("watermarks"))
+    else {
+        return crate::repo::capsule::CapsuleWatermarks::default();
+    };
+    crate::repo::capsule::CapsuleWatermarks {
+        message_id: wm["messageId"].as_i64().unwrap_or(0),
+        post_id: wm["postId"].as_i64().unwrap_or(0),
+        timeline_id: wm["timelineId"].as_i64().unwrap_or(0),
+    }
+    .clamped()
+}
+
+fn cap_capsule_list(capsule: &mut Value, field: &str, max_count: usize, max_item_chars: usize) {
+    let Some(Value::Array(items)) = capsule.get_mut(field) else {
+        return;
+    };
+    items.truncate(max_count);
+    for item in items.iter_mut() {
+        if let Value::String(text) = item {
+            let (clipped, _) = super::truncate_chars_counted(text, max_item_chars);
+            if let std::borrow::Cow::Owned(clipped) = clipped {
+                *text = clipped;
+            }
+        }
+    }
+}
+
+fn pop_capsule_list_item(capsule: &mut Value, min_keep: usize) -> bool {
+    for field in ["progress", "decisions", "openItems", "pitfalls", "constraints"] {
+        if let Some(Value::Array(items)) = capsule.get_mut(field)
+            && items.len() > min_keep
+        {
+            items.pop();
+            return true;
+        }
+    }
+    false
+}
+
+fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
+    if chars(capsule) <= max_chars {
+        return;
+    }
+    let compact = max_chars <= crate::repo::capsule::COMPACT_CAPSULE_MAX_CHARS;
+    let (t1_goal, t1_item, t1_std, t1_minor) = if compact {
+        (180, 140, 6, 5)
+    } else {
+        (300, 240, 12, 10)
+    };
+    cap_field(capsule, "goal", t1_goal);
+    for (field, cap) in [
+        ("decisions", t1_std),
+        ("constraints", t1_std),
+        ("progress", t1_std),
+        ("pitfalls", t1_minor),
+        ("openItems", t1_minor),
+    ] {
+        cap_capsule_list(capsule, field, cap, t1_item);
+    }
+    if chars(capsule) <= max_chars {
+        return;
+    }
+
+    let (t2_goal, t2_item) = if compact { (120, 90) } else { (200, 140) };
+    cap_field(capsule, "goal", t2_goal);
+    for field in ["decisions", "constraints", "progress", "pitfalls", "openItems"] {
+        cap_capsule_list(capsule, field, usize::MAX, t2_item);
+    }
+    while chars(capsule) > max_chars && pop_capsule_list_item(capsule, 1) {}
+    if chars(capsule) <= max_chars {
+        return;
+    }
+
+    for (goal_cap, item_cap) in [(100, 72), (64, 44)] {
+        cap_field(capsule, "goal", goal_cap);
+        for field in ["decisions", "constraints", "progress", "pitfalls", "openItems"] {
+            cap_capsule_list(capsule, field, usize::MAX, item_cap);
+        }
+        while chars(capsule) > max_chars && pop_capsule_list_item(capsule, 0) {}
+        if chars(capsule) <= max_chars {
+            return;
+        }
+    }
+}
+
+fn project_session_capsule(
+    model: &mut Value,
+    next: &mut ContextSnapshot,
+    budget: &Budget,
+    incremental: bool,
+) {
+    let has_capsule = model.get("sessionCapsule").is_some_and(Value::is_object);
+    if !has_capsule {
+        if !next.session_capsule.is_empty() {
+            if incremental {
+                model["sessionCapsule"] = Value::Null;
+            }
+            next.session_capsule.clear();
+        } else if incremental && let Some(fields) = model.as_object_mut() {
+            fields.remove("sessionCapsule");
+        }
+        return;
+    }
+    let capsule = model
+        .get_mut("sessionCapsule")
+        .expect("sessionCapsule object checked");
+    budget_session_capsule(capsule, budget.capsule);
+    let current_digest = digest(capsule);
+    if incremental && next.session_capsule == current_digest {
+        if let Some(fields) = model.as_object_mut() {
+            fields.remove("sessionCapsule");
+        }
+    }
+    next.session_capsule = current_digest;
+}
+
+fn observation_priority_rank(item: &Value) -> u8 {
+    match item["priority"].as_str() {
+        Some("high") => 0,
+        Some("low") => 2,
+        _ => 1,
+    }
+}
+
+fn project_observations(
+    model: &mut Value,
+    next: &mut ContextSnapshot,
+    budget: &Budget,
+    incremental: bool,
+) {
+    let mut present = HashSet::new();
+    let per_item = crate::repo::capsule::MAX_OBSERVATION_CHARS.min((budget.observations / 3).max(160));
+    if let Some(Value::Array(items)) = model.get_mut("observations") {
+        for item in items.iter_mut() {
+            if let Some(id) = item["id"].as_i64() {
+                present.insert(id);
+            }
+            cap_field(item, "content", per_item);
+        }
+        items.retain(|item| {
+            item["id"]
+                .as_i64()
+                .and_then(|id| next.observations.get(&id))
+                .is_none_or(|old| *old != digest(item))
+        });
+        let mut ranked: Vec<(usize, Value)> = std::mem::take(items).into_iter().enumerate().collect();
+        ranked.sort_by(|(_, a), (_, b)| {
+            observation_priority_rank(a)
+                .cmp(&observation_priority_rank(b))
+                .then_with(|| b["id"].as_i64().cmp(&a["id"].as_i64()))
+        });
+        let mut remaining = budget.observations;
+        ranked.retain(|(_, item)| {
+            let cost = chars(item) + 1;
+            if cost > remaining {
+                return false;
+            }
+            remaining -= cost;
+            true
+        });
+        ranked.sort_unstable_by_key(|(idx, _)| *idx);
+        items.extend(ranked.into_iter().map(|(_, item)| item));
+        for item in items.iter() {
+            if let Some(id) = item["id"].as_i64() {
+                next.observations.insert(id, digest(item));
+            }
+        }
+    }
+    let removed: Vec<Value> = next
+        .observations
+        .extract_if(.., |id, _| !present.contains(id))
+        .map(|(id, _)| json!(id))
+        .collect();
+    if incremental && !removed.is_empty() {
+        model["removedObservationIds"] = Value::Array(removed);
+    }
+    if model
+        .get("observations")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && let Some(fields) = model.as_object_mut()
+    {
+        fields.remove("observations");
+    }
+}
+
+fn project_history(
+    model: &mut Value,
+    next: &mut ContextSnapshot,
+    budget: &Budget,
+    watermarks: crate::repo::capsule::CapsuleWatermarks,
+) {
     if let Some(Value::Array(messages)) = model.get_mut("messages")
         && let Some(current) = messages.pop()
     {
+        if watermarks.message_id > 0 {
+            messages.retain(|m| {
+                m["id"]
+                    .as_i64()
+                    .is_none_or(|id| id > watermarks.message_id)
+            });
+        }
         // Messages are immutable. Temporary attachment paths can change on every invocation.
         let content_len = |m: &Value| m["content"].as_str().map_or(0, |s| s.chars().count());
         let per_item = HISTORY_MESSAGE_MAX_CHARS.min(budget.history / 2);
@@ -318,6 +575,13 @@ fn project_history(model: &mut Value, next: &mut ContextSnapshot, budget: &Budge
         }
     }
     if let Some(Value::Array(events)) = model.get_mut("verification") {
+        if watermarks.timeline_id > 0 {
+            events.retain(|event| {
+                event["id"]
+                    .as_i64()
+                    .is_none_or(|id| id > watermarks.timeline_id)
+            });
+        }
         let per_item = COORDINATOR_VERIFICATION_ITEM_MAX_CHARS.min(budget.verification / 2);
         *events = truncate_verification_logs(events, per_item, usize::MAX);
         events.retain_mut(|event| {
@@ -374,6 +638,8 @@ fn project_board_bucket(
     sent: &mut BTreeMap<i64, String>,
     budget: usize,
     per_post: usize,
+    watermark_post_id: i64,
+    keep_post_id: Option<i64>,
     removed: &mut Vec<i64>,
 ) -> usize {
     let mut present = HashSet::new();
@@ -384,6 +650,13 @@ fn project_board_bucket(
                 present.insert(id);
             }
             cap_field(item, "body", per_post);
+        }
+        if watermark_post_id > 0 {
+            items.retain(|item| {
+                item["id"]
+                    .as_i64()
+                    .is_none_or(|id| id > watermark_post_id || keep_post_id == Some(id))
+            });
         }
         items.retain(|item| {
             item["id"]
@@ -409,6 +682,8 @@ fn project_board(
     next: &mut ContextSnapshot,
     budget: &Budget,
     incremental: bool,
+    watermark_post_id: i64,
+    escalation_post_id: Option<i64>,
 ) {
     let has_board = model.get("board").is_some_and(Value::is_object);
     if !has_board {
@@ -474,6 +749,8 @@ fn project_board(
         &mut next.board.blockers,
         blockers_budget,
         per_post,
+        0,
+        None,
         &mut superseded,
     );
     let contracts_budget =
@@ -484,6 +761,8 @@ fn project_board(
         &mut next.board.contracts,
         contracts_budget,
         per_post,
+        0,
+        None,
         &mut superseded,
     );
     let posts_budget = total
@@ -496,6 +775,8 @@ fn project_board(
         &mut next.board.posts,
         posts_budget,
         per_post,
+        watermark_post_id,
+        escalation_post_id,
         &mut superseded,
     );
 
@@ -633,6 +914,17 @@ fn project_repo_memory(
     }
 }
 
+fn trim_handoff_section(handoff_section: &str, has_capsule: bool) -> &str {
+    let mut summary = handoff_section
+        .split("\n既有子任务进展：\n")
+        .next()
+        .unwrap_or_default();
+    if has_capsule {
+        summary = summary.split("\n会话交接胶囊（").next().unwrap_or_default();
+    }
+    summary.trim()
+}
+
 pub(crate) fn coordinator_model_context(
     input: &CoordinatorPrompt<'_>,
     confirmed: Option<ContextSnapshot>,
@@ -649,8 +941,8 @@ pub(crate) fn coordinator_model_context(
     } else {
         window.size
     };
-    let ceiling = size - size / 4;
-    let rebuild = confirmed.is_some() && window.used.saturating_add(current) >= ceiling;
+    let ceiling = ((u128::from(size) * 3) / 4) as u64;
+    let rebuild = confirmed.is_some() && window.should_rebuild(current);
     let used = if rebuild { 0 } else { window.used };
     let available = ceiling.saturating_sub(used).saturating_sub(current);
     // Stable tiers avoid re-sending long fields for small changes in usage.
@@ -664,6 +956,8 @@ pub(crate) fn coordinator_model_context(
     let confirmed = confirmed.filter(|_| !rebuild);
     let incremental = confirmed.is_some();
     let mut snapshot = confirmed.unwrap_or_default();
+    let watermarks = capsule_watermarks(&payload);
+    let escalation_post_id = payload.pointer("/escalation/postId").and_then(Value::as_i64);
     if let Some(plan) = payload.pointer_mut("/session/plan") {
         budget_plan(
             plan,
@@ -673,7 +967,9 @@ pub(crate) fn coordinator_model_context(
         budget_tasks(plan, &Value::Null, budget.plan, |_| true);
     }
     project_session(&mut payload, &mut snapshot, &budget);
-    project_history(&mut payload, &mut snapshot, &budget);
+    project_session_capsule(&mut payload, &mut snapshot, &budget, incremental);
+    project_observations(&mut payload, &mut snapshot, &budget, incremental);
+    project_history(&mut payload, &mut snapshot, &budget, watermarks);
     project_tasks(
         &mut payload,
         &input.context["targetTask"],
@@ -681,18 +977,24 @@ pub(crate) fn coordinator_model_context(
         &budget,
         incremental,
     );
-    project_board(&mut payload, &mut snapshot, &budget, incremental);
+    project_board(
+        &mut payload,
+        &mut snapshot,
+        &budget,
+        incremental,
+        watermarks.post_id,
+        escalation_post_id,
+    );
     project_repo_memory(&mut payload, &mut snapshot, &budget, incremental);
     if let Some(post) = payload.pointer_mut("/escalation/post") {
         cap_field(post, "body", BOARD_POST_ITEM_MAX_CHARS);
     }
 
-    let summary = input
-        .handoff_section
-        .split("\n既有子任务进展：\n")
-        .next()
-        .unwrap_or_default()
-        .trim();
+    let has_capsule = input
+        .context
+        .get("sessionCapsule")
+        .is_some_and(Value::is_object);
+    let summary = trim_handoff_section(input.handoff_section, has_capsule);
     let mut handoff = truncate_head_tail_counted(summary, budget.handoff)
         .0
         .into_owned();
@@ -703,7 +1005,8 @@ pub(crate) fn coordinator_model_context(
         }
         if let Some(fields) = payload.as_object_mut() {
             fields.retain(|key, v| match key.as_str() {
-                "messages" | "tasks" | "verification" => !v.as_array().is_some_and(Vec::is_empty),
+                "messages" | "tasks" | "verification" | "observations"
+                | "removedObservationIds" => !v.as_array().is_some_and(Vec::is_empty),
                 "session" => !v.as_object().is_some_and(serde_json::Map::is_empty),
                 _ => true,
             });
@@ -1311,5 +1614,268 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    #[test]
+    fn session_capsule_and_observations_incremental_watermark_trimming_and_legacy_compat() {
+        // Verify unified 75% proactive rebuild and 92% hot-extract window thresholds.
+        assert!(!ContextWindow::default().should_rebuild(100_000));
+        assert!(!ContextWindow::default().allows_hot_capsule_extract());
+        let under_75 = ContextWindow {
+            size: 100_000,
+            used: 74_900,
+        };
+        assert!(!under_75.should_rebuild(99));
+        assert!(under_75.should_rebuild(100));
+        assert!(under_75.allows_hot_capsule_extract());
+        assert!(
+            ContextWindow {
+                size: 100_000,
+                used: 91_999
+            }
+            .allows_hot_capsule_extract()
+        );
+        assert!(
+            !ContextWindow {
+                size: 100_000,
+                used: 92_000
+            }
+            .allows_hot_capsule_extract()
+        );
+
+        let mut context = json!({
+            "session": {"id": "s", "rev": 2},
+            "previousDiscussion": null,
+            "sessionCapsule": {
+                "version": 1,
+                "source": "prefixed_handoff",
+                "watermarks": {"messageId": 2, "postId": 10, "timelineId": 20},
+                "goal": "实现无损回查与胶囊重建",
+                "decisions": ["保持 PROTOCOL_VERSION = 6"],
+                "constraints": ["严禁跨会话泄露"],
+                "progress": ["底座就绪"],
+                "pitfalls": ["短词需回退"],
+                "openItems": ["补齐单测"],
+                "updatedAt": 1000
+            },
+            "observations": [
+                {"id": 1, "kind": "decision", "priority": "high", "sourceType": "message", "sourceRef": "msg:3:plan", "content": "方案已提交"},
+                {"id": 2, "kind": "progress", "sourceType": "task", "sourceRef": "task:t1:a1:summary", "content": "完成核心接口"}
+            ],
+            "messages": [
+                {"id": 1, "role": "user", "content": "水印前旧需求"},
+                {"id": 2, "role": "lead", "content": "水印前旧回复"},
+                {"id": 3, "role": "lead", "content": "水印后尾部回复"},
+                {"id": 4, "role": "user", "content": "当前新诉求"}
+            ],
+            "verification": [
+                {"id": 19, "reason": "水印前旧失败"},
+                {"id": 20, "reason": "水印边界旧记录"},
+                {"id": 21, "reason": "水印后新验证"}
+            ],
+            "board": {
+                "latestPostId": 11,
+                "activeContracts": [
+                    {"id": 5, "rev": 2, "authorKind": "coordinator", "authorKey": "coordinator", "kind": "contract", "body": "活跃置顶契约即使早于水印也保留", "pinned": true}
+                ],
+                "blockers": [
+                    {"id": 8, "rev": 2, "authorKind": "worker", "authorKey": "w1", "kind": "blocker", "body": "未决阻塞即使早于水印也保留"}
+                ],
+                "posts": [
+                    {"id": 9, "rev": 2, "authorKind": "worker", "authorKey": "w1", "kind": "status", "body": "水印前旧状态"},
+                    {"id": 10, "rev": 2, "authorKind": "worker", "authorKey": "w1", "kind": "handoff", "body": "水印边界旧交接"},
+                    {"id": 11, "rev": 2, "authorKind": "worker", "authorKey": "w2", "kind": "status", "body": "水印后新进展"}
+                ],
+                "sleepingTasks": []
+            },
+            "tasks": [],
+            "targetTask": null
+        });
+
+        let mut req = input(&context);
+        req.handoff_section = "[跨机接力上下文]\n基线提交：abc\n候选改动统计：\n 1 file changed\n\n会话交接胶囊（水印: msg#2 / post#10 / tl#20）：\n重复胶囊正文";
+        let full = coordinator_model_context(&req, None, ContextWindow::default());
+        assert!(!full.rebuild);
+        assert_eq!(full.payload["sessionCapsule"]["version"], 1);
+        assert_eq!(full.payload["observations"].as_array().unwrap().len(), 2);
+        // Watermark-trimmed history keeps only tail + current message, post-watermark verification, and post-watermark board posts.
+        let msg_ids: Vec<i64> = full.payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_i64())
+            .collect();
+        assert_eq!(msg_ids, vec![3, 4]);
+        let ver_ids: Vec<i64> = full.payload["verification"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_i64())
+            .collect();
+        assert_eq!(ver_ids, vec![21]);
+        assert_eq!(full.payload["board"]["activeContracts"][0]["id"], 5);
+        assert_eq!(full.payload["board"]["blockers"][0]["id"], 8);
+        let post_ids: Vec<i64> = full.payload["board"]["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_i64())
+            .collect();
+        assert_eq!(post_ids, vec![11]);
+        assert!(full.payload["board"].get("supersededPostIds").is_none());
+        // Cross-PC handoff prefix avoids duplicating capsule body already carried in payload.sessionCapsule.
+        assert!(full.handoff.contains("候选改动统计"));
+        assert!(!full.handoff.contains("重复胶囊正文"));
+        assert_eq!(full.snapshot.board_latest_post_id(), 11);
+        assert_eq!(full.snapshot.max_verification_id(), 21);
+        assert_eq!(full.snapshot.max_observation_id(), Some(2));
+
+        // Incremental turn elides unchanged capsule/observations and does not resend pre-watermark items.
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 5, "role": "user", "content": "继续推进"}));
+        let unchanged = coordinator_model_context(
+            &input(&context),
+            Some(full.snapshot.clone()),
+            ContextWindow {
+                size: 100_000,
+                used: 10_000,
+            },
+        );
+        assert!(!unchanged.rebuild);
+        assert_eq!(unchanged.payload["incremental"], true);
+        assert!(unchanged.payload.get("sessionCapsule").is_none());
+        assert!(unchanged.payload.get("observations").is_none());
+        assert!(unchanged.payload.get("removedObservationIds").is_none());
+        assert_eq!(
+            unchanged.payload["messages"],
+            json!([{"id": 5, "role": "user", "content": "继续推进"}])
+        );
+        assert!(unchanged.payload.get("verification").is_none());
+        assert!(unchanged.payload.get("board").is_none());
+
+        // Updating observations (remove #1, update #2, add #3) and advancing capsule emits exact deltas.
+        context["sessionCapsule"]["version"] = json!(2);
+        context["observations"] = json!([
+            {"id": 2, "kind": "progress", "sourceType": "task", "sourceRef": "task:t1:a1:summary", "content": "完成核心接口并自检"},
+            {"id": 3, "kind": "pitfall", "priority": "high", "sourceType": "verification", "content": "注意取消信号"}
+        ]);
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 6, "role": "user", "content": "同步观察"}));
+        let obs_delta = coordinator_model_context(
+            &input(&context),
+            Some(unchanged.snapshot),
+            ContextWindow {
+                size: 100_000,
+                used: 20_000,
+            },
+        );
+        assert_eq!(obs_delta.payload["sessionCapsule"]["version"], 2);
+        assert_eq!(obs_delta.payload["removedObservationIds"], json!([1]));
+        let delta_obs_ids: Vec<i64> = obs_delta.payload["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["id"].as_i64())
+            .collect();
+        assert_eq!(delta_obs_ids, vec![2, 3]);
+
+        // Clearing capsule & superseding all remaining observations emits explicit null + removedObservationIds.
+        context.as_object_mut().unwrap().remove("sessionCapsule");
+        context.as_object_mut().unwrap().remove("observations");
+        context["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 7, "role": "user", "content": "清空测试"}));
+        let cleared = coordinator_model_context(
+            &input(&context),
+            Some(obs_delta.snapshot),
+            ContextWindow {
+                size: 100_000,
+                used: 25_000,
+            },
+        );
+        assert_eq!(cleared.payload["sessionCapsule"], Value::Null);
+        assert!(cleared.payload.get("observations").is_none());
+        assert_eq!(cleared.payload["removedObservationIds"], json!([2, 3]));
+
+        // Reaching 75% triggers rebuild with full fresh projection (not incremental).
+        let rebuilt = coordinator_model_context(
+            &input(&context),
+            Some(cleared.snapshot),
+            ContextWindow {
+                size: 100_000,
+                used: 75_000,
+            },
+        );
+        assert!(rebuilt.rebuild);
+        assert!(rebuilt.payload.get("incremental").is_none());
+
+        // Oversized sessionCapsule converges strictly within Compact budget on compact recovery window.
+        let huge_ctx = json!({
+            "session": {"id": "s_big", "rev": 1},
+            "previousDiscussion": null,
+            "sessionCapsule": {
+                "version": 3,
+                "source": "deterministic",
+                "watermarks": {"messageId": 10, "postId": 5, "timelineId": 8},
+                "goal": "超长目标".repeat(120),
+                "decisions": (0..25).map(|i| format!("决策 #{i}: {}", "详细内容".repeat(40))).collect::<Vec<_>>(),
+                "constraints": (0..25).map(|i| format!("硬性约束 #{i}: {}", "不可违背".repeat(40))).collect::<Vec<_>>(),
+                "progress": (0..25).map(|i| format!("进展 #{i}: {}", "已完成".repeat(40))).collect::<Vec<_>>(),
+                "pitfalls": (0..25).map(|i| format!("踩坑 #{i}: {}", "注意避坑".repeat(40))).collect::<Vec<_>>(),
+                "openItems": (0..25).map(|i| format!("待办 #{i}: {}", "待处理".repeat(40))).collect::<Vec<_>>(),
+                "updatedAt": 2000
+            },
+            "messages": [{"id": 11, "role": "user", "content": "继续"}],
+            "verification": [],
+            "tasks": [],
+            "targetTask": null
+        });
+        let compact = coordinator_model_context(
+            &input(&huge_ctx),
+            None,
+            ContextWindow {
+                size: 16_000,
+                used: 0,
+            },
+        );
+        assert!(
+            chars(&compact.payload["sessionCapsule"])
+                <= crate::repo::capsule::COMPACT_CAPSULE_MAX_CHARS
+        );
+        assert!(
+            compact.payload["sessionCapsule"]["constraints"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        );
+
+        // Legacy ContextSnapshot JSON without sessionCapsule / observations deserializes cleanly.
+        let legacy_v6_with_mem: ContextSnapshot = serde_json::from_value(json!({
+            "session": {},
+            "tasks": {},
+            "target": null,
+            "messages": {"1": 3},
+            "verification": {},
+            "board": {"latestPostId": 0, "contracts": {}, "blockers": {}, "posts": {}, "sleeping": {}},
+            "repoMemory": {"items": {}, "totalMatching": 0, "omittedCount": 0},
+            "discussion": "",
+            "handoff": ""
+        }))
+        .unwrap();
+        assert!(legacy_v6_with_mem.session_capsule.is_empty());
+        assert!(legacy_v6_with_mem.observations.is_empty());
+        let migrated = coordinator_model_context(
+            &input(&huge_ctx),
+            Some(legacy_v6_with_mem),
+            ContextWindow {
+                size: 100_000,
+                used: 5_000,
+            },
+        );
+        assert_eq!(migrated.payload["sessionCapsule"]["version"], 3);
     }
 }

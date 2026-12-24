@@ -1,11 +1,13 @@
 //! Native direct-conversation preparation, active repository memory injection, and reply commit.
 
 use super::{
-    Analysis, Prepared, PreparedMode, cleanup, insert_analysis_reply, memory, prepare_attachments,
-    provider, reply_excerpt, session::Session, storage,
+    Analysis, HotCapsulePlan, PrepareStep, Prepared, PreparedMode, capsule, cleanup,
+    insert_analysis_reply, memory, prepare_attachments, prior_message_id, provider, reply_excerpt,
+    session::Session, storage,
 };
 use crate::{
     files,
+    process::CodexPolicy,
     prompts::{
         HISTORY_MESSAGE_MAX_CHARS, HISTORY_MESSAGES_TOTAL_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
         format_memory_item_line, truncate_chars_counted, truncate_history_messages,
@@ -31,6 +33,7 @@ const NATIVE_REPO_MEMORY_MAX_CHARS: usize = memory::DEFAULT_CONTEXT_MAX_CHARS;
 const NATIVE_COMPACT_REPO_MEMORY_MAX_ITEMS: usize = memory::DEFAULT_WORKER_PINNED_MAX_ITEMS;
 const NATIVE_COMPACT_REPO_MEMORY_MAX_CHARS: usize = memory::DEFAULT_CONTEXT_MAX_CHARS / 3;
 const NATIVE_TITLE_MAX_CHARS: usize = 80;
+const NATIVE_RECALL_HINT: &str = "提示：以上为结构化交接胶囊；如需查看胶囊水印前或被截断的历史对话、公告板帖子、验证/时间线日志或仓库记忆原文，可调用 context_search 检索并用 context_read 分页读取。";
 
 fn is_image_attachment(attachment: &Value) -> bool {
     attachment["mime"]
@@ -121,7 +124,24 @@ fn format_native_history(messages: &[Value]) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn format_native_completed_tasks(tasks: &[Value], compact: bool) -> Option<String> {
+fn format_native_capsule(
+    record: &capsule::SessionCapsuleRecord,
+    compact: bool,
+) -> String {
+    let mode = if compact {
+        capsule::CapsuleBudgetMode::Compact
+    } else {
+        capsule::CapsuleBudgetMode::Normal
+    };
+    let rendered = capsule::format_capsule_for_prompt(&record.capsule, mode);
+    format!("{rendered}\n{NATIVE_RECALL_HINT}")
+}
+
+fn format_native_completed_tasks(
+    tasks: &[Value],
+    compact: bool,
+    watermark_timeline_id: i64,
+) -> Option<String> {
     let (per_task, mut remaining) = if compact {
         (
             NATIVE_COMPACT_TASK_SUMMARY_MAX_CHARS,
@@ -135,6 +155,13 @@ fn format_native_completed_tasks(tasks: &[Value], compact: bool) -> Option<Strin
     };
     let mut kept_rev = Vec::new();
     for task in tasks.iter().rev() {
+        if watermark_timeline_id > 0
+            && task["summary_id"]
+                .as_i64()
+                .is_some_and(|id| id <= watermark_timeline_id)
+        {
+            continue;
+        }
         let summary = task["summary"].as_str().unwrap_or("").trim();
         if summary.is_empty() {
             continue;
@@ -165,11 +192,17 @@ fn format_native_completed_tasks(tasks: &[Value], compact: bool) -> Option<Strin
 
 pub(super) fn build_native_fallback_prompt(
     repo_memory: &memory::MemoryContextSlice,
+    session_capsule: Option<&capsule::SessionCapsuleRecord>,
     mut history: Vec<Value>,
     completed_tasks: &[Value],
     current_prompt: String,
     compact: bool,
 ) -> (String, bool) {
+    let wm_message_id = session_capsule.map_or(0, |rec| rec.watermarks.message_id);
+    let wm_timeline_id = session_capsule.map_or(0, |rec| rec.watermarks.timeline_id);
+    if wm_message_id > 0 {
+        history.retain(|m| m["id"].as_i64().is_none_or(|id| id > wm_message_id));
+    }
     let (per_message, latest_lead, total_budget) = if compact {
         (
             NATIVE_COMPACT_MESSAGE_MAX_CHARS,
@@ -202,11 +235,17 @@ pub(super) fn build_native_fallback_prompt(
         sections.push(memory_block);
     }
     let mut has_history = false;
+    if let Some(record) = session_capsule {
+        has_history = true;
+        sections.push(format_native_capsule(record, compact));
+    }
     if let Some(history_block) = format_native_history(&history) {
         has_history = true;
         sections.push(history_block);
     }
-    if let Some(tasks_block) = format_native_completed_tasks(completed_tasks, compact) {
+    if let Some(tasks_block) =
+        format_native_completed_tasks(completed_tasks, compact, wm_timeline_id)
+    {
         has_history = true;
         sections.push(tasks_block);
     }
@@ -321,10 +360,24 @@ impl Analysis {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_native_direct(
         &mut self,
         recovery: Option<provider::Recovery>,
     ) -> Result<Prepared> {
+        match self.prepare_native_direct_step(recovery, true)? {
+            PrepareStep::Ready(prepared) => Ok(prepared),
+            PrepareStep::RebuildCapsule(_) => {
+                unreachable!("capsule_rebuilt=true never requests RebuildCapsule")
+            }
+        }
+    }
+
+    pub(super) fn prepare_native_direct_step(
+        &mut self,
+        recovery: Option<provider::Recovery>,
+        capsule_rebuilt: bool,
+    ) -> Result<PrepareStep> {
         let st = &self.st;
         let s = &self.session;
         let source = self.source;
@@ -335,111 +388,134 @@ impl Analysis {
             HISTORY_MESSAGE_MAX_CHARS
         } + 1) as i64;
         let inherited_auto_title = self.provider_session.auto_title.take();
-        let (lead, session, mut current_message, history, completed_tasks, repo_memory) = st.read(
-            |db| {
-                self.current(db)?;
-                let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
-                let session = if recovery.is_some() {
-                    let auto_title = match inherited_auto_title {
-                        Some(title) => Some(title),
-                        None => Session::load_native_auto_title(db, s)?,
-                    };
-                    Session {
-                        auto_title,
-                        ..Session::default()
-                    }
-                } else {
-                    Session::load_native(db, s, source, &lead)?
+        let (
+            lead,
+            session,
+            mut current_message,
+            session_capsule,
+            prior_msg_id,
+            history,
+            completed_tasks,
+            repo_memory,
+        ) = st.read(|db| {
+            self.current(db)?;
+            let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
+            let session = if recovery.is_some() {
+                let auto_title = match inherited_auto_title {
+                    Some(title) => Some(title),
+                    None => Session::load_native_auto_title(db, s)?,
                 };
-                let current_message = one(
+                Session {
+                    auto_title,
+                    ..Session::default()
+                }
+            } else {
+                let mut loaded = Session::load_native(db, s, source, &lead)?;
+                if loaded.auto_title.is_none() {
+                    loaded.auto_title = inherited_auto_title;
+                }
+                loaded
+            };
+            let current_message = one(
+                db,
+                "SELECT id,role,content,attachments AS 'attachments:json'
+                 FROM messages WHERE requirement=? AND id=?",
+                params![s, source],
+            )?;
+            let session_capsule = capsule::load_capsule(db, s)?;
+            let prior_msg_id = prior_message_id(db, s, source)?;
+            let wm_msg_id = session_capsule
+                .as_ref()
+                .map_or(0, |rec| rec.watermarks.message_id);
+            let wm_tl_id = session_capsule
+                .as_ref()
+                .map_or(0, |rec| rec.watermarks.timeline_id);
+            let (history, completed_tasks, repo_memory) = if session.thread.is_none() {
+                let latest_lead_id: Option<i64> = db
+                    .query_row(
+                        "SELECT id FROM messages
+                         WHERE requirement=?1 AND id<?2 AND id>?3 AND role!='user'
+                         ORDER BY id DESC LIMIT 1",
+                        params![s, source, wm_msg_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let history = rows(
                     db,
                     "SELECT id,role,content,attachments AS 'attachments:json'
-                     FROM messages WHERE requirement=? AND id=?",
-                    params![s, source],
+                     FROM (SELECT id,role,CASE WHEN id=?1 THEN content ELSE substr(content,1,?2) END AS content,attachments
+                           FROM messages WHERE requirement=?3 AND id<?4 AND id>?5
+                           ORDER BY id DESC LIMIT ?6)
+                     ORDER BY id ASC",
+                    params![
+                        latest_lead_id,
+                        sql_cap,
+                        s,
+                        source,
+                        wm_msg_id,
+                        NATIVE_HISTORY_LIMIT as i64
+                    ],
                 )?;
-                let (history, completed_tasks, repo_memory) = if session.thread.is_none() {
-                    let latest_lead_id: Option<i64> = db
-                        .query_row(
-                            "SELECT id FROM messages
-                             WHERE requirement=? AND id<? AND role!='user'
-                             ORDER BY id DESC LIMIT 1",
-                            params![s, source],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    let history = rows(
-                        db,
-                        "SELECT id,role,content,attachments AS 'attachments:json'
-                         FROM (SELECT id,role,CASE WHEN id=? THEN content ELSE substr(content,1,?) END AS content,attachments
-                               FROM messages WHERE requirement=? AND id<?
-                               ORDER BY id DESC LIMIT ?)
-                         ORDER BY id ASC",
-                        params![
-                            latest_lead_id,
-                            sql_cap,
-                            s,
-                            source,
-                            NATIVE_HISTORY_LIMIT as i64
-                        ],
-                    )?;
-                    let completed_tasks = rows(
-                        db,
-                        "WITH latest_summary AS (
-                             SELECT task, id, json_extract(event,'$.text') AS summary,
-                                    ROW_NUMBER() OVER (PARTITION BY task ORDER BY id DESC) AS rn
-                             FROM timeline
-                             WHERE requirement=?1 AND task IS NOT NULL AND json_extract(event,'$.kind')='summary'
-                         )
-                         SELECT plan_key, title, workspace, summary
-                         FROM (
-                             SELECT t.plan_key,
-                                    t.definition->>'$.title' AS title,
-                                    coalesce(t.definition->>'$.workspace','worktree') AS workspace,
-                                    ls.summary AS summary,
-                                    coalesce(ls.id, 0) AS summary_id,
-                                    t.ordinal,
-                                    t.rowid AS task_rowid
-                             FROM tasks t
-                             JOIN latest_summary ls ON ls.task=t.id AND ls.rn=1
-                             WHERE t.requirement=?1
-                               AND t.enabled=1
-                               AND t.state='artifact_ready'
-                               AND ls.summary IS NOT NULL
-                               AND trim(ls.summary, char(9, 10, 13, 32)) != ''
-                             ORDER BY summary_id DESC, t.ordinal DESC, t.rowid DESC
-                             LIMIT ?2
-                         )
-                         ORDER BY summary_id ASC, ordinal ASC, task_rowid ASC",
-                        params![s, NATIVE_COMPLETED_TASKS_LIMIT as i64],
-                    )?;
-                    let (mem_items, mem_chars) = if compact {
-                        (
-                            NATIVE_COMPACT_REPO_MEMORY_MAX_ITEMS,
-                            NATIVE_COMPACT_REPO_MEMORY_MAX_CHARS,
-                        )
-                    } else {
-                        (NATIVE_REPO_MEMORY_MAX_ITEMS, NATIVE_REPO_MEMORY_MAX_CHARS)
-                    };
-                    let repo_memory =
-                        memory::active_memories_for_context(db, &self.root, mem_items, mem_chars)?;
-                    (history, completed_tasks, repo_memory)
-                } else {
+                let completed_tasks = rows(
+                    db,
+                    "WITH latest_summary AS (
+                         SELECT task, id, json_extract(event,'$.text') AS summary,
+                                ROW_NUMBER() OVER (PARTITION BY task ORDER BY id DESC) AS rn
+                         FROM timeline
+                         WHERE requirement=?1 AND task IS NOT NULL AND json_extract(event,'$.kind')='summary'
+                     )
+                     SELECT plan_key, title, workspace, summary, summary_id
+                     FROM (
+                         SELECT t.plan_key,
+                                t.definition->>'$.title' AS title,
+                                coalesce(t.definition->>'$.workspace','worktree') AS workspace,
+                                ls.summary AS summary,
+                                coalesce(ls.id, 0) AS summary_id,
+                                t.ordinal,
+                                t.rowid AS task_rowid
+                         FROM tasks t
+                         JOIN latest_summary ls ON ls.task=t.id AND ls.rn=1
+                         WHERE t.requirement=?1
+                           AND t.enabled=1
+                           AND t.state='artifact_ready'
+                           AND ls.summary IS NOT NULL
+                           AND trim(ls.summary, char(9, 10, 13, 32)) != ''
+                           AND (?3 = 0 OR ls.id > ?3)
+                         ORDER BY summary_id DESC, t.ordinal DESC, t.rowid DESC
+                         LIMIT ?2
+                     )
+                     ORDER BY summary_id ASC, ordinal ASC, task_rowid ASC",
+                    params![s, NATIVE_COMPLETED_TASKS_LIMIT as i64, wm_tl_id],
+                )?;
+                let (mem_items, mem_chars) = if compact {
                     (
-                        Vec::new(),
-                        Vec::new(),
-                        memory::MemoryContextSlice::default(),
+                        NATIVE_COMPACT_REPO_MEMORY_MAX_ITEMS,
+                        NATIVE_COMPACT_REPO_MEMORY_MAX_CHARS,
                     )
+                } else {
+                    (NATIVE_REPO_MEMORY_MAX_ITEMS, NATIVE_REPO_MEMORY_MAX_CHARS)
                 };
-                Ok((
-                    lead,
-                    session,
-                    current_message,
-                    history,
-                    completed_tasks,
-                    repo_memory,
-                ))
-            },
-        )?;
+                let repo_memory =
+                    memory::active_memories_for_context(db, &self.root, mem_items, mem_chars)?;
+                (history, completed_tasks, repo_memory)
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    memory::MemoryContextSlice::default(),
+                )
+            };
+            Ok((
+                lead,
+                session,
+                current_message,
+                session_capsule,
+                prior_msg_id,
+                history,
+                completed_tasks,
+                repo_memory,
+            ))
+        })?;
         let image_dir = tempfile::tempdir()?;
         let images = prepare_attachments(st, &mut current_message, image_dir.path(), true)?;
         let text_attachments: Vec<String> = current_message["attachments"]
@@ -453,11 +529,46 @@ impl Analysis {
             current_message["content"].as_str().unwrap_or(""),
             &text_attachments,
         );
+        if recovery.is_none() && !capsule_rebuilt && session.thread.is_some() {
+            let current_chars = current_prompt.chars().count() as u64;
+            let window = session.window();
+            if window.should_rebuild(current_chars) {
+                let allow_llm_extract = window.allows_hot_capsule_extract();
+                if allow_llm_extract {
+                    let gate = st.gate("session", s);
+                    let _guard = gate.lock().expect("session lock poisoned");
+                    st.write_silent(|db| {
+                        self.current(db)?;
+                        ensure!(!self.cancel.is_cancelled(), "已停止");
+                        ensure!(storage::invalidate(db, s, &self.token)?, "分析已被替换");
+                        Ok(())
+                    })?;
+                }
+                let prev_wm = session_capsule
+                    .as_ref()
+                    .map_or_default(|rec| rec.watermarks);
+                return Ok(PrepareStep::RebuildCapsule(Box::new(HotCapsulePlan {
+                    lead,
+                    policy: CodexPolicy::NativeDirect,
+                    native: true,
+                    hot_session: session,
+                    allow_llm_extract,
+                    hot_watermarks: capsule::CapsuleWatermarks {
+                        message_id: prev_wm.message_id.max(prior_msg_id),
+                        post_id: prev_wm.post_id,
+                        timeline_id: prev_wm.timeline_id,
+                    },
+                    max_seen_observation_id: None,
+                    prior_message_id: prior_msg_id,
+                })));
+            }
+        }
         let (prompt, sync_mode) = if session.thread.is_some() {
             (current_prompt, "resume")
         } else {
             let (prompt, has_history) = build_native_fallback_prompt(
                 &repo_memory,
+                session_capsule.as_ref(),
                 history,
                 &completed_tasks,
                 current_prompt,
@@ -479,11 +590,11 @@ impl Analysis {
         })?;
         cleanup(st, removed);
         self.provider_session = session;
-        Ok(Prepared {
+        Ok(PrepareStep::Ready(Prepared {
             _attachments: image_dir,
             images,
             lead,
             mode: PreparedMode::NativeDirect { prompt, sync_mode },
-        })
+        }))
     }
 }
