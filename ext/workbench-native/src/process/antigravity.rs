@@ -3406,6 +3406,10 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 Some(instruction) = async { self.control.as_mut()?.channel.recv().await },
                     if state == Some(ControlState::Idle) && prompt_completed.is_none() =>
                 {
+                    if !events.received && matches!(instruction, TaskInstruction::AppendBoard { .. }) {
+                        self.control.as_mut().expect("active task").defer_board();
+                        continue;
+                    }
                     match self.append_prompt(instruction, &prompt_pending).await {
                         AppendOutcome::Deferred => {
                             self.control.as_mut().expect("active task").defer_board();

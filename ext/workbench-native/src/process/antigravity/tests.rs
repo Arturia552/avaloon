@@ -454,6 +454,67 @@ async fn open_failure_is_not_started_but_lost_prompt_response_is_unknown() {
     ));
 }
 
+fn signal_start(started: &tokio::sync::Notify) -> impl FnMut(Value) + '_ {
+    move |event| {
+        if event["kind"] == "turn_received" {
+            started.notify_one();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_board_append_is_deferred_until_first_prompt_update() -> Result<()> {
+    let server = acp_server(
+        r#"
+        if (method === 'release') {
+            assert.ok(state.original);
+            state.released = true;
+            return send({method:'session/update', params:{sessionId:state.sessionId,
+                update:{sessionUpdate:'agent_thought_chunk', content:{type:'text', text:'working'}}}});
+        }
+        assert.equal(method, 'session/prompt');
+        if (!state.original) {
+            state.original = id;
+            state.sessionId = params.sessionId;
+            return;
+        }
+        assert.equal(state.released, true, 'second prompt before first response');
+        assert.equal(params.sessionId, state.sessionId);
+        assert.equal(params.prompt[0].text, 'mention');
+        send({id, result:{stopReason:'end_turn'}});
+        send({method:'session/update', params:{sessionId:state.sessionId,
+            update:{sessionUpdate:'agent_message_chunk', content:{type:'text', text:'original'}}}});
+        send({id:state.original, result:{stopReason:'end_turn'}});
+        "#,
+    );
+    let manager = Manager::new();
+    let peer = manager.connect_session(server.clone()).await?;
+    let cancel = Cancellation::default();
+    let (sender, control) = TaskControl::channel(&cancel);
+    let mention = || TaskInstruction::AppendBoard {
+        prompt: "mention".into(),
+    };
+    let mut first = sender.notify(mention(), &cancel).expect("active task");
+    let started = tokio::sync::Notify::new();
+    let execute = controlled_prompt(&manager, server, control, &cancel, signal_start(&started));
+    let deliver = async {
+        assert_eq!(first.recv().await, Some(TaskControlEvent::Deferred));
+        assert_eq!(first.recv().await, None);
+        peer.client().notify("release", json!({})).await?;
+        started.notified().await;
+        let mut retry = sender.notify(mention(), &cancel).expect("active task");
+        assert_eq!(retry.recv().await, Some(TaskControlEvent::Appended));
+        assert_eq!(retry.recv().await, None);
+        Ok(())
+    };
+    let (reply, ()) = timeout(Duration::from_secs(5), async {
+        tokio::try_join!(execute, deliver)
+    })
+    .await??;
+    assert_eq!(reply, "original");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn board_failure_preserves_prompt_and_control() -> Result<()> {
     let server = acp_server(
@@ -481,8 +542,10 @@ async fn board_failure_preserves_prompt_and_control() -> Result<()> {
     let cancel = Cancellation::default();
     let (sender, control) = TaskControl::channel(&cancel);
     let manager = Manager::new();
-    let execute = controlled_prompt(&manager, server, control, &cancel, |_| {});
+    let started = tokio::sync::Notify::new();
+    let execute = controlled_prompt(&manager, server, control, &cancel, signal_start(&started));
     let deliver = async {
+        started.notified().await;
         for (text, expected) in [
             ("reject", TaskControlEvent::Deferred),
             ("timeout", TaskControlEvent::Deferred),
@@ -532,7 +595,10 @@ async fn late_terminal_does_not_clear_an_earlier_timed_out_board_append() -> Res
     let manager = Manager::new();
     let cancel = Cancellation::default();
     let (sender, control) = TaskControl::channel(&cancel);
+    let started = tokio::sync::Notify::new();
+    let execute = controlled_prompt(&manager, server, control, &cancel, signal_start(&started));
     let deliver = async {
+        started.notified().await;
         for text in ["timeout", "late"] {
             let mut receipt = sender
                 .notify(
@@ -547,10 +613,7 @@ async fn late_terminal_does_not_clear_an_earlier_timed_out_board_append() -> Res
         }
     };
     let (result, ()) = timeout(Duration::from_secs(8), async {
-        tokio::join!(
-            controlled_prompt(&manager, server, control, &cancel, |_| {}),
-            deliver
-        )
+        tokio::join!(execute, deliver)
     })
     .await?;
     assert_eq!(
@@ -605,22 +668,24 @@ async fn original_finishes_before_board_append_requires_terminal_or_close() -> R
             tx.send((target.clone(), event))?;
             Ok(())
         }));
-        let mut receipt = sender
-            .notify(
-                TaskInstruction::AppendBoard {
-                    prompt: "mention".into(),
-                },
-                &cancel,
-            )
-            .expect("active task");
+        let mut receipt = None;
         let mut published = false;
         let result = timeout(
             Duration::from_secs(5),
             controlled_prompt(&manager, server, control, &cancel, |event| {
-                published |= event["kind"] == "final_answer"
+                if event["kind"] == "turn_received" {
+                    receipt = sender.notify(
+                        TaskInstruction::AppendBoard {
+                            prompt: "mention".into(),
+                        },
+                        &cancel,
+                    );
+                }
+                published |= event["kind"] == "final_answer";
             }),
         )
         .await?;
+        let mut receipt = receipt.expect("active task");
         assert_eq!(receipt.recv().await, Some(TaskControlEvent::Deferred));
         assert_eq!(receipt.recv().await, None);
         let (target, event) = targets.try_recv()?;
