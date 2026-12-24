@@ -3452,3 +3452,232 @@ fn runtime_compact_recovery_caps_at_max_retries_and_rejects_codex_thread_reuse()
         Ok(())
     })
 }
+
+#[test]
+fn proactive_cross_task_direct_rollover_and_in_flight_correction_window_deliver_cleanly()
+-> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    let state_slot = Arc::new(std::sync::OnceLock::<std::sync::Weak<State>>::new());
+    let m_hot_slot = Arc::new(std::sync::OnceLock::<i64>::new());
+    let xdir_calls = Arc::new(AtomicUsize::new(0));
+    let hotcorr_calls = Arc::new(AtomicUsize::new(0));
+    {
+        let state_slot = Arc::clone(&state_slot);
+        let m_hot_slot = Arc::clone(&m_hot_slot);
+        let xdir_calls = Arc::clone(&xdir_calls);
+        let hotcorr_calls = Arc::clone(&hotcorr_calls);
+        Arc::get_mut(&mut st).unwrap().agent.mock_session = Some(Box::new(
+            move |_, inv, session, _, mut control, _, emit| {
+                let st_ref = state_slot
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .context("missing test state")?;
+                if inv.schema.is_some() {
+                    hotcorr_calls.fetch_add(1, Ordering::SeqCst);
+                    ensure!(
+                        matches!(session, process::AgentSession::Resume { thread, .. } if thread == "th-hotcorr-old"),
+                        "expected hot extraction on th-hotcorr-old"
+                    );
+                    let mid = st_ref.write_silent(|db| -> Result<i64> {
+                        db.execute(
+                            "INSERT INTO messages(requirement,role,content,target_task_id,delivery_status,correction)
+                             VALUES('s_hotcorr','user','热提取窗口期到达的修正','s_hotcorr-ro','queuedForNextRun','{\"retryCount\":0,\"missedAttempts\":[],\"sourceMessages\":[]}')",
+                            [],
+                        )?;
+                        Ok(db.last_insert_rowid())
+                    })?;
+                    let _ = m_hot_slot.set(mid);
+                    st_ref.notify(&format!("intervention:s_hotcorr-ro:{mid}"));
+                    return Ok(json!({
+                        "summary": "已定位核心模块",
+                        "completed": ["排查入口逻辑"],
+                        "keyFindings": ["需兼容旧字段"],
+                        "pitfalls": [],
+                        "remaining": ["完成最终复核"]
+                    })
+                    .to_string());
+                }
+                let spec: Value = serde_json::from_str(
+                    inv.prompt.lines().last().context("missing task spec")?,
+                )?;
+                match field(&spec, "key")? {
+                    "xdir_new" => {
+                        xdir_calls.fetch_add(1, Ordering::SeqCst);
+                        ensure!(matches!(session, process::AgentSession::New));
+                        ensure!(
+                            inv.prompt.contains("旧直改任务前序摘要"),
+                            "missing cross-task previous summary in prompt"
+                        );
+                        ensure!(
+                            inv.prompt.contains("legacy_direct.txt"),
+                            "missing cross-task previous files fallback in prompt"
+                        );
+                        emit(json!({"kind": "thread", "thread": "th-xdir-new"}));
+                        Ok("跨任务直改续作完成".into())
+                    }
+                    "ro" => {
+                        hotcorr_calls.fetch_add(1, Ordering::SeqCst);
+                        ensure!(matches!(session, process::AgentSession::New));
+                        ensure!(inv.prompt.contains("已定位核心模块"));
+                        let rt = tokio::runtime::Handle::current();
+                        let ctrl = control.as_mut().context("missing TaskControl")?;
+                        let instr = rt
+                            .block_on(tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                ctrl.recv(),
+                            ))?
+                            .context("expected in-flight correction from hot-extract window")?;
+                        match instr {
+                            process::TaskInstruction::Append { prompt, .. } => {
+                                ensure!(prompt.contains("热提取窗口期到达的修正"));
+                                ctrl.report(process::TaskControlEvent::Appended);
+                            }
+                            other => bail!("unexpected instruction: {other:?}"),
+                        }
+                        let mid = *m_hot_slot.get().expect("m_hot id seeded");
+                        emit(json!({"kind": "thread", "thread": "th-hotcorr-new"}));
+                        Ok(format!(
+                            "已完成窗口期修正\n---CORRECTIONS---\n[{{\"id\":{mid},\"status\":\"applied\",\"summary\":\"已立即落实窗口期修正\"}}]"
+                        ))
+                    }
+                    other => bail!("unexpected key {other}"),
+                }
+            },
+        ));
+    }
+    let _ = state_slot.set(Arc::downgrade(&st));
+    refresh_meta(&st, &root)?;
+
+    st.write(&root, |db| {
+        // Part A: Cross-task Direct reuse where prev_run["task"] != tid at >= 92%.
+        seed_workspace_session(db, &root, &base, "s_xdir", &[])?;
+        let xdir_src_msg: i64 = db.query_row(
+            "SELECT id FROM messages WHERE requirement='s_xdir' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let old_dir_spec = json!({
+            "key": "xdir_old",
+            "title": "旧直改任务",
+            "delivery": "旧直改交付",
+            "dependsOn": [],
+            "paths": ["legacy_direct.txt"],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "direct"
+        });
+        let new_dir_spec = json!({
+            "key": "xdir_new",
+            "title": "新直改返修",
+            "delivery": "跨任务续作直改",
+            "dependsOn": [],
+            "paths": ["legacy_direct.txt"],
+            "reusePaths": [],
+            "reuseAttempt": "att-old-dir",
+            "workspace": "direct"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled,current_attempt,dir)
+             VALUES('s_xdir-old','s_xdir',?1,'xdir_old',?2,0,'superseded',0,'att-old-dir',?3)",
+            params![xdir_src_msg, old_dir_spec.to_string(), root],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+             VALUES('s_xdir-new','s_xdir',?1,'xdir_new',?2,1,'waiting',1)",
+            params![xdir_src_msg, new_dir_spec.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider)
+             VALUES('att-old-dir','s_xdir-old','th-old-dir','','[]','codex')",
+            [],
+        )?;
+        log(
+            db,
+            "s_xdir",
+            Some("s_xdir-old"),
+            Some("att-old-dir"),
+            &json!({"kind": "context_usage", "used": 94_000, "size": 100_000}),
+        )?;
+        log(
+            db,
+            "s_xdir",
+            Some("s_xdir-old"),
+            Some("att-old-dir"),
+            &json!({"kind": "summary", "text": "旧直改任务前序摘要"}),
+        )?;
+        log(
+            db,
+            "s_xdir",
+            Some("s_xdir-old"),
+            Some("att-old-dir"),
+            &json!({"kind": "files", "files": [{"path": "legacy_direct.txt", "kind": "add"}]}),
+        )?;
+
+        // Part B: Readonly Resume at 80% receives a correction during hot extraction window.
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s_hotcorr",
+            &[("ro", TaskWorkspace::Readonly, &[], &[])],
+        )?;
+        db.execute(
+            "UPDATE tasks SET current_attempt='att-hotcorr-prev', dir=?1 WHERE id='s_hotcorr-ro'",
+            [&root],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider)
+             VALUES('att-hotcorr-prev','s_hotcorr-ro','th-hotcorr-old','','[]','codex')",
+            [],
+        )?;
+        log(
+            db,
+            "s_hotcorr",
+            Some("s_hotcorr-ro"),
+            Some("att-hotcorr-prev"),
+            &json!({"kind": "context_usage", "used": 80_000, "size": 100_000}),
+        )?;
+        Ok(())
+    })?;
+
+    for sid in ["s_xdir", "s_hotcorr"] {
+        schedule(&st, &root, sid)?;
+        assert!(st.drain_timeout(sid, std::time::Duration::from_secs(20)), "{sid}");
+    }
+
+    assert_eq!(xdir_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hotcorr_calls.load(Ordering::SeqCst), 2);
+    let m_hot_id = *m_hot_slot.get().context("m_hot was not created")?;
+
+    st.read(|db| {
+        let xdir_task = one(
+            db,
+            "SELECT state, current_attempt FROM tasks WHERE id='s_xdir-new'",
+            [],
+        )?;
+        assert_eq!(xdir_task["state"], "artifact_ready", "{xdir_task}");
+        let xdir_att = field(&xdir_task, "current_attempt")?;
+        let xdir_ev: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_xdir' AND task='s_xdir-new' AND attempt=?
+               AND json_extract(event,'$.kind')='worker_context_rollover'
+             ORDER BY id DESC LIMIT 1",
+            [xdir_att],
+            |r| r.get(0),
+        )?;
+        assert_eq!(xdir_ev["source"], "deterministic");
+        assert_eq!(xdir_ev["reason"], "above_hot_ceiling");
+
+        let hot_task = one(db, "SELECT state FROM tasks WHERE id='s_hotcorr-ro'", [])?;
+        assert_eq!(hot_task["state"], "artifact_ready", "{hot_task}");
+        let m_hot = one(
+            db,
+            "SELECT correction AS 'correction:json' FROM messages WHERE id=?",
+            [m_hot_id],
+        )?;
+        assert_eq!(m_hot["correction"]["result"]["status"], "applied");
+        Ok(())
+    })
+}

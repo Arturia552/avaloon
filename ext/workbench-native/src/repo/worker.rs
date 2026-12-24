@@ -525,23 +525,34 @@ async fn watch_task_signals(
     let mut backoff = Duration::from_secs(1);
     let mut board_due = Instant::now() + coalesce;
     let mut pending = true;
+    let mut check_initial_corrections = true;
 
     loop {
-        let (check_corrections, check_board) = tokio::select! {
-            biased;
-            _ = &mut done => return Ok(None),
-            _ = sleep_until(board_due) => (false, true),
-            topic = topics.recv() => {
-                let (correction, board) = match topic {
-                    Ok(topic) => (topic.starts_with(&corr_prefix), topic.starts_with(&board_prefix)),
-                    Err(RecvError::Closed) => return Ok(None),
-                    Err(RecvError::Lagged(_)) => (true, true),
-                };
-                if board && !pending {
-                    pending = true;
-                    board_due = Instant::now() + coalesce;
+        let (check_corrections, check_board) = if std::mem::take(&mut check_initial_corrections) {
+            if !matches!(
+                done.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ) {
+                return Ok(None);
+            }
+            (true, false)
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut done => return Ok(None),
+                _ = sleep_until(board_due) => (false, true),
+                topic = topics.recv() => {
+                    let (correction, board) = match topic {
+                        Ok(topic) => (topic.starts_with(&corr_prefix), topic.starts_with(&board_prefix)),
+                        Err(RecvError::Closed) => return Ok(None),
+                        Err(RecvError::Lagged(_)) => (true, true),
+                    };
+                    if board && !pending {
+                        pending = true;
+                        board_due = Instant::now() + coalesce;
+                    }
+                    (correction, false)
                 }
-                (correction, false)
             }
         };
 
@@ -1100,6 +1111,7 @@ async fn collect_workspace_rollover_state(
     dir: &Path,
     base: &str,
     spec_paths: &[String],
+    previous_task: Option<&str>,
     previous_attempt: Option<&str>,
     workspace: &WorkerWorkspace,
     budget_mode: crate::prompts::WorkerBudgetMode,
@@ -1204,6 +1216,7 @@ async fn collect_workspace_rollover_state(
             let snapshot_id = baseline.snapshot_id;
             let baseline_paths = baseline.paths.clone();
             let spec_paths = spec_paths.to_vec();
+            let previous_task = previous_task.map(str::to_owned);
             let previous_attempt = previous_attempt.map(str::to_owned);
             let cancel = cancel.clone();
             let max_chars = status_cap + diff_cap;
@@ -1238,6 +1251,7 @@ async fn collect_workspace_rollover_state(
                 if let Some(prev_att) = previous_attempt.as_deref()
                     && prev_att != attempt
                 {
+                    let source_task = previous_task.as_deref().unwrap_or(&tid);
                     let prev_files: Option<Value> = st.read(|db| {
                         Ok(db
                             .query_row(
@@ -1245,7 +1259,7 @@ async fn collect_workspace_rollover_state(
                                  WHERE requirement=?1 AND task=?2 AND attempt=?3
                                    AND json_extract(event,'$.kind')='files'
                                  ORDER BY id DESC LIMIT 1",
-                                params![s, tid, prev_att],
+                                params![s, source_task, prev_att],
                                 |r| r.get(0),
                             )
                             .optional()?
@@ -1277,6 +1291,7 @@ fn build_deterministic_worker_summary(
     s: &str,
     tid: &str,
     task_key: &str,
+    source_task: &str,
     source_attempt: Option<&str>,
     attempt_start_board_watermark: i64,
     include_delivered_mentions: bool,
@@ -1290,7 +1305,7 @@ fn build_deterministic_worker_summary(
     let mut out = String::new();
 
     let latest_summary = match source_attempt {
-        Some(att) => latest_attempt_summary(db, s, tid, att)?,
+        Some(att) => latest_attempt_summary(db, s, source_task, att)?,
         None => None,
     }
     .or_else(|| {
@@ -1299,7 +1314,7 @@ fn build_deterministic_worker_summary(
              WHERE requirement = ?1 AND task = ?2
                AND json_extract(event, '$.kind') = 'summary'
              ORDER BY id DESC LIMIT 1",
-            params![s, tid],
+            params![s, source_task],
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()
@@ -1323,7 +1338,7 @@ fn build_deterministic_worker_summary(
              WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
                AND json_extract(event, '$.kind') IN ('plan','commentary','partial_answer','final_answer','command','files','error')
              ORDER BY id DESC LIMIT ?4",
-            params![s, tid, att, WORKER_ROLLOVER_TIMELINE_EVENTS as i64],
+            params![s, source_task, att, WORKER_ROLLOVER_TIMELINE_EVENTS as i64],
         )?;
         events.reverse();
         let mut bullets = Vec::new();
@@ -3034,6 +3049,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
             } else {
                 None
             };
+            let mut topics = st.events.subscribe();
             let mut active_session_plan = session_plan;
             let mut is_fresh = matches!(active_session_plan, TaskSessionPlan::New);
             let fresh_without_reuse = is_fresh && spec.reuse_attempt.is_none();
@@ -3433,7 +3449,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => false,
                 };
                 let provider = worker.provider.clone();
-                let mut topics = st.events.subscribe();
                 let (mut images, mut system_prompt, mut prompt, mut initial_board_post_id) = {
                     let st = Arc::clone(&st);
                     let root = root.clone();
@@ -3500,6 +3515,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     TaskSessionPlan::New => None,
                 };
                 if let Some((window, prev_run, was_fork)) = proactive_rollover {
+                    let prev_task = prev_run["task"].as_str().map(str::to_owned);
                     let prev_attempt = prev_run["attempt"].as_str().map(str::to_owned);
                     let prev_thread = prev_run["thread"].as_str().map(str::to_owned);
                     let already_resumed = prev_run["already_resumed"] == 1;
@@ -3566,6 +3582,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         &dir,
                         &base,
                         &spec.paths,
+                        prev_task.as_deref(),
                         prev_attempt.as_deref(),
                         &workspace,
                         crate::prompts::WorkerBudgetMode::Normal,
@@ -3579,6 +3596,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         let s = s.clone();
                         let tid = tid.clone();
                         let task_key = spec.key.clone();
+                        let source_task = prev_task.clone().unwrap_or_else(|| tid.clone());
                         let prev_att = prev_attempt.clone();
                         tokio::task::spawn_blocking(move || {
                             st.read(|db| {
@@ -3587,6 +3605,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     &s,
                                     &tid,
                                     &task_key,
+                                    &source_task,
                                     prev_att.as_deref(),
                                     attempt_start_board_watermark,
                                     false,
@@ -3676,7 +3695,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     active_session_plan = TaskSessionPlan::New;
                     is_fresh = true;
                     resuming = false;
-                    topics = st.events.subscribe();
                     let (
                         next_images,
                         next_system,
@@ -3984,6 +4002,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     match reply {
                         Ok(reply) => break (reply, received, initial_board_post_id),
                         Err(local_err) => {
+                            let next_topics = st.events.subscribe();
                             let has_queued_correction = {
                                 let st = Arc::clone(&st);
                                 let s = s.clone();
@@ -4028,6 +4047,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     &base,
                                     &spec.paths,
                                     None,
+                                    None,
                                     &workspace,
                                     crate::prompts::WorkerBudgetMode::Compact,
                                     &cancel,
@@ -4046,6 +4066,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                                 &s,
                                                 &tid,
                                                 &task_key,
+                                                &tid,
                                                 Some(&attempt),
                                                 attempt_start_board_watermark,
                                                 true,
@@ -4109,7 +4130,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 active_session_plan = TaskSessionPlan::New;
                                 is_fresh = true;
                                 resuming = false;
-                                topics = st.events.subscribe();
+                                topics = next_topics;
                                 let (
                                     next_images,
                                     next_system,
