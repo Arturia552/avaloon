@@ -62,6 +62,14 @@ CREATE INDEX timeline_verification ON timeline(requirement,id DESC)
     WHERE json_extract(event,'$.kind')='verification';
 CREATE INDEX timeline_conflict_resolved ON timeline(requirement,id DESC)
     WHERE task IS NULL AND json_extract(event,'$.kind')='conflict_resolved';
+CREATE TABLE timeline_outputs(
+    timeline_id INTEGER PRIMARY KEY REFERENCES timeline(id) ON DELETE CASCADE,
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL CHECK(length(content)>0),
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX timeline_outputs_session ON timeline_outputs(requirement,timeline_id);
 CREATE TABLE receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,owner TEXT NOT NULL) STRICT;
 CREATE TABLE composer_predict_config(
     id INTEGER PRIMARY KEY CHECK(id=1),
@@ -251,6 +259,7 @@ BEGIN
 END;
 CREATE TRIGGER timeline_fts_ad AFTER DELETE ON timeline BEGIN
     DELETE FROM timeline_fts WHERE rowid=OLD.id;
+    DELETE FROM timeline_outputs_fts WHERE rowid=OLD.id;
 END;
 CREATE TRIGGER timeline_fts_au AFTER UPDATE OF requirement,event ON timeline BEGIN
     DELETE FROM timeline_fts WHERE rowid=OLD.id;
@@ -288,6 +297,26 @@ CREATE TRIGGER timeline_fts_au AFTER UPDATE OF requirement,event ON timeline BEG
         )) > 0;
 END;
 
+CREATE VIRTUAL TABLE timeline_outputs_fts USING fts5(
+    timeline_id UNINDEXED,
+    requirement UNINDEXED,
+    kind UNINDEXED,
+    content,
+    tokenize='trigram'
+);
+CREATE TRIGGER timeline_outputs_fts_ai AFTER INSERT ON timeline_outputs BEGIN
+    INSERT INTO timeline_outputs_fts(rowid,timeline_id,requirement,kind,content)
+    VALUES(NEW.timeline_id,NEW.timeline_id,NEW.requirement,NEW.kind,NEW.content);
+END;
+CREATE TRIGGER timeline_outputs_fts_ad AFTER DELETE ON timeline_outputs BEGIN
+    DELETE FROM timeline_outputs_fts WHERE rowid=OLD.timeline_id;
+END;
+CREATE TRIGGER timeline_outputs_fts_au AFTER UPDATE OF requirement,kind,content ON timeline_outputs BEGIN
+    DELETE FROM timeline_outputs_fts WHERE rowid=OLD.timeline_id;
+    INSERT INTO timeline_outputs_fts(rowid,timeline_id,requirement,kind,content)
+    VALUES(NEW.timeline_id,NEW.timeline_id,NEW.requirement,NEW.kind,NEW.content);
+END;
+
 CREATE VIRTUAL TABLE repo_memories_fts USING fts5(
     memory_id UNINDEXED,
     root UNINDEXED,
@@ -319,6 +348,7 @@ CREATE TRIGGER sessions_fts_bd BEFORE DELETE ON sessions BEGIN
     DELETE FROM messages_fts WHERE requirement=OLD.id;
     DELETE FROM board_posts_fts WHERE requirement=OLD.id;
     DELETE FROM timeline_fts WHERE requirement=OLD.id;
+    DELETE FROM timeline_outputs_fts WHERE requirement=OLD.id;
 END;
 
 CREATE TRIGGER projects_fts_bd BEFORE DELETE ON projects BEGIN
@@ -326,4 +356,5 @@ CREATE TRIGGER projects_fts_bd BEFORE DELETE ON projects BEGIN
     DELETE FROM messages_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
     DELETE FROM board_posts_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
     DELETE FROM timeline_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+    DELETE FROM timeline_outputs_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
 END;

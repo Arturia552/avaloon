@@ -13,7 +13,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 131;
+pub const SCHEMA: i64 = 132;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -411,7 +411,7 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=130)
+                    matches!(version, 120..=131)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
@@ -864,6 +864,67 @@ impl State {
                          SELECT id,root,title,body,
                             coalesce((SELECT group_concat(value, char(10)) FROM json_each(repo_memories.tags)), '')
                          FROM repo_memories;"#,
+                    )?;
+                }
+                if version < 132 {
+                    tx.execute_batch(
+                        r#"CREATE TABLE IF NOT EXISTS timeline_outputs(
+                            timeline_id INTEGER PRIMARY KEY REFERENCES timeline(id) ON DELETE CASCADE,
+                            requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                            kind TEXT NOT NULL,
+                            content TEXT NOT NULL CHECK(length(content)>0),
+                            created_at INTEGER NOT NULL
+                         ) STRICT;
+                         CREATE INDEX IF NOT EXISTS timeline_outputs_session ON timeline_outputs(requirement,timeline_id);
+
+                         CREATE VIRTUAL TABLE IF NOT EXISTS timeline_outputs_fts USING fts5(
+                            timeline_id UNINDEXED,
+                            requirement UNINDEXED,
+                            kind UNINDEXED,
+                            content,
+                            tokenize='trigram'
+                         );
+                         DROP TRIGGER IF EXISTS timeline_outputs_fts_ai;
+                         CREATE TRIGGER timeline_outputs_fts_ai AFTER INSERT ON timeline_outputs BEGIN
+                            INSERT INTO timeline_outputs_fts(rowid,timeline_id,requirement,kind,content)
+                            VALUES(NEW.timeline_id,NEW.timeline_id,NEW.requirement,NEW.kind,NEW.content);
+                         END;
+                         DROP TRIGGER IF EXISTS timeline_outputs_fts_ad;
+                         CREATE TRIGGER timeline_outputs_fts_ad AFTER DELETE ON timeline_outputs BEGIN
+                            DELETE FROM timeline_outputs_fts WHERE rowid=OLD.timeline_id;
+                         END;
+                         DROP TRIGGER IF EXISTS timeline_outputs_fts_au;
+                         CREATE TRIGGER timeline_outputs_fts_au AFTER UPDATE OF requirement,kind,content ON timeline_outputs BEGIN
+                            DELETE FROM timeline_outputs_fts WHERE rowid=OLD.timeline_id;
+                            INSERT INTO timeline_outputs_fts(rowid,timeline_id,requirement,kind,content)
+                            VALUES(NEW.timeline_id,NEW.timeline_id,NEW.requirement,NEW.kind,NEW.content);
+                         END;
+
+                         DROP TRIGGER IF EXISTS timeline_fts_ad;
+                         CREATE TRIGGER timeline_fts_ad AFTER DELETE ON timeline BEGIN
+                            DELETE FROM timeline_fts WHERE rowid=OLD.id;
+                            DELETE FROM timeline_outputs_fts WHERE rowid=OLD.id;
+                         END;
+
+                         DROP TRIGGER IF EXISTS sessions_fts_bd;
+                         CREATE TRIGGER sessions_fts_bd BEFORE DELETE ON sessions BEGIN
+                            DELETE FROM messages_fts WHERE requirement=OLD.id;
+                            DELETE FROM board_posts_fts WHERE requirement=OLD.id;
+                            DELETE FROM timeline_fts WHERE requirement=OLD.id;
+                            DELETE FROM timeline_outputs_fts WHERE requirement=OLD.id;
+                         END;
+                         DROP TRIGGER IF EXISTS projects_fts_bd;
+                         CREATE TRIGGER projects_fts_bd BEFORE DELETE ON projects BEGIN
+                            DELETE FROM repo_memories_fts WHERE root=OLD.root;
+                            DELETE FROM messages_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+                            DELETE FROM board_posts_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+                            DELETE FROM timeline_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+                            DELETE FROM timeline_outputs_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+                         END;
+
+                         DELETE FROM timeline_outputs_fts;
+                         INSERT INTO timeline_outputs_fts(rowid,timeline_id,requirement,kind,content)
+                         SELECT timeline_id,timeline_id,requirement,kind,content FROM timeline_outputs;"#,
                     )?;
                 }
                 ensure!(
@@ -1742,7 +1803,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 131);
+                assert_eq!(SCHEMA, 132);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -1809,6 +1870,7 @@ mod tests {
                         "repo_memories",
                         "session_capsules",
                         "session_observations",
+                        "timeline_outputs",
                     ] {
                         assert_eq!(
                             table_columns(db, table)?,
@@ -1962,7 +2024,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 131);
+            assert_eq!(SCHEMA, 132);
             assert_fk_clean(db)?;
 
             for table in [
@@ -1972,9 +2034,11 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
                 "repo_memories",
                 "session_capsules",
                 "session_observations",
+                "timeline_outputs",
                 "messages_fts",
                 "board_posts_fts",
                 "timeline_fts",
+                "timeline_outputs_fts",
                 "repo_memories_fts",
             ] {
                 let exists: bool = db.query_row(
@@ -2165,10 +2229,15 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
              DROP TRIGGER IF EXISTS timeline_fts_ai;
              DROP TRIGGER IF EXISTS timeline_fts_ad;
              DROP TRIGGER IF EXISTS timeline_fts_au;
+             DROP TRIGGER IF EXISTS timeline_outputs_fts_ai;
+             DROP TRIGGER IF EXISTS timeline_outputs_fts_ad;
+             DROP TRIGGER IF EXISTS timeline_outputs_fts_au;
              DROP TABLE IF EXISTS messages_fts;
              DROP TABLE IF EXISTS board_posts_fts;
              DROP TABLE IF EXISTS timeline_fts;
+             DROP TABLE IF EXISTS timeline_outputs_fts;
              DROP TABLE IF EXISTS repo_memories_fts;
+             DROP TABLE IF EXISTS timeline_outputs;
              DROP TABLE IF EXISTS session_observations;
              DROP TABLE IF EXISTS session_capsules;
              DROP TABLE repo_memories;
@@ -2369,10 +2438,15 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
              DROP TRIGGER IF EXISTS timeline_fts_ai;
              DROP TRIGGER IF EXISTS timeline_fts_ad;
              DROP TRIGGER IF EXISTS timeline_fts_au;
+             DROP TRIGGER IF EXISTS timeline_outputs_fts_ai;
+             DROP TRIGGER IF EXISTS timeline_outputs_fts_ad;
+             DROP TRIGGER IF EXISTS timeline_outputs_fts_au;
              DROP TABLE IF EXISTS messages_fts;
              DROP TABLE IF EXISTS board_posts_fts;
              DROP TABLE IF EXISTS timeline_fts;
+             DROP TABLE IF EXISTS timeline_outputs_fts;
              DROP TABLE IF EXISTS repo_memories_fts;
+             DROP TABLE IF EXISTS timeline_outputs;
              DROP TABLE IF EXISTS session_observations;
              DROP TABLE IF EXISTS session_capsules;
              ALTER TABLE board_cursors DROP COLUMN last_delivered_post_id;
@@ -2518,13 +2592,18 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
              DROP TRIGGER timeline_fts_ai;
              DROP TRIGGER timeline_fts_ad;
              DROP TRIGGER timeline_fts_au;
+             DROP TRIGGER timeline_outputs_fts_ai;
+             DROP TRIGGER timeline_outputs_fts_ad;
+             DROP TRIGGER timeline_outputs_fts_au;
              DROP TRIGGER repo_memories_fts_ai;
              DROP TRIGGER repo_memories_fts_ad;
              DROP TRIGGER repo_memories_fts_au;
              DROP TABLE messages_fts;
              DROP TABLE board_posts_fts;
              DROP TABLE timeline_fts;
+             DROP TABLE timeline_outputs_fts;
              DROP TABLE repo_memories_fts;
+             DROP TABLE timeline_outputs;
              DROP TABLE session_observations;
              DROP TABLE session_capsules;
              INSERT INTO projects(root) VALUES('/repo130'), ('/repo-del');
@@ -2604,16 +2683,18 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 131);
+            assert_eq!(SCHEMA, 132);
             assert_fk_clean(db)?;
 
             fresh_st.read(|fresh_db| {
                 for table in [
                     "session_capsules",
                     "session_observations",
+                    "timeline_outputs",
                     "messages_fts",
                     "board_posts_fts",
                     "timeline_fts",
+                    "timeline_outputs_fts",
                     "repo_memories_fts",
                 ] {
                     assert_eq!(

@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt::{self, Write as _},
     str::FromStr,
 };
@@ -30,6 +30,7 @@ const MAX_QUERY_TERMS: usize = 24;
 
 const VERIFICATION_KINDS_SQL: &str =
     "('verification','verification_decision','verification_repair')";
+const FULL_OUTPUT_HEADER: &str = "\nfullOutput:\n";
 
 /// Error returned when parsing a recall enum string fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,22 +680,50 @@ enum TimelineKindFilter {
     NonVerificationOnly,
 }
 
-fn search_timeline(
+fn append_timeline_kind_filter(sql: &mut String, col: &str, kind_filter: TimelineKindFilter) {
+    match kind_filter {
+        TimelineKindFilter::All => {}
+        TimelineKindFilter::VerificationOnly => {
+            let _ = write!(sql, " AND {col} IN {VERIFICATION_KINDS_SQL}");
+        }
+        TimelineKindFilter::NonVerificationOnly => {
+            let _ = write!(sql, " AND {col} NOT IN {VERIFICATION_KINDS_SQL}");
+        }
+    }
+}
+
+fn merge_timeline_hit(dedup: &mut HashMap<i64, ScoredHit>, id: i64, candidate: ScoredHit) {
+    match dedup.entry(id) {
+        Entry::Vacant(slot) => {
+            slot.insert(candidate);
+        }
+        Entry::Occupied(mut slot) => {
+            if candidate.rank_score < slot.get().rank_score {
+                slot.insert(candidate);
+            }
+        }
+    }
+}
+
+fn search_timeline_events(
     db: &Connection,
     requirement: &str,
     parsed: &ParsedQuery,
     query: &ContextSearchQuery,
     kind_filter: TimelineKindFilter,
     bucket_limit: usize,
-    out: &mut Vec<ScoredHit>,
+    dedup: &mut HashMap<i64, ScoredHit>,
 ) -> Result<()> {
     let mut sql = String::new();
     let mut values: Vec<SqlValue> = Vec::new();
     if let Some(ref fts) = parsed.fts_expr {
         sql.push_str(
-            "SELECT t.id, timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at, bm25(timeline_fts)
+            "SELECT t.id, timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at,
+                    length(o.content), bm25(timeline_fts)
              FROM timeline_fts
              JOIN timeline t ON t.id = timeline_fts.rowid
+             LEFT JOIN timeline_outputs o
+               ON o.timeline_id = t.id AND o.requirement = t.requirement
              WHERE timeline_fts MATCH ? AND timeline_fts.requirement = ? AND t.requirement = ?",
         );
         values.push(SqlValue::Text(fts.clone()));
@@ -702,9 +731,12 @@ fn search_timeline(
         values.push(SqlValue::Text(requirement.to_owned()));
     } else {
         sql.push_str(
-            "SELECT t.id, timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at, 0.0
+            "SELECT t.id, timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at,
+                    length(o.content), 0.0
              FROM timeline t
              CROSS JOIN timeline_fts ON timeline_fts.rowid = t.id
+             LEFT JOIN timeline_outputs o
+               ON o.timeline_id = t.id AND o.requirement = t.requirement
              WHERE t.requirement = ?",
         );
         values.push(SqlValue::Text(requirement.to_owned()));
@@ -714,15 +746,7 @@ fn search_timeline(
         values.push(SqlValue::Text(term.clone()));
     }
 
-    match kind_filter {
-        TimelineKindFilter::All => {}
-        TimelineKindFilter::VerificationOnly => {
-            let _ = write!(sql, " AND timeline_fts.kind IN {VERIFICATION_KINDS_SQL}");
-        }
-        TimelineKindFilter::NonVerificationOnly => {
-            let _ = write!(sql, " AND timeline_fts.kind NOT IN {VERIFICATION_KINDS_SQL}");
-        }
-    }
+    append_timeline_kind_filter(&mut sql, "timeline_fts.kind", kind_filter);
     append_id_bounds(&mut sql, &mut values, "t.id", query);
     if parsed.fts_expr.is_some() {
         sql.push_str(" ORDER BY bm25(timeline_fts) ASC, t.id DESC");
@@ -749,29 +773,170 @@ fn search_timeline(
         let raw_event: String = row.get(3)?;
         let task_id: Option<String> = row.get(4)?;
         let at: i64 = row.get(5)?;
-        let bm25: f64 = row.get(6)?;
-        let (_, rendered) = render_timeline_event(&raw_event);
-        let total_chars = rendered.chars().count();
+        let full_output_chars = row
+            .get::<_, Option<i64>>(6)?
+            .and_then(|n| usize::try_from(n).ok());
+        let bm25: f64 = row.get(7)?;
+        let total_chars = timeline_total_chars(&raw_event, full_output_chars);
         let snippet = build_centered_snippet(&indexed_text, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
         let title = task_id.map(|tid| format!("{kind} ({tid})"));
-        out.push(ScoredHit {
-            rank_score: bm25_to_rank(bm25),
-            recency: at,
-            hit: ContextSearchHit {
-                source: RecallItemSource::Timeline,
-                id: id.to_string(),
-                kind,
-                title,
-                snippet,
-                total_chars,
-                created_at: Some(at),
+        merge_timeline_hit(
+            dedup,
+            id,
+            ScoredHit {
+                rank_score: bm25_to_rank(bm25),
+                recency: at,
+                hit: ContextSearchHit {
+                    source: RecallItemSource::Timeline,
+                    id: id.to_string(),
+                    kind,
+                    title,
+                    snippet,
+                    total_chars,
+                    created_at: Some(at),
+                },
             },
-        });
+        );
         matched += 1;
         if matched >= bucket_limit {
             break;
         }
     }
+    Ok(())
+}
+
+fn search_timeline_outputs(
+    db: &Connection,
+    requirement: &str,
+    parsed: &ParsedQuery,
+    query: &ContextSearchQuery,
+    kind_filter: TimelineKindFilter,
+    bucket_limit: usize,
+    dedup: &mut HashMap<i64, ScoredHit>,
+) -> Result<()> {
+    let mut sql = String::new();
+    let mut values: Vec<SqlValue> = Vec::new();
+    if let Some(ref fts) = parsed.fts_expr {
+        sql.push_str(
+            "SELECT t.id, o.kind, o.content, t.event, t.task, t.at, bm25(timeline_outputs_fts)
+             FROM timeline_outputs_fts
+             JOIN timeline_outputs o ON o.timeline_id = timeline_outputs_fts.rowid
+             JOIN timeline t ON t.id = o.timeline_id
+             WHERE timeline_outputs_fts MATCH ?
+               AND timeline_outputs_fts.requirement = ?
+               AND o.requirement = ?
+               AND t.requirement = ?",
+        );
+        values.push(SqlValue::Text(fts.clone()));
+        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(requirement.to_owned()));
+    } else {
+        sql.push_str(
+            "SELECT t.id, o.kind, o.content, t.event, t.task, t.at, 0.0
+             FROM timeline_outputs o
+             JOIN timeline t ON t.id = o.timeline_id
+             WHERE o.requirement = ? AND t.requirement = ?",
+        );
+        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(requirement.to_owned()));
+    }
+    for term in &parsed.sql_short_terms_lower {
+        sql.push_str(" AND instr(lower(o.content), ?) > 0");
+        values.push(SqlValue::Text(term.clone()));
+    }
+
+    append_timeline_kind_filter(&mut sql, "o.kind", kind_filter);
+    append_id_bounds(&mut sql, &mut values, "o.timeline_id", query);
+    if parsed.fts_expr.is_some() {
+        sql.push_str(" ORDER BY bm25(timeline_outputs_fts) ASC, o.timeline_id DESC");
+    } else {
+        sql.push_str(" ORDER BY o.timeline_id DESC");
+    }
+    let has_rust_filter = !parsed.rust_short_terms_lower.is_empty();
+    if !has_rust_filter {
+        sql.push_str(" LIMIT ?");
+        values.push(SqlValue::Integer(bucket_limit as i64));
+    }
+
+    let mut stmt = db.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(values))?;
+    let mut matched = 0usize;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let content: String = row.get(2)?;
+        if has_rust_filter && !matches_all_terms_lower(&content, &parsed.rust_short_terms_lower) {
+            continue;
+        }
+        let raw_event: String = row.get(3)?;
+        let task_id: Option<String> = row.get(4)?;
+        let at: i64 = row.get(5)?;
+        let bm25: f64 = row.get(6)?;
+        let total_chars = timeline_total_chars(&raw_event, Some(content.chars().count()));
+        let snippet = build_centered_snippet(&content, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
+        let title = task_id.map(|tid| format!("{kind} ({tid})"));
+        merge_timeline_hit(
+            dedup,
+            id,
+            ScoredHit {
+                rank_score: bm25_to_rank(bm25),
+                recency: at,
+                hit: ContextSearchHit {
+                    source: RecallItemSource::Timeline,
+                    id: id.to_string(),
+                    kind,
+                    title,
+                    snippet,
+                    total_chars,
+                    created_at: Some(at),
+                },
+            },
+        );
+        matched += 1;
+        if matched >= bucket_limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn search_timeline(
+    db: &Connection,
+    requirement: &str,
+    parsed: &ParsedQuery,
+    query: &ContextSearchQuery,
+    kind_filter: TimelineKindFilter,
+    bucket_limit: usize,
+    out: &mut Vec<ScoredHit>,
+) -> Result<()> {
+    let mut dedup: HashMap<i64, ScoredHit> = HashMap::new();
+    search_timeline_events(
+        db,
+        requirement,
+        parsed,
+        query,
+        kind_filter,
+        bucket_limit,
+        &mut dedup,
+    )?;
+    search_timeline_outputs(
+        db,
+        requirement,
+        parsed,
+        query,
+        kind_filter,
+        bucket_limit,
+        &mut dedup,
+    )?;
+    let mut merged: Vec<(i64, ScoredHit)> = dedup.into_iter().collect();
+    merged.sort_by(|(id_a, a), (id_b, b)| {
+        a.rank_score
+            .cmp(&b.rank_score)
+            .then_with(|| b.recency.cmp(&a.recency))
+            .then_with(|| id_b.cmp(id_a))
+    });
+    out.extend(merged.into_iter().take(bucket_limit).map(|(_, hit)| hit));
     Ok(())
 }
 
@@ -994,7 +1159,7 @@ fn slice_utf8_chars(text: &str, offset_chars: usize, max_chars: usize) -> (Strin
     (slice, returned_chars, total_chars, next_offset)
 }
 
-fn render_timeline_event(raw_event: &str) -> (String, String) {
+fn render_timeline_event_parts(raw_event: &str, has_full_output: bool) -> (String, String) {
     let Ok(val) = serde_json::from_str::<Value>(raw_event) else {
         return ("raw".to_owned(), raw_event.to_owned());
     };
@@ -1007,8 +1172,10 @@ fn render_timeline_event(raw_event: &str) -> (String, String) {
         .unwrap_or("unknown")
         .to_owned();
 
-    // Pure single-text events such as `{"kind":"summary","text":"..."}` return their verbatim text.
-    if obj.len() == 2
+    // Pure single-text events such as `{"kind":"summary","text":"..."}` return their verbatim text
+    // unless an external `timeline_outputs` record is attached.
+    if !has_full_output
+        && obj.len() == 2
         && let Some(text) = obj.get("text").and_then(Value::as_str)
     {
         return (kind, text.to_owned());
@@ -1018,13 +1185,17 @@ fn render_timeline_event(raw_event: &str) -> (String, String) {
         "status",
         "command",
         "failedCommand",
+        "exitCode",
+        "failedPhase",
         "firstFailedCase",
+        "failedCases",
         "lastObservedState",
         "text",
         "reason",
         "message",
         "summary",
         "error",
+        "keyTail",
         "output",
     ];
 
@@ -1068,6 +1239,26 @@ fn render_timeline_event(raw_event: &str) -> (String, String) {
         }
     }
     (kind, out)
+}
+
+fn render_timeline_event(raw_event: &str, full_output: Option<&str>) -> (String, String) {
+    let full = full_output.filter(|s| !s.is_empty());
+    let (kind, mut out) = render_timeline_event_parts(raw_event, full.is_some());
+    if let Some(full) = full {
+        out.reserve(FULL_OUTPUT_HEADER.len() + full.len());
+        out.push_str(FULL_OUTPUT_HEADER);
+        out.push_str(full);
+    }
+    (kind, out)
+}
+
+fn timeline_total_chars(raw_event: &str, full_output_chars: Option<usize>) -> usize {
+    let output_chars = full_output_chars.filter(|&n| n > 0);
+    let (_, base) = render_timeline_event_parts(raw_event, output_chars.is_some());
+    match output_chars {
+        Some(n) => base.chars().count() + FULL_OUTPUT_HEADER.chars().count() + n,
+        None => base.chars().count(),
+    }
 }
 
 fn parse_positive_i64_id(raw: Option<&str>, label: &str) -> Result<i64> {
@@ -1202,9 +1393,11 @@ pub fn read_item(
             let tl_id = parse_positive_i64_id(req.id.as_deref(), "timeline")?;
             let row = db
                 .prepare_cached(
-                    "SELECT id, task, attempt, at, event
-                     FROM timeline
-                     WHERE id = ?1 AND requirement = ?2",
+                    "SELECT t.id, t.task, t.attempt, t.at, t.event, o.content
+                     FROM timeline t
+                     LEFT JOIN timeline_outputs o
+                       ON o.timeline_id = t.id AND o.requirement = t.requirement
+                     WHERE t.id = ?1 AND t.requirement = ?2",
                 )?
                 .query_row(params![tl_id, scope.requirement], |r| {
                     Ok((
@@ -1213,15 +1406,20 @@ pub fn read_item(
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })
                 .optional()?
                 .context("时间线记录不存在或不属于当前会话")?;
-            let (kind, rendered) = render_timeline_event(&row.4);
+            let full_output = row.5.as_deref().filter(|s| !s.is_empty());
+            let full_output_chars = full_output.map(|s| s.chars().count());
+            let (kind, rendered) = render_timeline_event(&row.4, full_output);
             let title = row.1.as_ref().map(|tid| format!("{kind} ({tid})"));
             let meta = json!({
                 "task": row.1,
                 "attempt": row.2,
+                "hasFullOutput": full_output_chars.is_some(),
+                "fullOutputChars": full_output_chars,
             });
             Ok(build_read_result(
                 RecallItemSource::Timeline,
@@ -1958,6 +2156,303 @@ mod tests {
                     res.hits[0].snippet.contains(tag),
                     "snippet {:?} must preserve parsed JSON tag {tag:?}",
                     res.hits[0].snippet
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn search_and_read_timeline_outputs_covers_fts_short_fallback_dedup_pagination_and_isolation()
+    -> Result<()> {
+        let (_dir, st) = setup_state()?;
+        st.write_silent(|db| {
+            let prefix = "前置编译日志输出行，包含中文🚀与ASCII内容。\n".repeat(90);
+            let suffix = "尾部汇总日志输出行，包含表情🎉与路径 src/lib.rs。\n".repeat(90);
+            let full_verify_log = format!(
+                "{prefix}SharedDedupToken 触发关键中间堆栈 MiddleStackPanic::E0597 死锁状态码 77 Übung ΛΟΓΟΣ\n{suffix}"
+            );
+            assert!(
+                full_verify_log.chars().count() > DEFAULT_READ_MAX_CHARS,
+                "verification full log should exceed single default read page"
+            );
+
+            let verify_id = crate::repo::log_with_output(
+                db,
+                "s-a1",
+                None,
+                Some("verify-1"),
+                &json!({
+                    "kind": "verification",
+                    "status": "failed",
+                    "command": "cargo test --workspace",
+                    "exitCode": 101,
+                    "firstFailedCase": "auth::SharedDedupToken",
+                    "keyTail": "summary tail without middle stack"
+                }),
+                Some(&full_verify_log),
+            )?;
+
+            let cmd_full_output = format!(
+                "{}CmdOutputNeedle::Line99 命令完整输出中的隐藏细节🔥\n{}",
+                "command stdout header line\n".repeat(40),
+                "command stdout trailing line\n".repeat(40),
+            );
+            let cmd_id_1 = crate::repo::log_returning_id(
+                db,
+                "s-a1",
+                Some("t1"),
+                Some("a1"),
+                &json!({
+                    "kind": "command",
+                    "command": "cargo check --tests",
+                    "output": "short 600-char inline tail",
+                    "_fullOutput": cmd_full_output
+                }),
+            )?;
+            let cmd_id_2 = crate::repo::log_returning_id(
+                db,
+                "s-a1",
+                Some("t1"),
+                Some("a1"),
+                &json!({
+                    "kind": "command",
+                    "command": "cargo clippy",
+                    "output": "clippy tail",
+                    "_fullOutput": "second command CmdOutputNeedle::Line99 死锁 77"
+                }),
+            )?;
+
+            // Seed identical tokens in another session (same repo) and another repo to test isolation.
+            let s_a2_id = crate::repo::log_with_output(
+                db,
+                "s-a2",
+                None,
+                Some("verify-a2"),
+                &json!({"kind": "verification", "status": "failed", "command": "cargo test"}),
+                Some("s-a2 secret MiddleStackPanic::E0597 CmdOutputNeedle::Line99 死锁"),
+            )?;
+            let s_b1_id = crate::repo::log_with_output(
+                db,
+                "s-b1",
+                None,
+                Some("verify-b1"),
+                &json!({"kind": "verification", "status": "failed", "command": "cargo test"}),
+                Some("s-b1 secret MiddleStackPanic::E0597 CmdOutputNeedle::Line99 死锁"),
+            )?;
+
+            let scope = RecallScope {
+                root: "/repo-a",
+                requirement: "s-a1",
+            };
+
+            // 1. Middle-of-log FTS5 match in Verification bucket only; isolated from s-a2 / s-b1.
+            let ver_res = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "MiddleStackPanic::E0597".into(),
+                    sources: vec![RecallSearchSource::Verification],
+                    ..Default::default()
+                },
+            )?;
+            assert!(ver_res.used_fts);
+            assert_eq!(ver_res.hits.len(), 1);
+            let ver_hit = &ver_res.hits[0];
+            assert_eq!(ver_hit.source, RecallItemSource::Timeline);
+            assert_eq!(ver_hit.id, verify_id.to_string());
+            assert_eq!(ver_hit.kind, "verification");
+            assert!(ver_hit.snippet.contains("MiddleStackPanic::E0597"));
+            assert!(ver_hit.snippet.chars().count() <= MAX_SNIPPET_CHARS);
+
+            let ver_in_tl = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "MiddleStackPanic::E0597".into(),
+                    sources: vec![RecallSearchSource::Timeline],
+                    ..Default::default()
+                },
+            )?;
+            assert!(ver_in_tl.hits.is_empty());
+
+            // 2. Command full output appears in Timeline bucket only, honoring before_id / after_id.
+            let cmd_res = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "CmdOutputNeedle::Line99".into(),
+                    sources: vec![RecallSearchSource::Timeline],
+                    ..Default::default()
+                },
+            )?;
+            assert!(cmd_res.used_fts);
+            assert_eq!(cmd_res.hits.len(), 2);
+            for hit in &cmd_res.hits {
+                assert_eq!(hit.kind, "command");
+                assert!(hit.snippet.contains("CmdOutputNeedle::Line99"));
+                assert!(hit.snippet.chars().count() <= MAX_SNIPPET_CHARS);
+            }
+
+            let cmd_in_ver = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "CmdOutputNeedle::Line99".into(),
+                    sources: vec![RecallSearchSource::Verification],
+                    ..Default::default()
+                },
+            )?;
+            assert!(cmd_in_ver.hits.is_empty());
+
+            let bounded_before = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "CmdOutputNeedle::Line99".into(),
+                    sources: vec![RecallSearchSource::Timeline],
+                    before_id: Some(cmd_id_1),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(bounded_before.hits.len(), 1);
+            assert_eq!(bounded_before.hits[0].id, cmd_id_1.to_string());
+
+            let bounded_after = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "CmdOutputNeedle::Line99".into(),
+                    sources: vec![RecallSearchSource::Timeline],
+                    after_id: Some(cmd_id_1),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(bounded_after.hits.len(), 1);
+            assert_eq!(bounded_after.hits[0].id, cmd_id_2.to_string());
+
+            // 3. Deduplication when a single timeline row matches both timeline_fts and timeline_outputs_fts.
+            let dedup_res = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "SharedDedupToken".into(),
+                    sources: vec![RecallSearchSource::Verification],
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )?;
+            assert!(dedup_res.used_fts);
+            assert_eq!(dedup_res.hits.len(), 1);
+            assert!(!dedup_res.truncated);
+            assert_eq!(dedup_res.hits[0].id, verify_id.to_string());
+
+            // 4. Short-term (CJK / ASCII) and non-ASCII Unicode case-folding fallback on timeline_outputs.
+            for term in ["死锁", "77", "üb", "λογος"] {
+                let fallback = search(
+                    db,
+                    scope,
+                    &ContextSearchQuery {
+                        query: term.into(),
+                        sources: vec![RecallSearchSource::Verification],
+                        ..Default::default()
+                    },
+                )?;
+                assert!(!fallback.used_fts, "expected fallback for {term:?}");
+                assert_eq!(
+                    fallback.hits.len(),
+                    1,
+                    "expected 1 verification output hit for {term:?}"
+                );
+                assert_eq!(fallback.hits[0].id, verify_id.to_string());
+                assert!(fallback.hits[0].snippet.chars().count() <= MAX_SNIPPET_CHARS);
+            }
+
+            let short_bounded = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "死锁".into(),
+                    sources: vec![RecallSearchSource::Timeline],
+                    after_id: Some(cmd_id_1),
+                    before_id: Some(cmd_id_2),
+                    ..Default::default()
+                },
+            )?;
+            assert!(!short_bounded.used_fts);
+            assert_eq!(short_bounded.hits.len(), 1);
+            assert_eq!(short_bounded.hits[0].id, cmd_id_2.to_string());
+
+            // 5. Lossless UTF-8 paginated read_item joins timeline_outputs and reports metadata accurately.
+            let mut reassembled = String::new();
+            let mut offset = 0usize;
+            let mut total_chars = None;
+            loop {
+                let page = read_item(
+                    db,
+                    scope,
+                    &ContextReadRequest {
+                        source: RecallItemSource::Timeline,
+                        id: Some(verify_id.to_string()),
+                        offset_chars: offset,
+                        max_chars: Some(311),
+                    },
+                )?;
+                assert_eq!(page.kind, "verification");
+                let meta = page.metadata.as_ref().expect("timeline metadata");
+                assert_eq!(meta["hasFullOutput"], json!(true));
+                assert_eq!(meta["fullOutputChars"], json!(full_verify_log.chars().count()));
+                if let Some(prev) = total_chars {
+                    assert_eq!(page.total_chars, prev);
+                } else {
+                    total_chars = Some(page.total_chars);
+                }
+                assert_eq!(page.returned_chars, page.content.chars().count());
+                reassembled.push_str(&page.content);
+                match page.next_offset {
+                    Some(next) => {
+                        assert!(page.has_more);
+                        offset = next;
+                    }
+                    None => {
+                        assert!(!page.has_more);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(total_chars.unwrap(), ver_hit.total_chars);
+            assert_eq!(reassembled.chars().count(), total_chars.unwrap());
+            assert!(reassembled.contains("cargo test --workspace"));
+            assert!(reassembled.ends_with(&full_verify_log));
+
+            // Hit matched only in timeline_fts (not timeline_outputs_fts) reports the exact same total_chars.
+            let event_only_hit = search(
+                db,
+                scope,
+                &ContextSearchQuery {
+                    query: "cargo test --workspace".into(),
+                    sources: vec![RecallSearchSource::Verification],
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(event_only_hit.hits.len(), 1);
+            assert_eq!(event_only_hit.hits[0].id, verify_id.to_string());
+            assert_eq!(event_only_hit.hits[0].total_chars, total_chars.unwrap());
+
+            // 6. Cross-session & cross-repo timeline output reads are strictly rejected.
+            for forbidden_id in [s_a2_id, s_b1_id] {
+                assert!(
+                    read_item(
+                        db,
+                        scope,
+                        &ContextReadRequest {
+                            source: RecallItemSource::Timeline,
+                            id: Some(forbidden_id.to_string()),
+                            offset_chars: 0,
+                            max_chars: None,
+                        },
+                    )
+                    .is_err()
                 );
             }
             Ok(())

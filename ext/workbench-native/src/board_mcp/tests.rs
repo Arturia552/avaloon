@@ -3353,3 +3353,312 @@ async fn mcp_context_recall_strict_cross_session_and_cross_repo_isolation() -> R
     assert_eq!(bad_read["result"]["isError"], true);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_context_recall_timeline_outputs_search_dedup_and_paginated_read() -> Result<()> {
+    let (_dir, st) = setup_board_state()?;
+    let full_verify_log = format!(
+        "{}SharedVerifyToken 中间关键堆栈 DeepVerifyStack::Panic77 死锁🔥\n{}",
+        "编译步骤输出行中文测试🚀\n".repeat(180),
+        "测试尾部输出行 emoji 🎉\n".repeat(180),
+    );
+    assert!(
+        full_verify_log.chars().count() > context_recall::DEFAULT_READ_MAX_CHARS,
+        "test verification output must span multiple read pages"
+    );
+    let full_cmd_output = format!(
+        "{}DeepCmdStdout::Marker88 命令完整输出行\n{}",
+        "stdout line prefix\n".repeat(50),
+        "stdout line suffix\n".repeat(50),
+    );
+
+    let (verify_id, cmd_id, s2_verify_id, other_verify_id) = st.write_silent(|db| {
+        db.execute("INSERT INTO projects(root) VALUES('/other-repo')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id, root, goal, state, rev, branch, base) VALUES
+               ('s2', '/repo', '同仓库另一会话', 'running', 1, 'main', 'base1'),
+               ('s-other', '/other-repo', '跨仓库会话', 'running', 1, 'main', 'base1')",
+            [],
+        )?;
+
+        let verify_id = crate::repo::log_with_output(
+            db,
+            "s1",
+            None,
+            Some("verify-run"),
+            &json!({
+                "kind": "verification",
+                "status": "failed",
+                "command": "cargo test --workspace",
+                "exitCode": 101,
+                "firstFailedCase": "suite::SharedVerifyToken",
+                "keyTail": "compact tail without deep stack"
+            }),
+            Some(&full_verify_log),
+        )?;
+
+        let cmd_id = crate::repo::log_returning_id(
+            db,
+            "s1",
+            Some("t-wt"),
+            Some("att-wt"),
+            &json!({
+                "kind": "command",
+                "command": "cargo check --tests",
+                "output": "short 600-char inline tail",
+                "_fullOutput": full_cmd_output
+            }),
+        )?;
+        let stored_cmd_raw: String = db.query_row(
+            "SELECT event FROM timeline WHERE id = ?1",
+            [cmd_id],
+            |r| r.get(0),
+        )?;
+        let stored_cmd: Value = serde_json::from_str(&stored_cmd_raw)?;
+        assert!(stored_cmd.get("_fullOutput").is_none());
+        assert_eq!(stored_cmd["hasFullOutput"], json!(true));
+
+        let s2_verify_id = crate::repo::log_with_output(
+            db,
+            "s2",
+            None,
+            Some("verify-s2"),
+            &json!({"kind": "verification", "status": "failed"}),
+            Some("s2 leak guard DeepVerifyStack::Panic77 DeepCmdStdout::Marker88 死锁"),
+        )?;
+        let other_verify_id = crate::repo::log_with_output(
+            db,
+            "s-other",
+            None,
+            Some("verify-other"),
+            &json!({"kind": "verification", "status": "failed"}),
+            Some("other repo leak guard DeepVerifyStack::Panic77 DeepCmdStdout::Marker88 死锁"),
+        )?;
+        Ok((verify_id, cmd_id, s2_verify_id, other_verify_id))
+    })?;
+
+    let (coord_ep, _g1) = st.register_board_token(BoardTokenSpec::coordinator("/repo", "s1"))?;
+    let (wt_ep, _g2) = st.register_board_token(BoardTokenSpec::worker(
+        "/repo",
+        "s1",
+        "t-wt",
+        "impl",
+        "att-wt",
+        TaskWorkspace::Worktree,
+    ))?;
+    let (obs_ep, _g3) =
+        st.register_board_token(BoardTokenSpec::observer("/repo", "s1", "verifier"))?;
+
+    // 1. Search verification output via FTS5 across coordinator, worker, and observer tokens.
+    let mut expected_total_chars = None;
+    for ep in [&coord_ep, &wt_ep, &obs_ep] {
+        let (_, res) = mcp_post(
+            ep,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "context_search",
+                    "arguments": {
+                        "query": "DeepVerifyStack::Panic77",
+                        "sources": ["verification"]
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        let sc = &res["result"]["structuredContent"];
+        assert_eq!(sc["usedFts"], json!(true));
+        let hits = sc["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0]["source"], "timeline");
+        assert_eq!(hits[0]["id"], verify_id.to_string());
+        assert_eq!(hits[0]["kind"], "verification");
+        let snippet = hits[0]["snippet"].as_str().unwrap();
+        assert!(snippet.contains("DeepVerifyStack::Panic77"));
+        assert!(snippet.chars().count() <= context_recall::MAX_SNIPPET_CHARS);
+        expected_total_chars = Some(hits[0]["totalChars"].as_u64().unwrap() as usize);
+    }
+
+    // 2. Bucket separation & command output recall.
+    let (_, ver_in_tl) = mcp_post(
+        &obs_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "context_search",
+                "arguments": {
+                    "query": "DeepVerifyStack::Panic77",
+                    "sources": ["timeline"]
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(ver_in_tl["result"]["isError"], false);
+    assert!(
+        ver_in_tl["result"]["structuredContent"]["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let (_, cmd_search) = mcp_post(
+        &wt_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "context_search",
+                "arguments": {
+                    "query": "DeepCmdStdout::Marker88",
+                    "sources": ["timeline"]
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(cmd_search["result"]["isError"], false);
+    let cmd_hits = cmd_search["result"]["structuredContent"]["hits"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cmd_hits.len(), 1);
+    assert_eq!(cmd_hits[0]["id"], cmd_id.to_string());
+    assert_eq!(cmd_hits[0]["kind"], "command");
+
+    // 3. Deduplication across timeline_fts + timeline_outputs_fts and short-term fallback.
+    let (_, dedup_res) = mcp_post(
+        &obs_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "context_search",
+                "arguments": {
+                    "query": "SharedVerifyToken",
+                    "sources": ["verification"],
+                    "limit": 1
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(dedup_res["result"]["isError"], false);
+    assert_eq!(
+        dedup_res["result"]["structuredContent"]["truncated"],
+        json!(false)
+    );
+    assert_eq!(
+        dedup_res["result"]["structuredContent"]["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (_, short_res) = mcp_post(
+        &obs_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "context_search",
+                "arguments": {
+                    "query": "死锁",
+                    "sources": ["verification"]
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(short_res["result"]["isError"], false);
+    assert_eq!(
+        short_res["result"]["structuredContent"]["usedFts"],
+        json!(false)
+    );
+    assert_eq!(
+        short_res["result"]["structuredContent"]["hits"][0]["id"],
+        verify_id.to_string()
+    );
+
+    // 4. Lossless UTF-8 paginated context_read returns full verification output and metadata.
+    let mut joined = String::new();
+    let mut offset = 0usize;
+    loop {
+        let (_, page) = mcp_post(
+            &obs_ep,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "context_read",
+                    "arguments": {
+                        "source": "timeline",
+                        "id": verify_id.to_string(),
+                        "offsetChars": offset,
+                        "maxChars": 617
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(page["result"]["isError"], false, "{page}");
+        let sc = &page["result"]["structuredContent"];
+        assert_eq!(sc["totalChars"], json!(expected_total_chars.unwrap()));
+        assert_eq!(sc["metadata"]["hasFullOutput"], json!(true));
+        assert_eq!(
+            sc["metadata"]["fullOutputChars"],
+            json!(full_verify_log.chars().count())
+        );
+        joined.push_str(sc["content"].as_str().unwrap());
+        match sc["nextOffset"].as_u64() {
+            Some(next) => {
+                assert_eq!(sc["hasMore"], json!(true));
+                offset = next as usize;
+            }
+            None => {
+                assert_eq!(sc["hasMore"], json!(false));
+                break;
+            }
+        }
+    }
+    assert_eq!(joined.chars().count(), expected_total_chars.unwrap());
+    assert!(joined.ends_with(&full_verify_log));
+
+    // 5. Cross-session & cross-repo timeline output reads remain strictly rejected.
+    for forbidden in [s2_verify_id, other_verify_id] {
+        let (_, denied) = mcp_post(
+            &obs_ep,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "context_read",
+                    "arguments": {
+                        "source": "timeline",
+                        "id": forbidden.to_string()
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(denied["result"]["isError"], true);
+    }
+    Ok(())
+}
