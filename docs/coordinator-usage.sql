@@ -38,8 +38,9 @@ samples AS (
                     THEN 'mixed' ELSE 'unknown' END) AS sync_mode,
            s.event->>'$.outcome' AS outcome,
            s.event->>'$.calls' AS calls,
-           s.event->>'$.input' AS input,
+           s.event->>'$.input' AS raw_input,
            s.event->>'$.cached' AS cached,
+           coalesce(s.event->>'$.inputIncludesCache', 0) AS input_includes_cache,
            s.event->>'$.toolCalls' AS tools,
            s.event->>'$.durationMs' AS ms
     FROM summaries s
@@ -52,7 +53,18 @@ samples AS (
     -- AND s.at >= 0 AND s.at < 4102444800000
 ),
 metrics AS (
-    SELECT *, CASE WHEN cached BETWEEN 0 AND input THEN input - cached END AS uncached
+    SELECT *,
+           CASE
+               WHEN provider = 'antigravity' AND input_includes_cache != 1
+                    AND raw_input IS NOT NULL AND cached IS NOT NULL
+               THEN raw_input + cached
+               ELSE raw_input
+           END AS input,
+           CASE
+               WHEN provider = 'antigravity' AND input_includes_cache != 1
+               THEN CASE WHEN raw_input >= 0 AND cached >= 0 THEN raw_input END
+               WHEN cached BETWEEN 0 AND raw_input THEN raw_input - cached
+           END AS uncached
     FROM samples
 )
 SELECT provider, model, protocol, scenario, sync_mode,

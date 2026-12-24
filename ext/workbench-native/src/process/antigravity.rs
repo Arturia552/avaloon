@@ -1459,14 +1459,49 @@ fn parse_usage_report(text: &str) -> Result<Value> {
 
 fn emit_prompt_usage(result: &Value, emit: &mut impl FnMut(Value)) {
     let usage = &result["usage"];
-    if usage.is_object() {
-        emit(json!({
-            "kind":"usage",
-            "input":usage["inputTokens"].as_u64(),
-            "cached":usage["cachedReadTokens"].as_u64(),
-            "output":usage["outputTokens"].as_u64()
-        }));
+    if !usage.is_object() {
+        return;
     }
+    let raw_input = usage["inputTokens"].as_u64();
+    let cached = usage["cachedReadTokens"].as_u64();
+    let output = usage["outputTokens"].as_u64();
+    let total = usage["totalTokens"].as_u64();
+    let thought = usage["thoughtTokens"].as_u64();
+    let cached_write = usage["cachedWriteTokens"].as_u64();
+
+    let (input, input_includes_cache) = match (raw_input, cached) {
+        (Some(raw_input), Some(cached)) => {
+            let already_inclusive = match (total, output) {
+                (Some(total), Some(output)) if cached > 0 && cached <= raw_input => {
+                    let base_sum = raw_input
+                        .checked_add(output)
+                        .and_then(|n| n.checked_add(thought.unwrap_or(0)))
+                        .and_then(|n| n.checked_add(cached_write.unwrap_or(0)));
+                    let plus_cached = base_sum.and_then(|n| n.checked_add(cached));
+                    base_sum == Some(total) && plus_cached != Some(total)
+                }
+                _ => false,
+            };
+            let normalized = if already_inclusive {
+                Some(raw_input)
+            } else {
+                raw_input.checked_add(cached)
+            };
+            (normalized, normalized.is_some())
+        }
+        (raw_input, _) => (raw_input, false),
+    };
+
+    let mut event = json!({
+        "kind": "usage",
+        "input": input,
+        "cached": cached,
+        "output": output
+    });
+    if input_includes_cache {
+        event["inputIncludesCache"] = json!(true);
+    }
+    emit(event);
 }
 
 #[derive(Default)]

@@ -16,15 +16,15 @@ sqlite3 -readonly -header -csv $db ".read docs/coordinator-usage.sql"
 | 列 | 意义 |
 | --- | --- |
 | analyses / calls | 分析数与已记录的 Provider 调用数。不要再叠加 coordinator_call、任务 usage 或线程累计量。 |
-| input_tokens / avg_input | 已报告的总输入 token 合计和每次分析均值，包含缓存读取。 |
-| uncached_tokens / avg_uncached | 先逐次计算 input - cached，再求和与均值。仅纳入两者齐全且 0 <= cached <= input 的分析。 |
+| input_tokens / avg_input | 已报告的总输入 token 合计和每次分析均值，包含缓存读取。对未带 `inputIncludesCache: true` 的历史 Antigravity 记录，若 `input` 与 `cached` 均非空，查询按 `input + cached` 规范化为总输入。 |
+| uncached_tokens / avg_uncached | 先逐次计算非缓存输入，再求和与均值。Codex 与带 `inputIncludesCache: true` 的新版 Antigravity 记录按 `input - cached` 计算（仅纳入两者齐全且 0 <= cached <= input 的分析）；未带 `inputIncludesCache: true` 的历史 Antigravity 记录在两者均非负时直接取原 `input`。 |
 | tools / avg_tools | 对每次调用中可见的 command、search、tool、subagent_call 按 op 去重，再汇总。开始和完成只计一次。 |
 | duration_ms / avg_ms | 协调员分析从启动到返回的墙钟毫秒，含准备、重试和提交处理，不含此前排队或后续子任务时间。 |
 | failed / cancelled / failure_rate | 失败数、取消数及 failed / (completed + failed)。分母为零时为空。传输、校验、业务提交等错误都可能导致失败。纠错后成功只计一次成功。 |
 
 每个 `*_n` 是该指标有值的分析数。缺失值不补零，多次调用中任一项缺报会使该项汇总未知。消耗和耗时保留取消前已知的开销。比较时同时检查样本数、覆盖率和取消数。失败率无法判断回复语义是否正确，需另核对计划、任务和候选状态。
 
-Codex 按线程累计值做差，重复 turn 不再入账。恢复缺基线或计数回退时，对应增量未知。ACP 按每次响应的 inputTokens、cachedReadTokens 和 outputTokens 记录，数值相同的独立响应仍分别计量。未报告缓存量时无法推断非缓存输入。不同 Provider 的缓存和计费定义可能不同。上下文窗口占用和提示字节都不能替代实际 token。模型可能来自会话回报或配置，无法确定时保留 unknown。
+Codex 按线程累计值做差，重复 turn 不再入账。恢复缺基线或计数回退时，对应增量未知。ACP 采集层按每次响应的 `inputTokens`、`cachedReadTokens` 和 `outputTokens`（及可选 `totalTokens`、`thoughtTokens`、`cachedWriteTokens`）记录，数值相同的独立响应仍分别计量。`agy acp` 实测返回的 `inputTokens` 为非缓存输入（不含 `cachedReadTokens`）：当 `inputTokens` 与 `cachedReadTokens` 均存在时，若同时提供 `totalTokens` 与 `outputTokens`，且 `cachedReadTokens > 0`、`cachedReadTokens <= inputTokens` 且 `inputTokens + outputTokens + thoughtTokens.unwrap_or(0) + cachedWriteTokens.unwrap_or(0) == totalTokens`（且不等于再加 `cachedReadTokens` 后的和），则保留上游已含缓存的总输入；否则按 `inputTokens + cachedReadTokens` 规范化为含缓存总输入，并在规范化成功时写入 `"inputIncludesCache": true`。协调员 `Meter` 将 `inputIncludesCache` 透传到 `coordinator_call`（纠错重置或后续未提供时清除），且仅在单次分析非空并全部调用均为 `inputIncludesCache: true` 时写入 `coordinator_analysis`。`cachedReadTokens` 缺失时不虚构为 0，保持 `cached = null` 且不设置 `inputIncludesCache: true`，未报告缓存量时无法推断非缓存输入。不同 Provider 的缓存和计费定义可能不同。上下文窗口占用和提示字节都不能替代实际 token。模型可能来自会话回报或配置，无法确定时保留 unknown。
 
 ## 会话复盘接口
 
@@ -41,7 +41,7 @@ Codex 按线程累计值做差，重复 turn 不再入账。恢复缺基线或�
 | byModel[] | 按 provider、model 分组，历史记录缺失的标识为 null |
 | timeline[] | 按 at 和事件 ID 排序，at 为 Unix 毫秒，offsetMs 相对复盘起点。每条包含 role、taskId、attempt、provider、model、source、tokenSource 和 contextUsage |
 
-汇总和各行均含 `records`（包含缺报占位的记录数）、`recorded`（至少一项计数已报告，含真实零值）及可空的 `input`、`cached`、`output`、`total`、`uncached`、`cacheHitRate`。任一记录缺报会使该列汇总及依赖它的计算值为 null。total 为 input + output，uncached 为 input - cached，缓存超过输入时按缺报处理。命中率是 0 到 1 的比值，输入为零时为 null。
+汇总和各行均含 `records`（包含缺报占位的记录数）、`recorded`（至少一项计数已报告，含真实零值）及可空的 `input`、`cached`、`output`、`total`、`uncached`、`cacheHitRate`。任一记录缺报会使该列汇总及依赖它的计算值为 null。total 为 input + output，uncached 为 input - cached，命中率是 0 到 1 的比值，输入为零时为 null。历史兼容规则：对未带 `inputIncludesCache: true` 的历史 Antigravity 记录（非 `missing`，且 `provider == "antigravity"` 或 `provider` 缺失但 `tokenSource == "response"`），当 `input` 与 `cached` 均存在时规范化为 `input = raw_input + raw_cached`、`cached = raw_cached`（溢出时 `input` 为 null），不再因 `raw_cached > raw_input` 丢弃缓存，且对 `raw_cached <= raw_input` 的历史记录同样补算；`cached` 缺失时保持 `(raw_input, null)`。对带 `inputIncludesCache: true` 的新版 Antigravity 与 Codex 记录，沿用含缓存输入校验（`cached <= input`，超出时缓存按缺报处理），避免重复累加。`summary`、`byRole`、`byTask`、`byAttempt`、`byModel`、`timeline` 以及顶层兼容字段全部使用规范化后的计数。
 
 同轮次的 source 优先取每条 coordinator_call，其次取 usage，仅剩分析汇总时取最后一条 coordinator_analysis。缺少用量但有上下文或执行记录时标为 missing。tokenSource 中 thread_delta 是已做差的线程增量，response 是单次响应，未知为 null。线程累计值和派生基线不参与加总。contextUsage 为 null 或含 used、size、source 的窗口快照，source 为 estimated、reported 或 null。
 

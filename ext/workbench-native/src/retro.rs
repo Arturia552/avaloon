@@ -1204,4 +1204,114 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn retrospective_normalizes_mixed_codex_and_antigravity_history_and_new_usage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        seed_session(&st, "s-mixed-agy", "merged", None)?;
+
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t-legacy', 's-mixed-agy', 'legacy', ?, 0, 'artifact_ready', 1, 1200)",
+                [json!({"title": "历史 Antigravity 任务", "dependsOn": []}).to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t-new', 's-mixed-agy', 'new', ?, 1, 'artifact_ready', 1, 1800)",
+                [json!({"title": "新版 Antigravity 任务", "dependsOn": []}).to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO task_runs(attempt, task, thread, untracked, inputs, provider, session_model)
+                 VALUES('a-legacy', 't-legacy', 'th-agy-1', '[]', '[]', 'antigravity', 'gemini-3-pro')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO task_runs(attempt, task, thread, untracked, inputs, provider, session_model)
+                 VALUES('a-new', 't-new', 'th-agy-2', '[]', '[]', 'antigravity', 'gemini-3-pro')",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        // Codex coordinator call (inclusive input).
+        push_event(
+            &st,
+            "s-mixed-agy",
+            None,
+            Some("lead-1"),
+            1_000,
+            &json!({
+                "kind": "coordinator_call",
+                "provider": "codex",
+                "model": "gpt-5",
+                "tokenSource": "thread_delta",
+                "input": 2_000,
+                "cached": 800,
+                "output": 300
+            }),
+        )?;
+        // Legacy Antigravity worker usage (non-inclusive, cached > input).
+        push_event(
+            &st,
+            "s-mixed-agy",
+            Some("t-legacy"),
+            Some("a-legacy"),
+            1_500,
+            &json!({
+                "kind": "usage",
+                "input": 86_082,
+                "cached": 775_969,
+                "output": 8_633
+            }),
+        )?;
+        // New Antigravity worker usage (inputIncludesCache: true).
+        push_event(
+            &st,
+            "s-mixed-agy",
+            Some("t-new"),
+            Some("a-new"),
+            2_000,
+            &json!({
+                "kind": "usage",
+                "input": 10_000,
+                "cached": 7_500,
+                "output": 500,
+                "inputIncludesCache": true
+            }),
+        )?;
+
+        let payload = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-mixed-agy"}),
+        )?;
+        let tokens = &payload["metrics"]["tokens"];
+        assert_eq!(tokens["recorded"], true);
+        assert_eq!(tokens["input"], 874_051);
+        assert_eq!(tokens["cached"], 784_269);
+        assert_eq!(tokens["output"], 9_433);
+
+        let summary = &tokens["breakdown"]["summary"];
+        assert_eq!(summary["input"], 874_051);
+        assert_eq!(summary["cached"], 784_269);
+        assert_eq!(summary["output"], 9_433);
+        assert_eq!(summary["uncached"], 89_782);
+        assert_eq!(summary["total"], 883_484);
+
+        let by_model = tokens["breakdown"]["byModel"].as_array().expect("byModel");
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0]["provider"], "antigravity");
+        assert_eq!(by_model[0]["model"], "gemini-3-pro");
+        assert_eq!(by_model[0]["input"], 872_051);
+        assert_eq!(by_model[0]["cached"], 783_469);
+        assert_eq!(by_model[0]["uncached"], 88_582);
+        assert_eq!(by_model[1]["provider"], "codex");
+        assert_eq!(by_model[1]["model"], "gpt-5");
+        assert_eq!(by_model[1]["input"], 2_000);
+        assert_eq!(by_model[1]["cached"], 800);
+        assert_eq!(by_model[1]["uncached"], 1_200);
+        Ok(())
+    }
 }

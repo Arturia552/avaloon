@@ -111,6 +111,35 @@ fn groups<K>(map: BTreeMap<K, Totals>, key: impl Fn(K) -> Value) -> Vec<Value> {
     map.into_iter().map(|(k, v)| v.fields(key(k))).collect()
 }
 
+fn normalize_counts(
+    usage: &Value,
+    source: &str,
+    provider: Option<&str>,
+    token_source: Option<&str>,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let raw_input = usage["input"].as_u64();
+    let raw_cached = usage["cached"].as_u64();
+    let output = usage["output"].as_u64();
+    let legacy_antigravity = source != "missing"
+        && (provider == Some("antigravity")
+            || (provider.is_none() && token_source == Some("response")))
+        && usage["inputIncludesCache"].as_bool() != Some(true);
+    let (input, cached) = if legacy_antigravity {
+        match (raw_input, raw_cached) {
+            (Some(raw_input), Some(raw_cached)) => {
+                (raw_input.checked_add(raw_cached), Some(raw_cached))
+            }
+            (raw_input, raw_cached) => (raw_input, raw_cached),
+        }
+    } else {
+        (
+            raw_input,
+            raw_cached.filter(|&n| raw_input.is_none_or(|i| n <= i)),
+        )
+    };
+    (input, cached, output)
+}
+
 fn key(row: &Value) -> (Option<&str>, Option<&str>) {
     (row["task"].as_str(), row["attempt"].as_str())
 }
@@ -190,11 +219,7 @@ pub(super) fn collect(
         });
         let (run_totals, latest_context) = runs.entry((role, task, attempt)).or_default();
         let usage = if source == "missing" { &Value::Null } else { e };
-        let input = usage["input"].as_u64();
-        let cached = usage["cached"]
-            .as_u64()
-            .filter(|&n| input.is_none_or(|i| n <= i));
-        let output = usage["output"].as_u64();
+        let (input, cached, output) = normalize_counts(usage, source, provider, token_source);
         if let (Some(i), Some(c)) = (input, cached) {
             paired_input = paired_input.saturating_add(i);
             paired_cached = paired_cached.saturating_add(c);
@@ -237,4 +262,335 @@ pub(super) fn collect(
     });
     tokens["breakdown"]["timeline"] = Value::Array(timeline);
     tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(
+        id: i64,
+        task: Option<&str>,
+        attempt: Option<&str>,
+        at: i64,
+        provider: Option<&str>,
+        model: Option<&str>,
+        event: Value,
+    ) -> Value {
+        json!({
+            "id": id,
+            "task": task,
+            "attempt": attempt,
+            "at": at,
+            "provider": provider,
+            "model": model,
+            "event": event
+        })
+    }
+
+    #[test]
+    fn legacy_antigravity_cached_gt_and_le_input_are_normalized_across_all_views() {
+        let rows = vec![
+            row(
+                1,
+                None,
+                Some("lead-1"),
+                1_000,
+                None,
+                None,
+                json!({
+                    "kind": "coordinator_call",
+                    "provider": "antigravity",
+                    "model": "gemini-3-pro",
+                    "tokenSource": "response",
+                    "input": 86_082,
+                    "cached": 775_969,
+                    "output": 8_633
+                }),
+            ),
+            row(
+                2,
+                Some("t1"),
+                Some("a1"),
+                2_000,
+                Some("antigravity"),
+                Some("gemini-3-pro"),
+                json!({
+                    "kind": "usage",
+                    "input": 1_000,
+                    "cached": 200,
+                    "output": 100
+                }),
+            ),
+            // Legacy record with provider=null but tokenSource="response".
+            row(
+                3,
+                None,
+                Some("lead-2"),
+                3_000,
+                None,
+                None,
+                json!({
+                    "kind": "coordinator_analysis",
+                    "provider": null,
+                    "model": "gemini-3-pro",
+                    "tokenSource": "response",
+                    "input": 400,
+                    "cached": 600,
+                    "output": 50
+                }),
+            ),
+        ];
+        let titles = HashMap::from([("t1".to_owned(), "Task 1".to_owned())]);
+        let tokens = collect(&rows, &titles, &HashSet::new(), 1_000);
+
+        // Totals:
+        // lead-1: input=862_051, cached=775_969, output=8_633
+        // t1/a1:  input=1_200,   cached=200,     output=100
+        // lead-2: input=1_000,   cached=600,     output=50
+        // sum:    input=864_251, cached=776_769, output=8_783, total=873_034, uncached=87_482
+        let expected_rate = (776_769_f64 / 864_251_f64 * 1000.0).round() / 1000.0;
+        assert_eq!(tokens["recorded"], true);
+        assert_eq!(tokens["input"], 864_251);
+        assert_eq!(tokens["cached"], 776_769);
+        assert_eq!(tokens["output"], 8_783);
+        assert_eq!(tokens["cacheHitRate"], expected_rate);
+
+        let summary = &tokens["breakdown"]["summary"];
+        assert_eq!(summary["input"], 864_251);
+        assert_eq!(summary["cached"], 776_769);
+        assert_eq!(summary["output"], 8_783);
+        assert_eq!(summary["total"], 873_034);
+        assert_eq!(summary["uncached"], 87_482);
+        assert_eq!(summary["cacheHitRate"], expected_rate);
+
+        let by_role = tokens["breakdown"]["byRole"].as_array().expect("byRole");
+        assert_eq!(by_role.len(), 2);
+        assert_eq!(by_role[0]["role"], "lead");
+        assert_eq!(by_role[0]["input"], 863_051);
+        assert_eq!(by_role[0]["cached"], 776_569);
+        assert_eq!(by_role[0]["uncached"], 86_482);
+        assert_eq!(by_role[1]["role"], "worker");
+        assert_eq!(by_role[1]["input"], 1_200);
+        assert_eq!(by_role[1]["cached"], 200);
+        assert_eq!(by_role[1]["uncached"], 1_000);
+
+        let by_task = tokens["breakdown"]["byTask"].as_array().expect("byTask");
+        assert_eq!(by_task.len(), 1);
+        assert_eq!(by_task[0]["taskId"], "t1");
+        assert_eq!(by_task[0]["input"], 1_200);
+        assert_eq!(by_task[0]["cached"], 200);
+        assert_eq!(by_task[0]["uncached"], 1_000);
+        assert_eq!(by_task[0]["total"], 1_300);
+
+        let by_attempt = tokens["breakdown"]["byAttempt"]
+            .as_array()
+            .expect("byAttempt");
+        assert_eq!(by_attempt.len(), 3);
+        assert_eq!(by_attempt[0]["attempt"], "lead-1");
+        assert_eq!(by_attempt[0]["input"], 862_051);
+        assert_eq!(by_attempt[0]["cached"], 775_969);
+        assert_eq!(by_attempt[0]["uncached"], 86_082);
+        assert_eq!(by_attempt[1]["attempt"], "lead-2");
+        assert_eq!(by_attempt[1]["input"], 1_000);
+        assert_eq!(by_attempt[1]["cached"], 600);
+        assert_eq!(by_attempt[1]["uncached"], 400);
+        assert_eq!(by_attempt[2]["attempt"], "a1");
+        assert_eq!(by_attempt[2]["input"], 1_200);
+
+        let by_model = tokens["breakdown"]["byModel"].as_array().expect("byModel");
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0]["provider"], Value::Null);
+        assert_eq!(by_model[0]["input"], 1_000);
+        assert_eq!(by_model[1]["provider"], "antigravity");
+        assert_eq!(by_model[1]["input"], 863_251);
+        assert_eq!(by_model[1]["cached"], 776_169);
+        assert_eq!(by_model[1]["uncached"], 87_082);
+
+        let timeline = tokens["breakdown"]["timeline"]
+            .as_array()
+            .expect("timeline");
+        assert_eq!(timeline.len(), 3);
+        assert_eq!(timeline[0]["input"], 862_051);
+        assert_eq!(timeline[0]["cached"], 775_969);
+        assert_eq!(timeline[0]["uncached"], 86_082);
+        assert_eq!(timeline[1]["input"], 1_200);
+        assert_eq!(timeline[1]["cached"], 200);
+        assert_eq!(timeline[2]["input"], 1_000);
+        assert_eq!(timeline[2]["cached"], 600);
+    }
+
+    #[test]
+    fn normalized_antigravity_does_not_double_count_and_keeps_inclusive_validation() {
+        let rows = vec![
+            row(
+                1,
+                Some("t1"),
+                Some("a1"),
+                1_000,
+                Some("antigravity"),
+                Some("gemini-3-pro"),
+                json!({
+                    "kind": "usage",
+                    "input": 862_051,
+                    "cached": 775_969,
+                    "output": 8_633,
+                    "inputIncludesCache": true
+                }),
+            ),
+            // Corrupted inclusive record (cached > input) still drops cached.
+            row(
+                2,
+                Some("t2"),
+                Some("a2"),
+                2_000,
+                Some("antigravity"),
+                Some("gemini-3-pro"),
+                json!({
+                    "kind": "usage",
+                    "input": 100,
+                    "cached": 200,
+                    "output": 20,
+                    "inputIncludesCache": true
+                }),
+            ),
+        ];
+        let tokens = collect(&rows, &HashMap::new(), &HashSet::new(), 1_000);
+        let timeline = tokens["breakdown"]["timeline"]
+            .as_array()
+            .expect("timeline");
+        assert_eq!(timeline[0]["input"], 862_051);
+        assert_eq!(timeline[0]["cached"], 775_969);
+        assert_eq!(timeline[0]["uncached"], 86_082);
+        assert_eq!(timeline[0]["total"], 870_684);
+
+        assert_eq!(timeline[1]["input"], 100);
+        assert!(timeline[1]["cached"].is_null());
+        assert!(timeline[1]["uncached"].is_null());
+        assert_eq!(timeline[1]["total"], 120);
+    }
+
+    #[test]
+    fn legacy_antigravity_missing_cached_stays_unknown_and_overflow_clears_input() {
+        let rows = vec![
+            row(
+                1,
+                Some("t1"),
+                Some("a1"),
+                1_000,
+                Some("antigravity"),
+                Some("gemini-3-pro"),
+                json!({
+                    "kind": "usage",
+                    "input": 1_000,
+                    "cached": null,
+                    "output": 100
+                }),
+            ),
+            row(
+                2,
+                Some("t2"),
+                Some("a2"),
+                2_000,
+                Some("antigravity"),
+                Some("gemini-3-pro"),
+                json!({
+                    "kind": "usage",
+                    "input": u64::MAX,
+                    "cached": 1,
+                    "output": 50
+                }),
+            ),
+        ];
+        let tokens = collect(&rows, &HashMap::new(), &HashSet::new(), 1_000);
+        let timeline = tokens["breakdown"]["timeline"]
+            .as_array()
+            .expect("timeline");
+
+        assert_eq!(timeline[0]["input"], 1_000);
+        assert!(timeline[0]["cached"].is_null());
+        assert!(timeline[0]["uncached"].is_null());
+        assert!(timeline[0]["cacheHitRate"].is_null());
+        assert_eq!(timeline[0]["total"], 1_100);
+
+        assert!(timeline[1]["input"].is_null());
+        assert_eq!(timeline[1]["cached"], 1);
+        assert!(timeline[1]["uncached"].is_null());
+        assert!(timeline[1]["total"].is_null());
+        assert!(timeline[1]["cacheHitRate"].is_null());
+        assert_eq!(tokens["cacheHitRate"], 0.0);
+    }
+
+    #[test]
+    fn mixed_codex_and_antigravity_session_applies_provider_specific_rules() {
+        let rows = vec![
+            // Codex coordinator: inclusive input, never adds cached.
+            row(
+                1,
+                None,
+                Some("lead-1"),
+                1_000,
+                None,
+                None,
+                json!({
+                    "kind": "coordinator_call",
+                    "provider": "codex",
+                    "model": "gpt-5",
+                    "tokenSource": "thread_delta",
+                    "input": 2_000,
+                    "cached": 800,
+                    "output": 300
+                }),
+            ),
+            // Legacy Antigravity worker: non-inclusive input, cached > input.
+            row(
+                2,
+                Some("t1"),
+                Some("a1"),
+                2_000,
+                Some("antigravity"),
+                Some("gemini-3-pro"),
+                json!({
+                    "kind": "usage",
+                    "input": 86_082,
+                    "cached": 775_969,
+                    "output": 8_633
+                }),
+            ),
+            // New Antigravity worker: inputIncludesCache: true, no double add.
+            row(
+                3,
+                Some("t2"),
+                Some("a2"),
+                3_000,
+                Some("antigravity"),
+                Some("gemini-3-pro"),
+                json!({
+                    "kind": "usage",
+                    "input": 10_000,
+                    "cached": 7_500,
+                    "output": 500,
+                    "inputIncludesCache": true
+                }),
+            ),
+        ];
+        let tokens = collect(&rows, &HashMap::new(), &HashSet::new(), 1_000);
+        let summary = &tokens["breakdown"]["summary"];
+        assert_eq!(summary["input"], 874_051);
+        assert_eq!(summary["cached"], 784_269);
+        assert_eq!(summary["output"], 9_433);
+        assert_eq!(summary["uncached"], 89_782);
+        assert_eq!(summary["total"], 883_484);
+
+        let by_model = tokens["breakdown"]["byModel"].as_array().expect("byModel");
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0]["provider"], "antigravity");
+        assert_eq!(by_model[0]["input"], 872_051);
+        assert_eq!(by_model[0]["cached"], 783_469);
+        assert_eq!(by_model[0]["uncached"], 88_582);
+        assert_eq!(by_model[1]["provider"], "codex");
+        assert_eq!(by_model[1]["input"], 2_000);
+        assert_eq!(by_model[1]["cached"], 800);
+        assert_eq!(by_model[1]["uncached"], 1_200);
+    }
 }

@@ -84,6 +84,9 @@ impl Meter {
                 for key in ["input", "cached", "output", "contextUsage", "tokenSource"] {
                     self.call[key] = Value::Null;
                 }
+                if let Some(obj) = self.call.as_object_mut() {
+                    obj.remove("inputIncludesCache");
+                }
                 return;
             }
             Some("usage_request" | "session_config") => {
@@ -135,6 +138,13 @@ impl Meter {
                 };
                 for key in COUNTERS {
                     self.call[key] = json!(event[key].as_u64());
+                }
+                if let Some(obj) = self.call.as_object_mut() {
+                    if let Some(flag) = event["inputIncludesCache"].as_bool() {
+                        obj.insert("inputIncludesCache".into(), json!(flag));
+                    } else {
+                        obj.remove("inputIncludesCache");
+                    }
                 }
                 return;
             }
@@ -297,6 +307,13 @@ pub(super) fn record_analysis(
             .filter(|first| calls.iter().all(|c| c[key] == first[key]))
             .map_or(Value::Null, |c| c[key].clone());
     }
+    if !calls.is_empty()
+        && calls
+            .iter()
+            .all(|c| c["inputIncludesCache"].as_bool() == Some(true))
+    {
+        summary["inputIncludesCache"] = json!(true);
+    }
     for key in ["input", "cached", "output", "toolCalls"] {
         let total = calls
             .iter()
@@ -319,4 +336,422 @@ pub(super) fn record_analysis(
         }
     }
     log(db, session, None, Some(token), &summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::State;
+    use std::path::Path;
+
+    fn sample_invocation() -> Invocation<'static> {
+        Invocation {
+            dir: Path::new("."),
+            system_prompt: Some("sys"),
+            prompt: "hello",
+            schema: None,
+            images: &[],
+        }
+    }
+
+    fn antigravity_config() -> AgentConfig {
+        AgentConfig {
+            provider: "antigravity".into(),
+            model: Some("gemini-3-pro".into()),
+            effort: None,
+        }
+    }
+
+    fn seed_session(db: &Connection, session: &str) -> Result<()> {
+        db.execute("INSERT OR IGNORE INTO projects(root) VALUES('/repo')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id, root, goal, state, branch, base)
+             VALUES(?, '/repo', 'usage test', 'running', 'main', 'base')",
+            [session],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn meter_propagates_clears_and_resets_input_includes_cache() {
+        let lead = antigravity_config();
+        let inv = sample_invocation();
+        let mut meter = Meter::new(&lead, AgentSession::New, &inv);
+        let mut emitted = Vec::new();
+
+        // Initial call has no inputIncludesCache field.
+        assert!(meter.finish("completed").get("inputIncludesCache").is_none());
+
+        // usage_partial forwards boolean true.
+        meter.observe(
+            &json!({
+                "kind": "usage_partial",
+                "input": 1200,
+                "cached": 200,
+                "output": 50,
+                "inputIncludesCache": true
+            }),
+            &mut |e| emitted.push(e.clone()),
+        );
+        assert!(emitted.is_empty());
+        assert_eq!(meter.finish("completed")["inputIncludesCache"], json!(true));
+
+        // Subsequent usage without inputIncludesCache removes the stale value.
+        meter.observe(
+            &json!({
+                "kind": "usage",
+                "input": 1000,
+                "cached": null,
+                "output": 80
+            }),
+            &mut |e| emitted.push(e.clone()),
+        );
+        assert!(meter.finish("completed").get("inputIncludesCache").is_none());
+
+        // Explicit boolean false is forwarded, then true is forwarded before correction reset.
+        meter.observe(
+            &json!({
+                "kind": "usage",
+                "input": 1000,
+                "cached": 200,
+                "output": 80,
+                "inputIncludesCache": false
+            }),
+            &mut |e| emitted.push(e.clone()),
+        );
+        assert_eq!(
+            meter.finish("completed")["inputIncludesCache"],
+            json!(false)
+        );
+
+        meter.observe(
+            &json!({
+                "kind": "usage",
+                "input": 1200,
+                "cached": 200,
+                "output": 80,
+                "inputIncludesCache": true
+            }),
+            &mut |e| emitted.push(e.clone()),
+        );
+        assert_eq!(meter.finish("completed")["inputIncludesCache"], json!(true));
+
+        // correctionBytes flushes invalid_reply with the flag, then clears it on the reset meter.
+        meter.observe(
+            &json!({"kind": "usage_request", "correctionBytes": 64}),
+            &mut |e| emitted.push(e.clone()),
+        );
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["outcome"], "invalid_reply");
+        assert_eq!(emitted[0]["inputIncludesCache"], json!(true));
+
+        let reset_call = meter.finish("failed");
+        assert!(reset_call.get("inputIncludesCache").is_none());
+        assert!(reset_call["input"].is_null());
+        assert!(reset_call["cached"].is_null());
+        assert!(reset_call["output"].is_null());
+        assert!(reset_call["tokenSource"].is_null());
+    }
+
+    #[test]
+    fn record_analysis_sets_input_includes_cache_only_when_all_non_empty_calls_are_true()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        let meta = CallMeta::Decision {
+            modules: json!({"prompt": 10}),
+            sync_mode: "full",
+        };
+        let inv = sample_invocation();
+
+        st.write_silent(|db| {
+            seed_session(db, "s-usage")?;
+
+            // 1. All calls have inputIncludesCache == true -> analysis sets inputIncludesCache: true.
+            for (input, cached, output) in
+                [(862_051_u64, 775_969_u64, 8_633_u64), (1_200, 200, 100)]
+            {
+                let mut meter = Meter::new(&antigravity_config(), AgentSession::New, &inv);
+                meter.observe(
+                    &json!({
+                        "kind": "usage",
+                        "input": input,
+                        "cached": cached,
+                        "output": output,
+                        "inputIncludesCache": true
+                    }),
+                    &mut |_| {},
+                );
+                record_call(
+                    db,
+                    "s-usage",
+                    "tok-all-true",
+                    &meter.finish("completed"),
+                    &meta,
+                )?;
+            }
+            record_analysis(db, "s-usage", "tok-all-true", 1, 50, "completed")?;
+            let all_true = analysis(db, "s-usage", "tok-all-true")?.expect("analysis exists");
+            assert_eq!(all_true["inputIncludesCache"], json!(true));
+            assert_eq!(all_true["input"], json!(863_251));
+            assert_eq!(all_true["cached"], json!(776_169));
+
+            // 2. Mixed calls (one true, one missing) -> analysis must omit inputIncludesCache.
+            let mut m1 = Meter::new(&antigravity_config(), AgentSession::New, &inv);
+            m1.observe(
+                &json!({
+                    "kind": "usage",
+                    "input": 1_200,
+                    "cached": 200,
+                    "output": 100,
+                    "inputIncludesCache": true
+                }),
+                &mut |_| {},
+            );
+            record_call(db, "s-usage", "tok-mixed", &m1.finish("completed"), &meta)?;
+
+            let mut m2 = Meter::new(&antigravity_config(), AgentSession::New, &inv);
+            m2.observe(
+                &json!({
+                    "kind": "usage",
+                    "input": 500,
+                    "cached": null,
+                    "output": 50
+                }),
+                &mut |_| {},
+            );
+            record_call(db, "s-usage", "tok-mixed", &m2.finish("completed"), &meta)?;
+            record_analysis(db, "s-usage", "tok-mixed", 2, 50, "completed")?;
+            let mixed = analysis(db, "s-usage", "tok-mixed")?.expect("mixed analysis exists");
+            assert!(mixed.get("inputIncludesCache").is_none());
+
+            // 3. Codex call -> analysis must omit inputIncludesCache.
+            let codex = AgentConfig {
+                provider: "codex".into(),
+                model: Some("gpt-5".into()),
+                effort: None,
+            };
+            let mut mc = Meter::new(&codex, AgentSession::New, &inv);
+            mc.observe(&json!({"kind": "thread", "thread": "th-1"}), &mut |_| {});
+            mc.observe(
+                &json!({"kind": "turn_received", "thread": "th-1", "turnId": "turn-1"}),
+                &mut |_| {},
+            );
+            mc.observe(
+                &json!({"kind": "usage", "input": 1_000, "cached": 400, "output": 200}),
+                &mut |_| {},
+            );
+            record_call(db, "s-usage", "tok-codex", &mc.finish("completed"), &meta)?;
+            record_analysis(db, "s-usage", "tok-codex", 3, 50, "completed")?;
+            let codex_summary =
+                analysis(db, "s-usage", "tok-codex")?.expect("codex analysis exists");
+            assert!(codex_summary.get("inputIncludesCache").is_none());
+
+            // 4. Empty calls -> analysis must omit inputIncludesCache.
+            record_analysis(db, "s-usage", "tok-empty", 4, 10, "failed")?;
+            let empty_summary =
+                analysis(db, "s-usage", "tok-empty")?.expect("empty analysis exists");
+            assert!(empty_summary.get("inputIncludesCache").is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn coordinator_usage_sql_normalizes_legacy_antigravity_without_double_counting_new_or_codex()
+    -> Result<()> {
+        const SQL: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/coordinator-usage.sql"
+        ));
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+
+        st.write_silent(|db| {
+            seed_session(db, "s-sql")?;
+            db.execute(
+                "INSERT INTO messages(id, requirement, role, content)
+                 VALUES(10, 's-sql', 'user', '正常请求')",
+                [],
+            )?;
+
+            let cases = [
+                // Legacy Antigravity cached > input (no inputIncludesCache).
+                (
+                    "a-legacy-high",
+                    json!({
+                        "kind": "coordinator_analysis",
+                        "sourceMessage": 10,
+                        "provider": "antigravity",
+                        "model": "m-legacy-high",
+                        "protocolVersion": "decision-v6",
+                        "syncMode": "full",
+                        "outcome": "completed",
+                        "calls": 1,
+                        "input": 86_082,
+                        "cached": 775_969,
+                        "toolCalls": 2,
+                        "durationMs": 100
+                    }),
+                ),
+                // Legacy Antigravity cached <= input (explicit false).
+                (
+                    "a-legacy-low",
+                    json!({
+                        "kind": "coordinator_analysis",
+                        "sourceMessage": 10,
+                        "provider": "antigravity",
+                        "model": "m-legacy-low",
+                        "protocolVersion": "decision-v6",
+                        "syncMode": "full",
+                        "outcome": "completed",
+                        "calls": 1,
+                        "input": 1_000,
+                        "cached": 200,
+                        "inputIncludesCache": false,
+                        "toolCalls": 1,
+                        "durationMs": 50
+                    }),
+                ),
+                // Legacy Antigravity missing cached stays unknown for uncached, keeps input.
+                (
+                    "a-legacy-missing-cached",
+                    json!({
+                        "kind": "coordinator_analysis",
+                        "sourceMessage": 10,
+                        "provider": "antigravity",
+                        "model": "m-legacy-missing",
+                        "protocolVersion": "decision-v6",
+                        "syncMode": "full",
+                        "outcome": "completed",
+                        "calls": 1,
+                        "input": 1_000,
+                        "cached": null,
+                        "toolCalls": 0,
+                        "durationMs": 30
+                    }),
+                ),
+                // New Antigravity with inputIncludesCache: true (must not add cached again).
+                (
+                    "a-new",
+                    json!({
+                        "kind": "coordinator_analysis",
+                        "sourceMessage": 10,
+                        "provider": "antigravity",
+                        "model": "m-new",
+                        "protocolVersion": "decision-v6",
+                        "syncMode": "full",
+                        "outcome": "completed",
+                        "calls": 1,
+                        "input": 862_051,
+                        "cached": 775_969,
+                        "inputIncludesCache": true,
+                        "toolCalls": 2,
+                        "durationMs": 100
+                    }),
+                ),
+                // Same-model group mixing a legacy row and a normalized row.
+                (
+                    "a-mixed-legacy",
+                    json!({
+                        "kind": "coordinator_analysis",
+                        "sourceMessage": 10,
+                        "provider": "antigravity",
+                        "model": "m-mixed",
+                        "protocolVersion": "decision-v6",
+                        "syncMode": "full",
+                        "outcome": "completed",
+                        "calls": 1,
+                        "input": 86_082,
+                        "cached": 775_969,
+                        "toolCalls": 1,
+                        "durationMs": 40
+                    }),
+                ),
+                (
+                    "a-mixed-new",
+                    json!({
+                        "kind": "coordinator_analysis",
+                        "sourceMessage": 10,
+                        "provider": "antigravity",
+                        "model": "m-mixed",
+                        "protocolVersion": "decision-v6",
+                        "syncMode": "full",
+                        "outcome": "completed",
+                        "calls": 1,
+                        "input": 862_051,
+                        "cached": 775_969,
+                        "inputIncludesCache": true,
+                        "toolCalls": 1,
+                        "durationMs": 60
+                    }),
+                ),
+                // Codex keeps input - cached.
+                (
+                    "a-codex",
+                    json!({
+                        "kind": "coordinator_analysis",
+                        "sourceMessage": 10,
+                        "provider": "codex",
+                        "model": "gpt-5",
+                        "protocolVersion": "decision-v6",
+                        "syncMode": "full",
+                        "outcome": "completed",
+                        "calls": 1,
+                        "input": 1_000,
+                        "cached": 400,
+                        "toolCalls": 3,
+                        "durationMs": 80
+                    }),
+                ),
+            ];
+            for (attempt, event) in cases {
+                log(db, "s-sql", None, Some(attempt), &event)?;
+            }
+
+            let mut stmt = db.prepare(SQL)?;
+            let mut rows = std::collections::HashMap::new();
+            let iter = stmt.query_map([], |row| {
+                let provider: String = row.get("provider")?;
+                let model: String = row.get("model")?;
+                let uncached_n: i64 = row.get("uncached_n")?;
+                let uncached_tokens: Option<i64> = row.get("uncached_tokens")?;
+                let input_n: i64 = row.get("input_n")?;
+                let input_tokens: Option<i64> = row.get("input_tokens")?;
+                Ok((
+                    (provider, model),
+                    (uncached_n, uncached_tokens, input_n, input_tokens),
+                ))
+            })?;
+            for entry in iter {
+                let (k, v) = entry?;
+                rows.insert(k, v);
+            }
+
+            assert_eq!(
+                rows.get(&("antigravity".into(), "m-legacy-high".into())),
+                Some(&(1, Some(86_082), 1, Some(862_051)))
+            );
+            assert_eq!(
+                rows.get(&("antigravity".into(), "m-legacy-low".into())),
+                Some(&(1, Some(1_000), 1, Some(1_200)))
+            );
+            assert_eq!(
+                rows.get(&("antigravity".into(), "m-legacy-missing".into())),
+                Some(&(0, None, 1, Some(1_000)))
+            );
+            assert_eq!(
+                rows.get(&("antigravity".into(), "m-new".into())),
+                Some(&(1, Some(86_082), 1, Some(862_051)))
+            );
+            assert_eq!(
+                rows.get(&("antigravity".into(), "m-mixed".into())),
+                Some(&(2, Some(172_164), 2, Some(1_724_102)))
+            );
+            assert_eq!(
+                rows.get(&("codex".into(), "gpt-5".into())),
+                Some(&(1, Some(600), 1, Some(1_000)))
+            );
+            Ok(())
+        })
+    }
 }

@@ -17,6 +17,26 @@ test('ordinary input excludes cached tokens and same-name models use provider-sp
   expect(result.total).toBe(2.875);
 });
 
+test('normalized high-cache antigravity usage bills uncached input and cached reads separately',()=>{
+  const agyKey=JSON.stringify(['antigravity','gemini-3-pro']);
+  const agyUsage:TokenCostModel={
+    provider:'antigravity',model:'gemini-3-pro',
+    input:862_051,cached:775_969,output:8_633,recorded:true,records:1
+  };
+  const uncachedOnly=estimateTokenCost([agyUsage],{[agyKey]:{input:1,cached:0,output:0}});
+  expect(uncachedOnly.rows[0].issue).toBe('');
+  expect(uncachedOnly.total).toBe(86_082/1_000_000);
+
+  const cachedOnly=estimateTokenCost([agyUsage],{[agyKey]:{input:0,cached:1,output:0}});
+  expect(cachedOnly.total).toBe(775_969/1_000_000);
+
+  const combined=estimateTokenCost([agyUsage],{[agyKey]:{input:2,cached:0.5,output:8}});
+  const expected=(86_082*2+775_969*0.5+8_633*8)/1_000_000;
+  expect(combined.rows[0].issue).toBe('');
+  expect(combined.rows[0].cost).toBe(expected);
+  expect(combined.total).toBe(expected);
+});
+
 test('explicit zero counts and free prices are distinct from missing usage and prices',()=>{
   const zero={...usage,input:0,cached:0,output:0};
   expect(estimateTokenCost([zero],prices).total).toBe(0);

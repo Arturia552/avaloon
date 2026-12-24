@@ -4247,3 +4247,290 @@ mod auto_title_tests {
         Ok(())
     }
 }
+
+mod prompt_usage_tests {
+    use super::*;
+
+    fn collect_usage(result: Value) -> Vec<Value> {
+        let mut events = Vec::new();
+        emit_prompt_usage(&result, &mut |event| events.push(event));
+        events
+    }
+
+    #[test]
+    fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_cached() {
+        assert!(collect_usage(json!({"stopReason": "end_turn"})).is_empty());
+        assert!(collect_usage(json!({"usage": null})).is_empty());
+
+        // Typical agy acp response: inputTokens excludes cachedReadTokens, cached > input.
+        let high_cache = collect_usage(json!({
+            "usage": {
+                "inputTokens": 86_082,
+                "cachedReadTokens": 775_969,
+                "outputTokens": 8_633,
+                "totalTokens": 870_684
+            }
+        }));
+        assert_eq!(
+            high_cache,
+            vec![json!({
+                "kind": "usage",
+                "input": 862_051,
+                "cached": 775_969,
+                "output": 8_633,
+                "inputIncludesCache": true
+            })]
+        );
+
+        // Non-inclusive agy acp response with cached <= input and totalTokens.
+        let low_cache_with_total = collect_usage(json!({
+            "usage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 200,
+                "outputTokens": 100,
+                "totalTokens": 1_300
+            }
+        }));
+        assert_eq!(
+            low_cache_with_total,
+            vec![json!({
+                "kind": "usage",
+                "input": 1_200,
+                "cached": 200,
+                "output": 100,
+                "inputIncludesCache": true
+            })]
+        );
+
+        // Non-inclusive agy acp response without totalTokens.
+        let without_total = collect_usage(json!({
+            "usage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 200,
+                "outputTokens": 100
+            }
+        }));
+        assert_eq!(
+            without_total,
+            vec![json!({
+                "kind": "usage",
+                "input": 1_200,
+                "cached": 200,
+                "output": 100,
+                "inputIncludesCache": true
+            })]
+        );
+
+        // Non-inclusive with thoughtTokens and cachedWriteTokens.
+        let non_inclusive_extra = collect_usage(json!({
+            "usage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 200,
+                "outputTokens": 100,
+                "thoughtTokens": 50,
+                "cachedWriteTokens": 25,
+                "totalTokens": 1_375
+            }
+        }));
+        assert_eq!(
+            non_inclusive_extra,
+            vec![json!({
+                "kind": "usage",
+                "input": 1_200,
+                "cached": 200,
+                "output": 100,
+                "inputIncludesCache": true
+            })]
+        );
+
+        // Upstream already returns inclusive inputTokens (without optional fields).
+        let already_inclusive = collect_usage(json!({
+            "usage": {
+                "inputTokens": 1_200,
+                "cachedReadTokens": 200,
+                "outputTokens": 100,
+                "totalTokens": 1_300
+            }
+        }));
+        assert_eq!(
+            already_inclusive,
+            vec![json!({
+                "kind": "usage",
+                "input": 1_200,
+                "cached": 200,
+                "output": 100,
+                "inputIncludesCache": true
+            })]
+        );
+
+        // Upstream already returns inclusive inputTokens (with thoughtTokens and cachedWriteTokens).
+        let already_inclusive_extra = collect_usage(json!({
+            "usage": {
+                "inputTokens": 1_200,
+                "cachedReadTokens": 200,
+                "outputTokens": 100,
+                "thoughtTokens": 50,
+                "cachedWriteTokens": 25,
+                "totalTokens": 1_375
+            }
+        }));
+        assert_eq!(
+            already_inclusive_extra,
+            vec![json!({
+                "kind": "usage",
+                "input": 1_200,
+                "cached": 200,
+                "output": 100,
+                "inputIncludesCache": true
+            })]
+        );
+
+        // Explicit zero cachedReadTokens still normalizes and sets inputIncludesCache: true.
+        let zero_cached = collect_usage(json!({
+            "usage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 0,
+                "outputTokens": 100,
+                "totalTokens": 1_100
+            }
+        }));
+        assert_eq!(
+            zero_cached,
+            vec![json!({
+                "kind": "usage",
+                "input": 1_000,
+                "cached": 0,
+                "output": 100,
+                "inputIncludesCache": true
+            })]
+        );
+
+        // Missing outputTokens cannot prove inclusive inputTokens; falls back to adding cached.
+        let missing_output = collect_usage(json!({
+            "usage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 200,
+                "totalTokens": 1_200
+            }
+        }));
+        assert_eq!(
+            missing_output,
+            vec![json!({
+                "kind": "usage",
+                "input": 1_200,
+                "cached": 200,
+                "output": null,
+                "inputIncludesCache": true
+            })]
+        );
+
+        // Missing cachedReadTokens must stay null and must not set inputIncludesCache.
+        let missing_cached = collect_usage(json!({
+            "usage": {
+                "inputTokens": 1_000,
+                "outputTokens": 100,
+                "totalTokens": 1_100
+            }
+        }));
+        assert_eq!(
+            missing_cached,
+            vec![json!({
+                "kind": "usage",
+                "input": 1_000,
+                "cached": null,
+                "output": 100
+            })]
+        );
+        assert!(missing_cached[0].get("inputIncludesCache").is_none());
+
+        // Missing inputTokens must not set inputIncludesCache.
+        let missing_input = collect_usage(json!({
+            "usage": {
+                "cachedReadTokens": 200,
+                "outputTokens": 100
+            }
+        }));
+        assert_eq!(
+            missing_input,
+            vec![json!({
+                "kind": "usage",
+                "input": null,
+                "cached": 200,
+                "output": 100
+            })]
+        );
+        assert!(missing_input[0].get("inputIncludesCache").is_none());
+
+        // Overflow on inputTokens + cachedReadTokens clears input and omits inputIncludesCache.
+        let overflow = collect_usage(json!({
+            "usage": {
+                "inputTokens": u64::MAX,
+                "cachedReadTokens": 1,
+                "outputTokens": 10
+            }
+        }));
+        assert_eq!(
+            overflow,
+            vec![json!({
+                "kind": "usage",
+                "input": null,
+                "cached": 1,
+                "output": 10
+            })]
+        );
+        assert!(overflow[0].get("inputIncludesCache").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_prompt_emits_normalized_usage_event() -> Result<()> {
+        let mut events = Vec::new();
+        let reply = call(
+            scripted(&[
+                json!(["initialize", {}, {"protocolVersion": 1}]),
+                json!(["session/new", {}, {"sessionId": ORIGINAL}]),
+                json!([
+                    "session/prompt",
+                    {"sessionId": ORIGINAL},
+                    {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 86_082,
+                            "cachedReadTokens": 775_969,
+                            "outputTokens": 8_633,
+                            "totalTokens": 870_684
+                        }
+                    }
+                ]),
+            ]),
+            Invocation {
+                dir: Path::new("."),
+                system_prompt: None,
+                prompt: "go",
+                schema: None,
+                images: &[],
+            },
+            &RoleConfig::default(),
+            AgentSession::New,
+            None,
+            &Cancellation::default(),
+            |event| events.push(event),
+        )
+        .await?;
+        assert_eq!(reply, "ok");
+        let usage_events: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "usage")
+            .collect();
+        assert_eq!(
+            usage_events,
+            vec![&json!({
+                "kind": "usage",
+                "input": 862_051,
+                "cached": 775_969,
+                "output": 8_633,
+                "inputIncludesCache": true
+            })]
+        );
+        Ok(())
+    }
+}
