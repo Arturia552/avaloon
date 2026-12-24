@@ -503,6 +503,7 @@ async fn watch_task_signals(
     s: &str,
     task: &str,
     task_key: &str,
+    provider: &str,
     attempt: &str,
     dir: &Path,
     initial_board_post_id: i64,
@@ -515,6 +516,8 @@ async fn watch_task_signals(
     use tokio::time::{Duration, Instant, sleep_until};
 
     let corr_prefix = format!("intervention:{task}:");
+    // Antigravity's main prompt must not overlap an automatic board append.
+    let live_board = provider == "codex";
     let board_prefix = format!("board_mention:{task}:");
     let normalized_key = board::normalize_key(task_key)
         .ok()
@@ -540,14 +543,14 @@ async fn watch_task_signals(
             tokio::select! {
                 biased;
                 _ = &mut done => return Ok(None),
-                _ = sleep_until(board_due) => (false, true),
+                _ = sleep_until(board_due), if live_board => (false, true),
                 topic = topics.recv() => {
                     let (correction, board) = match topic {
                         Ok(topic) => (topic.starts_with(&corr_prefix), topic.starts_with(&board_prefix)),
                         Err(RecvError::Closed) => return Ok(None),
                         Err(RecvError::Lagged(_)) => (true, true),
                     };
-                    if board && !pending {
+                    if live_board && board && !pending {
                         pending = true;
                         board_due = Instant::now() + coalesce;
                     }
@@ -4018,6 +4021,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             &s,
                             &tid,
                             &spec.key,
+                            &provider,
                             &attempt,
                             image_path,
                             initial_board_post_id,

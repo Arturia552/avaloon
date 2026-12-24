@@ -1156,6 +1156,183 @@ fn seed_workspace_session(
     Ok(())
 }
 
+fn coordinator_post(kind: board::BoardPostKind, body: &str) -> board::BoardPostInput {
+    board::BoardPostInput {
+        requirement: "s".into(),
+        rev: None,
+        author_kind: board::BoardAuthorKind::Coordinator,
+        author_task_id: None,
+        author_key: "coordinator".into(),
+        author_attempt: None,
+        kind,
+        body: body.into(),
+        mentions: vec!["work".into()],
+        reply_to: None,
+        supersedes: None,
+        pinned: false,
+    }
+}
+
+#[tokio::test]
+async fn only_codex_appends_board_posts_while_antigravity_accepts_corrections() -> Result<()> {
+    use process::{TaskControlEvent, TaskInstruction};
+
+    let tmp = tempfile::tempdir()?;
+    let st = State::open(&tmp.path().join("db"))?;
+    st.write_silent(|db| {
+        seed_running_session(db, "root", "base", "s", &[("work", &[]), ("peer", &[])])?;
+        db.execute("UPDATE tasks SET state='running',current_attempt=id", [])?;
+        let mut post = coordinator_post(board::BoardPostKind::Answer, "协调员答复");
+        post.mentions.push("peer".into());
+        board::create_post(db, &post, &st.board_limits())?;
+        Ok(())
+    })?;
+    let (_work, mut agy) = st.register_task("s", "s-work", "s-work");
+    let (_peer, mut codex) = st.register_task("s", "s-peer", "s-peer");
+    let (finish_agy, agy_done) = tokio::sync::oneshot::channel();
+    let (finish_codex, codex_done) = tokio::sync::oneshot::channel();
+    let watch = async |provider: &str, task: &str, key: &str, done| {
+        let mut slot = ActiveWorkerSlot {
+            state: st.clone(),
+            slot: None,
+        };
+        watch_task_signals(
+            &st,
+            "root",
+            "s",
+            task,
+            key,
+            provider,
+            task,
+            tmp.path(),
+            0,
+            &mut slot,
+            st.events.subscribe(),
+            done,
+        )
+        .await
+    };
+    let drive = async {
+        st.notify("board_mention:s-work:1");
+        // Codex's first sweep is a barrier for the earlier Antigravity watcher.
+        let Some(TaskInstruction::AppendBoard { prompt }) = codex.recv().await else {
+            panic!("expected Codex board delivery");
+        };
+        assert!(prompt.contains("协调员答复"));
+        codex.report(TaskControlEvent::Appended);
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,target_task_id,delivery_status,correction)
+                 VALUES('s','user','用户修正','s-work','queuedForNextRun','{}')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        st.notify("intervention:s-work:1");
+        let instruction = agy.recv().await;
+        assert!(
+            matches!(instruction, Some(TaskInstruction::Append { prompt, .. }) if prompt.contains("用户修正"))
+        );
+        agy.report(TaskControlEvent::Appended);
+        drop((finish_agy, finish_codex));
+        Ok::<_, anyhow::Error>(())
+    };
+    let (agy_end, codex_end, driven) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                biased;
+                watch("antigravity", "s-work", "work", agy_done),
+                watch("codex", "s-peer", "peer", codex_done),
+                drive
+            )
+        })
+        .await?;
+    driven?;
+    assert!(agy_end?.is_none() && codex_end?.is_none());
+    st.read(|db| {
+        assert!(board::pending_important(db, "s", "s-work")?);
+        assert!(!board::pending_important(db, "s", "s-peer")?);
+        assert_eq!(
+            corrections::for_task(db, "s", "s-work")?[0]["deliveryStatus"],
+            "agentReceived"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn antigravity_resumes_once_for_board_backlog_and_mid_turn_answer() -> Result<()> {
+    use board::BoardPostKind::{Answer, Notice, Request, Status};
+    use process::AgentSession;
+
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    let state = Arc::new(std::sync::OnceLock::<std::sync::Weak<State>>::new());
+    let shared = state.clone();
+    Arc::get_mut(&mut st).unwrap().agent.mock_session =
+        Some(Box::new(move |config, inv, mode, board_mcp, _, _, emit| {
+            ensure!(config.cli == process::Cli::Antigravity && board_mcp.is_some());
+            let st = shared.get().unwrap().upgrade().unwrap();
+            let unread =
+                st.read(|db| Ok(board::worker_board_context(db, "s", "s-work")?.unread_mentions))?;
+            let post = match mode {
+                AgentSession::New => {
+                    ensure!(unread.len() == 2);
+                    ensure!(inv.prompt.contains("首批要求") && !inv.prompt.contains("积压通知"));
+                    emit(json!({"kind":"thread","thread":"agy-thread"}));
+                    coordinator_post(Answer, "执行中答复")
+                }
+                AgentSession::Resume {
+                    thread: "agy-thread",
+                    ..
+                } => {
+                    ensure!(unread.len() == 2 && unread[1].body == "执行中答复");
+                    ensure!(!inv.prompt.contains("首批要求"));
+                    ensure!(inv.prompt.contains("积压通知") && inv.prompt.contains("执行中答复"));
+                    coordinator_post(Status, "普通进度")
+                }
+                _ => bail!("unexpected session"),
+            };
+            emit(json!({"kind":"turn_received"}));
+            st.write_silent(|db| board::create_post(db, &post, &st.board_limits()))?;
+            Ok("本轮完成".into())
+        }));
+    state.set(Arc::downgrade(&st)).unwrap();
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s",
+            &[("work", TaskWorkspace::Readonly, &[], &[])],
+        )?;
+        db.execute(
+            "UPDATE sessions SET worker_config=json_set(worker_config,'$.provider','antigravity')",
+            [],
+        )?;
+        for (kind, label) in [(Request, "首批要求"), (Notice, "积压通知")] {
+            let post = coordinator_post(kind, &label.repeat(400));
+            board::create_post(db, &post, &st.board_limits())?;
+        }
+        Ok(())
+    })?;
+    schedule(&st, &root, "s")?;
+    assert!(st.drain_timeout("s", std::time::Duration::from_secs(20)));
+    st.read(|db| {
+        let task = one(db, "SELECT state,error FROM tasks WHERE id='s-work'", [])?;
+        assert_eq!(task["state"], "artifact_ready", "{task}");
+        assert_eq!(
+            rows(db, "SELECT attempt FROM task_runs WHERE task='s-work'", [])?.len(),
+            2
+        );
+        let ctx = board::worker_board_context(db, "s", "s-work")?;
+        assert_eq!(ctx.cursor.unwrap().last_read_post_id, 0);
+        assert_eq!(ctx.unread_mentions.len(), 1);
+        assert_eq!(ctx.unread_mentions[0].body, "普通进度");
+        Ok(())
+    })
+}
+
 #[test]
 fn important_board_post_during_commit_keeps_checkpoint_until_received() -> Result<()> {
     let (_tmp, _repo, root, base, st) = init_worker_test_repo()?;
@@ -1167,20 +1344,7 @@ fn important_board_post_during_commit_keeps_checkpoint_until_received() -> Resul
         )?;
         let post = board::create_post(
             db,
-            &board::BoardPostInput {
-                requirement: "s".into(),
-                rev: None,
-                author_kind: board::BoardAuthorKind::Coordinator,
-                author_task_id: None,
-                author_key: "coordinator".into(),
-                author_attempt: None,
-                kind: board::BoardPostKind::Decision,
-                body: "收尾期间新裁决".into(),
-                mentions: vec!["work".into()],
-                reply_to: None,
-                supersedes: None,
-                pinned: false,
-            },
+            &coordinator_post(board::BoardPostKind::Decision, "收尾期间新裁决"),
             &st.board_limits(),
         )?;
         let result = finish_task_attempt_detailed(
