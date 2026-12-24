@@ -1282,9 +1282,111 @@ async fn collect_workspace_rollover_state(
     }
 }
 
+fn latest_task_summary(db: &Connection, s: &str, task: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT json_extract(event, '$.text') FROM timeline
+             WHERE requirement = ?1 AND task = ?2
+               AND json_extract(event, '$.kind') = 'summary'
+             ORDER BY id DESC LIMIT 1",
+            params![s, task],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+fn load_attempt_activity_bullets(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    item_cap: usize,
+) -> Result<Vec<String>> {
+    let mut events = rows(
+        db,
+        "SELECT event AS 'event:json' FROM timeline
+         WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
+           AND json_extract(event, '$.kind') IN ('plan','commentary','partial_answer','final_answer','command','files','error')
+         ORDER BY id DESC LIMIT ?4",
+        params![s, task, attempt, WORKER_ROLLOVER_TIMELINE_EVENTS as i64],
+    )?;
+    events.reverse();
+    let mut bullets = Vec::new();
+    for row in events {
+        let ev = &row["event"];
+        let line = match ev["kind"].as_str() {
+            Some("command") => {
+                let cmd = ev["command"].as_str().unwrap_or("").trim();
+                if cmd.is_empty() {
+                    continue;
+                }
+                let status = if let Some(outcome) = ev["outcome"].as_str() {
+                    outcome.to_owned()
+                } else if let Some(code) = ev["exit"].as_i64() {
+                    format!("exit={code}")
+                } else {
+                    "running".to_owned()
+                };
+                let err = ev["error"].as_str().map(str::trim).unwrap_or("");
+                if err.is_empty() {
+                    format!("命令 `{cmd}` ({status})")
+                } else {
+                    format!("命令 `{cmd}` ({status}): {err}")
+                }
+            }
+            Some("files") => {
+                let Some(files) = ev["files"].as_array() else {
+                    continue;
+                };
+                let names: Vec<String> = files
+                    .iter()
+                    .filter_map(|f| {
+                        let path = f["path"].as_str()?;
+                        let kind = f["kind"].as_str().unwrap_or("update");
+                        Some(format!("{kind}:{path}"))
+                    })
+                    .take(8)
+                    .collect();
+                if names.is_empty() {
+                    continue;
+                }
+                format!("记录文件变更：{}", names.join(", "))
+            }
+            Some("error") => {
+                let text = ev["error"]
+                    .as_str()
+                    .or_else(|| ev["text"].as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                format!("错误：{text}")
+            }
+            Some(kind @ ("plan" | "commentary" | "partial_answer" | "final_answer")) => {
+                let text = ev["text"].as_str().map(str::trim).unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                let label = match kind {
+                    "plan" => "计划",
+                    "final_answer" => "阶段结论",
+                    _ => "进展",
+                };
+                format!("{label}：{text}")
+            }
+            _ => continue,
+        };
+        let (clipped, _) = crate::prompts::truncate_chars_counted(&line, item_cap);
+        bullets.push(format!("- {clipped}"));
+    }
+    Ok(bullets)
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "synthesizes deterministic rollover summary from task timeline summaries, activity events, and delivered mentions"
+    reason = "synthesizes deterministic rollover summary from task timeline summaries, activity events, optional parent fallback, and delivered mentions"
 )]
 fn build_deterministic_worker_summary(
     db: &Connection,
@@ -1293,6 +1395,7 @@ fn build_deterministic_worker_summary(
     task_key: &str,
     source_task: &str,
     source_attempt: Option<&str>,
+    fallback_source: Option<(&str, &str)>,
     attempt_start_board_watermark: i64,
     include_delivered_mentions: bool,
     budget_mode: crate::prompts::WorkerBudgetMode,
@@ -1304,24 +1407,24 @@ fn build_deterministic_worker_summary(
     };
     let mut out = String::new();
 
-    let latest_summary = match source_attempt {
+    let mut latest_summary = match source_attempt {
         Some(att) => latest_attempt_summary(db, s, source_task, att)?,
         None => None,
+    };
+    if latest_summary.is_none()
+        && let Some((fb_task, fb_att)) = fallback_source
+    {
+        latest_summary = latest_attempt_summary(db, s, fb_task, fb_att)?;
     }
-    .or_else(|| {
-        db.query_row(
-            "SELECT json_extract(event, '$.text') FROM timeline
-             WHERE requirement = ?1 AND task = ?2
-               AND json_extract(event, '$.kind') = 'summary'
-             ORDER BY id DESC LIMIT 1",
-            params![s, source_task],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .flatten()
-    });
+    if latest_summary.is_none() {
+        latest_summary = latest_task_summary(db, s, source_task)?;
+    }
+    if latest_summary.is_none()
+        && let Some((fb_task, _)) = fallback_source
+        && fb_task != source_task
+    {
+        latest_summary = latest_task_summary(db, s, fb_task)?;
+    }
     if let Some(summary) = latest_summary
         .as_deref()
         .map(str::trim)
@@ -1331,88 +1434,18 @@ fn build_deterministic_worker_summary(
         let _ = writeln!(out, "前序摘要：\n{clipped}");
     }
 
-    if let Some(att) = source_attempt {
-        let mut events = rows(
-            db,
-            "SELECT event AS 'event:json' FROM timeline
-             WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
-               AND json_extract(event, '$.kind') IN ('plan','commentary','partial_answer','final_answer','command','files','error')
-             ORDER BY id DESC LIMIT ?4",
-            params![s, source_task, att, WORKER_ROLLOVER_TIMELINE_EVENTS as i64],
-        )?;
-        events.reverse();
-        let mut bullets = Vec::new();
-        for row in events {
-            let ev = &row["event"];
-            let line = match ev["kind"].as_str() {
-                Some("command") => {
-                    let cmd = ev["command"].as_str().unwrap_or("").trim();
-                    if cmd.is_empty() {
-                        continue;
-                    }
-                    let status = if let Some(outcome) = ev["outcome"].as_str() {
-                        outcome.to_owned()
-                    } else if let Some(code) = ev["exit"].as_i64() {
-                        format!("exit={code}")
-                    } else {
-                        "running".to_owned()
-                    };
-                    let err = ev["error"].as_str().map(str::trim).unwrap_or("");
-                    if err.is_empty() {
-                        format!("命令 `{cmd}` ({status})")
-                    } else {
-                        format!("命令 `{cmd}` ({status}): {err}")
-                    }
-                }
-                Some("files") => {
-                    let Some(files) = ev["files"].as_array() else {
-                        continue;
-                    };
-                    let names: Vec<String> = files
-                        .iter()
-                        .filter_map(|f| {
-                            let path = f["path"].as_str()?;
-                            let kind = f["kind"].as_str().unwrap_or("update");
-                            Some(format!("{kind}:{path}"))
-                        })
-                        .take(8)
-                        .collect();
-                    if names.is_empty() {
-                        continue;
-                    }
-                    format!("记录文件变更：{}", names.join(", "))
-                }
-                Some("error") => {
-                    let text = ev["error"]
-                        .as_str()
-                        .or_else(|| ev["text"].as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if text.is_empty() {
-                        continue;
-                    }
-                    format!("错误：{text}")
-                }
-                Some(kind @ ("plan" | "commentary" | "partial_answer" | "final_answer")) => {
-                    let text = ev["text"].as_str().map(str::trim).unwrap_or("");
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let label = match kind {
-                        "plan" => "计划",
-                        "final_answer" => "阶段结论",
-                        _ => "进展",
-                    };
-                    format!("{label}：{text}")
-                }
-                _ => continue,
-            };
-            let (clipped, _) = crate::prompts::truncate_chars_counted(&line, item_cap);
-            bullets.push(format!("- {clipped}"));
-        }
-        if !bullets.is_empty() {
-            let _ = writeln!(out, "近期执行轨迹：\n{}", bullets.join("\n"));
-        }
+    let mut bullets = match source_attempt {
+        Some(att) => load_attempt_activity_bullets(db, s, source_task, att, item_cap)?,
+        None => Vec::new(),
+    };
+    if bullets.is_empty()
+        && let Some((fb_task, fb_att)) = fallback_source
+        && (Some(fb_att) != source_attempt || fb_task != source_task)
+    {
+        bullets = load_attempt_activity_bullets(db, s, fb_task, fb_att, item_cap)?;
+    }
+    if !bullets.is_empty() {
+        let _ = writeln!(out, "近期执行轨迹：\n{}", bullets.join("\n"));
     }
 
     if include_delivered_mentions {
@@ -1546,7 +1579,7 @@ fn record_worker_rollover(
         if let Some(size) = params.size {
             event["size"] = json!(size);
         }
-        if let Some(prev) = params.previous_thread.or(old_thread.as_deref()) {
+        if let Some(prev) = old_thread.as_deref().or(params.previous_thread) {
             event["previousThread"] = json!(prev);
         }
         if let Some(err) = params.error.map(str::trim).filter(|e| !e.is_empty()) {
@@ -3496,6 +3529,13 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     .context("构建任务提示词任务异常退出")??
                 };
 
+                let (origin_prev_task, origin_prev_attempt) = match &active_session_plan {
+                    TaskSessionPlan::Resume(run) | TaskSessionPlan::Fork { run, .. } => (
+                        run["task"].as_str().map(str::to_owned),
+                        run["attempt"].as_str().map(str::to_owned),
+                    ),
+                    TaskSessionPlan::New => (None, None),
+                };
                 let mut abandoned_codex_threads: HashSet<String> = HashSet::new();
                 let proactive_rollover = match &active_session_plan {
                     TaskSessionPlan::Resume(run) => {
@@ -3607,6 +3647,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     &task_key,
                                     &source_task,
                                     prev_att.as_deref(),
+                                    None,
                                     attempt_start_board_watermark,
                                     false,
                                     crate::prompts::WorkerBudgetMode::Normal,
@@ -4033,6 +4074,13 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 && compact_recoveries < MAX_WORKER_COMPACT_RECOVERIES
                             {
                                 compact_recoveries += 1;
+                                let parent_thread = match &active_session_plan {
+                                    TaskSessionPlan::Resume(run)
+                                    | TaskSessionPlan::Fork { run, .. } => {
+                                        run["thread"].as_str().map(str::to_owned)
+                                    }
+                                    TaskSessionPlan::New => None,
+                                };
                                 let mut rebound = st
                                     .rebind_task_control(&s, &tid, &attempt)
                                     .ok_or_else(|| anyhow::anyhow!("任务已停止"))?;
@@ -4046,8 +4094,8 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     &dir,
                                     &base,
                                     &spec.paths,
-                                    None,
-                                    None,
+                                    origin_prev_task.as_deref(),
+                                    origin_prev_attempt.as_deref(),
                                     &workspace,
                                     crate::prompts::WorkerBudgetMode::Compact,
                                     &cancel,
@@ -4059,8 +4107,13 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     let tid = tid.clone();
                                     let task_key = spec.key.clone();
                                     let attempt = attempt.clone();
+                                    let fb_task = origin_prev_task.clone();
+                                    let fb_attempt = origin_prev_attempt.clone();
                                     tokio::task::spawn_blocking(move || {
                                         st.read(|db| {
+                                            let fallback = fb_attempt.as_deref().map(|att| {
+                                                (fb_task.as_deref().unwrap_or(&tid), att)
+                                            });
                                             build_deterministic_worker_summary(
                                                 db,
                                                 &s,
@@ -4068,6 +4121,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                                 &task_key,
                                                 &tid,
                                                 Some(&attempt),
+                                                fallback,
                                                 attempt_start_board_watermark,
                                                 true,
                                                 crate::prompts::WorkerBudgetMode::Compact,
@@ -4098,6 +4152,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     let attempt = attempt.clone();
                                     let ws = spec.workspace;
                                     let recovery_count = compact_recoveries;
+                                    let parent_thread = parent_thread.clone();
                                     tokio::task::spawn_blocking(move || {
                                         record_worker_rollover(
                                             &st,
@@ -4113,7 +4168,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                                 workspace: ws,
                                                 used: None,
                                                 size: None,
-                                                previous_thread: None,
+                                                previous_thread: parent_thread.as_deref(),
                                                 recovery_count,
                                                 error: Some(&err_text),
                                             },
@@ -4122,10 +4177,13 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     .await
                                     .context("记录上下文超限恢复事件任务异常退出")??
                                 };
-                                if provider == "codex"
-                                    && let Some(th) = recorded_old
-                                {
-                                    abandoned_codex_threads.insert(th);
+                                if provider == "codex" {
+                                    if let Some(th) = parent_thread {
+                                        abandoned_codex_threads.insert(th);
+                                    }
+                                    if let Some(th) = recorded_old {
+                                        abandoned_codex_threads.insert(th);
+                                    }
                                 }
                                 active_session_plan = TaskSessionPlan::New;
                                 is_fresh = true;

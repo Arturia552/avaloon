@@ -3681,3 +3681,474 @@ fn proactive_cross_task_direct_rollover_and_in_flight_correction_window_deliver_
         Ok(())
     })
 }
+
+#[test]
+fn compact_recovery_inherits_parent_context_and_thread_for_below_threshold_fork_and_cross_task_direct()
+-> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, repo, root, base, mut st) = init_worker_test_repo()?;
+    fs::write(repo.join("cfork_base.txt"), "fork-parent\n")?;
+    git(&repo, &["add", "cfork_base.txt"])?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "cfork parent commit",
+        ],
+    )?;
+    let parent_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["reset", "--hard", &base])?;
+
+    let cfork_calls = Arc::new(AtomicUsize::new(0));
+    let cdir_calls = Arc::new(AtomicUsize::new(0));
+    {
+        let cfork_calls = Arc::clone(&cfork_calls);
+        let cdir_calls = Arc::clone(&cdir_calls);
+        Arc::get_mut(&mut st).unwrap().agent.mock_session = Some(Box::new(
+            move |_, inv, session, _, _, _, emit| {
+                let spec: Value = serde_json::from_str(
+                    inv.prompt.lines().last().context("missing task spec")?,
+                )?;
+                match field(&spec, "key")? {
+                    "cfork_new" => {
+                        let round = cfork_calls.fetch_add(1, Ordering::SeqCst);
+                        if round == 0 {
+                            ensure!(
+                                matches!(session, process::AgentSession::Fork { thread, .. } if thread == "th-cfork-parent"),
+                                "expected initial Fork session on th-cfork-parent"
+                            );
+                            // Overflow before writing thread to task_runs or emitting timeline progress.
+                            bail!("context_length_exceeded on first fork turn");
+                        }
+                        ensure!(matches!(session, process::AgentSession::New));
+                        ensure!(
+                            inv.prompt.contains("父派生摘要：已完成状态机基础框架"),
+                            "round {round} missing parent fork summary"
+                        );
+                        ensure!(
+                            inv.prompt.contains("父派生轨迹：已确认边界不变量"),
+                            "round {round} missing parent fork trajectory"
+                        );
+                        if round == 1 {
+                            // Overflow again before opening a thread to confirm 2nd compact recovery
+                            // keeps parent fallback summary/trajectory without misattributing previousThread.
+                            bail!("context_length_exceeded on second compact turn");
+                        }
+                        ensure!(round == 2, "unexpected cfork round {round}");
+                        emit(json!({"kind": "thread", "thread": "th-cfork-recovered"}));
+                        fs::write(inv.dir.join("cfork_done.txt"), "recovered\n")?;
+                        Ok("完成派生超限恢复\n---COMMIT---\n补齐派生超限恢复改动".into())
+                    }
+                    "cdir_new" => {
+                        let round = cdir_calls.fetch_add(1, Ordering::SeqCst);
+                        if round == 0 {
+                            ensure!(
+                                matches!(session, process::AgentSession::Resume { thread, .. } if thread == "th-cdir-parent"),
+                                "expected initial Resume session on th-cdir-parent"
+                            );
+                            bail!("ContextWindowExceeded on direct resume");
+                        }
+                        ensure!(round == 1, "unexpected cdir round {round}");
+                        ensure!(matches!(session, process::AgentSession::New));
+                        ensure!(
+                            inv.prompt.contains("direct_parent_file.txt"),
+                            "missing cross-task direct parent files fallback"
+                        );
+                        ensure!(
+                            inv.prompt.contains("父直改摘要：已整理配置解析"),
+                            "missing cross-task direct parent summary fallback"
+                        );
+                        ensure!(
+                            inv.prompt.contains("cargo check"),
+                            "missing cross-task direct parent trajectory fallback"
+                        );
+                        emit(json!({"kind": "thread", "thread": "th-cdir-recovered"}));
+                        fs::write(inv.dir.join("direct_child_file.txt"), "child\n")?;
+                        Ok("跨任务直改超限恢复完成".into())
+                    }
+                    other => bail!("unexpected key {other}"),
+                }
+            },
+        ));
+    }
+
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        // Sub-case A: Cross-task Fork with missing last_context_usage triggers compact_recovery on round 0.
+        seed_workspace_session(db, &root, &base, "s_cfork", &[])?;
+        let cfork_src_msg: i64 = db.query_row(
+            "SELECT id FROM messages WHERE requirement='s_cfork' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let old_fork_spec = json!({
+            "key": "cfork_old",
+            "title": "旧派生父任务",
+            "delivery": "父交付",
+            "dependsOn": [],
+            "paths": ["cfork_base.txt"],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "worktree"
+        });
+        let new_fork_spec = json!({
+            "key": "cfork_new",
+            "title": "新派生任务",
+            "delivery": "基于父产物续作",
+            "dependsOn": [],
+            "paths": ["cfork_done.txt"],
+            "reusePaths": [],
+            "reuseAttempt": "att-cfork-src",
+            "workspace": "worktree"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled,current_attempt,artifact)
+             VALUES('s_cfork-old','s_cfork',?1,'cfork_old',?2,0,'superseded',0,'att-cfork-src',?3)",
+            params![cfork_src_msg, old_fork_spec.to_string(), parent_sha],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+             VALUES('s_cfork-new','s_cfork',?1,'cfork_new',?2,1,'waiting',1)",
+            params![cfork_src_msg, new_fork_spec.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,expected_head,provider)
+             VALUES('att-cfork-src','s_cfork-old','th-cfork-parent','','[]',?1,'codex'),
+                   ('att-cfork-later','s_cfork-old','th-cfork-parent','','[]',?1,'codex')",
+            [&parent_sha],
+        )?;
+        log(
+            db,
+            "s_cfork",
+            Some("s_cfork-old"),
+            Some("att-cfork-src"),
+            &json!({"kind": "turn_status", "thread": "th-cfork-parent", "status": "completed", "turnId": "turn-1"}),
+        )?;
+        log(
+            db,
+            "s_cfork",
+            Some("s_cfork-old"),
+            Some("att-cfork-src"),
+            &json!({"kind": "summary", "text": "父派生摘要：已完成状态机基础框架"}),
+        )?;
+        log(
+            db,
+            "s_cfork",
+            Some("s_cfork-old"),
+            Some("att-cfork-src"),
+            &json!({"kind": "commentary", "text": "父派生轨迹：已确认边界不变量"}),
+        )?;
+
+        // Sub-case B: Cross-task Direct Resume with last_context_usage < 75% triggers compact_recovery on round 0.
+        seed_workspace_session(db, &root, &base, "s_cdir", &[])?;
+        let cdir_src_msg: i64 = db.query_row(
+            "SELECT id FROM messages WHERE requirement='s_cdir' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let old_dir_spec = json!({
+            "key": "cdir_old",
+            "title": "旧直改父任务",
+            "delivery": "父直改交付",
+            "dependsOn": [],
+            "paths": ["direct_parent_file.txt"],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "direct"
+        });
+        let new_dir_spec = json!({
+            "key": "cdir_new",
+            "title": "新直改子任务",
+            "delivery": "跨任务直改续作",
+            "dependsOn": [],
+            "paths": ["direct_child_file.txt"],
+            "reusePaths": [],
+            "reuseAttempt": "att-cdir-src",
+            "workspace": "direct"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled,current_attempt,dir)
+             VALUES('s_cdir-old','s_cdir',?1,'cdir_old',?2,0,'superseded',0,'att-cdir-src',?3)",
+            params![cdir_src_msg, old_dir_spec.to_string(), root],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+             VALUES('s_cdir-new','s_cdir',?1,'cdir_new',?2,1,'waiting',1)",
+            params![cdir_src_msg, new_dir_spec.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider)
+             VALUES('att-cdir-src','s_cdir-old','th-cdir-parent','','[]','codex')",
+            [],
+        )?;
+        log(
+            db,
+            "s_cdir",
+            Some("s_cdir-old"),
+            Some("att-cdir-src"),
+            &json!({"kind": "context_usage", "used": 40_000, "size": 100_000}),
+        )?;
+        log(
+            db,
+            "s_cdir",
+            Some("s_cdir-old"),
+            Some("att-cdir-src"),
+            &json!({"kind": "summary", "text": "父直改摘要：已整理配置解析"}),
+        )?;
+        log(
+            db,
+            "s_cdir",
+            Some("s_cdir-old"),
+            Some("att-cdir-src"),
+            &json!({"kind": "command", "command": "cargo check", "exit": 0}),
+        )?;
+        log(
+            db,
+            "s_cdir",
+            Some("s_cdir-old"),
+            Some("att-cdir-src"),
+            &json!({"kind": "files", "files": [{"path": "direct_parent_file.txt", "kind": "add"}]}),
+        )?;
+        Ok(())
+    })?;
+
+    for sid in ["s_cfork", "s_cdir"] {
+        schedule(&st, &root, sid)?;
+        assert!(st.drain_timeout(sid, std::time::Duration::from_secs(20)), "{sid}");
+    }
+
+    assert_eq!(cfork_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(cdir_calls.load(Ordering::SeqCst), 2);
+
+    st.read(|db| {
+        let cfork_task = one(
+            db,
+            "SELECT state, current_attempt FROM tasks WHERE id='s_cfork-new'",
+            [],
+        )?;
+        assert_eq!(cfork_task["state"], "artifact_ready", "{cfork_task}");
+        let cfork_att = field(&cfork_task, "current_attempt")?;
+        let cfork_rollovers = rows(
+            db,
+            "SELECT event AS 'event:json' FROM timeline
+             WHERE requirement='s_cfork' AND task='s_cfork-new' AND attempt=?
+               AND json_extract(event,'$.kind')='worker_context_rollover'
+             ORDER BY id ASC",
+            [cfork_att],
+        )?;
+        assert_eq!(cfork_rollovers.len(), 2);
+        assert_eq!(cfork_rollovers[0]["event"]["recoveryCount"], 1);
+        assert_eq!(
+            cfork_rollovers[0]["event"]["previousThread"],
+            "th-cfork-parent"
+        );
+        assert_eq!(cfork_rollovers[1]["event"]["recoveryCount"], 2);
+        assert!(
+            cfork_rollovers[1]["event"].get("previousThread").is_none(),
+            "2nd compact recovery must not misattribute previousThread to original parent: {}",
+            cfork_rollovers[1]["event"]
+        );
+        let cfork_thread: String = db.query_row(
+            "SELECT thread FROM task_runs WHERE attempt=?",
+            [cfork_att],
+            |r| r.get(0),
+        )?;
+        assert_eq!(cfork_thread, "th-cfork-recovered");
+
+        let cdir_task = one(
+            db,
+            "SELECT state, current_attempt FROM tasks WHERE id='s_cdir-new'",
+            [],
+        )?;
+        assert_eq!(cdir_task["state"], "artifact_ready", "{cdir_task}");
+        let cdir_att = field(&cdir_task, "current_attempt")?;
+        let cdir_rollover: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_cdir' AND task='s_cdir-new' AND attempt=?
+               AND json_extract(event,'$.kind')='worker_context_rollover'
+             ORDER BY id DESC LIMIT 1",
+            [cdir_att],
+            |r| r.get(0),
+        )?;
+        assert_eq!(cdir_rollover["trigger"], "compact_recovery");
+        assert_eq!(cdir_rollover["previousThread"], "th-cdir-parent");
+        let cdir_thread: String = db.query_row(
+            "SELECT thread FROM task_runs WHERE attempt=?",
+            [cdir_att],
+            |r| r.get(0),
+        )?;
+        assert_eq!(cdir_thread, "th-cdir-recovered");
+        Ok(())
+    })
+}
+
+#[test]
+fn compact_recovery_prefers_current_attempt_progress_and_opened_thread_over_parent() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, repo, root, base, mut st) = init_worker_test_repo()?;
+    fs::write(repo.join("cur_base.txt"), "parent\n")?;
+    git(&repo, &["add", "cur_base.txt"])?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "cur parent commit",
+        ],
+    )?;
+    let parent_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["reset", "--hard", &base])?;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let calls = Arc::clone(&calls);
+        Arc::get_mut(&mut st).unwrap().agent.mock_session = Some(Box::new(
+            move |_, inv, session, _, _, _, emit| {
+                let round = calls.fetch_add(1, Ordering::SeqCst);
+                if round == 0 {
+                    ensure!(
+                        matches!(session, process::AgentSession::Fork { thread, .. } if thread == "th-cur-parent"),
+                        "expected initial Fork session on th-cur-parent"
+                    );
+                    emit(json!({"kind": "thread", "thread": "th-cur-opened-0"}));
+                    emit(json!({"kind": "commentary", "text": "本轮新增进展：已重构核心函数"}));
+                    bail!("context_length_exceeded after opening forked thread");
+                }
+                ensure!(round == 1, "unexpected round {round}");
+                ensure!(matches!(session, process::AgentSession::New));
+                ensure!(
+                    inv.prompt.contains("本轮新增进展：已重构核心函数"),
+                    "missing current attempt trajectory"
+                );
+                ensure!(
+                    !inv.prompt.contains("父任务旧轨迹不应覆盖本轮进展"),
+                    "parent trajectory must not override current attempt progress"
+                );
+                ensure!(
+                    inv.prompt.contains("父任务旧摘要"),
+                    "summary should still fall back to parent when current attempt has no summary yet"
+                );
+                emit(json!({"kind": "thread", "thread": "th-cur-recovered-1"}));
+                fs::write(inv.dir.join("cur_done.txt"), "done\n")?;
+                Ok("保留本轮进展完成恢复\n---COMMIT---\n保留本轮进展并完成超限恢复".into())
+            },
+        ));
+    }
+
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(db, &root, &base, "s_cur", &[])?;
+        let src_msg: i64 = db.query_row(
+            "SELECT id FROM messages WHERE requirement='s_cur' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let old_spec = json!({
+            "key": "cur_old",
+            "title": "父任务",
+            "delivery": "父交付",
+            "dependsOn": [],
+            "paths": ["cur_base.txt"],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "worktree"
+        });
+        let new_spec = json!({
+            "key": "cur_new",
+            "title": "子任务",
+            "delivery": "子交付",
+            "dependsOn": [],
+            "paths": ["cur_done.txt"],
+            "reusePaths": [],
+            "reuseAttempt": "att-cur-src",
+            "workspace": "worktree"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled,current_attempt,artifact)
+             VALUES('s_cur-old','s_cur',?1,'cur_old',?2,0,'superseded',0,'att-cur-src',?3)",
+            params![src_msg, old_spec.to_string(), parent_sha],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+             VALUES('s_cur-new','s_cur',?1,'cur_new',?2,1,'waiting',1)",
+            params![src_msg, new_spec.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,expected_head,provider)
+             VALUES('att-cur-src','s_cur-old','th-cur-parent','','[]',?1,'codex'),
+                   ('att-cur-later','s_cur-old','th-cur-parent','','[]',?1,'codex')",
+            [&parent_sha],
+        )?;
+        log(
+            db,
+            "s_cur",
+            Some("s_cur-old"),
+            Some("att-cur-src"),
+            &json!({"kind": "turn_status", "thread": "th-cur-parent", "status": "completed", "turnId": "turn-1"}),
+        )?;
+        log(
+            db,
+            "s_cur",
+            Some("s_cur-old"),
+            Some("att-cur-src"),
+            &json!({"kind": "context_usage", "used": 50_000, "size": 100_000}),
+        )?;
+        log(
+            db,
+            "s_cur",
+            Some("s_cur-old"),
+            Some("att-cur-src"),
+            &json!({"kind": "summary", "text": "父任务旧摘要"}),
+        )?;
+        log(
+            db,
+            "s_cur",
+            Some("s_cur-old"),
+            Some("att-cur-src"),
+            &json!({"kind": "commentary", "text": "父任务旧轨迹不应覆盖本轮进展"}),
+        )?;
+        Ok(())
+    })?;
+
+    schedule(&st, &root, "s_cur")?;
+    assert!(st.drain_timeout("s_cur", std::time::Duration::from_secs(20)));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    st.read(|db| {
+        let task = one(
+            db,
+            "SELECT state, current_attempt FROM tasks WHERE id='s_cur-new'",
+            [],
+        )?;
+        assert_eq!(task["state"], "artifact_ready", "{task}");
+        let attempt = field(&task, "current_attempt")?;
+        let rollover: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_cur' AND task='s_cur-new' AND attempt=?
+               AND json_extract(event,'$.kind')='worker_context_rollover'
+             ORDER BY id DESC LIMIT 1",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rollover["trigger"], "compact_recovery");
+        assert_eq!(rollover["previousThread"], "th-cur-opened-0");
+        let thread: String = db.query_row(
+            "SELECT thread FROM task_runs WHERE attempt=?",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        assert_eq!(thread, "th-cur-recovered-1");
+        Ok(())
+    })
+}
