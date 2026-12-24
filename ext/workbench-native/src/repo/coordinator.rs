@@ -357,7 +357,7 @@ impl Analysis {
                 let r = blocking.current(db)?;
                 ensure!(!blocking.cancel.is_cancelled(), "已停止");
                 let prev = capsule::load_capsule(db, &blocking.session)?;
-                let prev_wm = prev.as_ref().map_or_default(|rec| rec.watermarks);
+                let prev_wm = prev.as_ref().map(|rec| rec.watermarks).unwrap_or_default();
                 if let Some(mut cap) = extracted {
                     if cap.goal.trim().is_empty() {
                         cap.goal = r["goal"]
@@ -619,7 +619,9 @@ impl Analysis {
                 ));
             }
             let (session, confirmed) = Session::load(db, s, source, &lead)?;
-            let prev_wm = capsule::load_capsule(db, s)?.map_or_default(|rec| rec.watermarks);
+            let prev_wm = capsule::load_capsule(db, s)?
+                .map(|rec| rec.watermarks)
+                .unwrap_or_default();
             Ok((lead, session, confirmed, prev_wm))
         })?;
         let input = CoordinatorPrompt {

@@ -543,7 +543,8 @@ impl Analysis {
                 }
                 let prev_wm = session_capsule
                     .as_ref()
-                    .map_or_default(|rec| rec.watermarks);
+                    .map(|rec| rec.watermarks)
+                    .unwrap_or_default();
                 let hot_message_id = prev_wm.message_id.max(session.last_message_id);
                 let seen_capsule_version = session.seen_capsule_version;
                 return Ok(PrepareStep::RebuildCapsule(Box::new(HotCapsulePlan {
