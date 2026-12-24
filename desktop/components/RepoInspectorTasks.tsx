@@ -9,28 +9,311 @@ import {
   isTaskDiffable,normalizeRepoPath,splitPathParts,stageToneClass,stripShellWrapper,taskStage
 } from './inspectorShared';
 import {
-  Action,AppScroll,Collapsible,Glyph,IconButton,InlineAction,StatusDot,TextView,captionClass,chatType,codeFont,color,easeOutCurve,focusRingClass,
-  formatDuration,layoutSpace,mobileGlassCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,
-  type TextViewStyles
+  Action,AppScroll,Collapsible,Glyph,IconButton,StatusDot,TextView,actionRef,captionClass,chatType,codeFont,color,easeOutCurve,focusRingClass,
+  formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileGlassCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,
+  type SymbolName,type TextViewStyles
 } from '../../shared/ui';
 import {
   canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,isTaskActive,isTaskComplete,isTaskSleeping,taskSummary,
-  type RepoStore,type TaskAutoReview,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
+  type RepoStore,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
 } from '../store/repoStore';
+import {
+  operationStateMeta,sliceOperationEntries,summarizeTaskOperations,
+  type NormalizedTaskOperation,type OperationCategory,type OperationDisplayEntry,type OperationFilterMode,type OperationGroupEntry
+} from './taskOperationModel';
 
 type TimelineRow=NonNullable<ReturnType<RepoStore['snapshot']>>['timeline'][number];
 
-const commandStates={
-  running:{label:'运行中',tone:'warning'},
-  success:{label:'成功',tone:'success'},
-  no_match:{label:'无匹配',tone:'muted'},
-  cancelled:{label:'已取消',tone:'muted'},
-  declined:{label:'已拒绝',tone:'warning'},
-  failed:{label:'失败',tone:'danger'}
-} as const;
+function operationRowHitSlop(visualHeight:number,horizontal=0){
+  const target=mobileTouchSize();
+  if(!target || visualHeight>=target)return undefined;
+  const y=Math.ceil((target-visualHeight)/2);
+  return {top:y,bottom:y,left:horizontal,right:horizontal};
+}
 
-function commandState(cmd:TaskCommand){
-  return commandStates[cmd.outcome??(cmd.running?'running':cmd.failed?'failed':'success')];
+function operationCategoryIcon(category:OperationCategory):SymbolName{
+  if(category==='file')return 'files';
+  if(category==='tool')return 'system';
+  return 'terminal';
+}
+
+function OperationOutputToggle(p:{itemKey:string;title:string;expanded:boolean;onToggle:()=>void}){
+  const origin=actionRef('command-output-'+p.itemKey);
+  const visualHeight=mobileTouchSize()?26:22;
+  const hitSlop=operationRowHitSlop(visualHeight,4);
+  return <Button testID={'command-output-'+p.itemKey} ref={origin.bind}
+    expanded={p.expanded} selected={p.expanded} hitSlop={hitSlop}
+    accessibilityLabel={(p.expanded?'收起':'展开')+'命令输出 '+p.title}
+    class={'flex-row items-center px-2 rounded-[5px] '+focusRingClass}
+    style={{
+      minHeight:visualHeight,
+      backgroundColor:p.expanded?color.leadAvatar:color.tintAccentSubtle,
+      ...pressTransition()
+    }}
+    hoverStyle={{backgroundColor:color.leadAvatar}}
+    activeStyle={pressScale()}
+    onPress={()=>{hapticImpact('light');p.onToggle();}}>
+    <Text class={p.expanded?`${typeClass.caption} font-semibold text-lead-ink`:`${typeClass.caption} text-foreground`}>
+      {p.expanded?'收起输出':'展开输出'}
+    </Text>
+  </Button>;
+}
+
+function OperationRawDetail(p:{item:()=>NormalizedTaskOperation;indentClass:string;showApprovedReview?:boolean}){
+  const approvedReview=()=>{
+    if(!p.showApprovedReview)return null;
+    const review=p.item().autoReview;
+    return review && !review.escalated?review:null;
+  };
+  return <View testID={'operation-detail-'+p.item().key}
+    class={p.indentClass+' rounded-md bg-background/60 border border-border/50 px-2 py-1 gap-1'}
+    style={{minWidth:0}}>
+    <Text class={`${typeClass.caption} text-muted-foreground`} style={{...codeFont,minWidth:0,userSelect:'text'}}>
+      {p.item().raw}
+    </Text>
+    <If when={approvedReview()}>{review=><View class="flex-row flex-wrap items-center gap-2">
+      <View class="px-2 rounded bg-muted/80">
+        <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>
+          {review().badge}
+        </Text>
+      </View>
+      <If when={!!review().detail}>
+        <Text class={captionClass} style={{minWidth:0,flexShrink:1,userSelect:'text'}}>
+          {review().detail}
+        </Text>
+      </If>
+    </View>}</If>
+  </View>;
+}
+
+function RoutineOperationRow(p:{
+  item:()=>NormalizedTaskOperation;
+  compact:boolean;
+  expandedDetails:()=>Set<string>;
+  onToggleDetail:(key:string)=>void;
+}){
+  const detailOpen=computed(()=>p.expandedDetails().has(p.item().key));
+  const rowHeight=()=>p.compact?(mobileTouchSize()?34:28):26;
+  const hitSlop=()=>p.compact?operationRowHitSlop(rowHeight()):undefined;
+  const rowContent=()=><>
+    <View accessible={false} class="shrink-0 w-[5px] h-[5px] rounded-full bg-muted-foreground/45"/>
+    <Text class={`flex-1 ${typeClass.caption} text-foreground/85`} tooltip={tooltip(p.item().raw)}
+      style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+      {p.item().title}
+    </Text>
+    <If when={p.item().duration!=null}>
+      <Text class={`shrink-0 ${typeClass.caption} text-muted-foreground/80`} style={tabular}>
+        {formatDuration(p.item().duration!)}
+      </Text>
+    </If>
+  </>;
+
+  return <View class="gap-1" style={{minWidth:0}}>
+    <If when={p.item().hasExpandableDetail} else={
+      <View class="flex-row items-center gap-2 px-2 py-1 rounded-md" style={{minWidth:0,minHeight:rowHeight()}}>
+        {rowContent()}
+      </View>
+    }>
+      <Button testID={'operation-row-'+p.item().key}
+        expanded={detailOpen()} selected={detailOpen()} hitSlop={hitSlop()}
+        accessibilityLabel={(detailOpen()?'收起':'查看')+'操作详情 '+p.item().title}
+        class={'flex-row items-center gap-2 px-2 py-1 rounded-md bg-transparent hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
+        activeStyle={pressScale()}
+        style={{minWidth:0,minHeight:rowHeight(),...pressTransition()}}
+        onPress={()=>{hapticImpact('light');p.onToggleDetail(p.item().key);}}>
+        {rowContent()}
+      </Button>
+    </If>
+    <If when={detailOpen()}>
+      <OperationRawDetail item={p.item} indentClass="ml-3" showApprovedReview/>
+    </If>
+  </View>;
+}
+
+function DetailedOperationRow(p:{
+  item:()=>NormalizedTaskOperation;
+  isLive:()=>boolean;
+  compact:boolean;
+  expandedDetails:()=>Set<string>;
+  expandedOutputs:()=>Set<string>;
+  onToggleDetail:(key:string)=>void;
+  onToggleOutput:(key:string)=>void;
+}){
+  const stateMeta=computed(()=>operationStateMeta(p.item()));
+  const detailOpen=computed(()=>p.expandedDetails().has(p.item().key));
+  const outputOpen=computed(()=>p.expandedOutputs().has(p.item().key));
+  const showStateLabel=()=>p.item().state!=='success' || !!p.item().autoReview?.escalated;
+  const stateTextClass=()=>{
+    const tone=stateMeta().tone;
+    if(tone==='danger')return `${typeClass.caption} font-medium text-destructive`;
+    if(tone==='primary')return `${typeClass.caption} font-medium text-primary`;
+    if(tone==='warning')return `${typeClass.caption} font-medium text-warning`;
+    return captionClass;
+  };
+  const headerHeight=()=>p.compact?(mobileTouchSize()?34:28):24;
+  const headerHitSlop=()=>p.compact?operationRowHitSlop(headerHeight()):undefined;
+  const headerContent=()=><>
+    <View class="shrink-0">
+      <StatusDot tone={stateMeta().tone} activity={p.isLive() && p.item().isRunning?'running':'static'}/>
+    </View>
+    <Text class={`flex-1 ${typeClass.caption} `+(p.item().isIssue?'font-medium text-foreground':'text-foreground')}
+      tooltip={tooltip(p.item().raw)}
+      style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+      {p.item().title}
+    </Text>
+    <If when={p.item().hasExpandableDetail}>
+      <View class="shrink-0" style={{
+        transform:[{rotate:detailOpen()?'180deg':'0deg'}],
+        transitionProperty:'transform',
+        transitionDuration:reduceMotion()?0:motion.reveal,
+        transitionTimingFunction:easeOutCurve
+      }}>
+        <Glyph name="chevronDown" size={11} tone="muted"/>
+      </View>
+    </If>
+  </>;
+
+  const containerToneClass=()=>{
+    if(!p.item().isIssue)return 'rounded-lg px-2 py-1';
+    if(p.item().state==='declined' && !p.item().autoReview?.escalated && !p.item().error){
+      return 'rounded-lg bg-warning/[0.08] px-2 py-2';
+    }
+    return 'rounded-lg bg-destructive/[0.06] px-2 py-2';
+  };
+
+  return <View testID={'operation-item-'+p.item().key}
+    class={containerToneClass()+' gap-1'}
+    style={{minWidth:0}}>
+    <If when={p.item().hasExpandableDetail} else={
+      <View class="flex-row items-center gap-2" style={{minWidth:0,minHeight:headerHeight()}}>
+        {headerContent()}
+      </View>
+    }>
+      <Button testID={'operation-row-'+p.item().key}
+        expanded={detailOpen()} selected={detailOpen()} hitSlop={headerHitSlop()}
+        accessibilityLabel={(detailOpen()?'收起':'查看')+'原始操作 '+p.item().title}
+        class={'flex-row items-center gap-2 px-1 py-1 rounded-md bg-transparent hover:bg-muted/55 active:bg-accent/65 '+focusRingClass}
+        activeStyle={pressScale()}
+        style={{marginHorizontal:-space.xs,minWidth:0,minHeight:headerHeight(),...pressTransition()}}
+        onPress={()=>{hapticImpact('light');p.onToggleDetail(p.item().key);}}>
+        {headerContent()}
+      </Button>
+    </If>
+    <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1 pl-4">
+      <If when={showStateLabel()}>
+        <Text class={stateTextClass()}>{stateMeta().label}</Text>
+      </If>
+      <If when={p.item().command.rawExitCode!=null}>
+        <Text class={captionClass} style={tabular}>{'退出码 '+p.item().command.rawExitCode}</Text>
+      </If>
+      <If when={p.item().duration!=null}>
+        <Text class={captionClass} style={tabular}>{formatDuration(p.item().duration!)}</Text>
+      </If>
+      <If when={p.item().hasOutput}>
+        <OperationOutputToggle itemKey={p.item().key} title={p.item().title}
+          expanded={outputOpen()} onToggle={()=>p.onToggleOutput(p.item().key)}/>
+      </If>
+    </View>
+    <If when={p.item().autoReview}>{review=><View class="flex-row flex-wrap items-center gap-2 pl-4">
+      <View class={'px-2 rounded '+(review().escalated?'bg-destructive/12':'bg-muted/80')}>
+        <Text class={`${typeClass.micro} font-medium `+(review().escalated?'text-destructive':'text-muted-foreground')}>
+          {review().badge}
+        </Text>
+      </View>
+      <If when={!!review().detail}>
+        <Text class={captionClass} style={{minWidth:0,flexShrink:1,userSelect:'text'}}>
+          {review().detail}
+        </Text>
+      </If>
+    </View>}</If>
+    <If when={p.item().error || (p.item().state==='failed' && '命令异常退出')}>
+      {error=><Text class={`pl-4 ${typeClass.caption} text-destructive`} style={{userSelect:'text'}}>{error()}</Text>}
+    </If>
+    <If when={detailOpen()}>
+      <OperationRawDetail item={p.item} indentClass="ml-4"/>
+    </If>
+    <If when={outputOpen() && p.item().command.output}>
+      {output=><View class="ml-4 rounded-md bg-background/60 border border-border/50 px-2 py-2" style={{minWidth:0}}>
+        <Text class={`${typeClass.caption} text-foreground`} style={codeFont}>{output()}</Text>
+      </View>}
+    </If>
+  </View>;
+}
+
+function OperationItemRow(p:{
+  item:()=>NormalizedTaskOperation;
+  isLive:()=>boolean;
+  compact:boolean;
+  expandedDetails:()=>Set<string>;
+  expandedOutputs:()=>Set<string>;
+  onToggleDetail:(key:string)=>void;
+  onToggleOutput:(key:string)=>void;
+}){
+  const isDetailed=()=>p.item().needsAttention || p.item().hasOutput || p.item().state!=='success';
+  return <If when={isDetailed()} else={
+    <RoutineOperationRow item={p.item} compact={p.compact}
+      expandedDetails={p.expandedDetails} onToggleDetail={p.onToggleDetail}/>
+  }>
+    <DetailedOperationRow item={p.item} isLive={p.isLive} compact={p.compact}
+      expandedDetails={p.expandedDetails} expandedOutputs={p.expandedOutputs}
+      onToggleDetail={p.onToggleDetail} onToggleOutput={p.onToggleOutput}/>
+  </If>;
+}
+
+function OperationGroupRow(p:{
+  group:()=>OperationGroupEntry;
+  isLive:()=>boolean;
+  compact:boolean;
+  open:()=>boolean;
+  userToggled:()=>boolean;
+  expandedDetails:()=>Set<string>;
+  expandedOutputs:()=>Set<string>;
+  onToggleGroup:(key:string)=>void;
+  onToggleDetail:(key:string)=>void;
+  onToggleOutput:(key:string)=>void;
+}){
+  const rowHeight=()=>p.compact?(mobileTouchSize()?36:30):28;
+  const hitSlop=()=>p.compact?operationRowHitSlop(rowHeight()):undefined;
+  const durationLabel=()=>p.group().totalDuration!=null?formatDuration(p.group().totalDuration!):'';
+  return <View class="gap-1" style={{minWidth:0}}>
+    <Button testID={'operation-group-'+p.group().key}
+      expanded={p.open()} selected={p.open()} hitSlop={hitSlop()}
+      accessibilityLabel={(p.open()?'收起':'展开')+p.group().label+(durationLabel()?'，总耗时 '+durationLabel():'')}
+      class={'flex-row items-center gap-2 px-2 py-1 rounded-md bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
+      activeStyle={pressScale()}
+      style={{minWidth:0,minHeight:rowHeight(),...pressTransition()}}
+      onPress={()=>{hapticImpact('light');p.onToggleGroup(p.group().key);}}>
+      <View class="shrink-0">
+        <Glyph name={operationCategoryIcon(p.group().category)} size={12} tone="muted"/>
+      </View>
+      <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground/85`}
+        style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+        {p.group().label}
+      </Text>
+      <If when={!!durationLabel()}>
+        <Text class={`shrink-0 ${typeClass.caption} text-muted-foreground/80`} style={tabular}>
+          {durationLabel()}
+        </Text>
+      </If>
+      <View class="shrink-0" style={{
+        transform:[{rotate:p.open()?'90deg':'0deg'}],
+        transitionProperty:'transform',
+        transitionDuration:reduceMotion()?0:motion.reveal,
+        transitionTimingFunction:easeOutCurve
+      }}>
+        <Glyph name="chevronRight" size={11} tone="muted"/>
+      </View>
+    </Button>
+    <Collapsible open={p.open()} reveal={!reduceMotion() && p.userToggled()} revealSpring={spring.fluid} content={
+      <View class="ml-2 pl-2 border-l border-border/60 gap-1 pt-1" style={{minWidth:0}}>
+        <Each of={p.group().items} key={item=>item.key}>
+          {item=><OperationItemRow item={item} isLive={p.isLive} compact={p.compact}
+            expandedDetails={p.expandedDetails} expandedOutputs={p.expandedOutputs}
+            onToggleDetail={p.onToggleDetail} onToggleOutput={p.onToggleOutput}/>}
+        </Each>
+      </View>
+    }/>
+  </View>;
 }
 
 function formatCompactTokens(tokens:number):string{
@@ -48,24 +331,6 @@ function formatCompactTokens(tokens:number):string{
 export function formatContextUsage(usage:TaskContextUsage):string{
   const pct=Math.max(0,Math.round((usage.used/usage.size)*100));
   return '上下文 '+formatCompactTokens(usage.used)+' / '+formatCompactTokens(usage.size)+' ('+pct+'%)';
-}
-
-function autoReviewMeta(review:TaskAutoReview|undefined):{escalated:boolean;badge:string;detail:string}|null{
-  if(!review)return null;
-  const status=review.status?.trim().toLowerCase();
-  const escalated=review.escalated===true || status==='escalated' || status==='blocked' || status==='denied' || status==='rejected';
-  const approved=!escalated && (review.escalated===false || status==='approved' || status==='auto_approved' || status==='auto-approved' || status==='allow' || status==='allowed');
-  const trigger=review.trigger?.trim()||'';
-  const reason=review.reason?.trim()||'';
-  if(!escalated && !approved && !trigger && !reason)return null;
-  const parts:string[]=[];
-  if(trigger)parts.push(trigger);
-  if(reason && reason!==trigger)parts.push(reason);
-  return {
-    escalated,
-    badge:escalated?'自动审查拦截':'自动放行',
-    detail:parts.join(' · ')
-  };
 }
 
 export interface DeliveryTableField{label:string;value:string}
@@ -616,7 +881,12 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   const taskId=computed(()=>t().id);
   const showProgress=linkedSignal(()=>{void r.requirement();void taskId();return false;});
   const showCmds=linkedSignal(()=>{void r.requirement();void taskId();return false;});
+  const cmdFilterOverride=linkedSignal<OperationFilterMode|null>(()=>{void r.requirement();void taskId();return null;});
+  const expandedGroups=linkedSignal(()=>{void r.requirement();void taskId();return new Set<string>();});
+  const expandedDetails=linkedSignal(()=>{void r.requirement();void taskId();return new Set<string>();});
   const expandedOutputs=linkedSignal(()=>{void r.requirement();void taskId();return new Set<string>();});
+  const showAllEntries=linkedSignal(()=>{void r.requirement();void taskId();return false;});
+  const cmdGroupToggled=linkedSignal(()=>{void r.requirement();void taskId();return false;});
   const detailUserToggled=linkedSignal(()=>{void r.requirement();void taskId();return false;});
   const detailOpacity=createAnimatedValue(1);
   const detailShift=createAnimatedValue(0);
@@ -751,11 +1021,41 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
     if(!next.delete(key))next.add(key);
     expandedOutputs.set(next);
   }
-  const failedCmdCount=computed(()=>{
-    const v=view();
-    if(v!==undefined)return v.failedCommandCount;
-    return commands().filter(c=>c.failed).length;
+  function toggleDetail(key:string){
+    const next=new Set(expandedDetails());
+    if(!next.delete(key))next.add(key);
+    expandedDetails.set(next);
+  }
+  function toggleGroup(key:string){
+    batch(()=>{
+      cmdGroupToggled.set(true);
+      const next=new Set(expandedGroups());
+      if(!next.delete(key))next.add(key);
+      expandedGroups.set(next);
+    });
+  }
+  const operationSummary=computed(()=>summarizeTaskOperations(commands()));
+  const cmdFilter=computed<OperationFilterMode>(()=>{
+    const sum=operationSummary();
+    if(!sum.hasFilterToggle)return sum.defaultFilter;
+    return cmdFilterOverride()??sum.defaultFilter;
   });
+  const operationWindow=computed(()=>{
+    const sum=operationSummary();
+    if(cmdFilter()==='attention'){
+      return sliceOperationEntries(sum.attentionEntries,true);
+    }
+    return sliceOperationEntries(sum.allEntries,showAllEntries());
+  });
+  const filterButtonHeight=()=>compact()?(mobileTouchSize()?28:24):24;
+  const filterButtonHitSlop=()=>compact()?operationRowHitSlop(filterButtonHeight(),2):undefined;
+  const cmdsHeaderLabel=()=>{
+    const sum=operationSummary();
+    const parts:string[]=[(showCmds()?'收起':'展开')+'操作记录','共 '+sum.totalCount+' 项'];
+    if(sum.issueCount>0)parts.push(sum.issueCount+' 项异常');
+    if(sum.runningCount>0)parts.push(sum.runningCount>1?sum.runningCount+' 项运行中':'运行中');
+    return parts.join('，');
+  };
   const workspaceMode=computed(()=>taskWorkspace(spec().workspace));
   const showWorkspaceBadge=computed(()=>shouldShowWorkspaceBadge(spec().workspace,p.mixedWorkspace()));
   const canViewDiff=()=>isTaskDiffable(t());
@@ -1055,16 +1355,27 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           </View>
         </If>
 
-        <If when={commands().length>0}>
+        <If when={operationSummary().totalCount>0}>
           <View class="gap-2">
-            <Button accessibilityLabel={(showCmds()?'收起':'展开')+'操作记录'} expanded={showCmds()} selected={showCmds()}
-              onPress={()=>{batch(()=>{detailUserToggled.set(true);showCmds.set(!showCmds());});}}
+            <Button testID="task-operations-toggle" accessibilityLabel={cmdsHeaderLabel()} expanded={showCmds()} selected={showCmds()}
+              onPress={()=>{hapticImpact('light');batch(()=>{detailUserToggled.set(true);showCmds.set(!showCmds());});}}
               class={'flex-row items-center justify-between gap-2 p-2 rounded-lg hover:bg-muted/60 active:bg-accent/65 '+focusRingClass}
+              activeStyle={pressScale()}
               style={{marginHorizontal:-space.sm,minHeight:compact()?(mobileTouchSize()??44):32,...pressTransition()}}>
               <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-                <Text class={captionClass} style={tabular}>{'操作记录 ('+commands().length+')'}</Text>
-                <If when={failedCmdCount()>0}>
-                  <Text class={`${typeClass.caption} text-destructive font-medium`} style={tabular}>{failedCmdCount()+' 项异常'}</Text>
+                <Text class={captionClass} style={tabular}>{'操作记录 ('+operationSummary().totalCount+')'}</Text>
+                <If when={operationSummary().issueCount>0}>
+                  <Text class={`${typeClass.caption} text-destructive font-medium`} style={tabular}>
+                    {operationSummary().issueCount+' 项异常'}
+                  </Text>
+                </If>
+                <If when={operationSummary().runningCount>0}>
+                  <View class="flex-row items-center gap-1">
+                    <StatusDot tone="primary" activity={isLive()?'running':'static'}/>
+                    <Text class={`${typeClass.caption} text-primary font-medium`} style={tabular}>
+                      {operationSummary().runningCount>1?operationSummary().runningCount+' 项运行中':'运行中'}
+                    </Text>
+                  </View>
                 </If>
               </View>
               <View class="shrink-0" style={{transform:[{rotate:showCmds()?'180deg':'0deg'}],transitionProperty:'transform',
@@ -1074,52 +1385,93 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             </Button>
             <Collapsible open={showCmds()} reveal={!reduceMotion() && detailUserToggled()} revealSpring={spring.fluid} content={
               <View style={{minWidth:0}}>
-                <View class={`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+                <View testID="task-operations-panel"
+                  class={(p.mobileGlass?'rounded-xl p-3':'rounded-[10px] bg-sidebar/55 border border-border/70 p-2')+' gap-2'}
                   style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
-                  <Each of={commands()} key={c=>c.key}>{cmd=><View class="gap-1">
-                    <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-                      <View class="shrink-0">
-                        <StatusDot tone={commandState(cmd()).tone} activity={isLive() && cmd().running?'running':'static'}/>
-                      </View>
-                      <Text class={`flex-1 ${typeClass.caption} text-foreground`} tooltip={tooltip(cmd().raw)}
-                        style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-                        {cmd().label}
+                  <If when={!!operationSummary().breakdownText || operationSummary().hasFilterToggle}>
+                    <View class="flex-row flex-wrap items-center justify-between gap-2 pb-2 border-b border-border/60" style={{minWidth:0}}>
+                      <Text testID="task-operations-breakdown" class={`${typeClass.micro} text-muted-foreground`}
+                        style={{...tabular,minWidth:0,flexShrink:1}}>
+                        {operationSummary().breakdownText}
                       </Text>
+                      <If when={operationSummary().hasFilterToggle}>
+                        <View testID="task-operations-filter" class="shrink-0 flex-row items-center gap-1 p-1 rounded-lg bg-muted/75">
+                          <Button testID="task-operations-filter-attention"
+                            selected={cmdFilter()==='attention'}
+                            hitSlop={filterButtonHitSlop()}
+                            accessibilityLabel={'筛选'+operationSummary().attentionFilterLabel+'，共 '+operationSummary().attentionCount+' 项'}
+                            class={'flex-row items-center gap-1 px-2 rounded-md '+focusRingClass}
+                            classList={{
+                              'bg-card':cmdFilter()==='attention',
+                              'bg-transparent hover:bg-muted':cmdFilter()!=='attention'
+                            }}
+                            activeStyle={pressScale()}
+                            style={{minHeight:filterButtonHeight(),...pressTransition()}}
+                            onPress={()=>{hapticSelection();cmdFilterOverride.set('attention');}}>
+                            <Text class={cmdFilter()==='attention'
+                              ? `${typeClass.micro} font-semibold text-foreground`
+                              : `${typeClass.micro} text-muted-foreground`} style={tabular}>
+                              {operationSummary().attentionFilterLabel+' '+operationSummary().attentionCount}
+                            </Text>
+                          </Button>
+                          <Button testID="task-operations-filter-all"
+                            selected={cmdFilter()==='all'}
+                            hitSlop={filterButtonHitSlop()}
+                            accessibilityLabel={'查看全部操作记录，共 '+operationSummary().totalCount+' 项'}
+                            class={'flex-row items-center gap-1 px-2 rounded-md '+focusRingClass}
+                            classList={{
+                              'bg-card':cmdFilter()==='all',
+                              'bg-transparent hover:bg-muted':cmdFilter()!=='all'
+                            }}
+                            activeStyle={pressScale()}
+                            style={{minHeight:filterButtonHeight(),...pressTransition()}}
+                            onPress={()=>{hapticSelection();cmdFilterOverride.set('all');}}>
+                            <Text class={cmdFilter()==='all'
+                              ? `${typeClass.micro} font-semibold text-foreground`
+                              : `${typeClass.micro} text-muted-foreground`} style={tabular}>
+                              {'全部 '+operationSummary().totalCount}
+                            </Text>
+                          </Button>
+                        </View>
+                      </If>
                     </View>
-                    <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1 pl-4">
-                      <Text class={cmd().failed?`${typeClass.caption} text-destructive`:captionClass}>{commandState(cmd()).label}</Text>
-                      <If when={cmd().rawExitCode!=null}>
-                        <Text class={captionClass} style={tabular}>{'退出码 '+cmd().rawExitCode}</Text>
-                      </If>
-                      <If when={cmd().duration!=null}>
-                        <Text class={captionClass} style={tabular}>{formatDuration(cmd().duration!)}</Text>
-                      </If>
-                      <If when={cmd().output?.trim()}>
-                        <InlineAction id={'command-output-'+cmd().key} size={12} expanded={expandedOutputs().has(cmd().key)}
-                          label={expandedOutputs().has(cmd().key)?'收起输出':'展开输出'}
-                          accessibilityLabel={'命令输出 '+cmd().label}
-                          onPress={()=>toggleOutput(cmd().key)}/>
-                      </If>
-                    </View>
-                    <If when={autoReviewMeta(cmd().autoReview)}>{review=><View class="flex-row flex-wrap items-center gap-2 pl-4">
-                      <View class={'px-2 rounded '+(review().escalated?'bg-destructive/12':'bg-muted/80')}>
-                        <Text class={`${typeClass.micro} font-medium `+(review().escalated?'text-destructive':'text-muted-foreground')}>
-                          {review().badge}
-                        </Text>
-                      </View>
-                      <If when={!!review().detail}>
-                        <Text class={captionClass} style={{minWidth:0,flexShrink:1,userSelect:'text'}}>
-                          {review().detail}
-                        </Text>
-                      </If>
-                    </View>}</If>
-                    <If when={cmd().error || (cmd().failed && '命令异常退出')}>
-                      {error=><Text class={`pl-4 ${typeClass.caption} text-destructive`} style={{userSelect:'text'}}>{error()}</Text>}
-                    </If>
-                    <If when={expandedOutputs().has(cmd().key) && cmd().output}>
-                      {output=><Text class={`pl-4 ${typeClass.caption} text-foreground`} style={codeFont}>{output()}</Text>}
-                    </If>
-                  </View>}</Each>
+                  </If>
+
+                  <View class="gap-1" style={{minWidth:0}}>
+                    <Each of={operationWindow().entries} key={(entry:OperationDisplayEntry)=>entry.key}>{entry=>{
+                      const singleItem=()=>{const e=entry();return e.kind==='item'?e.item:null;};
+                      const groupEntry=()=>{const e=entry();return e.kind==='group'?e:null;};
+                      return <If when={singleItem()} else={
+                        <If when={groupEntry()}>{group=><OperationGroupRow group={group} isLive={isLive} compact={compact()}
+                          open={()=>expandedGroups().has(group().key)}
+                          userToggled={cmdGroupToggled}
+                          expandedDetails={expandedDetails}
+                          expandedOutputs={expandedOutputs}
+                          onToggleGroup={toggleGroup}
+                          onToggleDetail={toggleDetail}
+                          onToggleOutput={toggleOutput}/>}</If>
+                      }>{item=><OperationItemRow item={item} isLive={isLive} compact={compact()}
+                        expandedDetails={expandedDetails}
+                        expandedOutputs={expandedOutputs}
+                        onToggleDetail={toggleDetail}
+                        onToggleOutput={toggleOutput}/>}</If>;
+                    }}</Each>
+                  </View>
+
+                  <If when={cmdFilter()==='all' && operationWindow().truncated}>
+                    <Button testID="task-operations-show-more"
+                      accessibilityLabel={'展开其余 '+operationWindow().hiddenCount+' 项操作记录'}
+                      class={'flex-row items-center justify-center gap-1 px-3 py-1 rounded-lg border border-border/60 bg-background/50 hover:bg-muted/70 active:bg-accent/70 '+focusRingClass}
+                      activeStyle={pressScale()}
+                      style={{minHeight:compact()?(mobileTouchSize()??44):30,...pressTransition()}}
+                      onPress={()=>{hapticImpact('light');showAllEntries.set(true);}}>
+                      <Text class={`${typeClass.caption} font-medium text-muted-foreground`} style={tabular}>
+                        {operationWindow().hiddenAttentionCount>0
+                          ? '展开其余 '+operationWindow().hiddenCount+' 项（含 '+operationWindow().hiddenAttentionCount+' 项需关注）'
+                          : '展开其余 '+operationWindow().hiddenCount+' 项'}
+                      </Text>
+                    </Button>
+                  </If>
                 </View>
               </View>
             }/>

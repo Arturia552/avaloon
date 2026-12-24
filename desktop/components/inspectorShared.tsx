@@ -10,8 +10,8 @@ import {
 } from '../store/repoStore';
 
 export function normalizeRepoPath(path:string):string{
-  const normalized=path.replace(/\\/g,'/');
-  const wt=normalized.match(/\/\.worktrees\/[^/]+\/[^/]+\/(.+)$/i);
+  const normalized=path.replace(/\\/g,'/').replace(/^\/+(?=[a-zA-Z]:\/)/,'');
+  const wt=normalized.match(/(?:^|\/)\.worktrees\/[^/]+\/[^/]+\/(.+)$/i);
   if(wt)return wt[1];
   return normalized;
 }
