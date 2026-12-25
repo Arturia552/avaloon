@@ -1,7 +1,7 @@
 {
   "id": "dev.workbench.agent",
   "name": "Avalonz",
-  "version": "0.0.10",
+  "version": "0.0.11",
   "build": 21,
   "theme": "shared/theme.json",
   "capabilities": {
