@@ -4450,3 +4450,149 @@ fn build_coordinator_context_and_project_history_project_verification_records_co
     assert_eq!(wm_ids, vec![decision_id, pass_id]);
     Ok(())
 }
+
+#[test]
+fn coordinator_decision_materializes_fan_out_for_plan_and_execute_and_filters_skills() -> Result<()>
+{
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let replies = Arc::new(Mutex::new(VecDeque::<Value>::new()));
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let replies = Arc::clone(&replies);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(move |_, invocation, _, _, _, _, emit| {
+            emit(json!({"kind": "thread", "thread": uuid::Uuid::new_v4().to_string()}));
+            if invocation.schema.is_some() {
+                Ok(replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .context("missing coordinator reply")?
+                    .to_string())
+            } else {
+                Ok("只读分片调研完成".into())
+            }
+        }));
+    }
+
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+             VALUES('fan_plan',?,'扇出计划测试','draft',1,'main',''),
+                   ('fan_exec',?,'扇出执行测试','draft',1,'main','')",
+            [&root],
+        )?;
+        Ok(())
+    })?;
+
+    // 1. Intent::Plan materializes fanOut into sessions.plan.tasks, filters skills, and records observation.
+    replies.lock().unwrap().push_back(json!({
+        "intent": "plan",
+        "title": "只读分片计划",
+        "message": "已生成只读分片计划待确认",
+        "question": null,
+        "fullTest": false,
+        "reviewTests": false,
+        "tasks": [],
+        "fanOut": [{
+            "keyPrefix": "audit",
+            "titlePrefix": "只读排查",
+            "deliveryTemplate": "排查 {target}（{paths}）",
+            "items": [
+                {"key": "api", "target": "接口层", "paths": ["src/api.rs"], "note": null},
+                {"key": "store", "target": "存储层", "paths": ["src/store.rs"], "note": "检查索引"}
+            ],
+            "workspace": "readonly",
+            "dependsOn": [],
+            "forkFrom": "coordinator",
+            "sharedPaths": ["src/common.rs"],
+            "skills": ["simplify", "disallowed-skill"]
+        }],
+        "boardPosts": []
+    }));
+    run_scripted_turn(
+        &st,
+        &root,
+        "fan_plan",
+        "tok-fan-plan",
+        "使用 $simplify 先出一份分片排查计划",
+    )?;
+    st.read(|db| {
+        let sess = crate::repo::session(db, "fan_plan")?;
+        let plan_raw = crate::state::field(&sess, "plan")?;
+        let plan_json: Value = serde_json::from_str(plan_raw)?;
+        assert!(plan_json.get("fanOut").is_none());
+        let tasks = plan_json["tasks"].as_array().context("plan tasks")?;
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["key"], "audit-api");
+        assert_eq!(tasks[0]["forkFrom"], "coordinator");
+        assert_eq!(tasks[0]["skills"], json!(["simplify"]));
+        assert_eq!(tasks[0]["paths"], json!(["src/api.rs", "src/common.rs"]));
+        assert_eq!(tasks[1]["key"], "audit-store");
+        assert!(
+            tasks[1]["delivery"]
+                .as_str()
+                .unwrap_or("")
+                .contains("补充说明：检查索引")
+        );
+        let obs = capsule::load_active_observations(db, "fan_plan")?;
+        assert_eq!(obs.len(), 1);
+        assert!(obs[0].content.contains("audit-api"));
+        assert!(obs[0].content.contains("audit-store"));
+        Ok(())
+    })?;
+
+    // 2. Intent::Execute materializes fanOut into standard tasks rows and schedules them to completion.
+    replies.lock().unwrap().push_back(json!({
+        "intent": "execute",
+        "title": "并行只读分片",
+        "message": "已展开并启动只读分片",
+        "question": null,
+        "fullTest": false,
+        "reviewTests": false,
+        "tasks": [],
+        "fanOut": [{
+            "keyPrefix": "scan",
+            "titlePrefix": "扫描",
+            "deliveryTemplate": "只读扫描 {target}",
+            "items": [
+                {"key": null, "target": "前端目录", "paths": ["desktop"], "note": null},
+                {"key": null, "target": "后端目录", "paths": ["ext"], "note": null}
+            ],
+            "workspace": "readonly",
+            "dependsOn": [],
+            "forkFrom": "coordinator",
+            "sharedPaths": []
+        }],
+        "boardPosts": []
+    }));
+    run_scripted_turn(
+        &st,
+        &root,
+        "fan_exec",
+        "tok-fan-exec",
+        "直接并行扫描前后端目录",
+    )?;
+    assert!(st.drain_timeout("fan_exec", std::time::Duration::from_secs(20)));
+    st.read(|db| {
+        let sess = crate::repo::session(db, "fan_exec")?;
+        assert_eq!(sess["state"], "completed", "{}", sess["error"]);
+        let keys: Vec<String> = crate::state::rows(
+            db,
+            "SELECT plan_key FROM tasks WHERE requirement='fan_exec' AND enabled=1 ORDER BY ordinal",
+            [],
+        )?
+        .into_iter()
+        .map(|row| crate::state::field(&row, "plan_key").map(str::to_owned))
+        .collect::<Result<_>>()?;
+        assert_eq!(keys, vec!["scan-1", "scan-2"]);
+        Ok(())
+    })
+}

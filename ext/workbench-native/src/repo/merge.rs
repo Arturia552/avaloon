@@ -2110,6 +2110,7 @@ mod tests {
             paths: vec!["src/lib.rs".into()],
             reuse_paths: vec![],
             reuse_attempt: None,
+            fork_from: None,
             skills: vec![],
             workspace: TaskWorkspace::Direct,
         };

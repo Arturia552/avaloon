@@ -1087,6 +1087,7 @@ async fn worker_cross_pc_capsule_hydration_fits_worker_prompt_without_mid_trunca
             skills: &[],
             handoff_section: &worker_hydration,
             rollover_section: "",
+            cross_task_fork_section: "",
             pinned_memories: None,
             board_context: None,
             source_message: &source_msg,

@@ -141,6 +141,25 @@ pub(crate) enum TaskWorkspace {
     Worktree,
 }
 
+pub(crate) const MAX_FAN_OUT_GROUPS: usize = 8;
+pub(crate) const MAX_FAN_OUT_ITEMS_PER_GROUP: usize = 16;
+
+fn validate_fork_from_syntax(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed == raw,
+        "forkFrom 必须是非空任务 key 或 coordinator"
+    );
+    ensure!(
+        trimmed.chars().count() <= board::MAX_KEY_CHARS
+            && !trimmed
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@'),
+        "forkFrom 包含非法字符或超过长度限制"
+    );
+    Ok(())
+}
+
 /// 协调员派发给子代理的单个任务定义。
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -159,12 +178,200 @@ pub(crate) struct TaskSpec {
     pub(crate) reuse_paths: Vec<String>,
     /// 返修复用原任务时的原 current_attempt 标识；无需复用时填 null。
     pub(crate) reuse_attempt: Option<String>,
+    /// 跨任务热上下文派生来源：填同会话已完成上游任务 key 或 "coordinator"，不派生时填 null；禁止与 reuseAttempt 同时设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fork_from: Option<String>,
     /// 本会话用户通过 $技能名 显式指定且适用于本任务的技能名称列表。
     #[serde(default)]
     pub(crate) skills: Vec<String>,
     /// 任务工作区执行模式，省略时默认 worktree。
     #[serde(default)]
     pub(crate) workspace: TaskWorkspace,
+}
+
+/// 受控分片扇出分组内的单个分片条目。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct FanOutItem {
+    /// 可选分片键后缀；填 null 或省略时按从 1 开始的序号确定性生成 `<keyPrefix>-<index>`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<String>,
+    /// 本分片的具体目标标识或名称（用于标题拼接与替换 deliveryTemplate 中的 `{target}`）。
+    pub(crate) target: String,
+    /// 本分片专属的仓库相对路径列表，将与组的 sharedPaths 合并去重。
+    #[serde(default)]
+    pub(crate) paths: Vec<String>,
+    /// 可选分片补充说明（用于替换 deliveryTemplate 中的 `{note}` 或追加到交付说明末尾）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+}
+
+/// 协调员在 Decision 中声明的受控同构分片扇出分组，在规划落库阶段确定性展开为标准 TaskSpec。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct FanOutGroup {
+    /// 分片任务 key 前缀（确定性展开为 `<keyPrefix>-<item.key 或 1..=16 序号>`）。
+    pub(crate) key_prefix: String,
+    /// 分片任务标题前缀（展开为 `<titlePrefix>：<item.target>` 或替换占位符）。
+    pub(crate) title_prefix: String,
+    /// 分片交付说明模板，支持 `{target}`、`{key}`、`{index}`、`{paths}`、`{note}` 占位符。
+    pub(crate) delivery_template: String,
+    /// 1 到 16 个分片条目清单。
+    pub(crate) items: Vec<FanOutItem>,
+    /// 所有分片共享的工作区模式（默认 worktree；direct 禁止多条目并发无序写主工作区）。
+    #[serde(default)]
+    pub(crate) workspace: TaskWorkspace,
+    /// 所有分片共同依赖的前置任务 key 列表。
+    #[serde(default)]
+    pub(crate) depends_on: Vec<String>,
+    /// 所有分片可选的热上下文派生来源（同会话已完成上游任务 key 或 "coordinator"）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fork_from: Option<String>,
+    /// 所有分片共享的仓库相对路径列表（与每个 item.paths 合并去重）。
+    #[serde(default)]
+    pub(crate) shared_paths: Vec<String>,
+    /// 适用于本组分片的任务技能名称列表。
+    #[serde(default)]
+    pub(crate) skills: Vec<String>,
+}
+
+impl FanOutGroup {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.expand().map(|_| ())
+    }
+
+    pub(crate) fn expand(&self) -> Result<Vec<TaskSpec>> {
+        let key_prefix = self.key_prefix.trim();
+        ensure!(
+            !key_prefix.is_empty() && key_prefix == self.key_prefix,
+            "fanOut.keyPrefix 不能为空或包含首尾空白"
+        );
+        ensure!(
+            !key_prefix
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@'),
+            "fanOut.keyPrefix 包含非法字符"
+        );
+        let title_prefix = self.title_prefix.trim();
+        ensure!(!title_prefix.is_empty(), "fanOut.titlePrefix 不能为空");
+        let delivery_template = self.delivery_template.trim();
+        ensure!(
+            !delivery_template.is_empty(),
+            "fanOut.deliveryTemplate 不能为空"
+        );
+        ensure!(
+            (1..=MAX_FAN_OUT_ITEMS_PER_GROUP).contains(&self.items.len()),
+            "fanOut.items 数量必须在 1 到 {MAX_FAN_OUT_ITEMS_PER_GROUP} 之间"
+        );
+        ensure!(
+            self.workspace != TaskWorkspace::Direct || self.items.len() == 1,
+            "direct 模式禁止通过 fanOut 并发无序写入主工作区，请改用 worktree/readonly 或在 tasks 中通过 dependsOn 显式串行"
+        );
+        if let Some(fork_from) = self.fork_from.as_deref() {
+            validate_fork_from_syntax(fork_from)?;
+        }
+
+        let mut expanded = Vec::with_capacity(self.items.len());
+        let mut seen_keys = HashSet::with_capacity(self.items.len());
+        for (idx, item) in self.items.iter().enumerate() {
+            let index = idx + 1;
+            let index_str = index.to_string();
+            let target = item.target.trim();
+            ensure!(!target.is_empty(), "fanOut.items[{idx}].target 不能为空");
+            let suffix = match item.key.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    ensure!(
+                        !trimmed.is_empty() && trimmed == raw,
+                        "fanOut.items[{idx}].key 不能为空或包含首尾空白"
+                    );
+                    ensure!(
+                        !trimmed
+                            .chars()
+                            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@'),
+                        "fanOut.items[{idx}].key 包含非法字符"
+                    );
+                    trimmed.to_owned()
+                }
+                None => index_str.clone(),
+            };
+            let full_key = if key_prefix.ends_with(['-', '_']) {
+                format!("{key_prefix}{suffix}")
+            } else {
+                format!("{key_prefix}-{suffix}")
+            };
+            ensure!(
+                full_key.chars().count() <= board::MAX_KEY_CHARS,
+                "展开后的分片任务 key 过长: {full_key}"
+            );
+            ensure!(
+                board::normalize_key(&full_key)?.is_some() && !board::is_lead_key(&full_key),
+                "展开后的分片任务 key 无效或使用了保留标识: {full_key}"
+            );
+            ensure!(
+                seen_keys.insert(full_key.clone()),
+                "fanOut 分片展开后存在重复任务 key: {full_key}"
+            );
+
+            let mut paths = Vec::with_capacity(item.paths.len() + self.shared_paths.len());
+            let mut seen_paths = HashSet::new();
+            for raw in item.paths.iter().chain(&self.shared_paths) {
+                let p = raw.trim();
+                if !p.is_empty() && seen_paths.insert(p.to_owned()) {
+                    paths.push(p.to_owned());
+                }
+            }
+            let title = if title_prefix.contains("{target}")
+                || title_prefix.contains("{key}")
+                || title_prefix.contains("{index}")
+            {
+                title_prefix
+                    .replace("{target}", target)
+                    .replace("{key}", &full_key)
+                    .replace("{index}", &index_str)
+            } else {
+                format!("{title_prefix}：{target}")
+            };
+
+            let note = item.note.as_deref().map(str::trim).unwrap_or("");
+            let paths_joined = paths.join(", ");
+            let has_target_placeholder = delivery_template.contains("{target}");
+            let has_note_placeholder = delivery_template.contains("{note}");
+            let mut delivery = delivery_template
+                .replace("{target}", target)
+                .replace("{key}", &full_key)
+                .replace("{index}", &index_str)
+                .replace("{paths}", &paths_joined)
+                .replace("{note}", note)
+                .trim()
+                .to_owned();
+            if !has_target_placeholder {
+                delivery.push_str("\n分片目标：");
+                delivery.push_str(target);
+            }
+            if !note.is_empty() && !has_note_placeholder {
+                delivery.push_str("\n补充说明：");
+                delivery.push_str(note);
+            }
+            ensure!(!delivery.trim().is_empty(), "展开后的分片交付说明不能为空");
+
+            let spec = TaskSpec {
+                key: full_key,
+                title,
+                delivery,
+                depends_on: self.depends_on.clone(),
+                paths,
+                reuse_paths: Vec::new(),
+                reuse_attempt: None,
+                fork_from: self.fork_from.clone(),
+                skills: self.skills.clone(),
+                workspace: self.workspace,
+            };
+            spec.validate()?;
+            expanded.push(spec);
+        }
+        Ok(expanded)
+    }
 }
 
 /// 协调员通过 Decision 在会话公告板发布的帖子类别。
@@ -225,6 +432,14 @@ impl TaskSpec {
             self.workspace == TaskWorkspace::Worktree || self.reuse_paths.is_empty(),
             "仅隔离工作区任务支持 reusePaths"
         );
+        if let Some(fork_from) = self.fork_from.as_deref() {
+            ensure!(
+                self.reuse_attempt.is_none(),
+                "forkFrom 不能与 reuseAttempt 同时设置"
+            );
+            validate_fork_from_syntax(fork_from)?;
+            ensure!(fork_from != self.key, "任务不能从自身 forkFrom");
+        }
         Ok(())
     }
 }
@@ -336,6 +551,9 @@ struct Decision {
     cancel_tasks: Vec<String>,
     /// 本轮新增或替换派发的子任务定义列表。
     tasks: Vec<TaskSpec>,
+    /// 本轮通过受控原生分片扇出生成的同构子任务分组列表；无需分片扇出时填空数组。
+    #[serde(rename = "fanOut", default, skip_serializing_if = "Vec::is_empty")]
+    fan_out: Vec<FanOutGroup>,
     /// 本轮同步发布到会话公告板的契约、裁决、答复或更新帖列表；无需发帖时填空数组。
     #[serde(rename = "boardPosts")]
     board_posts: Vec<DecisionBoardPost>,
@@ -343,13 +561,48 @@ struct Decision {
 
 impl Decision {
     fn changes_tasks(&self) -> bool {
-        !self.tasks.is_empty() || !self.cancel_tasks.is_empty()
+        !self.tasks.is_empty() || !self.fan_out.is_empty() || !self.cancel_tasks.is_empty()
+    }
+
+    pub(crate) fn expanded_tasks(&self) -> Result<Vec<TaskSpec>> {
+        ensure!(
+            self.fan_out.len() <= MAX_FAN_OUT_GROUPS,
+            "单轮 fanOut 分组数量超过上限 ({MAX_FAN_OUT_GROUPS})"
+        );
+        let extra: usize = self.fan_out.iter().map(|group| group.items.len()).sum();
+        let mut out = Vec::with_capacity(self.tasks.len() + extra);
+        for task in &self.tasks {
+            task.validate()?;
+            out.push(task.clone());
+        }
+        for group in &self.fan_out {
+            out.extend(group.expand()?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn materialize_fan_out(&mut self) -> Result<()> {
+        if self.fan_out.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            self.fan_out.len() <= MAX_FAN_OUT_GROUPS,
+            "单轮 fanOut 分组数量超过上限 ({MAX_FAN_OUT_GROUPS})"
+        );
+        for group in std::mem::take(&mut self.fan_out) {
+            self.tasks.extend(group.expand()?);
+        }
+        Ok(())
     }
 
     fn validate_payload(&self) -> Result<()> {
         ensure!(
             self.board_posts.len() <= MAX_DECISION_BOARD_POSTS,
             "单轮发布的公告板帖子数量超过上限 ({MAX_DECISION_BOARD_POSTS})"
+        );
+        ensure!(
+            self.fan_out.len() <= MAX_FAN_OUT_GROUPS,
+            "单轮 fanOut 分组数量超过上限 ({MAX_FAN_OUT_GROUPS})"
         );
         for post in &self.board_posts {
             post.validate()?;
@@ -380,6 +633,9 @@ impl Decision {
         for task in &self.tasks {
             task.validate()?;
         }
+        for group in &self.fan_out {
+            group.validate()?;
+        }
         Ok(())
     }
 
@@ -402,7 +658,7 @@ impl Decision {
                 ensure!(self.intent != Intent::Merge, "请由用户确认交付当前候选");
                 if self.intent == Intent::Execute {
                     ensure!(
-                        !self.tasks.is_empty(),
+                        !self.tasks.is_empty() || !self.fan_out.is_empty(),
                         "协调员未安排返修任务: {}",
                         self.message
                     );
@@ -762,6 +1018,7 @@ mod task_spec_tests {
             paths: Vec::new(),
             reuse_paths: reuse_paths.into_iter().map(str::to_owned).collect(),
             reuse_attempt: reuse_attempt.map(str::to_owned),
+            fork_from: None,
             skills: Vec::new(),
             workspace,
         }
@@ -786,5 +1043,133 @@ mod task_spec_tests {
         spec(TaskWorkspace::Worktree, vec!["src/lib.rs"], Some("prev-att"))
             .validate()
             .expect("worktree task with reusePaths ok");
+    }
+
+    #[test]
+    fn validate_fork_from_rejects_reuse_attempt_self_and_invalid_syntax() {
+        let mut s = spec(TaskWorkspace::Worktree, vec![], None);
+        s.fork_from = Some("coordinator".into());
+        s.validate().expect("coordinator forkFrom ok");
+
+        s.fork_from = Some("audit".into());
+        s.validate().expect("task key forkFrom ok");
+
+        s.reuse_attempt = Some("att-1".into());
+        let err = s.validate().expect_err("forkFrom + reuseAttempt must fail");
+        assert!(err.to_string().contains("forkFrom 不能与 reuseAttempt 同时设置"));
+
+        s.reuse_attempt = None;
+        s.fork_from = Some("t1".into());
+        let err = s.validate().expect_err("self forkFrom must fail");
+        assert!(err.to_string().contains("任务不能从自身 forkFrom"));
+
+        for bad in ["", "   ", " audit ", "bad key", "@audit", "a\nb"] {
+            s.fork_from = Some(bad.into());
+            assert!(s.validate().is_err(), "expected invalid forkFrom {bad:?}");
+        }
+    }
+
+    #[test]
+    fn fan_out_group_expands_deterministically_and_enforces_direct_and_item_bounds() -> Result<()> {
+        let make_item = |key: Option<&str>, target: &str, paths: Vec<&str>, note: Option<&str>| {
+            FanOutItem {
+                key: key.map(str::to_owned),
+                target: target.into(),
+                paths: paths.into_iter().map(str::to_owned).collect(),
+                note: note.map(str::to_owned),
+            }
+        };
+
+        let group = FanOutGroup {
+            key_prefix: "audit".into(),
+            title_prefix: "模块排查".into(),
+            delivery_template: "核查 {target}（分片 {key} #{index}），关注 {paths}。{note}".into(),
+            items: vec![
+                make_item(Some("auth"), "鉴权模块", vec!["src/auth.rs", "src/common.rs"], Some("检查过期逻辑")),
+                make_item(None, "账单模块", vec!["src/billing.rs"], None),
+            ],
+            workspace: TaskWorkspace::Readonly,
+            depends_on: vec!["prep".into()],
+            fork_from: Some("coordinator".into()),
+            shared_paths: vec!["src/common.rs".into(), "src/types.rs".into()],
+            skills: vec!["simplify".into()],
+        };
+        let expanded = group.expand()?;
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].key, "audit-auth");
+        assert_eq!(expanded[0].title, "模块排查：鉴权模块");
+        assert_eq!(
+            expanded[0].paths,
+            vec!["src/auth.rs", "src/common.rs", "src/types.rs"]
+        );
+        assert!(expanded[0].delivery.contains("核查 鉴权模块（分片 audit-auth #1）"));
+        assert!(expanded[0].delivery.contains("src/auth.rs, src/common.rs, src/types.rs"));
+        assert!(expanded[0].delivery.contains("检查过期逻辑"));
+        assert_eq!(expanded[0].depends_on, vec!["prep"]);
+        assert_eq!(expanded[0].fork_from.as_deref(), Some("coordinator"));
+        assert_eq!(expanded[0].workspace, TaskWorkspace::Readonly);
+        assert_eq!(expanded[0].skills, vec!["simplify"]);
+
+        assert_eq!(expanded[1].key, "audit-2");
+        assert_eq!(expanded[1].title, "模块排查：账单模块");
+        assert_eq!(
+            expanded[1].paths,
+            vec!["src/billing.rs", "src/common.rs", "src/types.rs"]
+        );
+
+        // Template without {target}/{note} placeholders still deterministically appends target and note.
+        let implicit = FanOutGroup {
+            key_prefix: "fix_".into(),
+            title_prefix: "修复 {target} (#{index})".into(),
+            delivery_template: "按契约补齐单元测试".into(),
+            items: vec![make_item(None, "路由层", vec![], Some("覆盖边界状态码"))],
+            workspace: TaskWorkspace::Worktree,
+            depends_on: vec![],
+            fork_from: None,
+            shared_paths: vec![],
+            skills: vec![],
+        };
+        let implicit_expanded = implicit.expand()?;
+        assert_eq!(implicit_expanded[0].key, "fix_1");
+        assert_eq!(implicit_expanded[0].title, "修复 路由层 (#1)");
+        assert!(implicit_expanded[0].delivery.contains("分片目标：路由层"));
+        assert!(implicit_expanded[0].delivery.contains("补充说明：覆盖边界状态码"));
+
+        // Direct workspace rejects multi-item fanOut but allows single-item fanOut.
+        let mut direct_multi = group.clone();
+        direct_multi.workspace = TaskWorkspace::Direct;
+        let err = direct_multi
+            .validate()
+            .expect_err("direct multi-item fanOut must fail");
+        assert!(err.to_string().contains("direct 模式禁止通过 fanOut 并发无序写入主工作区"));
+
+        let mut direct_single = direct_multi.clone();
+        direct_single.items.truncate(1);
+        direct_single.validate()?;
+
+        // Item bounds: 0 and 17 rejected; 16 accepted.
+        let mut empty_items = group.clone();
+        empty_items.items.clear();
+        assert!(empty_items.validate().is_err());
+
+        let mut max_items = group.clone();
+        max_items.items = (1..=MAX_FAN_OUT_ITEMS_PER_GROUP)
+            .map(|i| make_item(None, &format!("分片{i}"), vec![], None))
+            .collect();
+        assert_eq!(max_items.expand()?.len(), MAX_FAN_OUT_ITEMS_PER_GROUP);
+
+        max_items
+            .items
+            .push(make_item(None, "超出分片", vec![], None));
+        assert!(max_items.validate().is_err());
+
+        // Duplicate expanded keys within one group are rejected.
+        let mut dup = group;
+        dup.items = vec![
+            make_item(Some("2"), "第一项", vec![], None),
+            make_item(None, "第二项", vec![], None),
+        ];
+        assert!(dup.validate().is_err());
+        Ok(())
     }
 }

@@ -51,9 +51,10 @@ impl fmt::Display for ScheduleDependencyConflicts {
 impl std::error::Error for ScheduleDependencyConflicts {}
 
 pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Result<()> {
+    let expanded = d.expanded_tasks()?;
     let existing = rows(
         db,
-        "SELECT id,plan_key,definition FROM tasks WHERE requirement=? AND enabled=1 ORDER BY ordinal,id",
+        "SELECT id,plan_key,definition,state FROM tasks WHERE requirement=? AND enabled=1 ORDER BY ordinal,id",
         [s],
     )?;
     let mut cancelled = HashMap::new();
@@ -99,13 +100,13 @@ pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Resul
         return Err(ScheduleDependencyConflicts { conflicts }.into());
     }
     ensure!(!missing_dependency, "保留的任务依赖了需要替换的任务");
-    for t in &d.tasks {
+    for t in &expanded {
         t.validate()?;
         ensure!(
             !t.key.is_empty()
                 && !t.title.trim().is_empty()
                 && !t.delivery.trim().is_empty()
-                && keys.insert(&t.key),
+                && keys.insert(t.key.as_str()),
             "任务标识重复或缺少交付目标"
         );
     }
@@ -116,9 +117,9 @@ pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Resul
         .collect();
     loop {
         let n = done.len();
-        for t in &d.tasks {
+        for t in &expanded {
             if t.depends_on.iter().all(|k| done.contains(k.as_str())) {
-                done.insert(&t.key);
+                done.insert(t.key.as_str());
             }
         }
         if n == done.len() {
@@ -126,6 +127,41 @@ pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Resul
         }
     }
     ensure!(done == keys, "依赖缺失或存在循环");
+
+    let new_keys: HashSet<&str> = expanded.iter().map(|t| t.key.as_str()).collect();
+    let mut completed_keys: HashSet<String> = retained
+        .iter()
+        .filter(|r| r["state"] == "artifact_ready")
+        .filter_map(|r| r["plan_key"].as_str().map(str::to_owned))
+        .collect();
+    for row in rows(
+        db,
+        "SELECT plan_key FROM (
+             SELECT plan_key, state,
+                    ROW_NUMBER() OVER (PARTITION BY plan_key ORDER BY enabled DESC, rowid DESC) AS rn
+             FROM tasks
+             WHERE requirement = ?1
+         ) WHERE rn = 1 AND state = 'artifact_ready'",
+        [s],
+    )? {
+        let key = field(&row, "plan_key")?;
+        if !cancelled.contains_key(key) && !new_keys.contains(key) {
+            completed_keys.insert(key.to_owned());
+        }
+    }
+    for t in &expanded {
+        if let Some(fork_from) = t.fork_from.as_deref()
+            && fork_from != board::COORDINATOR_KEY
+        {
+            let in_depends_on = t.depends_on.iter().any(|dep| dep == fork_from);
+            let is_completed = completed_keys.contains(fork_from);
+            ensure!(
+                in_depends_on || is_completed,
+                "任务 {} 的 forkFrom ({fork_from}) 必须在 dependsOn 中或为同会话已完成任务",
+                t.key
+            );
+        }
+    }
     Ok(())
 }
 pub(super) fn pending_plan(db: &Connection, session: &Value) -> Result<(Decision, i64)> {
@@ -154,9 +190,10 @@ pub(super) fn pending_plan(db: &Connection, session: &Value) -> Result<(Decision
                 .collect::<Vec<_>>()
         );
     }
-    let decision: Decision = serde_json::from_value(plan)?;
+    let mut decision: Decision = serde_json::from_value(plan)?;
     ensure!(decision.intent == Intent::Plan, "无效计划");
     decision.validate_payload()?;
+    decision.materialize_fan_out()?;
     if let Some(round) = &decision.discussion {
         ensure!(
             round.status != DiscussionStatus::AwaitingAnswer && round.started != Some(true),
@@ -218,8 +255,8 @@ pub(super) fn install_with_posts(
     const NEED_COMMIT: &str = "请先在目标分支创建提交，再开始执行";
     let session = session(db, s)?;
     ensure!(!session_read_only(&session), "原生对话会话不支持创建任务");
-    let has_worktree = d
-        .tasks
+    let expanded = d.expanded_tasks()?;
+    let has_worktree = expanded
         .iter()
         .any(|t| t.workspace == TaskWorkspace::Worktree);
     if has_worktree {
@@ -271,7 +308,7 @@ pub(super) fn install_with_posts(
         session["rev"].as_i64().context("缺少会话版本")?
     } else {
         stop.push("candidate".to_owned());
-        append_task_revision(db, s, &d.tasks, &d.cancel_tasks, source)?
+        append_task_revision(db, s, &expanded, &d.cancel_tasks, source)?
     };
     let created_posts = publish_decision_board_posts(db, s, Some(rev), &d.board_posts)?;
     record_verification_requests(db, s, d, rev)?;
@@ -360,6 +397,7 @@ mod tests {
             paths: vec![],
             reuse_paths,
             reuse_attempt: None,
+            fork_from: None,
             skills: vec![],
             workspace,
         }
@@ -377,6 +415,7 @@ mod tests {
             discussion: None,
             cancel_tasks: vec![],
             tasks,
+            fan_out: vec![],
             board_posts: vec![],
         }
     }
@@ -541,6 +580,271 @@ mod tests {
                     []
                 )?
                 .is_empty()
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fork_from_schedule_validation_enforces_depends_on_or_completed_history() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let st = State::open(&tmp.path().join("state"))?;
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects VALUES('/repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base) VALUES('s','/repo','','main','base1')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO messages(id,requirement,role,content) VALUES(1,'s','user','需求')",
+                [],
+            )?;
+            let seed_spec = |key: &str| {
+                serde_json::to_string(&task(key, TaskWorkspace::Readonly, vec![]))
+                    .expect("serialize task")
+            };
+            // Seed: active completed (`done_active`), active running (`running_active`), historical completed (`done_hist`).
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+                 VALUES('t-done','s',1,'done_active',?1,0,'artifact_ready',1),
+                       ('t-run','s',1,'running_active',?2,1,'running',1),
+                       ('t-hist','s',1,'done_hist',?3,2,'artifact_ready',0)",
+                params![
+                    seed_spec("done_active"),
+                    seed_spec("running_active"),
+                    seed_spec("done_hist"),
+                ],
+            )?;
+
+            // 1. forkFrom="coordinator" is valid without dependsOn.
+            let mut from_coord = task("c1", TaskWorkspace::Readonly, vec![]);
+            from_coord.fork_from = Some("coordinator".into());
+            validate_schedule(db, "s", &execute_decision(vec![from_coord]))?;
+
+            // 2. forkFrom pointing to retained artifact_ready task is valid without dependsOn.
+            let mut from_done = task("c2", TaskWorkspace::Readonly, vec![]);
+            from_done.fork_from = Some("done_active".into());
+            validate_schedule(db, "s", &execute_decision(vec![from_done]))?;
+
+            // 3. forkFrom pointing to historical (enabled=0, artifact_ready) task is valid without dependsOn.
+            let mut from_hist = task("c3", TaskWorkspace::Readonly, vec![]);
+            from_hist.fork_from = Some("done_hist".into());
+            validate_schedule(db, "s", &execute_decision(vec![from_hist]))?;
+
+            // 4. forkFrom pointing to still-running task without dependsOn is rejected, but allowed when in dependsOn.
+            let mut from_running = task("c4", TaskWorkspace::Readonly, vec![]);
+            from_running.fork_from = Some("running_active".into());
+            let err = validate_schedule(db, "s", &execute_decision(vec![from_running.clone()]))
+                .unwrap_err();
+            assert!(err.to_string().contains("必须在 dependsOn 中或为同会话已完成任务"));
+            from_running.depends_on = vec!["running_active".into()];
+            validate_schedule(db, "s", &execute_decision(vec![from_running]))?;
+
+            // 5. forkFrom pointing to a new task in the same decision requires dependsOn.
+            let upstream_new = task("audit_new", TaskWorkspace::Readonly, vec![]);
+            let mut child_new = task("impl_new", TaskWorkspace::Worktree, vec![]);
+            child_new.fork_from = Some("audit_new".into());
+            assert!(
+                validate_schedule(
+                    db,
+                    "s",
+                    &execute_decision(vec![upstream_new.clone(), child_new.clone()])
+                )
+                .is_err()
+            );
+            child_new.depends_on = vec!["audit_new".into()];
+            validate_schedule(db, "s", &execute_decision(vec![upstream_new, child_new]))?;
+
+            // 6. Cancelling done_active invalidates forking from it without replacing & depending on it.
+            let mut from_cancelled = task("c5", TaskWorkspace::Readonly, vec![]);
+            from_cancelled.fork_from = Some("done_active".into());
+            let mut cancel_decision = execute_decision(vec![from_cancelled]);
+            cancel_decision.cancel_tasks = vec!["t-done".into()];
+            assert!(validate_schedule(db, "s", &cancel_decision).is_err());
+
+            // 7. Unknown forkFrom key is rejected.
+            let mut from_missing = task("c6", TaskWorkspace::Readonly, vec![]);
+            from_missing.fork_from = Some("no_such_task".into());
+            assert!(validate_schedule(db, "s", &execute_decision(vec![from_missing])).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fan_out_expands_deterministically_validates_dag_uniqueness_and_installs_standard_tasks()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo)?;
+        git(&repo, &["init", "-b", "main"])?;
+        let root = repo.to_string_lossy().into_owned();
+        let st = State::open(&tmp.path().join("state"))?;
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base) VALUES('s',?,'','main','')",
+                [&root],
+            )?;
+            db.execute(
+                "INSERT INTO messages(id,requirement,role,content) VALUES(1,'s','user','批量分片')",
+                [],
+            )?;
+
+            let mut aggregate = task("aggregate", TaskWorkspace::Worktree, vec![]);
+            aggregate.depends_on = vec!["shard-auth".into(), "shard-2".into()];
+            let mut decision = execute_decision(vec![
+                task("audit", TaskWorkspace::Readonly, vec![]),
+                aggregate,
+            ]);
+            decision.fan_out = vec![FanOutGroup {
+                key_prefix: "shard".into(),
+                title_prefix: "实现分片".into(),
+                delivery_template: "实现 {target}（{key}），涉及 {paths}".into(),
+                items: vec![
+                    FanOutItem {
+                        key: Some("auth".into()),
+                        target: "认证模块".into(),
+                        paths: vec!["src/auth.rs".into()],
+                        note: None,
+                    },
+                    FanOutItem {
+                        key: None,
+                        target: "权限模块".into(),
+                        paths: vec!["src/rbac.rs".into()],
+                        note: Some("注意只读兼容".into()),
+                    },
+                ],
+                workspace: TaskWorkspace::Worktree,
+                depends_on: vec!["audit".into()],
+                fork_from: Some("audit".into()),
+                shared_paths: vec!["src/shared.rs".into()],
+                skills: vec![],
+            }];
+
+            // Worktree fanOut on unborn branch requires initial commit just like explicit worktree tasks.
+            let err = install(db, "s", &decision, 1).unwrap_err();
+            assert!(err.to_string().contains("请先在目标分支创建提交"));
+
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+            )?;
+            install(db, "s", &decision, 1)?;
+
+            let inserted = rows(
+                db,
+                "SELECT plan_key, definition FROM tasks WHERE requirement='s' AND enabled=1 ORDER BY ordinal",
+                [],
+            )?;
+            let keys: Vec<&str> = inserted
+                .iter()
+                .map(|r| field(r, "plan_key").unwrap())
+                .collect();
+            assert_eq!(keys, vec!["audit", "aggregate", "shard-auth", "shard-2"]);
+
+            let shard_auth: TaskSpec = serde_json::from_str(field(&inserted[2], "definition")?)?;
+            assert_eq!(shard_auth.title, "实现分片：认证模块");
+            assert_eq!(shard_auth.depends_on, vec!["audit"]);
+            assert_eq!(shard_auth.fork_from.as_deref(), Some("audit"));
+            assert_eq!(shard_auth.paths, vec!["src/auth.rs", "src/shared.rs"]);
+            assert_eq!(shard_auth.workspace, TaskWorkspace::Worktree);
+
+            let shard_2: TaskSpec = serde_json::from_str(field(&inserted[3], "definition")?)?;
+            assert_eq!(shard_2.title, "实现分片：权限模块");
+            assert!(shard_2.delivery.contains("补充说明：注意只读兼容"));
+
+            // Colliding with an already-installed task key via fanOut fails validate_schedule.
+            let mut dup_decision = execute_decision(vec![]);
+            dup_decision.fan_out = vec![FanOutGroup {
+                key_prefix: "shard".into(),
+                title_prefix: "重复分片".into(),
+                delivery_template: "处理 {target}".into(),
+                items: vec![FanOutItem {
+                    key: Some("auth".into()),
+                    target: "重复认证".into(),
+                    paths: vec![],
+                    note: None,
+                }],
+                workspace: TaskWorkspace::Readonly,
+                depends_on: vec![],
+                fork_from: None,
+                shared_paths: vec![],
+                skills: vec![],
+            }];
+            let dup_err = validate_schedule(db, "s", &dup_decision).unwrap_err();
+            assert!(dup_err.to_string().contains("任务标识重复"));
+
+            // Cyclic dependency between tasks and fanOut expanded keys is rejected.
+            let mut cyc_task = task("cyc_a", TaskWorkspace::Readonly, vec![]);
+            cyc_task.depends_on = vec!["cyc_f-1".into()];
+            let mut cyc_decision = execute_decision(vec![cyc_task]);
+            cyc_decision.fan_out = vec![FanOutGroup {
+                key_prefix: "cyc_f".into(),
+                title_prefix: "环分片".into(),
+                delivery_template: "处理 {target}".into(),
+                items: vec![FanOutItem {
+                    key: None,
+                    target: "节点".into(),
+                    paths: vec![],
+                    note: None,
+                }],
+                workspace: TaskWorkspace::Readonly,
+                depends_on: vec!["cyc_a".into()],
+                fork_from: None,
+                shared_paths: vec![],
+                skills: vec![],
+            }];
+            let cyc_err = validate_schedule(db, "s", &cyc_decision).unwrap_err();
+            assert!(cyc_err.to_string().contains("依赖缺失或存在循环"));
+
+            // pending_plan materializes raw unexpanded fanOut stored in sessions.plan.
+            let raw_plan = json!({
+                "intent": "plan",
+                "title": "待确认扇出计划",
+                "message": "请确认",
+                "question": null,
+                "discussion": null,
+                "fullTest": false,
+                "reviewTests": false,
+                "cancelTasks": [],
+                "tasks": [],
+                "fanOut": [{
+                    "keyPrefix": "plan_ro",
+                    "titlePrefix": "调研",
+                    "deliveryTemplate": "检查 {target}",
+                    "items": [{"key": "x", "target": "模块X", "paths": ["src/x.rs"], "note": null}],
+                    "workspace": "readonly",
+                    "dependsOn": [],
+                    "forkFrom": "coordinator",
+                    "sharedPaths": [],
+                    "skills": []
+                }],
+                "boardPosts": [],
+                "sourceMessage": 1
+            });
+            db.execute(
+                "UPDATE sessions SET plan=? WHERE id='s'",
+                [raw_plan.to_string()],
+            )?;
+            let sess = session(db, "s")?;
+            let (materialized, source) = pending_plan(db, &sess)?;
+            assert_eq!(source, 1);
+            assert!(materialized.fan_out.is_empty());
+            assert_eq!(materialized.tasks.len(), 1);
+            assert_eq!(materialized.tasks[0].key, "plan_ro-x");
+            assert_eq!(
+                materialized.tasks[0].fork_from.as_deref(),
+                Some("coordinator")
             );
             Ok(())
         })

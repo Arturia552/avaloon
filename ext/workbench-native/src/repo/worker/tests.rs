@@ -1137,6 +1137,7 @@ fn seed_workspace_session(
             paths: paths.iter().map(|s| (*s).to_owned()).collect(),
             reuse_paths: Vec::new(),
             reuse_attempt: None,
+            fork_from: None,
             skills: Vec::new(),
             workspace: *workspace,
         };
@@ -2479,6 +2480,7 @@ fn non_worktree_fresh_run_rejects_reuse_paths_and_unresolved_reuse_attempt() -> 
         paths: Vec::new(),
         reuse_paths: reuse_paths.into_iter().map(str::to_owned).collect(),
         reuse_attempt: reuse_attempt.map(str::to_owned),
+        fork_from: None,
         skills: Vec::new(),
         workspace,
     };
@@ -4313,6 +4315,428 @@ fn compact_recovery_prefers_current_attempt_progress_and_opened_thread_over_pare
             |r| r.get(0),
         )?;
         assert_eq!(thread, "th-cur-recovered-1");
+        Ok(())
+    })
+}
+
+#[test]
+fn cross_task_hot_fork_supports_readonly_upstream_and_coordinator_for_codex_and_antigravity()
+-> Result<()> {
+    use std::sync::Mutex;
+
+    let (_tmp, repo, root, base, mut st) = init_worker_test_repo()?;
+    // Create an extra commit not in base to verify readonly upstream does not leak source_artifact.
+    fs::write(repo.join("poison_readonly.txt"), "must-not-inherit\n")?;
+    git(&repo, &["add", "poison_readonly.txt"])?;
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "poison commit",
+        ],
+    )?;
+    let poison_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["reset", "--hard", &base])?;
+
+    let observed = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    {
+        let observed = Arc::clone(&observed);
+        Arc::get_mut(&mut st).unwrap().agent.mock_session = Some(Box::new(
+            move |_, inv, session, _, _, _, emit| {
+                let spec: Value = serde_json::from_str(
+                    inv.prompt.lines().last().context("missing task spec")?,
+                )?;
+                let key = field(&spec, "key")?.to_owned();
+                let (mode_kind, parent_thread) = match session {
+                    process::AgentSession::Fork { thread, .. } => ("fork", thread.to_owned()),
+                    process::AgentSession::New => ("new", String::new()),
+                    process::AgentSession::Resume { thread, .. } => ("resume", thread.to_owned()),
+                    process::AgentSession::Ephemeral => ("ephemeral", String::new()),
+                };
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((key.clone(), mode_kind.to_owned(), parent_thread.clone()));
+                match key.as_str() {
+                    "impl_from_ro" => {
+                        ensure!(mode_kind == "fork" && parent_thread == "th-ro-audit");
+                        ensure!(inv.prompt.contains("【跨任务上下文切换】"));
+                        ensure!(inv.prompt.contains("上游任务 audit（只读排查）"));
+                        ensure!(!inv.prompt.contains("继续在原工作区完成本轮任务"));
+                        ensure!(
+                            !inv.dir.join("poison_readonly.txt").exists(),
+                            "must not inherit source_artifact from readonly upstream"
+                        );
+                        emit(json!({"kind": "thread", "thread": "th-impl-from-ro-forked"}));
+                        fs::write(inv.dir.join("impl_from_ro.txt"), "ok\n")?;
+                        Ok("完成基于只读上游热派生实现\n---COMMIT---\n完成基于只读上游热派生实现".into())
+                    }
+                    "impl_from_coord" => {
+                        ensure!(mode_kind == "fork" && parent_thread == "th-coord-codex");
+                        ensure!(inv.prompt.contains("【跨任务上下文切换】"));
+                        ensure!(inv.prompt.contains("协调员会话"));
+                        emit(json!({"kind": "thread", "thread": "th-impl-from-coord-forked"}));
+                        fs::write(inv.dir.join("impl_from_coord.txt"), "ok\n")?;
+                        Ok("完成基于协调员热派生实现\n---COMMIT---\n完成基于协调员热派生实现".into())
+                    }
+                    "agy_child" => {
+                        ensure!(mode_kind == "fork" && parent_thread == "th-agy-audit");
+                        ensure!(inv.prompt.contains("【跨任务上下文切换】"));
+                        ensure!(inv.prompt.contains("上游任务 agy_audit"));
+                        emit(json!({"kind": "thread", "thread": "th-agy-child-forked"}));
+                        Ok("Antigravity 热派生只读核验完成".into())
+                    }
+                    other => bail!("unexpected key {other}"),
+                }
+            },
+        ));
+    }
+
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        // Session 1 (Codex): readonly upstream `audit` -> worktree `impl_from_ro` + `impl_from_coord`.
+        seed_workspace_session(db, &root, &base, "s_xfork", &[])?;
+        let src: i64 = db.query_row(
+            "SELECT id FROM messages WHERE requirement='s_xfork' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let audit_spec = json!({
+            "key": "audit",
+            "title": "只读排查",
+            "delivery": "只读排查",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "readonly"
+        });
+        let impl_ro_spec = json!({
+            "key": "impl_from_ro",
+            "title": "只读上游热派生实现",
+            "delivery": "基于调研结果实现",
+            "dependsOn": ["audit"],
+            "paths": ["impl_from_ro.txt"],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "forkFrom": "audit",
+            "workspace": "worktree"
+        });
+        let impl_coord_spec = json!({
+            "key": "impl_from_coord",
+            "title": "协调员热派生实现",
+            "delivery": "基于协调员分析实现",
+            "dependsOn": [],
+            "paths": ["impl_from_coord.txt"],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "forkFrom": "coordinator",
+            "workspace": "worktree"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled,current_attempt,dir)
+             VALUES('s_xfork-audit','s_xfork',?1,'audit',?2,0,'artifact_ready',1,'att-audit',?3)",
+            params![src, audit_spec.to_string(), root],
+        )?;
+        // Intentionally populate expected_head on readonly task_runs to ensure it is NOT inherited.
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,expected_head,usage,provider)
+             VALUES('att-audit','s_xfork-audit','th-ro-audit','','[]',?1,'{\"input\":100,\"cached\":20,\"output\":30}','codex')",
+            [&poison_sha],
+        )?;
+        log(
+            db,
+            "s_xfork",
+            Some("s_xfork-audit"),
+            Some("att-audit"),
+            &json!({"kind": "turn_status", "thread": "th-ro-audit", "status": "completed", "turnId": "turn-ro-1"}),
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+             VALUES('s_xfork-impl-ro','s_xfork',?1,'impl_from_ro',?2,1,'waiting',1),
+                   ('s_xfork-impl-coord','s_xfork',?1,'impl_from_coord',?3,2,'waiting',1)",
+            params![src, impl_ro_spec.to_string(), impl_coord_spec.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('s_xfork','codex',NULL,'th-coord-codex',7,1,'{}',1)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+             VALUES('s_xfork','codex','th-coord-codex','{\"used\":12000,\"size\":100000}')",
+            [],
+        )?;
+        log(
+            db,
+            "s_xfork",
+            None,
+            Some("coord-tok"),
+            &json!({"kind": "turn_status", "thread": "th-coord-codex", "status": "completed", "turnId": "turn-coord-1"}),
+        )?;
+        log(
+            db,
+            "s_xfork",
+            None,
+            Some("coord-tok"),
+            &json!({"kind": "coordinator_call", "provider": "codex", "thread": "th-coord-codex", "turnId": "turn-coord-1", "threadTotal": {"input": 500, "cached": 100, "output": 80}}),
+        )?;
+
+        // Session 2 (Antigravity): readonly upstream with messageId -> readonly child fork.
+        let agy_cfg = json!({"provider": "antigravity", "model": null, "effort": null}).to_string();
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,lead_config,worker_config,skip_module_verification,skip_full_verification)
+             VALUES('s_agy_xfork',?,'Agy热派生','main',?,'running',?3,?3,1,1)",
+            params![root, base, agy_cfg],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('s_agy_xfork','user','agy fork')",
+            [],
+        )?;
+        let agy_src = db.last_insert_rowid();
+        let agy_audit_spec = json!({
+            "key": "agy_audit",
+            "title": "Agy调研",
+            "delivery": "调研",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "readonly"
+        });
+        let agy_child_spec = json!({
+            "key": "agy_child",
+            "title": "Agy核验",
+            "delivery": "基于调研核验",
+            "dependsOn": ["agy_audit"],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "forkFrom": "agy_audit",
+            "workspace": "readonly"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled,current_attempt,dir)
+             VALUES('s_agy_xfork-audit','s_agy_xfork',?1,'agy_audit',?2,0,'artifact_ready',1,'att-agy-audit',?3),
+                   ('s_agy_xfork-child','s_agy_xfork',?1,'agy_child',?4,1,'waiting',1,NULL,NULL)",
+            params![
+                agy_src,
+                agy_audit_spec.to_string(),
+                root,
+                agy_child_spec.to_string()
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider)
+             VALUES('att-agy-audit','s_agy_xfork-audit','th-agy-audit','','[]','antigravity')",
+            [],
+        )?;
+        log(
+            db,
+            "s_agy_xfork",
+            Some("s_agy_xfork-audit"),
+            Some("att-agy-audit"),
+            &json!({"kind": "turn_status", "thread": "th-agy-audit", "status": "completed", "messageId": "msg-agy-1"}),
+        )?;
+        Ok(())
+    })?;
+
+    for sid in ["s_xfork", "s_agy_xfork"] {
+        schedule(&st, &root, sid)?;
+        assert!(st.drain_timeout(sid, std::time::Duration::from_secs(20)), "{sid}");
+    }
+
+    assert_eq!(observed.lock().unwrap().len(), 3);
+    st.read(|db| {
+        for (sid, tid, expected_source_kind, expected_from) in [
+            ("s_xfork", "s_xfork-impl-ro", "task", "audit"),
+            ("s_xfork", "s_xfork-impl-coord", "coordinator", "coordinator"),
+            ("s_agy_xfork", "s_agy_xfork-child", "task", "agy_audit"),
+        ] {
+            let task = one(db, "SELECT state, current_attempt FROM tasks WHERE id=?", [tid])?;
+            assert_eq!(task["state"], "artifact_ready", "{tid}: {task}");
+            let attempt = field(&task, "current_attempt")?;
+            let fork_ev: Value = db.query_row(
+                "SELECT event FROM timeline
+                 WHERE requirement=?1 AND task=?2 AND attempt=?3
+                   AND json_extract(event,'$.kind')='cross_task_fork'
+                 ORDER BY id DESC LIMIT 1",
+                params![sid, tid, attempt],
+                |r| r.get(0),
+            )?;
+            assert_eq!(fork_ev["sourceKind"], expected_source_kind);
+            assert_eq!(fork_ev["forkFrom"], expected_from);
+        }
+        // Coordinator thread remains valid and untouched.
+        let coord = coordinator::storage::load(db, "s_xfork")?.context("missing coord thread")?;
+        assert!(coord.valid);
+        assert_eq!(coord.thread, "th-coord-codex");
+        Ok(())
+    })
+}
+
+#[test]
+fn cross_task_hot_fork_degrades_gracefully_to_new_with_timeline_event_without_blocking()
+-> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    let runtime_fb_calls = Arc::new(AtomicUsize::new(0));
+    {
+        let runtime_fb_calls = Arc::clone(&runtime_fb_calls);
+        Arc::get_mut(&mut st).unwrap().agent.mock_session = Some(Box::new(
+            move |_, inv, session, _, _, _, emit| {
+                let spec: Value = serde_json::from_str(
+                    inv.prompt.lines().last().context("missing task spec")?,
+                )?;
+                let key = field(&spec, "key")?;
+                if key == "rt_fail" {
+                    let round = runtime_fb_calls.fetch_add(1, Ordering::SeqCst);
+                    if round == 0 {
+                        ensure!(matches!(session, process::AgentSession::Fork { .. }));
+                        ensure!(inv.prompt.contains("【跨任务上下文切换】"));
+                        bail!("Antigravity ACP 不支持 session/fork");
+                    }
+                    ensure!(matches!(session, process::AgentSession::New));
+                    ensure!(
+                        !inv.prompt.contains("【跨任务上下文切换】"),
+                        "fallback fresh turn must not include cross-task fork header"
+                    );
+                    emit(json!({"kind": "thread", "thread": "th-rt-fail-recovered"}));
+                    return Ok("运行时降级新会话完成".into());
+                }
+                ensure!(
+                    matches!(session, process::AgentSession::New),
+                    "key {key} should have degraded to New before invocation"
+                );
+                ensure!(
+                    !inv.prompt.contains("【跨任务上下文切换】"),
+                    "degraded key {key} must not include cross-task fork header"
+                );
+                emit(json!({"kind": "thread", "thread": format!("th-new-{key}")}));
+                Ok(format!("降级完成:{key}"))
+            },
+        ));
+    }
+
+    refresh_meta(&st, &root)?;
+    let agy_cfg = json!({"provider": "antigravity", "model": null, "effort": null}).to_string();
+    st.write(&root, |db| {
+        // 1. Provider mismatch (coordinator is codex, worker is antigravity) + missing messageId on agy upstream.
+        db.execute("INSERT OR IGNORE INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,lead_config,worker_config,skip_module_verification,skip_full_verification)
+             VALUES('s_fb_agy',?,'降级测试Agy','main',?,'running',?3,?3,1,1)",
+            params![root, base, agy_cfg],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('s_fb_agy','user','fallback')",
+            [],
+        )?;
+        let src_agy = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('s_fb_agy','codex',NULL,'th-codex-coord',7,1,'{}',1)",
+            [],
+        )?;
+        let make_ro = |key: &str, deps: Vec<&str>, fork_from: Option<&str>| {
+            json!({
+                "key": key,
+                "title": key,
+                "delivery": key,
+                "dependsOn": deps,
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "forkFrom": fork_from,
+                "workspace": "readonly"
+            })
+            .to_string()
+        };
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled,current_attempt,dir)
+             VALUES('fb-up-no-msg','s_fb_agy',?1,'up_no_msg',?2,0,'artifact_ready',1,'att-up-no-msg',?3),
+                   ('fb-up-ok','s_fb_agy',?1,'up_ok',?4,1,'artifact_ready',1,'att-up-ok',?3),
+                   ('fb-mismatch','s_fb_agy',?1,'coord_mismatch',?5,2,'waiting',1,NULL,NULL),
+                   ('fb-no-turn','s_fb_agy',?1,'missing_msg_id',?6,3,'waiting',1,NULL,NULL),
+                   ('fb-rt','s_fb_agy',?1,'rt_fail',?7,4,'waiting',1,NULL,NULL)",
+            params![
+                src_agy,
+                make_ro("up_no_msg", vec![], None),
+                root,
+                make_ro("up_ok", vec![], None),
+                make_ro("coord_mismatch", vec![], Some("coordinator")),
+                make_ro("missing_msg_id", vec!["up_no_msg"], Some("up_no_msg")),
+                make_ro("rt_fail", vec!["up_ok"], Some("up_ok")),
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider)
+             VALUES('att-up-no-msg','fb-up-no-msg','th-agy-no-msg','','[]','antigravity'),
+                   ('att-up-ok','fb-up-ok','th-agy-ok','','[]','antigravity')",
+            [],
+        )?;
+        log(
+            db,
+            "s_fb_agy",
+            Some("fb-up-ok"),
+            Some("att-up-ok"),
+            &json!({"kind": "turn_status", "thread": "th-agy-ok", "status": "completed", "messageId": "msg-ok-1"}),
+        )?;
+
+        // 2. Invalid coordinator thread (valid = 0) on Codex session.
+        seed_workspace_session(db, &root, &base, "s_fb_codex", &[])?;
+        let src_codex: i64 = db.query_row(
+            "SELECT id FROM messages WHERE requirement='s_fb_codex' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('s_fb_codex','codex',NULL,'th-invalid',7,1,'{}',0)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+             VALUES('fb-invalid-coord','s_fb_codex',?1,'invalid_coord',?2,0,'waiting',1)",
+            params![src_codex, make_ro("invalid_coord", vec![], Some("coordinator"))],
+        )?;
+        Ok(())
+    })?;
+
+    for sid in ["s_fb_agy", "s_fb_codex"] {
+        schedule(&st, &root, sid)?;
+        assert!(st.drain_timeout(sid, std::time::Duration::from_secs(20)), "{sid}");
+    }
+
+    assert_eq!(runtime_fb_calls.load(Ordering::SeqCst), 2);
+    st.read(|db| {
+        for (sid, tid, expected_reason) in [
+            ("s_fb_agy", "fb-mismatch", "provider_mismatch"),
+            ("s_fb_agy", "fb-no-turn", "missing_fork_turn"),
+            ("s_fb_agy", "fb-rt", "fork_runtime_failed"),
+            ("s_fb_codex", "fb-invalid-coord", "coordinator_thread_invalid"),
+        ] {
+            let task = one(db, "SELECT state, current_attempt FROM tasks WHERE id=?", [tid])?;
+            assert_eq!(task["state"], "artifact_ready", "{tid}: {task}");
+            let attempt = field(&task, "current_attempt")?;
+            let fb: Value = db.query_row(
+                "SELECT event FROM timeline
+                 WHERE requirement=?1 AND task=?2 AND attempt=?3
+                   AND json_extract(event,'$.kind')='cross_task_fork_fallback'
+                 ORDER BY id DESC LIMIT 1",
+                params![sid, tid, attempt],
+                |r| r.get(0),
+            )?;
+            assert_eq!(fb["reason"], expected_reason, "{tid}: {fb}");
+        }
+        assert_eq!(session(db, "s_fb_agy")?["state"], "completed");
+        assert_eq!(session(db, "s_fb_codex")?["state"], "completed");
         Ok(())
     })
 }

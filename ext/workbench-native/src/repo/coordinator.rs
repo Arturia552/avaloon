@@ -925,6 +925,7 @@ impl Analysis {
                 &context["previousDiscussion"],
                 coord.grill_active,
             )?;
+            d.materialize_fan_out()?;
             if !d.cancel_tasks.is_empty() && matches!(d.intent, Intent::Execute | Intent::Plan) {
                 d = self.repair_schedule(prepared, d).await?;
             }

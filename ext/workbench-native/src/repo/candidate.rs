@@ -349,6 +349,7 @@ pub(super) fn dispatch_verification_repair(
         paths: vec![],
         reuse_paths: vec![],
         reuse_attempt: None,
+        fork_from: None,
         skills: vec![],
         workspace: TaskWorkspace::Worktree,
     };

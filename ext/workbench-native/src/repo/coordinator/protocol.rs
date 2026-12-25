@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde_json::{Value, json};
 
-pub(crate) const PROTOCOL_VERSION: i64 = 6;
+pub(crate) const PROTOCOL_VERSION: i64 = 7;
 
 pub(super) struct DecisionProtocol {
     pub(super) schema: String,
@@ -91,10 +91,12 @@ impl DecisionProtocol {
         }
         let allows_tasks = scene.allows_tasks();
         if !allows_tasks {
-            omit(&mut doc, &["tasks", "cancelTasks"]);
+            omit(&mut doc, &["tasks", "cancelTasks", "fanOut"]);
             let defs = doc["$defs"].as_object_mut().unwrap();
             defs.remove("TaskSpec");
             defs.remove("TaskWorkspace");
+            defs.remove("FanOutGroup");
+            defs.remove("FanOutItem");
         } else {
             if !input.has_history() {
                 omit(&mut doc, &["cancelTasks"]);
@@ -105,6 +107,7 @@ impl DecisionProtocol {
             }
             if input.task_skills(scene).is_empty() {
                 omit(&mut doc["$defs"]["TaskSpec"], &["skills"]);
+                omit(&mut doc["$defs"]["FanOutGroup"], &["skills"]);
             }
         }
         if !scene.allows_board_posts() {
@@ -129,15 +132,19 @@ impl DecisionProtocol {
         {
             object.entry("targetTaskId").or_insert(Value::Null);
         }
-        // Older decisions may omit task workspace; fall back to worktree before validation.
-        if self.allows_tasks
-            && let Some(tasks) = value.get_mut("tasks").and_then(Value::as_array_mut)
-        {
-            for task in tasks {
-                if let Some(object) = task.as_object_mut() {
-                    object
-                        .entry("workspace")
-                        .or_insert_with(|| json!("worktree"));
+        // Older decisions may omit fanOut, task workspace, or task forkFrom; fill defaults before validation.
+        if self.allows_tasks {
+            if let Some(object) = value.as_object_mut() {
+                object.entry("fanOut").or_insert_with(|| json!([]));
+            }
+            if let Some(tasks) = value.get_mut("tasks").and_then(Value::as_array_mut) {
+                for task in tasks {
+                    if let Some(object) = task.as_object_mut() {
+                        object
+                            .entry("workspace")
+                            .or_insert_with(|| json!("worktree"));
+                        object.entry("forkFrom").or_insert(Value::Null);
+                    }
                 }
             }
         }
@@ -152,6 +159,7 @@ impl DecisionProtocol {
         let object = value.as_object_mut().unwrap();
         object.entry("cancelTasks").or_insert_with(|| json!([]));
         object.entry("boardPosts").or_insert_with(|| json!([]));
+        object.entry("fanOut").or_insert_with(|| json!([]));
         let tasks = object.entry("tasks").or_insert_with(|| json!([]));
         for task in tasks.as_array_mut().unwrap() {
             task.as_object_mut()
@@ -254,7 +262,7 @@ mod tests {
     fn task_workspace_schema_legacy_fallback_and_readonly_reuse_validation() -> Result<()> {
         use crate::repo::{TaskSpec, TaskWorkspace};
 
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
 
         let planning = DecisionProtocol::new(&input(&json!({"tasks":[]})))?;
         let schema: Value = serde_json::from_str(&planning.schema)?;
@@ -481,6 +489,184 @@ mod tests {
         esc_merge["intent"] = json!("merge");
         esc_merge["boardPosts"] = json!([]);
         assert!(escalation.parse(&esc_merge.to_string()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fork_from_and_fan_out_schema_protocol_v7_and_legacy_compat() -> Result<()> {
+        use crate::repo::{TaskSpec, TaskWorkspace};
+
+        assert_eq!(PROTOCOL_VERSION, 7);
+
+        let planning = DecisionProtocol::new(&input(&json!({"tasks":[]})))?;
+        let schema: Value = serde_json::from_str(&planning.schema)?;
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("fanOut"))
+        );
+        assert!(
+            schema["$defs"]["TaskSpec"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("forkFrom"))
+        );
+        assert!(schema["$defs"].get("FanOutGroup").is_some());
+        assert!(schema["$defs"].get("FanOutItem").is_some());
+        assert!(
+            schema["$defs"]["FanOutGroup"]["properties"]
+                .get("skills")
+                .is_none(),
+            "FanOutGroup.skills should be omitted when no session task skills are active"
+        );
+
+        let with_skills_ctx = json!({"tasks":[]});
+        let with_skills = DecisionProtocol::new(&CoordinatorPrompt {
+            mode: CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &["simplify".to_owned()],
+            skills: &[],
+            handoff_section: "",
+            context: &with_skills_ctx,
+        })?;
+        let skills_schema: Value = serde_json::from_str(&with_skills.schema)?;
+        assert!(
+            skills_schema["$defs"]["FanOutGroup"]["properties"]
+                .get("skills")
+                .is_some()
+        );
+
+        // Non-task scenes omit fanOut and its definitions.
+        let targeted_schema: Value = serde_json::from_str(
+            &DecisionProtocol::new(&input(&json!({"targetTask":{"id":"a"}})))?.schema,
+        )?;
+        assert!(targeted_schema["properties"].get("fanOut").is_none());
+        assert!(targeted_schema["$defs"].get("FanOutGroup").is_none());
+        assert!(targeted_schema["$defs"].get("FanOutItem").is_none());
+
+        // Valid v7 Decision with forkFrom + fanOut.
+        let v7_decision = json!({
+            "intent": "execute",
+            "title": "分片扇出与热派生",
+            "message": "先调研再按分片并行实现",
+            "question": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "tasks": [{
+                "key": "audit",
+                "title": "只读调研",
+                "delivery": "排查模块边界",
+                "dependsOn": [],
+                "paths": ["src/lib.rs"],
+                "forkFrom": "coordinator",
+                "workspace": "readonly"
+            }],
+            "fanOut": [{
+                "keyPrefix": "impl",
+                "titlePrefix": "实现分片",
+                "deliveryTemplate": "完成 {target} 的改动，路径 {paths}",
+                "items": [
+                    {"key": "a", "target": "模块 A", "paths": ["src/a.rs"], "note": null},
+                    {"key": null, "target": "模块 B", "paths": ["src/b.rs"], "note": "保持兼容"}
+                ],
+                "workspace": "worktree",
+                "dependsOn": ["audit"],
+                "forkFrom": "audit",
+                "sharedPaths": ["src/shared.rs"]
+            }],
+            "boardPosts": []
+        });
+        let parsed = planning.parse(&v7_decision.to_string())?;
+        assert_eq!(parsed.tasks.len(), 1);
+        assert_eq!(parsed.tasks[0].fork_from.as_deref(), Some("coordinator"));
+        assert_eq!(parsed.fan_out.len(), 1);
+        let expanded = parsed.expanded_tasks()?;
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(expanded[1].key, "impl-a");
+        assert_eq!(expanded[1].fork_from.as_deref(), Some("audit"));
+        assert_eq!(expanded[2].key, "impl-2");
+        assert_eq!(expanded[2].workspace, TaskWorkspace::Worktree);
+
+        // Fan-out only Decision (empty tasks, non-empty fanOut) counts as changing tasks.
+        let mut fanout_only = v7_decision.clone();
+        fanout_only["tasks"] = json!([]);
+        fanout_only["fanOut"][0]["dependsOn"] = json!([]);
+        fanout_only["fanOut"][0]["forkFrom"] = json!("coordinator");
+        let parsed_only = planning.parse(&fanout_only.to_string())?;
+        assert!(parsed_only.changes_tasks());
+
+        // Direct multi-item fanOut is rejected at payload validation.
+        let mut bad_direct = fanout_only.clone();
+        bad_direct["fanOut"][0]["workspace"] = json!("direct");
+        let err = planning.parse(&bad_direct.to_string()).unwrap_err();
+        assert!(err.to_string().contains("direct 模式禁止通过 fanOut 并发无序写入主工作区"));
+
+        // Reply intent cannot carry non-empty fanOut.
+        let mut bad_reply = fanout_only.clone();
+        bad_reply["intent"] = json!("reply");
+        assert!(planning.parse(&bad_reply.to_string()).is_err());
+
+        // forkFrom + reuseAttempt on the same task is rejected.
+        let with_history = DecisionProtocol::new(&input(&json!({"tasks":[{"id":"t1"}]})))?;
+        let conflict = json!({
+            "intent": "execute",
+            "title": "冲突测试",
+            "message": "不能同时设置 forkFrom 和 reuseAttempt",
+            "question": null,
+            "targetTaskId": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "cancelTasks": [],
+            "fanOut": [],
+            "boardPosts": [],
+            "tasks": [{
+                "key": "fix",
+                "title": "返修",
+                "delivery": "修复",
+                "dependsOn": [],
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": "att-1",
+                "forkFrom": "coordinator",
+                "workspace": "worktree"
+            }]
+        });
+        let err = with_history.parse(&conflict.to_string()).unwrap_err();
+        assert!(err.to_string().contains("forkFrom 不能与 reuseAttempt 同时设置"));
+
+        // Legacy v6 Decision JSON (without fanOut and without TaskSpec.forkFrom) remains compatible.
+        let legacy_v6 = json!({
+            "intent": "execute",
+            "title": "旧协议兼容",
+            "message": "省略 fanOut 与 forkFrom",
+            "question": null,
+            "fullTest": false,
+            "reviewTests": false,
+            "boardPosts": [],
+            "tasks": [{
+                "key": "legacy",
+                "title": "旧任务",
+                "delivery": "兼容解析",
+                "dependsOn": [],
+                "paths": [],
+                "workspace": "readonly"
+            }]
+        });
+        let parsed_legacy = planning.parse(&legacy_v6.to_string())?;
+        assert!(parsed_legacy.fan_out.is_empty());
+        assert_eq!(parsed_legacy.tasks[0].fork_from, None);
+
+        let direct_legacy: TaskSpec = serde_json::from_value(json!({
+            "key": "old",
+            "title": "旧任务",
+            "delivery": "兼容",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null
+        }))?;
+        assert_eq!(direct_legacy.fork_from, None);
         Ok(())
     }
 }

@@ -921,13 +921,369 @@ fn finish_task_attempt(
     Ok(finish_task_attempt_detailed(db, s, task, attempt, resuming, result)?.pause_notice)
 }
 
+#[derive(Clone, Debug)]
+struct CrossTaskFork {
+    from: String,
+    source_kind: &'static str,
+    source_label: String,
+    source_workspace: Option<TaskWorkspace>,
+    source_task_id: Option<String>,
+    source_attempt: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CrossTaskForkFallback {
+    from: String,
+    source_kind: &'static str,
+    reason: &'static str,
+    worker_provider: String,
+    source_provider: Option<String>,
+    source_task_id: Option<String>,
+    source_attempt: Option<String>,
+    detail: String,
+}
+
+enum CrossTaskForkResolution {
+    Fork {
+        run: Value,
+        origin: CrossTaskFork,
+    },
+    Fallback(CrossTaskForkFallback),
+}
+
 enum TaskSessionPlan {
     New,
     Resume(Value),
     Fork {
         run: Value,
         source_artifact: Option<String>,
+        cross_task: Option<CrossTaskFork>,
     },
+}
+
+fn log_cross_task_fork_fallback(
+    db: &Connection,
+    s: &str,
+    tid: &str,
+    attempt: &str,
+    fallback: &CrossTaskForkFallback,
+) -> Result<()> {
+    let mut event = json!({
+        "kind": "cross_task_fork_fallback",
+        "forkFrom": fallback.from,
+        "sourceKind": fallback.source_kind,
+        "reason": fallback.reason,
+        "workerProvider": fallback.worker_provider,
+        "detail": fallback.detail,
+    });
+    if let Some(ref provider) = fallback.source_provider {
+        event["sourceProvider"] = json!(provider);
+    }
+    if let Some(ref source_task_id) = fallback.source_task_id {
+        event["sourceTaskId"] = json!(source_task_id);
+    }
+    if let Some(ref source_attempt) = fallback.source_attempt {
+        event["sourceAttempt"] = json!(source_attempt);
+    }
+    log(db, s, Some(tid), Some(attempt), &event)
+}
+
+fn resolve_cross_task_fork(
+    db: &Connection,
+    s: &str,
+    fork_target: &str,
+    worker: &crate::AgentConfig,
+    cli: process::Cli,
+) -> Result<CrossTaskForkResolution> {
+    if fork_target == board::COORDINATOR_KEY {
+        let Some(saved) = coordinator::storage::load(db, s)? else {
+            return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+                from: fork_target.to_owned(),
+                source_kind: "coordinator",
+                reason: "coordinator_thread_missing",
+                worker_provider: worker.provider.clone(),
+                source_provider: None,
+                source_task_id: None,
+                source_attempt: None,
+                detail: "当前会话缺少协调员热线程，已降级为新开会话".to_owned(),
+            }));
+        };
+        if !saved.valid || saved.thread.trim().is_empty() {
+            return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+                from: fork_target.to_owned(),
+                source_kind: "coordinator",
+                reason: "coordinator_thread_invalid",
+                worker_provider: worker.provider.clone(),
+                source_provider: Some(saved.provider),
+                source_task_id: None,
+                source_attempt: None,
+                detail: "当前会话协调员线程已失效或标识为空，已降级为新开会话".to_owned(),
+            }));
+        }
+        if saved.provider != worker.provider {
+            let detail = format!(
+                "协调员引擎（{}）与当前子代理引擎（{}）不一致，已降级为新开会话",
+                saved.provider, worker.provider
+            );
+            return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+                from: fork_target.to_owned(),
+                source_kind: "coordinator",
+                reason: "provider_mismatch",
+                worker_provider: worker.provider.clone(),
+                source_provider: Some(saved.provider),
+                source_task_id: None,
+                source_attempt: None,
+                detail,
+            }));
+        }
+        let last_turn: Option<String> = db
+            .query_row(
+                "SELECT coalesce(
+                     (SELECT CASE ?2
+                               WHEN 'antigravity' THEN e.event->>'$.messageId'
+                               ELSE e.event->>'$.turnId'
+                             END
+                      FROM timeline e
+                      WHERE e.requirement = ?1 AND e.task IS NULL
+                        AND e.event->>'$.kind' = 'turn_status'
+                        AND e.event->>'$.thread' = ?3
+                        AND e.event->>'$.status' = 'completed'
+                      ORDER BY e.id DESC LIMIT 1),
+                     CASE WHEN ?2 = 'codex' THEN (
+                         SELECT e.event->>'$.turnId'
+                         FROM timeline e
+                         WHERE e.requirement = ?1 AND e.task IS NULL
+                           AND e.event->>'$.kind' = 'coordinator_call'
+                           AND e.event->>'$.thread' = ?3
+                           AND e.event->>'$.turnId' IS NOT NULL
+                         ORDER BY e.id DESC LIMIT 1
+                     ) END
+                 )",
+                params![s, saved.provider, saved.thread],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|id: &String| !id.trim().is_empty());
+        if cli == process::Cli::Antigravity && last_turn.is_none() {
+            return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+                from: fork_target.to_owned(),
+                source_kind: "coordinator",
+                reason: "missing_fork_turn",
+                worker_provider: worker.provider.clone(),
+                source_provider: Some(saved.provider),
+                source_task_id: None,
+                source_attempt: None,
+                detail: "协调员 Antigravity 会话缺少可派生 messageId，已降级为新开会话".to_owned(),
+            }));
+        }
+        let usage = coordinator::storage::load_usage(db, s, &saved.provider, &saved.thread)?
+            .unwrap_or_default();
+        let codex_usage_str: Option<String> = if cli == process::Cli::Codex {
+            db.query_row(
+                "SELECT e.event->>'$.threadTotal'
+                 FROM timeline e
+                 WHERE e.requirement = ?1 AND e.task IS NULL
+                   AND e.event->>'$.kind' = 'coordinator_call'
+                   AND e.event->>'$.provider' = 'codex'
+                   AND e.event->>'$.thread' = ?2
+                   AND json_type(e.event, '$.threadTotal') = 'object'
+                 ORDER BY e.id DESC LIMIT 1",
+                params![s, saved.thread],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
+        let last_context_usage = if usage["size"].as_u64().unwrap_or(0) > 0 {
+            json!({
+                "used": usage["used"].as_u64().unwrap_or(0),
+                "size": usage["size"].as_u64().unwrap_or(0),
+            })
+        } else {
+            Value::Null
+        };
+        let session_model = usage["sessionModel"]
+            .as_str()
+            .filter(|v| !v.is_empty() && *v != "default")
+            .or_else(|| saved.model.as_deref().filter(|v| !v.is_empty() && *v != "default"));
+        let run = json!({
+            "thread": saved.thread,
+            "provider": saved.provider,
+            "session_model": session_model,
+            "model_override": i64::from(usage["modelOverride"] == true),
+            "effort_override": i64::from(usage["effortOverride"] == true),
+            "last_turn": last_turn,
+            "last_context_usage": last_context_usage,
+            "usage": codex_usage_str,
+            "already_resumed": 0,
+            "task": Value::Null,
+            "attempt": Value::Null,
+        });
+        return Ok(CrossTaskForkResolution::Fork {
+            run,
+            origin: CrossTaskFork {
+                from: fork_target.to_owned(),
+                source_kind: "coordinator",
+                source_label: "协调员会话".to_owned(),
+                source_workspace: None,
+                source_task_id: None,
+                source_attempt: None,
+            },
+        });
+    }
+
+    let upstream = rows(
+        db,
+        "SELECT id, plan_key, state, current_attempt,
+                coalesce(definition->>'$.workspace', 'worktree') AS workspace,
+                coalesce(definition->>'$.title', '') AS title
+         FROM tasks
+         WHERE requirement = ?1 AND plan_key = ?2
+         ORDER BY enabled DESC, rowid DESC
+         LIMIT 1",
+        params![s, fork_target],
+    )?
+    .pop();
+    let Some(upstream) = upstream else {
+        return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            reason: "upstream_task_not_found",
+            worker_provider: worker.provider.clone(),
+            source_provider: None,
+            source_task_id: None,
+            source_attempt: None,
+            detail: format!("未找到跨任务 forkFrom 指向的上游任务 {fork_target}，已降级为新开会话"),
+        }));
+    };
+    let upstream_id = field(&upstream, "id")?.to_owned();
+    let upstream_state = upstream["state"].as_str().unwrap_or("");
+    let upstream_attempt = upstream["current_attempt"]
+        .as_str()
+        .filter(|att| !att.trim().is_empty())
+        .map(str::to_owned);
+    if upstream_state != "artifact_ready" {
+        return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            reason: "upstream_task_not_ready",
+            worker_provider: worker.provider.clone(),
+            source_provider: None,
+            source_task_id: Some(upstream_id),
+            source_attempt: upstream_attempt,
+            detail: format!(
+                "上游任务 {fork_target} 当前状态为 {upstream_state}（未完成），已降级为新开会话"
+            ),
+        }));
+    }
+    let Some(upstream_attempt) = upstream_attempt else {
+        return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            reason: "upstream_missing_attempt",
+            worker_provider: worker.provider.clone(),
+            source_provider: None,
+            source_task_id: Some(upstream_id),
+            source_attempt: None,
+            detail: format!("上游任务 {fork_target} 缺少已完成 attempt 记录，已降级为新开会话"),
+        }));
+    };
+    let Some(run) = load_previous_run(db, s, &upstream_attempt)? else {
+        return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            reason: "upstream_missing_run",
+            worker_provider: worker.provider.clone(),
+            source_provider: None,
+            source_task_id: Some(upstream_id),
+            source_attempt: Some(upstream_attempt),
+            detail: format!("上游任务 {fork_target} 缺少可派生 task_runs 凭据，已降级为新开会话"),
+        }));
+    };
+    let source_provider = run["provider"].as_str().unwrap_or("").to_owned();
+    if source_provider != worker.provider {
+        let detail = format!(
+            "上游任务 {fork_target} 引擎（{source_provider}）与当前子代理引擎（{}）不一致，已降级为新开会话",
+            worker.provider
+        );
+        return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            reason: "provider_mismatch",
+            worker_provider: worker.provider.clone(),
+            source_provider: (!source_provider.is_empty()).then_some(source_provider),
+            source_task_id: Some(upstream_id),
+            source_attempt: Some(upstream_attempt),
+            detail,
+        }));
+    }
+    if run["thread"].as_str().is_none_or(|t| t.trim().is_empty()) {
+        return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            reason: "missing_thread",
+            worker_provider: worker.provider.clone(),
+            source_provider: Some(source_provider),
+            source_task_id: Some(upstream_id),
+            source_attempt: Some(upstream_attempt),
+            detail: format!("上游任务 {fork_target} 缺少有效线程 ID，已降级为新开会话"),
+        }));
+    }
+    if cli == process::Cli::Codex && run["already_resumed"] == 1 && run["last_turn"].is_null() {
+        return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            reason: "missing_fork_turn",
+            worker_provider: worker.provider.clone(),
+            source_provider: Some(source_provider),
+            source_task_id: Some(upstream_id),
+            source_attempt: Some(upstream_attempt),
+            detail: format!(
+                "上游任务 {fork_target} 的 Codex 会话已续跑且缺少 turnId，已降级为新开会话"
+            ),
+        }));
+    }
+    if cli == process::Cli::Antigravity
+        && run["last_turn"].as_str().is_none_or(|id| id.trim().is_empty())
+    {
+        return Ok(CrossTaskForkResolution::Fallback(CrossTaskForkFallback {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            reason: "missing_fork_turn",
+            worker_provider: worker.provider.clone(),
+            source_provider: Some(source_provider),
+            source_task_id: Some(upstream_id),
+            source_attempt: Some(upstream_attempt),
+            detail: format!(
+                "上游任务 {fork_target} 缺少 Antigravity 回复 messageId，已降级为新开会话"
+            ),
+        }));
+    }
+    let source_workspace = match upstream["workspace"].as_str() {
+        Some("readonly") => TaskWorkspace::Readonly,
+        Some("direct") => TaskWorkspace::Direct,
+        _ => TaskWorkspace::Worktree,
+    };
+    let title = upstream["title"].as_str().unwrap_or("").trim();
+    let source_label = if !title.is_empty() && title != fork_target {
+        format!("上游任务 {fork_target}（{title}）")
+    } else {
+        format!("上游任务 {fork_target}")
+    };
+    Ok(CrossTaskForkResolution::Fork {
+        run,
+        origin: CrossTaskFork {
+            from: fork_target.to_owned(),
+            source_kind: "task",
+            source_label,
+            source_workspace: Some(source_workspace),
+            source_task_id: Some(upstream_id),
+            source_attempt: Some(upstream_attempt),
+        },
+    })
 }
 
 fn resolve_attempt_artifact(
@@ -1623,6 +1979,7 @@ fn build_worker_prompt_bundle(
     budget_mode: crate::prompts::WorkerBudgetMode,
     is_fresh: bool,
     rollover_section: &str,
+    cross_task_fork_section: &str,
 ) -> Result<(Vec<String>, Option<String>, String, i64, Vec<String>, bool)> {
     fs::create_dir_all(round_image_dir)?;
     let (mut message, effective_skills, reloaded_has_inputs) = match (
@@ -1734,6 +2091,7 @@ fn build_worker_prompt_bundle(
             skills: &skill_refs,
             handoff_section: &handoff_section,
             rollover_section,
+            cross_task_fork_section,
             pinned_memories: Some(&pinned_memories),
             board_context: Some(&board_context),
             source_message: &message,
@@ -2796,6 +3154,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 "SELECT json_extract(event,'$.forkFrom') FROM timeline
                                  WHERE requirement=? AND task=? AND attempt=?
                                    AND json_extract(event,'$.kind') IN ('acp','codex_fork')
+                                   AND coalesce(json_extract(event,'$.crossTask'), 0) = 0
                                    AND json_extract(event,'$.forkFrom') IS NOT NULL
                                  ORDER BY id DESC LIMIT 1",
                                 params![s, tid, current],
@@ -2937,7 +3296,90 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             json!({"kind":"acp","forkFrom":previous,"messageId":run["last_turn"]})
                         };
                         log(db, s, Some(&tid), Some(&attempt), &event)?;
-                        (dir, TaskSessionPlan::Fork { run, source_artifact })
+                        (
+                            dir,
+                            TaskSessionPlan::Fork {
+                                run,
+                                source_artifact,
+                                cross_task: None,
+                            },
+                        )
+                    }
+                } else if task["fresh_session"] == 0
+                    && def.reuse_attempt.is_none()
+                    && let Some(fork_target) = def.fork_from.as_deref()
+                {
+                    let dir = if def.workspace == TaskWorkspace::Worktree {
+                        create_worktree(db)?
+                    } else {
+                        PathBuf::from(root)
+                    };
+                    match resolve_cross_task_fork(db, s, fork_target, &worker, cli)? {
+                        CrossTaskForkResolution::Fork { run, origin } => {
+                            let wire_event = if cli == process::Cli::Codex {
+                                json!({
+                                    "kind": "codex_fork",
+                                    "crossTask": true,
+                                    "forkFrom": origin.from,
+                                    "sourceKind": origin.source_kind,
+                                    "sourceTaskId": origin.source_task_id,
+                                    "sourceAttempt": origin.source_attempt,
+                                    "parentThread": run["thread"],
+                                    "lastTurnId": run["last_turn"],
+                                })
+                            } else {
+                                json!({
+                                    "kind": "acp",
+                                    "crossTask": true,
+                                    "forkFrom": origin.from,
+                                    "sourceKind": origin.source_kind,
+                                    "sourceTaskId": origin.source_task_id,
+                                    "sourceAttempt": origin.source_attempt,
+                                    "parentThread": run["thread"],
+                                    "messageId": run["last_turn"],
+                                })
+                            };
+                            log(db, s, Some(&tid), Some(&attempt), &wire_event)?;
+                            let mut info_event = json!({
+                                "kind": "cross_task_fork",
+                                "forkFrom": origin.from,
+                                "sourceKind": origin.source_kind,
+                                "provider": worker.provider,
+                                "parentThread": run["thread"],
+                            });
+                            if let Some(turn) = run["last_turn"].as_str().filter(|t| !t.is_empty()) {
+                                if cli == process::Cli::Codex {
+                                    info_event["lastTurnId"] = json!(turn);
+                                } else {
+                                    info_event["messageId"] = json!(turn);
+                                }
+                            }
+                            if let Some(ref src_tid) = origin.source_task_id {
+                                info_event["sourceTaskId"] = json!(src_tid);
+                            }
+                            if let Some(ref src_att) = origin.source_attempt {
+                                info_event["sourceAttempt"] = json!(src_att);
+                            }
+                            if let Some(ws) = origin.source_workspace {
+                                info_event["sourceWorkspace"] = json!(ws);
+                            }
+                            log(db, s, Some(&tid), Some(&attempt), &info_event)?;
+                            (
+                                dir,
+                                TaskSessionPlan::Fork {
+                                    run,
+                                    // Never inherit git source_artifact via cross-task forkFrom;
+                                    // worktree dependencies already rebase via `inputs` (dependsOn),
+                                    // and readonly/direct/coordinator upstreams produce no commit artifact.
+                                    source_artifact: None,
+                                    cross_task: Some(origin),
+                                },
+                            )
+                        }
+                        CrossTaskForkResolution::Fallback(fallback) => {
+                            log_cross_task_fork_fallback(db, s, &tid, &attempt, &fallback)?;
+                            (dir, TaskSessionPlan::New)
+                        }
                     }
                 } else if def.workspace == TaskWorkspace::Worktree {
                     (create_worktree(db)?, TaskSessionPlan::New)
@@ -3088,8 +3530,17 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
             let mut topics = st.events.subscribe();
             let mut active_session_plan = session_plan;
             let mut is_fresh = matches!(active_session_plan, TaskSessionPlan::New);
-            let fresh_without_reuse = is_fresh && spec.reuse_attempt.is_none();
-            let mut resuming = !is_fresh;
+            let is_cross_task_fork = matches!(
+                active_session_plan,
+                TaskSessionPlan::Fork {
+                    cross_task: Some(_),
+                    ..
+                }
+            );
+            let fresh_without_reuse = (is_fresh || is_cross_task_fork)
+                && spec.reuse_attempt.is_none()
+                && checkpoint.is_none();
+            let mut resuming = !is_fresh && !is_cross_task_fork;
             let mut image_dir: Option<tempfile::TempDir> = None;
             let result = async {
                 let (
@@ -3120,7 +3571,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             let has_handoff_from = sess["handoff_from_pc"].is_string();
                             let message = one(db, "SELECT m.id,m.content,m.attachments AS 'attachments:json' FROM tasks t JOIN messages m ON m.id=t.source WHERE t.id=?", [&tid])?;
                             let additions = claim_task_inputs(db, &s, &tid, &attempt)?;
-                            let previous_inputs = received_task_inputs(db, &s, &tid, !is_fresh)?;
+                            let previous_inputs = received_task_inputs(db, &s, &tid, resuming)?;
                             let texts: Vec<String> = db
                                 .prepare("SELECT content FROM messages WHERE requirement=? AND role='user'
                                     AND (target_task_id IS NULL OR target_task_id=?) ORDER BY id")?
@@ -3216,6 +3667,8 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             &attempt,
                             if resuming {
                                 "恢复原任务会话"
+                            } else if is_cross_task_fork {
+                                "从上游热派生分析"
                             } else {
                                 "只读分析中"
                             },
@@ -3236,6 +3689,8 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             let cancel = cancel.clone();
                             let stage_label = if resuming {
                                 "恢复原任务会话"
+                            } else if is_cross_task_fork {
+                                "从上游热派生执行"
                             } else {
                                 "主工作区执行中"
                             };
@@ -3438,6 +3893,8 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             &attempt,
                             if resuming {
                                 "恢复原任务会话"
+                            } else if is_cross_task_fork {
+                                "从上游热派生编写"
                             } else {
                                 "子代理编写中"
                             },
@@ -3485,6 +3942,18 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     WorkerWorkspace::Readonly | WorkerWorkspace::Direct(_) => false,
                 };
                 let provider = worker.provider.clone();
+                let cross_task_fork_header = match &active_session_plan {
+                    TaskSessionPlan::Fork {
+                        cross_task: Some(origin),
+                        ..
+                    } => crate::prompts::format_cross_task_fork_header(
+                        &origin.source_label,
+                        &spec.key,
+                        &spec.title,
+                        spec.workspace,
+                    ),
+                    _ => String::new(),
+                };
                 let (mut images, mut system_prompt, mut prompt, mut initial_board_post_id) = {
                     let st = Arc::clone(&st);
                     let root = root.clone();
@@ -3525,6 +3994,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 crate::prompts::WorkerBudgetMode::Normal,
                                 is_fresh,
                                 "",
+                                &cross_task_fork_header,
                             )?;
                         Ok((images, system_prompt, prompt, initial_board_post_id))
                     })
@@ -3783,6 +4253,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 crate::prompts::WorkerBudgetMode::Normal,
                                 true,
                                 &rollover_section,
+                                "",
                             )
                         })
                         .await
@@ -3834,6 +4305,8 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     let save_is_resume = matches!(active_session_plan, TaskSessionPlan::Resume(_));
                     let save_is_fresh = is_fresh;
                     let save_abandoned = abandoned_codex_threads.clone();
+                    let save_fork_parent_thread = fork_parent
+                        .and_then(|parent| parent["thread"].as_str().map(str::to_owned));
                     let save_codex_fork_usage = fork_parent
                         .filter(|_| provider == "codex")
                         .map(|parent| parent["usage"].as_str().map(str::to_owned));
@@ -3860,6 +4333,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             if save_provider == "codex" && !save_is_resume {
                                 ensure!(
                                     !save_abandoned.contains(thread)
+                                        && save_fork_parent_thread.as_deref() != Some(thread)
                                         && !db
                                             .prepare(
                                                 "SELECT 1 FROM task_runs WHERE provider='codex' AND thread=?",
@@ -4074,6 +4548,150 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     AttemptEnd::RecheckStop
                                 });
                             }
+                            if let TaskSessionPlan::Fork {
+                                run: ref parent_run,
+                                cross_task: Some(ref origin),
+                                ..
+                            } = active_session_plan
+                                && !received
+                                && !coordinator::is_context_overflow_error(&local_err)
+                            {
+                                let parent_thread =
+                                    parent_run["thread"].as_str().map(str::to_owned);
+                                let err_text = format!("{local_err:#}");
+                                let (clipped_err, _) =
+                                    crate::prompts::truncate_chars_counted(&err_text, 400);
+                                let fallback = CrossTaskForkFallback {
+                                    from: origin.from.clone(),
+                                    source_kind: origin.source_kind,
+                                    reason: "fork_runtime_failed",
+                                    worker_provider: provider.clone(),
+                                    source_provider: parent_run["provider"]
+                                        .as_str()
+                                        .map(str::to_owned),
+                                    source_task_id: origin.source_task_id.clone(),
+                                    source_attempt: origin.source_attempt.clone(),
+                                    detail: format!(
+                                        "跨任务热 fork 运行时失败，已降级为新开会话：{clipped_err}"
+                                    ),
+                                };
+                                let mut rebound = st
+                                    .rebind_task_control(&s, &tid, &attempt)
+                                    .ok_or_else(|| anyhow::anyhow!("任务已停止"))?;
+                                attach_stop_recorder(&mut rebound, &st, &tid, &attempt, &provider);
+                                let fallback_stage = match spec.workspace {
+                                    TaskWorkspace::Readonly => "降级新开只读分析",
+                                    TaskWorkspace::Direct => "降级新开主工作区执行",
+                                    TaskWorkspace::Worktree => "降级新开会话编写",
+                                };
+                                let orphaned_agy = {
+                                    let st = Arc::clone(&st);
+                                    let root = root.clone();
+                                    let s = s.clone();
+                                    let tid = tid.clone();
+                                    let attempt = attempt.clone();
+                                    tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                                        st.write(&root, |db| {
+                                            let existing: Option<(String, String)> = db
+                                                .query_row(
+                                                    "SELECT thread, provider FROM task_runs WHERE attempt=?",
+                                                    [&attempt],
+                                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                                )
+                                                .optional()?;
+                                            db.execute("DELETE FROM task_runs WHERE attempt=?", [&attempt])?;
+                                            let orphaned_agy = match existing {
+                                                Some((thread, prov))
+                                                    if prov == "antigravity"
+                                                        && !db
+                                                            .prepare("SELECT 1 FROM task_runs WHERE provider='antigravity' AND thread=?")?
+                                                            .exists([&thread])? =>
+                                                {
+                                                    Some(thread)
+                                                }
+                                                _ => None,
+                                            };
+                                            log_cross_task_fork_fallback(
+                                                db, &s, &tid, &attempt, &fallback,
+                                            )?;
+                                            set_task_stage(db, &s, &tid, &attempt, fallback_stage)?;
+                                            Ok(orphaned_agy)
+                                        })
+                                    })
+                                    .await
+                                    .context("记录跨任务热 fork 降级事件任务异常退出")??
+                                };
+                                if let Some(agy_thread) = orphaned_agy {
+                                    st.agent.clean_agy_conversations(&[agy_thread]);
+                                }
+                                if provider == "codex"
+                                    && let Some(th) = parent_thread
+                                {
+                                    abandoned_codex_threads.insert(th);
+                                }
+                                active_session_plan = TaskSessionPlan::New;
+                                is_fresh = true;
+                                resuming = false;
+                                topics = next_topics;
+                                let (
+                                    next_images,
+                                    next_system,
+                                    next_prompt,
+                                    next_board_id,
+                                    next_skills,
+                                    reloaded_inputs,
+                                ) = {
+                                    let st = Arc::clone(&st);
+                                    let root = root.clone();
+                                    let s = s.clone();
+                                    let tid = tid.clone();
+                                    let attempt = attempt.clone();
+                                    let dir = dir.clone();
+                                    let round_dir = image_dir
+                                        .as_ref()
+                                        .expect("image dir")
+                                        .path()
+                                        .join("fork-fallback");
+                                    let spec = spec.clone();
+                                    let provider = provider.clone();
+                                    let allowed_user_skills = allowed_user_skills.clone();
+                                    let repair = repair.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        build_worker_prompt_bundle(
+                                            &st,
+                                            &root,
+                                            &s,
+                                            &tid,
+                                            &attempt,
+                                            &dir,
+                                            &round_dir,
+                                            &spec,
+                                            &provider,
+                                            nsh_restrictions,
+                                            has_handoff_from,
+                                            &allowed_user_skills,
+                                            repair.as_ref(),
+                                            None,
+                                            None,
+                                            crate::prompts::WorkerSessionMode::Fresh,
+                                            crate::prompts::WorkerBudgetMode::Normal,
+                                            true,
+                                            "",
+                                            "",
+                                        )
+                                    })
+                                    .await
+                                    .context("重建降级新会话提示词任务异常退出")??
+                                };
+                                images = next_images;
+                                system_prompt = next_system;
+                                prompt = next_prompt;
+                                initial_board_post_id = next_board_id;
+                                effective_skills = next_skills;
+                                has_inputs = has_inputs || reloaded_inputs;
+                                current_control = Some(rebound);
+                                continue;
+                            }
                             if coordinator::is_context_overflow_error(&local_err)
                                 && compact_recoveries < MAX_WORKER_COMPACT_RECOVERIES
                             {
@@ -4237,6 +4855,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                             crate::prompts::WorkerBudgetMode::Compact,
                                             true,
                                             &rollover_section,
+                                            "",
                                         )
                                     })
                                     .await
