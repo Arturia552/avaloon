@@ -11,8 +11,12 @@ pub(super) enum CandidateAction {
 }
 
 impl CandidateAction {
-    fn replays_verification(&self) -> bool {
+    fn uses_existing_candidate(&self) -> bool {
         matches!(self, Self::Verify | Self::Resume | Self::PromoteDirect)
+    }
+
+    fn replays_verification(&self) -> bool {
+        matches!(self, Self::Verify | Self::Resume)
     }
 }
 
@@ -1285,14 +1289,14 @@ pub(super) fn candidate(
         let rev = r["rev"].as_i64().context("缺少会话版本")?;
         let full = full_test_requested(db, s, rev)?;
         let retained = delivery::simplification_checkpoint(db, s, rev)?;
-        let repair = if action.replays_verification() {
+        let repair = if action.uses_existing_candidate() {
             None
         } else {
             rows(db,
                 "SELECT t.artifact,e.event AS 'event:json' FROM timeline e JOIN tasks t ON t.id=e.task
                  WHERE e.requirement=? AND t.enabled=1 AND json_extract(e.event,'$.kind')='verification_repair' AND json_extract(e.event,'$.rev')=? ORDER BY e.id", params![s, rev])?.pop()
         };
-        if action.replays_verification() {
+        if action.uses_existing_candidate() {
             let sha = field(&r, "candidate")?.to_owned();
             let missing_dir = r["dir"]
                 .as_str()
@@ -1318,14 +1322,14 @@ pub(super) fn candidate(
                 PathBuf::from(field(&r, "dir")?)
             };
             let scope = build_attempt.clone();
-            let tests = if matches!(action, CandidateAction::PromoteDirect) {
-                None
-            } else {
+            let tests = if action.replays_verification() {
                 let event = db.query_row(
                     "SELECT event FROM timeline WHERE requirement=? AND json_extract(event,'$.kind') IN ('verification','stage') AND json_extract(event,'$.command') IS NOT NULL AND json_extract(event,'$.candidate')=? AND json_extract(event,'$.rev')=? ORDER BY id DESC LIMIT 1",
                     params![s, sha, rev], |row| row.get::<_, Value>(0),
                 ).optional()?;
                 event.as_ref().map(CandidateTests::replay).transpose()?
+            } else {
+                None
             };
             let (reason, stage) = match action {
                 CandidateAction::Resume => ("恢复候选", "恢复候选处理"),
@@ -1492,7 +1496,7 @@ pub(super) fn candidate(
             ensure!(!cancel.is_cancelled(), "候选已替换");
             apply_test_review(&dir, head, serde_json::from_str(&answer)?, &cancel)
         };
-        let repair_preview = !action.replays_verification() && saved_tests.is_some() && !full;
+        let repair_preview = !action.uses_existing_candidate() && saved_tests.is_some() && !full;
         let replaying_full = matches!(action, CandidateAction::Resume)
             && saved_tests.as_ref().is_some_and(|tests| tests.full);
         let restore_worktree = matches!(source, CandidateSource::Restore(_));
@@ -1566,7 +1570,7 @@ pub(super) fn candidate(
                 return Ok(VerificationOutcome::Ready(CandidateTests::new(None, false, false)));
             }
             let tests = if repair_preview { saved_tests.and_then(CandidateTests::focused) } else { saved_tests };
-            let tests = if full && action.replays_verification() {
+            let tests = if full && action.uses_existing_candidate() {
                 match project::verification_command(&dir,&cancel)? {
                     Some(command) if !tests.as_ref().is_some_and(|known| known.full && known.command.as_ref() == Some(&command)) =>
                         Some(CandidateTests::new(Some(command), true, true)),

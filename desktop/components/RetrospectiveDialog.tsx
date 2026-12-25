@@ -2,6 +2,7 @@ import {batch,cleanup,Clipboard,computed,effect,linkedSignal,reduceMotion,resour
 import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type ColorScale,type PlotMotion} from 'nsh/base/plot';
 import {formatAccessError,type RequestFn} from '../../shared/request';
+import {taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
 import {
   MAX_MEMORY_BODY_CHARS,MAX_MEMORY_TITLE_CHARS,REPO_MEMORY_KINDS,REPO_MEMORY_ROUTES,
   buildRetroRuleDraft,formatMemoryTagsInput,normalizeRepoMemory,parseMemoryTagsInput,
@@ -15,7 +16,7 @@ import {
 } from '../../shared/ui';
 
 export type RetroTarget={kind:'repo';id:string;root:string};
-export type RetroWorkspaceKind='readonly'|'direct'|'worktree';
+export type RetroWorkspaceKind=TaskWorkspace;
 
 export type RetroTokenBucket={
   records:number;
@@ -168,10 +169,11 @@ async function loadSavedTokenPrices():Promise<SavedTokenPrices|null>{
 }
 
 export function workspaceLabel(workspace:RetroWorkspaceKind,short=false):string{
+  if(!short)return `${taskWorkspaceLabel(workspace)} (${workspace})`;
   switch(workspace){
-    case 'readonly':return short?'只读':'只读 (readonly)';
-    case 'direct':return short?'直改':'主工作区 (direct)';
-    case 'worktree':return short?'隔离':'隔离工作区 (worktree)';
+    case 'readonly':return '只读';
+    case 'direct':return '直改';
+    case 'worktree':return '隔离';
   }
 }
 

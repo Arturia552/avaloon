@@ -1,10 +1,7 @@
 use super::*;
-use std::{borrow::Cow, fmt::Write as _};
 
-const REVIEW_BOARD_CONTEXT_MAX_CHARS: usize = 4_000;
 const REVIEW_REPO_MEMORY_MAX_ITEMS: usize = memory::DEFAULT_CONTEXT_MAX_ITEMS;
 const REVIEW_REPO_MEMORY_MAX_CHARS: usize = memory::DEFAULT_CONTEXT_MAX_CHARS;
-const REVIEW_BOARD_MCP_HOST_RULE: &str = "\n- 只读 MCP 与契约边界：当前已接入只读 workbench_board MCP（仅允许调用 board_read、memory_read、context_search、context_read，禁止任何写入操作），可按需查阅完整会话公告板、仓库长期记忆与历史上下文；勿将已置顶或生效的契约、裁决与仓库记忆中明确约定的设计取舍误报为缺陷，但若候选改动违背既定契约或存在真实代码缺陷则应按严重程度如实报告。";
 
 pub(super) fn require_ready_candidate(r: &Value, review: &Value, request: &Value) -> Result<()> {
     ensure!(
@@ -407,156 +404,6 @@ fn load_review_context(db: &Connection, root: &str, session_id: &str) -> Result<
     })
 }
 
-fn escape_review_prompt_tags(text: &str) -> Cow<'_, str> {
-    static RESERVED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)<(/?(?:skill_reference|host_constraints)\b)")
-            .expect("valid review prompt tag regex")
-    });
-    RESERVED.replace_all(text, r"\u003c$1")
-}
-
-fn format_review_board_post_line(post: &board::BoardPost, body: &str) -> String {
-    let mut meta = format!("#{} | {} | by {}", post.id, post.kind, post.author_key);
-    if !post.mentions.is_empty() {
-        let _ = write!(meta, " | @{}", post.mentions.join(", @"));
-    }
-    if let Some(reply_to) = post.reply_to {
-        let _ = write!(meta, " | reply_to=#{reply_to}");
-    }
-    if let Some(supersedes) = post.supersedes {
-        let _ = write!(meta, " | supersedes=#{supersedes}");
-    }
-    if post.pinned {
-        meta.push_str(" | pinned");
-    }
-    if body.contains('\n') {
-        format!("- [{meta}]：\n{body}\n")
-    } else {
-        format!("- [{meta}]：{body}\n")
-    }
-}
-
-fn format_review_board_posts(
-    posts: &[board::BoardPost],
-    per_post_cap: usize,
-    total_budget: usize,
-) -> String {
-    if posts.is_empty() || per_post_cap == 0 || total_budget == 0 {
-        return String::new();
-    }
-    let mut remaining = total_budget;
-    let mut selected: Vec<(bool, i64, String)> = Vec::new();
-    let mut omitted = 0usize;
-
-    for pinned_phase in [true, false] {
-        for post in posts.iter().rev().filter(|p| p.pinned == pinned_phase) {
-            let body = post.body.trim();
-            if body.is_empty() {
-                continue;
-            }
-            if remaining == 0 {
-                omitted += 1;
-                continue;
-            }
-            let cap = per_post_cap.min(remaining);
-            let (clipped, used) = crate::prompts::truncate_head_tail_counted(body, cap);
-            if used == 0 {
-                omitted += 1;
-                continue;
-            }
-            remaining = remaining.saturating_sub(used);
-            selected.push((
-                post.pinned,
-                post.id,
-                format_review_board_post_line(post, &clipped),
-            ));
-        }
-    }
-
-    if selected.is_empty() {
-        return String::new();
-    }
-    selected.sort_by_key(|(pinned, id, _)| (!*pinned, *id));
-
-    let mut out = String::from(
-        "当前会话活跃/置顶契约与裁决（仅作只读审查上下文，勿将既定契约取舍误报为缺陷；如需查看更多帖子可调用 workbench_board 的 board_read）：\n",
-    );
-    for (_, _, line) in selected {
-        out.push_str(&line);
-    }
-    if omitted > 0 {
-        let _ = writeln!(
-            out,
-            "（另有 {omitted} 条活跃契约/裁决帖子因预算省略，可调用 workbench_board 的 board_read 查看）"
-        );
-    }
-    out
-}
-
-fn format_review_repo_memories(slice: &memory::MemoryContextSlice) -> String {
-    if slice.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from(
-        "仓库长期记忆（以下为当前仓库已生效/置顶记忆，仅作只读审查上下文，如需查阅更多记忆可调用 workbench_board 的 memory_read）：\n",
-    );
-    for item in &slice.items {
-        out.push_str(&crate::prompts::format_memory_item_line(item));
-        out.push('\n');
-    }
-    if slice.omitted_count > 0 {
-        let _ = writeln!(
-            out,
-            "（另有 {} 条生效仓库记忆因预算省略，可调用 workbench_board 的 memory_read 查看）",
-            slice.omitted_count
-        );
-    }
-    out
-}
-
-fn inject_review_context(base_prompt: String, ctx: &ReviewContext) -> String {
-    let board_section = format_review_board_posts(
-        &ctx.board_posts,
-        crate::prompts::BOARD_POST_ITEM_MAX_CHARS,
-        REVIEW_BOARD_CONTEXT_MAX_CHARS,
-    );
-    let memory_section = format_review_repo_memories(&ctx.repo_memories);
-    let mut dynamic_context = String::new();
-    if !board_section.is_empty() {
-        dynamic_context.push_str(board_section.trim_end());
-    }
-    if !memory_section.is_empty() {
-        if !dynamic_context.is_empty() {
-            dynamic_context.push_str("\n\n");
-        }
-        dynamic_context.push_str(memory_section.trim_end());
-    }
-
-    let mut out = if dynamic_context.is_empty() {
-        base_prompt
-    } else {
-        let escaped = escape_review_prompt_tags(&dynamic_context);
-        if let Some(pos) = base_prompt.find("\n\n<host_constraints>") {
-            let mut combined =
-                String::with_capacity(base_prompt.len() + escaped.len() + 2);
-            combined.push_str(&base_prompt[..pos]);
-            combined.push_str("\n\n");
-            combined.push_str(&escaped);
-            combined.push_str(&base_prompt[pos..]);
-            combined
-        } else {
-            format!("{base_prompt}\n\n{escaped}")
-        }
-    };
-
-    if let Some(pos) = out.rfind("\n</host_constraints>") {
-        out.insert_str(pos, REVIEW_BOARD_MCP_HOST_RULE);
-    } else {
-        out.push_str(REVIEW_BOARD_MCP_HOST_RULE);
-    }
-    out
-}
-
 pub(crate) fn build_prompt_and_schema(
     roots: &[&Path],
     base: &str,
@@ -564,13 +411,12 @@ pub(crate) fn build_prompt_and_schema(
 ) -> Result<(String, String)> {
     let skill = crate::skills::resolve_body(roots, "review")?.context("缺少内置 review 技能")?;
     let schema = super::schema::<ReviewReport>()?;
-    let base_prompt =
-        crate::prompts::candidate_review_prompt(&crate::prompts::CandidateReviewPrompt {
-            base,
-            skill_body: &skill,
-        });
-    let empty = ReviewContext::default();
-    let prompt = inject_review_context(base_prompt, ctx.unwrap_or(&empty));
+    let prompt = crate::prompts::candidate_review_prompt(&crate::prompts::CandidateReviewPrompt {
+        base,
+        skill_body: &skill,
+        board_posts: ctx.map_or(&[], |c| c.board_posts.as_slice()),
+        repo_memories: ctx.map(|c| &c.repo_memories),
+    });
     Ok((prompt, schema))
 }
 
@@ -1028,7 +874,7 @@ mod tests {
         assert!(skill_end < ctx_pos && ctx_pos < host_start);
 
         // Tight budget prioritizes pinned contract/decision over unpinned posts and emits omission note.
-        let budgeted = format_review_board_posts(&ctx.board_posts, 200, 70);
+        let budgeted = crate::prompts::format_review_board_posts(&ctx.board_posts, 200, 70);
         assert!(budgeted.contains("KEEP_SCHEMA_132"));
         assert!(!budgeted.contains("INTENTIONAL_TRADEOFF_DECISION"));
         assert!(budgeted.contains("因预算省略"));

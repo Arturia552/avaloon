@@ -52,6 +52,15 @@ impl std::error::Error for ScheduleDependencyConflicts {}
 
 pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Result<()> {
     let expanded = d.expanded_tasks()?;
+    validate_schedule_expanded(db, s, d, &expanded)
+}
+
+fn validate_schedule_expanded(
+    db: &Connection,
+    s: &str,
+    d: &Decision,
+    expanded: &[TaskSpec],
+) -> Result<()> {
     let existing = rows(
         db,
         "SELECT id,plan_key,definition,state FROM tasks WHERE requirement=? AND enabled=1 ORDER BY ordinal,id",
@@ -100,7 +109,7 @@ pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Resul
         return Err(ScheduleDependencyConflicts { conflicts }.into());
     }
     ensure!(!missing_dependency, "保留的任务依赖了需要替换的任务");
-    for t in &expanded {
+    for t in expanded {
         t.validate()?;
         ensure!(
             !t.key.is_empty()
@@ -117,7 +126,7 @@ pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Resul
         .collect();
     loop {
         let n = done.len();
-        for t in &expanded {
+        for t in expanded {
             if t.depends_on.iter().all(|k| done.contains(k.as_str())) {
                 done.insert(t.key.as_str());
             }
@@ -128,28 +137,37 @@ pub(super) fn validate_schedule(db: &Connection, s: &str, d: &Decision) -> Resul
     }
     ensure!(done == keys, "依赖缺失或存在循环");
 
-    let new_keys: HashSet<&str> = expanded.iter().map(|t| t.key.as_str()).collect();
     let mut completed_keys: HashSet<String> = retained
         .iter()
         .filter(|r| r["state"] == "artifact_ready")
         .filter_map(|r| r["plan_key"].as_str().map(str::to_owned))
         .collect();
-    for row in rows(
-        db,
-        "SELECT plan_key FROM (
-             SELECT plan_key, state,
-                    ROW_NUMBER() OVER (PARTITION BY plan_key ORDER BY enabled DESC, rowid DESC) AS rn
-             FROM tasks
-             WHERE requirement = ?1
-         ) WHERE rn = 1 AND state = 'artifact_ready'",
-        [s],
-    )? {
-        let key = field(&row, "plan_key")?;
-        if !cancelled.contains_key(key) && !new_keys.contains(key) {
-            completed_keys.insert(key.to_owned());
+    let needs_historical_fork_check = expanded.iter().any(|t| {
+        t.fork_from.as_deref().is_some_and(|fork_from| {
+            fork_from != board::COORDINATOR_KEY
+                && !t.depends_on.iter().any(|dep| dep == fork_from)
+                && !completed_keys.contains(fork_from)
+        })
+    });
+    if needs_historical_fork_check {
+        let new_keys: HashSet<&str> = expanded.iter().map(|t| t.key.as_str()).collect();
+        for row in rows(
+            db,
+            "SELECT plan_key FROM (
+                 SELECT plan_key, state,
+                        ROW_NUMBER() OVER (PARTITION BY plan_key ORDER BY enabled DESC, rowid DESC) AS rn
+                 FROM tasks
+                 WHERE requirement = ?1
+             ) WHERE rn = 1 AND state = 'artifact_ready'",
+            [s],
+        )? {
+            let key = field(&row, "plan_key")?;
+            if !cancelled.contains_key(key) && !new_keys.contains(key) {
+                completed_keys.insert(key.to_owned());
+            }
         }
     }
-    for t in &expanded {
+    for t in expanded {
         if let Some(fork_from) = t.fork_from.as_deref()
             && fork_from != board::COORDINATOR_KEY
         {
@@ -283,7 +301,7 @@ pub(super) fn install_with_posts(
             db.execute("UPDATE sessions SET base=? WHERE id=?", params![base, s])?;
         }
     }
-    validate_schedule(db, s, d)?;
+    validate_schedule_expanded(db, s, d, &expanded)?;
     validate_decision_board_posts_in_db(db, s, &d.board_posts)?;
     let active = rows(
         db,

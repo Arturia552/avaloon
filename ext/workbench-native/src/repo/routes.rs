@@ -27,7 +27,7 @@ const CODE_SESSION_ONLY_ACTIONS: &[&str] = &[
     "promote-direct",
 ];
 
-fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
+pub(super) fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
     let raw: Vec<String> = value?
         .as_array()?
         .iter()

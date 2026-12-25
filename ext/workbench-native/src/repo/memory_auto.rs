@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::Write as _,
     path::Path,
     str::FromStr,
@@ -38,8 +38,6 @@ pub(crate) const AUTO_PROPOSAL_HIGH_WATER_MARK: usize = 48;
 pub(crate) const MIN_VERIFICATION_FAILURES: usize = 2;
 /// Minimum `verification_repair` events in the current recovery cycle required to trigger distillation.
 pub(crate) const MIN_VERIFICATION_REPAIRS: usize = 1;
-/// Maximum `Pitfall` proposals emitted per verification recovery cycle.
-pub(crate) const MAX_VERIFICATION_PROPOSALS: usize = 1;
 /// Maximum proposals emitted per delivered session (`merged` / `applied`).
 pub(crate) const MAX_DELIVERY_PROPOSALS: usize = 2;
 
@@ -152,7 +150,8 @@ struct DeduplicationIndex {
     source_post_ids: HashSet<i64>,
     normalized_titles: HashSet<String>,
     fingerprint_tags: HashSet<String>,
-    content_fingerprints: HashSet<String>,
+    raw_bodies_by_kind: HashMap<RepoMemoryKind, Vec<String>>,
+    content_fingerprints_by_kind: HashMap<RepoMemoryKind, HashSet<String>>,
 }
 
 impl DeduplicationIndex {
@@ -161,7 +160,8 @@ impl DeduplicationIndex {
             source_post_ids: HashSet::new(),
             normalized_titles: HashSet::new(),
             fingerprint_tags: HashSet::new(),
-            content_fingerprints: HashSet::new(),
+            raw_bodies_by_kind: HashMap::new(),
+            content_fingerprints_by_kind: HashMap::new(),
         };
         let mut stmt = db.prepare_cached(
             "SELECT kind, title, body, tags, source_post_id
@@ -177,7 +177,7 @@ impl DeduplicationIndex {
             let source_post_id: Option<i64> = row.get(4)?;
             let kind = RepoMemoryKind::from_str(&kind_raw).ok();
             let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
-            index.insert_parts(kind, &title, &body, &tags, source_post_id);
+            index.insert_parts(kind, &title, body, &tags, source_post_id);
         }
         Ok(index)
     }
@@ -186,7 +186,7 @@ impl DeduplicationIndex {
         &mut self,
         kind: Option<RepoMemoryKind>,
         title: &str,
-        body: &str,
+        body: String,
         tags: &[String],
         source_post_id: Option<i64>,
     ) {
@@ -203,8 +203,11 @@ impl DeduplicationIndex {
             }
         }
         if let Some(kind) = kind {
-            self.content_fingerprints
-                .insert(content_fingerprint(kind, body));
+            if let Some(fps) = self.content_fingerprints_by_kind.get_mut(&kind) {
+                fps.insert(content_fingerprint(kind, &body));
+            } else {
+                self.raw_bodies_by_kind.entry(kind).or_default().push(body);
+            }
         }
     }
 
@@ -212,14 +215,14 @@ impl DeduplicationIndex {
         self.insert_parts(
             Some(memory.kind),
             &memory.title,
-            &memory.body,
+            memory.body.clone(),
             &memory.tags,
             memory.source_post_id,
         );
     }
 
     fn is_duplicate(
-        &self,
+        &mut self,
         kind: RepoMemoryKind,
         title: &str,
         body: &str,
@@ -238,8 +241,18 @@ impl DeduplicationIndex {
         if self.fingerprint_tags.contains(fp_tag) {
             return true;
         }
-        self.content_fingerprints
-            .contains(&content_fingerprint(kind, body))
+        let fps = self
+            .content_fingerprints_by_kind
+            .entry(kind)
+            .or_insert_with(|| {
+                self.raw_bodies_by_kind
+                    .remove(&kind)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|raw| content_fingerprint(kind, &raw))
+                    .collect()
+            });
+        fps.contains(&content_fingerprint(kind, body))
     }
 }
 
@@ -260,33 +273,13 @@ fn strip_ansi_and_control(raw: &str) -> String {
 
 fn sanitize_single_line(raw: &str) -> String {
     strip_ansi_and_control(raw)
-        .replace(['\r', '\n', '\t'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.char_indices().nth(max_chars).is_none() {
-        return text.to_owned();
-    }
-    if max_chars <= 3 {
-        let cut = text
-            .char_indices()
-            .nth(max_chars)
-            .map_or(text.len(), |(idx, _)| idx);
-        return text[..cut].to_owned();
-    }
-    let keep = max_chars - 3;
-    let cut = text
-        .char_indices()
-        .nth(keep)
-        .map_or(text.len(), |(idx, _)| idx);
-    let prefix = text[..cut].trim_end();
-    format!("{prefix}...")
+    memory::truncate_chars(text, max_chars).0
 }
 
 fn normalize_title_key(raw: &str) -> String {
@@ -340,34 +333,21 @@ fn normalize_rel_path(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn session_is_code_session(
+fn load_code_session(
     db: &Connection,
     root: &str,
     requirement: &str,
-) -> Result<Option<String>> {
-    let row: Option<(i64, String)> = db
+) -> Result<Option<(String, String)>> {
+    let row: Option<(i64, String, String)> = db
         .query_row(
-            "SELECT coalesce(read_only, 0), coalesce(goal, '')
+            "SELECT coalesce(read_only, 0), coalesce(goal, ''), coalesce(state, '')
              FROM sessions
              WHERE id = ?1 AND root = ?2",
             params![requirement, root],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    Ok(row.and_then(|(read_only, goal)| (read_only == 0).then_some(goal)))
-}
-
-fn session_state_if_code(db: &Connection, root: &str, requirement: &str) -> Result<Option<String>> {
-    let row: Option<(i64, String)> = db
-        .query_row(
-            "SELECT coalesce(read_only, 0), coalesce(state, '')
-             FROM sessions
-             WHERE id = ?1 AND root = ?2",
-            params![requirement, root],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(row.and_then(|(read_only, state)| (read_only == 0).then_some(state)))
+    Ok(row.and_then(|(read_only, goal, state)| (read_only == 0).then_some((goal, state))))
 }
 
 fn resolve_recovery_window_bounds(
@@ -617,12 +597,12 @@ fn verification_source_fingerprint(
             payload.push_str(key);
         }
     } else if !failed_cases.is_empty() {
-        let mut case_keys: BTreeSet<String> = failed_cases
+        let case_keys: BTreeSet<String> = failed_cases
             .iter()
             .take(MAX_DISTILLED_CASES)
             .map(|c| normalize_text_for_fingerprint(c))
             .collect();
-        for (idx, case) in std::mem::take(&mut case_keys).into_iter().enumerate() {
+        for (idx, case) in case_keys.into_iter().enumerate() {
             if idx > 0 {
                 payload.push(',');
             }
@@ -701,7 +681,7 @@ pub(crate) fn distill_verification_recovery(
     pass_event_id: Option<i64>,
 ) -> Result<AutoDistillOutcome> {
     let mut outcome = AutoDistillOutcome::default();
-    let Some(session_goal) = session_is_code_session(db, root, requirement)? else {
+    let Some((session_goal, _)) = load_code_session(db, root, requirement)? else {
         outcome.skipped_threshold = true;
         return Ok(outcome);
     };
@@ -957,7 +937,7 @@ pub(crate) fn distill_verification_recovery(
     );
     let fp_tag = format!("{TAG_FP_PREFIX}{source_fp}");
 
-    let dedup = DeduplicationIndex::load(db, root)?;
+    let mut dedup = DeduplicationIndex::load(db, root)?;
     if dedup.is_duplicate(RepoMemoryKind::Pitfall, &title, &body, None, &fp_tag) {
         outcome.skipped_duplicates += 1;
         return Ok(outcome);
@@ -982,7 +962,6 @@ pub(crate) fn distill_verification_recovery(
             author_key: board::SYSTEM_KEY.to_owned(),
         },
     )?;
-    debug_assert!(outcome.proposed.len() < MAX_VERIFICATION_PROPOSALS);
     outcome.proposed.push(proposed);
     Ok(outcome)
 }
@@ -1097,7 +1076,7 @@ pub(crate) fn distill_delivery_completion(
     requirement: &str,
 ) -> Result<AutoDistillOutcome> {
     let mut outcome = AutoDistillOutcome::default();
-    if session_is_code_session(db, root, requirement)?.is_none() {
+    if load_code_session(db, root, requirement)?.is_none() {
         outcome.skipped_threshold = true;
         return Ok(outcome);
     }
@@ -1219,7 +1198,7 @@ pub(crate) fn on_verification_recovered(
 ) {
     let should_run =
         match st.read_snapshot(|db| {
-            if session_is_code_session(db, root, requirement)?.is_none() {
+            if load_code_session(db, root, requirement)?.is_none() {
                 return Ok(false);
             }
             if memory::pending_proposal_count(db, root)? >= AUTO_PROPOSAL_HIGH_WATER_MARK {
@@ -1274,11 +1253,17 @@ pub(crate) fn on_verification_recovered(
     }
 }
 
-/// Best-effort hook invoked when candidate delivery succeeds into `merged` or `applied`.
-/// Never blocks or fails the delivery flow; errors are logged and swallowed.
-pub(crate) fn on_delivery_completed(st: &State, root: &str, requirement: &str) {
+fn run_delivery_auto_distill(
+    st: &State,
+    root: &str,
+    requirement: &str,
+    require_delivered_state: bool,
+) {
     let should_run = match st.read_snapshot(|db| {
-        if session_is_code_session(db, root, requirement)?.is_none() {
+        let Some((_, state)) = load_code_session(db, root, requirement)? else {
+            return Ok(false);
+        };
+        if require_delivered_state && !matches!(state.as_str(), "merged" | "applied") {
             return Ok(false);
         }
         if memory::pending_proposal_count(db, root)? >= AUTO_PROPOSAL_HIGH_WATER_MARK {
@@ -1315,24 +1300,16 @@ pub(crate) fn on_delivery_completed(st: &State, root: &str, requirement: &str) {
     }
 }
 
+/// Best-effort hook invoked when candidate delivery succeeds into `merged` or `applied`.
+/// Never blocks or fails the delivery flow; errors are logged and swallowed.
+pub(crate) fn on_delivery_completed(st: &State, root: &str, requirement: &str) {
+    run_delivery_auto_distill(st, root, requirement, false);
+}
+
 /// Best-effort delivery cleanup hook for `applied` / recovered `merged` transitions routed
 /// through [`crate::repo::cleanup_delivery`]. Ignores non-delivered states such as `handed_off`.
 pub(crate) fn on_delivery_cleanup(st: &State, root: &str, requirement: &str) {
-    let delivered = match st.read_snapshot(|db| {
-        Ok(matches!(
-            session_state_if_code(db, root, requirement)?.as_deref(),
-            Some("merged" | "applied")
-        ))
-    }) {
-        Ok(flag) => flag,
-        Err(err) => {
-            log::warn!("交付清理阶段检查自动记忆提炼条件失败 (session={requirement}): {err:#}");
-            return;
-        }
-    };
-    if delivered {
-        on_delivery_completed(st, root, requirement);
-    }
+    run_delivery_auto_distill(st, root, requirement, true);
 }
 
 #[cfg(test)]

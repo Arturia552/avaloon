@@ -99,14 +99,42 @@ impl Drop for WorktreeCleanupGuard<'_> {
     }
 }
 
-fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
-    let raw: Vec<String> = value?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    project::normalize_scope_paths(&raw)
+pub(super) fn is_direct_op_blocked_state(state: &str) -> bool {
+    matches!(
+        state,
+        "building"
+            | "delivering"
+            | "delivery_interrupted"
+            | "deleting"
+            | "handing_off"
+            | "handed_off"
+            | "merged"
+            | "applied"
+    )
+}
+
+fn ensure_expected_rev(r: &Value, expected_rev: Option<i64>) -> Result<()> {
+    if let Some(expected) = expected_rev {
+        ensure!(
+            r["rev"].as_i64() == Some(expected),
+            "会话状态已由其他设备更新，请刷新后重试"
+        );
+    }
+    Ok(())
+}
+
+fn commit_exists(repo_root: &Path, sha: &str) -> bool {
+    !sha.starts_with('-')
+        && git(
+            repo_root,
+            &[
+                "--no-replace-objects",
+                "cat-file",
+                "-e",
+                &format!("{sha}^{{commit}}"),
+            ],
+        )
+        .is_ok()
 }
 
 fn parse_expected_rev(b: &Value) -> Result<Option<i64>> {
@@ -167,7 +195,7 @@ fn load_direct_task_record(db: &Connection, s: &str, row: &Value) -> Result<Dire
         .filter(|v| !v.is_empty())
         .context("直改快照尚未完成，缺少 afterTree")?
         .to_owned();
-    let scope_paths = parse_scope_paths(snap.get("paths"));
+    let scope_paths = routes::parse_scope_paths(snap.get("paths"));
 
     let rolled_back: bool = db.query_row(
         "SELECT EXISTS(
@@ -272,27 +300,10 @@ pub(super) fn rollback_direct_task(
         let r = session(db, s)?;
         ensure!(!session_read_only(&r), "原生对话会话不支持操作 rollback-direct-task");
         ensure!(
-            !matches!(
-                r["state"].as_str(),
-                Some(
-                    "building"
-                        | "delivering"
-                        | "delivery_interrupted"
-                        | "deleting"
-                        | "handing_off"
-                        | "handed_off"
-                        | "merged"
-                        | "applied"
-                )
-            ),
+            !r["state"].as_str().is_some_and(is_direct_op_blocked_state),
             "当前会话状态不允许回滚直改任务"
         );
-        if let Some(expected) = expected_rev {
-            ensure!(
-                r["rev"].as_i64() == Some(expected),
-                "会话状态已由其他设备更新，请刷新后重试"
-            );
-        }
+        ensure_expected_rev(&r, expected_rev)?;
         let row = find_enabled_task_by_ref(db, s, task_ref)?;
         let rec = load_direct_task_record(db, s, &row)?;
         ensure!(!rec.rolled_back, "该直改任务已回滚");
@@ -352,12 +363,7 @@ pub(super) fn rollback_direct_task(
 
     st.write(root, |db| {
         let r = session(db, s)?;
-        if let Some(expected) = expected_rev {
-            ensure!(
-                r["rev"].as_i64() == Some(expected),
-                "会话状态已由其他设备更新，请刷新后重试"
-            );
-        }
+        ensure_expected_rev(&r, expected_rev)?;
         log(
             db,
             s,
@@ -476,20 +482,9 @@ fn ensure_session_promotable(st: &State, db: &Connection, s: &str, r: &Value) ->
     );
     ensure!(
         !st.is_busy(s, "candidate")
-            && !matches!(
-                r["state"].as_str(),
-                Some(
-                    "running"
-                        | "building"
-                        | "delivering"
-                        | "delivery_interrupted"
-                        | "deleting"
-                        | "handing_off"
-                        | "handed_off"
-                        | "merged"
-                        | "applied"
-                )
-            ),
+            && !r["state"]
+                .as_str()
+                .is_some_and(|state| state == "running" || is_direct_op_blocked_state(state)),
         "当前会话状态不允许转入候选"
     );
     let has_active_tasks: bool = db
@@ -518,12 +513,7 @@ pub(super) fn promote_direct(
     let (base, prev_candidate, records) = st.read(|db| -> Result<_> {
         let r = session(db, s)?;
         ensure_session_promotable(st, db, s, &r)?;
-        if let Some(expected) = expected_rev {
-            ensure!(
-                r["rev"].as_i64() == Some(expected),
-                "会话状态已由其他设备更新，请刷新后重试"
-            );
-        }
+        ensure_expected_rev(&r, expected_rev)?;
         let base = r["base"]
             .as_str()
             .map(str::trim)
@@ -586,16 +576,10 @@ pub(super) fn promote_direct(
 
     let repo_root = Path::new(root);
     ensure!(!base.starts_with('-'), "会话基线提交无效");
-    git(
-        repo_root,
-        &[
-            "--no-replace-objects",
-            "cat-file",
-            "-e",
-            &format!("{base}^{{commit}}"),
-        ],
-    )
-    .context("会话基线提交不存在，无法转入候选")?;
+    ensure!(
+        commit_exists(repo_root, &base),
+        "会话基线提交不存在，无法转入候选"
+    );
 
     let mut prepared = Vec::with_capacity(records.len());
     for rec in records {
@@ -625,17 +609,7 @@ pub(super) fn promote_direct(
 
     let start_commit = match prev_candidate.as_deref() {
         Some(prev)
-            if !prev.starts_with('-')
-                && git(
-                    repo_root,
-                    &[
-                        "--no-replace-objects",
-                        "cat-file",
-                        "-e",
-                        &format!("{prev}^{{commit}}"),
-                    ],
-                )
-                .is_ok()
+            if commit_exists(repo_root, prev)
                 && git(
                     repo_root,
                     &["merge-base", "--is-ancestor", &base, prev],
@@ -681,12 +655,7 @@ pub(super) fn promote_direct(
     st.write(root, |db| {
         let r = session(db, s)?;
         ensure_session_promotable(st, db, s, &r)?;
-        if let Some(expected) = expected_rev {
-            ensure!(
-                r["rev"].as_i64() == Some(expected),
-                "会话状态已由其他设备更新，请刷新后重试"
-            );
-        }
+        ensure_expected_rev(&r, expected_rev)?;
         db.execute(
             "INSERT INTO worktrees(id,requirement,dir,base,artifact) VALUES(?,?,?,?,?)",
             params![wid, s, dir_str, base, sha],

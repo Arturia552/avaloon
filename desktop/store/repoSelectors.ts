@@ -194,15 +194,15 @@ function dedupeConflictPaths(list:readonly unknown[]):string[]{
   return out;
 }
 
-function parseStructuredConflictJson(text:string):StructuredDeliveryPayload|null{
+function parseStructuredConflictJson(text:string,expectedCode:string):StructuredDeliveryPayload|null{
   try{
     const parsed=JSON.parse(text) as {code?:unknown;conflicts?:unknown;detail?:unknown};
     if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))return null;
-    const hasCode=parsed.code===DELIVERY_CONFLICT_CODE;
+    const hasCode=parsed.code===expectedCode;
     const hasConflicts=Array.isArray(parsed.conflicts);
     if(!hasCode && !hasConflicts)return null;
     return {
-      code:DELIVERY_CONFLICT_CODE,
+      code:expectedCode,
       ...(hasConflicts?{conflicts:dedupeConflictPaths(parsed.conflicts as unknown[])}:{}),
       ...(typeof parsed.detail==='string'?{detail:parsed.detail.trim()}:{})
     };
@@ -211,14 +211,21 @@ function parseStructuredConflictJson(text:string):StructuredDeliveryPayload|null
   }
 }
 
-function parseStructuredConflictFromText(raw:string):StructuredDeliveryPayload|null{
+function parseStructuredConflictFromText(
+  raw:string,
+  expectedCode:string,
+  marker:string
+):StructuredDeliveryPayload|null{
   const clean=raw.replace(/^Error:\s*/,'').trim();
   if(!clean)return null;
-  if(clean.startsWith('{'))return parseStructuredConflictJson(clean);
+  if(clean.startsWith('{')){
+    const parsed=parseStructuredConflictJson(clean,expectedCode);
+    if(parsed)return parsed;
+  }
   for(const line of clean.split(/\r?\n/)){
     const trimmed=line.trim();
-    if(trimmed.startsWith(DELIVERY_CONFLICT_MARKER)){
-      const parsed=parseStructuredConflictJson(trimmed.slice(DELIVERY_CONFLICT_MARKER.length).trim());
+    if(trimmed.startsWith(marker)){
+      const parsed=parseStructuredConflictJson(trimmed.slice(marker.length).trim(),expectedCode);
       if(parsed)return parsed;
     }
   }
@@ -242,7 +249,7 @@ export function extractStructuredDeliveryConflict(
   const directConflicts=obj && Array.isArray(obj.conflicts)?dedupeConflictPaths(obj.conflicts):undefined;
   const directDetail=obj && typeof obj.detail==='string'?obj.detail.trim():undefined;
   const text=raw??(error!==undefined?formatAccessError(error):'');
-  const embedded=text?parseStructuredConflictFromText(text):null;
+  const embedded=text?parseStructuredConflictFromText(text,DELIVERY_CONFLICT_CODE,DELIVERY_CONFLICT_MARKER):null;
 
   const resolvedCode=code || embedded?.code;
   const isConflict=resolvedCode===DELIVERY_CONFLICT_CODE || embedded!==null
@@ -263,43 +270,22 @@ export function extractStructuredDeliveryConflict(
   };
 }
 
-function parseDirectRollbackConflictJson(text:string):DirectRollbackConflict|null{
-  try{
-    const parsed=JSON.parse(text) as {code?:unknown;conflicts?:unknown;detail?:unknown};
-    if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))return null;
-    if(parsed.code!==DIRECT_ROLLBACK_CONFLICT_CODE && !Array.isArray(parsed.conflicts))return null;
-    return {
-      code:DIRECT_ROLLBACK_CONFLICT_CODE,
-      conflicts:Array.isArray(parsed.conflicts)?dedupeConflictPaths(parsed.conflicts):[],
-      detail:typeof parsed.detail==='string'?parsed.detail.trim():''
-    };
-  }catch{
-    return null;
-  }
-}
-
 export function extractDirectRollbackConflict(
   error:unknown,
   raw?:string
 ):DirectRollbackConflict|null{
   const text=raw??(error!==undefined?formatAccessError(error):'');
-  const clean=text.replace(/^Error:\s*/,'').trim();
-  const obj=error && typeof error==='object'?error as {code?:unknown;conflicts?:unknown;detail?:unknown}:null;
-  const code=errorCode(error);
-  if(clean){
-    if(clean.startsWith('{')){
-      const parsed=parseDirectRollbackConflictJson(clean);
-      if(parsed)return parsed;
-    }
-    for(const line of clean.split(/\r?\n/)){
-      const trimmed=line.trim();
-      if(trimmed.startsWith(DIRECT_ROLLBACK_CONFLICT_MARKER)){
-        const parsed=parseDirectRollbackConflictJson(trimmed.slice(DIRECT_ROLLBACK_CONFLICT_MARKER.length).trim());
-        if(parsed)return parsed;
-      }
-    }
+  const parsed=text?parseStructuredConflictFromText(text,DIRECT_ROLLBACK_CONFLICT_CODE,DIRECT_ROLLBACK_CONFLICT_MARKER):null;
+  if(parsed){
+    return {
+      code:DIRECT_ROLLBACK_CONFLICT_CODE,
+      conflicts:parsed.conflicts??[],
+      detail:parsed.detail??''
+    };
   }
-  if(code===DIRECT_ROLLBACK_CONFLICT_CODE){
+  if(errorCode(error)===DIRECT_ROLLBACK_CONFLICT_CODE){
+    const obj=error && typeof error==='object'?error as {conflicts?:unknown;detail?:unknown}:null;
+    const clean=text.replace(/^Error:\s*/,'').trim();
     return {
       code:DIRECT_ROLLBACK_CONFLICT_CODE,
       conflicts:obj && Array.isArray(obj.conflicts)?dedupeConflictPaths(obj.conflicts):[],

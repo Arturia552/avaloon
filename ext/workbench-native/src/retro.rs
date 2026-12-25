@@ -381,8 +381,8 @@ fn analyze_attempt_window(group: &[&Value], origin: i64) -> AttemptWindow {
         }
     }
 
-    let active_dur = union_span_ms(active_segments.clone());
-    let sleep_dur = union_span_ms(sleep_segments.clone());
+    let active_dur = union_span_ms(&active_segments);
+    let sleep_dur = union_span_ms(&sleep_segments);
     AttemptWindow {
         first_at,
         end_at: last_event_at,
@@ -395,15 +395,19 @@ fn analyze_attempt_window(group: &[&Value], origin: i64) -> AttemptWindow {
     }
 }
 
-fn union_span_ms(mut intervals: Vec<(i64, i64)>) -> i64 {
-    intervals.retain(|(s, e)| e > s);
-    if intervals.is_empty() {
+fn union_span_ms(intervals: &[(i64, i64)]) -> i64 {
+    let mut positive: Vec<(i64, i64)> = intervals
+        .iter()
+        .copied()
+        .filter(|(s, e)| e > s)
+        .collect();
+    if positive.is_empty() {
         return 0;
     }
-    intervals.sort_by_key(|(s, _)| *s);
+    positive.sort_by_key(|(s, _)| *s);
     let mut total = 0_i64;
-    let (mut cur_s, mut cur_e) = intervals[0];
-    for (s, e) in intervals.into_iter().skip(1) {
+    let (mut cur_s, mut cur_e) = positive[0];
+    for (s, e) in positive.into_iter().skip(1) {
         if s <= cur_e {
             cur_e = cur_e.max(e);
         } else {
@@ -413,6 +417,25 @@ fn union_span_ms(mut intervals: Vec<(i64, i64)>) -> i64 {
         }
     }
     total + (cur_e - cur_s)
+}
+
+fn close_open_sleep(
+    ss: i64,
+    next_start: Option<i64>,
+    is_sleeping: bool,
+    cur_updated_at: i64,
+    last_at: i64,
+) -> Option<(i64, i64)> {
+    let close_at = if let Some(ns) = next_start {
+        ns
+    } else if is_sleeping {
+        last_at.max(cur_updated_at)
+    } else if cur_updated_at > ss && cur_updated_at <= last_at {
+        cur_updated_at
+    } else {
+        ss
+    };
+    (close_at > ss).then_some((ss, close_at))
 }
 
 fn span_window(group: &[&Value], origin: i64) -> (i64, i64, i64) {
@@ -441,15 +464,15 @@ fn finalize_retro(mut d: RetroDraft) -> Value {
         .map(|s| (s.start_ms, s.end_ms))
         .collect();
     observed_intervals.extend_from_slice(&d.sleep_rel_intervals);
-    let observed = union_span_ms(observed_intervals);
+    let observed = union_span_ms(&observed_intervals);
     let role_wall = |role| {
-        union_span_ms(
-            d.spans
-                .iter()
-                .filter(|s| s.role == role)
-                .map(|s| (s.exec_start_ms, s.end_ms))
-                .collect(),
-        )
+        let intervals: Vec<(i64, i64)> = d
+            .spans
+            .iter()
+            .filter(|s| s.role == role)
+            .map(|s| (s.exec_start_ms, s.end_ms))
+            .collect();
+        union_span_ms(&intervals)
     };
     let speedup = if d.worker_wall_ms > 0 && d.worker_run_count > 1 {
         ((d.worker_sum_ms as f64 / d.worker_wall_ms as f64) * 100.0).round() / 100.0
@@ -1005,6 +1028,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
+        let is_sleeping = t_state == "sleeping" || cur_is_sleeping;
         let Some(attempts) = task_rows.get(tid) else {
             // Task has no attempt rows in timeline; check unscoped sleep/wake or cursor sleep.
             let mut open: Option<i64> = None;
@@ -1026,23 +1050,14 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 }
             }
             if let Some(ss) = open {
-                let end_bound = if t_state == "sleeping" || cur_is_sleeping {
-                    last_at.max(cur_updated_at)
-                } else if cur_updated_at > ss && cur_updated_at <= last_at {
-                    cur_updated_at
-                } else {
-                    ss
-                };
-                if end_bound > ss {
+                if let Some((start, end)) =
+                    close_open_sleep(ss, None, is_sleeping, cur_updated_at, last_at)
+                {
                     extra_sleep_count += 1;
-                    extra_sleep_intervals.push((ss, end_bound));
-                    *extra_sleep_by_ws.entry(ws).or_default() += end_bound - ss;
+                    extra_sleep_intervals.push((start, end));
+                    *extra_sleep_by_ws.entry(ws).or_default() += end - start;
                 }
-            } else if !had_sleep
-                && (t_state == "sleeping" || cur_is_sleeping)
-                && cur_updated_at > 0
-                && last_at > cur_updated_at
-            {
+            } else if !had_sleep && is_sleeping && cur_updated_at > 0 && last_at > cur_updated_at {
                 extra_sleep_count += 1;
                 extra_sleep_intervals.push((cur_updated_at, last_at));
                 *extra_sleep_by_ws.entry(ws).or_default() += last_at - cur_updated_at;
@@ -1050,33 +1065,38 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             continue;
         };
 
-        let mut ordered_attempts: Vec<(&str, Vec<&Value>, i64, i64)> = attempts
+        let mut ordered_attempts: Vec<(&str, Vec<&Value>, i64, i64, bool)> = attempts
             .iter()
             .map(|(attempt, rows)| {
                 let (first, last, _) = span_window(rows, origin);
-                (attempt.as_str(), rows.clone(), first, last)
+                (attempt.as_str(), rows.clone(), first, last, false)
             })
             .collect();
-        ordered_attempts.sort_by_key(|(id, _, first, _)| (*first, *id));
+        ordered_attempts.sort_by_key(|(id, _, first, _, _)| (*first, *id));
 
         // Attach unscoped sleep/wake events that fall strictly inside an attempt's span.
         let mut inter_events: Vec<&Value> = Vec::new();
         for &ev_row in unscoped {
             let at = ev_row["at"].as_i64().unwrap_or(origin);
-            if let Some((_, rows, _, _)) = ordered_attempts
+            if let Some((_, rows, _, _, dirty)) = ordered_attempts
                 .iter_mut()
-                .find(|(_, _, first, last)| at >= *first && at <= *last)
+                .find(|(_, _, first, last, _)| at >= *first && at <= *last)
             {
                 rows.push(ev_row);
-                rows.sort_by_key(|r| (r["at"].as_i64().unwrap_or(0), r["id"].as_i64().unwrap_or(0)));
+                *dirty = true;
             } else {
                 inter_events.push(ev_row);
+            }
+        }
+        for (_, rows, _, _, dirty) in &mut ordered_attempts {
+            if *dirty {
+                rows.sort_by_key(|r| (r["at"].as_i64().unwrap_or(0), r["id"].as_i64().unwrap_or(0)));
             }
         }
 
         let mut runs: Vec<ResolvedRun<'_>> = ordered_attempts
             .into_iter()
-            .map(|(attempt, rows, _, _)| ResolvedRun {
+            .map(|(attempt, rows, _, _, _)| ResolvedRun {
                 attempt,
                 window: analyze_attempt_window(&rows, origin),
                 wake_ready_at: None,
@@ -1089,6 +1109,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             let next_start = runs.get(i + 1).map(|r| r.window.first_at);
             let mut open_sleep = runs[i].window.open_sleep_start.take();
             let mut last_wake = runs[i].window.trailing_wake_at;
+            let initial_sleep_segments = runs[i].window.sleep_segments.len();
 
             for &ev_row in &inter_events {
                 let at = ev_row["at"].as_i64().unwrap_or(origin);
@@ -1114,22 +1135,15 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             }
 
             if let Some(ss) = open_sleep.take() {
-                let close_at = if let Some(ns) = next_start {
-                    ns
-                } else if t_state == "sleeping" || cur_is_sleeping {
-                    last_at.max(cur_updated_at)
-                } else if cur_updated_at > ss && cur_updated_at <= last_at {
-                    cur_updated_at
-                } else {
-                    ss
-                };
-                if close_at > ss {
-                    runs[i].window.sleep_segments.push((ss, close_at));
-                    runs[i].window.end_at = runs[i].window.end_at.max(close_at);
+                if let Some((start, end)) =
+                    close_open_sleep(ss, next_start, is_sleeping, cur_updated_at, last_at)
+                {
+                    runs[i].window.sleep_segments.push((start, end));
+                    runs[i].window.end_at = runs[i].window.end_at.max(end);
                 }
             } else if i + 1 == runs.len()
                 && runs[i].window.sleep_segments.is_empty()
-                && (t_state == "sleeping" || cur_is_sleeping)
+                && is_sleeping
                 && cur_updated_at >= runs[i].window.end_at
                 && last_at > cur_updated_at
             {
@@ -1137,7 +1151,9 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 runs[i].window.end_at = runs[i].window.end_at.max(last_at);
             }
 
-            runs[i].window.sleep_dur = union_span_ms(runs[i].window.sleep_segments.clone());
+            if runs[i].window.sleep_segments.len() != initial_sleep_segments {
+                runs[i].window.sleep_dur = union_span_ms(&runs[i].window.sleep_segments);
+            }
             if let Some(wake_at) = last_wake
                 && let Some(next_run) = runs.get_mut(i + 1)
                 && wake_at <= next_run.window.first_at
@@ -1326,12 +1342,12 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         }
     }
 
-    let worker_wall_ms = union_span_ms(worker_intervals);
-    let active_wall_ms = union_span_ms(active_intervals.clone());
-    let sleep_wall_ms = union_span_ms(all_sleep_intervals.clone());
+    let worker_wall_ms = union_span_ms(&worker_intervals);
+    let active_wall_ms = union_span_ms(&active_intervals);
+    let sleep_wall_ms = union_span_ms(&all_sleep_intervals);
     let mut active_and_sleep = active_intervals;
     active_and_sleep.extend_from_slice(&all_sleep_intervals);
-    let active_or_sleep_wall_ms = union_span_ms(active_and_sleep);
+    let active_or_sleep_wall_ms = union_span_ms(&active_and_sleep);
     let wall_ms = (last_at - origin).max(0);
     let structured_conflicts = timeline
         .iter()
@@ -1366,7 +1382,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             let (task_count, succeeded, failed) = ws_task_counts.get(ws).copied().unwrap_or_default();
             let active_wall = ws_active_intervals
                 .remove(ws)
-                .map(union_span_ms)
+                .map(|intervals| union_span_ms(&intervals))
                 .unwrap_or(0);
             WorkspaceBreakdownItem {
                 workspace: ws,

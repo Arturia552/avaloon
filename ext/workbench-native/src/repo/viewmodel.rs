@@ -670,14 +670,17 @@ impl TaskViewAcc {
                 else {
                     continue;
                 };
-                let repo_path = normalize_repo_path(path);
-                if let Some(ref mut collected) = snapshot_file_paths {
-                    collected.push(repo_path.clone());
-                }
                 let file_kind = f.get("kind").and_then(Value::as_str).unwrap_or("");
                 if let Some(&idx) = self.changed_file_idx.get(path) {
                     self.changed_files[idx].kind = file_kind.to_owned();
+                    if let Some(ref mut collected) = snapshot_file_paths {
+                        collected.push(self.changed_files[idx].repo_path.clone());
+                    }
                 } else {
+                    let repo_path = normalize_repo_path(path);
+                    if let Some(ref mut collected) = snapshot_file_paths {
+                        collected.push(repo_path.clone());
+                    }
                     let idx = self.changed_files.len();
                     self.changed_file_idx.insert(path.to_owned(), idx);
                     self.changed_files.push(ChangedFile {
@@ -770,15 +773,14 @@ impl TaskViewAcc {
         ) {
             if before == after {
                 (0, None)
-            } else if let Some(files) = self.direct.post_snapshot_files.as_ref() {
-                (files.len(), (!files.is_empty()).then(|| files.clone()))
             } else if let Some(files) = self
                 .direct
-                .rolled_back_paths
+                .post_snapshot_files
                 .as_ref()
+                .or(self.direct.rolled_back_paths.as_ref())
                 .or(self.direct.promoted_paths.as_ref())
             {
-                (files.len(), (!files.is_empty()).then(|| files.clone()))
+                (files.len(), Some(files.clone()))
             } else if self.direct.saw_summary_after_snapshot {
                 (0, None)
             } else if !self.changed_files.is_empty() {
@@ -788,12 +790,7 @@ impl TaskViewAcc {
                     .map(|f| f.repo_path.clone())
                     .collect();
                 (files.len(), Some(files))
-            } else if let Some(scope) = self
-                .direct
-                .snapshot_paths
-                .as_ref()
-                .filter(|p| !p.is_empty())
-            {
+            } else if let Some(scope) = self.direct.snapshot_paths.as_ref() {
                 (scope.len(), Some(scope.clone()))
             } else {
                 (1, None)
@@ -808,10 +805,7 @@ impl TaskViewAcc {
             let listed = if !files.is_empty() {
                 Some(files)
             } else {
-                self.direct
-                    .snapshot_paths
-                    .clone()
-                    .filter(|p| !p.is_empty())
+                self.direct.snapshot_paths.clone()
             };
             (count, listed)
         };
@@ -824,32 +818,17 @@ impl TaskViewAcc {
         let has_base = req
             .and_then(|r| r["base"].as_str())
             .is_some_and(|b| !b.trim().is_empty());
-        let blocked_terminal_or_busy = read_only
-            || matches!(
-                exec_state,
-                "building"
-                    | "delivering"
-                    | "delivery_interrupted"
-                    | "deleting"
-                    | "handing_off"
-                    | "handed_off"
-                    | "merged"
-                    | "applied"
-            );
-        let can_rollback = enabled
+        let blocked_terminal_or_busy =
+            read_only || super::direct_ops::is_direct_op_blocked_state(exec_state);
+        let can_operate = enabled
             && task_ready
             && has_completed_snapshot
             && changed_count > 0
             && !self.direct.rolled_back
-            && !blocked_terminal_or_busy
-            && !session_has_running_direct;
-        let can_promote = enabled
-            && task_ready
-            && has_completed_snapshot
-            && changed_count > 0
-            && !self.direct.rolled_back
+            && !blocked_terminal_or_busy;
+        let can_rollback = can_operate && !session_has_running_direct;
+        let can_promote = can_operate
             && !self.direct.promoted
-            && !blocked_terminal_or_busy
             && has_base
             && exec_state != "running"
             && !matches!(display_state, "planning" | "ready")
@@ -1540,8 +1519,8 @@ pub(super) fn attach_snapshot_views(
     }
 
     let board_meta = load_task_board_meta(db, root, tasks)?;
-    let mut req_has_active_tasks: HashSet<String> = HashSet::new();
-    let mut req_has_running_direct: HashSet<String> = HashSet::new();
+    let mut req_has_active_tasks = vec![false; requirements.len()];
+    let mut req_has_running_direct = vec![false; requirements.len()];
     for task in tasks.iter() {
         if task["enabled"].as_i64().unwrap_or(1) == 0 {
             continue;
@@ -1549,24 +1528,28 @@ pub(super) fn attach_snapshot_views(
         let Some(rid) = task["requirement"].as_str() else {
             continue;
         };
+        let Some(&req_idx) = views.req_idx.get(rid) else {
+            continue;
+        };
         let state = task["state"].as_str().unwrap_or("");
         if matches!(state, "running" | "waiting" | "sleeping") {
-            req_has_active_tasks.insert(rid.to_owned());
+            req_has_active_tasks[req_idx] = true;
         }
         if state == "running" && task["spec"]["workspace"].as_str() == Some("direct") {
-            req_has_running_direct.insert(rid.to_owned());
+            req_has_running_direct[req_idx] = true;
         }
     }
     for ((task, acc), (sleep, unread_mentions)) in
         tasks.iter_mut().zip(&views.tasks).zip(board_meta)
     {
         let rid = task["requirement"].as_str().unwrap_or_default();
-        let req = views.req_idx.get(rid).and_then(|&idx| requirements.get(idx));
+        let req_idx = views.req_idx.get(rid).copied();
+        let req = req_idx.and_then(|idx| requirements.get(idx));
         let direct_safety = acc.current.direct_safety(
             task,
             req,
-            req_has_active_tasks.contains(rid),
-            req_has_running_direct.contains(rid),
+            req_idx.is_some_and(|idx| req_has_active_tasks[idx]),
+            req_idx.is_some_and(|idx| req_has_running_direct[idx]),
         );
         task["view"] = serde_json::to_value(acc.finish(sleep, unread_mentions, direct_safety))?;
     }

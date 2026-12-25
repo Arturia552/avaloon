@@ -722,7 +722,6 @@ struct SessionObservation {
     rev: i64,
     tasks: Vec<board::ActiveTask>,
     running_tasks: Vec<RunningTaskRuntime>,
-    cursors: HashMap<String, board::BoardCursor>,
     has_sleeping: bool,
     has_running: bool,
     has_worker_blocker: bool,
@@ -799,15 +798,14 @@ fn observe_session(
 
     let rev = r["rev"].as_i64().context("缺少会话版本")?;
     let tasks = board::load_active_tasks(db, session_id)?;
-    let running_tasks = load_running_tasks(db, session_id, &tasks)?;
-
-    let mut cursors = HashMap::new();
-    for cur in board::list_cursors(db, session_id)? {
-        cursors.insert(cur.task_id.clone(), cur);
-    }
+    let has_running = tasks.iter().any(|t| t.state == "running");
+    let running_tasks = if has_running {
+        load_running_tasks(db, session_id, &tasks)?
+    } else {
+        Vec::new()
+    };
 
     let has_sleeping = tasks.iter().any(|t| t.state == "sleeping");
-    let has_running = !running_tasks.is_empty();
     let has_worker_blocker: bool = db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM board_posts p
@@ -843,13 +841,17 @@ fn observe_session(
             rev,
             tasks,
             running_tasks,
-            cursors,
             has_sleeping,
             has_running,
             has_worker_blocker,
             coordinator_busy: true,
             issue: None,
         }));
+    }
+
+    let mut cursors = HashMap::new();
+    for cur in board::list_cursors(db, session_id)? {
+        cursors.insert(cur.task_id.clone(), cur);
     }
 
     let mut issue = detect_structural_issue(&tasks, &cursors);
@@ -870,7 +872,6 @@ fn observe_session(
         rev,
         tasks,
         running_tasks,
-        cursors,
         has_sleeping,
         has_running,
         has_worker_blocker,
@@ -1380,66 +1381,88 @@ fn detect_timed_issue(
     }
 
     // 5. Unresolved worker blockers exceeding blocker_timeout_ms.
-    if has_worker_blocker {
-        let active = board::read_posts(
-            db,
-            session_id,
-            &board::BoardReadQuery {
-                include_superseded: false,
-                limit: Some(board::MAX_READ_LIMIT),
-                ..Default::default()
-            },
-        )?;
-        let task_by_id: HashMap<&str, &board::ActiveTask> =
-            tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-        for (idx, post) in active.posts.iter().enumerate() {
-            if post.kind != board::BoardPostKind::Blocker
-                || post.author_kind != board::BoardAuthorKind::Worker
-            {
-                continue;
-            }
-            let age_ms = now_ms.saturating_sub(post.created_at);
-            if age_ms < config.blocker_timeout_ms {
-                continue;
-            }
-            if let Some(tid) = post.author_task_id.as_deref() {
-                match task_by_id.get(tid) {
-                    None => continue,
-                    Some(task) if task.state == "artifact_ready" => continue,
-                    Some(_) => {}
-                }
-            }
-            let resolved = active.posts[idx + 1..].iter().any(|later| {
-                if later.author_key == post.author_key {
-                    return false;
-                }
-                if later.reply_to == Some(post.id) {
-                    return true;
-                }
-                matches!(
-                    later.author_kind,
-                    board::BoardAuthorKind::Coordinator | board::BoardAuthorKind::User
-                ) && matches!(
-                    later.kind,
-                    board::BoardPostKind::Decision
-                        | board::BoardPostKind::Contract
-                        | board::BoardPostKind::Answer
-                ) && (later.mentions.is_empty()
-                    || later.mentions.iter().any(|m| m == &post.author_key))
-            });
-            if !resolved {
-                return Ok(Some(WatchdogIncident::UnresolvedBlocker {
-                    post_id: post.id,
-                    author_key: post.author_key.clone(),
-                    author_task_id: post.author_task_id.clone(),
-                    age_ms,
-                }));
-            }
-        }
+    if let Some(issue) = detect_unresolved_blocker(
+        db,
+        session_id,
+        tasks,
+        now_ms,
+        config.blocker_timeout_ms,
+        has_worker_blocker,
+    )? {
+        return Ok(Some(issue));
     }
 
     // 6-8. Active running worker idle/loop/rollover detection.
     detect_active_worker_issue(db, session_id, running_tasks, now_ms, config)
+}
+
+fn detect_unresolved_blocker(
+    db: &Connection,
+    session_id: &str,
+    tasks: &[board::ActiveTask],
+    now_ms: i64,
+    blocker_timeout_ms: i64,
+    has_worker_blocker: bool,
+) -> Result<Option<WatchdogIncident>> {
+    if !has_worker_blocker {
+        return Ok(None);
+    }
+    let active = board::read_posts(
+        db,
+        session_id,
+        &board::BoardReadQuery {
+            include_superseded: false,
+            limit: Some(board::MAX_READ_LIMIT),
+            ..Default::default()
+        },
+    )?;
+    let task_by_id: HashMap<&str, &board::ActiveTask> =
+        tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    for (idx, post) in active.posts.iter().enumerate() {
+        if post.kind != board::BoardPostKind::Blocker
+            || post.author_kind != board::BoardAuthorKind::Worker
+        {
+            continue;
+        }
+        let age_ms = now_ms.saturating_sub(post.created_at);
+        if age_ms < blocker_timeout_ms {
+            continue;
+        }
+        if let Some(tid) = post.author_task_id.as_deref() {
+            match task_by_id.get(tid) {
+                None => continue,
+                Some(task) if task.state == "artifact_ready" => continue,
+                Some(_) => {}
+            }
+        }
+        let resolved = active.posts[idx + 1..].iter().any(|later| {
+            if later.author_key == post.author_key {
+                return false;
+            }
+            if later.reply_to == Some(post.id) {
+                return true;
+            }
+            matches!(
+                later.author_kind,
+                board::BoardAuthorKind::Coordinator | board::BoardAuthorKind::User
+            ) && matches!(
+                later.kind,
+                board::BoardPostKind::Decision
+                    | board::BoardPostKind::Contract
+                    | board::BoardPostKind::Answer
+            ) && (later.mentions.is_empty()
+                || later.mentions.iter().any(|m| m == &post.author_key))
+        });
+        if !resolved {
+            return Ok(Some(WatchdogIncident::UnresolvedBlocker {
+                post_id: post.id,
+                author_key: post.author_key.clone(),
+                author_task_id: post.author_task_id.clone(),
+                age_ms,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn incident_resolved(
@@ -1467,21 +1490,12 @@ fn incident_resolved(
         return Ok(!still_same_running_attempt);
     }
     if let Some(post_id) = incident.blocker_post_id {
-        let still_open = detect_timed_issue(
+        let still_open = detect_unresolved_blocker(
             db,
             session_id,
             &obs.tasks,
-            &[],
-            &obs.cursors,
             i64::MAX / 4,
-            &WatchdogConfig {
-                sleep_timeout_ms: i64::MAX,
-                blocker_timeout_ms: 0,
-                repeated_command_failure_threshold: 0,
-                active_worker_stall_timeout_ms: 0,
-                excessive_context_rollover_threshold: 0,
-                ..WatchdogConfig::default()
-            },
+            0,
             obs.has_worker_blocker,
         )?
         .is_some_and(|issue| matches!(issue, WatchdogIncident::UnresolvedBlocker { post_id: id, .. } if id == post_id));
@@ -1588,6 +1602,40 @@ pub(crate) fn check_session(
         },
     }
 
+    fn next_watchdog_level(
+        obs: &SessionObservation,
+        issue: &WatchdogIncident,
+        existing_incident: Option<&IncidentState>,
+        now_ms: i64,
+        config: &WatchdogConfig,
+    ) -> Option<WatchdogLevel> {
+        let fp = issue.fingerprint();
+        match existing_incident {
+            Some(inc) if inc.rev == obs.rev && inc.fingerprint == fp => match inc.level {
+                WatchdogLevel::L1 => {
+                    let step_due =
+                        now_ms.saturating_sub(inc.last_action_at) >= config.escalation_step_ms;
+                    if (issue.is_structural() && inc.l1_woke_tasks) || step_due {
+                        Some(WatchdogLevel::L2)
+                    } else {
+                        None
+                    }
+                }
+                WatchdogLevel::L2 => {
+                    let step_due =
+                        now_ms.saturating_sub(inc.last_action_at) >= config.escalation_step_ms;
+                    if inc.l2_escalated || step_due {
+                        Some(WatchdogLevel::L3)
+                    } else {
+                        None
+                    }
+                }
+                WatchdogLevel::L3 => None,
+            },
+            _ => Some(WatchdogLevel::L1),
+        }
+    }
+
     loop {
         let (clock, config) = st.watchdog.snapshot_clock_and_config();
         let now_ms = clock.now_ms();
@@ -1607,173 +1655,184 @@ pub(crate) fn check_session(
 
         let gate = st.gate("session", session_id);
         let guard = gate.lock().expect("session lock poisoned");
-        let plan = st.write(root, |db| -> Result<CommitPlan> {
+        let precheck_none = st.read_snapshot(|db| -> Result<Option<CommitPlan>> {
             let Some(obs) =
                 observe_session(db, root, session_id, now_ms, &config, check_timed)?
             else {
-                return Ok(CommitPlan::None {
+                return Ok(Some(CommitPlan::None {
                     clear_incident: true,
                     arm_periodic: false,
-                });
+                }));
             };
             let arm_periodic = obs.has_sleeping || obs.has_running || obs.has_worker_blocker;
-            let Some(issue) = obs.issue.clone() else {
+            let Some(issue) = obs.issue.as_ref() else {
                 let clear = match existing_incident.as_ref() {
                     Some(inc) => incident_resolved(db, session_id, inc, &obs, check_timed)?,
                     None => false,
                 };
-                return Ok(CommitPlan::None {
+                return Ok(Some(CommitPlan::None {
                     clear_incident: clear,
                     arm_periodic,
-                });
+                }));
             };
-
-            let fp = issue.fingerprint();
-            let next_level = match existing_incident.as_ref() {
-                Some(inc) if inc.rev == obs.rev && inc.fingerprint == fp => match inc.level {
-                    WatchdogLevel::L1 => {
-                        let step_due = now_ms.saturating_sub(inc.last_action_at)
-                            >= config.escalation_step_ms;
-                        if (issue.is_structural() && inc.l1_woke_tasks) || step_due {
-                            Some(WatchdogLevel::L2)
-                        } else {
-                            None
-                        }
-                    }
-                    WatchdogLevel::L2 => {
-                        let step_due = now_ms.saturating_sub(inc.last_action_at)
-                            >= config.escalation_step_ms;
-                        if inc.l2_escalated || step_due {
-                            Some(WatchdogLevel::L3)
-                        } else {
-                            None
-                        }
-                    }
-                    WatchdogLevel::L3 => None,
-                },
-                _ => Some(WatchdogLevel::L1),
-            };
-
-            let Some(level) = next_level else {
-                return Ok(CommitPlan::None {
+            if next_watchdog_level(&obs, issue, existing_incident.as_ref(), now_ms, &config)
+                .is_none()
+            {
+                return Ok(Some(CommitPlan::None {
                     clear_incident: false,
                     arm_periodic,
-                });
-            };
-
-            let summary = issue.summary();
-            match level {
-                WatchdogLevel::L1 => {
-                    let nudge_post_id = record_watchdog_post(
-                        db,
-                        session_id,
-                        obs.rev,
-                        WatchdogLevel::L1,
-                        &issue,
-                        &fp,
-                        &summary,
-                        board::BoardPostKind::Notice,
-                        format!(
-                            "[Watchdog L1 轻推] {summary}。请相关任务核对公告板最新状态、打破等待或明确上报 @lead。"
-                        ),
-                        issue.involved_task_keys(),
-                        &limits,
-                    )?;
-
-                    let mut woke_any = false;
-                    let mut notify_running = Vec::new();
-                    for tid in issue.involved_task_ids() {
-                        let Some(task) = obs.tasks.iter().find(|t| t.id == tid) else {
-                            continue;
-                        };
-                        match task.state.as_str() {
-                            "running" => notify_running.push(tid),
-                            "sleeping" => {
-                                let res = board::try_wake_task(
-                                    db,
-                                    root,
-                                    &board::BoardWakeInput {
-                                        requirement: session_id.to_owned(),
-                                        target_task_id: tid,
-                                        waker_kind: board::BoardAuthorKind::System,
-                                        waker_task_id: None,
-                                        waker_key: board::SYSTEM_KEY.to_owned(),
-                                        rework: false,
-                                    },
-                                    Some(&task.depends_on),
-                                    "sleeping",
-                                    "Watchdog L1 唤醒",
-                                    &limits,
-                                )?;
-                                if matches!(res, board::TaskWakeResult::Woken(_)) {
-                                    woke_any = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Ok(CommitPlan::L1 {
-                        issue,
-                        rev: obs.rev,
-                        nudge_post_id,
-                        woke_any,
-                        notify_running,
-                    })
-                }
-                WatchdogLevel::L2 => {
-                    let blocker_post_id = record_watchdog_post(
-                        db,
-                        session_id,
-                        obs.rev,
-                        WatchdogLevel::L2,
-                        &issue,
-                        &fp,
-                        &summary,
-                        board::BoardPostKind::Blocker,
-                        format!(
-                            "[Watchdog L2 升级裁决] {summary}。L1 公告板轻推未能恢复推进，请 @coordinator 立即裁决或调整任务。"
-                        ),
-                        vec![board::COORDINATOR_KEY.to_owned()],
-                        &limits,
-                    )?;
-                    Ok(CommitPlan::L2 {
-                        issue,
-                        rev: obs.rev,
-                        blocker_post_id,
-                    })
-                }
-                WatchdogLevel::L3 => {
-                    let pause_reason =
-                        format!("Watchdog L3 已暂停会话：{summary}，请人工介入处理。");
-                    record_watchdog_post(
-                        db,
-                        session_id,
-                        obs.rev,
-                        WatchdogLevel::L3,
-                        &issue,
-                        &fp,
-                        &summary,
-                        board::BoardPostKind::Notice,
-                        format!("[Watchdog L3 暂停通知] {pause_reason}"),
-                        vec![board::USER_KEY.to_owned()],
-                        &limits,
-                    )?;
-                    db.execute(
-                        "UPDATE sessions SET state = 'paused', error = ?1 WHERE id = ?2 AND state = 'running'",
-                        params![pause_reason, session_id],
-                    )?;
-                    db.execute(
-                        "UPDATE tasks SET state = 'stopped', stage = '已停止'
-                         WHERE requirement = ?1 AND enabled = 1 AND state IN ('waiting', 'running')",
-                        [session_id],
-                    )?;
-                    Ok(CommitPlan::L3 {
-                        issue,
-                        summary: pause_reason,
-                    })
-                }
+                }));
             }
+            Ok(None)
         })?;
+        let plan = if let Some(none_plan) = precheck_none {
+            none_plan
+        } else {
+            st.write(root, |db| -> Result<CommitPlan> {
+                let Some(obs) =
+                    observe_session(db, root, session_id, now_ms, &config, check_timed)?
+                else {
+                    return Ok(CommitPlan::None {
+                        clear_incident: true,
+                        arm_periodic: false,
+                    });
+                };
+                let arm_periodic = obs.has_sleeping || obs.has_running || obs.has_worker_blocker;
+                let Some(issue) = obs.issue.clone() else {
+                    let clear = match existing_incident.as_ref() {
+                        Some(inc) => incident_resolved(db, session_id, inc, &obs, check_timed)?,
+                        None => false,
+                    };
+                    return Ok(CommitPlan::None {
+                        clear_incident: clear,
+                        arm_periodic,
+                    });
+                };
+
+                let Some(level) =
+                    next_watchdog_level(&obs, &issue, existing_incident.as_ref(), now_ms, &config)
+                else {
+                    return Ok(CommitPlan::None {
+                        clear_incident: false,
+                        arm_periodic,
+                    });
+                };
+
+                let fp = issue.fingerprint();
+                let summary = issue.summary();
+                match level {
+                    WatchdogLevel::L1 => {
+                        let nudge_post_id = record_watchdog_post(
+                            db,
+                            session_id,
+                            obs.rev,
+                            WatchdogLevel::L1,
+                            &issue,
+                            &fp,
+                            &summary,
+                            board::BoardPostKind::Notice,
+                            format!(
+                                "[Watchdog L1 轻推] {summary}。请相关任务核对公告板最新状态、打破等待或明确上报 @lead。"
+                            ),
+                            issue.involved_task_keys(),
+                            &limits,
+                        )?;
+
+                        let mut woke_any = false;
+                        let mut notify_running = Vec::new();
+                        for tid in issue.involved_task_ids() {
+                            let Some(task) = obs.tasks.iter().find(|t| t.id == tid) else {
+                                continue;
+                            };
+                            match task.state.as_str() {
+                                "running" => notify_running.push(tid),
+                                "sleeping" => {
+                                    let res = board::try_wake_task(
+                                        db,
+                                        root,
+                                        &board::BoardWakeInput {
+                                            requirement: session_id.to_owned(),
+                                            target_task_id: tid,
+                                            waker_kind: board::BoardAuthorKind::System,
+                                            waker_task_id: None,
+                                            waker_key: board::SYSTEM_KEY.to_owned(),
+                                            rework: false,
+                                        },
+                                        Some(&task.depends_on),
+                                        "sleeping",
+                                        "Watchdog L1 唤醒",
+                                        &limits,
+                                    )?;
+                                    if matches!(res, board::TaskWakeResult::Woken(_)) {
+                                        woke_any = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(CommitPlan::L1 {
+                            issue,
+                            rev: obs.rev,
+                            nudge_post_id,
+                            woke_any,
+                            notify_running,
+                        })
+                    }
+                    WatchdogLevel::L2 => {
+                        let blocker_post_id = record_watchdog_post(
+                            db,
+                            session_id,
+                            obs.rev,
+                            WatchdogLevel::L2,
+                            &issue,
+                            &fp,
+                            &summary,
+                            board::BoardPostKind::Blocker,
+                            format!(
+                                "[Watchdog L2 升级裁决] {summary}。L1 公告板轻推未能恢复推进，请 @coordinator 立即裁决或调整任务。"
+                            ),
+                            vec![board::COORDINATOR_KEY.to_owned()],
+                            &limits,
+                        )?;
+                        Ok(CommitPlan::L2 {
+                            issue,
+                            rev: obs.rev,
+                            blocker_post_id,
+                        })
+                    }
+                    WatchdogLevel::L3 => {
+                        let pause_reason =
+                            format!("Watchdog L3 已暂停会话：{summary}，请人工介入处理。");
+                        record_watchdog_post(
+                            db,
+                            session_id,
+                            obs.rev,
+                            WatchdogLevel::L3,
+                            &issue,
+                            &fp,
+                            &summary,
+                            board::BoardPostKind::Notice,
+                            format!("[Watchdog L3 暂停通知] {pause_reason}"),
+                            vec![board::USER_KEY.to_owned()],
+                            &limits,
+                        )?;
+                        db.execute(
+                            "UPDATE sessions SET state = 'paused', error = ?1 WHERE id = ?2 AND state = 'running'",
+                            params![pause_reason, session_id],
+                        )?;
+                        db.execute(
+                            "UPDATE tasks SET state = 'stopped', stage = '已停止'
+                             WHERE requirement = ?1 AND enabled = 1 AND state IN ('waiting', 'running')",
+                            [session_id],
+                        )?;
+                        Ok(CommitPlan::L3 {
+                            issue,
+                            summary: pause_reason,
+                        })
+                    }
+                }
+            })?
+        };
         drop(guard);
 
         match plan {

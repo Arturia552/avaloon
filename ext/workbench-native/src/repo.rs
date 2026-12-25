@@ -145,20 +145,42 @@ pub(crate) enum TaskWorkspace {
 pub(crate) const MAX_FAN_OUT_GROUPS: usize = 8;
 pub(crate) const MAX_FAN_OUT_ITEMS_PER_GROUP: usize = 16;
 
-fn validate_fork_from_syntax(raw: &str) -> Result<()> {
+fn validate_key_token<'a>(raw: &'a str, empty_msg: &str, invalid_msg: &str) -> Result<&'a str> {
     let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty() && trimmed == raw, "{empty_msg}");
     ensure!(
-        !trimmed.is_empty() && trimmed == raw,
-        "forkFrom 必须是非空任务 key 或 coordinator"
+        !trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@'),
+        "{invalid_msg}"
     );
+    Ok(trimmed)
+}
+
+fn validate_fork_from_syntax(raw: &str) -> Result<()> {
+    let trimmed = validate_key_token(
+        raw,
+        "forkFrom 必须是非空任务 key 或 coordinator",
+        "forkFrom 包含非法字符或超过长度限制",
+    )?;
     ensure!(
-        trimmed.chars().count() <= board::MAX_KEY_CHARS
-            && !trimmed
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@'),
+        trimmed.chars().count() <= board::MAX_KEY_CHARS,
         "forkFrom 包含非法字符或超过长度限制"
     );
     Ok(())
+}
+
+fn expand_fan_out_groups(groups: &[FanOutGroup]) -> Result<Vec<TaskSpec>> {
+    ensure!(
+        groups.len() <= MAX_FAN_OUT_GROUPS,
+        "单轮 fanOut 分组数量超过上限 ({MAX_FAN_OUT_GROUPS})"
+    );
+    let total: usize = groups.iter().map(|group| group.items.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for group in groups {
+        out.extend(group.expand()?);
+    }
+    Ok(out)
 }
 
 /// 协调员派发给子代理的单个任务定义。
@@ -242,17 +264,11 @@ impl FanOutGroup {
     }
 
     pub(crate) fn expand(&self) -> Result<Vec<TaskSpec>> {
-        let key_prefix = self.key_prefix.trim();
-        ensure!(
-            !key_prefix.is_empty() && key_prefix == self.key_prefix,
-            "fanOut.keyPrefix 不能为空或包含首尾空白"
-        );
-        ensure!(
-            !key_prefix
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@'),
-            "fanOut.keyPrefix 包含非法字符"
-        );
+        let key_prefix = validate_key_token(
+            &self.key_prefix,
+            "fanOut.keyPrefix 不能为空或包含首尾空白",
+            "fanOut.keyPrefix 包含非法字符",
+        )?;
         let title_prefix = self.title_prefix.trim();
         ensure!(!title_prefix.is_empty(), "fanOut.titlePrefix 不能为空");
         let delivery_template = self.delivery_template.trim();
@@ -280,20 +296,12 @@ impl FanOutGroup {
             let target = item.target.trim();
             ensure!(!target.is_empty(), "fanOut.items[{idx}].target 不能为空");
             let suffix = match item.key.as_deref() {
-                Some(raw) => {
-                    let trimmed = raw.trim();
-                    ensure!(
-                        !trimmed.is_empty() && trimmed == raw,
-                        "fanOut.items[{idx}].key 不能为空或包含首尾空白"
-                    );
-                    ensure!(
-                        !trimmed
-                            .chars()
-                            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@'),
-                        "fanOut.items[{idx}].key 包含非法字符"
-                    );
-                    trimmed.to_owned()
-                }
+                Some(raw) => validate_key_token(
+                    raw,
+                    &format!("fanOut.items[{idx}].key 不能为空或包含首尾空白"),
+                    &format!("fanOut.items[{idx}].key 包含非法字符"),
+                )?
+                .to_owned(),
                 None => index_str.clone(),
             };
             let full_key = if key_prefix.ends_with(['-', '_']) {
@@ -566,19 +574,13 @@ impl Decision {
     }
 
     pub(crate) fn expanded_tasks(&self) -> Result<Vec<TaskSpec>> {
-        ensure!(
-            self.fan_out.len() <= MAX_FAN_OUT_GROUPS,
-            "单轮 fanOut 分组数量超过上限 ({MAX_FAN_OUT_GROUPS})"
-        );
-        let extra: usize = self.fan_out.iter().map(|group| group.items.len()).sum();
-        let mut out = Vec::with_capacity(self.tasks.len() + extra);
+        let mut fan_out_tasks = expand_fan_out_groups(&self.fan_out)?;
+        let mut out = Vec::with_capacity(self.tasks.len() + fan_out_tasks.len());
         for task in &self.tasks {
             task.validate()?;
             out.push(task.clone());
         }
-        for group in &self.fan_out {
-            out.extend(group.expand()?);
-        }
+        out.append(&mut fan_out_tasks);
         Ok(out)
     }
 
@@ -586,13 +588,8 @@ impl Decision {
         if self.fan_out.is_empty() {
             return Ok(());
         }
-        ensure!(
-            self.fan_out.len() <= MAX_FAN_OUT_GROUPS,
-            "单轮 fanOut 分组数量超过上限 ({MAX_FAN_OUT_GROUPS})"
-        );
-        for group in std::mem::take(&mut self.fan_out) {
-            self.tasks.extend(group.expand()?);
-        }
+        let groups = std::mem::take(&mut self.fan_out);
+        self.tasks.extend(expand_fan_out_groups(&groups)?);
         Ok(())
     }
 

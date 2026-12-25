@@ -254,13 +254,24 @@ export function getRestartSleepingRecoveryState(
     return EMPTY_RESTART_SLEEPING_RECOVERY;
   }
   const exec=req.executionState??req.state;
-  const enabled=tasks.filter(t=>t.requirement===req.id && !!t.enabled);
-  const sleepingFromTasks=enabled.filter(t=>isTaskSleeping(t.state)).length;
+  if(
+    req.restartSleepingRecovery===false
+    || (req.restartSleepingRecovery!==true && (exec!=='stopped' || req.state!=='stopped'))
+    || (typeof req.sleepingCount==='number' && req.sleepingCount<=0)
+  ){
+    return EMPTY_RESTART_SLEEPING_RECOVERY;
+  }
+  const enabled:TaskRow[]=[];
+  let sleepingFromTasks=0;
+  let stoppedCount=0;
+  for(const t of tasks){
+    if(t.requirement!==req.id || !t.enabled)continue;
+    enabled.push(t);
+    if(isTaskSleeping(t.state))sleepingFromTasks++;
+    else if(t.state==='stopped')stoppedCount++;
+  }
   const sleepingCount=typeof req.sleepingCount==='number'?req.sleepingCount:sleepingFromTasks;
-  const stoppedCount=enabled.filter(t=>t.state==='stopped').length;
-  const isRestartSleeping=req.restartSleepingRecovery===true
-    || (req.restartSleepingRecovery!==false && exec==='stopped' && req.state==='stopped' && sleepingCount>0);
-  if(!isRestartSleeping || sleepingCount<=0){
+  if(sleepingCount<=0){
     return EMPTY_RESTART_SLEEPING_RECOVERY;
   }
   const canResume=!options?.readOnly && canResumeRequirement(req,enabled);

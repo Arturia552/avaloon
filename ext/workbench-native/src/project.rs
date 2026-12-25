@@ -173,45 +173,22 @@ pub fn export_binary_patch_scoped(
     to_tree: &str,
     scope_paths: Option<&[String]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    if from_tree == to_tree {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let pathspecs = match resolve_diff_pathspecs(None, scope_paths) {
-        ResolvedDiffPathspecs::All => Vec::new(),
-        ResolvedDiffPathspecs::Empty => return Ok((Vec::new(), Vec::new())),
-        ResolvedDiffPathspecs::Paths(paths) => paths,
-    };
-    let mut patch_args: Vec<&str> = Vec::with_capacity(8 + pathspecs.len());
-    if !pathspecs.is_empty() {
-        patch_args.push("--literal-pathspecs");
-    }
-    patch_args.extend([
-        "diff",
-        "--binary",
-        "--full-index",
-        "--no-renames",
+    let patch = run_commit_diff(
+        root,
         from_tree,
         to_tree,
-        "--",
-    ]);
-    patch_args.extend(pathspecs.iter().map(String::as_str));
-    let patch = git_bytes(root, &patch_args, None)?;
-
-    let mut name_args: Vec<&str> = Vec::with_capacity(8 + pathspecs.len());
-    if !pathspecs.is_empty() {
-        name_args.push("--literal-pathspecs");
-    }
-    name_args.extend([
-        "diff",
-        "--no-renames",
-        "--name-only",
-        "-z",
+        &["--binary", "--full-index", "--no-renames"],
+        None,
+        scope_paths,
+    )?;
+    let changed = run_commit_diff(
+        root,
         from_tree,
         to_tree,
-        "--",
-    ]);
-    name_args.extend(pathspecs.iter().map(String::as_str));
-    let changed = git_bytes(root, &name_args, None)?;
+        &["--no-renames", "--name-only", "-z"],
+        None,
+        scope_paths,
+    )?;
     let files = changed
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
@@ -860,6 +837,18 @@ fn validate_worktree_rel_path(raw: &str) -> Result<String> {
     Ok(norm)
 }
 
+fn dedupe_worktree_rel_paths(paths: &[String]) -> Result<Vec<String>> {
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let norm = validate_worktree_rel_path(raw)?;
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
 /// Restores `restore_paths` from `tree` and deletes `delete_paths` in the working tree
 /// without modifying the repository's real Git index or any other files.
 pub fn restore_paths_from_tree(
@@ -868,22 +857,8 @@ pub fn restore_paths_from_tree(
     restore_paths: &[String],
     delete_paths: &[String],
 ) -> Result<()> {
-    let mut seen_delete = HashSet::new();
-    let mut norm_delete = Vec::with_capacity(delete_paths.len());
-    for raw in delete_paths {
-        let norm = validate_worktree_rel_path(raw)?;
-        if seen_delete.insert(norm.clone()) {
-            norm_delete.push(norm);
-        }
-    }
-    let mut seen_restore = HashSet::new();
-    let mut norm_restore = Vec::with_capacity(restore_paths.len());
-    for raw in restore_paths {
-        let norm = validate_worktree_rel_path(raw)?;
-        if seen_restore.insert(norm.clone()) {
-            norm_restore.push(norm);
-        }
-    }
+    let norm_delete = dedupe_worktree_rel_paths(delete_paths)?;
+    let norm_restore = dedupe_worktree_rel_paths(restore_paths)?;
 
     for rel in &norm_delete {
         let full = root.join(rel);

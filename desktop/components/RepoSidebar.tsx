@@ -193,7 +193,7 @@ export function searchMatchSourceMeta(source:SessionSearchMatchSource|undefined)
   }
 }
 
-function splitSidebarHighlight(text:string,tokens:readonly string[]):Array<{text:string;hit:boolean}>{
+function splitHighlight(text:string,tokens:readonly string[]):Array<{text:string;hit:boolean}>{
   if(!text || !tokens.length)return [{text,hit:false}];
   const out:Array<{text:string;hit:boolean}>=[];
   let cursor=0;
@@ -206,9 +206,19 @@ function splitSidebarHighlight(text:string,tokens:readonly string[]):Array<{text
   return out;
 }
 
+export function HighlightedText(p:{text:string;tokens:readonly string[];class:string;hitClass?:string;style?:Record<string,unknown>}){
+  const parts=()=>splitHighlight(p.text,p.tokens);
+  return <Text class={p.class} style={p.style}>
+    <Each of={parts()} key="index">
+      {part=><If when={part().hit} else={part().text}>
+        <Text class={p.hitClass??'font-bold text-foreground'}>{part().text}</Text>
+      </If>}
+    </Each>
+  </Text>;
+}
+
 function SidebarSearchSnippet(p:{hit:SessionSearchHit;tokens:readonly string[];indent?:boolean}){
   const badge=()=>searchMatchSourceMeta(p.hit.matchSource);
-  const parts=()=>splitSidebarHighlight(p.hit.subtitle,p.tokens);
   return <If when={!!badge() || !!p.hit.subtitle}>
     <View class={`flex-row items-center gap-1${p.indent?' pl-4':''}`} style={{minWidth:0}}>
       <If when={badge()}>
@@ -218,13 +228,12 @@ function SidebarSearchSnippet(p:{hit:SessionSearchHit;tokens:readonly string[];i
         </View>}
       </If>
       <If when={!!p.hit.subtitle}>
-        <Text class={`flex-1 ${captionClass}`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-          <Each of={parts()} key="index">
-            {part=><If when={part().hit} else={part().text}>
-              <Text class="font-semibold text-foreground">{part().text}</Text>
-            </If>}
-          </Each>
-        </Text>
+        <HighlightedText
+          text={p.hit.subtitle}
+          tokens={p.tokens}
+          class={`flex-1 ${captionClass}`}
+          hitClass="font-semibold text-foreground"
+          style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}/>
       </If>
     </View>
   </If>;
@@ -375,8 +384,6 @@ type CachedStoreSummary={
   byRoot:Map<string,CachedRootSummary>;
   allRepos:StoreRepoEntry[];
   running:number;
-  lastQ:string;
-  filtered:StoreRepoEntry[];
 };
 
 type MachineEntry={
@@ -996,6 +1003,10 @@ export function RepoSidebar(p:{
     for(const entry of allRepos){
       const repoHay=[repoBasename(entry.root),entry.displayName,entry.branch].join(' ').toLowerCase();
       const repoMatch=toks.every(tok=>repoHay.includes(tok));
+      if(repoMatch && !hitsForMachine?.size){
+        out.push(entry);
+        continue;
+      }
       const matchedReqs=entry.reqs.filter(item=>{
         if(repoMatch)return true;
         if(hitsForMachine?.has(entry.root+'\0'+item.id))return true;
@@ -1030,7 +1041,7 @@ export function RepoSidebar(p:{
     return true;
   }
 
-  function readStoreSummary(store:RepoStore,q:string):CachedStoreSummary{
+  function readStoreSummary(store:RepoStore):CachedStoreSummary{
     const roots=store.repos();
     const snaps=store.snapshots();
     const prev=storeCache.get(store);
@@ -1082,10 +1093,6 @@ export function RepoSidebar(p:{
     }
 
     if(!anyRootChanged && prev && prev.running===running){
-      if(prev.lastQ!==q){
-        prev.lastQ=q;
-        prev.filtered=filterRepoEntries(prev.allRepos,q);
-      }
       return prev;
     }
 
@@ -1101,16 +1108,12 @@ export function RepoSidebar(p:{
       return entry;
     });
     const stableAllRepos=prev && sameStoreRepoEntries(prev.allRepos,allRepos)?prev.allRepos:allRepos;
-    const nextFiltered=filterRepoEntries(stableAllRepos,q);
-    const stableFiltered=prev && prev.lastQ===q && sameStoreRepoEntries(prev.filtered,nextFiltered)?prev.filtered:nextFiltered;
     const nextEntry:CachedStoreSummary={
       roots,
       names,
       byRoot,
       allRepos:stableAllRepos,
-      running,
-      lastQ:q,
-      filtered:stableFiltered
+      running
     };
     storeCache.set(store,nextEntry);
     return nextEntry;
@@ -1121,7 +1124,7 @@ export function RepoSidebar(p:{
     const q=query();
     const hitsMap=q?searchHitsByMachine():undefined;
     const list:MachineEntry[]=[];
-    const localSummary=readStoreSummary(ps.localRepo,'');
+    const localSummary=readStoreSummary(ps.localRepo);
     const localRepos=q?filterRepoEntries(localSummary.allRepos,q,hitsMap?.get('local')):localSummary.allRepos;
     if(!q || localRepos.length>0){
       list.push({
@@ -1138,7 +1141,7 @@ export function RepoSidebar(p:{
     }
     for(const peer of ps.peers()){
       const pStore=ps.getStore(peer.pcId);
-      const pSummary=readStoreSummary(pStore,'');
+      const pSummary=readStoreSummary(pStore);
       const peerRepos=q?filterRepoEntries(pSummary.allRepos,q,hitsMap?.get(peer.pcId)):pSummary.allRepos;
       if(q && !peerRepos.length && !peer.name.toLowerCase().includes(q))continue;
       list.push({
@@ -1185,7 +1188,7 @@ export function RepoSidebar(p:{
   const visibleRepos=computed<StoreRepoEntry[]>((previous:StoreRepoEntry[]|undefined)=>{
     if(federated())return previous?.length===0?previous:[];
     const q=query();
-    const summary=readStoreSummary(r(),'');
+    const summary=readStoreSummary(r());
     const next=q?filterRepoEntries(summary.allRepos,q,searchHitsByMachine().get('local')):summary.allRepos;
     return previous && sameStoreRepoEntries(previous,next)?previous:next;
   });

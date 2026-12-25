@@ -536,7 +536,7 @@ pub fn normalize_tags(raw: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     if max_chars == 0 {
         return (String::new(), !text.is_empty());
     }
@@ -1125,7 +1125,7 @@ pub fn promote_board_post(
 ///
 /// # Errors
 /// Returns an error if the repository, session, board post, or target memory reference is invalid.
-pub(crate) fn validate_proposal_refs(
+fn validate_proposal_refs(
     db: &Connection,
     root: &str,
     source_session_id: Option<&str>,
@@ -1138,11 +1138,7 @@ pub(crate) fn validate_proposal_refs(
     Ok(())
 }
 
-/// Finds an existing `proposed` memory matching `(kind, lower(title), body)` within `root`.
-///
-/// # Errors
-/// Returns an error if the SQLite query or row deserialization fails.
-pub(crate) fn find_pending_proposal(
+fn find_pending_proposal(
     db: &Connection,
     root: &str,
     kind: RepoMemoryKind,
@@ -1189,16 +1185,21 @@ pub(crate) fn worker_session_proposal_count(
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-/// Submits an agent-proposed memory (`status = 'proposed'`, `pinned = false`) for user review.
-/// Identical pending proposals `(kind, lower(title), body)` are deduplicated idempotently.
+/// Submits an agent-proposed memory (`status = 'proposed'`, `pinned = false`) for user review,
+/// running `before_insert` only when no identical pending proposal exists yet.
 ///
 /// # Errors
-/// Returns an error if validation fails or pending proposals exceed [`MAX_PENDING_PROPOSALS_PER_REPO`].
-pub fn propose_memory(
+/// Returns an error if validation, `before_insert`, or insertion fails, or if pending proposals
+/// exceed [`MAX_PENDING_PROPOSALS_PER_REPO`].
+pub(crate) fn propose_memory_with_guard<F>(
     db: &Connection,
     root: &str,
     input: &ProposeRepoMemoryInput,
-) -> Result<RepoMemory> {
+    before_insert: F,
+) -> Result<(RepoMemory, bool)>
+where
+    F: FnOnce(&Connection) -> Result<()>,
+{
     validate_proposal_refs(
         db,
         root,
@@ -1210,8 +1211,10 @@ pub fn propose_memory(
     let body = validate_body(&input.body)?;
 
     if let Some(existing) = find_pending_proposal(db, root, input.kind, &title, &body)? {
-        return Ok(existing);
+        return Ok((existing, false));
     }
+
+    before_insert(db)?;
 
     let pending = pending_proposal_count(db, root)?;
     ensure!(
@@ -1219,7 +1222,7 @@ pub fn propose_memory(
         "待审仓库记忆提议已达上限 ({MAX_PENDING_PROPOSALS_PER_REPO})"
     );
 
-    create(
+    let memory = create(
         db,
         root,
         &CreateRepoMemoryInput {
@@ -1235,7 +1238,21 @@ pub fn propose_memory(
             author_kind: Some(input.author_kind),
             author_key: Some(input.author_key.clone()),
         },
-    )
+    )?;
+    Ok((memory, true))
+}
+
+/// Submits an agent-proposed memory (`status = 'proposed'`, `pinned = false`) for user review.
+/// Identical pending proposals `(kind, lower(title), body)` are deduplicated idempotently.
+///
+/// # Errors
+/// Returns an error if validation fails or pending proposals exceed [`MAX_PENDING_PROPOSALS_PER_REPO`].
+pub fn propose_memory(
+    db: &Connection,
+    root: &str,
+    input: &ProposeRepoMemoryInput,
+) -> Result<RepoMemory> {
+    propose_memory_with_guard(db, root, input, |_| Ok(())).map(|(memory, _)| memory)
 }
 
 /// Counts `proposed` repository memories awaiting user approval in `root`.

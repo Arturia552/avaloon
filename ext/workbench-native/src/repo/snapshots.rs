@@ -229,13 +229,13 @@ pub(crate) fn snapshot_response(
             "SELECT t.* FROM tasks t JOIN sessions s ON s.id=t.requirement WHERE s.root=? ORDER BY t.rowid",
             [root],
         )?;
-        let mut sleeping_counts: HashMap<String, usize> = HashMap::new();
+        let mut sleeping_counts: HashMap<&str, usize> = HashMap::new();
         for task in &tasks {
             if task["enabled"] == 1
                 && task["state"].as_str() == Some("sleeping")
                 && let Some(rid) = task["requirement"].as_str()
             {
-                *sleeping_counts.entry(rid.to_owned()).or_insert(0) += 1;
+                *sleeping_counts.entry(rid).or_insert(0) += 1;
             }
         }
         for r in &mut requirements {

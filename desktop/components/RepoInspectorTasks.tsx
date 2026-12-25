@@ -788,6 +788,52 @@ function ProgressLine(p:{text:string;active?:boolean;failed?:boolean;note?:boole
   </View>;
 }
 
+function DirectRollbackConflictAlert(p:{
+  repo:RepoStore;taskId:string;conflicts:readonly string[];compact:boolean;
+  testID:string;forceTestID:string;class:string;heading:string;cancelLabel:string;maxPaths?:number;
+}){
+  const pathText=()=>p.maxPaths && p.conflicts.length>p.maxPaths
+    ? p.conflicts.slice(0,p.maxPaths).join('\n')+`\n… 等共 ${p.conflicts.length} 个文件`
+    : p.conflicts.join('\n');
+  return <View testID={p.testID} class={`${p.class} bg-destructive/10 px-3 py-2 gap-1`}
+    style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
+    <Text class={`${typeClass.caption} font-semibold text-destructive`}>{p.heading}</Text>
+    <If when={p.conflicts.length>0}>
+      <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>{pathText()}</Text>
+    </If>
+    <View class="flex-row flex-wrap items-center gap-2 pt-1">
+      <View testID={p.forceTestID}>
+        <Action variant="danger" size="sm" compact touch={p.compact} label="强制回滚"
+          disabled={p.repo.busy()}
+          busy={p.repo.actionBusy('rollback-direct-task',p.repo.activeRepo(),p.repo.requirement(),p.taskId)}
+          busyLabel="回滚中"
+          onPress={()=>{hapticImpact('medium');void p.repo.rollbackDirectTask(p.taskId,{force:true,skipConfirm:true});}}/>
+      </View>
+      <Action variant="subtle" size="sm" compact touch={p.compact} label={p.cancelLabel}
+        onPress={()=>p.repo.clearDirectRollbackConflict(p.taskId)}/>
+    </View>
+  </View>;
+}
+
+function DirectPromoteErrorAlert(p:{
+  repo:RepoStore;title:string;conflicts:readonly string[];compact:boolean;
+  testID:string;class:string;dismissLabel:string;
+}){
+  return <View testID={p.testID} class={`${p.class} bg-destructive/10 px-3 py-2 gap-1`}
+    style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
+    <Text class={`${typeClass.caption} font-semibold text-destructive`}>{p.title}</Text>
+    <If when={p.conflicts.length>0}>
+      <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
+        {p.conflicts.join('\n')}
+      </Text>
+    </If>
+    <View class="flex-row items-center pt-1">
+      <Action variant="subtle" size="sm" compact touch={p.compact} label={p.dismissLabel}
+        onPress={()=>p.repo.clearDirectPromoteError()}/>
+    </View>
+  </View>;
+}
+
 function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:boolean;mixedWorkspace:()=>boolean;muted?:boolean}){
   const r=p.repo,t=p.task;
   const spec=computed(()=>getTaskSpec(t()));
@@ -909,29 +955,12 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
         </If>
       </View>
     </If>
-    <If when={rollbackConflict()}>{conflict=><View testID={'inspector-direct-conflict-'+t().id}
-      class="ml-9 mr-2 mb-1 rounded-[10px] bg-destructive/10 px-3 py-2 gap-1"
-      style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
-      <Text class={`${typeClass.caption} font-semibold text-destructive`}>
-        {'检测到 '+conflict().conflicts.length+' 个文件存在二次修改冲突'}
-      </Text>
-      <If when={conflict().conflicts.length>0}>
-        <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
-          {conflict().conflicts.slice(0,4).join('\n')+(conflict().conflicts.length>4?`\n… 等共 ${conflict().conflicts.length} 个文件`:'')}
-        </Text>
-      </If>
-      <View class="flex-row flex-wrap items-center gap-2 pt-1">
-        <View testID={'inspector-force-rollback-direct-'+t().id}>
-          <Action variant="danger" size="sm" compact touch={p.compact} label="强制回滚"
-            disabled={r.busy()}
-            busy={r.actionBusy('rollback-direct-task',r.activeRepo(),r.requirement(),t().id)}
-            busyLabel="回滚中"
-            onPress={()=>{hapticImpact('medium');void r.rollbackDirectTask(t().id,{force:true,skipConfirm:true});}}/>
-        </View>
-        <Action variant="subtle" size="sm" compact touch={p.compact} label="取消"
-          onPress={()=>r.clearDirectRollbackConflict(t().id)}/>
-      </View>
-    </View>}</If>
+    <If when={rollbackConflict()}>{conflict=><DirectRollbackConflictAlert repo={r} taskId={t().id}
+      conflicts={conflict().conflicts} compact={p.compact}
+      testID={'inspector-direct-conflict-'+t().id} forceTestID={'inspector-force-rollback-direct-'+t().id}
+      class="ml-9 mr-2 mb-1 rounded-[10px]"
+      heading={'检测到 '+conflict().conflicts.length+' 个文件存在二次修改冲突'}
+      cancelLabel="取消" maxPaths={4}/>}</If>
   </View>;
 }
 
@@ -1302,43 +1331,15 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
               </If>
             </View>
           </If>
-          <If when={directConflict()}>{conflict=><View testID="task-detail-direct-conflict"
-            class="rounded-lg bg-destructive/10 px-3 py-2 gap-1"
-            style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
-            <Text class={`${typeClass.caption} font-semibold text-destructive`}>
-              {'检测到 '+conflict().conflicts.length+' 个文件在直改后被再次修改'}
-            </Text>
-            <If when={conflict().conflicts.length>0}>
-              <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
-                {conflict().conflicts.join('\n')}
-              </Text>
-            </If>
-            <View class="flex-row flex-wrap items-center gap-2 pt-1">
-              <View testID="task-detail-force-rollback-direct">
-                <Action variant="danger" size="sm" compact touch={compact()} label="强制回滚"
-                  disabled={r.busy()}
-                  busy={r.actionBusy('rollback-direct-task',r.activeRepo(),r.requirement(),t().id)}
-                  busyLabel="回滚中"
-                  onPress={()=>{hapticImpact('medium');void r.rollbackDirectTask(t().id,{force:true,skipConfirm:true});}}/>
-              </View>
-              <Action variant="subtle" size="sm" compact touch={compact()} label="保留本地改动"
-                onPress={()=>r.clearDirectRollbackConflict(t().id)}/>
-            </View>
-          </View>}</If>
-          <If when={promoteError()}>{err=><View testID="task-detail-direct-promote-error"
-            class="rounded-lg bg-destructive/10 px-3 py-2 gap-1"
-            style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
-            <Text class={`${typeClass.caption} font-semibold text-destructive`}>{err().title}</Text>
-            <If when={err().conflicts.length>0}>
-              <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
-                {err().conflicts.join('\n')}
-              </Text>
-            </If>
-            <View class="flex-row items-center pt-1">
-              <Action variant="subtle" size="sm" compact touch={compact()} label="关闭提示"
-                onPress={()=>r.clearDirectPromoteError()}/>
-            </View>
-          </View>}</If>
+          <If when={directConflict()}>{conflict=><DirectRollbackConflictAlert repo={r} taskId={t().id}
+            conflicts={conflict().conflicts} compact={compact()}
+            testID="task-detail-direct-conflict" forceTestID="task-detail-force-rollback-direct"
+            class="rounded-lg"
+            heading={'检测到 '+conflict().conflicts.length+' 个文件在直改后被再次修改'}
+            cancelLabel="保留本地改动"/>}</If>
+          <If when={promoteError()}>{err=><DirectPromoteErrorAlert repo={r} title={err().title}
+            conflicts={err().conflicts} compact={compact()}
+            testID="task-detail-direct-promote-error" class="rounded-lg" dismissLabel="关闭提示"/>}</If>
         </View>}</If>
 
         <If when={r.sessionReadOnly()}>
@@ -1734,20 +1735,9 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
                 </Text>
               </View>
             </View>
-            <If when={promoteSessionError()}>{err=><View testID="inspector-direct-promote-error"
-              class="mx-2 mb-1 rounded-[10px] bg-destructive/10 px-3 py-2 gap-1"
-              style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
-              <Text class={`${typeClass.caption} font-semibold text-destructive`}>{err().title}</Text>
-              <If when={err().conflicts.length>0}>
-                <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
-                  {err().conflicts.join('\n')}
-                </Text>
-              </If>
-              <View class="flex-row items-center pt-1">
-                <Action variant="subtle" size="sm" compact touch={compact()} label="关闭"
-                  onPress={()=>r.clearDirectPromoteError()}/>
-              </View>
-            </View>}</If>
+            <If when={promoteSessionError()}>{err=><DirectPromoteErrorAlert repo={r} title={err().title}
+              conflicts={err().conflicts} compact={compact()}
+              testID="inspector-direct-promote-error" class="mx-2 mb-1 rounded-[10px]" dismissLabel="关闭"/>}</If>
             <Each of={activeTasks()} key={t=>t.id}>
               {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mixedWorkspace={mixedWorkspace}/>}
             </Each>

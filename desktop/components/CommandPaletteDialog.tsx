@@ -1,5 +1,4 @@
 import {Animated,cleanup,computed,createAnimatedValue,effect,keymap,platform,reduceMotion,signal,Text,View,windowSize,type CompositeAnimation,type Signal} from 'nsh';
-import {matchRanges} from './matchRanges';
 import {Dialog,type CommandItem} from 'nsh/base';
 import {
   AppTab,AppTabs,Command,Glyph,IconButton,Spinner,StatusDot,
@@ -13,7 +12,7 @@ import {
 } from '../../shared/nativeEngines';
 import {isRequirementActive,repoBasename,type RepoSnapshot,type RepoStore,type SessionSearchHit,type SessionSearchMatchSource,type SessionSearchQuery} from '../store/repoStore';
 import type {PeerStore} from '../store/peerStore';
-import {reqStatusTone,requirementInlineStatus,searchMatchSourceMeta} from './RepoSidebar';
+import {HighlightedText,reqStatusTone,requirementInlineStatus,searchMatchSourceMeta} from './RepoSidebar';
 import {requirementActivity} from './inspectorShared';
 
 export type PaletteCategory='all'|'sessions'|'actions'|'repos';
@@ -46,30 +45,6 @@ function matchesAllTokens(haystack:string,tokens:string[]):boolean{
   if(!tokens.length)return true;
   const lower=haystack.toLowerCase();
   return tokens.every(tok=>lower.includes(tok));
-}
-
-function splitHighlight(text:string,tokens:string[]):Array<{text:string;hit:boolean}>{
-  if(!text || !tokens.length)return [{text,hit:false}];
-  const out:Array<{text:string;hit:boolean}>=[];
-  let cursor=0;
-  for(const {start:s,end:e} of matchRanges(text,tokens)){
-    if(s>cursor)out.push({text:text.slice(cursor,s),hit:false});
-    out.push({text:text.slice(s,e),hit:true});
-    cursor=e;
-  }
-  if(cursor<text.length)out.push({text:text.slice(cursor),hit:false});
-  return out;
-}
-
-function HighlightedText(p:{text:string;tokens:string[];class:string;hitClass?:string;style?:Record<string,unknown>}){
-  const parts=()=>splitHighlight(p.text,p.tokens);
-  return <Text class={p.class} style={p.style}>
-    <Each of={parts()} key="index">
-      {part=><If when={part().hit} else={part().text}>
-        <Text class={p.hitClass??'font-bold text-foreground'}>{part().text}</Text>
-      </If>}
-    </Each>
-  </Text>;
 }
 
 export function searchSnapshotSessions(snaps:Record<string,RepoSnapshot>,query:SessionSearchQuery):SessionSearchHit[]{

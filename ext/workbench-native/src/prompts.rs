@@ -489,6 +489,8 @@ pub(crate) struct VerificationFailurePrompt<'a> {
 pub(crate) struct CandidateReviewPrompt<'a> {
     pub base: &'a str,
     pub skill_body: &'a str,
+    pub board_posts: &'a [crate::repo::board::BoardPost],
+    pub repo_memories: Option<&'a crate::repo::memory::MemoryContextSlice>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1770,7 +1772,11 @@ fn format_worker_pinned_memories(
     out
 }
 
-fn format_board_post_line(post: &crate::repo::board::BoardPost, body: &str) -> String {
+fn format_board_post_line(
+    post: &crate::repo::board::BoardPost,
+    body: &str,
+    include_attachments: bool,
+) -> String {
     let mut meta = format!("#{} | {} | by {}", post.id, post.kind, post.author_key);
     if !post.mentions.is_empty() {
         let _ = write!(meta, " | @{}", post.mentions.join(", @"));
@@ -1784,7 +1790,7 @@ fn format_board_post_line(post: &crate::repo::board::BoardPost, body: &str) -> S
     if post.pinned {
         meta.push_str(" | pinned");
     }
-    if !post.attachments.is_empty() {
+    if include_attachments && !post.attachments.is_empty() {
         let names: Vec<&str> = post.attachments.iter().map(|a| a.name.as_str()).collect();
         let _ = write!(meta, " | 附件: {}", names.join(", "));
     }
@@ -1835,7 +1841,7 @@ fn format_board_section(
         }
         remaining = remaining.saturating_sub(used);
         picked_ids.push(post.id);
-        lines_rev.push(format_board_post_line(post, &clipped));
+        lines_rev.push(format_board_post_line(post, &clipped, true));
     }
     if lines_rev.is_empty() {
         return String::new();
@@ -2624,6 +2630,87 @@ mod verification_prompt_tests {
     }
 }
 
+const REVIEW_BOARD_CONTEXT_MAX_CHARS: usize = 4_000;
+const REVIEW_BOARD_MCP_HOST_RULE: &str = "\n- 只读 MCP 与契约边界：当前已接入只读 workbench_board MCP（仅允许调用 board_read、memory_read、context_search、context_read，禁止任何写入操作），可按需查阅完整会话公告板、仓库长期记忆与历史上下文；勿将已置顶或生效的契约、裁决与仓库记忆中明确约定的设计取舍误报为缺陷，但若候选改动违背既定契约或存在真实代码缺陷则应按严重程度如实报告。";
+
+pub(crate) fn format_review_board_posts(
+    posts: &[crate::repo::board::BoardPost],
+    per_post_cap: usize,
+    total_budget: usize,
+) -> String {
+    if posts.is_empty() || per_post_cap == 0 || total_budget == 0 {
+        return String::new();
+    }
+    let mut remaining = total_budget;
+    let mut selected: Vec<(bool, i64, String)> = Vec::new();
+    let mut omitted = 0usize;
+
+    for pinned_phase in [true, false] {
+        for post in posts.iter().rev().filter(|p| p.pinned == pinned_phase) {
+            let body = post.body.trim();
+            if body.is_empty() {
+                continue;
+            }
+            if remaining == 0 {
+                omitted += 1;
+                continue;
+            }
+            let cap = per_post_cap.min(remaining);
+            let (clipped, used) = truncate_head_tail_counted(body, cap);
+            if used == 0 {
+                omitted += 1;
+                continue;
+            }
+            remaining = remaining.saturating_sub(used);
+            selected.push((
+                post.pinned,
+                post.id,
+                format_board_post_line(post, &clipped, false),
+            ));
+        }
+    }
+
+    if selected.is_empty() {
+        return String::new();
+    }
+    selected.sort_by_key(|(pinned, id, _)| (!*pinned, *id));
+
+    let mut out = String::from(
+        "当前会话活跃/置顶契约与裁决（仅作只读审查上下文，勿将既定契约取舍误报为缺陷；如需查看更多帖子可调用 workbench_board 的 board_read）：\n",
+    );
+    for (_, _, line) in selected {
+        out.push_str(&line);
+    }
+    if omitted > 0 {
+        let _ = writeln!(
+            out,
+            "（另有 {omitted} 条活跃契约/裁决帖子因预算省略，可调用 workbench_board 的 board_read 查看）"
+        );
+    }
+    out
+}
+
+fn format_review_repo_memories(slice: &crate::repo::memory::MemoryContextSlice) -> String {
+    if slice.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "仓库长期记忆（以下为当前仓库已生效/置顶记忆，仅作只读审查上下文，如需查阅更多记忆可调用 workbench_board 的 memory_read）：\n",
+    );
+    for item in &slice.items {
+        out.push_str(&format_memory_item_line(item));
+        out.push('\n');
+    }
+    if slice.omitted_count > 0 {
+        let _ = writeln!(
+            out,
+            "（另有 {} 条生效仓库记忆因预算省略，可调用 workbench_board 的 memory_read 查看）",
+            slice.omitted_count
+        );
+    }
+    out
+}
+
 /// Builds the automated candidate review prompt with `<skill_reference>` before `<host_constraints>`.
 #[must_use]
 pub(crate) fn candidate_review_prompt(input: &CandidateReviewPrompt<'_>) -> String {
@@ -2632,13 +2719,38 @@ pub(crate) fn candidate_review_prompt(input: &CandidateReviewPrompt<'_>) -> Stri
         input.base
     );
     append_skill_reference(&mut out, "review", input.skill_body);
+
+    let board_section = format_review_board_posts(
+        input.board_posts,
+        BOARD_POST_ITEM_MAX_CHARS,
+        REVIEW_BOARD_CONTEXT_MAX_CHARS,
+    );
+    let memory_section = input
+        .repo_memories
+        .map(format_review_repo_memories)
+        .unwrap_or_default();
+    let mut dynamic_context = String::new();
+    if !board_section.is_empty() {
+        dynamic_context.push_str(board_section.trim_end());
+    }
+    if !memory_section.is_empty() {
+        if !dynamic_context.is_empty() {
+            dynamic_context.push_str("\n\n");
+        }
+        dynamic_context.push_str(memory_section.trim_end());
+    }
+    if !dynamic_context.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&escape_prompt_tags(&dynamic_context));
+    }
+
     let rules = format!(
         "- 范围与只读约束：{READ_ONLY_RULES}审查范围严格以 `git diff --ignore-submodules=none {} HEAD --` 为准，只报告由本次候选引入的问题。\n\
          - 验证禁令：{READ_ONLY_VERIFICATION}\n\
          - 输出格式：必须严格按给定的 JSON Schema 输出结构化审查结果（不得输出纯 Markdown 报告替代 JSON）：\n\
            - verdict：改动不会破坏现有代码与测试且无阻塞缺陷时填 \"correct\"（即使存在非阻塞的 P3 建议），否则填 \"incorrect\"。\n\
            - justification：用 1-3 句简体中文说明整体正确性结论的理由。\n\
-           - findings：按 P0 到 P3 排序；无符合标准的问题时填空数组。title 填简明祈使句中文标题，保留代码标识符；path 填相对仓库根目录的文件路径，startLine 与 endLine 紧贴候选改动行；body 用单段简体中文纯文本说明触发条件、影响及适用的仓库规则文件与行号（如 AGENTS.md:12-18），不要包含 Markdown 链接或代码块围栏。",
+           - findings：按 P0 到 P3 排序；无符合标准的问题时填空数组。title 填简明祈使句中文标题，保留代码标识符；path 填相对仓库根目录的文件路径，startLine 与 endLine 紧贴候选改动行；body 用单段简体中文纯文本说明触发条件、影响及适用的仓库规则文件与行号（如 AGENTS.md:12-18），不要包含 Markdown 链接或代码块围栏。{REVIEW_BOARD_MCP_HOST_RULE}",
         input.base
     );
     out.push_str(&host_constraints(&rules));

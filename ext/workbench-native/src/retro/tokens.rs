@@ -57,23 +57,23 @@ impl Totals {
 }
 
 #[derive(Default)]
-struct ModelBucket {
+struct ModelBucket<'a> {
     totals: Totals,
-    by_model: BTreeMap<(Option<String>, Option<String>), Totals>,
+    by_model: BTreeMap<(Option<&'a str>, Option<&'a str>), Totals>,
 }
 
-impl ModelBucket {
+impl<'a> ModelBucket<'a> {
     fn add(
         &mut self,
-        provider: Option<&str>,
-        model: Option<&str>,
+        provider: Option<&'a str>,
+        model: Option<&'a str>,
         input: Option<u64>,
         cached: Option<u64>,
         output: Option<u64>,
     ) {
         self.totals.add(input, cached, output);
         self.by_model
-            .entry((provider.map(str::to_owned), model.map(str::to_owned)))
+            .entry((provider, model))
             .or_default()
             .add(input, cached, output);
     }
@@ -89,6 +89,36 @@ impl ModelBucket {
                 .collect(),
         );
         out
+    }
+}
+
+#[derive(Default)]
+struct RolloverBuckets<'a> {
+    total: ModelBucket<'a>,
+    proactive: ModelBucket<'a>,
+    compact_recovery: ModelBucket<'a>,
+}
+
+impl<'a> RolloverBuckets<'a> {
+    fn add(
+        &mut self,
+        trigger: RolloverTrigger,
+        provider: Option<&'a str>,
+        model: Option<&'a str>,
+        input: Option<u64>,
+        cached: Option<u64>,
+        output: Option<u64>,
+    ) {
+        self.total.add(provider, model, input, cached, output);
+        match trigger {
+            RolloverTrigger::Proactive => {
+                self.proactive.add(provider, model, input, cached, output);
+            }
+            RolloverTrigger::CompactRecovery => {
+                self.compact_recovery
+                    .add(provider, model, input, cached, output);
+            }
+        }
     }
 }
 
@@ -265,10 +295,8 @@ pub(super) fn collect(
     let mut tasks = BTreeMap::<_, Totals>::new();
     let mut runs = BTreeMap::<_, (Totals, Option<Value>)>::new();
     let mut models = BTreeMap::<_, Totals>::new();
-    let mut workspace_buckets = BTreeMap::<&'static str, ModelBucket>::new();
-    let mut rollover_bucket = ModelBucket::default();
-    let mut proactive_bucket = ModelBucket::default();
-    let mut compact_recovery_bucket = ModelBucket::default();
+    let mut workspace_buckets = BTreeMap::<&'static str, ModelBucket<'_>>::new();
+    let mut rollover_buckets = RolloverBuckets::default();
     let mut coordinator_capsule_count = 0_usize;
     let mut timeline = Vec::new();
     let mut turns = HashSet::new();
@@ -292,15 +320,14 @@ pub(super) fn collect(
                     .as_str()
                     .or(row["model"].as_str())
                     .filter(|m| !m.is_empty() && *m != "default");
-                rollover_bucket.add(provider, model, input, cached, output);
-                match rollover_trigger {
-                    Some(RolloverTrigger::CompactRecovery) => {
-                        compact_recovery_bucket.add(provider, model, input, cached, output);
-                    }
-                    _ => {
-                        proactive_bucket.add(provider, model, input, cached, output);
-                    }
-                }
+                rollover_buckets.add(
+                    rollover_trigger.unwrap_or(RolloverTrigger::Proactive),
+                    provider,
+                    model,
+                    input,
+                    cached,
+                    output,
+                );
             }
             continue;
         }
@@ -386,20 +413,18 @@ pub(super) fn collect(
         }
         if is_coordinator_capsule_call(e) {
             coordinator_capsule_count += 1;
-            rollover_bucket.add(provider, model, input, cached, output);
-            proactive_bucket.add(provider, model, input, cached, output);
+            rollover_buckets.add(
+                RolloverTrigger::Proactive,
+                provider,
+                model,
+                input,
+                cached,
+                output,
+            );
         } else if let Some(trigger) = rollover_trigger
             && task.is_some()
         {
-            rollover_bucket.add(provider, model, input, cached, output);
-            match trigger {
-                RolloverTrigger::Proactive => {
-                    proactive_bucket.add(provider, model, input, cached, output);
-                }
-                RolloverTrigger::CompactRecovery => {
-                    compact_recovery_bucket.add(provider, model, input, cached, output);
-                }
-            }
+            rollover_buckets.add(trigger, provider, model, input, cached, output);
         }
         timeline.push(point.fields(json!({
             "at":row["at"], "offsetMs":row["at"].as_i64().map(|at| (at-origin).max(0)),
@@ -439,9 +464,9 @@ pub(super) fn collect(
     TokenCollection {
         tokens,
         by_workspace,
-        rollover_tokens: rollover_bucket.to_value(),
-        proactive_tokens: proactive_bucket.to_value(),
-        compact_recovery_tokens: compact_recovery_bucket.to_value(),
+        rollover_tokens: rollover_buckets.total.to_value(),
+        proactive_tokens: rollover_buckets.proactive.to_value(),
+        compact_recovery_tokens: rollover_buckets.compact_recovery.to_value(),
         coordinator_capsule_count,
         fork_count,
     }

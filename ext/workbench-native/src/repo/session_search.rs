@@ -79,15 +79,16 @@ impl MessageSearchStrategy {
     }
 }
 
-struct RootFtsIndex {
+struct SessionFtsBucket {
     newest_full: HashMap<String, i64>,
     any_match: HashSet<String>,
-    board_newest_full: HashMap<String, i64>,
-    board_any_match: HashSet<String>,
-    tl_output_newest_full: HashMap<String, i64>,
-    tl_output_any_match: HashSet<String>,
-    tl_event_newest_full: HashMap<String, i64>,
-    tl_event_any_match: HashSet<String>,
+}
+
+struct RootFtsIndex {
+    messages: SessionFtsBucket,
+    board: SessionFtsBucket,
+    tl_output: SessionFtsBucket,
+    tl_event: SessionFtsBucket,
     mem_full_by_session: HashMap<String, String>,
     mem_full_repo_wide: Option<String>,
     mem_any_sessions: HashSet<String>,
@@ -96,16 +97,22 @@ struct RootFtsIndex {
 
 fn query_session_fts_bucket(
     db: &Connection,
-    full_sql: &str,
-    or_sql: &str,
+    fts_table: &str,
     root: &str,
     and_expr: &str,
     or_expr: &str,
     single_token: bool,
-) -> Result<(HashMap<String, i64>, HashSet<String>)> {
+) -> Result<SessionFtsBucket> {
+    let full_sql = format!(
+        "SELECT {fts_table}.requirement, MAX({fts_table}.rowid)
+         FROM {fts_table}
+         JOIN sessions s ON s.id = {fts_table}.requirement
+         WHERE s.root = ?1 AND {fts_table} MATCH ?2
+         GROUP BY {fts_table}.requirement"
+    );
     let mut newest_full = HashMap::new();
     {
-        let mut stmt = db.prepare_cached(full_sql)?;
+        let mut stmt = db.prepare_cached(&full_sql)?;
         let mut rows = stmt.query(params![root, and_expr])?;
         while let Some(row) = rows.next()? {
             newest_full.insert(row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
@@ -115,8 +122,14 @@ fn query_session_fts_bucket(
     let any_match = if single_token {
         newest_full.keys().cloned().collect()
     } else {
+        let or_sql = format!(
+            "SELECT DISTINCT {fts_table}.requirement
+             FROM {fts_table}
+             JOIN sessions s ON s.id = {fts_table}.requirement
+             WHERE s.root = ?1 AND {fts_table} MATCH ?2"
+        );
         let mut matched = HashSet::new();
-        let mut stmt = db.prepare_cached(or_sql)?;
+        let mut stmt = db.prepare_cached(&or_sql)?;
         let mut rows = stmt.query(params![root, or_expr])?;
         while let Some(row) = rows.next()? {
             matched.insert(row.get::<_, String>(0)?);
@@ -124,7 +137,10 @@ fn query_session_fts_bucket(
         matched
     };
 
-    Ok((newest_full, any_match))
+    Ok(SessionFtsBucket {
+        newest_full,
+        any_match,
+    })
 }
 
 impl RootFtsIndex {
@@ -135,73 +151,20 @@ impl RootFtsIndex {
         or_expr: &str,
         single_token: bool,
     ) -> Result<Self> {
-        let (newest_full, any_match) = query_session_fts_bucket(
+        let messages =
+            query_session_fts_bucket(db, "messages_fts", root, and_expr, or_expr, single_token)?;
+        let board =
+            query_session_fts_bucket(db, "board_posts_fts", root, and_expr, or_expr, single_token)?;
+        let tl_output = query_session_fts_bucket(
             db,
-            "SELECT messages_fts.requirement, MAX(messages_fts.rowid)
-             FROM messages_fts
-             JOIN sessions s ON s.id = messages_fts.requirement
-             WHERE s.root = ?1 AND messages_fts MATCH ?2
-             GROUP BY messages_fts.requirement",
-            "SELECT DISTINCT messages_fts.requirement
-             FROM messages_fts
-             JOIN sessions s ON s.id = messages_fts.requirement
-             WHERE s.root = ?1 AND messages_fts MATCH ?2",
+            "timeline_outputs_fts",
             root,
             and_expr,
             or_expr,
             single_token,
         )?;
-
-        let (board_newest_full, board_any_match) = query_session_fts_bucket(
-            db,
-            "SELECT board_posts_fts.requirement, MAX(board_posts_fts.rowid)
-             FROM board_posts_fts
-             JOIN sessions s ON s.id = board_posts_fts.requirement
-             WHERE s.root = ?1 AND board_posts_fts MATCH ?2
-             GROUP BY board_posts_fts.requirement",
-            "SELECT DISTINCT board_posts_fts.requirement
-             FROM board_posts_fts
-             JOIN sessions s ON s.id = board_posts_fts.requirement
-             WHERE s.root = ?1 AND board_posts_fts MATCH ?2",
-            root,
-            and_expr,
-            or_expr,
-            single_token,
-        )?;
-
-        let (tl_output_newest_full, tl_output_any_match) = query_session_fts_bucket(
-            db,
-            "SELECT timeline_outputs_fts.requirement, MAX(timeline_outputs_fts.rowid)
-             FROM timeline_outputs_fts
-             JOIN sessions s ON s.id = timeline_outputs_fts.requirement
-             WHERE s.root = ?1 AND timeline_outputs_fts MATCH ?2
-             GROUP BY timeline_outputs_fts.requirement",
-            "SELECT DISTINCT timeline_outputs_fts.requirement
-             FROM timeline_outputs_fts
-             JOIN sessions s ON s.id = timeline_outputs_fts.requirement
-             WHERE s.root = ?1 AND timeline_outputs_fts MATCH ?2",
-            root,
-            and_expr,
-            or_expr,
-            single_token,
-        )?;
-
-        let (tl_event_newest_full, tl_event_any_match) = query_session_fts_bucket(
-            db,
-            "SELECT timeline_fts.requirement, MAX(timeline_fts.rowid)
-             FROM timeline_fts
-             JOIN sessions s ON s.id = timeline_fts.requirement
-             WHERE s.root = ?1 AND timeline_fts MATCH ?2
-             GROUP BY timeline_fts.requirement",
-            "SELECT DISTINCT timeline_fts.requirement
-             FROM timeline_fts
-             JOIN sessions s ON s.id = timeline_fts.requirement
-             WHERE s.root = ?1 AND timeline_fts MATCH ?2",
-            root,
-            and_expr,
-            or_expr,
-            single_token,
-        )?;
+        let tl_event =
+            query_session_fts_bucket(db, "timeline_fts", root, and_expr, or_expr, single_token)?;
 
         let mut mem_full_by_session = HashMap::new();
         let mut mem_full_repo_wide = None;
@@ -263,14 +226,10 @@ impl RootFtsIndex {
         };
 
         Ok(Self {
-            newest_full,
-            any_match,
-            board_newest_full,
-            board_any_match,
-            tl_output_newest_full,
-            tl_output_any_match,
-            tl_event_newest_full,
-            tl_event_any_match,
+            messages,
+            board,
+            tl_output,
+            tl_event,
             mem_full_by_session,
             mem_full_repo_wide,
             mem_any_sessions,
@@ -314,26 +273,69 @@ struct SqliteMessageCursor<'a> {
 }
 
 impl SqliteMessageCursor<'_> {
-    fn visit_memory_by_id(
+    fn visit_single_text(
         &self,
-        mem_id: &str,
+        sql: &str,
+        id: i64,
+        source: SearchMatchSource,
         visit: &mut dyn FnMut(SearchMatchSource, &str) -> Result<ControlFlow<()>>,
     ) -> Result<ControlFlow<()>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT title, body, tags FROM repo_memories WHERE id = ?1 AND root = ?2 AND status = 'active'",
-        )?;
-        let mut rows = stmt.query(params![mem_id, self.root])?;
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let mut rows = stmt.query([id])?;
         if let Some(row) = rows.next()? {
+            return visit(source, row.get_ref(0)?.as_str()?);
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn visit_text_rows<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+        source: SearchMatchSource,
+        visit: &mut dyn FnMut(SearchMatchSource, &str) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let mut rows = stmt.query(params)?;
+        while let Some(row) = rows.next()? {
+            if visit(source, row.get_ref(0)?.as_str()?)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn visit_memory_rows<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+        visit: &mut dyn FnMut(SearchMatchSource, &str) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let mut rows = stmt.query(params)?;
+        while let Some(row) = rows.next()? {
             let formatted = format_memory_entry(
                 row.get_ref(0)?.as_str()?,
                 row.get_ref(1)?.as_str()?,
                 row.get_ref(2)?.as_str()?,
             );
-            if !formatted.is_empty() {
-                return visit(SearchMatchSource::Memory, &formatted);
+            if !formatted.is_empty() && visit(SearchMatchSource::Memory, &formatted)?.is_break() {
+                return Ok(ControlFlow::Break(()));
             }
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn visit_memory_by_id(
+        &self,
+        mem_id: &str,
+        visit: &mut dyn FnMut(SearchMatchSource, &str) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
+        self.visit_memory_rows(
+            "SELECT title, body, tags FROM repo_memories WHERE id = ?1 AND root = ?2 AND status = 'active'",
+            params![mem_id, self.root],
+            visit,
+        )
     }
 
     fn visit_fts_entries(
@@ -343,46 +345,30 @@ impl SqliteMessageCursor<'_> {
         visit: &mut dyn FnMut(SearchMatchSource, &str) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
         // 1. Fast path: single-entry full matches (`and_expr`) in bucket priority order.
-        if let Some(&msg_id) = index.newest_full.get(self.requirement) {
-            let mut stmt = self
-                .db
-                .prepare_cached("SELECT content FROM messages WHERE id = ?1")?;
-            let mut rows = stmt.query([msg_id])?;
-            if let Some(row) = rows.next()?
-                && visit(SearchMatchSource::Message, row.get_ref(0)?.as_str()?)?.is_break()
-            {
-                return Ok(());
-            }
-        }
-        if let Some(&post_id) = index.board_newest_full.get(self.requirement) {
-            let mut stmt = self
-                .db
-                .prepare_cached("SELECT body FROM board_posts WHERE id = ?1")?;
-            let mut rows = stmt.query([post_id])?;
-            if let Some(row) = rows.next()?
-                && visit(SearchMatchSource::Board, row.get_ref(0)?.as_str()?)?.is_break()
-            {
-                return Ok(());
-            }
-        }
-        if let Some(&tl_id) = index.tl_output_newest_full.get(self.requirement) {
-            let mut stmt = self
-                .db
-                .prepare_cached("SELECT content FROM timeline_outputs WHERE timeline_id = ?1")?;
-            let mut rows = stmt.query([tl_id])?;
-            if let Some(row) = rows.next()?
-                && visit(SearchMatchSource::Timeline, row.get_ref(0)?.as_str()?)?.is_break()
-            {
-                return Ok(());
-            }
-        }
-        if let Some(&tl_id) = index.tl_event_newest_full.get(self.requirement) {
-            let mut stmt = self
-                .db
-                .prepare_cached("SELECT text FROM timeline_fts WHERE rowid = ?1")?;
-            let mut rows = stmt.query([tl_id])?;
-            if let Some(row) = rows.next()?
-                && visit(SearchMatchSource::Timeline, row.get_ref(0)?.as_str()?)?.is_break()
+        for (bucket, source, sql) in [
+            (
+                &index.messages,
+                SearchMatchSource::Message,
+                "SELECT content FROM messages WHERE id = ?1",
+            ),
+            (
+                &index.board,
+                SearchMatchSource::Board,
+                "SELECT body FROM board_posts WHERE id = ?1",
+            ),
+            (
+                &index.tl_output,
+                SearchMatchSource::Timeline,
+                "SELECT content FROM timeline_outputs WHERE timeline_id = ?1",
+            ),
+            (
+                &index.tl_event,
+                SearchMatchSource::Timeline,
+                "SELECT text FROM timeline_fts WHERE rowid = ?1",
+            ),
+        ] {
+            if let Some(&row_id) = bucket.newest_full.get(self.requirement)
+                && self.visit_single_text(sql, row_id, source, visit)?.is_break()
             {
                 return Ok(());
             }
@@ -400,8 +386,10 @@ impl SqliteMessageCursor<'_> {
         }
 
         // 2. Multi-word / cross-bucket AND path (`or_expr`) across buckets with any match.
-        if index.any_match.contains(self.requirement) {
-            let mut stmt = self.db.prepare_cached(
+        for (bucket, source, sql) in [
+            (
+                &index.messages,
+                SearchMatchSource::Message,
                 "SELECT m.content
                  FROM messages_fts
                  JOIN messages m ON m.id = messages_fts.rowid
@@ -409,16 +397,10 @@ impl SqliteMessageCursor<'_> {
                    AND messages_fts.requirement = ?2
                    AND m.requirement = ?2
                  ORDER BY m.id DESC",
-            )?;
-            let mut rows = stmt.query(params![or_expr, self.requirement])?;
-            while let Some(row) = rows.next()? {
-                if visit(SearchMatchSource::Message, row.get_ref(0)?.as_str()?)?.is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        if index.board_any_match.contains(self.requirement) {
-            let mut stmt = self.db.prepare_cached(
+            ),
+            (
+                &index.board,
+                SearchMatchSource::Board,
                 "SELECT p.body
                  FROM board_posts_fts
                  JOIN board_posts p ON p.id = board_posts_fts.rowid
@@ -426,16 +408,10 @@ impl SqliteMessageCursor<'_> {
                    AND board_posts_fts.requirement = ?2
                    AND p.requirement = ?2
                  ORDER BY p.id DESC",
-            )?;
-            let mut rows = stmt.query(params![or_expr, self.requirement])?;
-            while let Some(row) = rows.next()? {
-                if visit(SearchMatchSource::Board, row.get_ref(0)?.as_str()?)?.is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        if index.tl_output_any_match.contains(self.requirement) {
-            let mut stmt = self.db.prepare_cached(
+            ),
+            (
+                &index.tl_output,
+                SearchMatchSource::Timeline,
                 "SELECT o.content
                  FROM timeline_outputs_fts
                  JOIN timeline_outputs o ON o.timeline_id = timeline_outputs_fts.rowid
@@ -443,16 +419,10 @@ impl SqliteMessageCursor<'_> {
                    AND timeline_outputs_fts.requirement = ?2
                    AND o.requirement = ?2
                  ORDER BY o.timeline_id DESC",
-            )?;
-            let mut rows = stmt.query(params![or_expr, self.requirement])?;
-            while let Some(row) = rows.next()? {
-                if visit(SearchMatchSource::Timeline, row.get_ref(0)?.as_str()?)?.is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        if index.tl_event_any_match.contains(self.requirement) {
-            let mut stmt = self.db.prepare_cached(
+            ),
+            (
+                &index.tl_event,
+                SearchMatchSource::Timeline,
                 "SELECT timeline_fts.text
                  FROM timeline_fts
                  JOIN timeline t ON t.id = timeline_fts.rowid
@@ -460,12 +430,14 @@ impl SqliteMessageCursor<'_> {
                    AND timeline_fts.requirement = ?2
                    AND t.requirement = ?2
                  ORDER BY t.id DESC",
-            )?;
-            let mut rows = stmt.query(params![or_expr, self.requirement])?;
-            while let Some(row) = rows.next()? {
-                if visit(SearchMatchSource::Timeline, row.get_ref(0)?.as_str()?)?.is_break() {
-                    return Ok(());
-                }
+            ),
+        ] {
+            if bucket.any_match.contains(self.requirement)
+                && self
+                    .visit_text_rows(sql, params![or_expr, self.requirement], source, visit)?
+                    .is_break()
+            {
+                return Ok(());
             }
         }
         if index.mem_any_sessions.contains(self.requirement)
@@ -493,20 +465,7 @@ impl SqliteMessageCursor<'_> {
                    AND m.source_session_id = ?3
                  ORDER BY m.pinned DESC, m.updated_at DESC"
             };
-            let mut stmt = self.db.prepare_cached(sql)?;
-            let mut rows = stmt.query(params![or_expr, self.root, self.requirement])?;
-            while let Some(row) = rows.next()? {
-                let formatted = format_memory_entry(
-                    row.get_ref(0)?.as_str()?,
-                    row.get_ref(1)?.as_str()?,
-                    row.get_ref(2)?.as_str()?,
-                );
-                if !formatted.is_empty()
-                    && visit(SearchMatchSource::Memory, &formatted)?.is_break()
-                {
-                    return Ok(());
-                }
-            }
+            let _ = self.visit_memory_rows(sql, params![or_expr, self.root, self.requirement], visit)?;
         }
         Ok(())
     }
@@ -515,83 +474,49 @@ impl SqliteMessageCursor<'_> {
         &self,
         visit: &mut dyn FnMut(SearchMatchSource, &str) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
-        {
-            let mut stmt = self.db.prepare_cached(
+        for (source, sql) in [
+            (
+                SearchMatchSource::Message,
                 "SELECT content FROM messages WHERE requirement = ?1 ORDER BY id DESC",
-            )?;
-            let mut rows = stmt.query([self.requirement])?;
-            while let Some(row) = rows.next()? {
-                if visit(SearchMatchSource::Message, row.get_ref(0)?.as_str()?)?.is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        {
-            let mut stmt = self.db.prepare_cached(
+            ),
+            (
+                SearchMatchSource::Board,
                 "SELECT body FROM board_posts WHERE requirement = ?1 ORDER BY id DESC",
-            )?;
-            let mut rows = stmt.query([self.requirement])?;
-            while let Some(row) = rows.next()? {
-                if visit(SearchMatchSource::Board, row.get_ref(0)?.as_str()?)?.is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        {
-            let mut stmt = self.db.prepare_cached(
+            ),
+            (
+                SearchMatchSource::Timeline,
                 "SELECT content FROM timeline_outputs WHERE requirement = ?1 ORDER BY timeline_id DESC",
-            )?;
-            let mut rows = stmt.query([self.requirement])?;
-            while let Some(row) = rows.next()? {
-                if visit(SearchMatchSource::Timeline, row.get_ref(0)?.as_str()?)?.is_break() {
-                    return Ok(());
-                }
-            }
-        }
-        {
-            let mut stmt = self.db.prepare_cached(
+            ),
+            (
+                SearchMatchSource::Timeline,
                 "SELECT timeline_fts.text
                  FROM timeline t
                  CROSS JOIN timeline_fts ON timeline_fts.rowid = t.id
                  WHERE t.requirement = ?1
                  ORDER BY t.id DESC",
-            )?;
-            let mut rows = stmt.query([self.requirement])?;
-            while let Some(row) = rows.next()? {
-                if visit(SearchMatchSource::Timeline, row.get_ref(0)?.as_str()?)?.is_break() {
-                    return Ok(());
-                }
+            ),
+        ] {
+            if self
+                .visit_text_rows(sql, [self.requirement], source, visit)?
+                .is_break()
+            {
+                return Ok(());
             }
         }
-        {
-            let sql = if self.is_newest_session {
-                "SELECT title, body, tags
-                 FROM repo_memories
-                 WHERE root = ?1 AND status = 'active'
-                   AND (source_session_id = ?2 OR source_session_id IS NULL)
-                 ORDER BY CASE WHEN source_session_id = ?2 THEN 1 ELSE 0 END DESC,
-                          pinned DESC, updated_at DESC"
-            } else {
-                "SELECT title, body, tags
-                 FROM repo_memories
-                 WHERE root = ?1 AND status = 'active' AND source_session_id = ?2
-                 ORDER BY pinned DESC, updated_at DESC"
-            };
-            let mut stmt = self.db.prepare_cached(sql)?;
-            let mut rows = stmt.query(params![self.root, self.requirement])?;
-            while let Some(row) = rows.next()? {
-                let formatted = format_memory_entry(
-                    row.get_ref(0)?.as_str()?,
-                    row.get_ref(1)?.as_str()?,
-                    row.get_ref(2)?.as_str()?,
-                );
-                if !formatted.is_empty()
-                    && visit(SearchMatchSource::Memory, &formatted)?.is_break()
-                {
-                    return Ok(());
-                }
-            }
-        }
+        let sql = if self.is_newest_session {
+            "SELECT title, body, tags
+             FROM repo_memories
+             WHERE root = ?1 AND status = 'active'
+               AND (source_session_id = ?2 OR source_session_id IS NULL)
+             ORDER BY CASE WHEN source_session_id = ?2 THEN 1 ELSE 0 END DESC,
+                      pinned DESC, updated_at DESC"
+        } else {
+            "SELECT title, body, tags
+             FROM repo_memories
+             WHERE root = ?1 AND status = 'active' AND source_session_id = ?2
+             ORDER BY pinned DESC, updated_at DESC"
+        };
+        let _ = self.visit_memory_rows(sql, params![self.root, self.requirement], visit)?;
         Ok(())
     }
 }
@@ -601,59 +526,58 @@ impl MessageCursor<anyhow::Error> for SqliteMessageCursor<'_> {
         &mut self,
         visit: &mut dyn FnMut(&str) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
+        let mut visit_msg = |_src, body: &str| visit(body);
         match (self.strategy, self.root_fts) {
             (MessageSearchStrategy::Empty, _) => {
-                let mut stmt = self.db.prepare_cached(
+                let _ = self.visit_text_rows(
                     "SELECT content FROM messages WHERE requirement = ?1 ORDER BY id DESC LIMIT 1",
+                    [self.requirement],
+                    SearchMatchSource::Message,
+                    &mut visit_msg,
                 )?;
-                let mut rows = stmt.query([self.requirement])?;
-                if let Some(msg) = rows.next()? {
-                    let _ = visit(msg.get_ref(0)?.as_str()?)?;
-                }
                 Ok(())
             }
             (MessageSearchStrategy::Fts { or_expr, .. }, Some(index)) => {
-                if let Some(&msg_id) = index.newest_full.get(self.requirement) {
-                    let mut stmt = self
-                        .db
-                        .prepare_cached("SELECT content FROM messages WHERE id = ?1")?;
-                    let mut rows = stmt.query([msg_id])?;
-                    if let Some(msg) = rows.next()?
-                        && visit(msg.get_ref(0)?.as_str()?)?.is_break()
+                if let Some(&msg_id) = index.messages.newest_full.get(self.requirement) {
+                    if self
+                        .visit_single_text(
+                            "SELECT content FROM messages WHERE id = ?1",
+                            msg_id,
+                            SearchMatchSource::Message,
+                            &mut visit_msg,
+                        )?
+                        .is_break()
                     {
                         return Ok(());
                     }
                     // If the newest FTS5 match returned Continue(()) (e.g. Unicode folding
                     // disagreement), continue scanning remaining session messages.
-                    let mut rest = self.db.prepare_cached(
+                    let _ = self.visit_text_rows(
                         "SELECT content FROM messages
                          WHERE requirement = ?1 AND id != ?2
                          ORDER BY id DESC",
+                        params![self.requirement, msg_id],
+                        SearchMatchSource::Message,
+                        &mut visit_msg,
                     )?;
-                    let mut rest_rows = rest.query(params![self.requirement, msg_id])?;
-                    while let Some(msg) = rest_rows.next()? {
-                        if visit(msg.get_ref(0)?.as_str()?)?.is_break() {
-                            break;
-                        }
-                    }
                     return Ok(());
                 }
 
                 // Yield newest message first so metadata-matched or partial-match subtitles stay exact.
-                {
-                    let mut latest = self.db.prepare_cached(
+                if self
+                    .visit_text_rows(
                         "SELECT content FROM messages WHERE requirement = ?1 ORDER BY id DESC LIMIT 1",
-                    )?;
-                    let mut rows = latest.query([self.requirement])?;
-                    if let Some(msg) = rows.next()?
-                        && visit(msg.get_ref(0)?.as_str()?)?.is_break()
-                    {
-                        return Ok(());
-                    }
+                        [self.requirement],
+                        SearchMatchSource::Message,
+                        &mut visit_msg,
+                    )?
+                    .is_break()
+                {
+                    return Ok(());
                 }
 
-                if index.any_match.contains(self.requirement) {
-                    let mut stmt = self.db.prepare_cached(
+                if index.messages.any_match.contains(self.requirement) {
+                    let _ = self.visit_text_rows(
                         "SELECT m.content
                          FROM messages_fts
                          JOIN messages m ON m.id = messages_fts.rowid
@@ -661,27 +585,20 @@ impl MessageCursor<anyhow::Error> for SqliteMessageCursor<'_> {
                            AND messages_fts.requirement = ?2
                            AND m.requirement = ?2
                          ORDER BY m.id DESC",
+                        params![or_expr, self.requirement],
+                        SearchMatchSource::Message,
+                        &mut visit_msg,
                     )?;
-                    let mut rows = stmt.query(params![or_expr, self.requirement])?;
-                    while let Some(msg) = rows.next()? {
-                        if visit(msg.get_ref(0)?.as_str()?)?.is_break() {
-                            break;
-                        }
-                    }
                 }
                 Ok(())
             }
             _ => {
-                let mut stmt = self.db.prepare_cached(
+                let _ = self.visit_text_rows(
                     "SELECT content FROM messages WHERE requirement = ?1 ORDER BY id DESC",
+                    [self.requirement],
+                    SearchMatchSource::Message,
+                    &mut visit_msg,
                 )?;
-                let mut history = stmt.query([self.requirement])?;
-                while let Some(msg) = history.next()? {
-                    let body = msg.get_ref(0)?.as_str()?;
-                    if visit(body)?.is_break() {
-                        break;
-                    }
-                }
                 Ok(())
             }
         }
@@ -716,21 +633,6 @@ impl SessionSearchSource for SqliteSearchSource<'_> {
         root: &str,
         visit: &mut SessionVisitor<'_, Self::Error>,
     ) -> Result<()> {
-        let root_fts = match &self.strategy {
-            MessageSearchStrategy::Fts {
-                and_expr,
-                or_expr,
-                single_token,
-            } => Some(RootFtsIndex::build(
-                self.db,
-                root,
-                and_expr,
-                or_expr,
-                *single_token,
-            )?),
-            MessageSearchStrategy::Empty | MessageSearchStrategy::LinearFallback => None,
-        };
-
         let mut sessions = self.db.prepare_cached(
             "SELECT s.id,s.goal,CASE WHEN s.state IN ('handed_off','handing_off') THEN s.state WHEN s.analyzing THEN 'planning'
                WHEN s.plan IS NOT NULL THEN 'ready' ELSE s.state END,cr.status IS 'running'
@@ -740,8 +642,25 @@ impl SessionSearchSource for SqliteSearchSource<'_> {
              WHERE s.root=?1 ORDER BY s.rowid DESC",
         )?;
         let mut rows = sessions.query([root])?;
+        let mut root_fts: Option<RootFtsIndex> = None;
         let mut first_session = true;
         while let Some(row) = rows.next()? {
+            let is_newest_session = std::mem::replace(&mut first_session, false);
+            if is_newest_session
+                && let MessageSearchStrategy::Fts {
+                    and_expr,
+                    or_expr,
+                    single_token,
+                } = &self.strategy
+            {
+                root_fts = Some(RootFtsIndex::build(
+                    self.db,
+                    root,
+                    and_expr,
+                    or_expr,
+                    *single_token,
+                )?);
+            }
             let id = row.get_ref(0)?.as_str()?;
             let goal = row.get_ref(1)?.as_str()?;
             let state = row.get_ref(2)?.as_str()?;
@@ -751,7 +670,6 @@ impl SessionSearchSource for SqliteSearchSource<'_> {
             } else {
                 CandidateReviewState::Idle
             };
-            let is_newest_session = std::mem::replace(&mut first_session, false);
             let mut cursor = SqliteMessageCursor {
                 db: self.db,
                 root,
@@ -936,7 +854,7 @@ mod tests {
                 panic!("expected Fts strategy for alpha_match");
             };
             let root_fts = RootFtsIndex::build(db, "/repo", and_expr, or_expr, single_token)?;
-            assert!(root_fts.newest_full.contains_key("s-cursor"));
+            assert!(root_fts.messages.newest_full.contains_key("s-cursor"));
 
             let mut cursor = SqliteMessageCursor {
                 db,

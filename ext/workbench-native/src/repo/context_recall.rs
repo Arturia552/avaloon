@@ -483,6 +483,35 @@ fn memory_matches_all_terms_lower(
     })
 }
 
+fn read_session_meta(
+    row: &rusqlite::Row<'_>,
+    start_col: usize,
+    current_requirement: &str,
+) -> rusqlite::Result<RecallSessionMeta> {
+    Ok(make_session_meta(
+        row.get(start_col)?,
+        row.get(start_col + 1)?,
+        row.get(start_col + 2)?,
+        row.get(start_col + 3)?,
+        current_requirement,
+    ))
+}
+
+fn append_session_scope(
+    sql: &mut String,
+    values: &mut Vec<SqlValue>,
+    cols: &[&str],
+    scope: RecallScope<'_>,
+    search_scope: RecallSearchScope,
+) {
+    if search_scope == RecallSearchScope::Session {
+        for col in cols {
+            let _ = write!(sql, " AND {col} = ?");
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
+    }
+}
+
 fn load_session_meta(
     db: &Connection,
     root: &str,
@@ -491,14 +520,7 @@ fn load_session_meta(
 ) -> Result<Option<RecallSessionMeta>> {
     db.prepare_cached("SELECT id, goal, state, branch FROM sessions WHERE id = ?1 AND root = ?2")?
         .query_row(params![session_id, root], |r| {
-            let id: String = r.get(0)?;
-            Ok(RecallSessionMeta {
-                current: id == current_requirement,
-                id,
-                goal: r.get(1)?,
-                state: r.get(2)?,
-                branch: r.get(3)?,
-            })
+            read_session_meta(r, 0, current_requirement)
         })
         .optional()
         .map_err(Into::into)
@@ -644,11 +666,13 @@ fn search_messages(
         );
         values.push(SqlValue::Text(fts.clone()));
         values.push(SqlValue::Text(scope.root.to_owned()));
-        if query.scope == RecallSearchScope::Session {
-            sql.push_str(" AND messages_fts.requirement = ? AND m.requirement = ?");
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-        }
+        append_session_scope(
+            &mut sql,
+            &mut values,
+            &["messages_fts.requirement", "m.requirement"],
+            scope,
+            query.scope,
+        );
     } else {
         sql.push_str(
             "SELECT m.id, m.requirement, s.goal, s.state, s.branch, m.role, m.content, m.created_at, 0.0
@@ -657,10 +681,7 @@ fn search_messages(
              WHERE s.root = ?",
         );
         values.push(SqlValue::Text(scope.root.to_owned()));
-        if query.scope == RecallSearchScope::Session {
-            sql.push_str(" AND m.requirement = ?");
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-        }
+        append_session_scope(&mut sql, &mut values, &["m.requirement"], scope, query.scope);
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(" AND instr(lower(m.content), ?) > 0");
@@ -683,10 +704,7 @@ fn search_messages(
     let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let session_goal: String = row.get(2)?;
-        let session_state: String = row.get(3)?;
-        let session_branch: String = row.get(4)?;
+        let session = read_session_meta(row, 1, scope.requirement)?;
         let role: String = row.get(5)?;
         let content: String = row.get(6)?;
         if has_rust_filter && !matches_all_terms_lower(&content, &parsed.rust_short_terms_lower) {
@@ -696,13 +714,7 @@ fn search_messages(
         let bm25: f64 = row.get(8)?;
         let total_chars = content.chars().count();
         let snippet = build_centered_snippet(&content, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
-        let session = make_session_meta(
-            session_id.clone(),
-            session_goal,
-            session_state,
-            session_branch,
-            scope.requirement,
-        );
+        let session_id = session.id.clone();
         out.push(ScoredHit {
             rank_score: bm25_to_rank(bm25),
             recency: created_at.unwrap_or(id),
@@ -746,11 +758,13 @@ fn search_board(
         );
         values.push(SqlValue::Text(fts.clone()));
         values.push(SqlValue::Text(scope.root.to_owned()));
-        if query.scope == RecallSearchScope::Session {
-            sql.push_str(" AND board_posts_fts.requirement = ? AND p.requirement = ?");
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-        }
+        append_session_scope(
+            &mut sql,
+            &mut values,
+            &["board_posts_fts.requirement", "p.requirement"],
+            scope,
+            query.scope,
+        );
     } else {
         sql.push_str(
             "SELECT p.id, p.requirement, s.goal, s.state, s.branch, p.kind, p.author_key, p.body, p.created_at, 0.0
@@ -759,10 +773,7 @@ fn search_board(
              WHERE s.root = ?",
         );
         values.push(SqlValue::Text(scope.root.to_owned()));
-        if query.scope == RecallSearchScope::Session {
-            sql.push_str(" AND p.requirement = ?");
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-        }
+        append_session_scope(&mut sql, &mut values, &["p.requirement"], scope, query.scope);
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(" AND instr(lower(p.body), ?) > 0");
@@ -785,10 +796,7 @@ fn search_board(
     let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let session_goal: String = row.get(2)?;
-        let session_state: String = row.get(3)?;
-        let session_branch: String = row.get(4)?;
+        let session = read_session_meta(row, 1, scope.requirement)?;
         let kind: String = row.get(5)?;
         let author_key: String = row.get(6)?;
         let body: String = row.get(7)?;
@@ -799,13 +807,7 @@ fn search_board(
         let bm25: f64 = row.get(9)?;
         let total_chars = body.chars().count();
         let snippet = build_centered_snippet(&body, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
-        let session = make_session_meta(
-            session_id.clone(),
-            session_goal,
-            session_state,
-            session_branch,
-            scope.requirement,
-        );
+        let session_id = session.id.clone();
         out.push(ScoredHit {
             rank_score: bm25_to_rank(bm25),
             recency: created_at,
@@ -886,11 +888,13 @@ fn search_timeline_events(
         );
         values.push(SqlValue::Text(fts.clone()));
         values.push(SqlValue::Text(scope.root.to_owned()));
-        if query.scope == RecallSearchScope::Session {
-            sql.push_str(" AND timeline_fts.requirement = ? AND t.requirement = ?");
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-        }
+        append_session_scope(
+            &mut sql,
+            &mut values,
+            &["timeline_fts.requirement", "t.requirement"],
+            scope,
+            query.scope,
+        );
     } else {
         sql.push_str(
             "SELECT t.id, t.requirement, s.goal, s.state, s.branch,
@@ -904,10 +908,7 @@ fn search_timeline_events(
              WHERE s.root = ?",
         );
         values.push(SqlValue::Text(scope.root.to_owned()));
-        if query.scope == RecallSearchScope::Session {
-            sql.push_str(" AND t.requirement = ?");
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-        }
+        append_session_scope(&mut sql, &mut values, &["t.requirement"], scope, query.scope);
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(" AND instr(lower(timeline_fts.text), ?) > 0");
@@ -932,10 +933,7 @@ fn search_timeline_events(
     let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let session_goal: String = row.get(2)?;
-        let session_state: String = row.get(3)?;
-        let session_branch: String = row.get(4)?;
+        let session = read_session_meta(row, 1, scope.requirement)?;
         let kind: String = row.get(5)?;
         let indexed_text: String = row.get(6)?;
         if has_rust_filter && !matches_all_terms_lower(&indexed_text, &parsed.rust_short_terms_lower)
@@ -952,13 +950,7 @@ fn search_timeline_events(
         let total_chars = timeline_total_chars(&raw_event, full_output_chars);
         let snippet = build_centered_snippet(&indexed_text, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
         let title = task_id.map(|tid| format!("{kind} ({tid})"));
-        let session = make_session_meta(
-            session_id.clone(),
-            session_goal,
-            session_state,
-            session_branch,
-            scope.requirement,
-        );
+        let session_id = session.id.clone();
         merge_timeline_hit(
             dedup,
             id,
@@ -1009,14 +1001,13 @@ fn search_timeline_outputs(
         );
         values.push(SqlValue::Text(fts.clone()));
         values.push(SqlValue::Text(scope.root.to_owned()));
-        if query.scope == RecallSearchScope::Session {
-            sql.push_str(
-                " AND timeline_outputs_fts.requirement = ? AND o.requirement = ? AND t.requirement = ?",
-            );
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-        }
+        append_session_scope(
+            &mut sql,
+            &mut values,
+            &["timeline_outputs_fts.requirement", "o.requirement", "t.requirement"],
+            scope,
+            query.scope,
+        );
     } else {
         sql.push_str(
             "SELECT t.id, t.requirement, s.goal, s.state, s.branch,
@@ -1027,11 +1018,13 @@ fn search_timeline_outputs(
              WHERE s.root = ?",
         );
         values.push(SqlValue::Text(scope.root.to_owned()));
-        if query.scope == RecallSearchScope::Session {
-            sql.push_str(" AND o.requirement = ? AND t.requirement = ?");
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-            values.push(SqlValue::Text(scope.requirement.to_owned()));
-        }
+        append_session_scope(
+            &mut sql,
+            &mut values,
+            &["o.requirement", "t.requirement"],
+            scope,
+            query.scope,
+        );
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(" AND instr(lower(o.content), ?) > 0");
@@ -1056,10 +1049,7 @@ fn search_timeline_outputs(
     let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let session_goal: String = row.get(2)?;
-        let session_state: String = row.get(3)?;
-        let session_branch: String = row.get(4)?;
+        let session = read_session_meta(row, 1, scope.requirement)?;
         let kind: String = row.get(5)?;
         let content: String = row.get(6)?;
         if has_rust_filter && !matches_all_terms_lower(&content, &parsed.rust_short_terms_lower) {
@@ -1072,13 +1062,7 @@ fn search_timeline_outputs(
         let total_chars = timeline_total_chars(&raw_event, Some(content.chars().count()));
         let snippet = build_centered_snippet(&content, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
         let title = task_id.map(|tid| format!("{kind} ({tid})"));
-        let session = make_session_meta(
-            session_id.clone(),
-            session_goal,
-            session_state,
-            session_branch,
-            scope.requirement,
-        );
+        let session_id = session.id.clone();
         merge_timeline_hit(
             dedup,
             id,
