@@ -13,6 +13,63 @@ use std::{
 
 mod tokens;
 
+const WORKSPACE_KINDS: [&str; 3] = ["readonly", "direct", "worktree"];
+const ACTIVE_STALL_INCIDENTS: [&str; 3] = [
+    "repeated_command_failure_loop",
+    "active_worker_stall",
+    "excessive_context_rollover",
+];
+
+fn normalize_workspace(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("readonly") => "readonly",
+        Some("direct") => "direct",
+        _ => "worktree",
+    }
+}
+
+fn is_sleep_start_event(event: &Value) -> bool {
+    match event["kind"].as_str() {
+        Some("sleep" | "board_sleep") => true,
+        Some("stage") => {
+            event
+                .get("sleepAfterPostId")
+                .is_some_and(|v| !v.is_null())
+                || event["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("休眠中"))
+        }
+        _ => false,
+    }
+}
+
+fn is_wake_event(event: &Value) -> bool {
+    match event["kind"].as_str() {
+        Some("wake" | "board_wake") => true,
+        Some("stage") => event["text"].as_str().is_some_and(|t| {
+            t.starts_with("等待公告板唤醒")
+                || t.starts_with("等待人工唤醒")
+                || t.starts_with("Watchdog L1 唤醒")
+        }),
+        _ => false,
+    }
+}
+
+fn event_task_id(row: &Value) -> Option<&str> {
+    row["task"].as_str().or_else(|| {
+        let ev = &row["event"];
+        if is_sleep_start_event(ev) || is_wake_event(ev) {
+            ev["taskId"].as_str().or_else(|| ev["task"].as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn rate_3dp(part: usize, total: usize) -> Option<f64> {
+    (total > 0).then(|| (part as f64 / total as f64 * 1000.0).round() / 1000.0)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TimelineSpan {
@@ -25,6 +82,10 @@ struct TimelineSpan {
     exec_start_ms: i64,
     end_ms: i64,
     duration_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sleep_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<&'static str>,
     #[serde(flatten)]
     commands: CommandCounts,
     critical: bool,
@@ -36,6 +97,61 @@ struct TimelineSpan {
     decisions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<BuildFailure>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceBreakdownItem {
+    workspace: &'static str,
+    task_count: usize,
+    succeeded_tasks: usize,
+    failed_tasks: usize,
+    success_rate: Option<f64>,
+    active_ms: i64,
+    active_wall_ms: i64,
+    sleep_ms: i64,
+    tokens: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoardMetrics {
+    post_count: usize,
+    posts_by_kind: BTreeMap<String, usize>,
+    posts_by_author_kind: BTreeMap<String, usize>,
+    wake_count: usize,
+    rework_wake_count: usize,
+    sleep_count: usize,
+    total_sleep_ms: i64,
+    sleep_wall_ms: i64,
+    circuit_breaker_count: usize,
+    circuit_breakers_by_reason: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchdogMetrics {
+    total_events: usize,
+    by_incident: BTreeMap<String, usize>,
+    by_level: BTreeMap<String, usize>,
+    active_stall_events: usize,
+    l3_pause_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RolloverMetrics {
+    total_count: usize,
+    proactive_count: usize,
+    worker_proactive_count: usize,
+    coordinator_capsule_count: usize,
+    compact_recovery_count: usize,
+    hot_extract_count: usize,
+    deterministic_count: usize,
+    fork_count: usize,
+    tokens: Value,
+    proactive_tokens: Value,
+    compact_recovery_tokens: Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,6 +274,10 @@ struct RetroDraft {
     error: Option<String>,
     wall_ms: i64,
     active_wall_ms: i64,
+    active_or_sleep_wall_ms: i64,
+    sleep_ms: i64,
+    sleep_wall_ms: i64,
+    sleep_rel_intervals: Vec<(i64, i64)>,
     lead_ms: i64,
     worker_sum_ms: i64,
     worker_wall_ms: i64,
@@ -170,8 +290,109 @@ struct RetroDraft {
     retry_count: usize,
     conflict_count: usize,
     tokens: Value,
+    workspace_breakdown: Vec<WorkspaceBreakdownItem>,
+    board_metrics: BoardMetrics,
+    watchdog_metrics: WatchdogMetrics,
+    rollover_metrics: RolloverMetrics,
     spans: Vec<TimelineSpan>,
     commands: Vec<CommandStat>,
+}
+
+struct AttemptWindow {
+    first_at: i64,
+    end_at: i64,
+    active_dur: i64,
+    sleep_dur: i64,
+    active_segments: Vec<(i64, i64)>,
+    sleep_segments: Vec<(i64, i64)>,
+    open_sleep_start: Option<i64>,
+    trailing_wake_at: Option<i64>,
+}
+
+fn analyze_attempt_window(group: &[&Value], origin: i64) -> AttemptWindow {
+    let first_at = group
+        .first()
+        .and_then(|r| r["at"].as_i64())
+        .unwrap_or(origin);
+    let mut active_segments: Vec<(i64, i64)> = Vec::new();
+    let mut sleep_segments: Vec<(i64, i64)> = Vec::new();
+    let mut active_start: Option<i64> = None;
+    let mut active_end: Option<i64> = None;
+    let mut active_cmd_sum = 0_i64;
+    let mut sleep_start: Option<i64> = None;
+    let mut last_event_at = first_at;
+    let mut trailing_wake_at: Option<i64> = None;
+
+    for row in group {
+        let at = row["at"].as_i64().unwrap_or(first_at);
+        last_event_at = last_event_at.max(at);
+        let ev = &row["event"];
+        if is_sleep_start_event(ev) {
+            if let Some(s) = active_start.take() {
+                let e = at.max(active_end.take().unwrap_or(s));
+                if e > s {
+                    active_segments.push((s, e));
+                }
+                active_cmd_sum = 0;
+            }
+            if sleep_start.is_none() {
+                sleep_start = Some(at);
+            }
+            trailing_wake_at = None;
+        } else if is_wake_event(ev) {
+            if let Some(ss) = sleep_start.take()
+                && at > ss
+            {
+                sleep_segments.push((ss, at));
+            }
+            if active_start.is_none() {
+                active_start = Some(at);
+                active_end = Some(at);
+                active_cmd_sum = 0;
+            }
+            trailing_wake_at = Some(at);
+        } else {
+            if let Some(ss) = sleep_start.take()
+                && at > ss
+            {
+                sleep_segments.push((ss, at));
+            }
+            if active_start.is_none() {
+                active_start = Some(at);
+                active_cmd_sum = 0;
+            }
+            active_end = Some(active_end.map_or(at, |prev| prev.max(at)));
+            if ev["kind"] != "verification_phase"
+                && let Some(dur) = ev["duration"].as_i64()
+            {
+                active_cmd_sum += dur.max(0);
+            }
+            trailing_wake_at = None;
+        }
+    }
+
+    if let Some(s) = active_start.take() {
+        let raw_end = active_end.take().unwrap_or(s);
+        let dur = (raw_end - s).max(active_cmd_sum);
+        let seg_end = s + dur;
+        last_event_at = last_event_at.max(seg_end);
+        if seg_end > s {
+            active_segments.push((s, seg_end));
+        }
+    }
+
+    let active_dur = union_span_ms(active_segments.clone());
+    let sleep_dur = union_span_ms(sleep_segments.clone());
+    AttemptWindow {
+        first_at,
+        end_at: last_event_at,
+        active_dur,
+        sleep_dur,
+        active_segments,
+        sleep_segments,
+        open_sleep_start: sleep_start,
+        trailing_wake_at,
+    }
 }
 
 fn union_span_ms(mut intervals: Vec<(i64, i64)>) -> i64 {
@@ -214,7 +435,13 @@ fn span_window(group: &[&Value], origin: i64) -> (i64, i64, i64) {
 
 fn finalize_retro(mut d: RetroDraft) -> Value {
     d.spans.sort_by_key(|s| (s.start_ms, s.exec_start_ms));
-    let observed = union_span_ms(d.spans.iter().map(|s| (s.start_ms, s.end_ms)).collect());
+    let mut observed_intervals: Vec<(i64, i64)> = d
+        .spans
+        .iter()
+        .map(|s| (s.start_ms, s.end_ms))
+        .collect();
+    observed_intervals.extend_from_slice(&d.sleep_rel_intervals);
+    let observed = union_span_ms(observed_intervals);
     let role_wall = |role| {
         union_span_ms(
             d.spans
@@ -246,6 +473,9 @@ fn finalize_retro(mut d: RetroDraft) -> Value {
     slow_commands.sort_by_key(|a| Reverse(a.duration_ms));
     slow_commands.truncate(12);
 
+    let sleep_only_wall_ms = (d.active_or_sleep_wall_ms - d.active_wall_ms).max(0);
+    let wait_only_wall_ms = (observed - d.active_or_sleep_wall_ms).max(0);
+
     let mut payload = json!({
         "kind": d.kind,
         "id": d.id,
@@ -257,7 +487,10 @@ fn finalize_retro(mut d: RetroDraft) -> Value {
             "activeWallMs": d.active_wall_ms,
             "leadWallMs": role_wall("lead"),
             "buildWallMs": role_wall("build"),
-            "waitOnlyWallMs": (observed - d.active_wall_ms).max(0),
+            "waitOnlyWallMs": wait_only_wall_ms,
+            "sleepOnlyWallMs": sleep_only_wall_ms,
+            "sleepMs": d.sleep_ms,
+            "sleepWallMs": d.sleep_wall_ms,
             "unobservedMs": (d.wall_ms - observed).max(0),
             "leadMs": d.lead_ms,
             "workerSumMs": d.worker_sum_ms,
@@ -274,6 +507,11 @@ fn finalize_retro(mut d: RetroDraft) -> Value {
             "declinedCommandCount": counts.declined_commands,
             "conflictCount": d.conflict_count
         },
+        "sleepMs": d.sleep_ms,
+        "workspaceBreakdown": d.workspace_breakdown,
+        "boardMetrics": d.board_metrics,
+        "watchdogMetrics": d.watchdog_metrics,
+        "rolloverMetrics": d.rollover_metrics,
         "spans": d.spans,
         "slowCommands": slow_commands,
         "failedCommands": failed_commands
@@ -343,6 +581,18 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
          WHERE e.requirement=? ORDER BY e.at,e.id",
         [session_id],
     )?;
+    let board_posts = rows(
+        db,
+        "SELECT id,author_kind,author_task_id,author_key,kind,pinned,created_at
+         FROM board_posts WHERE requirement=? ORDER BY id",
+        [session_id],
+    )?;
+    let board_cursors = rows(
+        db,
+        "SELECT task_id,sleep_after_post_id,wake_count,rework_wake_count,ping_pong_count,updated_at
+         FROM board_cursors WHERE requirement=? ORDER BY task_id",
+        [session_id],
+    )?;
 
     let enabled_tasks: Vec<&Value> = all_tasks
         .iter()
@@ -351,6 +601,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     let replaced_count = all_tasks.len().saturating_sub(enabled_tasks.len());
 
     let mut task_titles: HashMap<String, String> = HashMap::new();
+    let mut task_workspaces: HashMap<String, &'static str> = HashMap::new();
     let mut task_deps: HashMap<String, Vec<String>> = HashMap::new();
     let mut key_to_id: HashMap<String, String> = HashMap::new();
     for (idx, t) in all_tasks.iter().enumerate() {
@@ -361,6 +612,10 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("任务 {}", idx + 1));
         task_titles.insert(tid.clone(), title);
+        task_workspaces.insert(
+            tid.clone(),
+            normalize_workspace(def["workspace"].as_str()),
+        );
         if t["enabled"].as_i64().unwrap_or(0) == 1 {
             if let Some(pk) = t["plan_key"].as_str() {
                 key_to_id.insert(pk.to_owned(), tid.clone());
@@ -376,13 +631,32 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         }
     }
 
+    let mut cursor_by_task: HashMap<&str, &Value> = HashMap::new();
+    for cur in &board_cursors {
+        if let Some(tid) = cur["task_id"].as_str() {
+            cursor_by_task.insert(tid, cur);
+        }
+    }
+
     let mut origin = i64::MAX;
     let mut last_at = 0_i64;
     let mut cmd_map: BTreeMap<(String, String, String), CommandStat> = BTreeMap::new();
     let mut cmd_seq = 0_usize;
     let mut sys_groups: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     let mut task_rows: HashMap<&str, BTreeMap<String, Vec<&Value>>> = HashMap::new();
+    let mut task_unscoped_lifecycle: HashMap<&str, Vec<&Value>> = HashMap::new();
     let mut legacy_attempts: HashMap<&str, i64> = HashMap::new();
+    let mut timeline_wake_counts: HashMap<&str, usize> = HashMap::new();
+    let mut timeline_rework_wake_counts: HashMap<&str, usize> = HashMap::new();
+    let mut unscoped_wake_count = 0_usize;
+    let mut unscoped_rework_wake_count = 0_usize;
+    let mut watchdog_metrics = WatchdogMetrics::default();
+    let mut circuit_breaker_count = 0_usize;
+    let mut circuit_breakers_by_reason: BTreeMap<String, usize> = BTreeMap::new();
+    let mut worker_proactive_count = 0_usize;
+    let mut compact_recovery_count = 0_usize;
+    let mut hot_extract_count = 0_usize;
+    let mut deterministic_count = 0_usize;
 
     for row in &timeline {
         let at = row["at"].as_i64().unwrap_or(0);
@@ -391,12 +665,89 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             last_at = last_at.max(at);
         }
         let ev = &row["event"];
-        let tid = row["task"].as_str();
-        let attempt = match (tid, row["attempt"].as_str()) {
+        let kind = ev["kind"].as_str();
+        let tid = event_task_id(row);
+
+        if kind == Some("watchdog") {
+            watchdog_metrics.total_events += 1;
+            let incident = ev["incident"]
+                .as_str()
+                .or_else(|| ev["issue"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            *watchdog_metrics
+                .by_incident
+                .entry(incident.to_owned())
+                .or_default() += 1;
+            if ACTIVE_STALL_INCIDENTS.contains(&incident) {
+                watchdog_metrics.active_stall_events += 1;
+            }
+            if let Some(level) = ev["level"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *watchdog_metrics
+                    .by_level
+                    .entry(level.to_owned())
+                    .or_default() += 1;
+                if level == "L3" {
+                    watchdog_metrics.l3_pause_count += 1;
+                }
+            }
+        } else if matches!(kind, Some("board_breaker" | "board_circuit_breaker")) {
+            circuit_breaker_count += 1;
+            let reason = ev["reason"]["reason"]
+                .as_str()
+                .or_else(|| ev["reason"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            *circuit_breakers_by_reason
+                .entry(reason.to_owned())
+                .or_default() += 1;
+        } else if kind == Some("worker_context_rollover") {
+            if ev["trigger"].as_str() == Some("compact_recovery") {
+                compact_recovery_count += 1;
+            } else {
+                worker_proactive_count += 1;
+            }
+            match ev["source"].as_str() {
+                Some("hot_extract") => hot_extract_count += 1,
+                Some("deterministic") => deterministic_count += 1,
+                _ => {}
+            }
+        }
+
+        if is_wake_event(ev) {
+            let rework = ev["rework"] == true;
+            if let Some(tid) = tid {
+                *timeline_wake_counts.entry(tid).or_default() += 1;
+                if rework {
+                    *timeline_rework_wake_counts.entry(tid).or_default() += 1;
+                }
+            } else {
+                unscoped_wake_count += 1;
+                if rework {
+                    unscoped_rework_wake_count += 1;
+                }
+            }
+        }
+
+        if row["attempt"].is_null()
+            && let Some(tid) = tid
+            && (is_sleep_start_event(ev) || is_wake_event(ev))
+        {
+            task_unscoped_lifecycle.entry(tid).or_default().push(row);
+            continue;
+        }
+
+        let attempt = match (row["task"].as_str(), row["attempt"].as_str()) {
             (_, Some(attempt)) => attempt.to_owned(),
             (Some(tid), None) => {
                 if !matches!(
-                    ev["kind"].as_str(),
+                    kind,
                     Some(
                         "stage" | "command" | "verification_phase" | "summary" | "file_change"
                             | "error"
@@ -425,7 +776,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 });
             let exit = ev["exit"].as_i64();
             cmd_map.insert(
-                (tid.unwrap_or_default().to_owned(), attempt.clone(), op),
+                (row["task"].as_str().unwrap_or_default().to_owned(), attempt.clone(), op),
                 CommandStat {
                     owner: String::new(),
                     command: command.to_owned(),
@@ -439,7 +790,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 },
             );
         }
-        if let Some(tid) = tid {
+        if let Some(tid) = row["task"].as_str() {
             task_rows
                 .entry(tid)
                 .or_default()
@@ -571,6 +922,8 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             exec_start_ms: (exec_start - origin).max(0),
             end_ms: (end_at - origin).max(0),
             duration_ms: dur,
+            sleep_ms: None,
+            workspace: None,
             commands: cmd_counts
                 .get(&("", attempt.as_str()))
                 .copied()
@@ -629,26 +982,178 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     let mut worker_times: HashMap<String, (i64, i64, i64)> = HashMap::new();
     let mut round_earliest_worker_at: HashMap<i64, i64> = HashMap::new();
     let mut task_retries = 0_usize;
+    let mut extra_sleep_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut extra_sleep_count = 0_usize;
+    let mut extra_sleep_by_ws: HashMap<&'static str, i64> = HashMap::new();
 
-    let mut worker_runs = HashMap::new();
+    struct ResolvedRun<'a> {
+        attempt: &'a str,
+        window: AttemptWindow,
+        wake_ready_at: Option<i64>,
+    }
+
+    let mut worker_runs: HashMap<&str, Vec<ResolvedRun<'_>>> = HashMap::new();
     for t in &all_tasks {
         let tid = t["id"].as_str().unwrap_or_default();
+        let t_state = t["state"].as_str().unwrap_or("waiting");
+        let ws = task_workspaces.get(tid).copied().unwrap_or("worktree");
+        let cur = cursor_by_task.get(tid).copied();
+        let cur_is_sleeping = cur.is_some_and(|c| !c["sleep_after_post_id"].is_null());
+        let cur_updated_at = cur.and_then(|c| c["updated_at"].as_i64()).unwrap_or(0);
+        let unscoped = task_unscoped_lifecycle
+            .get(tid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
         let Some(attempts) = task_rows.get(tid) else {
+            // Task has no attempt rows in timeline; check unscoped sleep/wake or cursor sleep.
+            let mut open: Option<i64> = None;
+            let mut had_sleep = false;
+            for row in unscoped {
+                let at = row["at"].as_i64().unwrap_or(origin);
+                if is_sleep_start_event(&row["event"]) {
+                    if open.is_none() {
+                        open = Some(at);
+                    }
+                } else if is_wake_event(&row["event"])
+                    && let Some(ss) = open.take()
+                    && at > ss
+                {
+                    had_sleep = true;
+                    extra_sleep_count += 1;
+                    extra_sleep_intervals.push((ss, at));
+                    *extra_sleep_by_ws.entry(ws).or_default() += at - ss;
+                }
+            }
+            if let Some(ss) = open {
+                let end_bound = if t_state == "sleeping" || cur_is_sleeping {
+                    last_at.max(cur_updated_at)
+                } else if cur_updated_at > ss && cur_updated_at <= last_at {
+                    cur_updated_at
+                } else {
+                    ss
+                };
+                if end_bound > ss {
+                    extra_sleep_count += 1;
+                    extra_sleep_intervals.push((ss, end_bound));
+                    *extra_sleep_by_ws.entry(ws).or_default() += end_bound - ss;
+                }
+            } else if !had_sleep
+                && (t_state == "sleeping" || cur_is_sleeping)
+                && cur_updated_at > 0
+                && last_at > cur_updated_at
+            {
+                extra_sleep_count += 1;
+                extra_sleep_intervals.push((cur_updated_at, last_at));
+                *extra_sleep_by_ws.entry(ws).or_default() += last_at - cur_updated_at;
+            }
             continue;
         };
-        let mut runs: Vec<_> = attempts
+
+        let mut ordered_attempts: Vec<(&str, Vec<&Value>, i64, i64)> = attempts
             .iter()
-            .map(|(attempt, rows)| (attempt.as_str(), span_window(rows, origin)))
+            .map(|(attempt, rows)| {
+                let (first, last, _) = span_window(rows, origin);
+                (attempt.as_str(), rows.clone(), first, last)
+            })
             .collect();
-        runs.sort_by_key(|(id, (start, _, _))| (*start, *id));
+        ordered_attempts.sort_by_key(|(id, _, first, _)| (*first, *id));
+
+        // Attach unscoped sleep/wake events that fall strictly inside an attempt's span.
+        let mut inter_events: Vec<&Value> = Vec::new();
+        for &ev_row in unscoped {
+            let at = ev_row["at"].as_i64().unwrap_or(origin);
+            if let Some((_, rows, _, _)) = ordered_attempts
+                .iter_mut()
+                .find(|(_, _, first, last)| at >= *first && at <= *last)
+            {
+                rows.push(ev_row);
+                rows.sort_by_key(|r| (r["at"].as_i64().unwrap_or(0), r["id"].as_i64().unwrap_or(0)));
+            } else {
+                inter_events.push(ev_row);
+            }
+        }
+
+        let mut runs: Vec<ResolvedRun<'_>> = ordered_attempts
+            .into_iter()
+            .map(|(attempt, rows, _, _)| ResolvedRun {
+                attempt,
+                window: analyze_attempt_window(&rows, origin),
+                wake_ready_at: None,
+            })
+            .collect();
+
+        // Reconcile cross-attempt sleep intervals and trailing ongoing sleeps.
+        for i in 0..runs.len() {
+            let cur_end = runs[i].window.end_at;
+            let next_start = runs.get(i + 1).map(|r| r.window.first_at);
+            let mut open_sleep = runs[i].window.open_sleep_start.take();
+            let mut last_wake = runs[i].window.trailing_wake_at;
+
+            for &ev_row in &inter_events {
+                let at = ev_row["at"].as_i64().unwrap_or(origin);
+                if at < cur_end {
+                    continue;
+                }
+                if next_start.is_some_and(|ns| at > ns) {
+                    continue;
+                }
+                if is_sleep_start_event(&ev_row["event"]) {
+                    if open_sleep.is_none() {
+                        open_sleep = Some(at);
+                    }
+                } else if is_wake_event(&ev_row["event"]) {
+                    if let Some(ss) = open_sleep.take()
+                        && at > ss
+                    {
+                        runs[i].window.sleep_segments.push((ss, at));
+                        runs[i].window.end_at = runs[i].window.end_at.max(at);
+                    }
+                    last_wake = Some(at);
+                }
+            }
+
+            if let Some(ss) = open_sleep.take() {
+                let close_at = if let Some(ns) = next_start {
+                    ns
+                } else if t_state == "sleeping" || cur_is_sleeping {
+                    last_at.max(cur_updated_at)
+                } else if cur_updated_at > ss && cur_updated_at <= last_at {
+                    cur_updated_at
+                } else {
+                    ss
+                };
+                if close_at > ss {
+                    runs[i].window.sleep_segments.push((ss, close_at));
+                    runs[i].window.end_at = runs[i].window.end_at.max(close_at);
+                }
+            } else if i + 1 == runs.len()
+                && runs[i].window.sleep_segments.is_empty()
+                && (t_state == "sleeping" || cur_is_sleeping)
+                && cur_updated_at >= runs[i].window.end_at
+                && last_at > cur_updated_at
+            {
+                runs[i].window.sleep_segments.push((cur_updated_at, last_at));
+                runs[i].window.end_at = runs[i].window.end_at.max(last_at);
+            }
+
+            runs[i].window.sleep_dur = union_span_ms(runs[i].window.sleep_segments.clone());
+            if let Some(wake_at) = last_wake
+                && let Some(next_run) = runs.get_mut(i + 1)
+                && wake_at <= next_run.window.first_at
+            {
+                next_run.wake_ready_at = Some(wake_at);
+            }
+        }
+
         task_retries += runs.len().saturating_sub(1);
-        let first_at = runs[0].1.0;
+        let first_at = runs[0].window.first_at;
         let end_at = runs
             .iter()
-            .map(|(_, (_, end, _))| *end)
+            .map(|r| r.window.end_at)
             .max()
             .unwrap_or(first_at);
-        let dur = runs.iter().map(|(_, (_, _, duration))| *duration).sum();
+        let active_dur = runs.iter().map(|r| r.window.active_dur).sum();
         if let Some(src) = t["source"].as_i64() {
             round_earliest_worker_at
                 .entry(src)
@@ -656,7 +1161,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 .or_insert(first_at);
         }
         last_at = last_at.max(end_at);
-        worker_times.insert(tid.to_owned(), (first_at, end_at, dur));
+        worker_times.insert(tid.to_owned(), (first_at, end_at, active_dur));
         worker_runs.insert(tid, runs);
     }
 
@@ -691,24 +1196,38 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
 
     let mut worker_sum_ms = 0_i64;
     let mut wait_ms_total = 0_i64;
+    let mut sleep_ms_total: i64 = extra_sleep_intervals.iter().map(|(s, e)| (e - s).max(0)).sum();
+    let mut sleep_count = extra_sleep_count;
     let mut worker_intervals = Vec::new();
+    let mut all_sleep_intervals = extra_sleep_intervals;
     let mut succeeded_tasks = 0_usize;
     let mut failed_tasks = 0_usize;
+    let mut ws_task_counts: HashMap<&'static str, (usize, usize, usize)> = HashMap::new();
+    let mut ws_active_ms: HashMap<&'static str, i64> = HashMap::new();
+    let mut ws_active_intervals: HashMap<&'static str, Vec<(i64, i64)>> = HashMap::new();
+    let mut ws_sleep_ms: HashMap<&'static str, i64> = extra_sleep_by_ws;
 
     let mut run_count = 0;
     for (idx, t) in all_tasks.iter().enumerate() {
         let tid = t["id"].as_str().unwrap_or_default().to_owned();
         let t_state = t["state"].as_str().unwrap_or("waiting");
-        if t["enabled"] == 1 && t_state == "artifact_ready" {
-            succeeded_tasks += 1;
-        } else if t["enabled"] == 1 && t_state == "failed" {
-            failed_tasks += 1;
+        let ws = task_workspaces.get(&tid).copied().unwrap_or("worktree");
+        if t["enabled"] == 1 {
+            let entry = ws_task_counts.entry(ws).or_default();
+            entry.0 += 1;
+            if t_state == "artifact_ready" {
+                succeeded_tasks += 1;
+                entry.1 += 1;
+            } else if t_state == "failed" {
+                failed_tasks += 1;
+                entry.2 += 1;
+            }
         }
         let Some(runs) = worker_runs.get(tid.as_str()) else {
             continue;
         };
         run_count += runs.len();
-        let exec_start = runs[0].1.0;
+        let first_exec_start = runs[0].window.first_at;
         let created_at = t["created_at"].as_i64().unwrap_or(0);
         let mut ready_at = if created_at > 0 {
             created_at
@@ -716,7 +1235,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
             t["source"]
                 .as_i64()
                 .and_then(|src| round_earliest_worker_at.get(&src).copied())
-                .unwrap_or(exec_start)
+                .unwrap_or(first_exec_start)
         };
         if let Some(deps) = task_deps.get(&tid) {
             let mut dep_end = 0_i64;
@@ -731,17 +1250,33 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 ready_at = ready_at.max(dep_end);
             }
         }
-        for (i, (attempt, (exec_start, end_at, dur))) in runs.iter().copied().enumerate() {
+        for (i, run) in runs.iter().enumerate() {
+            let attempt = run.attempt;
+            let exec_start = run.window.first_at;
+            let end_at = run.window.end_at;
+            let dur = run.window.active_dur;
+            let sleep_dur = run.window.sleep_dur;
             let wait_ms = if i == 0 {
                 (exec_start - ready_at.max(origin)).max(0)
+            } else if let Some(wake_at) = run.wake_ready_at {
+                (exec_start - wake_at.max(origin)).max(0)
             } else {
                 0
             };
             let start_at = exec_start - wait_ms;
             worker_sum_ms += dur;
             wait_ms_total += wait_ms;
-            worker_intervals.push((exec_start, end_at));
-            active_intervals.push((exec_start, end_at));
+            sleep_ms_total += sleep_dur;
+            sleep_count += run.window.sleep_segments.len();
+            worker_intervals.extend_from_slice(&run.window.active_segments);
+            active_intervals.extend_from_slice(&run.window.active_segments);
+            all_sleep_intervals.extend_from_slice(&run.window.sleep_segments);
+            *ws_active_ms.entry(ws).or_default() += dur;
+            ws_active_intervals
+                .entry(ws)
+                .or_default()
+                .extend_from_slice(&run.window.active_segments);
+            *ws_sleep_ms.entry(ws).or_default() += sleep_dur;
             let title = task_titles
                 .get(&tid)
                 .cloned()
@@ -769,6 +1304,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                         "artifact_ready" => "done",
                         "failed" => "failed",
                         "stopped" => "stopped",
+                        "sleeping" => "sleeping",
                         "superseded" => "superseded",
                         _ => "running",
                     }
@@ -779,6 +1315,8 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 exec_start_ms: (exec_start - origin).max(0),
                 end_ms: (end_at - origin).max(0),
                 duration_ms: dur,
+                sleep_ms: (sleep_dur > 0).then_some(sleep_dur),
+                workspace: Some(ws),
                 commands: cmd_counts
                     .get(&(tid.as_str(), attempt))
                     .copied()
@@ -789,7 +1327,11 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     }
 
     let worker_wall_ms = union_span_ms(worker_intervals);
-    let active_wall_ms = union_span_ms(active_intervals);
+    let active_wall_ms = union_span_ms(active_intervals.clone());
+    let sleep_wall_ms = union_span_ms(all_sleep_intervals.clone());
+    let mut active_and_sleep = active_intervals;
+    active_and_sleep.extend_from_slice(&all_sleep_intervals);
+    let active_or_sleep_wall_ms = union_span_ms(active_and_sleep);
     let wall_ms = (last_at - origin).max(0);
     let structured_conflicts = timeline
         .iter()
@@ -810,6 +1352,104 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         )
     };
 
+    let mut token_collection = tokens::collect(
+        &timeline,
+        &task_titles,
+        &task_workspaces,
+        &build_attempts,
+        origin,
+    );
+
+    let workspace_breakdown: Vec<WorkspaceBreakdownItem> = WORKSPACE_KINDS
+        .iter()
+        .map(|&ws| {
+            let (task_count, succeeded, failed) = ws_task_counts.get(ws).copied().unwrap_or_default();
+            let active_wall = ws_active_intervals
+                .remove(ws)
+                .map(union_span_ms)
+                .unwrap_or(0);
+            WorkspaceBreakdownItem {
+                workspace: ws,
+                task_count,
+                succeeded_tasks: succeeded,
+                failed_tasks: failed,
+                success_rate: rate_3dp(succeeded, task_count),
+                active_ms: ws_active_ms.get(ws).copied().unwrap_or(0),
+                active_wall_ms: active_wall,
+                sleep_ms: ws_sleep_ms.get(ws).copied().unwrap_or(0),
+                tokens: token_collection
+                    .by_workspace
+                    .remove(ws)
+                    .unwrap_or_else(tokens::empty_bucket),
+            }
+        })
+        .collect();
+
+    let mut posts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut posts_by_author_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for post in &board_posts {
+        if let Some(kind) = post["kind"].as_str() {
+            *posts_by_kind.entry(kind.to_owned()).or_default() += 1;
+        }
+        if let Some(author_kind) = post["author_kind"].as_str() {
+            *posts_by_author_kind.entry(author_kind.to_owned()).or_default() += 1;
+        }
+    }
+
+    let mut wake_task_ids: HashSet<&str> = cursor_by_task.keys().copied().collect();
+    wake_task_ids.extend(timeline_wake_counts.keys().copied());
+    wake_task_ids.extend(timeline_rework_wake_counts.keys().copied());
+    let mut wake_count = unscoped_wake_count;
+    let mut rework_wake_count = unscoped_rework_wake_count;
+    for tid in wake_task_ids {
+        let cur_wake = cursor_by_task
+            .get(tid)
+            .and_then(|c| c["wake_count"].as_i64())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        let cur_rework = cursor_by_task
+            .get(tid)
+            .and_then(|c| c["rework_wake_count"].as_i64())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        wake_count += cur_wake.max(timeline_wake_counts.get(tid).copied().unwrap_or(0));
+        rework_wake_count += cur_rework.max(timeline_rework_wake_counts.get(tid).copied().unwrap_or(0));
+    }
+
+    let board_metrics = BoardMetrics {
+        post_count: board_posts.len(),
+        posts_by_kind,
+        posts_by_author_kind,
+        wake_count,
+        rework_wake_count,
+        sleep_count,
+        total_sleep_ms: sleep_ms_total,
+        sleep_wall_ms,
+        circuit_breaker_count,
+        circuit_breakers_by_reason,
+    };
+
+    let coordinator_capsule_count = token_collection.coordinator_capsule_count;
+    let proactive_count = worker_proactive_count + coordinator_capsule_count;
+    hot_extract_count += coordinator_capsule_count;
+    let rollover_metrics = RolloverMetrics {
+        total_count: proactive_count + compact_recovery_count,
+        proactive_count,
+        worker_proactive_count,
+        coordinator_capsule_count,
+        compact_recovery_count,
+        hot_extract_count,
+        deterministic_count,
+        fork_count: token_collection.fork_count,
+        tokens: token_collection.rollover_tokens,
+        proactive_tokens: token_collection.proactive_tokens,
+        compact_recovery_tokens: token_collection.compact_recovery_tokens,
+    };
+
+    let sleep_rel_intervals: Vec<(i64, i64)> = all_sleep_intervals
+        .iter()
+        .map(|&(s, e)| ((s - origin).max(0), (e - origin).max(0)))
+        .collect();
     Ok(finalize_retro(RetroDraft {
         kind: "repo",
         id: session_id.to_owned(),
@@ -819,6 +1459,10 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         error: session_error,
         wall_ms,
         active_wall_ms,
+        active_or_sleep_wall_ms,
+        sleep_ms: sleep_ms_total,
+        sleep_wall_ms,
+        sleep_rel_intervals,
         lead_ms,
         worker_sum_ms,
         worker_wall_ms,
@@ -830,7 +1474,11 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         failed_tasks,
         retry_count: replaced_count + task_retries,
         conflict_count,
-        tokens: tokens::collect(&timeline, &task_titles, &build_attempts, origin),
+        tokens: token_collection.tokens,
+        workspace_breakdown,
+        board_metrics,
+        watchdog_metrics,
+        rollover_metrics,
         spans,
         commands: cmd_map.into_values().collect(),
     }))
@@ -1312,6 +1960,489 @@ mod tests {
         assert_eq!(by_model[1]["input"], 2_000);
         assert_eq!(by_model[1]["cached"], 800);
         assert_eq!(by_model[1]["uncached"], 1_200);
+        Ok(())
+    }
+
+    #[test]
+    fn sleep_intervals_are_excluded_from_active_metrics_critical_path_and_speedup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        seed_session(&st, "s-sleep", "completed", None)?;
+
+        st.write_silent(|db| {
+            // t1 sleeps across attempts (1000 active + 3000 sleep + 200 wait + 800 active = 1800 active).
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t1', 's-sleep', 'api', ?, 0, 'artifact_ready', 1, 1000)",
+                [json!({"title": "接口实现", "dependsOn": [], "workspace": "worktree"}).to_string()],
+            )?;
+            // t2 runs concurrently with 2500 active and 0 sleep -> must win critical path over t1!
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t2', 's-sleep', 'docs', ?, 1, 'artifact_ready', 1, 1000)",
+                [json!({"title": "只读调研", "dependsOn": [], "workspace": "readonly"}).to_string()],
+            )?;
+            // t3 sleeps inside a single attempt (500 active + 2000 sleep + 500 active = 1000 active).
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t3', 's-sleep', 'direct-fix', ?, 2, 'artifact_ready', 1, 1000)",
+                [json!({"title": "原地修订", "dependsOn": [], "workspace": "direct"}).to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO board_cursors(requirement, task_id, wake_count, rework_wake_count, updated_at)
+                 VALUES('s-sleep', 't1', 1, 0, 5000)",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        // t1 attempt 1: active [1000, 2000], enters sleep at 2000.
+        push_event(&st, "s-sleep", Some("t1"), Some("a1"), 1000, &json!({"kind": "stage", "text": "准备工作区"}))?;
+        push_event(
+            &st,
+            "s-sleep",
+            Some("t1"),
+            Some("a1"),
+            2000,
+            &json!({"kind": "stage", "text": "休眠中：等待契约", "sleepAfterPostId": 1, "sleepWaitFor": ["docs"]}),
+        )?;
+        // Explicit wake event for t1 at 5000 (unscoped attempt), then attempt 2 runs [5200, 6000].
+        push_event(&st, "s-sleep", Some("t1"), None, 5000, &json!({"kind": "wake"}))?;
+        push_event(&st, "s-sleep", Some("t1"), Some("a2"), 5200, &json!({"kind": "stage", "text": "继续开发"}))?;
+        push_event(&st, "s-sleep", Some("t1"), Some("a2"), 6000, &json!({"kind": "summary", "text": "完成"}))?;
+
+        // t2: active [1000, 3500] = 2500ms.
+        push_event(&st, "s-sleep", Some("t2"), Some("b1"), 1000, &json!({"kind": "stage", "text": "只读分析中"}))?;
+        push_event(&st, "s-sleep", Some("t2"), Some("b1"), 3500, &json!({"kind": "summary", "text": "调研完成"}))?;
+
+        // t3: single attempt with in-attempt sleep [1500, 3500], active [1000, 1500] + [3500, 4000] = 1000ms.
+        push_event(&st, "s-sleep", Some("t3"), Some("c1"), 1000, &json!({"kind": "stage", "text": "捕获主工作区快照"}))?;
+        push_event(&st, "s-sleep", Some("t3"), Some("c1"), 1500, &json!({"kind": "sleep", "reason": "等待确认"}))?;
+        push_event(&st, "s-sleep", Some("t3"), Some("c1"), 3500, &json!({"kind": "wake"}))?;
+        push_event(&st, "s-sleep", Some("t3"), Some("c1"), 4000, &json!({"kind": "summary", "text": "已直改"}))?;
+
+        let payload = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-sleep"}),
+        )?;
+
+        // Total wall: [1000, 6000] = 5000ms.
+        // Active intervals: [1000, 2000], [5200, 6000], [1000, 3500], [1000, 1500], [3500, 4000]
+        // -> union = [1000, 4000] (3000) + [5200, 6000] (800) = 3800ms.
+        // Sleep intervals: [2000, 5000] (3000) and [1500, 3500] (2000)
+        // -> sum = 5000ms, union = [1500, 5000] = 3500ms.
+        // Active U Sleep = [1000, 5000] + [5200, 6000] = 4800ms -> sleepOnlyWallMs = 1000ms ([4000, 5000]).
+        // Wait: [5000, 5200] = 200ms -> waitOnlyWallMs = 200ms, unobservedMs = 0.
+        assert_eq!(payload["sleepMs"], 5000);
+        let m = &payload["metrics"];
+        assert_eq!(m["wallMs"], 5000);
+        assert_eq!(m["activeWallMs"], 3800);
+        assert_eq!(m["workerSumMs"], 1800 + 2500 + 1000);
+        assert_eq!(m["workerWallMs"], 3800);
+        assert_eq!(m["sleepMs"], 5000);
+        assert_eq!(m["sleepWallMs"], 3500);
+        assert_eq!(m["sleepOnlyWallMs"], 1000);
+        assert_eq!(m["waitMs"], 200);
+        assert_eq!(m["waitOnlyWallMs"], 200);
+        assert_eq!(m["unobservedMs"], 0);
+        // speedup = round(5300 / 3800 * 100) / 100 = 1.39
+        assert_eq!(m["speedup"], 1.39);
+
+        let spans = payload["spans"].as_array().expect("spans");
+        let t1_a1 = spans.iter().find(|s| s["id"] == "t1:a1").expect("t1:a1");
+        let t1_a2 = spans.iter().find(|s| s["id"] == "t1:a2").expect("t1:a2");
+        let t2 = spans.iter().find(|s| s["id"] == "t2").expect("t2");
+        let t3 = spans.iter().find(|s| s["id"] == "t3").expect("t3");
+
+        assert_eq!(t1_a1["durationMs"], 1000);
+        assert_eq!(t1_a1["sleepMs"], 3000);
+        assert_eq!(t1_a1["workspace"], "worktree");
+        assert_eq!(t1_a1["critical"], false);
+
+        assert_eq!(t1_a2["durationMs"], 800);
+        assert_eq!(t1_a2["waitMs"], 200);
+        assert!(t1_a2.get("sleepMs").is_none());
+        assert_eq!(t1_a2["critical"], false);
+
+        // t2 has active 2500 > t1 active 1800, so t2 must be the critical path!
+        assert_eq!(t2["durationMs"], 2500);
+        assert_eq!(t2["workspace"], "readonly");
+        assert!(t2.get("sleepMs").is_none());
+        assert_eq!(t2["critical"], true);
+
+        assert_eq!(t3["durationMs"], 1000);
+        assert_eq!(t3["sleepMs"], 2000);
+        assert_eq!(t3["workspace"], "direct");
+        assert_eq!(t3["critical"], false);
+
+        assert_eq!(payload["boardMetrics"]["wakeCount"], 2);
+        assert_eq!(payload["boardMetrics"]["sleepCount"], 2);
+        assert_eq!(payload["boardMetrics"]["totalSleepMs"], 5000);
+        assert_eq!(payload["boardMetrics"]["sleepWallMs"], 3500);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_breakdown_board_watchdog_and_rollover_metrics_aggregate_new_architecture_data()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        seed_session(&st, "s-arch", "merged", None)?;
+
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t-ro', 's-arch', 'ro', ?, 0, 'artifact_ready', 1, 1000)",
+                [json!({"title": "只读排查", "dependsOn": [], "workspace": "readonly"}).to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t-dir-ok', 's-arch', 'dir-ok', ?, 1, 'artifact_ready', 1, 1000)",
+                [json!({"title": "直改成功", "dependsOn": [], "workspace": "direct"}).to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t-dir-fail', 's-arch', 'dir-fail', ?, 2, 'failed', 1, 1000)",
+                [json!({"title": "直改失败", "dependsOn": [], "workspace": "direct"}).to_string()],
+            )?;
+            // Omit workspace -> defaults to "worktree".
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t-wt', 's-arch', 'wt', ?, 3, 'artifact_ready', 1, 1000)",
+                [json!({"title": "默认隔离任务", "dependsOn": []}).to_string()],
+            )?;
+
+            db.execute(
+                "INSERT INTO task_runs(attempt, task, thread, untracked, inputs, provider, session_model)
+                 VALUES('a-ro', 't-ro', 'th-ro', '[]', '[]', 'codex', 'gpt-5')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO task_runs(attempt, task, thread, untracked, inputs, provider, session_model)
+                 VALUES('a-dir', 't-dir-ok', 'th-dir-2', '[]', '[]', 'codex', 'gpt-5')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO task_runs(attempt, task, thread, untracked, inputs, provider, session_model)
+                 VALUES('a-wt', 't-wt', 'th-wt-child', '[]', '[]', 'antigravity', 'gemini-pro')",
+                [],
+            )?;
+
+            // Seed board_posts across kinds and authors.
+            db.execute(
+                "INSERT INTO board_posts(requirement, rev, author_kind, author_task_id, author_key, kind, body, pinned, created_at)
+                 VALUES('s-arch', 1, 'coordinator', NULL, 'coordinator', 'contract', '共享契约', 1, 1050)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO board_posts(requirement, rev, author_kind, author_task_id, author_key, kind, body, pinned, created_at)
+                 VALUES('s-arch', 1, 'worker', 't-ro', 'ro', 'handoff', '调研结论', 0, 1400)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO board_posts(requirement, rev, author_kind, author_task_id, author_key, kind, body, pinned, created_at)
+                 VALUES('s-arch', 1, 'worker', 't-dir-ok', 'dir-ok', 'question', '确认路径', 0, 1500)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO board_posts(requirement, rev, author_kind, author_task_id, author_key, kind, body, pinned, created_at)
+                 VALUES('s-arch', 1, 'system', NULL, 'system', 'blocker', '熔断通知', 0, 2200)",
+                [],
+            )?;
+
+            // Seed board_cursors with wake & rework counts.
+            db.execute(
+                "INSERT INTO board_cursors(requirement, task_id, wake_count, rework_wake_count, updated_at)
+                 VALUES('s-arch', 't-dir-ok', 2, 1, 2000)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO board_cursors(requirement, task_id, wake_count, rework_wake_count, updated_at)
+                 VALUES('s-arch', 't-wt', 1, 0, 2100)",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        // Coordinator capsule proactive rollover call.
+        push_event(
+            &st,
+            "s-arch",
+            None,
+            Some("lead-1"),
+            1000,
+            &json!({
+                "kind": "coordinator_call",
+                "syncMode": "capsule",
+                "purpose": "capsule",
+                "provider": "codex",
+                "model": "gpt-5",
+                "input": 4000,
+                "cached": 3000,
+                "output": 400
+            }),
+        )?;
+
+        // Readonly task: 1000..1600, 1000 input / 200 cached / 100 output.
+        push_event(&st, "s-arch", Some("t-ro"), Some("a-ro"), 1000, &json!({"kind": "stage", "text": "只读分析中"}))?;
+        push_event(&st, "s-arch", Some("t-ro"), Some("a-ro"), 1600, &json!({"kind": "usage", "input": 1000, "cached": 200, "output": 100}))?;
+
+        // Direct task: pre-rollover usage + turn_status, then compact_recovery rollover, then post-rollover usage + turn_status.
+        push_event(&st, "s-arch", Some("t-dir-ok"), Some("a-dir"), 1200, &json!({"kind": "stage", "text": "捕获主工作区快照"}))?;
+        push_event(&st, "s-arch", Some("t-dir-ok"), Some("a-dir"), 1500, &json!({"kind": "usage", "input": 5000, "cached": 1000, "output": 500}))?;
+        push_event(&st, "s-arch", Some("t-dir-ok"), Some("a-dir"), 1510, &json!({"kind": "turn_status", "thread": "th-dir-1", "turnId": "turn-1"}))?;
+        push_event(
+            &st,
+            "s-arch",
+            Some("t-dir-ok"),
+            Some("a-dir"),
+            1700,
+            &json!({
+                "kind": "worker_context_rollover",
+                "trigger": "compact_recovery",
+                "source": "deterministic",
+                "reason": "context_overflow",
+                "workspace": "direct",
+                "recoveryCount": 1
+            }),
+        )?;
+        push_event(&st, "s-arch", Some("t-dir-ok"), Some("a-dir"), 2200, &json!({"kind": "usage", "input": 2000, "cached": 500, "output": 300}))?;
+        push_event(&st, "s-arch", Some("t-dir-ok"), Some("a-dir"), 2210, &json!({"kind": "turn_status", "thread": "th-dir-2", "turnId": "turn-2"}))?;
+
+        // Worktree task: codex_fork + proactive 75% rollover (hot_extract) + post-rollover usage.
+        push_event(
+            &st,
+            "s-arch",
+            Some("t-wt"),
+            Some("a-wt"),
+            1300,
+            &json!({
+                "kind": "codex_fork",
+                "forkFrom": "a-ro",
+                "parentThread": "th-ro",
+                "lastTurnId": "turn-ro",
+                "thread": "th-wt-child",
+                "inheritedUsage": {"input": 9999, "cached": 4000, "output": 800}
+            }),
+        )?;
+        push_event(
+            &st,
+            "s-arch",
+            Some("t-wt"),
+            Some("a-wt"),
+            1400,
+            &json!({
+                "kind": "worker_context_rollover",
+                "trigger": "proactive",
+                "source": "hot_extract",
+                "reason": "proactive_threshold",
+                "workspace": "worktree",
+                "used": 160000,
+                "size": 200000,
+                "recoveryCount": 0
+            }),
+        )?;
+        push_event(&st, "s-arch", Some("t-wt"), Some("a-wt"), 2500, &json!({"kind": "usage", "input": 3000, "cached": 1200, "output": 600, "inputIncludesCache": true}))?;
+
+        // Circuit breaker event.
+        push_event(
+            &st,
+            "s-arch",
+            None,
+            None,
+            2200,
+            &json!({
+                "kind": "board_breaker",
+                "rev": 1,
+                "key": "wake:t-dir-ok",
+                "reason": {"reason": "wakeLimit", "taskId": "t-dir-ok", "targetKey": "dir-ok", "wakeCount": 6, "limit": 6}
+            }),
+        )?;
+
+        // Watchdog events: existing `issue` + all 3 new Contract #136 `incident` strings.
+        push_event(
+            &st,
+            "s-arch",
+            None,
+            None,
+            2300,
+            &json!({"kind": "watchdog", "level": "L1", "issue": "sleep_timeout"}),
+        )?;
+        push_event(
+            &st,
+            "s-arch",
+            None,
+            None,
+            2350,
+            &json!({"kind": "watchdog", "level": "L1", "incident": "repeated_command_failure_loop"}),
+        )?;
+        push_event(
+            &st,
+            "s-arch",
+            None,
+            None,
+            2400,
+            &json!({"kind": "watchdog", "level": "L2", "incident": "active_worker_stall"}),
+        )?;
+        push_event(
+            &st,
+            "s-arch",
+            None,
+            None,
+            2450,
+            &json!({"kind": "watchdog", "level": "L3", "incident": "excessive_context_rollover"}),
+        )?;
+
+        let payload = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-arch"}),
+        )?;
+
+        // Total session tokens: 4000(lead) + 1000(ro) + 5000(dir pre) + 2000(dir compact) + 3000(wt) = 15000 input
+        // Proves codex_fork inheritedUsage (9999) is NOT double-counted and post-rollover usage (2000) is NOT dropped!
+        assert_eq!(payload["metrics"]["tokens"]["input"], 15000);
+        assert_eq!(payload["metrics"]["tokens"]["output"], 1900);
+
+        // Workspace breakdown checks.
+        let ws = payload["workspaceBreakdown"]
+            .as_array()
+            .expect("workspaceBreakdown array");
+        assert_eq!(ws.len(), 3);
+        let ro = &ws[0];
+        let direct = &ws[1];
+        let wt = &ws[2];
+        assert_eq!(ro["workspace"], "readonly");
+        assert_eq!(ro["taskCount"], 1);
+        assert_eq!(ro["succeededTasks"], 1);
+        assert_eq!(ro["failedTasks"], 0);
+        assert_eq!(ro["successRate"], 1.0);
+        assert_eq!(ro["activeMs"], 600);
+        assert_eq!(ro["tokens"]["input"], 1000);
+        assert_eq!(ro["tokens"]["output"], 100);
+        assert_eq!(ro["tokens"]["byModel"].as_array().unwrap().len(), 1);
+
+        assert_eq!(direct["workspace"], "direct");
+        assert_eq!(direct["taskCount"], 2);
+        assert_eq!(direct["succeededTasks"], 1);
+        assert_eq!(direct["failedTasks"], 1);
+        assert_eq!(direct["successRate"], 0.5);
+        assert_eq!(direct["activeMs"], 1010);
+        assert_eq!(direct["tokens"]["input"], 7000);
+        assert_eq!(direct["tokens"]["output"], 800);
+
+        assert_eq!(wt["workspace"], "worktree");
+        assert_eq!(wt["taskCount"], 1);
+        assert_eq!(wt["succeededTasks"], 1);
+        assert_eq!(wt["successRate"], 1.0);
+        assert_eq!(wt["tokens"]["input"], 3000);
+        assert_eq!(wt["tokens"]["output"], 600);
+        assert_eq!(wt["tokens"]["byModel"][0]["provider"], "antigravity");
+        assert_eq!(wt["tokens"]["byModel"][0]["model"], "gemini-pro");
+
+        // Board metrics checks.
+        let bm = &payload["boardMetrics"];
+        assert_eq!(bm["postCount"], 4);
+        assert_eq!(bm["postsByKind"]["contract"], 1);
+        assert_eq!(bm["postsByKind"]["handoff"], 1);
+        assert_eq!(bm["postsByKind"]["question"], 1);
+        assert_eq!(bm["postsByKind"]["blocker"], 1);
+        assert_eq!(bm["postsByAuthorKind"]["worker"], 2);
+        assert_eq!(bm["wakeCount"], 3);
+        assert_eq!(bm["reworkWakeCount"], 1);
+        assert_eq!(bm["circuitBreakerCount"], 1);
+        assert_eq!(bm["circuitBreakersByReason"]["wakeLimit"], 1);
+
+        // Watchdog metrics checks.
+        let wm = &payload["watchdogMetrics"];
+        assert_eq!(wm["totalEvents"], 4);
+        assert_eq!(wm["activeStallEvents"], 3);
+        assert_eq!(wm["l3PauseCount"], 1);
+        assert_eq!(wm["byIncident"]["sleep_timeout"], 1);
+        assert_eq!(wm["byIncident"]["repeated_command_failure_loop"], 1);
+        assert_eq!(wm["byIncident"]["active_worker_stall"], 1);
+        assert_eq!(wm["byIncident"]["excessive_context_rollover"], 1);
+        assert_eq!(wm["byLevel"]["L1"], 2);
+        assert_eq!(wm["byLevel"]["L2"], 1);
+        assert_eq!(wm["byLevel"]["L3"], 1);
+
+        // Rollover metrics checks.
+        let rm = &payload["rolloverMetrics"];
+        assert_eq!(rm["totalCount"], 3);
+        assert_eq!(rm["proactiveCount"], 2);
+        assert_eq!(rm["workerProactiveCount"], 1);
+        assert_eq!(rm["coordinatorCapsuleCount"], 1);
+        assert_eq!(rm["compactRecoveryCount"], 1);
+        assert_eq!(rm["hotExtractCount"], 2);
+        assert_eq!(rm["deterministicCount"], 1);
+        assert_eq!(rm["forkCount"], 1);
+        // Proactive rollover tokens: 4000(lead capsule) + 3000(wt proactive) = 7000 input, 1000 output.
+        assert_eq!(rm["proactiveTokens"]["input"], 7000);
+        assert_eq!(rm["proactiveTokens"]["output"], 1000);
+        // Compact recovery tokens: 2000 input, 300 output (pre-rollover 5000 excluded!).
+        assert_eq!(rm["compactRecoveryTokens"]["input"], 2000);
+        assert_eq!(rm["compactRecoveryTokens"]["output"], 300);
+        // Combined rollover tokens: 9000 input, 1300 output.
+        assert_eq!(rm["tokens"]["input"], 9000);
+        assert_eq!(rm["tokens"]["output"], 1300);
+        Ok(())
+    }
+
+    #[test]
+    fn ongoing_sleeping_task_closes_at_session_end_and_marks_sleeping_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        seed_session(&st, "s-still-sleep", "paused", Some("Watchdog L3 暂停"))?;
+
+        st.write_silent(|db| {
+            db.execute(
+                "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, enabled, created_at)
+                 VALUES('t1', 's-still-sleep', 'api', ?, 0, 'sleeping', 1, 1000)",
+                [json!({"title": "休眠任务", "dependsOn": [], "workspace": "worktree"}).to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO board_cursors(requirement, task_id, sleep_after_post_id, sleep_reason, updated_at)
+                 VALUES('s-still-sleep', 't1', 5, '等待上游', 2000)",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        push_event(&st, "s-still-sleep", Some("t1"), Some("a1"), 1000, &json!({"kind": "stage", "text": "准备工作区"}))?;
+        push_event(
+            &st,
+            "s-still-sleep",
+            Some("t1"),
+            Some("a1"),
+            2000,
+            &json!({"kind": "stage", "text": "休眠中：等待上游", "sleepAfterPostId": 5}),
+        )?;
+        push_event(
+            &st,
+            "s-still-sleep",
+            None,
+            None,
+            7000,
+            &json!({"kind": "watchdog", "level": "L3", "issue": "sleep_timeout"}),
+        )?;
+
+        let payload = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-still-sleep"}),
+        )?;
+        assert_eq!(payload["sleepMs"], 5000);
+        assert_eq!(payload["metrics"]["wallMs"], 6000);
+        assert_eq!(payload["metrics"]["activeWallMs"], 1000);
+        assert_eq!(payload["metrics"]["sleepOnlyWallMs"], 5000);
+        assert_eq!(payload["metrics"]["unobservedMs"], 0);
+        let span = &payload["spans"][0];
+        assert_eq!(span["state"], "sleeping");
+        assert_eq!(span["durationMs"], 1000);
+        assert_eq!(span["sleepMs"], 5000);
+        assert_eq!(payload["boardMetrics"]["sleepCount"], 1);
+        assert_eq!(payload["watchdogMetrics"]["l3PauseCount"], 1);
         Ok(())
     }
 }

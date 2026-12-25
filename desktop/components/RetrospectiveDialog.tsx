@@ -1,4 +1,4 @@
-import {batch,cleanup,Clipboard,computed,linkedSignal,reduceMotion,resource,signal,Text,untracked,View,type Signal,type ViewStyle} from 'nsh';
+import {batch,cleanup,Clipboard,computed,effect,linkedSignal,reduceMotion,resource,signal,Storage,Text,untracked,View,type Signal,type ViewStyle} from 'nsh';
 import {Table,TableBody,TableCell,TableHead,TableHeader,TableRow} from 'nsh/base';
 import {Bar,Grid,Plot,PlotAxis,type ColorScale,type PlotMotion} from 'nsh/base/plot';
 import {formatAccessError,type RequestFn} from '../../shared/request';
@@ -8,12 +8,73 @@ import {
   repoMemoryKindLabel,type RepoMemory,type RepoMemoryKind,type RepoMemoryTab
 } from '../store/repoMemoryStore';
 import {TokenAnalysis,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenRole} from './TokenAnalysis';
+import {estimateTokenCost,formatTokenCost,type TokenCostModel} from './TokenCost';
 import {
   Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
   captionClass,chatType,codeFont,color,createRetainedValue,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,withAlpha,type SemanticTone
 } from '../../shared/ui';
 
 export type RetroTarget={kind:'repo';id:string;root:string};
+export type RetroWorkspaceKind='readonly'|'direct'|'worktree';
+
+export type RetroTokenBucket={
+  records:number;
+  recorded:boolean;
+  input:number|null;
+  cached:number|null;
+  output:number|null;
+  total:number|null;
+  uncached:number|null;
+  cacheHitRate:number|null;
+  byModel?:TokenCostModel[];
+};
+
+export type RetroWorkspaceBreakdown={
+  workspace:RetroWorkspaceKind;
+  taskCount:number;
+  succeededTasks:number;
+  failedTasks:number;
+  successRate:number|null;
+  activeMs:number;
+  activeWallMs:number;
+  sleepMs:number;
+  tokens?:RetroTokenBucket|null;
+};
+
+export type RetroBoardMetrics={
+  postCount:number;
+  postsByKind:Record<string,number>;
+  postsByAuthorKind?:Record<string,number>;
+  wakeCount:number;
+  reworkWakeCount:number;
+  sleepCount:number;
+  totalSleepMs:number;
+  sleepWallMs?:number;
+  circuitBreakerCount:number;
+  circuitBreakersByReason?:Record<string,number>;
+};
+
+export type RetroWatchdogMetrics={
+  totalEvents:number;
+  byIncident:Record<string,number>;
+  byLevel?:Record<string,number>;
+  activeStallEvents?:number;
+  l3PauseCount?:number;
+};
+
+export type RetroRolloverMetrics={
+  totalCount:number;
+  proactiveCount:number;
+  workerProactiveCount?:number;
+  coordinatorCapsuleCount?:number;
+  compactRecoveryCount:number;
+  hotExtractCount?:number;
+  deterministicCount?:number;
+  forkCount?:number;
+  tokens?:RetroTokenBucket|null;
+  proactiveTokens?:RetroTokenBucket|null;
+  compactRecoveryTokens?:RetroTokenBucket|null;
+};
 
 export type RetroSpan={
   id:string;
@@ -25,6 +86,8 @@ export type RetroSpan={
   execStartMs:number;
   endMs:number;
   durationMs:number;
+  sleepMs?:number;
+  workspace?:RetroWorkspaceKind;
   commandCount:number;
   failedCommands:number;
   declinedCommands?:number;
@@ -58,6 +121,9 @@ export type RetroData={
     leadWallMs?:number;
     buildWallMs?:number;
     waitOnlyWallMs?:number;
+    sleepOnlyWallMs?:number;
+    sleepMs?:number;
+    sleepWallMs?:number;
     unobservedMs?:number;
     leadMs:number;
     workerSumMs:number;
@@ -75,10 +141,125 @@ export type RetroData={
     conflictCount:number;
     tokens?:RetroTokens|null;
   };
+  sleepMs?:number;
+  workspaceBreakdown?:RetroWorkspaceBreakdown[];
+  boardMetrics?:RetroBoardMetrics|null;
+  watchdogMetrics?:RetroWatchdogMetrics|null;
+  rolloverMetrics?:RetroRolloverMetrics|null;
   spans:RetroSpan[];
   slowCommands:RetroCommandStat[];
   failedCommands:RetroCommandStat[];
 };
+
+type SavedTokenPrices=Record<string,{input:number;cached:number;output:number}>;
+const TOKEN_PRICE_STORAGE_KEY='token-prices-usd/v1';
+
+async function loadSavedTokenPrices():Promise<SavedTokenPrices|null>{
+  try{
+    const raw=await Storage.getItem(TOKEN_PRICE_STORAGE_KEY);
+    if(raw==null)return null;
+    const parsed=JSON.parse(raw);
+    return parsed && typeof parsed==='object' && !Array.isArray(parsed)
+      ? parsed as SavedTokenPrices
+      : null;
+  }catch{
+    return null;
+  }
+}
+
+export function workspaceLabel(workspace:RetroWorkspaceKind,short=false):string{
+  switch(workspace){
+    case 'readonly':return short?'只读':'只读 (readonly)';
+    case 'direct':return short?'直改':'主工作区 (direct)';
+    case 'worktree':return short?'隔离':'隔离工作区 (worktree)';
+  }
+}
+
+export function boardPostKindLabel(kind:string):string{
+  switch(kind){
+    case 'contract':return '契约';
+    case 'decision':return '裁决';
+    case 'question':return '提问';
+    case 'answer':return '答复';
+    case 'request':return '请求';
+    case 'handoff':return '交接';
+    case 'blocker':return '阻塞';
+    case 'status':return '进展';
+    case 'notice':return '通知';
+    default:return kind;
+  }
+}
+
+export function breakerReasonLabel(reason:string):string{
+  switch(reason){
+    case 'taskPostLimit':return '单任务发帖上限';
+    case 'sessionPostLimit':return '会话发帖上限';
+    case 'wakeLimit':return '唤醒次数上限';
+    case 'reworkWakeLimit':return '返工唤醒上限';
+    case 'pingPongLimit':return 'A-B 乒乓熔断';
+    default:return reason;
+  }
+}
+
+export function watchdogIncidentLabel(incident:string):string{
+  switch(incident){
+    case 'wait_cycle':return '互等环路';
+    case 'orphan_sleep':return '孤儿休眠';
+    case 'all_sleeping_deadlock':return '全员休眠死锁';
+    case 'sleep_timeout':return '休眠超时';
+    case 'unresolved_blocker':return '未决阻塞';
+    case 'repeated_command_failure_loop':return '命令重复失败空转';
+    case 'active_worker_stall':return '活跃任务空转';
+    case 'excessive_context_rollover':return '高频上下文重开';
+    default:return incident;
+  }
+}
+
+export function effectiveSleepMs(d:RetroData):number{
+  return Math.max(0,d.sleepMs??d.metrics.sleepMs??d.boardMetrics?.totalSleepMs??0);
+}
+
+function formatCompactTokens(bucket?:RetroTokenBucket|null):string{
+  if(!bucket?.recorded)return '未记录';
+  const n=bucket.total;
+  if(n==null)return '数据不完整';
+  if(n>=1_000_000)return (n/1_000_000).toFixed(2)+'M';
+  if(n>=1000)return (n/1000).toFixed(1)+'k';
+  return String(n);
+}
+
+function formatPercentRate(rate:number|null|undefined):string{
+  if(rate==null)return '--';
+  if(rate>0 && rate<0.001)return '<0.1%';
+  return Math.round(rate*1000)/10+'%';
+}
+
+export function estimateBucketCost(
+  bucket:RetroTokenBucket|null|undefined,
+  prices:SavedTokenPrices|null
+):string|null{
+  if(!prices || !Object.keys(prices).length || !bucket?.byModel?.length)return null;
+  const estimate=estimateTokenCost(bucket.byModel,prices);
+  return estimate.total==null?null:formatTokenCost(estimate.total);
+}
+
+export function activeWorkspaceBreakdown(d:RetroData):RetroWorkspaceBreakdown[]{
+  return (d.workspaceBreakdown??[]).filter(
+    ws=>ws.taskCount>0 || ws.activeMs>0 || ws.sleepMs>0 || (ws.tokens?.records??0)>0
+  );
+}
+
+export function hasBoardActivity(bm?:RetroBoardMetrics|null):boolean{
+  return !!bm && (bm.postCount>0 || bm.wakeCount>0 || bm.totalSleepMs>0 || bm.circuitBreakerCount>0);
+}
+
+export function hasRolloverActivity(rm?:RetroRolloverMetrics|null):boolean{
+  return !!rm && (rm.totalCount>0 || (rm.forkCount??0)>0 || (rm.tokens?.records??0)>0);
+}
+
+function sortedCountEntries(map?:Record<string,number>):Array<[string,number]>{
+  return Object.entries(map??{}).filter(([,count])=>count>0).sort((a,b)=>b[1]-a[1] || a[0].localeCompare(b[0]));
+}
 
 function sharePercent(part:number,total:number){
   if(total<=0 || part<=0)return 0;
@@ -115,23 +296,66 @@ function commandSummary(m:RetroData['metrics']){
     (m.declinedCommandCount==null?'':`，拒绝 ${m.declinedCommandCount} 条`);
 }
 
-export function buildRetroMarkdown(d:RetroData):string{
+export function buildRetroMarkdown(d:RetroData,prices:SavedTokenPrices|null=null):string{
   const m=d.metrics;
+  const sleepMs=effectiveSleepMs(d);
+  const sleepOnlyWallMs=m.sleepOnlyWallMs??0;
   const lines:string[]=[
     `# 会话复盘：${d.title}`,
     `- 类型：仓库开发会话 | 状态：${d.state}`,
-    `- 总耗时：${formatDuration(m.wallMs)}${m.activeWallMs!=null && m.activeWallMs<m.wallMs?'（活跃执行 '+formatDuration(m.activeWallMs)+'）':''} | 协调员：${formatDuration(m.leadMs)} | 子任务累计：${formatDuration(m.workerSumMs)} | 并行提速：${m.speedup.toFixed(2)}x`,
-    `- 调度等待累计：${formatDuration(m.waitMs)}${m.buildMs>0?' | 候选处理累计：'+formatDuration(m.buildMs):''}`,
+    `- 总耗时：${formatDuration(m.wallMs)}${m.activeWallMs!=null && m.activeWallMs<m.wallMs?'（活跃执行 '+formatDuration(m.activeWallMs)+(sleepMs>0?'，已扣除休眠 '+formatDuration(sleepMs):'')+'）':''} | 协调员：${formatDuration(m.leadMs)} | 子任务累计：${formatDuration(m.workerSumMs)} | 并行提速：${m.speedup.toFixed(2)}x`,
+    `- 调度等待累计：${formatDuration(m.waitMs)}${sleepMs>0?' | 休眠等待累计：'+formatDuration(sleepMs):''}${m.buildMs>0?' | 候选处理累计：'+formatDuration(m.buildMs):''}`,
     `- 任务统计：${m.succeededTasks}/${m.taskCount} 成功，${m.failedTasks} 失败，${m.retryCount} 次重试/替换`,
     '- '+commandSummary(m)
   ];
-  if(m.waitOnlyWallMs!=null && m.unobservedMs!=null)lines.push('- 纯等待耗时 '+formatDuration(m.waitOnlyWallMs)+' | 空闲或未记录耗时 '+formatDuration(m.unobservedMs));
+  if(m.waitOnlyWallMs!=null && m.unobservedMs!=null){
+    lines.push('- 纯等待耗时 '+formatDuration(m.waitOnlyWallMs)+(sleepOnlyWallMs>0?' | 纯休眠耗时 '+formatDuration(sleepOnlyWallMs):'')+' | 空闲或未记录耗时 '+formatDuration(m.unobservedMs));
+  }
   lines.push('',tokenMarkdown(m.tokens));
+  const workspaces=activeWorkspaceBreakdown(d);
+  if(workspaces.length){
+    lines.push('','## 工作区模式分布');
+    for(const ws of workspaces){
+      const costText=estimateBucketCost(ws.tokens,prices);
+      lines.push(
+        `- ${workspaceLabel(ws.workspace)}：${ws.succeededTasks}/${ws.taskCount} 成功（${formatPercentRate(ws.successRate)}） | 活跃 ${formatDuration(ws.activeMs)}`
+        +(ws.sleepMs>0?` | 休眠 ${formatDuration(ws.sleepMs)}`:'')
+        +` | Token ${formatCompactTokens(ws.tokens)}`
+        +(costText?` | 估算费用 ${costText}`:'')
+      );
+    }
+  }
+  if(hasBoardActivity(d.boardMetrics)){
+    const bm=d.boardMetrics!;
+    lines.push('','## 公告板与休眠统计');
+    const kindSummary=sortedCountEntries(bm.postsByKind).map(([k,v])=>`${boardPostKindLabel(k)} ${v}`).join('，');
+    lines.push(`- 发帖：${bm.postCount} 条${kindSummary?'（'+kindSummary+'）':''}`);
+    lines.push(`- 唤醒：${bm.wakeCount} 次${bm.reworkWakeCount>0?'（返工唤醒 '+bm.reworkWakeCount+' 次）':''} | 休眠：${bm.sleepCount} 次，累计 ${formatDuration(bm.totalSleepMs)}`);
+    if(bm.circuitBreakerCount>0){
+      const reasonSummary=sortedCountEntries(bm.circuitBreakersByReason).map(([k,v])=>`${breakerReasonLabel(k)} ${v}`).join('，');
+      lines.push(`- 熔断：${bm.circuitBreakerCount} 次${reasonSummary?'（'+reasonSummary+'）':''}`);
+    }
+  }
+  if(d.watchdogMetrics && d.watchdogMetrics.totalEvents>0){
+    const wm=d.watchdogMetrics;
+    lines.push('','## Watchdog 守护事件');
+    const incSummary=sortedCountEntries(wm.byIncident).map(([k,v])=>`${watchdogIncidentLabel(k)} ${v}`).join('，');
+    const lvlSummary=sortedCountEntries(wm.byLevel).map(([k,v])=>`${k} ${v}`).join(' / ');
+    lines.push(`- 总事件：${wm.totalEvents} 次${wm.activeStallEvents?'（活跃空转 '+wm.activeStallEvents+' 次）':''}${wm.l3PauseCount?' | L3 暂停 '+wm.l3PauseCount+' 次':''}${lvlSummary?' | 分级 '+lvlSummary:''}`);
+    if(incSummary)lines.push(`- 分类：${incSummary}`);
+  }
+  if(hasRolloverActivity(d.rolloverMetrics)){
+    const rm=d.rolloverMetrics!;
+    const costText=estimateBucketCost(rm.tokens,prices);
+    lines.push('','## 上下文重开与派生');
+    lines.push(`- 75% 主动重开：${rm.proactiveCount} 次 | 超限恢复：${rm.compactRecoveryCount} 次${rm.forkCount?' | 线程派生：'+rm.forkCount+' 次':''}`);
+    lines.push(`- 重开 Token：${formatCompactTokens(rm.tokens)}（主动重开 ${formatCompactTokens(rm.proactiveTokens)} / 超限恢复 ${formatCompactTokens(rm.compactRecoveryTokens)}）${costText?' | 估算费用 '+costText:''}`);
+  }
   const critical=d.spans.filter(s=>s.critical);
   if(critical.length){
     lines.push('','## 关键路径');
     for(const s of critical){
-      lines.push(`- ${s.label}：执行 ${formatDuration(s.durationMs)}${s.waitMs>0?'（等待 '+formatDuration(s.waitMs)+'）':''}`);
+      lines.push(`- ${s.label}${s.workspace?' ['+workspaceLabel(s.workspace,true)+']':''}：执行 ${formatDuration(s.durationMs)}${s.waitMs>0?'（等待 '+formatDuration(s.waitMs)+'）':''}${(s.sleepMs??0)>0?'（已扣休眠 '+formatDuration(s.sleepMs!)+'）':''}`);
     }
   }
   const builds=d.spans.filter(s=>s.reason || s.phases?.length || s.decisions?.length || s.failure);
@@ -200,10 +424,17 @@ function BuildDetails(p:{span:()=>RetroSpan}){
 
 function SpanLabels(p:{span:()=>RetroSpan;compact?:boolean;showCommandCount?:boolean}){
   const showCount=()=>(p.showCommandCount??p.compact) && p.span().commandCount>0;
-  return <If when={p.span().critical || showCount() || p.span().failedCommands>0 || (p.span().declinedCommands??0)>0}>
+  const hasSleep=()=>(p.span().sleepMs??0)>0;
+  return <If when={p.span().critical || !!p.span().workspace || hasSleep() || showCount() || p.span().failedCommands>0 || (p.span().declinedCommands??0)>0}>
     <View class="flex-row flex-wrap items-center gap-2">
       <If when={p.span().critical}>
         <Text class={`${typeClass.micro} text-lead-ink font-medium`}>关键路径</Text>
+      </If>
+      <If when={p.span().workspace}>
+        {ws=><Text class={`${typeClass.micro} text-muted-foreground`}>{workspaceLabel(ws(),true)}</Text>}
+      </If>
+      <If when={hasSleep()}>
+        <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{'休眠 '+formatDuration(p.span().sleepMs!)}</Text>
       </If>
       <If when={showCount()}>
         <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>{p.span().commandCount+' 条命令'}</Text>
@@ -226,6 +457,7 @@ type TimelineRow={
   barStart:number;
   waitBar:number;
   execBar:number;
+  sleepBar:number;
   tone:SpanTone;
 };
 
@@ -244,11 +476,12 @@ function spanTone(s:RetroSpan):SpanTone{
 }
 
 function spanTimingText(s:RetroSpan):string{
-  return `起点 +${formatDuration(s.startMs)}${s.waitMs>0?' · 等待 '+formatDuration(s.waitMs):''} · 执行 ${formatDuration(s.durationMs)}`;
+  return `起点 +${formatDuration(s.startMs)}${s.waitMs>0?' · 等待 '+formatDuration(s.waitMs):''} · 活跃 ${formatDuration(s.durationMs)}${(s.sleepMs??0)>0?' · 休眠 '+formatDuration(s.sleepMs!):''}`;
 }
 
 function spanSummaryText(s:RetroSpan):string{
   const tags:string[]=[];
+  if(s.workspace)tags.push(workspaceLabel(s.workspace,true));
   if(s.critical)tags.push('关键路径');
   if(s.commandCount>0)tags.push(s.commandCount+' 条命令');
   if(s.failedCommands>0)tags.push(s.failedCommands+' 条失败');
@@ -257,14 +490,203 @@ function spanSummaryText(s:RetroSpan):string{
 }
 
 function hasSpanDetails(s:RetroSpan):boolean{
-  return s.critical || s.failedCommands>0 || (s.declinedCommands??0)>0
+  return s.critical || (s.sleepMs??0)>0 || s.failedCommands>0 || (s.declinedCommands??0)>0
     || !!s.reason || !!s.phases?.length || !!s.decisions?.length || !!s.failure;
+}
+
+function MetricTag(p:{label:string;tone?:'muted'|'warning'|'danger'|'lead'}){
+  const bg=p.tone==='danger'?'bg-destructive/10':p.tone==='warning'?'bg-warning/10':p.tone==='lead'?'bg-accent':'bg-secondary';
+  const fg=p.tone==='danger'?'text-destructive':p.tone==='warning'?'text-warning':p.tone==='lead'?'text-lead-ink':'text-muted-foreground';
+  return <View class={`px-2 py-1 rounded-md ${bg}`}>
+    <Text class={`${typeClass.micro} ${fg}`} style={tabular}>{p.label}</Text>
+  </View>;
+}
+
+function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()=>SavedTokenPrices|null;compact:()=>boolean}){
+  return <If when={p.items().length>0}>
+    <View testID="retro-workspace-breakdown" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <Text class="text-foreground" style={chatType.role}>工作区模式分布</Text>
+        <Text class={captionClass}>按 readonly / direct / worktree 汇总</Text>
+      </View>
+      <View class="gap-2">
+        <Each of={p.items()} key={ws=>ws.workspace}>
+          {ws=>{
+            const cost=computed(()=>estimateBucketCost(ws().tokens,p.prices()));
+            const tokenSummary=computed(()=>{
+              const t=ws().tokens;
+              const base='Token '+formatCompactTokens(t);
+              const hit=t?.recorded && t.cacheHitRate!=null?' · 缓存命中 '+formatPercentRate(t.cacheHitRate):'';
+              const usd=cost()?' · 估算 '+cost():'';
+              return base+hit+usd;
+            });
+            return <View class={nestedItemClass(p.compact(),'gap-1')} style={nestedItemStyle(p.compact())}>
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <Text class={`${typeClass.label} text-foreground`}>{workspaceLabel(ws().workspace)}</Text>
+                <Text class={ws().failedTasks>0?`${typeClass.caption} text-destructive`:captionClass} style={tabular}>
+                  {ws().succeededTasks+'/'+ws().taskCount+' 成功 ('+formatPercentRate(ws().successRate)+')'}
+                </Text>
+              </View>
+              <Text class={captionClass} style={tabular}>
+                {'活跃耗时 '+formatDuration(ws().activeMs)+(ws().sleepMs>0?' · 已扣休眠 '+formatDuration(ws().sleepMs):'')+' · '+tokenSummary()}
+              </Text>
+            </View>;
+          }}
+        </Each>
+      </View>
+    </View>
+  </If>;
+}
+
+function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>SavedTokenPrices|null;compact:()=>boolean}){
+  const board=computed(()=>{
+    const bm=p.data().boardMetrics;
+    return hasBoardActivity(bm)?bm!:null;
+  });
+  const watchdog=computed(()=>{
+    const wm=p.data().watchdogMetrics;
+    return wm && wm.totalEvents>0?wm:null;
+  });
+  const rollover=computed(()=>{
+    const rm=p.data().rolloverMetrics;
+    return hasRolloverActivity(rm)?rm!:null;
+  });
+
+  return <If when={Boolean(board() || watchdog() || rollover())}>
+    <View testID="retro-architecture-metrics" class={p.compact()?layoutSpace.sectionGapMobile:layoutSpace.sectionGapDesktop}>
+      <If when={board()}>
+        {bm=>{
+          const kindEntries=computed(()=>sortedCountEntries(bm().postsByKind));
+          const breakerEntries=computed(()=>sortedCountEntries(bm().circuitBreakersByReason));
+          return <View testID="retro-board-metrics" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
+            <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <Text class="text-foreground" style={chatType.role}>公告板协作与休眠</Text>
+              <Text class={bm().circuitBreakerCount>0?`${typeClass.caption} text-destructive`:captionClass} style={tabular}>
+                {'发帖 '+bm().postCount+' · 唤醒 '+bm().wakeCount+(bm().circuitBreakerCount>0?' · 熔断 '+bm().circuitBreakerCount:'')}
+              </Text>
+            </View>
+            <Text class={captionClass} style={tabular}>
+              {'休眠 '+bm().sleepCount+' 次，累计 '+formatDuration(bm().totalSleepMs)
+                +(bm().sleepWallMs && bm().sleepWallMs!==bm().totalSleepMs?'（墙钟 '+formatDuration(bm().sleepWallMs!)+'）':'')
+                +(bm().reworkWakeCount>0?' · 返工唤醒 '+bm().reworkWakeCount+' 次':'')}
+            </Text>
+            <If when={kindEntries().length>0 || breakerEntries().length>0}>
+              <View class="flex-row flex-wrap gap-2">
+                <Each of={kindEntries()} key={entry=>entry[0]}>
+                  {entry=><MetricTag label={boardPostKindLabel(entry()[0])+' '+entry()[1]}
+                    tone={entry()[0]==='blocker'?'warning':'muted'}/>}
+                </Each>
+                <Each of={breakerEntries()} key={entry=>entry[0]}>
+                  {entry=><MetricTag label={'熔断: '+breakerReasonLabel(entry()[0])+' '+entry()[1]} tone="danger"/>}
+                </Each>
+              </View>
+            </If>
+          </View>;
+        }}
+      </If>
+
+      <If when={watchdog()}>
+        {wm=>{
+          const incidentEntries=computed(()=>sortedCountEntries(wm().byIncident));
+          const levelSummary=computed(()=>sortedCountEntries(wm().byLevel).map(([k,v])=>`${k} ${v}`).join(' / '));
+          return <View testID="retro-watchdog-metrics" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
+            <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <Text class="text-foreground" style={chatType.role}>Watchdog 守护检测</Text>
+              <Text class={(wm().l3PauseCount??0)>0?`${typeClass.caption} text-destructive`:captionClass} style={tabular}>
+                {'触发 '+wm().totalEvents+' 次'
+                  +((wm().activeStallEvents??0)>0?' · 活跃空转 '+wm().activeStallEvents+' 次':'')
+                  +((wm().l3PauseCount??0)>0?' · L3 暂停 '+wm().l3PauseCount+' 次':'')}
+              </Text>
+            </View>
+            <If when={!!levelSummary()}>
+              <Text class={captionClass} style={tabular}>{'升级分布：'+levelSummary()}</Text>
+            </If>
+            <If when={incidentEntries().length>0}>
+              <View class="flex-row flex-wrap gap-2">
+                <Each of={incidentEntries()} key={entry=>entry[0]}>
+                  {entry=>{
+                    const isActiveStall=()=>entry()[0]==='repeated_command_failure_loop'
+                      || entry()[0]==='active_worker_stall'
+                      || entry()[0]==='excessive_context_rollover';
+                    return <MetricTag label={watchdogIncidentLabel(entry()[0])+' '+entry()[1]}
+                      tone={isActiveStall()?'warning':'muted'}/>;
+                  }}
+                </Each>
+              </View>
+            </If>
+          </View>;
+        }}
+      </If>
+
+      <If when={rollover()}>
+        {rm=>{
+          const totalCost=computed(()=>estimateBucketCost(rm().tokens,p.prices()));
+          const hasTags=computed(()=>
+            (rm().workerProactiveCount??0)>0
+            || (rm().coordinatorCapsuleCount??0)>0
+            || (rm().hotExtractCount??0)>0
+            || (rm().deterministicCount??0)>0
+            || (rm().forkCount??0)>0
+          );
+          return <View testID="retro-rollover-metrics" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
+            <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <Text class="text-foreground" style={chatType.role}>上下文滚动重开与派生</Text>
+              <Text class={rm().compactRecoveryCount>0?`${typeClass.caption} text-warning`:captionClass} style={tabular}>
+                {'75% 主动重开 '+rm().proactiveCount+' · 超限恢复 '+rm().compactRecoveryCount
+                  +((rm().forkCount??0)>0?' · 派生 '+rm().forkCount:'')}
+              </Text>
+            </View>
+            <Text class={captionClass} style={tabular}>
+              {'重开 Token 成本 '+formatCompactTokens(rm().tokens)
+                +(totalCost()?'（估算 '+totalCost()+'）':'')
+                +' · 主动重开 '+formatCompactTokens(rm().proactiveTokens)
+                +' / 超限恢复 '+formatCompactTokens(rm().compactRecoveryTokens)}
+            </Text>
+            <If when={hasTags()}>
+              <View class="flex-row flex-wrap gap-2">
+                <If when={(rm().workerProactiveCount??0)>0}>
+                  <MetricTag label={'Worker 75% 重开 '+rm().workerProactiveCount}/>
+                </If>
+                <If when={(rm().coordinatorCapsuleCount??0)>0}>
+                  <MetricTag label={'协调员胶囊重开 '+rm().coordinatorCapsuleCount} tone="lead"/>
+                </If>
+                <If when={(rm().hotExtractCount??0)>0}>
+                  <MetricTag label={'热提取 '+rm().hotExtractCount}/>
+                </If>
+                <If when={(rm().deterministicCount??0)>0}>
+                  <MetricTag label={'确定性降级 '+rm().deterministicCount}/>
+                </If>
+                <If when={(rm().forkCount??0)>0}>
+                  <MetricTag label={'会话派生 '+rm().forkCount} tone="lead"/>
+                </If>
+              </View>
+            </If>
+          </View>;
+        }}
+      </If>
+    </View>
+  </If>;
 }
 
 function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
   const m=()=>p.data().metrics;
   const tokens=computed(()=>tokenCard(m().tokens));
   const activeMs=()=>m().activeWallMs??m().wallMs;
+  const sleepMs=()=>effectiveSleepMs(p.data());
+  const sleepOnlyWallMs=()=>m().sleepOnlyWallMs??0;
+  const savedPrices=signal<SavedTokenPrices|null>(null);
+  let disposed=false;
+  cleanup(()=>{disposed=true;});
+  effect(()=>{
+    queueMicrotask(()=>{
+      if(disposed)return;
+      void loadSavedTokenPrices().then(parsed=>{
+        if(!disposed && parsed)savedPrices.set(parsed);
+      });
+    });
+  });
+
+  const activeWorkspaces=computed(()=>activeWorkspaceBreakdown(p.data()));
   const totalSpanMs=computed(()=>{
     const d=p.data();
     const maxEnd=d.spans.reduce((acc,s)=>Math.max(acc,s.endMs),0);
@@ -281,6 +703,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
       const start=Math.min(Math.max(0,s.startMs),Math.max(0,total-minExec));
       const wait=Math.min(Math.max(0,s.waitMs),Math.max(0,total-start-minExec));
       const exec=Math.min(Math.max(minExec,s.durationMs),Math.max(0,total-start-wait));
+      const sleep=Math.min(Math.max(0,s.sleepMs??0),Math.max(0,total-start-wait-exec));
       return {
         span:s,
         axisLabel:`${roleLabel(s.role)} · ${s.label}`,
@@ -288,6 +711,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
         barStart:start,
         waitBar:wait,
         execBar:exec,
+        sleepBar:sleep,
         tone:spanTone(s)
       };
     });
@@ -309,19 +733,24 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
   });
   const notableSpans=computed(()=>p.data().spans.filter(hasSpanDetails));
   const hasFailedSpan=computed(()=>p.data().spans.some(s=>s.state==='failed'));
+  const hasSleepSpan=computed(()=>p.data().spans.some(s=>(s.sleepMs??0)>0));
 
   return <View class={p.compact()?layoutSpace.sectionGapMobile:layoutSpace.sectionGapDesktop}>
     <View class="flex-row flex-wrap gap-3">
       <MetricCard compact={p.compact()} label="总耗时" value={formatDuration(m().wallMs)}
-        sub={'活跃执行 '+formatDuration(activeMs())}/>
+        sub={'活跃执行 '+formatDuration(activeMs())+(sleepMs()>0?' · 已扣休眠 '+formatDuration(sleepMs()):'')}/>
       <MetricCard compact={p.compact()} label="并行提速" value={m().speedup.toFixed(2)+'x'}
-        sub={'子任务总工时 '+formatDuration(m().workerSumMs)+' / 实际耗时 '+formatDuration(m().workerWallMs)}/>
+        sub={(sleepMs()>0?'活跃工时 ':'子任务总工时 ')+formatDuration(m().workerSumMs)+' / 实际耗时 '+formatDuration(m().workerWallMs)}/>
       <MetricCard compact={p.compact()} label={'任务与命令 (重试 '+m().retryCount+' 次)'} value={m().succeededTasks+'/'+m().taskCount+' 成功'}
         sub={commandSummary(m())}/>
       <MetricCard compact={p.compact()} label="Token 与缓存" value={tokens().value} sub={tokens().sub}/>
     </View>
 
     <TokenAnalysis tokens={()=>m().tokens} compact={p.compact}/>
+
+    <WorkspaceBreakdownCard items={activeWorkspaces} prices={savedPrices} compact={p.compact}/>
+
+    <ArchitectureMetricsSection data={p.data} prices={savedPrices} compact={p.compact}/>
 
     <View class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
       <Text class="text-foreground" style={chatType.role}>{m().activeWallMs!=null?'活跃耗时占比':'总耗时占比'}</Text>
@@ -334,8 +763,18 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
           <PhaseBar compact={p.compact()} label="候选整合验证" ms={m().buildWallMs??m().buildMs} percent={sharePercent(m().buildWallMs??m().buildMs,activeMs())} accessibilityLabel="候选整合耗时占比"/>
         </If>
       </View>
+      <If when={sleepMs()>0}>
+        <Text testID="retro-sleep-deduction-note" class={captionClass} style={tabular}>
+          {'休眠等待已从活跃耗时、关键路径与并行提速中扣除：累计休眠 '+formatDuration(sleepMs())
+            +(sleepOnlyWallMs()>0?'（纯休眠墙钟 '+formatDuration(sleepOnlyWallMs())+'）':'')}
+        </Text>
+      </If>
       <If when={m().unobservedMs!=null && m().waitOnlyWallMs!=null}>
-        <Text class={captionClass} style={tabular}>{'纯等待 '+formatDuration(m().waitOnlyWallMs!)+' · 空闲或未记录 '+formatDuration(m().unobservedMs!)}</Text>
+        <Text class={captionClass} style={tabular}>
+          {'纯等待 '+formatDuration(m().waitOnlyWallMs!)
+            +(sleepOnlyWallMs()>0?' · 纯休眠 '+formatDuration(sleepOnlyWallMs()):'')
+            +' · 空闲或未记录 '+formatDuration(m().unobservedMs!)}
+        </Text>
       </If>
     </View>
 
@@ -351,6 +790,9 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
           <View class="flex-row items-center gap-1"><View class="w-2.5 h-2 rounded-sm bg-lead-ink"/><Text class={captionClass}>关键路径</Text></View>
           <View class="flex-row items-center gap-1"><View class="w-2.5 h-2 rounded-sm bg-primary/70"/><Text class={captionClass}>常规执行</Text></View>
           <View class="flex-row items-center gap-1"><View class="w-2.5 h-2 rounded-sm bg-muted"/><Text class={captionClass}>等待</Text></View>
+          <If when={hasSleepSpan()}>
+            <View class="flex-row items-center gap-1"><View class="w-2.5 h-2 rounded-sm bg-muted-foreground/35"/><Text class={captionClass}>休眠</Text></View>
+          </If>
           <If when={hasFailedSpan()}>
             <View class="flex-row items-center gap-1"><View class="w-2.5 h-2 rounded-sm bg-destructive"/><Text class={captionClass}>失败</Text></View>
           </If>
@@ -415,6 +857,8 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
                   cornerRadii={{topLeft:2,bottomLeft:2}} inactiveOpacity={0.45}/>
                 <Bar stack="timeline" value="execBar" color="tone"
                   cornerRadii={3} inactiveOpacity={0.45}/>
+                <Bar stack="timeline" value="sleepBar" class="fill-muted-foreground/35"
+                  cornerRadii={{topRight:2,bottomRight:2}} inactiveOpacity={0.45}/>
               </Plot>
             </View>
             <View testID="retro-timeline-readout" class={`${layoutSpace.rowPad} border-t border-border/60 bg-sidebar/35`}>
@@ -456,8 +900,9 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
                   const leftPct=Math.min(96,Math.max(0,(s.startMs*100)/total));
                   const waitPct=Math.min(100-leftPct,Math.max(0,(s.waitMs*100)/total));
                   const execPct=Math.min(100-leftPct-waitPct,Math.max(2,(s.durationMs*100)/total));
+                  const sleepPct=Math.min(100-leftPct-waitPct-execPct,Math.max(0,((s.sleepMs??0)*100)/total));
                   const colorClass=s.state==='failed'?'bg-destructive':s.critical?'bg-lead-ink':s.role==='lead'?'bg-ring':'bg-primary/75';
-                  return {leftPct,waitPct,execPct,colorClass};
+                  return {leftPct,waitPct,execPct,sleepPct,colorClass};
                 });
                 return <View class={nestedItemClass(true,'gap-2')} style={nestedItemStyle(true)}>
                   <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
@@ -477,6 +922,9 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
                       <View class="bg-muted" style={{width:`${bar().waitPct}%`,height:6}}/>
                     </If>
                     <View class={'rounded-sm '+bar().colorClass} style={{width:`${bar().execPct}%`,height:8}}/>
+                    <If when={bar().sleepPct>0.5}>
+                      <View class="bg-muted-foreground/35" style={{width:`${bar().sleepPct}%`,height:6}}/>
+                    </If>
                   </View>
                   <BuildDetails span={span}/>
                   <SpanLabels span={span} compact/>
@@ -638,7 +1086,8 @@ function RetrospectiveContent(p:{
     if(!d || copying())return;
     copying.set(true);
     try{
-      await Clipboard.writeText(buildRetroMarkdown(d));
+      const prices=await loadSavedTokenPrices();
+      await Clipboard.writeText(buildRetroMarkdown(d,prices));
       pushToast('已复制 Markdown 报告','success');
     }catch(e){pushToast('复制复盘报告失败：'+formatAccessError(e),'danger');}
     finally{copying.set(false);}
@@ -717,7 +1166,10 @@ function RetrospectiveContent(p:{
   const headerSummary=()=>{
     const d=data();
     if(!d)return '';
-    return (d.title==='会话复盘'?'':'会话复盘 · ')+'总耗时 '+formatDuration(d.metrics.wallMs);
+    const sleep=effectiveSleepMs(d);
+    return (d.title==='会话复盘'?'':'会话复盘 · ')
+      +'总耗时 '+formatDuration(d.metrics.wallMs)
+      +(sleep>0?' · 已扣休眠 '+formatDuration(sleep):'');
   };
 
   function handleClose(){

@@ -57,6 +57,52 @@ impl Totals {
 }
 
 #[derive(Default)]
+struct ModelBucket {
+    totals: Totals,
+    by_model: BTreeMap<(Option<String>, Option<String>), Totals>,
+}
+
+impl ModelBucket {
+    fn add(
+        &mut self,
+        provider: Option<&str>,
+        model: Option<&str>,
+        input: Option<u64>,
+        cached: Option<u64>,
+        output: Option<u64>,
+    ) {
+        self.totals.add(input, cached, output);
+        self.by_model
+            .entry((provider.map(str::to_owned), model.map(str::to_owned)))
+            .or_default()
+            .add(input, cached, output);
+    }
+
+    fn to_value(&self) -> Value {
+        let mut out = self.totals.fields(json!({}));
+        out["byModel"] = Value::Array(
+            self.by_model
+                .iter()
+                .map(|((provider, model), totals)| {
+                    totals.fields(json!({"provider": provider, "model": model}))
+                })
+                .collect(),
+        );
+        out
+    }
+}
+
+pub(super) fn empty_bucket() -> Value {
+    ModelBucket::default().to_value()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RolloverTrigger {
+    Proactive,
+    CompactRecovery,
+}
+
+#[derive(Default)]
 struct Attempt<'a> {
     call: Option<&'a Value>,
     usage: Option<&'a Value>,
@@ -81,7 +127,11 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    fn source(&self, row: &Value) -> Option<&'static str> {
+    fn has_recorded_source(&self) -> bool {
+        self.call.is_some() || self.usage.is_some() || self.analysis.is_some()
+    }
+
+    fn source(&self, row: &Value, attempt_has_record: bool) -> Option<&'static str> {
         let kind = row["event"]["kind"].as_str()?;
         if self.call.is_some() {
             return (kind == "coordinator_call").then_some("coordinator_call");
@@ -92,7 +142,10 @@ impl<'a> Attempt<'a> {
         if let Some(summary) = self.analysis {
             return (summary["id"] == row["id"]).then_some("coordinator_analysis");
         }
-        (self.context.or(self.turn).or(self.worker)?["id"] == row["id"]).then_some("missing")
+        if self.context.is_some() || self.turn.is_some() {
+            return (self.context.or(self.turn)?["id"] == row["id"]).then_some("missing");
+        }
+        (!attempt_has_record && self.worker?["id"] == row["id"]).then_some("missing")
     }
 }
 
@@ -144,15 +197,65 @@ fn key(row: &Value) -> (Option<&str>, Option<&str>) {
     (row["task"].as_str(), row["attempt"].as_str())
 }
 
+fn is_coordinator_capsule_call(event: &Value) -> bool {
+    event["kind"] == "coordinator_call"
+        && (event["syncMode"] == "capsule" || event["purpose"] == "capsule")
+}
+
+pub(super) struct TokenCollection {
+    pub(super) tokens: Value,
+    pub(super) by_workspace: HashMap<&'static str, Value>,
+    pub(super) rollover_tokens: Value,
+    pub(super) proactive_tokens: Value,
+    pub(super) compact_recovery_tokens: Value,
+    pub(super) coordinator_capsule_count: usize,
+    pub(super) fork_count: usize,
+}
+
 pub(super) fn collect(
     rows: &[Value],
     titles: &HashMap<String, String>,
+    task_workspaces: &HashMap<String, &'static str>,
     builds: &HashSet<String>,
     origin: i64,
-) -> Value {
-    let mut attempts = HashMap::<_, Attempt>::new();
+) -> TokenCollection {
+    let mut attempt_segments: HashMap<(Option<&str>, Option<&str>), (usize, Option<RolloverTrigger>)> =
+        HashMap::new();
+    let mut row_segments: Vec<(usize, Option<RolloverTrigger>)> = Vec::with_capacity(rows.len());
+    let mut attempts = HashMap::<(Option<&str>, Option<&str>, usize), Attempt>::new();
+    let mut fork_count = 0_usize;
+
     for row in rows {
-        attempts.entry(key(row)).or_default().observe(row);
+        let k = key(row);
+        let ev = &row["event"];
+        let kind = ev["kind"].as_str();
+        if kind == Some("worker_context_rollover") {
+            let trigger = match ev["trigger"].as_str() {
+                Some("compact_recovery") => RolloverTrigger::CompactRecovery,
+                _ => RolloverTrigger::Proactive,
+            };
+            let state = attempt_segments.entry(k).or_insert((0, None));
+            state.0 += 1;
+            state.1 = Some(trigger);
+            row_segments.push(*state);
+            continue;
+        }
+        if kind == Some("codex_fork") || (kind == Some("acp") && ev["forkFrom"].is_string()) {
+            fork_count += 1;
+        }
+        let seg = attempt_segments.get(&k).copied().unwrap_or((0, None));
+        row_segments.push(seg);
+        attempts
+            .entry((k.0, k.1, seg.0))
+            .or_default()
+            .observe(row);
+    }
+
+    let mut attempts_with_records: HashSet<(Option<&str>, Option<&str>)> = HashSet::new();
+    for (&(task, attempt, _), state) in &attempts {
+        if state.has_recorded_source() {
+            attempts_with_records.insert((task, attempt));
+        }
     }
 
     let mut summary = Totals::default();
@@ -162,15 +265,52 @@ pub(super) fn collect(
     let mut tasks = BTreeMap::<_, Totals>::new();
     let mut runs = BTreeMap::<_, (Totals, Option<Value>)>::new();
     let mut models = BTreeMap::<_, Totals>::new();
+    let mut workspace_buckets = BTreeMap::<&'static str, ModelBucket>::new();
+    let mut rollover_bucket = ModelBucket::default();
+    let mut proactive_bucket = ModelBucket::default();
+    let mut compact_recovery_bucket = ModelBucket::default();
+    let mut coordinator_capsule_count = 0_usize;
     let mut timeline = Vec::new();
     let mut turns = HashSet::new();
-    for row in rows {
+
+    for (row, &(seg, rollover_trigger)) in rows.iter().zip(row_segments.iter()) {
         let (task, attempt) = key(row);
-        let run = &attempts[&(task, attempt)];
-        let Some(source) = run.source(row) else {
+        let e = &row["event"];
+
+        // Optional inline token fields directly attached to a worker_context_rollover event
+        // (never treat context window `used`/`size` fields as token spend).
+        if e["kind"] == "worker_context_rollover" {
+            let inline = e.get("tokens").filter(|v| v.is_object()).unwrap_or(e);
+            if inline["input"].is_u64() || inline["output"].is_u64() {
+                let input = inline["input"].as_u64();
+                let cached = inline["cached"]
+                    .as_u64()
+                    .filter(|&n| input.is_none_or(|i| n <= i));
+                let output = inline["output"].as_u64();
+                let provider = e["provider"].as_str().or(row["provider"].as_str());
+                let model = e["model"]
+                    .as_str()
+                    .or(row["model"].as_str())
+                    .filter(|m| !m.is_empty() && *m != "default");
+                rollover_bucket.add(provider, model, input, cached, output);
+                match rollover_trigger {
+                    Some(RolloverTrigger::CompactRecovery) => {
+                        compact_recovery_bucket.add(provider, model, input, cached, output);
+                    }
+                    _ => {
+                        proactive_bucket.add(provider, model, input, cached, output);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(run) = attempts.get(&(task, attempt, seg)) else {
             continue;
         };
-        let e = &row["event"];
+        let Some(source) = run.source(row, attempts_with_records.contains(&(task, attempt))) else {
+            continue;
+        };
         let role = if task.is_some() {
             "worker"
         } else if attempt.is_some_and(|a| builds.contains(a)) {
@@ -234,8 +374,32 @@ pub(super) fn collect(
         ] {
             totals.add(input, cached, output);
         }
+        let workspace = task.map(|id| task_workspaces.get(id).copied().unwrap_or("worktree"));
         if let Some(task) = task {
             tasks.entry(task).or_default().add(input, cached, output);
+        }
+        if let Some(ws) = workspace {
+            workspace_buckets
+                .entry(ws)
+                .or_default()
+                .add(provider, model, input, cached, output);
+        }
+        if is_coordinator_capsule_call(e) {
+            coordinator_capsule_count += 1;
+            rollover_bucket.add(provider, model, input, cached, output);
+            proactive_bucket.add(provider, model, input, cached, output);
+        } else if let Some(trigger) = rollover_trigger
+            && task.is_some()
+        {
+            rollover_bucket.add(provider, model, input, cached, output);
+            match trigger {
+                RolloverTrigger::Proactive => {
+                    proactive_bucket.add(provider, model, input, cached, output);
+                }
+                RolloverTrigger::CompactRecovery => {
+                    compact_recovery_bucket.add(provider, model, input, cached, output);
+                }
+            }
         }
         timeline.push(point.fields(json!({
             "at":row["at"], "offsetMs":row["at"].as_i64().map(|at| (at-origin).max(0)),
@@ -247,21 +411,40 @@ pub(super) fn collect(
         }
     }
 
+    let by_workspace_rows: Vec<Value> = workspace_buckets
+        .iter()
+        .map(|(&ws, bucket)| bucket.totals.fields(json!({"workspace": ws})))
+        .collect();
+    let by_workspace: HashMap<&'static str, Value> = workspace_buckets
+        .into_iter()
+        .map(|(ws, bucket)| (ws, bucket.to_value()))
+        .collect();
+
     let mut tokens = json!({
         "recorded":summary.recorded, "input":summary.input.sum, "cached":summary.cached.sum,
         "output":summary.output.sum, "cacheHitRate":hit_rate(paired_cached, paired_input).unwrap_or_default(),
         "breakdown":{
             "summary":summary.fields(json!({})),
             "byRole":groups(roles, |role| json!({"role":role})),
-            "byTask":groups(tasks, |id| json!({"taskId":id,"taskTitle":titles.get(id)})),
+            "byTask":groups(tasks, |id| json!({"taskId":id,"taskTitle":titles.get(id),"workspace":task_workspaces.get(id).copied()})),
             "byAttempt":runs.into_iter().map(|((role, task, attempt), (totals, context))| {
                 totals.fields(json!({"role":role,"taskId":task,"attempt":attempt,"contextUsage":context}))
             }).collect::<Vec<_>>(),
-            "byModel":groups(models, |(provider,model)| json!({"provider":provider,"model":model}))
+            "byModel":groups(models, |(provider,model)| json!({"provider":provider,"model":model})),
+            "byWorkspace":by_workspace_rows
         }
     });
     tokens["breakdown"]["timeline"] = Value::Array(timeline);
-    tokens
+
+    TokenCollection {
+        tokens,
+        by_workspace,
+        rollover_tokens: rollover_bucket.to_value(),
+        proactive_tokens: proactive_bucket.to_value(),
+        compact_recovery_tokens: compact_recovery_bucket.to_value(),
+        coordinator_capsule_count,
+        fork_count,
+    }
 }
 
 #[cfg(test)]
