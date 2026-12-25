@@ -1396,25 +1396,6 @@ fn current_attempt_task_inputs(
     )
 }
 
-fn trim_compact_mentions_batch(
-    posts: &mut Vec<board::BoardPost>,
-    upper_post_ids: &HashSet<i64>,
-) {
-    let mut budget = crate::prompts::WORKER_COMPACT_BOARD_MENTIONS_CHARS;
-    for (i, post) in posts.iter().enumerate() {
-        let cost = crate::prompts::worker_board_mention_cost(
-            post,
-            crate::prompts::WORKER_COMPACT_BOARD_POST_MAX_CHARS,
-            upper_post_ids,
-        );
-        if cost > budget {
-            posts.truncate(i);
-            break;
-        }
-        budget -= cost;
-    }
-}
-
 fn parse_worker_handoff_summary(raw: &str) -> Result<crate::prompts::WorkerHandoffSummary> {
     let parsed: crate::prompts::WorkerHandoffSummary = serde_json::from_str(raw.trim())?;
     ensure!(parsed.has_content(), "提取的子代理交接摘要为空");
@@ -2103,56 +2084,22 @@ fn build_worker_prompt_bundle(
             (message, effective_skills, has_current_inputs)
         }
     };
-    let images = match session_mode {
-        crate::prompts::WorkerSessionMode::Fresh => {
-            prepare_attachments(st, &mut message, round_image_dir, true)?
+    if session_mode == crate::prompts::WorkerSessionMode::Resume {
+        let current_input_ids: HashSet<i64> = message["taskInputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_i64())
+            .collect();
+        if let Some(attachments) = message["attachments"].as_array_mut() {
+            attachments.retain(|att| {
+                att["sourceMessageId"]
+                    .as_i64()
+                    .is_some_and(|mid| current_input_ids.contains(&mid))
+            });
         }
-        crate::prompts::WorkerSessionMode::Resume => {
-            let current_input_ids: HashSet<i64> = message["taskInputs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item["id"].as_i64())
-                .collect();
-            let mut source_attachments = Vec::new();
-            let mut current_input_attachments = Vec::new();
-            for att in message["attachments"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-            {
-                if let Some(mid) = att["sourceMessageId"].as_i64() {
-                    if current_input_ids.contains(&mid) {
-                        current_input_attachments.push(att);
-                    }
-                } else if is_fresh
-                    || !att["path"]
-                        .as_str()
-                        .is_some_and(|p| p.starts_with("repo-file:"))
-                {
-                    source_attachments.push(att);
-                }
-            }
-            message["attachments"] = Value::Array(source_attachments);
-            let mut images = prepare_attachments(st, &mut message, round_image_dir, is_fresh)?;
-            if current_input_attachments.is_empty() {
-                message["attachments"] = Value::Array(Vec::new());
-            } else {
-                let mut input_holder = json!({
-                    "id": message["id"],
-                    "attachments": current_input_attachments,
-                });
-                images.extend(prepare_attachments(
-                    st,
-                    &mut input_holder,
-                    round_image_dir,
-                    true,
-                )?);
-                message["attachments"] = input_holder["attachments"].take();
-            }
-            images
-        }
-    };
+    }
+    let images = prepare_attachments(st, &mut message, round_image_dir, true)?;
     let mut skill_refs = Vec::new();
     for name in &effective_skills {
         if let Some(body) =
@@ -2177,14 +2124,11 @@ fn build_worker_prompt_bundle(
         Ok((board_context, pinned_memories))
     })?;
     let upper_post_ids = board_context.displayed_upper_post_ids(budget_mode);
-    match budget_mode {
-        crate::prompts::WorkerBudgetMode::Normal => {
-            board::delivery_batch(&mut board_context.unread_mentions, &upper_post_ids);
-        }
-        crate::prompts::WorkerBudgetMode::Compact => {
-            trim_compact_mentions_batch(&mut board_context.unread_mentions, &upper_post_ids);
-        }
-    }
+    crate::prompts::trim_worker_board_mentions(
+        &mut board_context.unread_mentions,
+        budget_mode,
+        &upper_post_ids,
+    );
     let initial_board_post_id = board_context
         .unread_mentions
         .last()

@@ -8,7 +8,7 @@ import {
   buildRetroRuleDraft,formatMemoryTagsInput,normalizeRepoMemory,parseMemoryTagsInput,
   repoMemoryKindLabel,type RepoMemory,type RepoMemoryKind,type RepoMemoryTab
 } from '../store/repoMemoryStore';
-import {TokenAnalysis,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenRole} from './TokenAnalysis';
+import {TokenAnalysis,hasPairedFallback,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenCounts,type TokenRole} from './TokenAnalysis';
 import {estimateTokenCost,formatTokenCost,type TokenCostModel} from './TokenCost';
 import {
   Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
@@ -18,18 +18,7 @@ import {
 export type RetroTarget={kind:'repo';id:string;root:string};
 export type RetroWorkspaceKind=TaskWorkspace;
 
-export type RetroTokenBucket={
-  records:number;
-  recorded:boolean;
-  input:number|null;
-  cached:number|null;
-  output:number|null;
-  total:number|null;
-  uncached:number|null;
-  cacheHitRate:number|null;
-  pairedCacheHitRate?:number|null;
-  knownCached?:number|null;
-  cachedRecords?:number;
+export type RetroTokenBucket=TokenCounts & {
   byModel?:TokenCostModel[];
 };
 
@@ -326,7 +315,7 @@ export function buildRetroMarkdown(d:RetroData,prices:SavedTokenPrices|null=null
         `- ${workspaceLabel(ws.workspace)}：${ws.succeededTasks}/${ws.taskCount} 成功（${formatPercentRate(ws.successRate)}） | 活跃 ${formatDuration(ws.activeMs)}`
         +(ws.sleepMs>0?` | 休眠 ${formatDuration(ws.sleepMs)}`:'')
         +` | Token ${formatCompactTokens(ws.tokens)}`
-        +(ws.tokens?.cacheHitRate==null && ws.tokens?.pairedCacheHitRate!=null?`（配对命中 ${formatPercentRate(ws.tokens.pairedCacheHitRate)}）`:'')
+        +(hasPairedFallback(ws.tokens)?`（配对命中 ${formatPercentRate(ws.tokens.pairedCacheHitRate)}）`:'')
         +(costText?` | 估算费用 ${costText}`:'')
       );
     }
@@ -522,13 +511,9 @@ function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()
             const tokenSummary=computed(()=>{
               const t=ws().tokens;
               const base='Token '+formatCompactTokens(t);
-              const hit=t?.recorded
-                ? (t.cacheHitRate!=null
-                    ? ' · 缓存命中 '+formatPercentRate(t.cacheHitRate)
-                    : t.pairedCacheHitRate!=null
-                      ? ' · 配对命中 '+formatPercentRate(t.pairedCacheHitRate)
-                      : '')
-                : '';
+              const hit=!t?.recorded?'':
+                t.cacheHitRate!=null?' · 缓存命中 '+formatPercentRate(t.cacheHitRate):
+                hasPairedFallback(t)?' · 配对命中 '+formatPercentRate(t.pairedCacheHitRate):'';
               const usd=cost()?' · 估算 '+cost():'';
               return base+hit+usd;
             });

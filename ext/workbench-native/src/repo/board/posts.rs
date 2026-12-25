@@ -5,10 +5,10 @@ use super::{
     sleep::{advance_read_cursor, cursor},
     types::{
         ALL_MENTION_KEY, BOARD_POST_COLUMNS, BoardAuthorKind, BoardBreakerReason,
-        BoardCircuitBreakerError, BoardCircuitLimits, BoardEvent, BoardPost, BoardPostInput,
-        BoardPostKind, BoardReadQuery, BoardReadResult, DEFAULT_READ_LIMIT, MAX_POST_BODY_CHARS,
-        MAX_READ_LIMIT, WorkerBoardContext, extract_depends_on, load_task_meta, normalize_key,
-        normalize_mentions, row_to_post,
+        BoardCircuitBreakerError, BoardCircuitLimits, BoardCursor, BoardEvent, BoardPost,
+        BoardPostInput, BoardPostKind, BoardReadQuery, BoardReadResult, DEFAULT_READ_LIMIT,
+        MAX_POST_BODY_CHARS, MAX_READ_LIMIT, WorkerBoardContext, extract_depends_on,
+        load_task_meta, normalize_key, normalize_mentions, row_to_post,
     },
 };
 use crate::{
@@ -666,6 +666,17 @@ pub(crate) fn live_mentions_after(
     Ok(rows)
 }
 
+impl BoardCursor {
+    pub(crate) fn advance_read(
+        db: &Connection,
+        requirement: &str,
+        task_id: &str,
+        post_id: i64,
+    ) -> Result<i64> {
+        advance_read_cursor(db, requirement, task_id, post_id)
+    }
+}
+
 impl WorkerBoardContext {
     /// Returns the IDs of posts rendered in the upper `active_contracts`, `pinned_posts`,
     /// and `upstream_handoffs` sections under `budget_mode`.
@@ -679,20 +690,11 @@ impl WorkerBoardContext {
 }
 
 pub(crate) fn delivery_batch(posts: &mut Vec<BoardPost>, upper_post_ids: &HashSet<i64>) {
-    // The formatter takes the newest posts first. Only acknowledge a contiguous prefix.
-    let mut budget = crate::prompts::WORKER_BOARD_MENTIONS_CHARS;
-    for (i, post) in posts.iter().enumerate() {
-        let cost = crate::prompts::worker_board_mention_cost(
-            post,
-            crate::prompts::BOARD_POST_ITEM_MAX_CHARS,
-            upper_post_ids,
-        );
-        if cost > budget {
-            posts.truncate(i);
-            break;
-        }
-        budget -= cost;
-    }
+    crate::prompts::trim_worker_board_mentions(
+        posts,
+        crate::prompts::WorkerBudgetMode::Normal,
+        upper_post_ids,
+    );
 }
 
 pub(crate) fn pending_important(db: &Connection, requirement: &str, task_id: &str) -> Result<bool> {

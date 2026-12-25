@@ -688,7 +688,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         let is_aux = row["task"].is_null()
             && row["attempt"]
                 .as_str()
-                .is_some_and(tokens::is_auxiliary_attempt);
+                .is_some_and(|att| tokens::auxiliary_role(att).is_some());
         if at > 0 {
             if is_aux {
                 aux_origin = aux_origin.min(at);
@@ -832,7 +832,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 .or_default()
                 .push(row);
         } else if let Some(att) = row["attempt"].as_str()
-            && !tokens::is_auxiliary_attempt(att)
+            && tokens::auxiliary_role(att).is_none()
         {
             sys_groups.entry(attempt).or_default().push(row);
         }
@@ -856,14 +856,11 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
 
     for ((tid, attempt, _), stat) in &mut cmd_map {
         stat.owner = if tid.is_empty() {
-            if build_attempts.contains(attempt) {
-                "候选合成".to_owned()
-            } else if tokens::is_review_attempt(attempt) {
-                "候选审查".to_owned()
-            } else if tokens::is_predict_attempt(attempt) {
-                "输入预测".to_owned()
-            } else {
-                "协调员".to_owned()
+            match tokens::system_attempt_role(Some(attempt), &build_attempts) {
+                "build" => "候选合成".to_owned(),
+                "review" => "候选审查".to_owned(),
+                "predict" => "输入预测".to_owned(),
+                _ => "协调员".to_owned(),
             }
         } else {
             task_titles

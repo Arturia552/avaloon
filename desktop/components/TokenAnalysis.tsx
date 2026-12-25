@@ -7,7 +7,7 @@ import {
 } from '../../shared/ui';
 
 export type TokenRole='lead'|'worker'|'build'|'review'|'predict';
-type Counts={
+export type TokenCounts={
   recorded:boolean;
   records:number;
   total:number|null;
@@ -20,6 +20,7 @@ type Counts={
   knownCached?:number|null;
   cachedRecords?:number;
 };
+type Counts=TokenCounts;
 type Context={used:number;size:number;source:'estimated'|'reported'|null};
 type Task=Counts & {taskId:string;taskTitle:string|null};
 type Attempt=Counts & {role:TokenRole;taskId:string|null;attempt:string|null;contextUsage:Context|null};
@@ -61,14 +62,14 @@ export function roleLabel(role:TokenRole){
   return '子任务';
 }
 
-function percent(rate:number|null){
+function percent(rate:number|null|undefined){
   if(rate==null)return '未知';
   if(rate>0 && rate<0.001)return '<0.1%';
   return Math.round(rate*1000)/10+'%';
 }
 
-function hasPairedFallback(row:Counts):row is Counts & {pairedCacheHitRate:number}{
-  return row.cacheHitRate==null && row.pairedCacheHitRate!=null;
+export function hasPairedFallback(row?:TokenCounts|null):row is TokenCounts & {pairedCacheHitRate:number}{
+  return !!row && row.cacheHitRate==null && row.pairedCacheHitRate!=null;
 }
 
 function pairedHitDetail(row:Counts):string{
@@ -352,7 +353,7 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean}){
           <Text class={captionClass}>{m().label}</Text>
           <Text class={`${typeClass.title} text-foreground`} style={tabular}>{metricValue(summary(),m().key)}</Text>
           <If when={m().key==='cacheHitRate' && hasPairedFallback(summary())}>
-            <Text class={captionClass} style={tabular}>{'配对 '+percent(summary().pairedCacheHitRate??null)}</Text>
+            <Text class={captionClass} style={tabular}>{'配对 '+percent(summary().pairedCacheHitRate)}</Text>
           </If>
         </View>
       }</Each>
@@ -367,7 +368,7 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean}){
             <Text class={captionClass}>{roleLabel(r().role)}</Text>
             <Text class={captionClass} style={tabular}>
               {metricValue(r(),'total')+' / '+percent(ratio())
-                +(hasPairedFallback(r())?' (配对命中 '+percent(r().pairedCacheHitRate??null)+')':'')}
+                +(hasPairedFallback(r())?' (配对命中 '+percent(r().pairedCacheHitRate)+')':'')}
             </Text>
           </View>
           <If when={ratio()!=null}>

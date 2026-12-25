@@ -3,31 +3,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
 struct Counter {
-    sum: u64,
-    missing: bool,
-}
-
-impl Counter {
-    fn add(&mut self, value: Option<u64>) {
-        if let Some(n) = value.and_then(|n| self.sum.checked_add(n)) {
-            self.sum = n;
-        } else {
-            self.missing = true;
-        }
-    }
-}
-
-#[derive(Default)]
-struct KnownCounter {
-    records: usize,
+    present: usize,
     sum: u64,
     overflow: bool,
 }
 
-impl KnownCounter {
+impl Counter {
     fn add(&mut self, value: Option<u64>) {
         if let Some(n) = value {
-            self.records += 1;
+            self.present += 1;
             if let Some(next) = self.sum.checked_add(n) {
                 self.sum = next;
             } else {
@@ -36,14 +20,17 @@ impl KnownCounter {
         }
     }
 
-    fn value(&self) -> Option<u64> {
-        (self.records != 0 && !self.overflow).then_some(self.sum)
+    fn complete(&self, records: usize) -> Option<u64> {
+        (records != 0 && self.present == records && !self.overflow).then_some(self.sum)
+    }
+
+    fn known(&self) -> Option<u64> {
+        (self.present != 0 && !self.overflow).then_some(self.sum)
     }
 }
 
 #[derive(Default)]
 struct PairedCache {
-    records: usize,
     input: u64,
     cached: u64,
     overflow: bool,
@@ -52,7 +39,6 @@ struct PairedCache {
 impl PairedCache {
     fn add(&mut self, input: Option<u64>, cached: Option<u64>) {
         if let (Some(i), Some(c)) = (input, cached) {
-            self.records += 1;
             match (self.input.checked_add(i), self.cached.checked_add(c)) {
                 (Some(next_i), Some(next_c)) => {
                     self.input = next_i;
@@ -64,7 +50,7 @@ impl PairedCache {
     }
 
     fn hit_rate(&self) -> Option<f64> {
-        (self.records != 0 && !self.overflow)
+        (!self.overflow)
             .then(|| hit_rate(self.cached, self.input))
             .flatten()
     }
@@ -77,7 +63,6 @@ struct Totals {
     input: Counter,
     cached: Counter,
     output: Counter,
-    known_cached: KnownCounter,
     paired: PairedCache,
 }
 
@@ -85,16 +70,30 @@ fn hit_rate(cached: u64, input: u64) -> Option<f64> {
     (input > 0).then(|| (cached as f64 / input as f64 * 1000.0).round() / 1000.0)
 }
 
-pub(super) fn is_review_attempt(attempt: &str) -> bool {
-    attempt.starts_with("review:")
+pub(super) fn auxiliary_role(attempt: &str) -> Option<&'static str> {
+    if attempt.starts_with("review:") {
+        Some("review")
+    } else if attempt.starts_with("predict:") {
+        Some("predict")
+    } else {
+        None
+    }
 }
 
-pub(super) fn is_predict_attempt(attempt: &str) -> bool {
-    attempt.starts_with("predict:")
-}
-
-pub(super) fn is_auxiliary_attempt(attempt: &str) -> bool {
-    is_review_attempt(attempt) || is_predict_attempt(attempt)
+pub(super) fn system_attempt_role(
+    attempt: Option<&str>,
+    builds: &HashSet<String>,
+) -> &'static str {
+    let Some(attempt) = attempt else {
+        return "lead";
+    };
+    if let Some(role) = auxiliary_role(attempt) {
+        role
+    } else if builds.contains(attempt) {
+        "build"
+    } else {
+        "lead"
+    }
 }
 
 impl Totals {
@@ -104,15 +103,13 @@ impl Totals {
         self.input.add(input);
         self.cached.add(cached);
         self.output.add(output);
-        self.known_cached.add(cached);
         self.paired.add(input, cached);
     }
 
     fn fields(&self, mut row: Value) -> Value {
-        let complete = |c: &Counter| (self.records != 0 && !c.missing).then_some(c.sum);
-        let input = complete(&self.input);
-        let cached = complete(&self.cached);
-        let output = complete(&self.output);
+        let input = self.input.complete(self.records);
+        let cached = self.cached.complete(self.records);
+        let output = self.output.complete(self.records);
         row["records"] = json!(self.records);
         row["recorded"] = json!(self.recorded);
         row["input"] = json!(input);
@@ -122,8 +119,8 @@ impl Totals {
         row["uncached"] = json!(input.zip(cached).and_then(|(i, c)| i.checked_sub(c)));
         row["cacheHitRate"] = json!(input.zip(cached).and_then(|(i, c)| hit_rate(c, i)));
         row["pairedCacheHitRate"] = json!(self.paired.hit_rate());
-        row["knownCached"] = json!(self.known_cached.value());
-        row["cachedRecords"] = json!(self.known_cached.records);
+        row["knownCached"] = json!(self.cached.known());
+        row["cachedRecords"] = json!(self.cached.present);
         row
     }
 }
@@ -412,18 +409,8 @@ pub(super) fn collect(
         };
         let role = if task.is_some() {
             "worker"
-        } else if let Some(a) = attempt {
-            if is_review_attempt(a) {
-                "review"
-            } else if is_predict_attempt(a) {
-                "predict"
-            } else if builds.contains(a) {
-                "build"
-            } else {
-                "lead"
-            }
         } else {
-            "lead"
+            system_attempt_role(attempt, builds)
         };
 
         // Local Codex emits one final usage before turn_status. ACP responses can have equal counts.

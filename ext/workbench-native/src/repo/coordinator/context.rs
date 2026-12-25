@@ -474,18 +474,28 @@ fn observation_priority_rank(item: &Value) -> u8 {
     }
 }
 
+pub(crate) const INLINED_BOARD_BUCKETS: [&str; 3] = ["activeContracts", "blockers", "posts"];
+
+pub(crate) fn is_inlined_board_post_observation(
+    source_type: &str,
+    source_ref: Option<&str>,
+    inlined_post_ids: &HashSet<i64>,
+) -> bool {
+    !inlined_post_ids.is_empty()
+        && source_type == "board_post"
+        && source_ref
+            .and_then(|r| r.strip_prefix("post:"))
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some_and(|id| inlined_post_ids.contains(&id))
+}
+
 fn observation_duplicates_inlined_board_post(
     item: &Value,
     inlined_post_ids: &HashSet<i64>,
 ) -> bool {
-    if inlined_post_ids.is_empty() || item["sourceType"].as_str() != Some("board_post") {
-        return false;
-    }
-    item["sourceRef"]
+    item["sourceType"]
         .as_str()
-        .and_then(|r| r.strip_prefix("post:"))
-        .and_then(|s| s.parse::<i64>().ok())
-        .is_some_and(|id| inlined_post_ids.contains(&id))
+        .is_some_and(|st| is_inlined_board_post_observation(st, item["sourceRef"].as_str(), inlined_post_ids))
 }
 
 fn project_observations(
@@ -593,30 +603,23 @@ fn project_history(
             });
             let latest_lead = latest_lead_id
                 .and_then(|id| messages.iter().rposition(|m| m["id"].as_i64() == Some(id)));
+            let current_index = current.as_ref().map(|_| messages.len());
             if let Some(current) = current {
-                let index = messages.len();
                 messages.push(current);
-                budget_history(
-                    messages,
-                    Some(index),
-                    latest_lead,
-                    per_item,
-                    latest_lead_budget,
-                    budget.history,
-                );
-                let current = messages.pop().expect("the current message is retained");
-                retain_latest(messages, budget.history);
+            }
+            budget_history(
+                messages,
+                current_index,
+                latest_lead,
+                per_item,
+                latest_lead_budget,
+                budget.history,
+            );
+            let current =
+                current_index.map(|_| messages.pop().expect("the current message is retained"));
+            retain_latest(messages, budget.history);
+            if let Some(current) = current {
                 messages.push(current);
-            } else {
-                budget_history(
-                    messages,
-                    None,
-                    latest_lead,
-                    per_item,
-                    latest_lead_budget,
-                    budget.history,
-                );
-                retain_latest(messages, budget.history);
             }
             for message in messages {
                 if let Some(id) = message["id"].as_i64() {
@@ -984,7 +987,7 @@ fn trim_handoff_section(handoff_section: &str, has_capsule: bool) -> &str {
 }
 
 fn strip_board_post_id(board: &mut Value, post_id: i64) {
-    for bucket in ["activeContracts", "blockers", "posts"] {
+    for bucket in INLINED_BOARD_BUCKETS {
         if let Some(Value::Array(items)) = board.get_mut(bucket) {
             items.retain(|item| item["id"].as_i64() != Some(post_id));
         }

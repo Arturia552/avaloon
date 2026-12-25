@@ -551,7 +551,7 @@ fn collect_inlined_board_post_ids(
 ) -> HashSet<i64> {
     let mut ids = HashSet::new();
     if let Some(board) = board {
-        for bucket in ["activeContracts", "blockers", "posts"] {
+        for bucket in crate::prompts::context::INLINED_BOARD_BUCKETS {
             for item in board[bucket].as_array().into_iter().flatten() {
                 if let Some(id) = item["id"].as_i64() {
                     ids.insert(id);
@@ -565,20 +565,6 @@ fn collect_inlined_board_post_ids(
         ids.insert(post.id);
     }
     ids
-}
-
-fn is_inlined_board_observation(
-    obs: &capsule::SessionObservation,
-    inlined_post_ids: &HashSet<i64>,
-) -> bool {
-    if obs.source_type != capsule::ObservationSourceType::BoardPost {
-        return false;
-    }
-    obs.source_ref
-        .as_deref()
-        .and_then(|r| r.strip_prefix("post:"))
-        .and_then(|s| s.parse::<i64>().ok())
-        .is_some_and(|id| inlined_post_ids.contains(&id))
 }
 
 pub(super) fn build_coordinator_context(
@@ -723,9 +709,9 @@ pub(super) fn build_coordinator_context(
                 t.definition AS 'definition:json'
          FROM tasks t
          LEFT JOIN latest_summary ls ON ls.task=t.id AND ls.rn=1
-         WHERE t.requirement=?1 AND (t.enabled=1 OR (?3=0 AND t.id=(SELECT target_task_id FROM messages WHERE id=?2)))
+         WHERE t.requirement=?1 AND (t.enabled=1 OR t.id=(SELECT target_task_id FROM messages WHERE id=?2))
          ORDER BY t.ordinal,t.rowid",
-        params![s, source, i64::from(is_escalation)],
+        params![s, current_id],
     )?;
     let target = if !is_escalation
         && let Some(id) = messages.last().and_then(|m| m["targetTaskId"].as_str())
@@ -776,7 +762,13 @@ pub(super) fn build_coordinator_context(
             collect_inlined_board_post_ids(context.get("board"), trigger_post.as_ref());
         let observations: Vec<Value> = active_observations
             .iter()
-            .filter(|obs| !is_inlined_board_observation(obs, &inlined_post_ids))
+            .filter(|obs| {
+                !crate::prompts::context::is_inlined_board_post_observation(
+                    obs.source_type.as_str(),
+                    obs.source_ref.as_deref(),
+                    &inlined_post_ids,
+                )
+            })
             .map(compact_observation)
             .collect();
         if !observations.is_empty() {

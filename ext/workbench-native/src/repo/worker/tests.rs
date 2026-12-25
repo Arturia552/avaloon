@@ -4844,7 +4844,11 @@ fn board_upper_contract_and_handoff_pointers_do_not_trigger_spurious_retry_board
             ctx.displayed_upper_post_ids(crate::prompts::WorkerBudgetMode::Compact);
         assert_eq!(compact_upper.len(), 2);
         let mut compact_posts = ctx.unread_mentions.clone();
-        trim_compact_mentions_batch(&mut compact_posts, &compact_upper);
+        crate::prompts::trim_worker_board_mentions(
+            &mut compact_posts,
+            crate::prompts::WorkerBudgetMode::Compact,
+            &compact_upper,
+        );
         assert_eq!(compact_posts.len(), 3);
         Ok(())
     })?;

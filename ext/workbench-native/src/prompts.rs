@@ -1578,7 +1578,7 @@ fn coordinator_rule_sections(
 
 pub(crate) fn coordinator_system_digest(input: &CoordinatorPrompt<'_>) -> String {
     let (prefix_and_skills, host_constraints) = coordinator_rule_sections(input, false);
-    crate::state::json_hash(&json!([prefix_and_skills, host_constraints]))
+    crate::state::json_hash(&[prefix_and_skills.as_str(), host_constraints.as_str()])
         .expect("coordinator rule sections are serializable")
 }
 
@@ -1595,11 +1595,7 @@ fn coordinator_sections(
     input: &CoordinatorPrompt<'_>,
     model: &context::ModelContext,
 ) -> PromptSections {
-    let can_slim = model.slim_resume
-        && model.payload["incremental"] == true
-        && model.snapshot.system_digest == coordinator_system_digest(input)
-        && model.snapshot.schema_digest == context::coordinator_schema_digest(input);
-    let (prefix_and_skills, host_constraints) = if can_slim {
+    let (prefix_and_skills, host_constraints) = if model.slim_resume {
         (coordinator_slim_resume_prefix(), String::new())
     } else {
         coordinator_rule_sections(input, model.payload["incremental"] == true)
@@ -1722,19 +1718,23 @@ fn worker_source_message(source: &Value, budget_mode: WorkerBudgetMode) -> Cow<'
     if compact
         && let Some(inputs) = message["taskInputs"].as_array_mut()
     {
-        for input in inputs {
-            if input["correction"].is_object() {
-                continue;
-            }
-            let used = cap_field(input, "instruction", WORKER_COMPACT_TASK_INPUT_MAX_CHARS / 2);
-            cap_field(
-                input,
-                "content",
-                WORKER_COMPACT_TASK_INPUT_MAX_CHARS.saturating_sub(used),
-            );
-        }
+        cap_compact_task_inputs(inputs);
     }
     Cow::Owned(message)
+}
+
+fn cap_compact_task_inputs(inputs: &mut [Value]) {
+    for input in inputs {
+        if input["correction"].is_object() {
+            continue;
+        }
+        let used = cap_field(input, "instruction", WORKER_COMPACT_TASK_INPUT_MAX_CHARS / 2);
+        cap_field(
+            input,
+            "content",
+            WORKER_COMPACT_TASK_INPUT_MAX_CHARS.saturating_sub(used),
+        );
+    }
 }
 
 /// Formats a single [`crate::repo::memory::ContextMemoryItem`] bullet line for prompt blocks.
@@ -1838,6 +1838,30 @@ fn format_board_post_line(
     }
 }
 
+fn write_board_mention_pointer(
+    out: &mut impl std::fmt::Write,
+    post: &crate::repo::board::BoardPost,
+) -> std::fmt::Result {
+    writeln!(
+        out,
+        "- [#{} | {} | by {}]（内容见上方，已 @提及或回复你）",
+        post.id, post.kind, post.author_key
+    )
+}
+
+fn board_mention_pointer_chars(post: &crate::repo::board::BoardPost) -> usize {
+    struct CharCount(usize);
+    impl std::fmt::Write for CharCount {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.chars().count();
+            Ok(())
+        }
+    }
+    let mut counter = CharCount(0);
+    let _ = write_board_mention_pointer(&mut counter, post);
+    counter.0
+}
+
 fn format_board_section(
     heading: &str,
     posts: &[crate::repo::board::BoardPost],
@@ -1855,12 +1879,10 @@ fn format_board_section(
         }
         if seen_ids.contains(&post.id) {
             if mention_pointer_for_seen {
-                let line = format!(
-                    "- [#{} | {} | by {}]（内容见上方，已 @提及或回复你）\n",
-                    post.id, post.kind, post.author_key
-                );
+                let mut line = String::new();
+                let _ = write_board_mention_pointer(&mut line, post);
                 let cost = line.chars().count();
-                if cost <= remaining && cost <= post.body.trim().chars().count() {
+                if cost <= remaining && post.body.trim().chars().take(cost).count() == cost {
                     remaining -= cost;
                     lines_rev.push(line);
                 }
@@ -1939,7 +1961,7 @@ fn collect_board_section_ids(
             continue;
         }
         let cap = per_post_cap.min(remaining);
-        let (_, used) = truncate_head_tail_counted(body, cap);
+        let used = body.chars().take(cap).count();
         if used == 0 {
             continue;
         }
@@ -1974,20 +1996,37 @@ pub(crate) fn worker_board_mention_cost(
     per_post_cap: usize,
     upper_post_ids: &HashSet<i64>,
 ) -> usize {
-    let body_chars = post.body.trim().chars().count();
-    let body_cost = body_chars.min(per_post_cap);
     if upper_post_ids.contains(&post.id) {
-        let pointer_cost = format!(
-            "- [#{} | {} | by {}]（内容见上方，已 @提及或回复你）\n",
-            post.id, post.kind, post.author_key
-        )
-        .chars()
-        .count();
-        if pointer_cost <= body_chars {
+        let pointer_cost = board_mention_pointer_chars(post);
+        let sampled = post
+            .body
+            .trim()
+            .chars()
+            .take(per_post_cap.max(pointer_cost))
+            .count();
+        if pointer_cost <= sampled {
             return pointer_cost;
         }
+        return sampled.min(per_post_cap);
     }
-    body_cost
+    post.body.trim().chars().take(per_post_cap).count()
+}
+
+pub(crate) fn trim_worker_board_mentions(
+    posts: &mut Vec<crate::repo::board::BoardPost>,
+    budget_mode: WorkerBudgetMode,
+    upper_post_ids: &HashSet<i64>,
+) {
+    // The formatter takes the newest posts first. Only acknowledge a contiguous prefix.
+    let (per_post_cap, _, _, _, mut budget) = worker_board_budgets(budget_mode);
+    for (i, post) in posts.iter().enumerate() {
+        let cost = worker_board_mention_cost(post, per_post_cap, upper_post_ids);
+        if cost > budget {
+            posts.truncate(i);
+            break;
+        }
+        budget -= cost;
+    }
 }
 
 fn format_worker_board_context(
@@ -2346,18 +2385,7 @@ fn worker_resume_delta_message(
     if let Some(inputs) = task_inputs {
         let mut cloned = inputs.clone();
         if compact {
-            for input in &mut cloned {
-                if input["correction"].is_object() {
-                    continue;
-                }
-                let used =
-                    cap_field(input, "instruction", WORKER_COMPACT_TASK_INPUT_MAX_CHARS / 2);
-                cap_field(
-                    input,
-                    "content",
-                    WORKER_COMPACT_TASK_INPUT_MAX_CHARS.saturating_sub(used),
-                );
-            }
+            cap_compact_task_inputs(&mut cloned);
         }
         delta.insert("taskInputs".into(), Value::Array(cloned));
     }
@@ -2368,21 +2396,24 @@ fn worker_resume_delta_message(
     {
         delta.insert("correctionIds".into(), Value::Array(ids.clone()));
     }
-    let current_attachments: Vec<Value> = source
-        .get("attachments")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|file| {
-            file["sourceMessageId"]
-                .as_i64()
-                .is_some_and(|id| current_input_ids.contains(&id))
-        })
-        .cloned()
-        .collect();
-    let has_current_attachments = !current_attachments.is_empty();
-    if has_current_attachments {
-        delta.insert("attachments".into(), Value::Array(current_attachments));
+    let mut has_current_attachments = false;
+    if !current_input_ids.is_empty() {
+        let current_attachments: Vec<Value> = source
+            .get("attachments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|file| {
+                file["sourceMessageId"]
+                    .as_i64()
+                    .is_some_and(|id| current_input_ids.contains(&id))
+            })
+            .cloned()
+            .collect();
+        has_current_attachments = !current_attachments.is_empty();
+        if has_current_attachments {
+            delta.insert("attachments".into(), Value::Array(current_attachments));
+        }
     }
     if let Some(repair) = source.get("verificationRepair").filter(|v| !v.is_null()) {
         delta.insert("verificationRepair".into(), repair.clone());
@@ -2458,43 +2489,72 @@ fn worker_sections(input: &WorkerPrompt<'_>) -> PromptSections {
             user.push('\n');
         }
     }
+    let (resume_delta, has_prior_inputs, has_inputs, show_attachment_hint, correction_ids) =
+        match input.mode {
+            WorkerSessionMode::Fresh => {
+                let has_prior_inputs = input.source_message.get("priorTaskInputs").is_some();
+                let has_inputs = input.source_message.get("taskInputs").is_some();
+                (
+                    None,
+                    has_prior_inputs,
+                    has_inputs,
+                    has_prior_inputs || has_inputs,
+                    input.source_message.get("correctionIds"),
+                )
+            }
+            WorkerSessionMode::Resume => {
+                let (resume_delta, has_resume_attachments) =
+                    worker_resume_delta_message(input.source_message, input.budget_mode);
+                let has_inputs = input
+                    .source_message
+                    .get("taskInputs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty());
+                let correction_ids = input
+                    .source_message
+                    .get("correctionIds")
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+                (
+                    resume_delta,
+                    false,
+                    has_inputs,
+                    has_resume_attachments,
+                    correction_ids,
+                )
+            }
+        };
+    if has_prior_inputs {
+        user.push_str("先用 priorTaskInputs 恢复此前已收到的要求，保留已完成的改动。\n");
+    }
+    if has_inputs {
+        user.push_str("按消息顺序应用 taskInputs 中的本轮补充要求，结合 content 和 instruction 理解意图。后续更正仅覆盖冲突部分。\n");
+    }
+    if show_attachment_hint {
+        user.push_str("补充附件的 sourceMessageId 对应补充消息 ID。\n");
+    }
+    if let Some(ids) = correction_ids {
+        if input.source_message["taskInputs"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["correction"]["retryCount"] == 1))
+        {
+            user.push_str("上轮缺少有效修正回报。先核对工作区，补齐未完成项和对应回报，避免重复修改。\n");
+        }
+        user.push_str(&correction_rules(ids));
+    }
+    if let Some(pinned_memories) = input.pinned_memories {
+        let memory_section = format_worker_pinned_memories(pinned_memories, input.budget_mode);
+        if !memory_section.is_empty() {
+            user.push_str(&memory_section);
+        }
+    }
+    if let Some(board_ctx) = input.board_context {
+        let board_section = format_worker_board_context(board_ctx, input.budget_mode);
+        if !board_section.is_empty() {
+            user.push_str(&board_section);
+        }
+    }
     match input.mode {
         WorkerSessionMode::Fresh => {
-            let has_prior_inputs = input.source_message.get("priorTaskInputs").is_some();
-            let has_inputs = input.source_message.get("taskInputs").is_some();
-            if has_prior_inputs {
-                user.push_str("先用 priorTaskInputs 恢复此前已收到的要求，保留已完成的改动。\n");
-            }
-            if has_inputs {
-                user.push_str("按消息顺序应用 taskInputs 中的本轮补充要求，结合 content 和 instruction 理解意图。后续更正仅覆盖冲突部分。\n");
-            }
-            if has_prior_inputs || has_inputs {
-                user.push_str("补充附件的 sourceMessageId 对应补充消息 ID。\n");
-            }
-            if let Some(ids) = input.source_message.get("correctionIds") {
-                if input.source_message["taskInputs"]
-                    .as_array()
-                    .is_some_and(|items| {
-                        items.iter().any(|item| item["correction"]["retryCount"] == 1)
-                    })
-                {
-                    user.push_str("上轮缺少有效修正回报。先核对工作区，补齐未完成项和对应回报，避免重复修改。\n");
-                }
-                user.push_str(&correction_rules(ids));
-            }
-            if let Some(pinned_memories) = input.pinned_memories {
-                let memory_section =
-                    format_worker_pinned_memories(pinned_memories, input.budget_mode);
-                if !memory_section.is_empty() {
-                    user.push_str(&memory_section);
-                }
-            }
-            if let Some(board_ctx) = input.board_context {
-                let board_section = format_worker_board_context(board_ctx, input.budget_mode);
-                if !board_section.is_empty() {
-                    user.push_str(&board_section);
-                }
-            }
             let _ = write!(
                 user,
                 "派工来源 {}\n{}",
@@ -2503,47 +2563,6 @@ fn worker_sections(input: &WorkerPrompt<'_>) -> PromptSections {
             );
         }
         WorkerSessionMode::Resume => {
-            let (resume_delta, has_resume_attachments) =
-                worker_resume_delta_message(input.source_message, input.budget_mode);
-            let has_inputs = input
-                .source_message
-                .get("taskInputs")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty());
-            if has_inputs {
-                user.push_str("按消息顺序应用 taskInputs 中的本轮补充要求，结合 content 和 instruction 理解意图。后续更正仅覆盖冲突部分。\n");
-            }
-            if has_resume_attachments {
-                user.push_str("补充附件的 sourceMessageId 对应补充消息 ID。\n");
-            }
-            if let Some(ids) = input
-                .source_message
-                .get("correctionIds")
-                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-            {
-                if input.source_message["taskInputs"]
-                    .as_array()
-                    .is_some_and(|items| {
-                        items.iter().any(|item| item["correction"]["retryCount"] == 1)
-                    })
-                {
-                    user.push_str("上轮缺少有效修正回报。先核对工作区，补齐未完成项和对应回报，避免重复修改。\n");
-                }
-                user.push_str(&correction_rules(ids));
-            }
-            if let Some(pinned_memories) = input.pinned_memories {
-                let memory_section =
-                    format_worker_pinned_memories(pinned_memories, input.budget_mode);
-                if !memory_section.is_empty() {
-                    user.push_str(&memory_section);
-                }
-            }
-            if let Some(board_ctx) = input.board_context {
-                let board_section = format_worker_board_context(board_ctx, input.budget_mode);
-                if !board_section.is_empty() {
-                    user.push_str(&board_section);
-                }
-            }
             if let Some(delta) = resume_delta {
                 let _ = writeln!(user, "本轮新增输入 {delta}");
             }

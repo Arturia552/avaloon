@@ -5631,7 +5631,6 @@ fn coordinator_resume_slims_unchanged_rules_and_schema_resends_on_drift_and_mete
     struct CapturedCall {
         is_resume: bool,
         system_prompt: Option<String>,
-        prompt: String,
         schema: String,
         slim: bool,
     }
@@ -5663,7 +5662,6 @@ fn coordinator_resume_slims_unchanged_rules_and_schema_resends_on_drift_and_mete
             captured.lock().unwrap().push(CapturedCall {
                 is_resume,
                 system_prompt: invocation.system_prompt.map(str::to_owned),
-                prompt: invocation.prompt.to_owned(),
                 schema,
                 slim,
             });

@@ -28,7 +28,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{borrow::Cow, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 /// Canonical tool names served by [`super::BoardMcpServer`] and whitelisted in ACP permissions.
 pub(crate) const BOARD_MCP_TOOL_NAMES: &[&str] = &[
@@ -827,17 +827,11 @@ pub(super) fn collect_read_images_with_limits(
     })
 }
 
-fn truncate_board_post_body(
-    body: &str,
-    max_body_chars: usize,
-) -> (Cow<'_, str>, usize, Option<usize>) {
-    let full_chars = body.chars().count();
-    if full_chars <= max_body_chars {
-        return (Cow::Borrowed(body), full_chars, None);
-    }
+fn truncate_board_post_body(body: &str, max_body_chars: usize) -> String {
     if max_body_chars >= 15 {
-        let (clipped, used) = crate::prompts::truncate_head_tail_counted(body, max_body_chars);
-        return (clipped, used, Some(full_chars));
+        return crate::prompts::truncate_head_tail_counted(body, max_body_chars)
+            .0
+            .into_owned();
     }
     if max_body_chars >= 3 {
         let budget = max_body_chars - 1;
@@ -852,17 +846,13 @@ fn truncate_board_post_body(
         out.push_str(&body[..head_end]);
         out.push('…');
         out.push_str(tail);
-        return (Cow::Owned(out), max_body_chars, Some(full_chars));
+        return out;
     }
     let end = body
         .char_indices()
         .nth(max_body_chars)
         .map_or(body.len(), |(idx, _)| idx);
-    (
-        Cow::Owned(body[..end].to_owned()),
-        max_body_chars,
-        Some(full_chars),
-    )
+    body[..end].to_owned()
 }
 
 pub(super) fn budget_read_posts(
@@ -876,21 +866,20 @@ pub(super) fn budget_read_posts(
     let mut stopped_by_budget = false;
 
     for mut post in posts {
-        let (clipped_body, body_chars, truncated_full_chars) =
-            truncate_board_post_body(&post.body, max_body_chars);
+        let full_chars = post.body.chars().count();
+        let body_chars = full_chars.min(max_body_chars);
         if !kept_posts.is_empty() && used_body_chars.saturating_add(body_chars) > total_body_budget
         {
             stopped_by_budget = true;
             break;
         }
         used_body_chars = used_body_chars.saturating_add(body_chars);
-        if let Cow::Owned(new_body) = clipped_body {
-            post.body = new_body;
+        let truncated = full_chars > max_body_chars;
+        if truncated {
+            post.body = truncate_board_post_body(&post.body, max_body_chars);
         }
         let mut value = serde_json::to_value(&post)?;
-        if let Some(full_chars) = truncated_full_chars
-            && let Some(obj) = value.as_object_mut()
-        {
+        if truncated && let Some(obj) = value.as_object_mut() {
             obj.insert("truncated".into(), json!(true));
             obj.insert("fullBodyChars".into(), json!(full_chars));
         }
@@ -899,26 +888,6 @@ pub(super) fn budget_read_posts(
     }
 
     Ok((kept_posts, post_values, stopped_by_budget))
-}
-
-fn advance_board_read_cursor(
-    db: &Connection,
-    requirement: &str,
-    task_id: &str,
-    post_id: i64,
-) -> Result<i64> {
-    let updated_at = crate::state::now();
-    let last_read: i64 = db.query_row(
-        "INSERT INTO board_cursors(requirement, task_id, last_read_post_id, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(requirement, task_id) DO UPDATE SET
-             last_read_post_id = max(board_cursors.last_read_post_id, excluded.last_read_post_id),
-             updated_at = excluded.updated_at
-         RETURNING last_read_post_id",
-        params![requirement, task_id, post_id, updated_at],
-        |r| r.get(0),
-    )?;
-    Ok(last_read)
 }
 
 fn exec_board_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
@@ -974,7 +943,7 @@ fn exec_board_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -
                 .last()
                 .map(|p| p.id)
                 .unwrap_or_else(|| effective_after_id.unwrap_or(0));
-            Some(advance_board_read_cursor(
+            Some(board::BoardCursor::advance_read(
                 db,
                 &record.requirement,
                 task_id,
@@ -1032,9 +1001,6 @@ fn resolve_attachment_root(st: &Arc<State>, record: &BoardTokenSpec) -> Result<P
 }
 
 fn exec_board_post(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
-    if !record.can_post() {
-        return Ok(tool_err("当前令牌无公告板发帖权限"));
-    }
     let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
     else {
         return Ok(tool_err("当前令牌无公告板发帖权限"));
@@ -1155,14 +1121,11 @@ fn exec_memory_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) 
 }
 
 fn exec_memory_propose(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
-    if !record.can_propose_memory() {
+    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
+    else {
         return Ok(tool_err(
             "当前令牌无提议仓库记忆权限（仅协调员和 worker 可调用 memory_propose）",
         ));
-    }
-    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
-    else {
-        return Ok(tool_err("当前令牌无提议仓库记忆权限"));
     };
     let args: MemoryProposeToolArgs = match serde_json::from_value(arguments) {
         Ok(args) => args,

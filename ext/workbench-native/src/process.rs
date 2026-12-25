@@ -1889,19 +1889,23 @@ pub(crate) struct UsageNormalizer {
 
 impl UsageNormalizer {
     pub(crate) fn new(config: &RoleConfig) -> Self {
-        let provider = match config.cli {
+        Self::from_cli_and_model(config.cli, config.model())
+    }
+
+    pub(crate) fn from_agent_config(stored: &crate::AgentConfig) -> Option<Self> {
+        let cli = Cli::try_from(stored.provider.as_str()).ok()?;
+        Some(Self::from_cli_and_model(cli, stored.model.as_deref()))
+    }
+
+    fn from_cli_and_model(cli: Cli, model: Option<&str>) -> Self {
+        let provider = match cli {
             Cli::Codex => "codex",
             Cli::Antigravity => "antigravity",
         };
-        let model = config
-            .model()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned);
         Self {
-            cli: config.cli,
+            cli,
             provider,
-            model,
+            model: normalize_agy_model_key(model),
             codex_thread: None,
             codex_base: [Some(0), Some(0), Some(0)],
         }
@@ -1921,7 +1925,9 @@ impl UsageNormalizer {
         if changed {
             self.codex_base = [Some(0), Some(0), Some(0)];
         }
-        self.codex_thread = Some(thread.to_owned());
+        if self.codex_thread.as_deref() != Some(thread) {
+            self.codex_thread = Some(thread.to_owned());
+        }
     }
 
     fn stamp(&self, event: &Value) -> Value {
@@ -1931,12 +1937,7 @@ impl UsageNormalizer {
             if obj.get("provider").is_none_or(Value::is_null) {
                 obj.insert("provider".into(), json!(self.provider));
             }
-            let explicit_model = obj
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|m| !m.is_empty() && *m != "default");
-            if explicit_model.is_none() {
+            if trim_explicit_model(obj.get("model").and_then(Value::as_str)).is_none() {
                 if let Some(model) = &self.model {
                     obj.insert("model".into(), json!(model));
                 } else {
@@ -1950,10 +1951,8 @@ impl UsageNormalizer {
     pub(crate) fn normalize(&mut self, event: &Value) -> Option<Value> {
         match event["kind"].as_str() {
             Some("usage_request" | "session_config") => {
-                if let Some(model) = event["model"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty() && *m != "default")
+                if let Some(model) = trim_explicit_model(event["model"].as_str())
+                    && self.model.as_deref() != Some(model)
                 {
                     self.model = Some(model.to_owned());
                 }
@@ -2184,11 +2183,23 @@ const AGY_OPTIONS_TTL: Duration = Duration::from_secs(300);
 const AGY_LOWEST_EFFORT_TTL: Duration = AGY_OPTIONS_TTL;
 const PREDICT_EFFORT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn normalize_agy_model_key(model: Option<&str>) -> Option<String> {
+fn trim_explicit_model(model: Option<&str>) -> Option<&str> {
     model
         .map(str::trim)
         .filter(|&m| !m.is_empty() && m != "default")
-        .map(str::to_owned)
+}
+
+fn normalize_agy_model_key(model: Option<&str>) -> Option<String> {
+    trim_explicit_model(model).map(str::to_owned)
+}
+
+#[cfg(test)]
+fn run_mock_blocking<T>(f: impl FnOnce() -> T) -> T {
+    if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
 }
 
 fn extract_agy_lowest_effort(options: &antigravity::SessionOptions) -> Option<String> {
@@ -2594,35 +2605,6 @@ impl Agent {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "composer prediction needs distinct options_dir, config, effort policy, prompt parts, schema, timeout, and cancellation"
-    )]
-    pub(crate) async fn run_composer_predict_async(
-        &self,
-        options_dir: &Path,
-        stored: crate::AgentConfig,
-        resolve_lowest_effort: bool,
-        system_prompt: Option<&str>,
-        prompt: &str,
-        schema: &str,
-        timeout: Duration,
-        cancel: &Cancellation,
-    ) -> Result<String> {
-        self.run_composer_predict_with_events_async(
-            options_dir,
-            stored,
-            resolve_lowest_effort,
-            system_prompt,
-            prompt,
-            schema,
-            timeout,
-            cancel,
-            |_| {},
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
         reason = "composer prediction needs distinct options_dir, config, effort policy, prompt parts, schema, timeout, cancellation, and event observer"
     )]
     pub(crate) async fn run_composer_predict_with_events_async(
@@ -2679,44 +2661,24 @@ impl Agent {
             images: &[],
         };
         let mut normalizer = UsageNormalizer::new(&config);
-        let mut emit_raw = |raw: Value| {
+        let emit_raw = |raw: Value| {
             if let Some(ev) = normalizer.normalize(&raw) {
                 on_event(ev);
             }
         };
         #[cfg(test)]
-        if let Some(mock) = &self.mock_session {
-            return if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| {
-                    mock(
-                        &config,
-                        &args,
-                        AgentSession::Ephemeral,
-                        None,
-                        None,
-                        cancel,
-                        &mut emit_raw,
-                    )
-                })
-            } else {
-                mock(
-                    &config,
-                    &args,
-                    AgentSession::Ephemeral,
-                    None,
-                    None,
-                    cancel,
-                    &mut emit_raw,
-                )
-            };
-        }
+        let mut emit_raw = emit_raw;
         #[cfg(test)]
-        if let Some(mock) = &self.mock {
-            return if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| mock(&config, &args, cancel))
-            } else {
-                mock(&config, &args, cancel)
-            };
+        if let Some(res) = self.try_run_mock(
+            &config,
+            &args,
+            AgentSession::Ephemeral,
+            None,
+            &mut None,
+            cancel,
+            &mut emit_raw,
+        ) {
+            return res;
         }
         let cli = config.cli;
         let cmd = tokio::task::spawn_blocking(move || cli.command())
@@ -2843,35 +2805,6 @@ impl Agent {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "candidate review needs model config, workspace dir, base ref, prompt, schema, optional board MCP endpoint, cancellation, and progress callback"
-    )]
-    #[allow(dead_code)]
-    pub(crate) fn review(
-        &self,
-        stored: crate::AgentConfig,
-        dir: &Path,
-        base: &str,
-        prompt: &str,
-        schema: &str,
-        board_mcp: Option<&BoardMcpEndpoint>,
-        cancel: &Cancellation,
-        progress: impl FnMut(&str) -> Result<()> + Send,
-    ) -> Result<String> {
-        self.review_with_events(
-            stored,
-            dir,
-            base,
-            prompt,
-            schema,
-            board_mcp,
-            cancel,
-            progress,
-            |_| {},
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
         reason = "candidate review needs model config, workspace dir, base ref, prompt, schema, optional board MCP endpoint, cancellation, progress callback, and metering event callback"
     )]
     pub(crate) fn review_with_events(
@@ -2892,9 +2825,7 @@ impl Agent {
         }
         #[cfg(not(test))]
         let _ = base;
-        let mut normalizer = RoleConfig::try_from(stored.clone())
-            .ok()
-            .map(|cfg| UsageNormalizer::new(&cfg));
+        let mut normalizer = UsageNormalizer::from_agent_config(&stored);
         progress("已启动审查员，正在检查候选改动")?;
         let mut step_error = Ok(());
         let reply = runtime()?.block_on(self.run_session_with_board_async(
@@ -3036,6 +2967,33 @@ impl Agent {
         .await
     }
 
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test mock dispatcher forwards full session parameters and event sink"
+    )]
+    fn try_run_mock(
+        &self,
+        config: &RoleConfig,
+        args: &Invocation<'_>,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        control: &mut Option<TaskControl>,
+        cancel: &Cancellation,
+        event: &mut dyn FnMut(Value),
+    ) -> Option<Result<String>> {
+        if let Some(mock) = &self.mock_session {
+            let control = control.take();
+            return Some(run_mock_blocking(|| {
+                mock(config, args, session, board_mcp, control, cancel, event)
+            }));
+        }
+        if let Some(mock) = &self.mock {
+            return Some(run_mock_blocking(|| mock(config, args, cancel)));
+        }
+        None
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "extends run_session_async with an optional board MCP endpoint without breaking existing callers"
@@ -3051,11 +3009,12 @@ impl Agent {
         fork_turn: Option<&str>,
         control: Option<TaskControl>,
         cancel: &Cancellation,
-        mut event: impl FnMut(Value) + Send,
+        event: impl FnMut(Value) + Send,
     ) -> Result<String> {
         ensure!(!cancel.is_cancelled(), "已停止");
-        let not_started = |error: anyhow::Error| {
-            if control.is_some() {
+        let has_control = control.is_some();
+        let not_started = move |error: anyhow::Error| {
+            if has_control {
                 error.context(TaskRunError::NotStarted)
             } else {
                 error
@@ -3069,38 +3028,18 @@ impl Agent {
             }
         }
         #[cfg(test)]
-        if let Some(mock) = &self.mock_session {
-            return if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| {
-                    mock(
-                        &config,
-                        &args,
-                        session,
-                        board_mcp,
-                        control,
-                        cancel,
-                        &mut event,
-                    )
-                })
-            } else {
-                mock(
-                    &config,
-                    &args,
-                    session,
-                    board_mcp,
-                    control,
-                    cancel,
-                    &mut event,
-                )
-            };
-        }
+        let (mut control, mut event) = (control, event);
         #[cfg(test)]
-        if let Some(mock) = &self.mock {
-            return if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| mock(&config, &args, cancel))
-            } else {
-                mock(&config, &args, cancel)
-            };
+        if let Some(res) = self.try_run_mock(
+            &config,
+            &args,
+            session,
+            board_mcp,
+            &mut control,
+            cancel,
+            &mut event,
+        ) {
+            return res;
         }
         let cli = config.cli;
         let cmd = tokio::task::spawn_blocking(move || cli.command())
@@ -3556,7 +3495,7 @@ mod predict_effort_tests {
         };
 
         agent
-            .run_composer_predict_async(
+            .run_composer_predict_with_events_async(
                 dir.path(),
                 config.clone(),
                 false,
@@ -3565,10 +3504,11 @@ mod predict_effort_tests {
                 "{}",
                 Duration::from_secs(5),
                 &cancel,
+                |_| {},
             )
             .await?;
         agent
-            .run_composer_predict_async(
+            .run_composer_predict_with_events_async(
                 dir.path(),
                 config,
                 true,
@@ -3577,6 +3517,7 @@ mod predict_effort_tests {
                 "{}",
                 Duration::from_secs(5),
                 &cancel,
+                |_| {},
             )
             .await?;
 

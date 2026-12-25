@@ -560,9 +560,8 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
         let should_persist = has_valid_usage
             || (!exec_cancel.is_cancelled() && res.is_ok() && !captured.is_empty());
         if should_persist {
-            let persist_st = Arc::clone(&exec_st);
             let persist_handle = tokio::task::spawn_blocking(move || {
-                let _ = persist_st.write_silent(|db| {
+                let _ = exec_st.write_silent(|db| {
                     for ev in &captured {
                         super::log(db, &exec_req, None, Some(&predict_attempt), ev)?;
                     }

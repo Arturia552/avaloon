@@ -244,10 +244,7 @@ impl BoardTokenSpec {
     }
 
     pub(super) fn can_post(&self) -> bool {
-        matches!(
-            self.principal,
-            BoardPrincipal::Coordinator | BoardPrincipal::Worker { .. }
-        )
+        self.author_fields().is_some()
     }
 
     pub(super) fn can_pin(&self) -> bool {
@@ -259,14 +256,11 @@ impl BoardTokenSpec {
     }
 
     pub(super) fn can_sleep(&self) -> bool {
-        matches!(self.principal, BoardPrincipal::Worker { .. })
+        self.worker_task_id().is_some()
     }
 
     pub(super) fn can_propose_memory(&self) -> bool {
-        matches!(
-            self.principal,
-            BoardPrincipal::Coordinator | BoardPrincipal::Worker { .. }
-        )
+        self.author_fields().is_some()
     }
 
     pub(super) fn worker_task_id(&self) -> Option<&str> {
