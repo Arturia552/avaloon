@@ -822,10 +822,17 @@ fn affected_tests(
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeliveredCommit {
+    pub(super) base: Option<String>,
+    pub(super) sha: String,
+}
+
 pub(super) fn deliver(st: &State, root: &str, s: &str, r: &Value, apply: bool) -> Result<()> {
     let lock = st.gate("delivery", root);
     let _guard = lock.lock().expect("delivery lock poisoned");
-    deliver_locked(st, root, s, r, apply)
+    deliver_locked(st, root, s, r, apply)?;
+    Ok(())
 }
 
 pub(super) fn deliver_locked(
@@ -834,7 +841,7 @@ pub(super) fn deliver_locked(
     s: &str,
     r: &Value,
     apply: bool,
-) -> Result<()> {
+) -> Result<Option<DeliveredCommit>> {
     st.cancel(s, Some("candidate-review"));
     st.write(root, |db| {
         review::require_finished(db, r)?;
@@ -843,16 +850,17 @@ pub(super) fn deliver_locked(
         Ok(())
     })?;
     let result = if apply {
-        (|| {
+        (|| -> Result<Option<DeliveredCommit>> {
             let meta = refresh_meta(st, root)?;
             ensure!(
                 r["branch"] == meta["branch"] && !field(r, "branch")?.is_empty(),
                 "当前不是目标分支"
             );
-            project::apply(Path::new(root), field(r, "base")?, field(r, "candidate")?)
+            project::apply(Path::new(root), field(r, "base")?, field(r, "candidate")?)?;
+            Ok(None)
         })()
     } else {
-        merge_target(st, root, r)
+        merge_target(st, root, s, r).map(Some)
     };
     if result.is_err() {
         st.write(root, |db| {
@@ -931,20 +939,31 @@ pub(super) fn task_analysis_paused(r: &Value) -> bool {
     !session_read_only(r) && r["state"] == "paused" && !awaiting_merge_command(r)
 }
 
-fn merge_target(st: &State, root: &str, r: &Value) -> Result<()> {
+fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredCommit> {
     let meta = refresh_meta(st, root)?;
     st.notify(root);
     ensure!(
         r["branch"] == meta["branch"] && !field(r, "branch")?.is_empty(),
         "当前不是目标分支"
     );
+    let repo_root = Path::new(root);
     let head = field(&meta, "head")?;
     let sha = field(r, "candidate")?;
-    match delivery::relation(Path::new(root), head, sha)? {
-        delivery::Relation::Included => return Ok(()),
+    match delivery::relation(repo_root, head, sha)? {
+        delivery::Relation::Included => {
+            return Ok(DeliveredCommit {
+                base: None,
+                sha: sha.to_owned(),
+            });
+        }
         delivery::Relation::Diverged => {
+            if let Some(delivered) =
+                st.read(|db| delivery::delivered_commit_on_head(db, repo_root, s, head, sha))?
+            {
+                return Ok(delivered);
+            }
             let commits = git(
-                Path::new(root),
+                repo_root,
                 &[
                     "log",
                     "-6",
@@ -962,11 +981,76 @@ fn merge_target(st: &State, root: &str, r: &Value) -> Result<()> {
         meta["changes"].as_array().is_some_and(Vec::is_empty),
         "工作区有未提交改动"
     );
-    git(
-        Path::new(root),
-        &["--no-replace-objects", "merge", "--ff-only", sha],
+    let range = format!("{head}..{sha}");
+    let commit_count = git(
+        repo_root,
+        &["--no-replace-objects", "rev-list", "--reverse", &range],
+    )?
+    .lines()
+    .filter(|line| !line.trim().is_empty())
+    .count();
+    if commit_count <= 1 {
+        git(
+            repo_root,
+            &["--no-replace-objects", "merge", "--ff-only", sha],
+        )?;
+        return Ok(DeliveredCommit {
+            base: Some(head.to_owned()),
+            sha: sha.to_owned(),
+        });
+    }
+    let subjects: Vec<String> = git(
+        repo_root,
+        &[
+            "--no-replace-objects",
+            "log",
+            "--reverse",
+            "--format=%s",
+            &range,
+        ],
+    )?
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    let message = commit::build_squash_message(r["goal"].as_str(), &subjects)?;
+    let tree = git(
+        repo_root,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            &format!("{sha}^{{tree}}"),
+        ],
     )?;
-    Ok(())
+    let squash_sha = project::commit_tree(repo_root, &tree, head, &message)?;
+    let rev = r["rev"].as_i64().context("缺少候选版本")?;
+    let attempt = r["candidate_run"]
+        .as_str()
+        .filter(|run| !run.is_empty())
+        .map(|run| format!("build:{run}"));
+    st.write(root, |db| {
+        log(
+            db,
+            s,
+            None,
+            attempt.as_deref(),
+            &json!({
+                "kind": "delivery_squash",
+                "rev": rev,
+                "candidate": sha,
+                "base": head,
+                "squash": squash_sha,
+            }),
+        )
+    })?;
+    git(
+        repo_root,
+        &["--no-replace-objects", "merge", "--ff-only", &squash_sha],
+    )?;
+    Ok(DeliveredCommit {
+        base: Some(head.to_owned()),
+        sha: squash_sha,
+    })
 }
 
 pub(crate) fn cleanup_delivery(

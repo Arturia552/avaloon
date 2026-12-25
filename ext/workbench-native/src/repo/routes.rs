@@ -737,14 +737,18 @@ pub(crate) fn request_for(
                 let meta = refresh_meta(st, &root)?;
                 ensure!(meta["branch"] == r["branch"], "当前不是目标分支");
                 if !meta["changes"].as_array().is_some_and(Vec::is_empty) {
-                    ensure!(
-                        delivery::relation(
+                    let head = field(&meta, "head")?;
+                    let candidate = field(&r, "candidate")?;
+                    let included = st.read(|db| {
+                        delivery::delivered_commit_on_head(
+                            db,
                             Path::new(&root),
-                            field(&meta, "head")?,
-                            field(&r, "candidate")?
-                        )? == delivery::Relation::Included,
-                        "工作区有未提交改动"
-                    );
+                            &s,
+                            head,
+                            candidate,
+                        )
+                    })?;
+                    ensure!(included.is_some(), "工作区有未提交改动");
                 }
             } else {
                 deliver(st, &root, &s, &r, true)?;
@@ -1418,12 +1422,17 @@ pub(crate) fn request_for(
                     if !branch.is_empty()
                         && meta["branch"].as_str() == Some(branch)
                         && let Some(head) = meta["head"].as_str().filter(|h| !h.is_empty())
-                        && delivery::relation(Path::new(&root), head, candidate)?
-                            == delivery::Relation::Included
+                        && let Some(delivered_commit) = delivery::delivered_commit_on_head(
+                            db,
+                            Path::new(&root),
+                            &s,
+                            head,
+                            candidate,
+                        )?
                     {
                         db.execute(
-                            "UPDATE sessions SET state='merged',error=NULL,question=NULL WHERE id=?",
-                            [&s],
+                            "UPDATE sessions SET state='merged',error=NULL,question=NULL,candidate=?,base=coalesce(?,base) WHERE id=?",
+                            params![delivered_commit.sha, delivered_commit.base, s],
                         )?;
                         delivered = true;
                     }

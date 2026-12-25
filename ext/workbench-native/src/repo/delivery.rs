@@ -35,6 +35,63 @@ pub(super) fn relation(root: &Path, head: &str, sha: &str) -> Result<Relation> {
     })
 }
 
+pub(super) fn delivered_commit_on_head(
+    db: &Connection,
+    root: &Path,
+    session: &str,
+    head: &str,
+    candidate: &str,
+) -> Result<Option<candidate::DeliveredCommit>> {
+    if relation(root, head, candidate)? == Relation::Included {
+        return Ok(Some(candidate::DeliveredCommit {
+            base: None,
+            sha: candidate.to_owned(),
+        }));
+    }
+    let mut stmt = db.prepare(
+        "SELECT json_extract(event,'$.base'), json_extract(event,'$.squash')
+         FROM timeline
+         WHERE requirement=?1
+           AND json_extract(event,'$.kind')='delivery_squash'
+           AND json_extract(event,'$.candidate')=?2
+         ORDER BY id DESC
+         LIMIT 16",
+    )?;
+    let records = stmt
+        .query_map(params![session, candidate], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (base, squash) in records {
+        let Some(squash) = squash.filter(|s| !s.trim().is_empty() && !s.starts_with('-')) else {
+            continue;
+        };
+        if git(
+            root,
+            &[
+                "--no-replace-objects",
+                "cat-file",
+                "-e",
+                &format!("{squash}^{{commit}}"),
+            ],
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if relation(root, head, &squash)? == Relation::Included {
+            return Ok(Some(candidate::DeliveredCommit {
+                base: base.filter(|b| !b.trim().is_empty()),
+                sha: squash,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) struct Pending {
     job: RegisteredJob,
     delivery: Delivery,
@@ -732,10 +789,13 @@ impl Delivery {
         ensure!(meta["branch"] == r["branch"], "当前不是目标分支");
         let original = field(&r, "candidate")?.to_owned();
         let root = Path::new(&self.root);
-        let relation = relation(root, head, &original)?;
-        if relation == Relation::Included {
+        if st
+            .read(|db| delivered_commit_on_head(db, root, &self.session, head, &original))?
+            .is_some()
+        {
             return Ok(Outcome::AlreadyIncluded);
         }
+        let relation = relation(root, head, &original)?;
         ensure!(
             meta["changes"].as_array().is_some_and(Vec::is_empty),
             "目标工作区有未提交改动，候选已保留"
@@ -994,6 +1054,7 @@ impl Delivery {
         let mut error = None;
         let mut question = None;
         let mut repair = None;
+        let mut delivered_commit = None;
         let state = if stopping || cancel.is_cancelled() {
             if matches!(&result, Ok(Outcome::Review)) {
                 "artifact_ready"
@@ -1037,28 +1098,37 @@ impl Delivery {
                 Ok(outcome) => {
                     let delivery = st.gate("delivery", &self.root);
                     let _lock = delivery.lock().expect("delivery lock poisoned");
-                    let attempt = (|| -> Result<()> {
+                    let attempt = (|| -> Result<Option<candidate::DeliveredCommit>> {
                         if matches!(outcome, Outcome::AlreadyIncluded) {
                             let meta = refresh_meta(st, &self.root)?;
-                            ensure!(
-                                meta["branch"] == r["branch"]
-                                    && relation(
+                            ensure!(meta["branch"] == r["branch"], "目标已变化，请重新交付");
+                            let head = field(&meta, "head")?;
+                            let candidate = field(&r, "candidate")?;
+                            let delivered = st
+                                .read(|db| {
+                                    delivered_commit_on_head(
+                                        db,
                                         Path::new(&self.root),
-                                        field(&meta, "head")?,
-                                        field(&r, "candidate")?
-                                    )? == Relation::Included,
-                                "目标已变化，请重新交付"
-                            );
+                                        &self.session,
+                                        head,
+                                        candidate,
+                                    )
+                                })?
+                                .context("目标已变化，请重新交付")?;
+                            Ok(Some(delivered))
                         } else {
-                            deliver_locked(st, &self.root, &self.session, &r, false)?;
+                            deliver_locked(st, &self.root, &self.session, &r, false)
                         }
-                        Ok(())
                     })();
-                    if let Err(e) = attempt {
-                        error = Some(format!("{e:#}"));
-                        "artifact_ready"
-                    } else {
-                        "merged"
+                    match attempt {
+                        Err(e) => {
+                            error = Some(format!("{e:#}"));
+                            "artifact_ready"
+                        }
+                        Ok(delivered) => {
+                            delivered_commit = delivered;
+                            "merged"
+                        }
                     }
                 }
             }
@@ -1074,7 +1144,25 @@ impl Delivery {
                     reason,
                 )?));
             }
-            db.execute("UPDATE sessions SET state=?,error=?,question=coalesce(?,question) WHERE id=? AND candidate_run=?", params![state, error, question, self.session, self.token])?;
+            if let Some(delivered) = &delivered_commit {
+                db.execute(
+                    "UPDATE sessions SET state=?,error=?,question=coalesce(?,question),candidate=?,base=coalesce(?,base) WHERE id=? AND candidate_run=?",
+                    params![
+                        state,
+                        error,
+                        question,
+                        delivered.sha,
+                        delivered.base,
+                        self.session,
+                        self.token
+                    ],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE sessions SET state=?,error=?,question=coalesce(?,question) WHERE id=? AND candidate_run=?",
+                    params![state, error, question, self.session, self.token],
+                )?;
+            }
             if let Some(error) = &error {
                 self.event(db, json!({"kind":"error","error":error}))?;
             }

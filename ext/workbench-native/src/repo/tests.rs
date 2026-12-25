@@ -3739,3 +3739,511 @@ fn concurrent_direct_diff_isolates_full_index_and_single_file_queries() -> Resul
     assert!(legacy_patch.contains("dir_ab/sibling.txt"));
     Ok(())
 }
+
+fn init_empty_delivery_repo() -> Result<(tempfile::TempDir, PathBuf, String, String, Arc<State>)> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    fs::write(repo.join("base.txt"), "base\n")?;
+    git(&repo, &["add", "base.txt"])?;
+    git(&repo, &["commit", "-m", "初始基线"])?;
+    git(&repo, &["config", "workbench.verify", "git rev-parse HEAD"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    let root = git(&repo, &["rev-parse", "--show-toplevel"])?;
+    let st = State::open(&tmp.path().join("db"))?;
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        Ok(())
+    })?;
+    Ok((tmp, repo, root, base, st))
+}
+
+#[test]
+fn merge_squashes_multi_commit_candidate_including_simplification_into_single_commit() -> Result<()> {
+    let (_tmp, repo, root, base, st) = init_empty_delivery_repo()?;
+
+    fs::write(repo.join("a.txt"), "v1\n")?;
+    git(&repo, &["add", "a.txt"])?;
+    git(&repo, &["commit", "-m", "实现功能A"])?;
+    fs::write(repo.join("b.txt"), "b1\n")?;
+    git(&repo, &["add", "b.txt"])?;
+    git(&repo, &["commit", "-m", "补充功能B"])?;
+    fs::write(repo.join("a.txt"), "v2-simplified\n")?;
+    git(&repo, &["add", "a.txt"])?;
+    git(&repo, &["commit", "-m", commit::SIMPLIFICATION])?;
+    let cand_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    let cand_tree = git(&repo, &["rev-parse", &format!("{cand_sha}^{{tree}}")])?;
+    git(&repo, &["tag", "cand-multi", &cand_sha])?;
+    git(&repo, &["reset", "--hard", &base])?;
+    refresh_meta(&st, &root)?;
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate)
+             VALUES('s_multi',?,'交付统一压缩','main',?,'artifact_ready',1,?)",
+            params![root, base, cand_sha],
+        )?;
+        Ok(())
+    })?;
+    let wt_dir = insert_candidate_worktree(&st, &repo, &root, "s_multi", "wt-multi", &base, &cand_sha)?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_multi'",
+            [wt_dir.to_str().context("worktree path")?],
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_multi", "action": "merge"}),
+    )?;
+    st.drain("s_multi");
+
+    let head = git(&repo, &["rev-parse", "HEAD"])?;
+    assert_ne!(head, cand_sha);
+    assert_eq!(
+        git(&repo, &["rev-list", "--count", &format!("{base}..HEAD")])?,
+        "1"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD^{tree}"])?, cand_tree);
+    assert_eq!(fs::read_to_string(repo.join("a.txt"))?, "v2-simplified\n");
+    assert_eq!(fs::read_to_string(repo.join("b.txt"))?, "b1\n");
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%B", "HEAD"])?,
+        format!("交付统一压缩\n\n- 实现功能A\n- 补充功能B\n- {}", commit::SIMPLIFICATION)
+    );
+
+    st.read(|db| {
+        let r = session(db, "s_multi")?;
+        assert_eq!(r["state"], "merged", "{}", r["error"]);
+        assert_eq!(r["candidate"], head);
+        assert_eq!(r["base"], base);
+        let (task, attempt, event): (Option<String>, Option<String>, Value) = db.query_row(
+            "SELECT task, attempt, event FROM timeline
+             WHERE requirement='s_multi' AND json_extract(event,'$.kind')='delivery_squash'
+             ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert!(task.is_none());
+        assert!(
+            attempt.as_deref().is_some_and(|a| a.starts_with("build:")),
+            "unexpected attempt: {attempt:?}"
+        );
+        assert_eq!(event["rev"], 1);
+        assert_eq!(event["candidate"], cand_sha);
+        assert_eq!(event["base"], base);
+        assert_eq!(event["squash"], head);
+        Ok(())
+    })?;
+
+    let diff_resp = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_multi", "action": "diff"}),
+    )?;
+    let patch = field(&diff_resp, "diff")?;
+    assert!(patch.contains("a.txt"));
+    assert!(patch.contains("v2-simplified"));
+    assert!(patch.contains("b.txt"));
+    Ok(())
+}
+
+#[test]
+fn merge_fast_forwards_single_commit_preserving_sha_and_message() -> Result<()> {
+    let (_tmp, repo, root, base, st) = init_empty_delivery_repo()?;
+
+    let original_msg = "修复单个问题\n\n保留原始正文说明";
+    fs::write(repo.join("single.txt"), "only-one\n")?;
+    git(&repo, &["add", "single.txt"])?;
+    git(&repo, &["commit", "-m", original_msg])?;
+    let cand_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["tag", "cand-single", &cand_sha])?;
+    git(&repo, &["reset", "--hard", &base])?;
+    refresh_meta(&st, &root)?;
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate)
+             VALUES('s_single',?,'不同会话标题','main',?,'artifact_ready',1,?)",
+            params![root, base, cand_sha],
+        )?;
+        Ok(())
+    })?;
+    let wt_dir = insert_candidate_worktree(&st, &repo, &root, "s_single", "wt-single", &base, &cand_sha)?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_single'",
+            [wt_dir.to_str().context("worktree path")?],
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_single", "action": "merge"}),
+    )?;
+    st.drain("s_single");
+
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, cand_sha);
+    assert_eq!(
+        git(&repo, &["rev-list", "--count", &format!("{base}..HEAD")])?,
+        "1"
+    );
+    assert_eq!(git(&repo, &["log", "-1", "--format=%B", "HEAD"])?, original_msg);
+
+    st.read(|db| {
+        let r = session(db, "s_single")?;
+        assert_eq!(r["state"], "merged", "{}", r["error"]);
+        assert_eq!(r["candidate"], cand_sha);
+        assert_eq!(r["base"], base);
+        let squash_count: i64 = db.query_row(
+            "SELECT count(*) FROM timeline
+             WHERE requirement='s_single' AND json_extract(event,'$.kind')='delivery_squash'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(squash_count, 0);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn merge_after_target_branch_divergence_integrates_and_squashes_to_single_commit() -> Result<()> {
+    let (_tmp, repo, root, base, st) = init_empty_delivery_repo()?;
+
+    fs::write(repo.join("feat1.txt"), "one\n")?;
+    git(&repo, &["add", "feat1.txt"])?;
+    git(&repo, &["commit", "-m", "新增特性一"])?;
+    fs::write(repo.join("feat2.txt"), "two\n")?;
+    git(&repo, &["add", "feat2.txt"])?;
+    git(&repo, &["commit", "-m", "新增特性二"])?;
+    let cand_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["tag", "cand-div", &cand_sha])?;
+
+    // Advance main with an independent non-conflicting commit so target branch diverges from base.
+    git(&repo, &["reset", "--hard", &base])?;
+    fs::write(repo.join("other.txt"), "upstream\n")?;
+    git(&repo, &["add", "other.txt"])?;
+    git(&repo, &["commit", "-m", "上游并发提交"])?;
+    let diverged_head = git(&repo, &["rev-parse", "HEAD"])?;
+    refresh_meta(&st, &root)?;
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate)
+             VALUES('s_div',?,'分叉后压缩合并','main',?,'artifact_ready',1,?)",
+            params![root, base, cand_sha],
+        )?;
+        Ok(())
+    })?;
+    let wt_dir = insert_candidate_worktree(&st, &repo, &root, "s_div", "wt-div", &base, &cand_sha)?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_div'",
+            [wt_dir.to_str().context("worktree path")?],
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_div", "action": "merge"}),
+    )?;
+    st.drain("s_div");
+
+    let head = git(&repo, &["rev-parse", "HEAD"])?;
+    assert_eq!(
+        git(
+            &repo,
+            &["rev-list", "--count", &format!("{diverged_head}..HEAD")]
+        )?,
+        "1"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD^"])?, diverged_head);
+    assert_eq!(fs::read_to_string(repo.join("other.txt"))?, "upstream\n");
+    assert_eq!(fs::read_to_string(repo.join("feat1.txt"))?, "one\n");
+    assert_eq!(fs::read_to_string(repo.join("feat2.txt"))?, "two\n");
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%B", "HEAD"])?,
+        "分叉后压缩合并\n\n- 新增特性一\n- 新增特性二"
+    );
+
+    st.read(|db| {
+        let r = session(db, "s_div")?;
+        assert_eq!(r["state"], "merged", "{}", r["error"]);
+        assert_eq!(r["base"], diverged_head);
+        assert_eq!(r["candidate"], head);
+        Ok(())
+    })?;
+
+    let diff_resp = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_div", "action": "diff"}),
+    )?;
+    let patch = field(&diff_resp, "diff")?;
+    assert!(patch.contains("feat1.txt"));
+    assert!(patch.contains("feat2.txt"));
+    assert!(!patch.contains("other.txt"));
+    Ok(())
+}
+
+#[test]
+fn delivery_interrupted_and_dirty_merge_converge_via_delivery_squash_with_branch_guards()
+-> Result<()> {
+    let (_tmp, repo, root, base, st) = init_empty_delivery_repo()?;
+
+    fs::write(repo.join("part1.txt"), "p1\n")?;
+    git(&repo, &["add", "part1.txt"])?;
+    git(&repo, &["commit", "-m", "提交一"])?;
+    fs::write(repo.join("part2.txt"), "p2\n")?;
+    git(&repo, &["add", "part2.txt"])?;
+    git(&repo, &["commit", "-m", "提交二"])?;
+    let cand_sha = git(&repo, &["rev-parse", "HEAD"])?;
+    let cand_tree = git(&repo, &["rev-parse", &format!("{cand_sha}^{{tree}}")])?;
+    git(&repo, &["tag", "cand-sq", &cand_sha])?;
+    git(&repo, &["reset", "--hard", &base])?;
+
+    let squash_msg = commit::build_squash_message(
+        Some("中断恢复验证"),
+        &["提交一".into(), "提交二".into()],
+    )?;
+    let squash_sha = project::commit_tree(&repo, &cand_tree, &base, &squash_msg)?;
+    refresh_meta(&st, &root)?;
+
+    // 1) Recorded delivery_squash not yet merged into main must NOT falsely converge to merged.
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,error)
+             VALUES('s_unmerged',?,'中断恢复验证','main',?,'delivery_interrupted',1,?,?)",
+            params![
+                root,
+                base,
+                cand_sha,
+                "交付期间应用已退出，请核对目标分支和工作区后再处理"
+            ],
+        )?;
+        log(
+            db,
+            "s_unmerged",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":cand_sha,"rev":1,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        log(
+            db,
+            "s_unmerged",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"delivery_squash","rev":1,"candidate":cand_sha,"base":base,"squash":squash_sha
+            }),
+        )?;
+        Ok(())
+    })?;
+    let wt_unmerged = insert_candidate_worktree(
+        &st,
+        &repo,
+        &root,
+        "s_unmerged",
+        "wt-unmerged",
+        &base,
+        &cand_sha,
+    )?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_unmerged'",
+            [wt_unmerged.to_str().context("wt path")?],
+        )?;
+        Ok(())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_unmerged", "action": "resume"}),
+    )?;
+    st.drain("s_unmerged");
+    st.read(|db| {
+        let r = session(db, "s_unmerged")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(r["candidate"], cand_sha);
+        Ok(())
+    })?;
+
+    // 2) Branch mismatch: squash exists on `other`, but session targets `main` -> must NOT converge.
+    git(&repo, &["checkout", "-b", "other", &squash_sha])?;
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,error)
+             VALUES('s_wrong',?,'中断恢复验证','main',?,'delivery_interrupted',1,?,?)",
+            params![
+                root,
+                base,
+                cand_sha,
+                "交付期间应用已退出，请核对目标分支和工作区后再处理"
+            ],
+        )?;
+        log(
+            db,
+            "s_wrong",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"verification","candidate":cand_sha,"rev":1,"command":"git rev-parse HEAD",
+                "complete":true,"full":false,"status":"failed","passed":false
+            }),
+        )?;
+        log(
+            db,
+            "s_wrong",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"delivery_squash","rev":1,"candidate":cand_sha,"base":base,"squash":squash_sha
+            }),
+        )?;
+        Ok(())
+    })?;
+    let wt_wrong =
+        insert_candidate_worktree(&st, &repo, &root, "s_wrong", "wt-wrong", &base, &cand_sha)?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_wrong'",
+            [wt_wrong.to_str().context("wt path")?],
+        )?;
+        Ok(())
+    })?;
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_wrong", "action": "resume"}),
+    )?;
+    st.drain("s_wrong");
+    st.read(|db| {
+        let r = session(db, "s_wrong")?;
+        assert_eq!(r["state"], "artifact_ready", "{}", r["error"]);
+        assert_eq!(r["candidate"], cand_sha);
+        Ok(())
+    })?;
+
+    // 3) Target branch `main` includes squash_sha -> delivery_interrupted resume converges to merged.
+    git(&repo, &["checkout", "main"])?;
+    git(&repo, &["merge", "--ff-only", &squash_sha])?;
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,error)
+             VALUES('s_landed',?,'中断恢复验证','main',?,'delivery_interrupted',1,?,?)",
+            params![
+                root,
+                base,
+                cand_sha,
+                "交付期间应用已退出，请核对目标分支和工作区后再处理"
+            ],
+        )?;
+        log(
+            db,
+            "s_landed",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"delivery_squash","rev":1,"candidate":cand_sha,"base":base,"squash":squash_sha
+            }),
+        )?;
+        Ok(())
+    })?;
+    let wt_landed =
+        insert_candidate_worktree(&st, &repo, &root, "s_landed", "wt-landed", &base, &cand_sha)?;
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET dir=? WHERE id='s_landed'",
+            [wt_landed.to_str().context("wt path")?],
+        )?;
+        Ok(())
+    })?;
+
+    let resp = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_landed", "action": "resume"}),
+    )?;
+    st.drain("s_landed");
+    st.read(|db| {
+        let r = session(db, "s_landed")?;
+        assert_eq!(r["state"], "merged", "{}", r["error"]);
+        assert!(r["error"].is_null());
+        assert!(r["dir"].is_null());
+        assert_eq!(r["candidate"], squash_sha);
+        assert_eq!(r["base"], base);
+        assert!(rows(db, "SELECT id FROM worktrees WHERE requirement='s_landed'", [])?.is_empty());
+        Ok(())
+    })?;
+    assert!(!wt_landed.exists());
+    assert_eq!(resp["repo"]["head"], squash_sha);
+
+    let diff_resp = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_landed", "action": "diff"}),
+    )?;
+    let patch = field(&diff_resp, "diff")?;
+    assert!(patch.contains("part1.txt"));
+    assert!(patch.contains("part2.txt"));
+
+    // 4) Dirty working tree on main with recorded delivery_squash already landed passes merge guard
+    //    and converges to merged via Outcome::AlreadyIncluded (skipping pruned squash OIDs).
+    fs::write(repo.join("untracked-dirty.txt"), "local-wip\n")?;
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate)
+             VALUES('s_dirty',?,'中断恢复验证','main',?,'artifact_ready',1,?)",
+            params![root, base, cand_sha],
+        )?;
+        log(
+            db,
+            "s_dirty",
+            None,
+            Some("build:prev"),
+            &json!({
+                "kind":"delivery_squash","rev":1,"candidate":cand_sha,"base":base,"squash":squash_sha
+            }),
+        )?;
+        log(
+            db,
+            "s_dirty",
+            None,
+            Some("build:later"),
+            &json!({
+                "kind":"delivery_squash","rev":1,"candidate":cand_sha,"base":base,
+                "squash":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+            }),
+        )?;
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_dirty", "action": "merge"}),
+    )?;
+    st.drain("s_dirty");
+    st.read(|db| {
+        let r = session(db, "s_dirty")?;
+        assert_eq!(r["state"], "merged", "{}", r["error"]);
+        assert_eq!(r["candidate"], squash_sha);
+        assert_eq!(r["base"], base);
+        Ok(())
+    })?;
+    Ok(())
+}

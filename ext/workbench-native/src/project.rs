@@ -471,6 +471,20 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 
+/// Creates a commit object pointing to `tree` with `parent` and UTF-8 `message` via stdin.
+pub fn commit_tree(root: &Path, tree: &str, parent: &str, message: &str) -> Result<String> {
+    let out = git_bytes(
+        root,
+        &["--no-replace-objects", "commit-tree", tree, "-p", parent],
+        Some(message.as_bytes()),
+    )?;
+    let sha = String::from_utf8(out)?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    ensure!(!sha.is_empty(), "未能生成压缩合并提交");
+    Ok(sha)
+}
+
 pub fn verification_command(dir: &Path, cancel: &Cancellation) -> Result<Option<String>> {
     let configured = git_cancellable(
         dir,

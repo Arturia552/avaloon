@@ -7,18 +7,88 @@ pub(crate) const TITLE_LIMIT: usize = 72;
 
 pub(super) const TEST_SELECTION: &str = "按审查结果移除候选测试用例";
 pub(super) const SIMPLIFICATION: &str = "简化候选改动";
+const DEFAULT_SQUASH_TITLE: &str = "合并候选改动";
+const PLACEHOLDER_GOALS: &[&str] = &["新仓库会话", "未命名会话"];
+
+fn starts_with_cjk(text: &str) -> bool {
+    matches!(
+        text.chars().next(),
+        Some('\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+    )
+}
+
+fn trim_trailing_punct(text: &str) -> &str {
+    text.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '。' | '.' | '！' | '!' | '？' | '?')
+    })
+}
+
+fn sanitize_fragment(raw: &str) -> String {
+    let without_markers = raw.replace(SEPARATOR, " ").replace("```", " ");
+    let cleaned: String = without_markers
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    trim_trailing_punct(&collapsed).to_owned()
+}
+
+pub(super) fn build_squash_message(goal: Option<&str>, subjects: &[String]) -> Result<String> {
+    let cleaned_goal = goal
+        .map(sanitize_fragment)
+        .filter(|s| !s.is_empty() && !PLACEHOLDER_GOALS.contains(&s.as_str()));
+
+    let mut cleaned_subjects = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in subjects {
+        let cleaned = sanitize_fragment(raw);
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+            cleaned_subjects.push(cleaned);
+        }
+    }
+
+    let mut title = cleaned_goal
+        .or_else(|| {
+            cleaned_subjects
+                .iter()
+                .find(|s| s.as_str() != SIMPLIFICATION && s.as_str() != TEST_SELECTION)
+                .cloned()
+        })
+        .or_else(|| cleaned_subjects.first().cloned())
+        .unwrap_or_else(|| DEFAULT_SQUASH_TITLE.to_owned());
+
+    if !starts_with_cjk(&title) {
+        title = format!("合并：{title}");
+    }
+    let truncated: String = title.chars().take(TITLE_LIMIT).collect();
+    let trimmed = trim_trailing_punct(&truncated);
+    let title = if trimmed.is_empty() {
+        DEFAULT_SQUASH_TITLE.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+
+    let message = if cleaned_subjects.is_empty()
+        || (cleaned_subjects.len() == 1 && cleaned_subjects[0] == title)
+    {
+        title
+    } else {
+        let body = cleaned_subjects
+            .iter()
+            .map(|subject| format!("- {subject}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{title}\n\n{body}")
+    };
+    validate(&message)?;
+    Ok(message)
+}
 
 pub(super) fn validate(text: &str) -> Result<&str> {
     let text = text.trim_end_matches('\n');
     ensure!(!text.is_empty(), "缺少提交文本");
     let (title, rest) = text.split_once('\n').unwrap_or((text, ""));
-    ensure!(
-        matches!(
-            title.chars().next(),
-            Some('\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
-        ),
-        "提交标题须以中文开头"
-    );
+    ensure!(starts_with_cjk(title), "提交标题须以中文开头");
     ensure!(
         title.chars().count() <= TITLE_LIMIT,
         "提交标题超过 {TITLE_LIMIT} 个字符"
@@ -182,5 +252,124 @@ mod tests {
         let mut invalid = "摘要\n---CORRECTIONS---\ninvalid".to_owned();
         assert!(take_reports(&mut invalid).is_empty());
         assert_eq!(invalid, "摘要");
+    }
+
+    #[test]
+    fn build_squash_message_formats_multi_commit_with_goal() -> Result<()> {
+        let subjects = vec![
+            "新增 commit-tree 封装。".into(),
+            "实现单提交压缩合并".into(),
+            SIMPLIFICATION.into(),
+        ];
+        let msg = build_squash_message(Some("统一交付压缩合并。"), &subjects)?;
+        assert_eq!(
+            msg,
+            "统一交付压缩合并\n\n- 新增 commit-tree 封装\n- 实现单提交压缩合并\n- 简化候选改动"
+        );
+        validate(&msg)?;
+        Ok(())
+    }
+
+    #[test]
+    fn build_squash_message_falls_back_from_placeholder_goals() -> Result<()> {
+        let subjects = vec![
+            SIMPLIFICATION.into(),
+            TEST_SELECTION.into(),
+            "修复工作区路径解析。".into(),
+            "补充单元测试".into(),
+        ];
+        let from_new = build_squash_message(Some("新仓库会话"), &subjects)?;
+        assert_eq!(
+            from_new,
+            "修复工作区路径解析\n\n- 简化候选改动\n- 按审查结果移除候选测试用例\n- 修复工作区路径解析\n- 补充单元测试"
+        );
+
+        let only_internal = vec![SIMPLIFICATION.into(), TEST_SELECTION.into()];
+        let from_unnamed = build_squash_message(Some("未命名会话！"), &only_internal)?;
+        assert_eq!(
+            from_unnamed,
+            "简化候选改动\n\n- 简化候选改动\n- 按审查结果移除候选测试用例"
+        );
+
+        let single_internal = vec![SIMPLIFICATION.into()];
+        assert_eq!(
+            build_squash_message(None, &single_internal)?,
+            "简化候选改动"
+        );
+
+        assert_eq!(build_squash_message(Some("   "), &[])?, "合并候选改动");
+        Ok(())
+    }
+
+    #[test]
+    fn build_squash_message_prefixes_non_cjk_title() -> Result<()> {
+        let subjects = vec!["add commit_tree helper".into(), "wire squash merge".into()];
+        let msg = build_squash_message(Some("Squash merge delivery!"), &subjects)?;
+        assert_eq!(
+            msg,
+            "合并：Squash merge delivery\n\n- add commit_tree helper\n- wire squash merge"
+        );
+
+        let single_en = vec!["fix race condition".into()];
+        let fallback_en = build_squash_message(Some("新仓库会话"), &single_en)?;
+        assert_eq!(fallback_en, "合并：fix race condition\n\n- fix race condition");
+        Ok(())
+    }
+
+    #[test]
+    fn build_squash_message_truncates_title_to_limit_and_trims_punct() -> Result<()> {
+        let mut long_zh = "测".repeat(70);
+        long_zh.push_str(" 。后续超出内容");
+        let msg = build_squash_message(Some(&long_zh), &["子提交一".into(), "子提交二".into()])?;
+        let title = msg.lines().next().expect("title line");
+        assert_eq!(title, "测".repeat(70));
+        assert!(title.chars().count() <= TITLE_LIMIT);
+        validate(&msg)?;
+
+        let long_en = format!("{}! trailing words", "a".repeat(68));
+        let msg_en = build_squash_message(Some(&long_en), &["实现变更".into()])?;
+        let title_en = msg_en.lines().next().expect("en title line");
+        assert_eq!(title_en, format!("合并：{}", "a".repeat(68)));
+        assert!(title_en.chars().count() <= TITLE_LIMIT);
+        validate(&msg_en)?;
+        Ok(())
+    }
+
+    #[test]
+    fn build_squash_message_deduplicates_subjects_and_omits_single_identical_body() -> Result<()> {
+        let dup_subjects = vec![
+            "修复路径".into(),
+            "补充测试。".into(),
+            "修复路径！".into(),
+            "  补充测试  ".into(),
+            "更新文档".into(),
+        ];
+        let msg = build_squash_message(Some("统一交付压缩"), &dup_subjects)?;
+        assert_eq!(msg, "统一交付压缩\n\n- 修复路径\n- 补充测试\n- 更新文档");
+
+        let single_dup = vec!["修复登录问题。".into(), "修复登录问题!".into()];
+        let omitted = build_squash_message(Some("修复登录问题"), &single_dup)?;
+        assert_eq!(omitted, "修复登录问题");
+        Ok(())
+    }
+
+    #[test]
+    fn build_squash_message_sanitizes_illegal_markers_and_control_chars() -> Result<()> {
+        let raw_goal = "  ---COMMIT--- 修复\t```rust\n构建\x07问题```  。! ";
+        let subjects = vec![
+            "---COMMIT---".into(),
+            "```rust\n实现功能\x07```。".into(),
+            "清理\x00冗余   空格\r\n\t代码？".into(),
+        ];
+        let msg = build_squash_message(Some(raw_goal), &subjects)?;
+        assert!(!msg.contains(SEPARATOR));
+        assert!(!msg.contains("```"));
+        assert!(!msg.chars().any(|c| c.is_control() && c != '\n'));
+        assert_eq!(
+            msg,
+            "修复 rust 构建 问题\n\n- rust 实现功能\n- 清理 冗余 空格 代码"
+        );
+        validate(&msg)?;
+        Ok(())
     }
 }
