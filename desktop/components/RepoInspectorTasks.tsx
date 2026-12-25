@@ -12,7 +12,7 @@ import {
 import {
   Action,AppScroll,Collapsible,Glyph,IconButton,StatusDot,TextView,actionRef,captionClass,chatType,codeFont,color,easeOutCurve,focusRingClass,
   formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileGlassCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,
-  type SymbolName,type TextViewStyles
+  type SemanticTone,type SymbolName,type TextViewStyles
 } from '../../shared/ui';
 import {
   canPromoteDirectTask,canRollbackDirectTask,canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,
@@ -21,7 +21,7 @@ import {
 } from '../store/repoStore';
 import {
   operationStateMeta,sliceOperationEntries,summarizeTaskOperations,
-  type NormalizedTaskOperation,type OperationCategory,type OperationDisplayEntry,type OperationFilterMode,type OperationGroupEntry
+  type NormalizedTaskOperation,type OperationAutoReviewMeta,type OperationCategory,type OperationDisplayEntry,type OperationFilterMode,type OperationGroupEntry,type OperationStateKey
 } from './taskOperationModel';
 
 type TimelineRow=NonNullable<ReturnType<RepoStore['snapshot']>>['timeline'][number];
@@ -37,6 +37,22 @@ function operationCategoryIcon(category:OperationCategory):SymbolName{
   if(category==='file')return 'files';
   if(category==='tool')return 'system';
   return 'terminal';
+}
+
+function operationStateTextClass(tone:SemanticTone):string{
+  if(tone==='danger')return `${typeClass.caption} font-medium text-destructive`;
+  if(tone==='primary')return `${typeClass.caption} font-medium text-primary`;
+  if(tone==='warning')return `${typeClass.caption} font-medium text-warning`;
+  return captionClass;
+}
+
+function isDeclinedWarningOnly(target:{
+  state:OperationStateKey;
+  autoReview:OperationAutoReviewMeta|null;
+  error?:string;
+  hasError?:boolean;
+}):boolean{
+  return target.state==='declined' && !target.autoReview?.escalated && !target.error && !target.hasError;
 }
 
 function OperationOutputToggle(p:{itemKey:string;title:string;expanded:boolean;onToggle:()=>void}){
@@ -136,6 +152,7 @@ function DetailedOperationRow(p:{
   item:()=>NormalizedTaskOperation;
   isLive:()=>boolean;
   compact:boolean;
+  inTintedGroup?:boolean;
   expandedDetails:()=>Set<string>;
   expandedOutputs:()=>Set<string>;
   onToggleDetail:(key:string)=>void;
@@ -144,14 +161,8 @@ function DetailedOperationRow(p:{
   const stateMeta=computed(()=>operationStateMeta(p.item()));
   const detailOpen=computed(()=>p.expandedDetails().has(p.item().key));
   const outputOpen=computed(()=>p.expandedOutputs().has(p.item().key));
-  const showStateLabel=()=>p.item().state!=='success' || !!p.item().autoReview?.escalated;
-  const stateTextClass=()=>{
-    const tone=stateMeta().tone;
-    if(tone==='danger')return `${typeClass.caption} font-medium text-destructive`;
-    if(tone==='primary')return `${typeClass.caption} font-medium text-primary`;
-    if(tone==='warning')return `${typeClass.caption} font-medium text-warning`;
-    return captionClass;
-  };
+  const showStateLabel=()=>p.item().state!=='success' || !!p.item().autoReview?.escalated || p.item().isIssue;
+  const stateTextClass=()=>operationStateTextClass(stateMeta().tone);
   const headerHeight=()=>p.compact?(mobileTouchSize()?34:28):24;
   const headerHitSlop=()=>p.compact?operationRowHitSlop(headerHeight()):undefined;
   const headerContent=()=><>
@@ -176,8 +187,8 @@ function DetailedOperationRow(p:{
   </>;
 
   const containerToneClass=()=>{
-    if(!p.item().isIssue)return 'rounded-lg px-2 py-1';
-    if(p.item().state==='declined' && !p.item().autoReview?.escalated && !p.item().error){
+    if(!p.item().isIssue || p.inTintedGroup)return 'rounded-lg px-2 py-1';
+    if(isDeclinedWarningOnly(p.item())){
       return 'rounded-lg bg-warning/[0.08] px-2 py-2';
     }
     return 'rounded-lg bg-destructive/[0.06] px-2 py-2';
@@ -246,6 +257,7 @@ function OperationItemRow(p:{
   item:()=>NormalizedTaskOperation;
   isLive:()=>boolean;
   compact:boolean;
+  inTintedGroup?:boolean;
   expandedDetails:()=>Set<string>;
   expandedOutputs:()=>Set<string>;
   onToggleDetail:(key:string)=>void;
@@ -257,6 +269,7 @@ function OperationItemRow(p:{
       expandedDetails={p.expandedDetails} onToggleDetail={p.onToggleDetail}/>
   }>
     <DetailedOperationRow item={p.item} isLive={p.isLive} compact={p.compact}
+      inTintedGroup={p.inTintedGroup}
       expandedDetails={p.expandedDetails} expandedOutputs={p.expandedOutputs}
       onToggleDetail={p.onToggleDetail} onToggleOutput={p.onToggleOutput}/>
   </If>;
@@ -274,24 +287,68 @@ function OperationGroupRow(p:{
   onToggleDetail:(key:string)=>void;
   onToggleOutput:(key:string)=>void;
 }){
+  const stateMeta=computed(()=>operationStateMeta(p.group()));
+  const hasStatus=computed(()=>
+    p.group().state!=='success' || !!p.group().autoReview?.escalated || p.group().isIssue || p.group().isRunning
+  );
+  const isWarningIssue=computed(()=>p.group().isIssue && isDeclinedWarningOnly(p.group()));
   const rowHeight=()=>p.compact?(mobileTouchSize()?36:30):28;
   const hitSlop=()=>p.compact?operationRowHitSlop(rowHeight()):undefined;
   const durationLabel=()=>p.group().totalDuration!=null?formatDuration(p.group().totalDuration!):'';
-  return <View class="gap-1" style={{minWidth:0}}>
+  const accessibilityLabel=()=>{
+    const parts:string[]=[(p.open()?'收起':'展开')+p.group().label];
+    if(hasStatus())parts.push(stateMeta().label);
+    if(durationLabel())parts.push((p.group().count>1?'总耗时 ':'耗时 ')+durationLabel());
+    return parts.join('，');
+  };
+  const outerClass=()=>{
+    if(!p.group().isIssue)return 'gap-1';
+    if(isWarningIssue())return 'rounded-lg bg-warning/[0.08]';
+    return 'rounded-lg bg-destructive/[0.06]';
+  };
+  const buttonClass=()=>{
+    if(!p.group().isIssue){
+      return 'flex-row items-center gap-2 px-2 py-1 rounded-md bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass;
+    }
+    if(isWarningIssue()){
+      return 'flex-row items-center gap-2 px-2 py-1 rounded-lg bg-transparent hover:bg-warning/15 active:bg-warning/20 '+focusRingClass;
+    }
+    return 'flex-row items-center gap-2 px-2 py-1 rounded-lg bg-transparent hover:bg-destructive/10 active:bg-destructive/15 '+focusRingClass;
+  };
+  const detailContainerClass=()=>{
+    if(!p.group().isIssue)return 'ml-2 pl-2 border-l border-border/60 gap-1 pt-1';
+    if(isWarningIssue())return 'ml-2 pl-2 pr-1 pb-1 border-l border-warning/30 gap-1';
+    return 'ml-2 pl-2 pr-1 pb-1 border-l border-destructive/15 gap-1';
+  };
+
+  return <View class={outerClass()} style={{minWidth:0}}>
     <Button testID={'operation-group-'+p.group().key}
       expanded={p.open()} selected={p.open()} hitSlop={hitSlop()}
-      accessibilityLabel={(p.open()?'收起':'展开')+p.group().label+(durationLabel()?'，总耗时 '+durationLabel():'')}
-      class={'flex-row items-center gap-2 px-2 py-1 rounded-md bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
+      accessibilityLabel={accessibilityLabel()}
+      class={buttonClass()}
       activeStyle={pressScale()}
       style={{minWidth:0,minHeight:rowHeight(),...pressTransition()}}
       onPress={()=>{hapticImpact('light');p.onToggleGroup(p.group().key);}}>
-      <View class="shrink-0">
-        <Glyph name={operationCategoryIcon(p.group().category)} size={12} tone="muted"/>
+      <If when={hasStatus()} else={
+        <View class="shrink-0">
+          <Glyph name={operationCategoryIcon(p.group().category)} size={12} tone="muted"/>
+        </View>
+      }>
+        <View class="shrink-0">
+          <StatusDot tone={stateMeta().tone} activity={p.isLive() && p.group().isRunning?'running':'static'}/>
+        </View>
+      </If>
+      <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+        <Text class={`${typeClass.caption} font-medium `+(p.group().isIssue?'text-foreground':'text-foreground/85')}
+          style={{...tabular,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+          {p.group().label}
+        </Text>
+        <If when={hasStatus()}>
+          <Text class={`shrink-0 ${operationStateTextClass(stateMeta().tone)}`}>
+            {stateMeta().label}
+          </Text>
+        </If>
       </View>
-      <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground/85`}
-        style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-        {p.group().label}
-      </Text>
       <If when={!!durationLabel()}>
         <Text class={`shrink-0 ${typeClass.caption} text-muted-foreground/80`} style={tabular}>
           {durationLabel()}
@@ -307,9 +364,10 @@ function OperationGroupRow(p:{
       </View>
     </Button>
     <Collapsible open={p.open()} reveal={!reduceMotion() && p.userToggled()} revealSpring={spring.fluid} content={
-      <View class="ml-2 pl-2 border-l border-border/60 gap-1 pt-1" style={{minWidth:0}}>
+      <View class={detailContainerClass()} style={{minWidth:0}}>
         <Each of={p.group().items} key={item=>item.key}>
           {item=><OperationItemRow item={item} isLive={p.isLive} compact={p.compact}
+            inTintedGroup={p.group().isIssue}
             expandedDetails={p.expandedDetails} expandedOutputs={p.expandedOutputs}
             onToggleDetail={p.onToggleDetail} onToggleOutput={p.onToggleOutput}/>}
         </Each>

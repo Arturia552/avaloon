@@ -90,6 +90,12 @@ export interface OperationGroupEntry{
   category:OperationCategory;
   label:string;
   count:number;
+  state:OperationStateKey;
+  autoReview:OperationAutoReviewMeta|null;
+  isIssue:boolean;
+  isRunning:boolean;
+  needsAttention:boolean;
+  hasError:boolean;
   totalDuration?:number;
   items:NormalizedTaskOperation[];
 }
@@ -114,7 +120,7 @@ export interface TaskOperationSummary{
   defaultFilter:OperationFilterMode;
   attentionFilterLabel:string;
   items:NormalizedTaskOperation[];
-  attentionEntries:OperationSingleEntry[];
+  attentionEntries:OperationDisplayEntry[];
   allEntries:OperationDisplayEntry[];
 }
 
@@ -133,9 +139,14 @@ export function resolveOperationState(cmd:TaskCommand):OperationStateKey{
   return 'success';
 }
 
-export function operationStateMeta(item:Pick<NormalizedTaskOperation,'state'|'autoReview'>):OperationStateMeta{
+export function operationStateMeta(
+  item:Pick<NormalizedTaskOperation,'state'|'autoReview'> & Partial<Pick<NormalizedTaskOperation,'isIssue'|'error'>>
+):OperationStateMeta{
   if(item.autoReview?.escalated && item.state==='success'){
     return {label:'审查拦截',tone:'danger'};
+  }
+  if(item.state==='success' && (item.isIssue || !!item.error)){
+    return {label:'异常',tone:'danger'};
   }
   return commandStates[item.state];
 }
@@ -438,34 +449,73 @@ export function normalizeTaskOperation(cmd:TaskCommand):NormalizedTaskOperation{
   };
 }
 
+function createOperationGroup(items:NormalizedTaskOperation[]):OperationGroupEntry{
+  const first=items[0];
+  const category=first.category;
+  let durationSum=0;
+  let hasDuration=false;
+  let isIssue=false;
+  let isRunning=false;
+  let needsAttention=false;
+  let hasEscalatedReview=false;
+  let hasError=false;
+
+  for(const item of items){
+    if(item.duration!=null && Number.isFinite(item.duration)){
+      durationSum+=item.duration;
+      hasDuration=true;
+    }
+    if(item.isIssue)isIssue=true;
+    if(item.isRunning)isRunning=true;
+    if(item.needsAttention)needsAttention=true;
+    if(item.autoReview?.escalated)hasEscalatedReview=true;
+    if(item.error)hasError=true;
+  }
+
+  const single=items.length===1?first:undefined;
+  const state:OperationStateKey=single
+    ? single.state
+    : isIssue
+      ? 'failed'
+      : isRunning
+        ? 'running'
+        : 'success';
+  const autoReview=single
+    ? single.autoReview
+    : hasEscalatedReview
+      ? (items.find(item=>item.autoReview?.escalated)?.autoReview??null)
+      : null;
+
+  return {
+    kind:'group',
+    key:'group:'+category+':'+first.key,
+    category,
+    label:items.length===1
+      ? CATEGORY_GROUP_LABELS[category]
+      : CATEGORY_GROUP_LABELS[category]+' x'+items.length,
+    count:items.length,
+    state,
+    autoReview,
+    isIssue,
+    isRunning,
+    needsAttention,
+    hasError,
+    totalDuration:hasDuration?durationSum:undefined,
+    items
+  };
+}
+
 export function foldTaskOperations(items:readonly NormalizedTaskOperation[]):OperationDisplayEntry[]{
   const entries:OperationDisplayEntry[]=[];
   let buffer:NormalizedTaskOperation[]=[];
 
   const flush=()=>{
     if(buffer.length===0)return;
-    if(buffer.length===1){
+    if(buffer.length===1 && buffer[0].category!=='command'){
       const single=buffer[0];
       entries.push({kind:'item',key:'item:'+single.key,item:single});
     }else{
-      const category=buffer[0].category;
-      let durationSum=0;
-      let hasDuration=false;
-      for(const item of buffer){
-        if(item.duration!=null && Number.isFinite(item.duration)){
-          durationSum+=item.duration;
-          hasDuration=true;
-        }
-      }
-      entries.push({
-        kind:'group',
-        key:'group:'+category+':'+buffer[0].key,
-        category,
-        label:CATEGORY_GROUP_LABELS[category]+' x'+buffer.length,
-        count:buffer.length,
-        totalDuration:hasDuration?durationSum:undefined,
-        items:buffer
-      });
+      entries.push(createOperationGroup(buffer));
     }
     buffer=[];
   };
@@ -473,7 +523,11 @@ export function foldTaskOperations(items:readonly NormalizedTaskOperation[]):Ope
   for(const item of items){
     if(!item.collapsible){
       flush();
-      entries.push({kind:'item',key:'item:'+item.key,item});
+      if(item.category==='command'){
+        entries.push(createOperationGroup([item]));
+      }else{
+        entries.push({kind:'item',key:'item:'+item.key,item});
+      }
       continue;
     }
     if(buffer.length>0 && buffer[0].category!==item.category){
@@ -495,7 +549,7 @@ export function formatCategoryBreakdown(counts:OperationCategoryCounts):string{
 
 export function summarizeTaskOperations(commands:readonly TaskCommand[]):TaskOperationSummary{
   const items:NormalizedTaskOperation[]=[];
-  const attentionEntries:OperationSingleEntry[]=[];
+  const attentionEntries:OperationDisplayEntry[]=[];
   const counts:OperationCategoryCounts={file:0,tool:0,command:0};
   let issueCount=0;
   let runningCount=0;
@@ -507,7 +561,11 @@ export function summarizeTaskOperations(commands:readonly TaskCommand[]):TaskOpe
     if(item.isIssue)issueCount+=1;
     if(item.isRunning)runningCount+=1;
     if(item.needsAttention){
-      attentionEntries.push({kind:'item',key:'item:'+item.key,item});
+      attentionEntries.push(
+        item.category==='command'
+          ? createOperationGroup([item])
+          : {kind:'item',key:'item:'+item.key,item}
+      );
     }
   }
 
@@ -558,8 +616,12 @@ export function sliceOperationEntries(
   const hidden=entries.slice(safeLimit);
   let hiddenAttentionCount=0;
   for(const entry of hidden){
-    if(entry.kind==='item' && entry.item.needsAttention){
-      hiddenAttentionCount+=1;
+    if(entry.kind==='item'){
+      if(entry.item.needsAttention)hiddenAttentionCount+=1;
+    }else{
+      for(const item of entry.items){
+        if(item.needsAttention)hiddenAttentionCount+=1;
+      }
     }
   }
   return {
