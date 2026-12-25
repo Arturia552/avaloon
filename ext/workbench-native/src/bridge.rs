@@ -1349,13 +1349,18 @@ mod tests {
             assert_eq!(action.mode_str(), "revealed");
         }
 
-        // Missing path, traversal, .git, and unsupported schemes are rejected.
+        // Missing path, traversal, .git, UNC/device/verbatim, and unsupported schemes are rejected.
         for bad in [
             json!({ "path": "missing.md", "root": repo_str }),
             json!({ "path": "../outside/report.pdf", "root": repo_str }),
             json!({ "path": ".git/config", "root": repo_str }),
             json!({ "path": "https://example.com" }),
             json!({ "path": "repo-file:abc" }),
+            json!({ "path": r"\\host\share\report.pdf" }),
+            json!({ "path": "//host/share/report.pdf" }),
+            json!({ "path": "//cdn.example.com/report.pdf" }),
+            json!({ "path": r"\\.\COM1" }),
+            json!({ "path": r"\\?\D:\report.pdf" }),
             json!({}),
         ] {
             assert!(
@@ -1363,6 +1368,48 @@ mod tests {
                 "expected error for {bad}"
             );
         }
+
+        // Root-level file:line, nested :line:col, and decoded `#` filenames resolve and classify safely.
+        std::fs::create_dir_all(repo.join("src"))?;
+        std::fs::write(repo.join("src").join("main.rs"), "fn main() {}\n")?;
+        let hash_pdf = outside.join("doc#1.pdf");
+        std::fs::write(&hash_pdf, b"%PDF-1.4")?;
+        let hash_pdf_canon = files::canonicalize_local_path(&hash_pdf)?;
+
+        let (line_md_target, line_md_action) = resolve_local_open_target(
+            &st,
+            &json!({ "path": "README.md:42", "root": repo_str, "requirement": "s1" }),
+        )?;
+        assert_eq!(
+            line_md_target,
+            files::canonicalize_local_path(&cand_wt.join("README.md"))?
+        );
+        assert_eq!(line_md_action, files::LocalOpenAction::Open);
+
+        let (line_mk_target, line_mk_action) =
+            resolve_local_open_target(&st, &json!({ "path": "Makefile:8", "root": repo_str }))?;
+        assert_eq!(
+            line_mk_target,
+            files::canonicalize_local_path(&repo.join("Makefile"))?
+        );
+        assert_eq!(line_mk_action, files::LocalOpenAction::Reveal);
+
+        let (col_rs_target, col_rs_action) = resolve_local_open_target(
+            &st,
+            &json!({ "path": "src/main.rs:10:5", "root": repo_str }),
+        )?;
+        assert_eq!(
+            col_rs_target,
+            files::canonicalize_local_path(&repo.join("src").join("main.rs"))?
+        );
+        assert_eq!(col_rs_action, files::LocalOpenAction::Reveal);
+
+        let (hash_pdf_target, hash_pdf_action) = resolve_local_open_target(
+            &st,
+            &json!({ "path": hash_pdf_canon.to_string_lossy() }),
+        )?;
+        assert_eq!(hash_pdf_target, hash_pdf_canon);
+        assert_eq!(hash_pdf_action, files::LocalOpenAction::Open);
 
         Ok(())
     }

@@ -722,6 +722,64 @@ pub(crate) fn percent_decode_utf8(input: &str) -> Result<String> {
     Ok(text)
 }
 
+/// URI schemes always treated as protocols (never as root-level `file:line` relative paths).
+const BLOCKED_URI_SCHEMES: &[&str] = &[
+    "javascript",
+    "vbscript",
+    "jscript",
+    "livescript",
+    "mocha",
+    "data",
+    "blob",
+    "about",
+    "chrome",
+    "ms-msdt",
+    "cmd",
+    "shell",
+    "http",
+    "https",
+    "mailto",
+    "tel",
+    "sms",
+    "urn",
+    "geo",
+    "sip",
+    "sips",
+    "ftp",
+    "ftps",
+    "ssh",
+    "git",
+    "ws",
+    "wss",
+    "repo-file",
+    "board-file",
+];
+
+#[derive(Clone, Copy)]
+struct LocalPathParseOptions {
+    decode_percent: bool,
+    strip_query_fragment: bool,
+}
+
+fn is_forbidden_unc_or_device_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
+        return true;
+    }
+    if b.len() >= 3 && b[0] == b'/' && b[1] == b'\\' && matches!(b[2], b'\\' | b'/') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(Component::Prefix(prefix)) = Path::new(s).components().next()
+            && !matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn starts_with_file_scheme(s: &str) -> bool {
     s.as_bytes()
         .get(..5)
@@ -736,10 +794,30 @@ fn has_other_url_scheme(s: &str) -> bool {
     if colon < 2 {
         return false;
     }
-    bytes[0].is_ascii_alphabetic()
+    let valid_scheme = bytes[0].is_ascii_alphabetic()
         && bytes[1..colon]
             .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    if !valid_scheme {
+        return false;
+    }
+    if s[colon..].starts_with("://") {
+        return true;
+    }
+    let scheme = &s[..colon];
+    if BLOCKED_URI_SCHEMES
+        .iter()
+        .any(|blocked| scheme.eq_ignore_ascii_case(blocked))
+    {
+        return true;
+    }
+    let candidate = strip_query_and_fragment(s);
+    if let Some(stripped) = strip_line_col_suffix(candidate)
+        && stripped.len() == colon
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn is_windows_drive_absolute(s: &str) -> bool {
@@ -776,14 +854,8 @@ fn normalize_windows_drive_path(s: &str, allow_pipe: bool) -> Cow<'_, str> {
 }
 
 pub(crate) fn strip_query_and_fragment(s: &str) -> &str {
-    let offset = if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
-        4
-    } else {
-        0
-    };
-    let tail = &s[offset..];
-    let bytes = tail.as_bytes();
-    let mut cut = tail.len();
+    let bytes = s.as_bytes();
+    let mut cut = s.len();
     for (i, &b) in bytes.iter().enumerate() {
         if b == b'?' {
             cut = i;
@@ -797,7 +869,7 @@ pub(crate) fn strip_query_and_fragment(s: &str) -> &str {
             }
         }
     }
-    &s[..offset + cut]
+    &s[..cut]
 }
 
 fn strip_line_col_suffix(s: &str) -> Option<&str> {
@@ -809,7 +881,8 @@ fn strip_line_col_suffix(s: &str) -> Option<&str> {
     }
     let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let cut = if let Some((start, end)) = suffix.split_once('-') {
-        if !is_digits(start) || !is_digits(end) {
+        let end_digits = end.strip_prefix(['L', 'l']).unwrap_or(end);
+        if !is_digits(start) || !is_digits(end_digits) {
             return None;
         }
         last_colon
@@ -852,8 +925,16 @@ fn parse_file_url(raw: &str) -> Result<PathBuf> {
         );
     }
     let decoded = percent_decode_utf8(url.path())?;
+    ensure!(
+        !is_forbidden_unc_or_device_path(&decoded),
+        "不支持网络共享或设备路径"
+    );
     let normalized = normalize_windows_drive_path(&decoded, true);
     ensure!(!normalized.is_empty(), "file:// URL 路径为空");
+    ensure!(
+        !is_forbidden_unc_or_device_path(normalized.as_ref()),
+        "不支持网络共享或设备路径"
+    );
     Ok(PathBuf::from(normalized.into_owned()))
 }
 
@@ -882,7 +963,7 @@ fn parse_relative_path(raw: &str) -> Result<PathBuf> {
     }
 }
 
-fn parse_local_path_with_decode(raw: &str, decode_percent: bool) -> Result<ParsedLocalPath> {
+fn parse_local_path_with_options(raw: &str, opts: LocalPathParseOptions) -> Result<ParsedLocalPath> {
     let trimmed = raw.trim();
     ensure!(
         !trimmed.is_empty() && !trimmed.chars().any(char::is_control),
@@ -891,23 +972,37 @@ fn parse_local_path_with_decode(raw: &str, decode_percent: bool) -> Result<Parse
     if starts_with_file_scheme(trimmed) {
         return Ok(ParsedLocalPath::Absolute(parse_file_url(trimmed)?));
     }
+    ensure!(
+        !is_forbidden_unc_or_device_path(trimmed),
+        "不支持网络共享或设备路径"
+    );
     ensure!(!has_other_url_scheme(trimmed), "不支持的路径协议");
-    let stripped = strip_query_and_fragment(trimmed);
+    let stripped = if opts.strip_query_fragment {
+        strip_query_and_fragment(trimmed)
+    } else {
+        trimmed
+    };
     ensure!(!stripped.is_empty(), "路径无效");
-    let text = if decode_percent {
+    let text = if opts.decode_percent {
         Cow::Owned(percent_decode_utf8(stripped)?)
     } else {
         Cow::Borrowed(stripped)
     };
+    ensure!(
+        !is_forbidden_unc_or_device_path(text.as_ref()),
+        "不支持网络共享或设备路径"
+    );
     let normalized = normalize_windows_drive_path(text.as_ref(), false);
+    ensure!(
+        !is_forbidden_unc_or_device_path(normalized.as_ref()),
+        "不支持网络共享或设备路径"
+    );
     ensure!(
         !is_windows_drive_relative(normalized.as_ref()),
         "不支持相对盘符路径"
     );
     if is_windows_drive_absolute(normalized.as_ref())
         || normalized.starts_with('/')
-        || normalized.starts_with(r"\\?\")
-        || normalized.starts_with(r"\\.\")
         || Path::new(normalized.as_ref()).is_absolute()
     {
         return Ok(ParsedLocalPath::Absolute(PathBuf::from(
@@ -921,7 +1016,25 @@ fn parse_local_path_with_decode(raw: &str, decode_percent: bool) -> Result<Parse
 
 /// Parses a `file://` URL, absolute local path, or safe relative path.
 pub(crate) fn parse_local_path(raw: &str) -> Result<ParsedLocalPath> {
-    parse_local_path_with_decode(raw, true)
+    parse_local_path_with_options(
+        raw,
+        LocalPathParseOptions {
+            decode_percent: true,
+            strip_query_fragment: true,
+        },
+    )
+}
+
+/// Parses a bare local path without stripping `#`/`?` or percent-decoding (for literal filenames
+/// containing `#` or `?` such as decoded `file#1.png`).
+pub(crate) fn parse_local_path_literal(raw: &str) -> Result<ParsedLocalPath> {
+    parse_local_path_with_options(
+        raw,
+        LocalPathParseOptions {
+            decode_percent: false,
+            strip_query_fragment: false,
+        },
+    )
 }
 
 fn managed_worktree_parents(st: &State, canon_root: &Path) -> Vec<PathBuf> {
@@ -1036,11 +1149,25 @@ pub(crate) fn session_search_roots(
     Ok(roots)
 }
 
-fn is_not_found_error(err: &anyhow::Error) -> bool {
+fn is_recoverable_path_lookup_io_error(io_err: &std::io::Error) -> bool {
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(io_err.raw_os_error(), Some(123 | 161)) {
+        return true;
+    }
+    false
+}
+
+fn is_recoverable_path_lookup_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+            .is_some_and(is_recoverable_path_lookup_io_error)
     })
 }
 
@@ -1070,7 +1197,7 @@ fn resolve_parsed_local_path(
                         );
                         return Ok(target);
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) if is_recoverable_path_lookup_io_error(&err) => continue,
                     Err(err) => {
                         return Err(err).with_context(|| format!("无法访问路径 {raw}"));
                     }
@@ -1100,6 +1227,67 @@ fn strip_parsed_line_col(parsed: &ParsedLocalPath) -> Option<ParsedLocalPath> {
     }
 }
 
+fn resolve_with_fallbacks(
+    raw: &str,
+    primary: &ParsedLocalPath,
+    roots: Option<&[PathBuf]>,
+) -> Result<PathBuf> {
+    let primary_err = match resolve_parsed_local_path(primary, raw, roots) {
+        Ok(resolved) => return Ok(resolved),
+        Err(err) if is_recoverable_path_lookup_error(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    let mut fallbacks = Vec::new();
+    let mut push_fallback = |cand: ParsedLocalPath| {
+        if &cand != primary && !fallbacks.contains(&cand) {
+            fallbacks.push(cand);
+        }
+    };
+
+    if !starts_with_file_scheme(raw.trim()) {
+        if let Ok(unstripped_literal) = parse_local_path_literal(raw) {
+            let without_line = strip_parsed_line_col(&unstripped_literal);
+            push_fallback(unstripped_literal);
+            if let Some(stripped_line) = without_line {
+                push_fallback(stripped_line);
+            }
+        }
+        if let Ok(unstripped_decoded) = parse_local_path_with_options(
+            raw,
+            LocalPathParseOptions {
+                decode_percent: true,
+                strip_query_fragment: false,
+            },
+        ) {
+            push_fallback(unstripped_decoded);
+        }
+        if let Ok(stripped_literal) = parse_local_path_with_options(
+            raw,
+            LocalPathParseOptions {
+                decode_percent: false,
+                strip_query_fragment: true,
+            },
+        ) {
+            push_fallback(stripped_literal);
+        }
+    }
+
+    if let Some(without_line) = strip_parsed_line_col(primary) {
+        push_fallback(without_line);
+    }
+
+    for candidate in fallbacks {
+        match resolve_parsed_local_path(&candidate, raw, roots) {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) if is_recoverable_path_lookup_error(&err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(primary_err)
+}
+
 /// Resolves a `file://` URL, absolute local path, or repository/worktree-relative path
 /// to an existing canonicalized local path using an existing DB connection.
 pub(crate) fn resolve_local_path_in_db(
@@ -1109,36 +1297,14 @@ pub(crate) fn resolve_local_path_in_db(
     root: Option<&str>,
     requirement: Option<&str>,
 ) -> Result<PathBuf> {
-    let primary = parse_local_path_with_decode(raw, true)?;
-    let needs_roots = matches!(primary, ParsedLocalPath::Relative(_));
-    let roots = if needs_roots {
+    let primary = parse_local_path(raw)?;
+    let roots = if matches!(primary, ParsedLocalPath::Relative(_)) {
         let root_str = root.context("解析相对路径需要提供仓库根目录")?;
         Some(session_search_roots(db, st, root_str, requirement)?)
     } else {
         None
     };
-
-    let primary_err = match resolve_parsed_local_path(&primary, raw, roots.as_deref()) {
-        Ok(resolved) => return Ok(resolved),
-        Err(err) if is_not_found_error(&err) => err,
-        Err(err) => return Err(err),
-    };
-
-    if !starts_with_file_scheme(raw.trim())
-        && let Ok(literal) = parse_local_path_with_decode(raw, false)
-        && literal != primary
-        && let Ok(resolved) = resolve_parsed_local_path(&literal, raw, roots.as_deref())
-    {
-        return Ok(resolved);
-    }
-
-    if let Some(without_line) = strip_parsed_line_col(&primary)
-        && let Ok(resolved) = resolve_parsed_local_path(&without_line, raw, roots.as_deref())
-    {
-        return Ok(resolved);
-    }
-
-    Err(primary_err)
+    resolve_with_fallbacks(raw, &primary, roots.as_deref())
 }
 
 /// Resolves a `file://` URL, absolute local path, or repository/worktree-relative path
@@ -1149,32 +1315,11 @@ pub(crate) fn resolve_local_path(
     root: Option<&str>,
     requirement: Option<&str>,
 ) -> Result<PathBuf> {
-    let primary = parse_local_path_with_decode(raw, true)?;
+    let primary = parse_local_path(raw)?;
     if matches!(primary, ParsedLocalPath::Relative(_)) {
         return st.read_snapshot(|db| resolve_local_path_in_db(db, st, raw, root, requirement));
     }
-
-    let primary_err = match resolve_parsed_local_path(&primary, raw, None) {
-        Ok(resolved) => return Ok(resolved),
-        Err(err) if is_not_found_error(&err) => err,
-        Err(err) => return Err(err),
-    };
-
-    if !starts_with_file_scheme(raw.trim())
-        && let Ok(literal) = parse_local_path_with_decode(raw, false)
-        && literal != primary
-        && let Ok(resolved) = resolve_parsed_local_path(&literal, raw, None)
-    {
-        return Ok(resolved);
-    }
-
-    if let Some(without_line) = strip_parsed_line_col(&primary)
-        && let Ok(resolved) = resolve_parsed_local_path(&without_line, raw, None)
-    {
-        return Ok(resolved);
-    }
-
-    Err(primary_err)
+    resolve_with_fallbacks(raw, &primary, None)
 }
 
 /// Pure safety classifier determining whether a target should be opened directly or revealed in
@@ -1821,7 +1966,6 @@ mod tests {
             ("/d:/path/doc.md#L10-L20", "d:/path/doc.md"),
             ("D:/path/img.png?v=2#top", "D:/path/img.png"),
             (r"D:\path\img.png#L10", r"D:\path\img.png"),
-            (r"\\?\D:\path\img.png?v=1", r"\\?\D:\path\img.png"),
             ("/Users/alice/img.png#heading", "/Users/alice/img.png"),
         ];
         for (input, expected) in abs_cases {
@@ -1839,6 +1983,13 @@ mod tests {
             ("./.local/out.png?raw=1#L1", ".local/out.png"),
             ("assets/my%20shot.png", "assets/my shot.png"),
             (r"assets\sub\a.png", "assets/sub/a.png"),
+            ("README.md:42", "README.md:42"),
+            ("App.tsx:10-20", "App.tsx:10-20"),
+            ("App.tsx:10-L20", "App.tsx:10-L20"),
+            ("Cargo.toml:15", "Cargo.toml:15"),
+            ("Makefile:8", "Makefile:8"),
+            ("main.rs:10:5", "main.rs:10:5"),
+            ("README.md:42#top", "README.md:42"),
         ];
         for (input, expected) in rel_cases {
             let parsed = parse_local_path(input)
@@ -1855,13 +2006,51 @@ mod tests {
             "   ",
             "#anchor",
             "file://evil.example/share/img.png",
+            "file:////host/share/img.png",
+            "file:///%5C%5Chost%5Cshare%5Cimg.png",
             "file:relative.png",
             "file:///D:/a%00b.png",
             "file:///D:/%FF.png",
+            r"\\host\share\img.png",
+            "//host/share/img.png",
+            "//cdn.example.com/assets/logo.png",
+            r"\\?\UNC\host\share\img.png",
+            "//?/UNC/host/share/img.png",
+            r"\\.\PhysicalDrive0",
+            "//./PhysicalDrive0",
+            r"\\?\D:\path\img.png",
+            r"\\?\D:\path\img.png?v=1",
+            "//?/D:/path/img.png",
+            r"\/host/share/img.png",
+            r"/\host\share\img.png",
+            "%5C%5Chost%5Cshare%5Cimg.png",
+            "%2F%2Fcdn.example.com/logo.png",
             "http://example.com/a.png",
             "https://example.com/a.png",
+            "custom://123/path",
+            "custom:payload",
             "javascript:alert(1)",
+            "vbscript:1",
+            "jscript:1",
+            "livescript:1",
+            "mocha:1",
             "data:image/png;base64,abc",
+            "blob:1",
+            "about:blank",
+            "chrome:1",
+            "ms-msdt:1",
+            "cmd:10",
+            "shell:42",
+            "mailto:a@b.com",
+            "tel:12345",
+            "sms:10086",
+            "urn:123",
+            "geo:1,2",
+            "sip:1",
+            "sips:1",
+            "ftp:1",
+            "ssh:1",
+            "git:1",
             "repo-file:123",
             "board-file:123",
             "../outside.png",
@@ -1872,6 +2061,7 @@ mod tests {
             "sub/.GIT/logo.png",
             "%2egit/logo.png",
             "D:relative.png",
+            "D:10",
         ] {
             assert!(
                 parse_local_path(rejected).is_err(),
@@ -2083,5 +2273,155 @@ mod tests {
                 "reveal {unsafe_or_unknown}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_local_path_fallbacks_cover_hash_filenames_root_file_line_and_recoverable_errors()
+    -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let st = State::open(&base.path().join("state"))?;
+
+        let repo = base.path().join("repo");
+        let outside = base.path().join("outside");
+        fs::create_dir_all(repo.join("assets"))?;
+        fs::create_dir_all(repo.join("src"))?;
+        fs::create_dir_all(&outside)?;
+
+        let png_bytes = sample_png(48, 48);
+        fs::write(repo.join("README.md"), "# readme")?;
+        fs::write(repo.join("App.tsx"), "export default function App() {}")?;
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
+        fs::write(repo.join("Makefile"), "all:\n")?;
+        fs::write(repo.join("main.rs"), "fn main() {}\n")?;
+        fs::write(repo.join("src").join("main.rs"), "fn main() {}\n")?;
+        let rel_hash_img = repo.join("assets").join("file#1.png");
+        let abs_hash_img = outside.join("file#1.png");
+        fs::write(&rel_hash_img, &png_bytes)?;
+        fs::write(&abs_hash_img, &png_bytes)?;
+
+        let repo_canon = canonicalize_local_path(&repo)?;
+        let repo_str = repo_canon.to_string_lossy().into_owned();
+        let rel_hash_canon = canonicalize_local_path(&rel_hash_img)?;
+        let abs_hash_canon = canonicalize_local_path(&abs_hash_img)?;
+
+        // Root-level file:line / file:line-end / file:line-Lend / file:line:col relative paths
+        // and nested :line:col paths resolve cleanly (including under Windows ERROR_INVALID_NAME).
+        for (input, expected_rel) in [
+            ("README.md:42", "README.md"),
+            ("App.tsx:10-20", "App.tsx"),
+            ("App.tsx:10-L20", "App.tsx"),
+            ("Cargo.toml:15", "Cargo.toml"),
+            ("Makefile:8", "Makefile"),
+            ("main.rs:10:5", "main.rs"),
+            ("src/main.rs:10:5", "src/main.rs"),
+        ] {
+            let resolved = resolve_local_path(&st, input, Some(&repo_str), None)
+                .with_context(|| format!("input {input}"))?;
+            assert_eq!(
+                resolved,
+                canonicalize_local_path(&repo.join(expected_rel))?,
+                "input {input}"
+            );
+        }
+
+        // Absolute path carrying :line:col also triggers strip_parsed_line_col fallback.
+        let abs_main = canonicalize_local_path(&repo.join("src").join("main.rs"))?;
+        let abs_main_with_line_col = format!("{}:10:5", abs_main.to_string_lossy());
+        assert_eq!(
+            resolve_local_path(&st, &abs_main_with_line_col, None, None)?,
+            abs_main
+        );
+
+        // Decoded bare paths containing `#` resolve and preview for both relative and absolute paths.
+        assert_eq!(
+            resolve_local_path(&st, "assets/file#1.png", Some(&repo_str), None)?,
+            rel_hash_canon
+        );
+        let abs_hash_str = abs_hash_canon.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_local_path(&st, &abs_hash_str, None, None)?,
+            abs_hash_canon
+        );
+        let rel_preview = attachment(
+            &st,
+            "/attachments/preview",
+            &json!({ "path": "assets/file#1.png", "root": repo_str }),
+        )?;
+        assert_eq!(
+            rel_preview["dataUrl"],
+            format!("data:image/png;base64,{}", STANDARD.encode(&png_bytes))
+        );
+        let abs_preview = attachment(
+            &st,
+            "/attachments/preview",
+            &json!({ "path": abs_hash_str }),
+        )?;
+        assert_eq!(
+            abs_preview["dataUrl"],
+            format!("data:image/png;base64,{}", STANDARD.encode(&png_bytes))
+        );
+
+        // Unix filenames containing literal `?` resolve via unstripped literal fallback.
+        #[cfg(unix)]
+        {
+            let rel_q_img = repo.join("assets").join("what?1.png");
+            let abs_q_img = outside.join("what?1.png");
+            fs::write(&rel_q_img, &png_bytes)?;
+            fs::write(&abs_q_img, &png_bytes)?;
+            assert_eq!(
+                resolve_local_path(&st, "assets/what?1.png", Some(&repo_str), None)?,
+                canonicalize_local_path(&rel_q_img)?
+            );
+            assert_eq!(
+                resolve_local_path(&st, abs_q_img.to_str().unwrap(), None, None)?,
+                canonicalize_local_path(&abs_q_img)?
+            );
+        }
+
+        // Recoverable lookup classifier accepts NotFound / InvalidFilename / Windows 123
+        // while refusing to swallow PermissionDenied or sandbox errors.
+        assert!(is_recoverable_path_lookup_io_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        )));
+        assert!(is_recoverable_path_lookup_io_error(&std::io::Error::new(
+            std::io::ErrorKind::InvalidFilename,
+            "invalid name"
+        )));
+        #[cfg(windows)]
+        assert!(is_recoverable_path_lookup_io_error(
+            &std::io::Error::from_raw_os_error(123)
+        ));
+        assert!(!is_recoverable_path_lookup_io_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        assert!(!is_recoverable_path_lookup_error(&anyhow::anyhow!(
+            "路径位于仓库外"
+        )));
+
+        // UNC, device, verbatim, and protocol-relative paths fail immediately before I/O.
+        for blocked in [
+            r"\\host\share\a.png",
+            "//host/share/a.png",
+            "//cdn.example.com/a.png",
+            r"\\.\pipe\a.png",
+            "//./pipe/a.png",
+            r"\\?\C:\a.png",
+            "//?/C:/a.png",
+            r"\\?\UNC\host\share\a.png",
+            "//?/UNC/host/share/a.png",
+        ] {
+            assert!(
+                resolve_local_path(&st, blocked, Some(&repo_str), None).is_err(),
+                "expected rejection for {blocked}"
+            );
+            assert!(
+                attachment(&st, "/attachments/preview", &json!({ "path": blocked })).is_err(),
+                "expected preview rejection for {blocked}"
+            );
+        }
+
+        Ok(())
     }
 }

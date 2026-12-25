@@ -312,7 +312,10 @@ fn build_image_reference_candidates(raw_path: &str, resolved: &Path) -> Vec<Stri
     ) {
         push_unique(raw_trimmed.to_owned());
         let stripped = crate::files::strip_query_and_fragment(raw_trimmed);
-        if !stripped.is_empty() {
+        if !stripped.is_empty()
+            && stripped != raw_trimmed
+            && token_resolves_to_image(stripped, resolved)
+        {
             push_unique(stripped.to_owned());
         }
     }
@@ -396,6 +399,20 @@ fn contains_candidate_with_boundaries(haystack: &str, needle: &str) -> bool {
     }
 }
 
+fn parsed_abs_matches_resolved(parsed: crate::files::ParsedLocalPath, resolved: &Path) -> bool {
+    let crate::files::ParsedLocalPath::Absolute(path) = parsed else {
+        return false;
+    };
+    if !path.is_absolute() {
+        return false;
+    }
+    if crate::files::canonical_paths_equal(&path, resolved) {
+        return true;
+    }
+    crate::files::canonicalize_local_path(&path)
+        .is_ok_and(|canon| crate::files::canonical_paths_equal(&canon, resolved))
+}
+
 fn token_resolves_to_image(token: &str, resolved: &Path) -> bool {
     let trimmed = token.trim().trim_end_matches([
         '.', ',', ';', '。', '，', '、', '；', '：', '）', '】', '」', '』', '”', '’',
@@ -403,18 +420,17 @@ fn token_resolves_to_image(token: &str, resolved: &Path) -> bool {
     if trimmed.is_empty() || !haystack_may_contain_image_ext(trimmed) {
         return false;
     }
-    let Ok(crate::files::ParsedLocalPath::Absolute(parsed)) = crate::files::parse_local_path(trimmed)
-    else {
-        return false;
-    };
-    if !parsed.is_absolute() {
-        return false;
-    }
-    if crate::files::canonical_paths_equal(&parsed, resolved) {
+    if crate::files::parse_local_path(trimmed)
+        .is_ok_and(|parsed| parsed_abs_matches_resolved(parsed, resolved))
+    {
         return true;
     }
-    crate::files::canonicalize_local_path(&parsed)
-        .is_ok_and(|canon| crate::files::canonical_paths_equal(&canon, resolved))
+    !trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+        && crate::files::parse_local_path_literal(trimmed)
+            .is_ok_and(|parsed| parsed_abs_matches_resolved(parsed, resolved))
 }
 
 fn extracted_links_reference_image(haystack: &str, resolved: &Path) -> bool {
@@ -535,28 +551,67 @@ fn session_references_image(
     raw_path: &str,
     resolved: &Path,
 ) -> Result<bool> {
+    // Imported handoff sessions cannot vouch for arbitrary host paths outside the repository.
+    let Some((handoff_from_pc, analysis, question)) = db
+        .query_row(
+            "SELECT handoff_from_pc, analysis, question FROM sessions WHERE id=?",
+            [requirement],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if handoff_from_pc.is_some() {
+        return Ok(false);
+    }
+
     let candidates = build_image_reference_candidates(raw_path, resolved);
+
+    if analysis
+        .as_deref()
+        .is_some_and(|text| text_references_image(text, &candidates, resolved))
+        || question
+            .as_deref()
+            .is_some_and(|text| text_references_image(text, &candidates, resolved))
+    {
+        return Ok(true);
+    }
 
     // Exclude remote user messages (`author_device IS NOT NULL`) so a remote device cannot
     // self-vouch arbitrary host image paths outside the repository via `/coordinator` discuss.
     {
         let mut stmt = db.prepare_cached(
-            "SELECT content FROM messages
+            "SELECT content, discussion FROM messages
              WHERE requirement=? AND NOT (role='user' AND author_device IS NOT NULL)
-               AND length(content)>0",
+               AND (length(content)>0 OR (discussion IS NOT NULL AND length(discussion)>0))",
         )?;
         let mut rows = stmt.query([requirement])?;
         while let Some(row) = rows.next()? {
             let content: String = row.get(0)?;
-            if text_references_image(&content, &candidates, resolved) {
+            let discussion: Option<String> = row.get(1)?;
+            if text_references_image(&content, &candidates, resolved)
+                || discussion
+                    .as_deref()
+                    .is_some_and(|raw| json_or_text_references_image(raw, &candidates, resolved))
+            {
                 return Ok(true);
             }
         }
     }
 
+    // Exclude user-authored board posts (e.g. remote `wake-task` notes) because `board_posts`
+    // does not track `author_device`.
     {
         let mut stmt = db.prepare_cached(
-            "SELECT body FROM board_posts WHERE requirement=? AND length(body)>0",
+            "SELECT body FROM board_posts
+             WHERE requirement=? AND author_kind != 'user' AND length(body)>0",
         )?;
         let mut rows = stmt.query([requirement])?;
         while let Some(row) = rows.next()? {
@@ -603,25 +658,6 @@ fn session_references_image(
             if text_references_image(&error, &candidates, resolved) {
                 return Ok(true);
             }
-        }
-    }
-
-    if let Some((analysis, question)) = db
-        .query_row(
-            "SELECT analysis, question FROM sessions WHERE id=?",
-            [requirement],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
-        )
-        .optional()?
-    {
-        if analysis
-            .as_deref()
-            .is_some_and(|text| text_references_image(text, &candidates, resolved))
-            || question
-                .as_deref()
-                .is_some_and(|text| text_references_image(text, &candidates, resolved))
-        {
-            return Ok(true);
         }
     }
 
@@ -2211,6 +2247,298 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(open_err.to_string(), "此操作仅限桌面");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn remote_preview_blocks_user_board_posts_handoff_sessions_and_allows_discussion_and_hash_images()
+    -> Result<()> {
+        use crate::repo::board::{
+            self, BoardAuthorKind, BoardCircuitLimits, BoardPostInput, BoardPostKind,
+        };
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let make_png = |r: u8, g: u8, b: u8| -> Result<Vec<u8>> {
+            let mut out = Cursor::new(Vec::new());
+            RgbImage::from_pixel(96, 64, Rgb([r, g, b])).write_to(&mut out, ImageFormat::Png)?;
+            Ok(out.into_inner())
+        };
+
+        let base = tempfile::tempdir()?;
+        let st = State::open(&base.path().join("state"))?;
+
+        let listed_repo = base.path().join("listed-repo");
+        let handoff_wt = base
+            .path()
+            .join(".worktrees")
+            .join("listed-repo")
+            .join("candidate-87654321");
+        let outside = base.path().join("outside");
+        fs::create_dir_all(listed_repo.join("assets"))?;
+        fs::create_dir_all(handoff_wt.join("assets"))?;
+        fs::create_dir_all(&outside)?;
+
+        let repo_png = make_png(11, 22, 33)?;
+        let wt_png = make_png(44, 55, 66)?;
+        let wake_png = make_png(77, 88, 99)?;
+        let disc_png = make_png(111, 122, 133)?;
+        let remote_disc_png = make_png(144, 155, 166)?;
+        let handoff_outside_png = make_png(177, 188, 199)?;
+        let hash_png = make_png(210, 120, 30)?;
+        let unref_hash_png = make_png(30, 120, 210)?;
+
+        fs::write(listed_repo.join("assets").join("in_repo.png"), &repo_png)?;
+        fs::write(handoff_wt.join("assets").join("in_wt.png"), &wt_png)?;
+        let wake_img = outside.join("user_post_wake.png");
+        let disc_img = outside.join("discussion_shot.png");
+        let remote_disc_img = outside.join("remote_discussion_shot.png");
+        let handoff_outside_img = outside.join("handoff_outside.png");
+        let hash_img = outside.join("file#1.png");
+        let unref_hash_img = outside.join("file#2.png");
+        fs::write(&wake_img, &wake_png)?;
+        fs::write(&disc_img, &disc_png)?;
+        fs::write(&remote_disc_img, &remote_disc_png)?;
+        fs::write(&handoff_outside_img, &handoff_outside_png)?;
+        fs::write(&hash_img, &hash_png)?;
+        fs::write(&unref_hash_img, &unref_hash_png)?;
+
+        let listed_root = crate::files::canonicalize_local_path(&listed_repo)?
+            .to_string_lossy()
+            .into_owned();
+        let handoff_wt_dir = crate::files::canonicalize_local_path(&handoff_wt)?
+            .to_string_lossy()
+            .into_owned();
+        let wake_canon = crate::files::canonicalize_local_path(&wake_img)?;
+        let disc_canon = crate::files::canonicalize_local_path(&disc_img)?;
+        let remote_disc_canon = crate::files::canonicalize_local_path(&remote_disc_img)?;
+        let handoff_outside_canon = crate::files::canonicalize_local_path(&handoff_outside_img)?;
+        let hash_canon = crate::files::canonicalize_local_path(&hash_img)?;
+        let unref_hash_canon = crate::files::canonicalize_local_path(&unref_hash_img)?;
+
+        let wake_url = url::Url::from_file_path(&wake_canon)
+            .expect("wake url")
+            .to_string();
+        let disc_native = disc_canon.to_string_lossy().into_owned();
+        let remote_disc_url = url::Url::from_file_path(&remote_disc_canon)
+            .expect("remote disc url")
+            .to_string();
+        let handoff_outside_url = url::Url::from_file_path(&handoff_outside_canon)
+            .expect("handoff outside url")
+            .to_string();
+        let hash_url = url::Url::from_file_path(&hash_canon)
+            .expect("hash url")
+            .to_string();
+        let truncated_prefix = unref_hash_canon
+            .parent()
+            .expect("outside parent")
+            .join("file");
+        let truncated_prefix_str = truncated_prefix.to_string_lossy().replace('\\', "/");
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES(?)", [&listed_root])?;
+            db.execute("INSERT INTO listed_projects(root) VALUES(?)", [&listed_root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,dir,handoff_from_pc) VALUES
+                   ('s-local',?,'local','running',1,'main','base',NULL,NULL),
+                   ('s-handoff',?,'imported','running',1,'main','base',?,'peer-pc-1')",
+                params![&listed_root, &listed_root, &handoff_wt_dir],
+            )?;
+            db.execute(
+                "INSERT INTO worktrees(id,requirement,dir,base,task)
+                 VALUES('wt-ho','s-handoff',?,'base',NULL)",
+                [&handoff_wt_dir],
+            )?;
+            db.execute_batch(
+                "INSERT INTO remote_devices(id,name,public_key,kind,created_at,last_seen_at) VALUES
+                   ('phone','Phone','pk-phone','mobile',1,1),
+                   ('owner','Owner PC','pk-owner','owner_pc',1,1);",
+            )?;
+            // 1. User-authored board post (as created by remote `wake-task`) must NOT vouch for outside images.
+            board::create_post(
+                db,
+                &BoardPostInput {
+                    requirement: "s-local".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::User,
+                    author_task_id: None,
+                    author_key: "user".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Notice,
+                    body: format!("请查看 {wake_url}"),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &BoardCircuitLimits::default(),
+            )?;
+            // 2. Lead message with empty `content` and discussion JSON referencing `disc_img`.
+            let disc_json = json!({
+                "round": {
+                    "summary": format!("讨论摘要附图：![disc]({disc_native})"),
+                }
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,discussion) VALUES('s-local','lead','',?)",
+                [&disc_json],
+            )?;
+            // 3. Remote user message with `discussion` must still be excluded.
+            let remote_disc_json = json!({ "summary": remote_disc_url }).to_string();
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,discussion,author_device)
+                 VALUES('s-local','user','',?,'phone')",
+                [&remote_disc_json],
+            )?;
+            // 4. Lead message referencing `%23`-encoded `file#1.png` and mentioning unrelated `<outside>/file`.
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s-local','lead',?)",
+                [&format!("图：![h]({hash_url})；前缀：{truncated_prefix_str}")],
+            )?;
+            // 5. Imported handoff session referencing `handoff_outside_img` across messages, board_posts, and timeline.
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES('s-handoff','lead',?)",
+                [&format!("![imported]({handoff_outside_url})")],
+            )?;
+            board::create_post(
+                db,
+                &BoardPostInput {
+                    requirement: "s-handoff".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Notice,
+                    body: format!("imported board ref: {handoff_outside_url}"),
+                    mentions: Vec::new(),
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &BoardCircuitLimits::default(),
+            )?;
+            db.execute(
+                "INSERT INTO timeline(requirement,at,event) VALUES('s-handoff',100,?)",
+                [&json!({"kind": "summary", "text": handoff_outside_url}).to_string()],
+            )?;
+            Ok(())
+        })?;
+
+        let mobile = Device {
+            id: "phone",
+            public_key: "pk-phone",
+        };
+        let owner = Device {
+            id: "owner",
+            public_key: "pk-owner",
+        };
+
+        for device in [mobile, owner] {
+            // Discussion JSON referenced image on native session is allowed.
+            let disc_res = request(
+                &st,
+                &device,
+                "/attachments/preview",
+                json!({
+                    "path": disc_native,
+                    "root": listed_root,
+                    "requirement": "s-local"
+                }),
+            )?;
+            assert_eq!(
+                disc_res["dataUrl"],
+                format!("data:image/png;base64,{}", STANDARD.encode(&disc_png))
+            );
+
+            // `#` filename referenced as `file%231.png` works both via decoded bare path and file:// URL.
+            for hash_req in [
+                hash_canon.to_string_lossy().into_owned(),
+                hash_url.clone(),
+            ] {
+                let res = request(
+                    &st,
+                    &device,
+                    "/attachments/preview",
+                    json!({
+                        "path": hash_req,
+                        "root": listed_root,
+                        "requirement": "s-local"
+                    }),
+                )?;
+                assert_eq!(
+                    res["dataUrl"],
+                    format!("data:image/png;base64,{}", STANDARD.encode(&hash_png))
+                );
+            }
+
+            // Repo and managed worktree images remain allowed for handed-off sessions.
+            for (rel_path, expected) in [
+                ("assets/in_repo.png", &repo_png),
+                ("assets/in_wt.png", &wt_png),
+            ] {
+                let res = request(
+                    &st,
+                    &device,
+                    "/attachments/preview",
+                    json!({
+                        "path": rel_path,
+                        "root": listed_root,
+                        "requirement": "s-handoff"
+                    }),
+                )?;
+                assert_eq!(
+                    res["dataUrl"],
+                    format!("data:image/png;base64,{}", STANDARD.encode(expected))
+                );
+            }
+
+            // Rejections: user board_post (`wake-task`), remote user discussion, imported handoff
+            // outside image, unreferenced `file#2.png`, and UNC/device paths.
+            for (label, body) in [
+                (
+                    "user-authored board post wake-task bypass",
+                    json!({ "path": wake_url, "root": listed_root, "requirement": "s-local" }),
+                ),
+                (
+                    "remote user discussion self-vouch",
+                    json!({ "path": remote_disc_url, "root": listed_root, "requirement": "s-local" }),
+                ),
+                (
+                    "handoff imported session outside image",
+                    json!({ "path": handoff_outside_url, "root": listed_root, "requirement": "s-handoff" }),
+                ),
+                (
+                    "unreferenced file#2.png despite truncated prefix mention",
+                    json!({
+                        "path": unref_hash_canon.to_string_lossy(),
+                        "root": listed_root,
+                        "requirement": "s-local"
+                    }),
+                ),
+                (
+                    "UNC path",
+                    json!({ "path": r"\\host\share\a.png", "root": listed_root, "requirement": "s-local" }),
+                ),
+                (
+                    "protocol-relative path",
+                    json!({ "path": "//cdn.example.com/a.png", "root": listed_root, "requirement": "s-local" }),
+                ),
+                (
+                    "Windows device path",
+                    json!({ "path": r"\\.\pipe\a.png", "root": listed_root, "requirement": "s-local" }),
+                ),
+            ] {
+                assert!(
+                    request(&st, &device, "/attachments/preview", body).is_err(),
+                    "expected rejection for {label} ({})",
+                    device.id
+                );
+            }
         }
 
         Ok(())
