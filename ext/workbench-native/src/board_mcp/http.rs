@@ -101,6 +101,8 @@ impl fmt::Debug for BoardMcpEndpoint {
 pub(crate) enum BoardPrincipal {
     /// Session coordinator: reads/posts any kind (including `decision` and `pinned`), reads/proposes memory, cannot sleep.
     Coordinator,
+    /// Read-only session coordinator: reads and advances the coordinator cursor, reads memory and context recall, cannot post, propose memory, or sleep.
+    CoordinatorReadonly,
     /// Worker attempt bound to its task identity and one of the three [`TaskWorkspace`] tiers.
     Worker {
         task_id: String,
@@ -131,6 +133,21 @@ impl BoardTokenSpec {
             requirement: requirement.into(),
             rev: None,
             principal: BoardPrincipal::Coordinator,
+            limits: BoardCircuitLimits::default(),
+        }
+    }
+
+    /// Creates a read-only coordinator-scoped board token spec that retains coordinator cursor tracking while disabling write tools.
+    #[must_use]
+    pub(crate) fn coordinator_readonly(
+        root: impl Into<String>,
+        requirement: impl Into<String>,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            requirement: requirement.into(),
+            rev: None,
+            principal: BoardPrincipal::CoordinatorReadonly,
             limits: BoardCircuitLimits::default(),
         }
     }
@@ -198,7 +215,7 @@ impl BoardTokenSpec {
             ensure!(rev >= 0, "公告板令牌会话版本号无效");
         }
         match &self.principal {
-            BoardPrincipal::Coordinator => {}
+            BoardPrincipal::Coordinator | BoardPrincipal::CoordinatorReadonly => {}
             BoardPrincipal::Worker {
                 task_id,
                 task_key,
@@ -218,7 +235,9 @@ impl BoardTokenSpec {
 
     pub(super) fn cursor_task_id(&self) -> Option<&str> {
         match &self.principal {
-            BoardPrincipal::Coordinator => Some(COORDINATOR_CURSOR_ID),
+            BoardPrincipal::Coordinator | BoardPrincipal::CoordinatorReadonly => {
+                Some(COORDINATOR_CURSOR_ID)
+            }
             BoardPrincipal::Worker { task_id, .. } => Some(task_id.as_str()),
             BoardPrincipal::Observer { .. } => None,
         }
@@ -253,7 +272,9 @@ impl BoardTokenSpec {
     pub(super) fn worker_task_id(&self) -> Option<&str> {
         match &self.principal {
             BoardPrincipal::Worker { task_id, .. } => Some(task_id.as_str()),
-            BoardPrincipal::Coordinator | BoardPrincipal::Observer { .. } => None,
+            BoardPrincipal::Coordinator
+            | BoardPrincipal::CoordinatorReadonly
+            | BoardPrincipal::Observer { .. } => None,
         }
     }
 
@@ -275,7 +296,7 @@ impl BoardTokenSpec {
                 task_key.as_str(),
                 Some(attempt.as_str()),
             )),
-            BoardPrincipal::Observer { .. } => None,
+            BoardPrincipal::CoordinatorReadonly | BoardPrincipal::Observer { .. } => None,
         }
     }
 
@@ -283,6 +304,10 @@ impl BoardTokenSpec {
         match &self.principal {
             BoardPrincipal::Coordinator => format!(
                 "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose, context search/read enabled).",
+                self.requirement
+            ),
+            BoardPrincipal::CoordinatorReadonly => format!(
+                "Session board MCP for session {} as read-only coordinator (board_read, memory_read, context_search, and context_read only).",
                 self.requirement
             ),
             BoardPrincipal::Worker {

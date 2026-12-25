@@ -28,7 +28,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
 /// Canonical tool names served by [`super::BoardMcpServer`] and whitelisted in ACP permissions.
 pub(crate) const BOARD_MCP_TOOL_NAMES: &[&str] = &[
@@ -53,6 +53,10 @@ const READ_IMAGE_THUMBNAIL_MAX_DIM: u32 = 1024;
 const DEFAULT_MEMORY_READ_LIMIT: usize = 50;
 /// Maximum page size allowed by `memory_read`.
 const MAX_MEMORY_READ_LIMIT: usize = 200;
+/// Default per-post character budget for `board_read` when `maxBodyChars` is omitted.
+pub(super) const DEFAULT_READ_MAX_BODY_CHARS: usize = 2_000;
+/// Maximum cumulative post body characters returned in a single `board_read` response.
+pub(super) const MAX_READ_TOTAL_BODY_CHARS: usize = 24_000;
 
 fn tool_ok(payload: Value) -> Result<Value> {
     tool_ok_with_blocks(payload, Vec::new())
@@ -154,6 +158,17 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
             "minimum": 1,
             "maximum": MAX_READ_LIMIT,
             "description": "Maximum number of posts to return."
+        }),
+    );
+    read_props.insert(
+        "maxBodyChars".into(),
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_POST_BODY_CHARS,
+            "description": format!(
+                "Maximum UTF-8 characters per post body before head-tail truncation (1..={MAX_POST_BODY_CHARS}, defaults to {DEFAULT_READ_MAX_BODY_CHARS})."
+            )
         }),
     );
 
@@ -512,7 +527,12 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
     }));
 
     for tool in &mut tools {
-        tool["_meta"] = json!({ "antigravity/alwaysLoad": true });
+        if matches!(
+            tool["name"].as_str(),
+            Some("board_read" | "board_post" | "board_sleep")
+        ) {
+            tool["_meta"] = json!({ "antigravity/alwaysLoad": true });
+        }
     }
     tools
 }
@@ -538,6 +558,8 @@ struct BoardReadToolArgs {
     #[serde(default, alias = "include_images")]
     include_images: bool,
     limit: Option<usize>,
+    #[serde(alias = "max_body_chars")]
+    max_body_chars: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -805,11 +827,113 @@ pub(super) fn collect_read_images_with_limits(
     })
 }
 
+fn truncate_board_post_body(
+    body: &str,
+    max_body_chars: usize,
+) -> (Cow<'_, str>, usize, Option<usize>) {
+    let full_chars = body.chars().count();
+    if full_chars <= max_body_chars {
+        return (Cow::Borrowed(body), full_chars, None);
+    }
+    if max_body_chars >= 15 {
+        let (clipped, used) = crate::prompts::truncate_head_tail_counted(body, max_body_chars);
+        return (clipped, used, Some(full_chars));
+    }
+    if max_body_chars >= 3 {
+        let budget = max_body_chars - 1;
+        let head_chars = (budget / 2).max(1);
+        let tail_chars = budget - head_chars;
+        let head_end = body
+            .char_indices()
+            .nth(head_chars)
+            .map_or(body.len(), |(idx, _)| idx);
+        let tail = crate::prompts::take_suffix_chars(body, tail_chars);
+        let mut out = String::with_capacity(head_end + '…'.len_utf8() + tail.len());
+        out.push_str(&body[..head_end]);
+        out.push('…');
+        out.push_str(tail);
+        return (Cow::Owned(out), max_body_chars, Some(full_chars));
+    }
+    let end = body
+        .char_indices()
+        .nth(max_body_chars)
+        .map_or(body.len(), |(idx, _)| idx);
+    (
+        Cow::Owned(body[..end].to_owned()),
+        max_body_chars,
+        Some(full_chars),
+    )
+}
+
+pub(super) fn budget_read_posts(
+    posts: Vec<BoardPost>,
+    max_body_chars: usize,
+    total_body_budget: usize,
+) -> Result<(Vec<BoardPost>, Vec<Value>, bool)> {
+    let mut kept_posts = Vec::with_capacity(posts.len());
+    let mut post_values = Vec::with_capacity(posts.len());
+    let mut used_body_chars = 0usize;
+    let mut stopped_by_budget = false;
+
+    for mut post in posts {
+        let (clipped_body, body_chars, truncated_full_chars) =
+            truncate_board_post_body(&post.body, max_body_chars);
+        if !kept_posts.is_empty() && used_body_chars.saturating_add(body_chars) > total_body_budget
+        {
+            stopped_by_budget = true;
+            break;
+        }
+        used_body_chars = used_body_chars.saturating_add(body_chars);
+        if let Cow::Owned(new_body) = clipped_body {
+            post.body = new_body;
+        }
+        let mut value = serde_json::to_value(&post)?;
+        if let Some(full_chars) = truncated_full_chars
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.insert("truncated".into(), json!(true));
+            obj.insert("fullBodyChars".into(), json!(full_chars));
+        }
+        kept_posts.push(post);
+        post_values.push(value);
+    }
+
+    Ok((kept_posts, post_values, stopped_by_budget))
+}
+
+fn advance_board_read_cursor(
+    db: &Connection,
+    requirement: &str,
+    task_id: &str,
+    post_id: i64,
+) -> Result<i64> {
+    let updated_at = crate::state::now();
+    let last_read: i64 = db.query_row(
+        "INSERT INTO board_cursors(requirement, task_id, last_read_post_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(requirement, task_id) DO UPDATE SET
+             last_read_post_id = max(board_cursors.last_read_post_id, excluded.last_read_post_id),
+             updated_at = excluded.updated_at
+         RETURNING last_read_post_id",
+        params![requirement, task_id, post_id, updated_at],
+        |r| r.get(0),
+    )?;
+    Ok(last_read)
+}
+
 fn exec_board_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
     let args: BoardReadToolArgs = match serde_json::from_value(arguments) {
         Ok(args) => args,
         Err(err) => return Ok(tool_err(format!("board_read 参数无效: {err}"))),
     };
+    if let Some(max_body_chars) = args.max_body_chars
+        && !(1..=MAX_POST_BODY_CHARS).contains(&max_body_chars)
+    {
+        return Ok(tool_err(format!(
+            "board_read 参数无效: maxBodyChars 必须在 1..={MAX_POST_BODY_CHARS} 之间"
+        )));
+    }
+    let max_body_chars = args.max_body_chars.unwrap_or(DEFAULT_READ_MAX_BODY_CHARS);
     let cursor_task_id = record.cursor_task_id();
     let has_filter = !args.kinds.is_empty()
         || args.author_key.is_some()
@@ -824,10 +948,11 @@ fn exec_board_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -
         (None, Some(_)) => !has_filter && args.after_id.is_none(),
         (None, None) => false,
     };
+    let requested_after_id = args.after_id;
     let query = BoardReadQuery {
-        after_id: args.after_id,
+        after_id: requested_after_id,
         cursor_task_id: cursor_task_id.map(str::to_owned),
-        advance_cursor,
+        advance_cursor: false,
         kinds: args.kinds,
         author_key: args.author_key,
         mention: args.mention,
@@ -837,33 +962,52 @@ fn exec_board_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -
         limit: args.limit,
     };
     let include_images = args.include_images;
+    let read_and_shape = |db: &Connection| -> Result<(Value, Option<CollectedReadImages>)> {
+        let res = board::read_posts(db, &record.requirement, &query)?;
+        let (kept_posts, post_values, stopped_by_budget) =
+            budget_read_posts(res.posts, max_body_chars, MAX_READ_TOTAL_BODY_CHARS)?;
+        let has_more = res.has_more || stopped_by_budget;
+        let cursor_post_id = if advance_cursor {
+            let task_id = cursor_task_id.expect("advance_cursor requires cursor_task_id");
+            let effective_after_id = requested_after_id.or(res.cursor_post_id);
+            let target_id = kept_posts
+                .last()
+                .map(|p| p.id)
+                .unwrap_or_else(|| effective_after_id.unwrap_or(0));
+            Some(advance_board_read_cursor(
+                db,
+                &record.requirement,
+                task_id,
+                target_id,
+            )?)
+        } else {
+            res.cursor_post_id
+        };
+        let images = include_images
+            .then(|| collect_read_images(db, &record.requirement, &kept_posts))
+            .transpose()?;
+        let payload = json!({
+            "posts": post_values,
+            "latestPostId": res.latest_post_id,
+            "cursorPostId": cursor_post_id,
+            "hasMore": has_more,
+        });
+        Ok((payload, images))
+    };
     let read_result = if advance_cursor {
-        st.write_silent(|db| {
-            let res = board::read_posts(db, &record.requirement, &query)?;
-            let images = include_images
-                .then(|| collect_read_images(db, &record.requirement, &res.posts))
-                .transpose()?;
-            Ok((res, images))
-        })
+        st.write_silent(read_and_shape)
     } else {
-        st.read_snapshot(|db| {
-            let res = board::read_posts(db, &record.requirement, &query)?;
-            let images = include_images
-                .then(|| collect_read_images(db, &record.requirement, &res.posts))
-                .transpose()?;
-            Ok((res, images))
-        })
+        st.read_snapshot(read_and_shape)
     };
     match read_result {
-        Ok((res, Some(collected))) => {
-            let mut payload = serde_json::to_value(res)?;
+        Ok((mut payload, Some(collected))) => {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("includedImages".into(), Value::Array(collected.included));
                 obj.insert("omittedImages".into(), json!(collected.omitted));
             }
             tool_ok_with_blocks(payload, collected.blocks)
         }
-        Ok((res, None)) => tool_ok(serde_json::to_value(res)?),
+        Ok((payload, None)) => tool_ok(payload),
         Err(err) => Ok(tool_err(err.to_string())),
     }
 }
@@ -888,6 +1032,9 @@ fn resolve_attachment_root(st: &Arc<State>, record: &BoardTokenSpec) -> Result<P
 }
 
 fn exec_board_post(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    if !record.can_post() {
+        return Ok(tool_err("当前令牌无公告板发帖权限"));
+    }
     let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
     else {
         return Ok(tool_err("当前令牌无公告板发帖权限"));

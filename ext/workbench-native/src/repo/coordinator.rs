@@ -760,8 +760,9 @@ impl Analysis {
                                     sync_mode: Some(coord.sync_mode),
                                 }
                             };
-                            let mut spec = BoardTokenSpec::coordinator(&self.root, &self.session)
-                                .with_limits(self.st.board_limits());
+                            let mut spec =
+                                BoardTokenSpec::coordinator_readonly(&self.root, &self.session)
+                                    .with_limits(self.st.board_limits());
                             if let Some(rev) = coord.context["session"]["rev"].as_i64() {
                                 spec = spec.with_rev(rev);
                             }
