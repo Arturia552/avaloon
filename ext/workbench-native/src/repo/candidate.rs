@@ -1001,6 +1001,9 @@ pub(crate) fn cleanup_delivery(
         let _ = git(Path::new(root), &["worktree", "prune"]);
         delete_worktree_rows(st, root, &removed)?;
     }
+    if finished.is_none() {
+        memory_auto::on_delivery_cleanup(st, root, s);
+    }
     Ok(())
 }
 
@@ -1620,6 +1623,7 @@ pub(super) fn candidate(
             Err(e) => Err(e),
         };
         let outcome = st.write(&root, |db| {
+            let mut pass_event_id = None;
             if let Some(tests) = verified {
                 let passed = tests.passed();
                 let mut ev = json!({
@@ -1628,7 +1632,10 @@ pub(super) fn candidate(
                     "command":tests.command,"complete":tests.complete,"full":tests.full,"environment":tests.environment,"configuration":tests.configuration,
                 });
                 tests.attach_verification_metadata(&mut ev);
-                log(db, &s, None, Some(&build_attempt), &ev)?;
+                let event_id = log_returning_id(db, &s, None, Some(&build_attempt), &ev)?;
+                if passed {
+                    pass_event_id = Some(event_id);
+                }
                 if let (Some(previous), Some(candidate)) = (&retained, &sha)
                     && candidate != previous
                 {
@@ -1664,10 +1671,24 @@ pub(super) fn candidate(
             } else {
                 None
             };
-            Ok((changed == 1).then_some((state, review_version)))
+            Ok((changed == 1).then_some((state, review_version, pass_event_id)))
         });
         drop(_guard);
-        if let Ok(Some((state, review_version))) = outcome {
+        if let Ok(Some((state, review_version, pass_event_id))) = outcome {
+            if state == "artifact_ready"
+                && let Some(event_id) = pass_event_id
+            {
+                memory_auto::on_verification_recovered(
+                    &st,
+                    &root,
+                    &s,
+                    rev,
+                    &dir,
+                    &base,
+                    sha.as_deref(),
+                    event_id,
+                );
+            }
             if let (Some(version), Some(sha)) = (review_version, sha) {
                 review::spawn_advisory(&st, &root, &s, version, dir, base, sha);
             }

@@ -29,6 +29,7 @@ pub(crate) mod diff;
 mod direct_ops;
 mod discussion;
 pub mod memory;
+mod memory_auto;
 pub(crate) mod memory_routes;
 pub(crate) mod merge;
 mod planning;

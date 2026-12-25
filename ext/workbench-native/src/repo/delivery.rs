@@ -1089,6 +1089,9 @@ impl Delivery {
             st.notify(&self.root);
         }
         drop(guard);
+        if state == "merged" {
+            memory_auto::on_delivery_completed(st, &self.root, &self.session);
+        }
         if let Some(post) = repair_post {
             st.emit_board_event(board::BoardEvent::PostCreated {
                 root: self.root.clone(),
