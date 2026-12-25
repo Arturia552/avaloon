@@ -1275,7 +1275,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           </View>
         </If>
 
-        <If when={workspaceMode()==='direct' && directSafety()}>{safety=><View testID="task-direct-safety-card"
+        <If when={workspaceMode()==='direct'?directSafety():null}>{safety=><View testID="task-direct-safety-card"
           class={`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
           style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
           <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
