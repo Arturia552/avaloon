@@ -247,6 +247,129 @@ pub(crate) fn parse_name_status(output: &str) -> Vec<Value> {
     files
 }
 
+fn has_attempt_files_event(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM timeline
+             WHERE requirement=?1 AND task=?2 AND attempt=?3
+               AND json_extract(event,'$.kind')='files'
+         )",
+        params![s, task, attempt],
+        |r| r.get(0),
+    )?)
+}
+
+fn has_attempt_direct_snapshot(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM timeline
+             WHERE requirement=?1 AND task=?2 AND attempt=?3
+               AND json_extract(event,'$.kind')='direct_snapshot'
+         )",
+        params![s, task, attempt],
+        |r| r.get(0),
+    )?)
+}
+
+fn latest_other_direct_snapshot_attempt(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    exclude_attempt: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT attempt FROM timeline
+             WHERE requirement=?1 AND task=?2
+               AND attempt IS NOT NULL AND attempt != ''
+               AND (?3 IS NULL OR attempt IS NOT ?3)
+               AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            params![s, task, exclude_attempt],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn collect_attempt_changed_files(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT event FROM timeline
+         WHERE requirement=?1 AND task=?2 AND attempt=?3
+           AND json_extract(event,'$.kind')='files'
+         ORDER BY id ASC",
+    )?;
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut idx_by_path: HashMap<String, usize> = HashMap::new();
+    let mut rows = stmt.query(params![s, task, attempt])?;
+    while let Some(row) = rows.next()? {
+        let ev: Value = row.get(0)?;
+        if ev.get("replace").and_then(Value::as_bool) == Some(true) {
+            files.clear();
+            idx_by_path.clear();
+        }
+        let Some(items) = ev.get("files").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(path) = item
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+            else {
+                continue;
+            };
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            if let Some(&idx) = idx_by_path.get(path) {
+                files[idx].1 = kind.to_owned();
+            } else {
+                let idx = files.len();
+                idx_by_path.insert(path.to_owned(), idx);
+                files.push((path.to_owned(), kind.to_owned()));
+            }
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|(path, kind)| json!({"path": path, "kind": kind}))
+        .collect())
+}
+
+fn carry_forward_changed_files(
+    db: &Connection,
+    s: &str,
+    src_task: &str,
+    src_attempt: &str,
+    dst_task: &str,
+    dst_attempt: &str,
+) -> Result<()> {
+    let files = collect_attempt_changed_files(db, s, src_task, src_attempt)?;
+    if !files.is_empty() {
+        log(
+            db,
+            s,
+            Some(dst_task),
+            Some(dst_attempt),
+            &json!({"kind": "files", "files": files, "replace": true}),
+        )?;
+    }
+    Ok(())
+}
+
 fn claim_task_inputs(db: &Connection, s: &str, task: &str, attempt: &str) -> Result<Vec<Value>> {
     ensure!(db.prepare("SELECT 1 FROM tasks WHERE requirement=? AND id=? AND current_attempt=? AND enabled=1 AND state='running'")?
         .exists(params![s, task, attempt])?, "任务运行已更新");
@@ -1293,6 +1416,27 @@ fn resolve_attempt_artifact(
     .map_err(Into::into)
 }
 
+fn resolve_attempt_task(
+    db: &Connection,
+    requirement: &str,
+    attempt: &str,
+) -> Result<Option<String>> {
+    db.query_row(
+        "SELECT c.task FROM task_runs c JOIN tasks t ON t.id=c.task WHERE c.attempt=?1 AND t.requirement=?2
+         UNION ALL
+         SELECT task FROM worktrees WHERE requirement=?2 AND id=?1 AND task IS NOT NULL
+         UNION ALL
+         SELECT id FROM tasks WHERE requirement=?2 AND current_attempt=?1
+         UNION ALL
+         SELECT task FROM timeline WHERE requirement=?2 AND attempt=?1 AND task IS NOT NULL
+         LIMIT 1",
+        params![attempt, requirement],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 pub(crate) const MAX_WORKER_COMPACT_RECOVERIES: usize = 2;
 
 const WORKER_ROLLOVER_STATUS_MAX_CHARS: usize = 800;
@@ -1440,7 +1584,6 @@ async fn collect_workspace_rollover_state(
     attempt: &str,
     dir: &Path,
     base: &str,
-    spec_paths: &[String],
     previous_task: Option<&str>,
     previous_attempt: Option<&str>,
     workspace: &WorkerWorkspace,
@@ -1545,7 +1688,8 @@ async fn collect_workspace_rollover_state(
             let before_tree = baseline.before_tree.clone();
             let snapshot_id = baseline.snapshot_id;
             let baseline_paths = baseline.paths.clone();
-            let spec_paths = spec_paths.to_vec();
+            let clip_paths = baseline.clip_paths.clone();
+            let turn_before_tree = baseline.turn_before_tree.clone();
             let previous_task = previous_task.map(str::to_owned);
             let previous_attempt = previous_attempt.map(str::to_owned);
             let cancel = cancel.clone();
@@ -1559,13 +1703,19 @@ async fn collect_workspace_rollover_state(
                 ensure!(!cancel.is_cancelled(), "任务已停止");
                 let repo_root = Path::new(&root);
                 let current_tree = project::snapshot_working_tree(repo_root)?;
-                let scope_paths = if baseline_paths.is_none()
+                let base_scope = if baseline_paths.is_none()
                     && has_concurrent_direct_activity(&st, &root, &tid, &attempt, snapshot_id)?
                 {
-                    project::normalize_scope_paths(&spec_paths)
+                    clip_paths
                 } else {
                     baseline_paths
                 };
+                let scope_paths = expand_direct_turn_scope(
+                    repo_root,
+                    base_scope,
+                    turn_before_tree.as_deref(),
+                    &current_tree,
+                )?;
                 let changed = project::diff_trees_name_status(
                     repo_root,
                     &before_tree,
@@ -2518,9 +2668,21 @@ pub(super) fn direct_paths_conflict(a: &[String], b: &[String]) -> bool {
 }
 
 #[derive(Deserialize)]
-struct TaskScopePaths {
+#[serde(rename_all = "camelCase")]
+struct TaskScopeDef {
     #[serde(default)]
     paths: Vec<String>,
+    #[serde(default)]
+    reuse_paths: Vec<String>,
+    #[serde(default)]
+    reuse_attempt: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectScopeInput<'a> {
+    paths: &'a [String],
+    reuse_paths: &'a [String],
+    reuse_attempt: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -2533,7 +2695,11 @@ struct DirectScopes {
 fn direct_scopes(db: &Connection, root: &str, session: &str) -> Result<DirectScopes> {
     let tasks = rows(
         db,
-        "SELECT t.definition,t.state,t.requirement
+        "SELECT t.id,t.definition,t.state,t.requirement,t.current_attempt,t.fresh_session,
+                (SELECT e.event FROM timeline e
+                 WHERE e.requirement=t.requirement AND e.task=t.id AND e.attempt=t.current_attempt
+                   AND json_extract(e.event,'$.kind')='direct_snapshot'
+                 ORDER BY e.id DESC LIMIT 1) AS 'snapshot:json'
          FROM tasks t JOIN sessions s ON s.id=t.requirement
          WHERE s.root=?1 AND t.enabled=1
            AND (t.state='running'
@@ -2549,13 +2715,71 @@ fn direct_scopes(db: &Connection, root: &str, session: &str) -> Result<DirectSco
     )?;
     let mut scopes = DirectScopes::default();
     for task in tasks {
-        let scope: TaskScopePaths = serde_json::from_str(field(&task, "definition")?)?;
-        match task["state"].as_str() {
-            Some("waiting") => scopes.retrying.push(scope.paths),
-            Some("resume_failed") if task["requirement"] == session => {
-                scopes.paused_here.push(scope.paths)
+        let mut def: TaskScopeDef = serde_json::from_str(field(&task, "definition")?)?;
+        let state = task["state"].as_str();
+        if let Some(mut bounded) = project::normalize_scope_paths(&def.paths) {
+            if state == Some("running") {
+                let snap = &task["snapshot"];
+                if !snap.is_null() {
+                    if let Some(extra) = routes::parse_scope_paths(snap.get("paths"))
+                        .or_else(|| routes::parse_scope_paths(snap.get("clipPaths")))
+                    {
+                        merge_unique_paths(&mut bounded, extra);
+                    }
+                    def.paths = bounded;
+                } else {
+                    let task_req = field(&task, "requirement")?;
+                    let task_id = field(&task, "id")?;
+                    let current = task["current_attempt"]
+                        .as_str()
+                        .filter(|a| !a.is_empty());
+                    let baseline = if let Some(prev_att) =
+                        latest_other_direct_snapshot_attempt(db, task_req, task_id, current)?
+                    {
+                        load_direct_baseline_for_attempt(
+                            db,
+                            task_req,
+                            task_id,
+                            &prev_att,
+                            &def.paths,
+                            def.reuse_attempt.is_some(),
+                        )?
+                    } else if def.reuse_paths.is_empty()
+                        && let Some(reuse) =
+                            def.reuse_attempt.as_deref().filter(|a| !a.is_empty())
+                        && let Some(src_task) = resolve_attempt_task(db, task_req, reuse)?
+                    {
+                        load_direct_baseline_for_attempt(
+                            db,
+                            task_req,
+                            &src_task,
+                            reuse,
+                            &def.paths,
+                            true,
+                        )?
+                    } else {
+                        None
+                    };
+                    def.paths = merge_direct_scope(&def.paths, baseline.as_ref());
+                }
+            } else {
+                let task_req = field(&task, "requirement")?;
+                let task_id = field(&task, "id")?;
+                let input = DirectScopeInput {
+                    paths: &def.paths,
+                    reuse_paths: &def.reuse_paths,
+                    reuse_attempt: def.reuse_attempt.as_deref(),
+                };
+                def.paths =
+                    resolve_direct_schedule_context(db, task_req, task_id, &task, input)?.scope;
             }
-            _ => scopes.running.push(scope.paths),
+        }
+        match state {
+            Some("waiting") => scopes.retrying.push(def.paths),
+            Some("resume_failed") if task["requirement"] == session => {
+                scopes.paused_here.push(def.paths)
+            }
+            _ => scopes.running.push(def.paths),
         }
     }
     Ok(scopes)
@@ -2635,6 +2859,7 @@ enum WorkerWorkspace {
         commands: crate::validation::WorkerCommands,
         before: String,
         start_head: String,
+        task_base_head: String,
     },
 }
 
@@ -2830,6 +3055,297 @@ struct DirectBaseline {
     snapshot_id: i64,
     before_tree: String,
     paths: Option<Vec<String>>,
+    clip_paths: Option<Vec<String>>,
+    persist_clip_paths: bool,
+    src_after_tree: Option<String>,
+    turn_before_tree: Option<String>,
+    needs_turn_before_tree: bool,
+}
+
+fn is_valid_git_tree(repo_root: &Path, tree: &str) -> bool {
+    !tree.trim().is_empty()
+        && !tree.starts_with('-')
+        && project::git(
+            repo_root,
+            &["--no-replace-objects", "cat-file", "-t", tree],
+        )
+        .is_ok_and(|kind| kind.trim() == "tree")
+}
+
+fn merge_unique_paths(dst: &mut Vec<String>, extra: impl IntoIterator<Item = String>) {
+    for path in extra {
+        if !dst.contains(&path) {
+            dst.push(path);
+        }
+    }
+}
+
+fn append_tree_diff_paths(
+    repo_root: &Path,
+    from_tree: &str,
+    to_tree: &str,
+    dst: &mut Vec<String>,
+) -> Result<()> {
+    if from_tree == to_tree {
+        return Ok(());
+    }
+    let changed = project::diff_trees_name_status(repo_root, from_tree, to_tree, None)?;
+    for entry in changed {
+        if let Some(norm) = project::normalize_repo_rel_path(&entry.path)
+            && !dst.contains(&norm)
+        {
+            dst.push(norm);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn expand_direct_turn_scope(
+    repo_root: &Path,
+    base_paths: Option<Vec<String>>,
+    turn_before_tree: Option<&str>,
+    current_tree: &str,
+) -> Result<Option<Vec<String>>> {
+    let Some(mut paths) = base_paths else {
+        return Ok(None);
+    };
+    let Some(turn_before) = turn_before_tree.filter(|t| is_valid_git_tree(repo_root, t)) else {
+        return Ok(Some(paths));
+    };
+    append_tree_diff_paths(repo_root, turn_before, current_tree, &mut paths)?;
+    Ok(Some(paths))
+}
+
+fn load_direct_baseline_for_attempt(
+    db: &Connection,
+    s: &str,
+    src_task: &str,
+    src_attempt: &str,
+    def_paths: &[String],
+    is_reuse_replacement: bool,
+) -> Result<Option<DirectBaseline>> {
+    let Some((snapshot_id, event)) = db
+        .query_row(
+            "SELECT id, event FROM timeline
+             WHERE requirement=?1 AND task=?2 AND attempt=?3
+               AND json_extract(event,'$.kind')='direct_snapshot'
+             ORDER BY id DESC LIMIT 1",
+            params![s, src_task, src_attempt],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Value>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(before_tree) = event["beforeTree"]
+        .as_str()
+        .filter(|v| !v.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let rolled_back: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM timeline
+             WHERE requirement=?1 AND task=?2 AND attempt=?3 AND id>?4
+               AND json_extract(event,'$.kind')='direct_rollback'
+         )",
+        params![s, src_task, src_attempt, snapshot_id],
+        |r| r.get(0),
+    )?;
+    if rolled_back {
+        return Ok(None);
+    }
+    let mut paths = routes::parse_scope_paths(event.get("paths"));
+    let saved_clip_paths = routes::parse_scope_paths(event.get("clipPaths"));
+    let saved_turn_before_tree = event["turnBeforeTree"]
+        .as_str()
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_owned);
+    let src_after_tree = event["afterTree"]
+        .as_str()
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_owned);
+    let cur_def_paths = project::normalize_scope_paths(def_paths);
+
+    let (clip_paths, persist_clip_paths, turn_before_tree, needs_turn_before_tree) =
+        if let Some(ref mut prev_paths) = paths {
+            if is_reuse_replacement {
+                if let Some(new_paths) = cur_def_paths {
+                    merge_unique_paths(prev_paths, new_paths);
+                    (None, false, saved_turn_before_tree, false)
+                } else {
+                    let needs_turn = saved_turn_before_tree.is_none();
+                    (None, false, saved_turn_before_tree, needs_turn)
+                }
+            } else {
+                (None, false, saved_turn_before_tree, false)
+            }
+        } else if is_reuse_replacement {
+            if let Some(cur_paths) = cur_def_paths {
+                let mut merged = Vec::new();
+                if let Some(prev_clip) = saved_clip_paths {
+                    merge_unique_paths(&mut merged, prev_clip);
+                }
+                let src_def_paths: Option<Value> = db
+                    .query_row(
+                        "SELECT definition->'$.paths' FROM tasks WHERE requirement=?1 AND id=?2",
+                        params![s, src_task],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(src_bounded) = routes::parse_scope_paths(src_def_paths.as_ref()) {
+                    merge_unique_paths(&mut merged, src_bounded);
+                }
+                for file in collect_attempt_changed_files(db, s, src_task, src_attempt)? {
+                    if let Some(path) = file["path"].as_str()
+                        && let Some(norm) = project::normalize_repo_rel_path(path)
+                        && !merged.contains(&norm)
+                    {
+                        merged.push(norm);
+                    }
+                }
+                merge_unique_paths(&mut merged, cur_paths);
+                (Some(merged), true, None, false)
+            } else {
+                (None, false, None, false)
+            }
+        } else {
+            let persist = saved_clip_paths.is_some();
+            (saved_clip_paths.or(cur_def_paths), persist, None, false)
+        };
+
+    Ok(Some(DirectBaseline {
+        snapshot_id,
+        before_tree: before_tree.to_owned(),
+        paths,
+        clip_paths,
+        persist_clip_paths,
+        src_after_tree,
+        turn_before_tree,
+        needs_turn_before_tree,
+    }))
+}
+
+fn resolve_previous_run(
+    db: &Connection,
+    s: &str,
+    tid: &str,
+    task: &Value,
+    reuse_paths: &[String],
+    reuse_attempt: Option<&str>,
+) -> Result<Option<(String, Value)>> {
+    if task["fresh_session"] != 0 {
+        return Ok(None);
+    }
+    if let Some(current) = task["current_attempt"].as_str() {
+        if let Some(run) = load_previous_run(db, s, current)? {
+            Ok(Some((current.to_owned(), run)))
+        } else if let Some(fork_from) = db
+            .query_row(
+                "SELECT json_extract(event,'$.forkFrom') FROM timeline
+                 WHERE requirement=? AND task=? AND attempt=?
+                   AND json_extract(event,'$.kind') IN ('acp','codex_fork')
+                   AND coalesce(json_extract(event,'$.crossTask'), 0) = 0
+                   AND json_extract(event,'$.forkFrom') IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![s, tid, current],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        {
+            Ok(load_previous_run(db, s, &fork_from)?.map(|run| (fork_from, run)))
+        } else {
+            Ok(None)
+        }
+    } else if reuse_paths.is_empty()
+        && let Some(reuse) = reuse_attempt
+    {
+        Ok(load_previous_run(db, s, reuse)?.map(|run| (reuse.to_owned(), run)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn merge_direct_scope(def_paths: &[String], baseline: Option<&DirectBaseline>) -> Vec<String> {
+    if let Some(mut bounded) = project::normalize_scope_paths(def_paths) {
+        if let Some(extra) = baseline.and_then(|b| b.paths.as_ref().or(b.clip_paths.as_ref())) {
+            merge_unique_paths(&mut bounded, extra.iter().cloned());
+        }
+        bounded
+    } else {
+        def_paths.to_vec()
+    }
+}
+
+struct ResolvedDirectContext {
+    previous_run: Option<(String, Value)>,
+    baseline_source: Option<(String, String)>,
+    baseline: Option<DirectBaseline>,
+    scope: Vec<String>,
+}
+
+fn resolve_direct_schedule_context(
+    db: &Connection,
+    s: &str,
+    tid: &str,
+    task: &Value,
+    input: DirectScopeInput<'_>,
+) -> Result<ResolvedDirectContext> {
+    let previous_run =
+        resolve_previous_run(db, s, tid, task, input.reuse_paths, input.reuse_attempt)?;
+    let prev_run_source = previous_run.as_ref().map(|(previous, run)| {
+        let src_task = run["task"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(tid);
+        (src_task, previous.as_str())
+    });
+    let baseline_source = if task["fresh_session"] == 0 {
+        let current = task["current_attempt"]
+            .as_str()
+            .filter(|a| !a.is_empty());
+        if let Some(current) = current
+            && has_attempt_direct_snapshot(db, s, tid, current)?
+        {
+            Some((tid.to_owned(), current.to_owned()))
+        } else if let Some((src_task, previous)) = prev_run_source
+            && has_attempt_direct_snapshot(db, s, src_task, previous)?
+        {
+            Some((src_task.to_owned(), previous.to_owned()))
+        } else if let Some(prev_att) = latest_other_direct_snapshot_attempt(db, s, tid, current)? {
+            Some((tid.to_owned(), prev_att))
+        } else if input.reuse_paths.is_empty()
+            && let Some(reuse) = input.reuse_attempt.filter(|a| !a.is_empty())
+        {
+            resolve_attempt_task(db, s, reuse)?.map(|src_task| (src_task, reuse.to_owned()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let baseline = if let Some((ref src_task, ref src_attempt)) = baseline_source {
+        let is_reuse_replacement = src_task != tid || input.reuse_attempt.is_some();
+        load_direct_baseline_for_attempt(
+            db,
+            s,
+            src_task,
+            src_attempt,
+            input.paths,
+            is_reuse_replacement,
+        )?
+    } else {
+        None
+    };
+    let scope = merge_direct_scope(input.paths, baseline.as_ref());
+    Ok(ResolvedDirectContext {
+        previous_run,
+        baseline_source,
+        baseline,
+        scope,
+    })
 }
 
 struct ScheduledTask {
@@ -3167,32 +3683,55 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 if picked.len() >= session_slots {
                     break;
                 }
+                let tid = field(task, "id")?.to_owned();
                 let retry_direct = def.workspace == TaskWorkspace::Direct
                     && matches!(task["stage"].as_str(), Some("等待公告板新帖续跑" | "等待修正续跑"));
-                let overlaps = |paths: &Vec<String>| direct_paths_conflict(&def.paths, paths);
-                if def.workspace == TaskWorkspace::Direct && scopes.paused_here.iter().any(overlaps) {
-                    continue;
-                }
-                // Keep competing writers out between snapshots, including across sessions.
-                if def.workspace == TaskWorkspace::Direct
-                    && (scopes.running.iter().any(overlaps)
-                        || (!retry_direct && scopes.retrying.iter().any(overlaps)))
-                {
-                    blocked_by_direct = true;
-                    if !retry_direct && task["stage"] != "等待主工作区释放" {
-                        db.execute(
-                            "UPDATE tasks SET stage='等待主工作区释放' WHERE id=? AND state='waiting'",
-                            [field(task, "id")?],
+                let (direct_previous_run, direct_baseline_source, direct_baseline, direct_scope) =
+                    if def.workspace == TaskWorkspace::Direct {
+                        let resolved = resolve_direct_schedule_context(
+                            db,
+                            s,
+                            &tid,
+                            task,
+                            DirectScopeInput {
+                                paths: &def.paths,
+                                reuse_paths: &def.reuse_paths,
+                                reuse_attempt: def.reuse_attempt.as_deref(),
+                            },
                         )?;
+                        (
+                            resolved.previous_run,
+                            resolved.baseline_source,
+                            resolved.baseline,
+                            Some(resolved.scope),
+                        )
+                    } else {
+                        (None, None, None, None)
+                    };
+                if let Some(ref scope) = direct_scope {
+                    let overlaps = |paths: &Vec<String>| direct_paths_conflict(scope, paths);
+                    if scopes.paused_here.iter().any(overlaps) {
+                        continue;
                     }
-                    continue;
+                    // Keep competing writers out between snapshots, including across sessions.
+                    if scopes.running.iter().any(overlaps)
+                        || (!retry_direct && scopes.retrying.iter().any(overlaps))
+                    {
+                        blocked_by_direct = true;
+                        if !retry_direct && task["stage"] != "等待主工作区释放" {
+                            db.execute(
+                                "UPDATE tasks SET stage='等待主工作区释放' WHERE id=? AND state='waiting'",
+                                [&tid],
+                            )?;
+                        }
+                        continue;
+                    }
                 }
                 let Some(slot) = st.try_acquire_worker_slot_or_enqueue(root, s) else {
                     throttled_by_global = true;
                     break;
                 };
                 let active_slot = ActiveWorkerSlot::new(Arc::clone(st), slot);
-                let tid = field(task, "id")?.to_owned();
                 let attempt = id();
                 let repair: Option<Value> = db.query_row(
                     "SELECT event FROM timeline WHERE requirement=? AND task=?
@@ -3205,32 +3744,45 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 } else {
                     field(&r, "base")?.to_owned()
                 };
-                let previous_run = if task["fresh_session"] == 0 {
-                    if let Some(current) = task["current_attempt"].as_str() {
-                        if let Some(run) = load_previous_run(db, s, current)? {
-                            Some((current.to_owned(), run))
-                        } else if let Some(fork_from) = db
-                            .query_row(
-                                "SELECT json_extract(event,'$.forkFrom') FROM timeline
-                                 WHERE requirement=? AND task=? AND attempt=?
-                                   AND json_extract(event,'$.kind') IN ('acp','codex_fork')
-                                   AND coalesce(json_extract(event,'$.crossTask'), 0) = 0
-                                   AND json_extract(event,'$.forkFrom') IS NOT NULL
-                                 ORDER BY id DESC LIMIT 1",
-                                params![s, tid, current],
-                                |r| r.get::<_, Option<String>>(0),
-                            )
-                            .optional()?
-                            .flatten()
-                        {
-                            load_previous_run(db, s, &fork_from)?.map(|run| (fork_from, run))
-                        } else {
-                            None
-                        }
-                    } else if def.reuse_paths.is_empty()
-                        && let Some(reuse) = def.reuse_attempt.as_deref()
+                let previous_run = if def.workspace == TaskWorkspace::Direct {
+                    direct_previous_run
+                } else {
+                    resolve_previous_run(
+                        db,
+                        s,
+                        &tid,
+                        task,
+                        &def.reuse_paths,
+                        def.reuse_attempt.as_deref(),
+                    )?
+                };
+                let carry_forward_source = if def.workspace == TaskWorkspace::Worktree
+                    && task["fresh_session"] == 0
+                {
+                    if let Some(current) = task["current_attempt"]
+                        .as_str()
+                        .filter(|a| !a.is_empty())
+                        && has_attempt_files_event(db, s, &tid, current)?
                     {
-                        load_previous_run(db, s, reuse)?.map(|run| (reuse.to_owned(), run))
+                        Some((tid.clone(), current.to_owned()))
+                    } else if let Some((ref previous, ref run)) = previous_run {
+                        let src_task = run["task"]
+                            .as_str()
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or(&tid)
+                            .to_owned();
+                        Some((src_task, previous.clone()))
+                    } else if let Some(current) = task["current_attempt"]
+                        .as_str()
+                        .filter(|a| !a.is_empty())
+                    {
+                        Some((tid.clone(), current.to_owned()))
+                    } else if def.reuse_paths.is_empty()
+                        && let Some(reuse) =
+                            def.reuse_attempt.as_deref().filter(|a| !a.is_empty())
+                    {
+                        resolve_attempt_task(db, s, reuse)?
+                            .map(|src_task| (src_task, reuse.to_owned()))
                     } else {
                         None
                     }
@@ -3438,23 +3990,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 } else {
                     (PathBuf::from(root), TaskSessionPlan::New)
                 };
-                let direct_baseline = if retry_direct {
-                    db.query_row(
-                        "SELECT id,event FROM timeline
-                         WHERE requirement=? AND task=? AND attempt=? AND event->>'$.kind'='direct_snapshot'
-                         ORDER BY id DESC LIMIT 1",
-                        params![s, tid, task["current_attempt"].as_str()],
-                        |row| Ok((row.get(0)?, row.get::<_, Value>(1)?)),
-                    ).optional()?.map(|(snapshot_id, event)| -> Result<_> {
-                        Ok(DirectBaseline {
-                            snapshot_id,
-                            before_tree: field(&event, "beforeTree")?.to_owned(),
-                            paths: serde_json::from_value(event["paths"].clone())?,
-                        })
-                    }).transpose()?
-                } else {
-                    None
-                };
                 let initial_stage = match def.workspace {
                     TaskWorkspace::Readonly => "只读分析中",
                     TaskWorkspace::Direct => "捕获主工作区快照",
@@ -3464,8 +3999,18 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     "UPDATE tasks SET state='running',stage=?,current_attempt=?,dir=?,fresh_session=0,error=NULL WHERE id=?",
                     params![initial_stage, attempt, dir.to_str(), tid],
                 )?;
-                if def.workspace == TaskWorkspace::Direct {
-                    scopes.running.push(def.paths.clone());
+                let carry_source = if def.workspace == TaskWorkspace::Direct {
+                    direct_baseline
+                        .as_ref()
+                        .and(direct_baseline_source.as_ref())
+                } else {
+                    carry_forward_source.as_ref()
+                };
+                if let Some((src_task, src_attempt)) = carry_source {
+                    carry_forward_changed_files(db, s, src_task, src_attempt, &tid, &attempt)?;
+                }
+                if let Some(scope) = direct_scope {
+                    scopes.running.push(scope);
                 }
                 let checkpoint = task["artifact"].as_str().map(str::to_owned);
                 picked.push(ScheduledTask {
@@ -3779,10 +4324,111 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     .expect("direct snapshot lock poisoned");
                                 ensure!(!cancel.is_cancelled(), "任务已停止");
                                 let repo_root = Path::new(&root);
-                                let (before_tree, prior_id, mut paths) = match direct_baseline {
-                                    Some(baseline) => (baseline.before_tree, baseline.snapshot_id, baseline.paths),
-                                    None => (project::snapshot_working_tree(repo_root)?, i64::MAX, None),
+                                let default_clip_paths =
+                                    project::normalize_scope_paths(&spec_paths);
+                                let (
+                                    before_tree,
+                                    prior_id,
+                                    mut paths,
+                                    mut clip_paths,
+                                    persist_clip_paths,
+                                    src_after_tree,
+                                    mut turn_before_tree,
+                                    needs_turn_before_tree,
+                                    current_tree,
+                                ) = match direct_baseline {
+                                    Some(baseline)
+                                        if is_valid_git_tree(repo_root, &baseline.before_tree) =>
+                                    {
+                                        let current_tree =
+                                            project::snapshot_working_tree(repo_root)?;
+                                        (
+                                            baseline.before_tree,
+                                            baseline.snapshot_id,
+                                            baseline.paths,
+                                            baseline.clip_paths,
+                                            baseline.persist_clip_paths,
+                                            baseline.src_after_tree,
+                                            baseline.turn_before_tree,
+                                            baseline.needs_turn_before_tree,
+                                            Some(current_tree),
+                                        )
+                                    }
+                                    Some(baseline) => {
+                                        log::warn!(
+                                            "继承的 Direct 基线树对象已缺失，降级重新捕获主工作区快照 (task={tid}, attempt={attempt}, beforeTree={})",
+                                            baseline.before_tree
+                                        );
+                                        (
+                                            project::snapshot_working_tree(repo_root)?,
+                                            i64::MAX,
+                                            None,
+                                            default_clip_paths,
+                                            false,
+                                            None,
+                                            None,
+                                            false,
+                                            None,
+                                        )
+                                    }
+                                    None => (
+                                        project::snapshot_working_tree(repo_root)?,
+                                        i64::MAX,
+                                        None,
+                                        default_clip_paths,
+                                        false,
+                                        None,
+                                        None,
+                                        false,
+                                        None,
+                                    ),
                                 };
+                                if paths.is_some()
+                                    && (needs_turn_before_tree || turn_before_tree.is_some())
+                                {
+                                    let valid_existing = turn_before_tree
+                                        .as_deref()
+                                        .is_some_and(|t| is_valid_git_tree(repo_root, t));
+                                    if !valid_existing {
+                                        turn_before_tree = current_tree.clone();
+                                    }
+                                    if let Some(ref turn_tree) = turn_before_tree {
+                                        let turn_ref =
+                                            direct_snapshot_ref(&attempt, "turn-before");
+                                        project::git(
+                                            repo_root,
+                                            &["update-ref", &turn_ref, turn_tree],
+                                        )?;
+                                    }
+                                }
+                                if paths.is_none()
+                                    && persist_clip_paths
+                                    && let Some(ref mut clip) = clip_paths
+                                {
+                                    if let Some(ref after) = src_after_tree
+                                        && is_valid_git_tree(repo_root, after)
+                                    {
+                                        append_tree_diff_paths(
+                                            repo_root,
+                                            &before_tree,
+                                            after,
+                                            clip,
+                                        )?;
+                                    } else if let Some(ref cur) = current_tree
+                                        && !st.read(|db| {
+                                            has_concurrent_direct_activity_in(
+                                                db, &root, &tid, &attempt, prior_id,
+                                            )
+                                        })?
+                                    {
+                                        append_tree_diff_paths(
+                                            repo_root,
+                                            &before_tree,
+                                            cur,
+                                            clip,
+                                        )?;
+                                    }
+                                }
                                 let before_ref = direct_snapshot_ref(&attempt, "before");
                                 project::git(
                                     repo_root,
@@ -3790,10 +4436,12 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 )?;
                                 let snapshot_id = st.write(&root, |db| {
                                     ensure!(!cancel.is_cancelled(), "任务已停止");
-                                    if paths.is_none() && has_concurrent_direct_activity_in(
-                                        db, &root, &tid, &attempt, prior_id,
-                                    )? {
-                                        paths = project::normalize_scope_paths(&spec_paths);
+                                    if paths.is_none()
+                                        && has_concurrent_direct_activity_in(
+                                            db, &root, &tid, &attempt, prior_id,
+                                        )?
+                                    {
+                                        paths = clip_paths.clone();
                                     }
                                     let mut event = json!({
                                         "kind": "direct_snapshot",
@@ -3802,13 +4450,86 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     });
                                     if let Some(paths) = &paths {
                                         event["paths"] = json!(paths);
+                                        if let Some(turn_before) = &turn_before_tree {
+                                            event["turnBeforeTree"] = json!(turn_before);
+                                        }
+                                    } else if persist_clip_paths
+                                        && let Some(clip) = &clip_paths
+                                    {
+                                        event["clipPaths"] = json!(clip);
                                     }
                                     log(db, &s, Some(&tid), Some(&attempt), &event)?;
                                     let snapshot_id = db.last_insert_rowid();
                                     set_task_stage(db, &s, &tid, &attempt, stage_label)?;
+                                    if current_tree.is_none()
+                                        && has_attempt_files_event(db, &s, &tid, &attempt)?
+                                    {
+                                        log(
+                                            db,
+                                            &s,
+                                            Some(&tid),
+                                            Some(&attempt),
+                                            &json!({
+                                                "kind": "files",
+                                                "files": [],
+                                                "replace": true,
+                                            }),
+                                        )?;
+                                    }
                                     Ok(snapshot_id)
                                 })?;
-                                Ok(DirectBaseline { before_tree, snapshot_id, paths })
+                                if let Some(current_tree) = current_tree {
+                                    ensure!(!cancel.is_cancelled(), "任务已停止");
+                                    let initial_scope = expand_direct_turn_scope(
+                                        repo_root,
+                                        paths.clone(),
+                                        turn_before_tree.as_deref(),
+                                        &current_tree,
+                                    )?;
+                                    let initial_files = project::diff_trees_name_status(
+                                        repo_root,
+                                        &before_tree,
+                                        &current_tree,
+                                        initial_scope.as_deref(),
+                                    )?;
+                                    if !initial_files.is_empty()
+                                        || st.read(|db| {
+                                            has_attempt_files_event(db, &s, &tid, &attempt)
+                                        })?
+                                    {
+                                        st.write(&root, |db| {
+                                            ensure!(!cancel.is_cancelled(), "任务已停止");
+                                            if !initial_files.is_empty()
+                                                || has_attempt_files_event(
+                                                    db, &s, &tid, &attempt,
+                                                )?
+                                            {
+                                                log(
+                                                    db,
+                                                    &s,
+                                                    Some(&tid),
+                                                    Some(&attempt),
+                                                    &json!({
+                                                        "kind": "files",
+                                                        "files": initial_files,
+                                                        "replace": true,
+                                                    }),
+                                                )?;
+                                            }
+                                            Ok(())
+                                        })?;
+                                    }
+                                }
+                                Ok(DirectBaseline {
+                                    before_tree,
+                                    snapshot_id,
+                                    paths,
+                                    clip_paths,
+                                    persist_clip_paths,
+                                    src_after_tree: None,
+                                    turn_before_tree,
+                                    needs_turn_before_tree: false,
+                                })
                             })
                             .await
                             .context("捕获主工作区基线快照任务异常退出")??
@@ -4007,10 +4728,78 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 .await?
                             }
                         };
+                        let task_base_head = {
+                            let st = Arc::clone(&st);
+                            let root = root.clone();
+                            let s = s.clone();
+                            let tid = tid.clone();
+                            let attempt = attempt.clone();
+                            let dir = dir.clone();
+                            let base = base.clone();
+                            let inputs = inputs.clone();
+                            let start_head = start_head.clone();
+                            let before = before.clone();
+                            let cancel = cancel.clone();
+                            tokio::task::spawn_blocking(move || -> Result<String> {
+                                let task_base_head = merge::inputs_head(
+                                    &dir,
+                                    &base,
+                                    &inputs,
+                                    &start_head,
+                                    &cancel,
+                                )?;
+                                ensure!(!cancel.is_cancelled(), "任务已停止");
+                                let raw =
+                                    project::diff_worktree_name_status(&dir, &task_base_head)?;
+                                let mut initial_files =
+                                    parse_name_status(&String::from_utf8_lossy(&raw));
+                                let pre_untracked: HashSet<String> = before
+                                    .split('\0')
+                                    .filter(|p| !p.is_empty())
+                                    .map(|p| p.replace('\\', "/"))
+                                    .collect();
+                                if !pre_untracked.is_empty() {
+                                    initial_files.retain(|entry| {
+                                        entry["path"]
+                                            .as_str()
+                                            .is_none_or(|p| !pre_untracked.contains(p))
+                                    });
+                                }
+                                if !initial_files.is_empty()
+                                    || st.read(|db| {
+                                        has_attempt_files_event(db, &s, &tid, &attempt)
+                                    })?
+                                {
+                                    st.write(&root, |db| {
+                                        ensure!(!cancel.is_cancelled(), "任务已停止");
+                                        if !initial_files.is_empty()
+                                            || has_attempt_files_event(db, &s, &tid, &attempt)?
+                                        {
+                                            log(
+                                                db,
+                                                &s,
+                                                Some(&tid),
+                                                Some(&attempt),
+                                                &json!({
+                                                    "kind": "files",
+                                                    "files": initial_files,
+                                                    "replace": true,
+                                                }),
+                                            )?;
+                                        }
+                                        Ok(())
+                                    })?;
+                                }
+                                Ok(task_base_head)
+                            })
+                            .await
+                            .context("同步工作区初始改动文件任务异常退出")??
+                        };
                         WorkerWorkspace::Worktree {
                             commands,
                             before,
                             start_head,
+                            task_base_head,
                         }
                     }
                 };
@@ -4171,7 +4960,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         &attempt,
                         &dir,
                         &base,
-                        &spec.paths,
                         prev_task.as_deref(),
                         prev_attempt.as_deref(),
                         &workspace,
@@ -4735,7 +5523,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     &attempt,
                                     &dir,
                                     &base,
-                                    &spec.paths,
                                     origin_prev_task.as_deref(),
                                     origin_prev_attempt.as_deref(),
                                     &workspace,
@@ -4952,7 +5739,14 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         }
                         Ok(AttemptEnd::Completed(None))
                     }
-                    WorkerWorkspace::Direct(DirectBaseline { before_tree, snapshot_id, paths }) => {
+                    WorkerWorkspace::Direct(DirectBaseline {
+                        before_tree,
+                        snapshot_id,
+                        paths,
+                        clip_paths,
+                        turn_before_tree,
+                        ..
+                    }) => {
                         let summary = reply.replace("\r\n", "\n").trim().to_owned();
                         {
                             let st = Arc::clone(&st);
@@ -4960,7 +5754,6 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             let s = s.clone();
                             let tid = tid.clone();
                             let attempt = attempt.clone();
-                            let spec_paths = spec.paths.clone();
                             let cancel = cancel.clone();
                             tokio::task::spawn_blocking(move || -> Result<()> {
                                 ensure!(!cancel.is_cancelled(), "任务已停止");
@@ -4976,13 +5769,21 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     repo_root,
                                     &["update-ref", &after_ref, &after_tree],
                                 )?;
-                                let scope_paths = if paths.is_none() && has_concurrent_direct_activity(
-                                    &st, &root, &tid, &attempt, snapshot_id,
-                                )? {
-                                    project::normalize_scope_paths(&spec_paths)
+                                let base_scope = if paths.is_none()
+                                    && has_concurrent_direct_activity(
+                                        &st, &root, &tid, &attempt, snapshot_id,
+                                    )?
+                                {
+                                    clip_paths
                                 } else {
                                     paths
                                 };
+                                let scope_paths = expand_direct_turn_scope(
+                                    repo_root,
+                                    base_scope,
+                                    turn_before_tree.as_deref(),
+                                    &after_tree,
+                                )?;
                                 let changed_files = project::diff_trees_name_status(
                                     repo_root,
                                     &before_tree,
@@ -5008,13 +5809,19 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                            AND id < ?4",
                                         params![s, tid, attempt, inserted_id],
                                     )?;
-                                    if !changed_files.is_empty() {
+                                    if !changed_files.is_empty()
+                                        || has_attempt_files_event(db, &s, &tid, &attempt)?
+                                    {
                                         log(
                                             db,
                                             &s,
                                             Some(&tid),
                                             Some(&attempt),
-                                            &json!({"kind": "files", "files": changed_files}),
+                                            &json!({
+                                                "kind": "files",
+                                                "files": changed_files,
+                                                "replace": true,
+                                            }),
                                         )?;
                                     }
                                     log(
@@ -5036,6 +5843,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         commands: _commands,
                         before,
                         start_head,
+                        task_base_head,
                     } => {
                         let check_base = if fresh_without_reuse {
                             &start_head
@@ -5075,7 +5883,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             .await
                             .context("校验任务提交历史任务异常退出")??;
                         }
-                        let changed_files = if start_head == sha {
+                        let changed_files = if task_base_head == sha {
                             Vec::new()
                         } else {
                             parse_name_status(
@@ -5086,7 +5894,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                         "--name-status",
                                         "-z",
                                         "--no-renames",
-                                        &start_head,
+                                        &task_base_head,
                                         &sha,
                                         "--",
                                     ],
@@ -5095,7 +5903,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                 .await?,
                             )
                         };
-                        let check_files = if check_base == &start_head {
+                        let check_files = if check_base == &task_base_head {
                             None
                         } else if check_base == &sha {
                             Some(Vec::new())
@@ -5148,13 +5956,15 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                                     })?;
                                 }
                                 st.write(&root, |db| {
-                                    if !changed_files.is_empty() {
+                                    if !changed_files.is_empty()
+                                        || has_attempt_files_event(db, &s, &tid, &attempt)?
+                                    {
                                         log(
                                             db,
                                             &s,
                                             Some(&tid),
                                             Some(&attempt),
-                                            &json!({"kind":"files","files":changed_files}),
+                                            &json!({"kind":"files","files":changed_files,"replace":true}),
                                         )?;
                                     }
                                     log(

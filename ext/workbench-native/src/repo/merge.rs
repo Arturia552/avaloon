@@ -802,6 +802,36 @@ pub(crate) fn check_result(
     verify_prefix(dir, base, &picks, &history, false, cancel)
 }
 
+pub(super) fn inputs_head(
+    dir: &Path,
+    base: &str,
+    inputs: &[String],
+    head: &str,
+    cancel: &Cancellation,
+) -> Result<String> {
+    if inputs.is_empty() || base == head {
+        return Ok(base.to_owned());
+    }
+    let resolve = || -> Result<Option<String>> {
+        let history = linear_history(dir, base, head, cancel)?;
+        let picks = plan(dir, base, inputs, cancel)?;
+        if picks.is_empty() {
+            return Ok(Some(base.to_owned()));
+        }
+        if history.len() < picks.len() {
+            return Ok(None);
+        }
+        verify_prefix(dir, base, &picks, &history, false, cancel)?;
+        Ok(history.get(picks.len() - 1).cloned())
+    };
+    match resolve() {
+        Ok(Some(boundary)) => Ok(boundary),
+        Ok(None) => Ok(base.to_owned()),
+        Err(err) if cancel.is_cancelled() => Err(err),
+        Err(_) => Ok(base.to_owned()),
+    }
+}
+
 const BUSY: &[&str] = &[
     "MERGE_HEAD",
     "REVERT_HEAD",
@@ -2336,6 +2366,67 @@ mod tests {
         assert_eq!(
             scoped_board_ids,
             vec![contract_v2_id, decision_id, audit_handoff_id]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inputs_head_finds_upstream_boundary_and_falls_back_to_base_on_mismatch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo)?;
+        project::git(&repo, &["init", "-b", "main"])?;
+        let base = commit(&repo, &[("base.txt", "base\n")])?;
+
+        // Two independent upstream commits on base.
+        project::git(&repo, &["checkout", "--detach", &base])?;
+        let up_a = commit(&repo, &[("up_a.txt", "a\n")])?;
+        project::git(&repo, &["checkout", "--detach", &base])?;
+        let up_b = commit(&repo, &[("up_b.txt", "b\n")])?;
+
+        // Replay both inputs linearly onto a fresh worktree and add a task commit on top.
+        let wt = tmp.path().join("wt");
+        project::git(&repo, &["worktree", "add", "--detach", wt.to_str().unwrap(), &base])?;
+        let st = State::open(&tmp.path().join("db"))?;
+        let cancel = Cancellation::default();
+        let stage = |_: &str| Ok(());
+        let outcome = ordered(
+            Integration {
+                st: &st,
+                worktree: None,
+                stage: &stage,
+            },
+            &wt,
+            &[up_a.clone(), up_b.clone()],
+            &cancel,
+            |_| Ok(()),
+            None,
+        )?;
+        let task_head = commit(&wt, &[("task.txt", "task\n")])?;
+
+        // Empty inputs or base == head return base.
+        assert_eq!(inputs_head(&wt, &base, &[], &task_head, &cancel)?, base);
+        assert_eq!(
+            inputs_head(&wt, &base, &[up_a.clone()], &base, &cancel)?,
+            base
+        );
+
+        // Matching upstream prefix returns the exact boundary right before task commits.
+        assert_eq!(
+            inputs_head(&wt, &base, &[up_a.clone(), up_b.clone()], &task_head, &cancel)?,
+            outcome.head
+        );
+
+        // Prefix mismatch (wrong input order or unrelated commit) falls back safely to base.
+        assert_eq!(
+            inputs_head(&wt, &base, &[up_b.clone(), up_a.clone()], &task_head, &cancel)?,
+            base
+        );
+        project::git(&repo, &["checkout", "--detach", &base])?;
+        let unrelated = commit(&repo, &[("other.txt", "x\n")])?;
+        assert_eq!(
+            inputs_head(&repo, &base, &[up_a, up_b], &unrelated, &cancel)?,
+            base
         );
         Ok(())
     }

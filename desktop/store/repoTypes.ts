@@ -144,7 +144,7 @@ export type RepoSnapshot={
     kind:string;text?:string;op?:string;command?:string;exit?:number|null;duration?:number|null;error?:string;
     outcome?:CommandOutcome;rawStatus?:string;rawExitCode?:number;output?:number|string;
     thread?:string;turnId?:string;status?:string;input?:number;cached?:number;used?:number;size?:number;
-    autoReview?:TaskAutoReview;files?:{path:string;kind:string}[];
+    autoReview?:TaskAutoReview;files?:{path:string;kind:string}[];replace?:boolean;
   }}[];
 };
 export type RepoSnapshotUnchanged={

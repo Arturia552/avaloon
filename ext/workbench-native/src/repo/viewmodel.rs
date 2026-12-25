@@ -653,6 +653,10 @@ impl TaskViewAcc {
             _ => {}
         }
 
+        if kind == "files" && ev.get("replace").and_then(Value::as_bool) == Some(true) {
+            self.changed_files.clear();
+            self.changed_file_idx.clear();
+        }
         if let Some(files) = ev.get("files").and_then(Value::as_array) {
             let mut snapshot_file_paths = if kind == "files"
                 && self.direct.after_tree.is_some()

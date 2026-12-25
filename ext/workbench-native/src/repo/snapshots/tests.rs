@@ -1149,3 +1149,396 @@ fn snapshot_serializes_native_queue_interrupted_flag_and_monotonic_delta_cursors
     assert_eq!(delta2_msgs[0]["parsedAttachments"][0]["name"], "a.txt");
     Ok(())
 }
+
+#[test]
+fn snapshot_files_replace_rebuilds_and_clears_changed_files_while_keeping_legacy_append()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let st = State::open(dir.path())?;
+    st.repos.lock().expect("repos lock").insert(
+        "root".into(),
+        json!({"root": "root", "branch": "main", "head": "base1", "changes": []}),
+    );
+
+    let wt_def = json!({
+        "key": "w1",
+        "title": "隔离任务",
+        "delivery": "worktree 修改",
+        "dependsOn": [],
+        "paths": [],
+        "reusePaths": [],
+        "workspace": "worktree"
+    });
+
+    st.write("root", |db| {
+        db.execute("INSERT INTO projects VALUES('root')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,read_only)
+             VALUES('s1','root','文件替换测试','main','base1','running',0)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,stage,current_attempt)
+             VALUES('t-wt','s1','w1',?1,0,'running','执行中','att-1')",
+            params![wt_def.to_string()],
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-wt"),
+            Some("att-1"),
+            &json!({
+                "kind": "files",
+                "files": [
+                    {"path": "src/old.rs", "kind": "add"},
+                    {"path": "src/keep.rs", "kind": "update"}
+                ]
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-wt"),
+            Some("att-1"),
+            &json!({
+                "kind": "files",
+                "replace": false,
+                "files": [
+                    {"path": "src/keep.rs", "kind": "delete"},
+                    {"path": "src/extra.rs", "kind": "add"}
+                ]
+            }),
+        )?;
+        Ok(())
+    })?;
+
+    let task_view = |snap: &Value| {
+        snap["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .find(|t| t["id"] == "t-wt")
+            .expect("t-wt present")["view"]
+            .clone()
+    };
+
+    let view1 = task_view(&snapshot(&st, "root")?);
+    assert_eq!(
+        view1["changedFiles"],
+        json!([
+            {"path": "src/old.rs", "repoPath": "src/old.rs", "kind": "add"},
+            {"path": "src/keep.rs", "repoPath": "src/keep.rs", "kind": "delete"},
+            {"path": "src/extra.rs", "repoPath": "src/extra.rs", "kind": "add"}
+        ])
+    );
+    assert_eq!(view1["liveChangeSeq"], 2);
+
+    // Non-files events with replace=true must not clear accumulated changedFiles.
+    st.write("root", |db| {
+        log(
+            db,
+            "s1",
+            Some("t-wt"),
+            Some("att-1"),
+            &json!({
+                "kind": "file_change",
+                "replace": true,
+                "files": [{"path": "src/other.rs", "kind": "update"}]
+            }),
+        )?;
+        Ok(())
+    })?;
+    let view2 = task_view(&snapshot(&st, "root")?);
+    assert_eq!(
+        view2["changedFiles"],
+        json!([
+            {"path": "src/old.rs", "repoPath": "src/old.rs", "kind": "add"},
+            {"path": "src/keep.rs", "repoPath": "src/keep.rs", "kind": "delete"},
+            {"path": "src/extra.rs", "repoPath": "src/extra.rs", "kind": "add"},
+            {"path": "src/other.rs", "repoPath": "src/other.rs", "kind": "update"}
+        ])
+    );
+    assert_eq!(view2["liveChangeSeq"], 2);
+
+    // kind="files" with replace=true replaces the entire list and resets index state.
+    st.write("root", |db| {
+        log(
+            db,
+            "s1",
+            Some("t-wt"),
+            Some("att-1"),
+            &json!({
+                "kind": "files",
+                "replace": true,
+                "files": [{"path": "src/final.rs", "kind": "update"}]
+            }),
+        )?;
+        Ok(())
+    })?;
+    let view3 = task_view(&snapshot(&st, "root")?);
+    assert_eq!(
+        view3["changedFiles"],
+        json!([
+            {"path": "src/final.rs", "repoPath": "src/final.rs", "kind": "update"}
+        ])
+    );
+    assert_eq!(view3["liveChangeSeq"], 3);
+
+    // Subsequent legacy incremental files update reuses rebuilt index without duplicating paths.
+    st.write("root", |db| {
+        log(
+            db,
+            "s1",
+            Some("t-wt"),
+            Some("att-1"),
+            &json!({
+                "kind": "files",
+                "files": [
+                    {"path": "src/final.rs", "kind": "delete"},
+                    {"path": "src/next.rs", "kind": "add"}
+                ]
+            }),
+        )?;
+        Ok(())
+    })?;
+    let view4 = task_view(&snapshot(&st, "root")?);
+    assert_eq!(
+        view4["changedFiles"],
+        json!([
+            {"path": "src/final.rs", "repoPath": "src/final.rs", "kind": "delete"},
+            {"path": "src/next.rs", "repoPath": "src/next.rs", "kind": "add"}
+        ])
+    );
+    assert_eq!(view4["liveChangeSeq"], 4);
+
+    // kind="files" with replace=true and empty files clears the list to zero.
+    st.write("root", |db| {
+        log(
+            db,
+            "s1",
+            Some("t-wt"),
+            Some("att-1"),
+            &json!({
+                "kind": "files",
+                "replace": true,
+                "files": []
+            }),
+        )?;
+        Ok(())
+    })?;
+    let view5 = task_view(&snapshot(&st, "root")?);
+    assert_eq!(view5["changedFiles"], json!([]));
+    assert_eq!(view5["liveChangeSeq"], 5);
+    Ok(())
+}
+
+#[test]
+fn snapshot_files_replace_preserves_direct_safety_semantics() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let st = State::open(dir.path())?;
+    st.repos.lock().expect("repos lock").insert(
+        "root".into(),
+        json!({"root": "root", "branch": "main", "head": "base1", "changes": []}),
+    );
+
+    let make_direct_def = |key: &str, path: &str| {
+        json!({
+            "key": key,
+            "title": key,
+            "delivery": "主工作区修改",
+            "dependsOn": [],
+            "paths": [path],
+            "reusePaths": [],
+            "workspace": "direct"
+        })
+        .to_string()
+    };
+
+    st.write("root", |db| {
+        db.execute("INSERT INTO projects VALUES('root')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,read_only)
+             VALUES('s1','root','直改替换视图测试','main','base1','completed',0)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,stage,current_attempt)
+             VALUES('t-direct-replaced','s1','d1',?1,0,'artifact_ready','已完成','att-1'),
+                   ('t-direct-reverted','s1','d2',?2,1,'artifact_ready','已完成','att-2'),
+                   ('t-direct-empty-after-snap','s1','d3',?3,2,'artifact_ready','已完成','att-3')",
+            params![
+                make_direct_def("d1", "src/a.rs"),
+                make_direct_def("d2", "src/b.rs"),
+                make_direct_def("d3", "src/c.rs"),
+            ],
+        )?;
+
+        // 1) Stale mid-run file replaced by final post-snapshot files with replace=true.
+        log(
+            db,
+            "s1",
+            Some("t-direct-replaced"),
+            Some("att-1"),
+            &json!({
+                "kind": "files",
+                "files": [
+                    {"path": "src/stale.rs", "kind": "add"},
+                    {"path": "src/a.rs", "kind": "update"}
+                ]
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct-replaced"),
+            Some("att-1"),
+            &json!({
+                "kind": "direct_snapshot",
+                "beforeTree": "tree-0",
+                "afterTree": "tree-1",
+                "paths": ["src/a.rs"]
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct-replaced"),
+            Some("att-1"),
+            &json!({
+                "kind": "files",
+                "replace": true,
+                "files": [{"path": "src/a.rs", "kind": "update"}]
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct-replaced"),
+            Some("att-1"),
+            &json!({"kind": "summary", "text": "直改完成"}),
+        )?;
+
+        // 2) Direct task reverted all changes: beforeTree == afterTree and empty replace=true clears list.
+        log(
+            db,
+            "s1",
+            Some("t-direct-reverted"),
+            Some("att-2"),
+            &json!({
+                "kind": "files",
+                "files": [{"path": "src/b.rs", "kind": "update"}]
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct-reverted"),
+            Some("att-2"),
+            &json!({
+                "kind": "direct_snapshot",
+                "beforeTree": "tree-0",
+                "afterTree": "tree-0"
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct-reverted"),
+            Some("att-2"),
+            &json!({
+                "kind": "files",
+                "replace": true,
+                "files": []
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct-reverted"),
+            Some("att-2"),
+            &json!({"kind": "summary", "text": "无改动"}),
+        )?;
+
+        // 3) Empty replace=true after direct_snapshot must not pollute post_snapshot_files/directSafety.
+        log(
+            db,
+            "s1",
+            Some("t-direct-empty-after-snap"),
+            Some("att-3"),
+            &json!({
+                "kind": "direct_snapshot",
+                "beforeTree": "tree-0",
+                "afterTree": "tree-2",
+                "paths": ["src/c.rs"]
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct-empty-after-snap"),
+            Some("att-3"),
+            &json!({
+                "kind": "files",
+                "replace": true,
+                "files": []
+            }),
+        )?;
+        Ok(())
+    })?;
+
+    let snap = snapshot(&st, "root")?;
+    let find_task = |tid: &str| {
+        snap["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .find(|t| t["id"] == tid)
+            .expect("task present")
+            .clone()
+    };
+
+    let replaced = find_task("t-direct-replaced");
+    assert_eq!(
+        replaced["view"]["changedFiles"],
+        json!([{"path": "src/a.rs", "repoPath": "src/a.rs", "kind": "update"}])
+    );
+    assert_eq!(
+        replaced["view"]["directSafety"],
+        json!({
+            "canRollback": true,
+            "canPromote": true,
+            "rolledBack": false,
+            "promoted": false,
+            "changedCount": 1,
+            "paths": ["src/a.rs"]
+        })
+    );
+
+    let reverted = find_task("t-direct-reverted");
+    assert_eq!(reverted["view"]["changedFiles"], json!([]));
+    assert_eq!(
+        reverted["view"]["directSafety"],
+        json!({
+            "canRollback": false,
+            "canPromote": false,
+            "rolledBack": false,
+            "promoted": false,
+            "changedCount": 0
+        })
+    );
+
+    let empty_after_snap = find_task("t-direct-empty-after-snap");
+    assert_eq!(empty_after_snap["view"]["changedFiles"], json!([]));
+    assert_eq!(
+        empty_after_snap["view"]["directSafety"],
+        json!({
+            "canRollback": true,
+            "canPromote": true,
+            "rolledBack": false,
+            "promoted": false,
+            "changedCount": 1,
+            "paths": ["src/c.rs"]
+        })
+    );
+    Ok(())
+}

@@ -229,7 +229,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
     if(item?.kind!=='diff' || !req)return false as const;
     const task=activeTask(),tid=task?.id;
     if(!req.candidate && !task?.dir && !task?.artifact)return false as const;
-    const liveChanges=tid && task?.state==='running' && !task?.artifact
+    const liveChanges=tid && task?.state==='running'
       ? (task.view!==undefined
         ? task.view.liveChangeSeq
         : (r.snapshot()?.timeline??[]).filter(e=>e.task===tid && (e.event.kind==='files' || (e.event.kind==='command' && e.event.exit!=null))).length)

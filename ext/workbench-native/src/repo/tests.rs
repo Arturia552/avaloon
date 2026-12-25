@@ -4390,3 +4390,415 @@ fn deliver_locked_rejects_target_branch_rolled_back_during_verification() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn worktree_resume_diff_returns_live_changes_while_running_and_paused_with_existing_artifact()
+-> Result<()> {
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let (_tmp, repo, root, _base, _cand, mut st) = init_candidate_test_repo()?;
+    fs::write(repo.join("base.txt"), "base\n")?;
+    git(&repo, &["add", "base.txt"])?;
+    git(&repo, &["commit", "-m", "seed worktree diff base"])?;
+    let head = git(&repo, &["rev-parse", "HEAD"])?;
+
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let release_round2 = Arc::new((Mutex::new(false), Condvar::new()));
+    let (live_tx, live_rx) = mpsc::channel();
+    {
+        let rounds = Arc::clone(&rounds);
+        let release_round2 = Arc::clone(&release_round2);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(move |_, inv, session, _, _, cancel, emit| {
+            let round = rounds.fetch_add(1, Ordering::SeqCst);
+            match round {
+                0 => {
+                    ensure!(matches!(session, process::AgentSession::New));
+                    fs::write(inv.dir.join("first.txt"), "round1\n")?;
+                    emit(json!({"kind": "thread", "thread": "th-wt-diff"}));
+                    emit(json!({"kind": "turn_received"}));
+                    emit(json!({
+                        "kind": "turn_status",
+                        "thread": "th-wt-diff",
+                        "turnId": "turn-0",
+                        "status": "completed"
+                    }));
+                    Ok("首轮完成\n---COMMIT---\n新增首轮文件".into())
+                }
+                1 => {
+                    ensure!(matches!(
+                        session,
+                        process::AgentSession::Resume {
+                            thread: "th-wt-diff",
+                            ..
+                        }
+                    ));
+                    fs::write(inv.dir.join("first.txt"), "round1\nround2-live\n")?;
+                    fs::write(inv.dir.join("live_untracked.txt"), "live-untracked\n")?;
+                    emit(json!({"kind": "turn_received"}));
+                    live_tx.send(())?;
+                    let (lock, cv) = &*release_round2;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        if cancel.is_cancelled() {
+                            bail!("cancelled");
+                        }
+                        let (next, _) = cv
+                            .wait_timeout(done, std::time::Duration::from_millis(10))
+                            .unwrap();
+                        done = next;
+                    }
+                    // Fail while resuming=true so task transitions to resume_failed without committing.
+                    bail!("模拟恢复中断暂停")
+                }
+                other => bail!("unexpected round {other}"),
+            }
+        }));
+    }
+
+    refresh_meta(&st, &root)?;
+    let wt_spec = json!({
+        "key": "wt",
+        "title": "工作区任务",
+        "delivery": "更新工作区文件",
+        "dependsOn": [],
+        "paths": [],
+        "reusePaths": [],
+        "reuseAttempt": null,
+        "workspace": "worktree"
+    });
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,skip_module_verification,skip_full_verification)
+             VALUES('s_wt_diff',?,'测试恢复 diff','main',?,'running',1,1)",
+            params![root, head],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('s_wt_diff','user','执行')",
+            [],
+        )?;
+        let src = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+             VALUES('t_wt','s_wt_diff',?,'wt',?,0,'waiting')",
+            params![src, wt_spec.to_string()],
+        )?;
+        Ok(())
+    })?;
+
+    // Round 1 completes and records tasks.artifact + worktrees.artifact.
+    schedule(&st, &root, "s_wt_diff")?;
+    assert!(st.drain_timeout("s_wt_diff", std::time::Duration::from_secs(20)));
+    let (sha1, wt_dir) = st.read(|db| -> Result<(String, PathBuf)> {
+        let t = one(
+            db,
+            "SELECT state, artifact, dir FROM tasks WHERE id='t_wt'",
+            [],
+        )?;
+        assert_eq!(t["state"], "artifact_ready", "{t}");
+        Ok((
+            field(&t, "artifact")?.to_owned(),
+            PathBuf::from(field(&t, "dir")?),
+        ))
+    })?;
+    let committed_diff = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_wt_diff", "action": "diff", "task": "t_wt"}),
+    )?;
+    assert!(field(&committed_diff, "diff")?.contains("+round1"));
+
+    // Start Round 2 in-place resume: worktrees.artifact is cleared while tasks.artifact stays sha1.
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET state='running', candidate=NULL, candidate_run=NULL, dir=NULL WHERE id='s_wt_diff'",
+            [],
+        )?;
+        db.execute(
+            "UPDATE tasks SET state='waiting', stage='等待依赖', error=NULL WHERE id='t_wt'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    schedule(&st, &root, "s_wt_diff")?;
+    live_rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .context("round 2 worktree worker did not start")?;
+
+    // While running with existing tasks.artifact, /diff must return live worktree changes.
+    let running_diff = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_wt_diff", "action": "diff", "task": "t_wt"}),
+    )?;
+    let running_patch = field(&running_diff, "diff")?;
+    assert!(running_patch.contains("first.txt"), "{running_patch}");
+    assert!(running_patch.contains("+round2-live"), "{running_patch}");
+    assert!(
+        running_patch.contains("live_untracked.txt"),
+        "{running_patch}"
+    );
+    assert!(running_patch.contains("+live-untracked"), "{running_patch}");
+
+    let running_index = request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root": root,
+            "requirement": "s_wt_diff",
+            "action": "diff",
+            "task": "t_wt",
+            "indexOnly": true
+        }),
+    )?;
+    let mut running_paths: Vec<&str> = running_index["files"]
+        .as_array()
+        .context("missing files array")?
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    running_paths.sort();
+    assert_eq!(running_paths, vec!["first.txt", "live_untracked.txt"]);
+
+    // Release Round 2 so it pauses in resume_failed without committing.
+    {
+        let (lock, cv) = &*release_round2;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(st.drain_timeout("s_wt_diff", std::time::Duration::from_secs(20)));
+    st.read(|db| -> Result<()> {
+        let row = one(
+            db,
+            "SELECT t.state, t.artifact AS task_artifact, w.artifact AS wt_artifact
+             FROM tasks t LEFT JOIN worktrees w ON w.id=t.current_attempt
+             WHERE t.id='t_wt'",
+            [],
+        )?;
+        assert_eq!(row["state"], "resume_failed", "{row}");
+        assert_eq!(row["task_artifact"], sha1);
+        assert!(row["wt_artifact"].is_null(), "{row}");
+        Ok(())
+    })?;
+
+    // While paused and uncommitted with existing tasks.artifact, /diff must still return live worktree changes.
+    let paused_diff = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_wt_diff", "action": "diff", "task": "t_wt"}),
+    )?;
+    let paused_patch = field(&paused_diff, "diff")?;
+    assert!(paused_patch.contains("first.txt"), "{paused_patch}");
+    assert!(paused_patch.contains("+round2-live"), "{paused_patch}");
+    assert!(paused_patch.contains("live_untracked.txt"), "{paused_patch}");
+    assert!(paused_patch.contains("+live-untracked"), "{paused_patch}");
+
+    let paused_index = request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root": root,
+            "requirement": "s_wt_diff",
+            "action": "diff",
+            "task": "t_wt",
+            "indexOnly": true
+        }),
+    )?;
+    let mut paused_paths: Vec<&str> = paused_index["files"]
+        .as_array()
+        .context("missing files array")?
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    paused_paths.sort();
+    assert_eq!(paused_paths, vec!["first.txt", "live_untracked.txt"]);
+
+    // When the worktree directory is absent, /diff falls back to tasks.artifact.
+    git(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            wt_dir.to_str().context("wt_dir")?,
+        ],
+    )?;
+    let fallback_diff = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_wt_diff", "action": "diff", "task": "t_wt"}),
+    )?;
+    let fallback_patch = field(&fallback_diff, "diff")?;
+    assert!(fallback_patch.contains("+round1"), "{fallback_patch}");
+    assert!(!fallback_patch.contains("round2-live"), "{fallback_patch}");
+    assert!(
+        !fallback_patch.contains("live_untracked.txt"),
+        "{fallback_patch}"
+    );
+    Ok(())
+}
+
+#[test]
+fn routes_live_direct_diff_honors_clip_paths_and_turn_before_tree() -> Result<()> {
+    let (_tmp, repo, root, base, st) = init_empty_delivery_repo()?;
+    let before_tree = project::snapshot_working_tree(&repo)?;
+
+    fs::write(repo.join("old_a.txt"), "old-a\n")?;
+    fs::write(repo.join("peer.txt"), "historical-peer\n")?;
+    let turn_tree = project::snapshot_working_tree(&repo)?;
+
+    fs::write(repo.join("new_b.txt"), "new-b\n")?;
+    fs::write(repo.join("outside_new.txt"), "outside-edit\n")?;
+
+    st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,skip_module_verification,skip_full_verification)
+             VALUES('s_route_dir',?,'直改实时 diff','main',?,'running',1,1)",
+            params![root, base],
+        )?;
+        let clip_spec = json!({
+            "key": "clip_k",
+            "title": "裁剪范围任务",
+            "delivery": "测试 clipPaths",
+            "dependsOn": [],
+            "paths": ["new_b.txt"],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "direct"
+        });
+        let turn_spec = json!({
+            "key": "turn_k",
+            "title": "整仓替换任务",
+            "delivery": "测试 turnBeforeTree",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "direct"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,current_attempt,dir)
+             VALUES('t_clip','s_route_dir','clip_k',?,0,'running','att-clip',?)",
+            params![clip_spec.to_string(), root],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,current_attempt,dir)
+             VALUES('t_turn','s_route_dir','turn_k',?,1,'running','att-turn',?)",
+            params![turn_spec.to_string(), root],
+        )?;
+        log(
+            db,
+            "s_route_dir",
+            Some("t_clip"),
+            Some("att-clip"),
+            &json!({
+                "kind": "direct_snapshot",
+                "beforeTree": before_tree,
+                "afterTree": Value::Null,
+                "clipPaths": ["old_a.txt", "new_b.txt"],
+            }),
+        )?;
+        log(
+            db,
+            "s_route_dir",
+            Some("t_turn"),
+            Some("att-turn"),
+            &json!({
+                "kind": "direct_snapshot",
+                "beforeTree": before_tree,
+                "afterTree": Value::Null,
+                "paths": ["old_a.txt"],
+                "turnBeforeTree": turn_tree,
+            }),
+        )?;
+        Ok(())
+    })?;
+
+    // 1) t_clip sees concurrent direct task t_turn and falls back to clipPaths rather than narrow definition.paths.
+    let clip_full = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_route_dir", "action": "diff", "task": "t_clip"}),
+    )?;
+    let clip_patch = field(&clip_full, "diff")?;
+    assert!(
+        clip_patch.contains("old_a.txt") && clip_patch.contains("new_b.txt"),
+        "{clip_patch}"
+    );
+    assert!(
+        !clip_patch.contains("peer.txt") && !clip_patch.contains("outside_new.txt"),
+        "{clip_patch}"
+    );
+    let clip_index = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_route_dir", "action": "diff", "task": "t_clip", "indexOnly": true}),
+    )?;
+    let mut clip_files: Vec<&str> = clip_index["files"]
+        .as_array()
+        .context("files array")?
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    clip_files.sort();
+    assert_eq!(clip_files, vec!["new_b.txt", "old_a.txt"]);
+    let clip_single_old = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_route_dir", "action": "diff", "task": "t_clip", "file": "old_a.txt"}),
+    )?;
+    assert!(field(&clip_single_old, "diff")?.contains("+old-a"));
+    let clip_single_peer = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_route_dir", "action": "diff", "task": "t_clip", "file": "peer.txt"}),
+    )?;
+    assert_eq!(clip_single_peer["diff"], json!(""));
+
+    // 2) t_turn expands narrow paths with edits after turnBeforeTree without leaking historical peer.txt.
+    let turn_full = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_route_dir", "action": "diff", "task": "t_turn"}),
+    )?;
+    let turn_patch = field(&turn_full, "diff")?;
+    assert!(
+        turn_patch.contains("old_a.txt")
+            && turn_patch.contains("new_b.txt")
+            && turn_patch.contains("outside_new.txt"),
+        "{turn_patch}"
+    );
+    assert!(!turn_patch.contains("peer.txt"), "{turn_patch}");
+    let turn_index = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_route_dir", "action": "diff", "task": "t_turn", "indexOnly": true}),
+    )?;
+    let mut turn_files: Vec<&str> = turn_index["files"]
+        .as_array()
+        .context("files array")?
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    turn_files.sort();
+    assert_eq!(turn_files, vec!["new_b.txt", "old_a.txt", "outside_new.txt"]);
+    let turn_single_outside = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_route_dir", "action": "diff", "task": "t_turn", "file": "outside_new.txt"}),
+    )?;
+    assert!(field(&turn_single_outside, "diff")?.contains("+outside-edit"));
+    let turn_single_peer = request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_route_dir", "action": "diff", "task": "t_turn", "file": "peer.txt"}),
+    )?;
+    assert_eq!(turn_single_peer["diff"], json!(""));
+    Ok(())
+}

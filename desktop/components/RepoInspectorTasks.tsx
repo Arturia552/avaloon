@@ -814,6 +814,7 @@ function taskDurationMs(rows:TimelineRow[],isLive:boolean,now:()=>number):number
 function taskChangedFiles(rows:TimelineRow[]):TaskChangedFile[]{
   const map=new Map<string,TaskChangedFile>();
   for(const row of rows){
+    if(row.event.kind==='files' && row.event.replace)map.clear();
     for(const f of row.event.files??[]){
       if(f.path)map.set(f.path,{path:f.path,repoPath:normalizeRepoPath(f.path),kind:f.kind});
     }

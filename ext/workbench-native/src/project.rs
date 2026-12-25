@@ -624,6 +624,16 @@ pub fn diff_worktree_numstat(dir: &Path, base: &str, file: Option<&str>) -> Resu
     run_worktree_diff(dir, base, &["--no-ext-diff", "--numstat", "-z"], file)
 }
 
+/// Returns NUL-delimited `git diff --name-status` bytes relative to `base`, including untracked files.
+pub fn diff_worktree_name_status(dir: &Path, base: &str) -> Result<Vec<u8>> {
+    run_worktree_diff(
+        dir,
+        base,
+        &["--no-ext-diff", "--name-status", "-z", "--no-renames"],
+        None,
+    )
+}
+
 fn run_commit_diff(
     dir: &Path,
     base: &str,
@@ -1326,6 +1336,56 @@ mod tests {
             root,
             &["worktree", "remove", "--force", wt_path.to_str().unwrap()],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn diff_worktree_name_status_includes_committed_unstaged_deleted_and_untracked_without_touching_index()
+    -> Result<()> {
+        let dir = init_repo()?;
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "*.ignored\n")?;
+        fs::write(root.join("a.txt"), "base-a\n")?;
+        fs::write(root.join("b.txt"), "base-b\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "base"])?;
+        let base = git(root, &["rev-parse", "HEAD"])?;
+
+        // Committed change relative to base.
+        fs::write(root.join("committed.txt"), "c1\n")?;
+        git(root, &["add", "committed.txt"])?;
+        git(root, &["commit", "-m", "committed add"])?;
+
+        // Working tree edits: modified, deleted, untracked, and ignored.
+        fs::write(root.join("a.txt"), "edited-a\n")?;
+        fs::remove_file(root.join("b.txt"))?;
+        fs::write(root.join("untracked.txt"), "u1\n")?;
+        fs::write(root.join("skip.ignored"), "ignored\n")?;
+
+        let index_before = git(root, &["write-tree"])?;
+        let raw = diff_worktree_name_status(root, &base)?;
+        assert_eq!(git(root, &["write-tree"])?, index_before);
+
+        let text = String::from_utf8_lossy(&raw);
+        let mut parts = text.split_terminator('\0');
+        let mut entries = Vec::new();
+        while let Some(status) = parts.next() {
+            if status.is_empty() {
+                continue;
+            }
+            let path = parts.next().context("missing path")?;
+            entries.push((status.to_owned(), path.replace('\\', "/")));
+        }
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ("A".into(), "committed.txt".into()),
+                ("A".into(), "untracked.txt".into()),
+                ("D".into(), "b.txt".into()),
+                ("M".into(), "a.txt".into()),
+            ]
+        );
         Ok(())
     }
 }

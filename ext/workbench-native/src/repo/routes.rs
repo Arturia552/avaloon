@@ -427,6 +427,7 @@ pub(crate) fn request_for(
                     root: PathBuf,
                     before_tree: String,
                     scope_paths: Option<Vec<String>>,
+                    turn_before_tree: Option<String>,
                 },
             }
 
@@ -445,7 +446,8 @@ pub(crate) fn request_for(
                                 t.definition AS 'definition:json',
                                 coalesce(json_extract(t.definition,'$.workspace'),'worktree') workspace,
                                 coalesce(w.base,s.base) base,
-                                coalesce(w.artifact,t.artifact) artifact,
+                                w.artifact attempt_artifact,
+                                t.artifact task_artifact,
                                 coalesce(w.dir,t.dir) dir
                          FROM tasks t
                          JOIN sessions s ON s.id=t.requirement
@@ -479,7 +481,8 @@ pub(crate) fn request_for(
                                 db, &root, task, attempt, snap_id,
                             )?
                         {
-                            parse_scope_paths(t["definition"].get("paths"))
+                            parse_scope_paths(snap.get("clipPaths"))
+                                .or_else(|| parse_scope_paths(t["definition"].get("paths")))
                         } else {
                             None
                         }
@@ -509,16 +512,46 @@ pub(crate) fn request_for(
                                 scope_paths: direct_scope,
                             }
                         } else {
+                            let turn_before_tree = snap["turnBeforeTree"]
+                                .as_str()
+                                .filter(|v| !v.trim().is_empty())
+                                .map(str::to_owned);
                             DiffTarget::DirectWorkingTree {
                                 root: PathBuf::from(&root),
                                 before_tree: before_tree.to_owned(),
                                 scope_paths: direct_scope,
+                                turn_before_tree,
                             }
                         }
                     }
                     _ => {
-                        let sha = t["artifact"].as_str().map(str::to_owned);
-                        if let Some(sha) = sha {
+                        let attempt_artifact = t["attempt_artifact"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let task_artifact = t["task_artifact"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let worktree_dir = t["dir"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from);
+                        if let Some(sha) = attempt_artifact {
+                            DiffTarget::Trees {
+                                dir: PathBuf::from(&root),
+                                from: field(&t, "base")?.to_owned(),
+                                to: sha,
+                                scope_paths: None,
+                            }
+                        } else if t["state"] != "artifact_ready"
+                            && let Some(path) = worktree_dir.as_ref().filter(|p| p.exists())
+                        {
+                            DiffTarget::Worktree {
+                                dir: path.clone(),
+                                base: field(&t, "base")?.to_owned(),
+                            }
+                        } else if let Some(sha) = task_artifact {
                             DiffTarget::Trees {
                                 dir: PathBuf::from(&root),
                                 from: field(&t, "base")?.to_owned(),
@@ -526,10 +559,9 @@ pub(crate) fn request_for(
                                 scope_paths: None,
                             }
                         } else {
-                            let Some(raw_dir) = t["dir"].as_str() else {
+                            let Some(path) = worktree_dir else {
                                 return Ok(diff::empty_response(file));
                             };
-                            let path = PathBuf::from(raw_dir);
                             if !path.exists() {
                                 if t["state"] == "running" {
                                     return Ok(diff::empty_response(file));
@@ -576,14 +608,21 @@ pub(crate) fn request_for(
                         root,
                         before_tree,
                         scope_paths,
+                        turn_before_tree,
                     } => {
                         let current_tree = project::snapshot_working_tree(root)?;
+                        let effective_scope = worker::expand_direct_turn_scope(
+                            root,
+                            scope_paths.clone(),
+                            turn_before_tree.as_deref(),
+                            &current_tree,
+                        )?;
                         project::diff_commit_numstat_scoped(
                             root,
                             before_tree,
                             &current_tree,
                             file,
-                            scope_paths.as_deref(),
+                            effective_scope.as_deref(),
                         )?
                     }
                 };
@@ -608,14 +647,21 @@ pub(crate) fn request_for(
                     root,
                     before_tree,
                     scope_paths,
+                    turn_before_tree,
                 } => {
                     let current_tree = project::snapshot_working_tree(root)?;
+                    let effective_scope = worker::expand_direct_turn_scope(
+                        root,
+                        scope_paths.clone(),
+                        turn_before_tree.as_deref(),
+                        &current_tree,
+                    )?;
                     project::diff_commit_scoped(
                         root,
                         before_tree,
                         &current_tree,
                         file,
-                        scope_paths.as_deref(),
+                        effective_scope.as_deref(),
                     )?
                 }
             };
@@ -671,7 +717,7 @@ pub(crate) fn request_for(
                 if attempt.is_empty() || attempt.contains("..") || attempt.starts_with('-') {
                     continue;
                 }
-                for phase in ["before", "after"] {
+                for phase in ["before", "after", "turn-before"] {
                     let ref_name = worker::direct_snapshot_ref(attempt, phase);
                     let _ = git(Path::new(&root), &["update-ref", "-d", &ref_name]);
                 }
