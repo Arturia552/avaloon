@@ -1,0 +1,919 @@
+//! Worker scheduling, critical-path priority, reruns, and global concurrency tests.
+
+use super::*;
+
+#[test]
+fn rerun_rebuilds_dependents_in_order_and_keeps_the_simplified_candidate() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    git(&repo, &["commit", "--allow-empty", "-m", "base"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    fs::write(repo.join("simplified"), "keep")?;
+    git(&repo, &["add", "simplified"])?;
+    git(&repo, &["commit", "-m", "simplification"])?;
+    let simplified = git(&repo, &["rev-parse", "HEAD"])?;
+    let root = git(&repo, &["rev-parse", "--show-toplevel"])?;
+    let mut st = State::open(&tmp.path().join("db"))?;
+    let (ran, runs) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
+        let spec: Value =
+            serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+        let key = field(&spec, "key")?;
+        for dependency in spec["dependsOn"].as_array().unwrap() {
+            ensure!(
+                invocation.dir.join(dependency.as_str().unwrap()).is_file(),
+                "missing rebuilt dependency"
+            );
+        }
+        fs::write(invocation.dir.join(key), key)?;
+        ran.send(key.to_owned())?;
+        Ok(format!("完成\n---COMMIT---\n更新导出模块 {key}"))
+    }));
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute("INSERT INTO sessions(id,root,goal,branch,base,candidate,state,question,skip_module_verification,skip_full_verification)
+                VALUES('s',?,'导出','main',?,?,'paused',?,1,1)",
+            params![root, base, simplified, json!({"mergeCandidate":simplified,"rev":0})])?;
+        delivery::save_simplification_checkpoint(db, "s", 0, &simplified)?;
+        db.execute("INSERT INTO messages(requirement,role,content) VALUES('s','user','实现导出')", [])?;
+        let source = db.last_insert_rowid();
+        for (key, deps, state) in [
+            ("a", json!([]), "artifact_ready"), ("b", json!(["a"]), "artifact_ready"),
+            ("c", json!(["b"]), "running"), ("independent", json!([]), "artifact_ready"),
+        ] {
+            let spec = json!({"key":key,"title":key,"delivery":key,"dependsOn":deps,"paths":[],
+                "reusePaths":[],"reuseAttempt":null});
+            db.execute("INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,current_attempt,artifact)
+                    VALUES(?1,'s',?2,?1,?3,0,?4,?5,?6)",
+                params![key, source, spec, state, format!("old-{key}"), (state=="artifact_ready").then_some(&base)])?;
+        }
+        db.execute("INSERT INTO worktrees(id,requirement,dir,base,task) VALUES('old-c','s','old-dir',?,'c')", [&base])?;
+        db.execute("INSERT INTO messages(requirement,role,content,target_task_id,delivery_status)
+                VALUES('s','user','更新接口','a','coordinatorReceived')", [])?;
+        let decision = serde_json::from_value(json!({"intent":"execute","title":"导出","message":"更新接口","tasks":[],"cancelTasks":[],"boardPosts":[]}))?;
+        let stopped = route_task_message(db, "s", db.last_insert_rowid(), "a", &decision)?;
+        assert!(stopped.contains(&"old-c".to_owned()));
+        assert!(stopped.contains(&"candidate".to_owned()));
+        finish_task_attempt(db, "s", "c", "old-c", false, Ok(AttemptEnd::Completed(Some("obsolete".to_owned()))))?;
+        assert!(one(db, "SELECT artifact FROM worktrees WHERE id='old-c'", [])?["artifact"].is_null());
+        for dep in rows(db, "SELECT * FROM tasks WHERE id IN ('b','c')", [])? {
+            assert_eq!(dep["state"], "stopped");
+            assert!(dep["artifact"].is_null());
+            assert!(dep["current_attempt"].is_null());
+            assert_eq!(dep["fresh_session"], 1);
+        }
+        let session = session(db, "s")?;
+        assert_eq!(session["rev"], 1);
+        assert!(session["candidate"].is_null());
+        assert!(session["question"].is_null());
+        assert_eq!(delivery::simplification_checkpoint(db, "s", 1)?.as_ref(), Some(&simplified));
+        Ok(())
+    })?;
+    let snap = snapshot(&st, &root)?;
+    assert_eq!(snap["requirements"][0]["canResume"], true);
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root":root,"requirement":"s","action":"resume"}),
+    )?;
+    st.drain("s");
+    assert_eq!(runs.try_iter().collect::<Vec<_>>(), ["a", "b", "c"]);
+    let session = st.read(|db| session(db, "s"))?;
+    assert_eq!(session["state"], "artifact_ready", "{}", session["error"]);
+    let sha = field(&session, "candidate")?;
+    git(&repo, &["merge-base", "--is-ancestor", &simplified, sha])?;
+    for file in ["a", "b", "c", "simplified"] {
+        git(&repo, &["cat-file", "-e", &format!("{sha}:{file}")])?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_batch_error_rolls_back_and_cancels_without_later_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let st = State::open(dir.path())?;
+    let cancel = Cancellation::default();
+    let mut notifications = st.events.subscribe();
+    let (sender, writer) = WorkerEvents::spawn_with(
+        Arc::clone(&st),
+        "root".into(),
+        Some(cancel.clone()),
+        |db: &Connection, event: &mut Value| {
+            db.execute("INSERT INTO projects VALUES (?)", [field(event, "root")?])?;
+            Ok(())
+        },
+        WORKER_EVENT_CHANNEL_CAPACITY,
+        std::time::Duration::from_secs(60),
+    );
+    sender.push(json!({"root":"duplicate"}));
+    sender.push(json!({"root":"duplicate"}));
+    sender.push(json!({"kind":"thread","root":"later"}));
+    sender.push(json!({"root":"skipped"}));
+    drop(sender);
+    assert!(writer.finish().await.is_err());
+    assert!(cancel.is_cancelled());
+    assert!(notifications.try_recv().is_err());
+    st.read(|db| {
+        assert_eq!(one(db, "SELECT count(*) AS n FROM projects", [])?["n"], 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn targeted_supplement_and_intervention_wake_and_schedule_non_ready_tasks() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    fs::create_dir(&repo)?;
+    git(&repo, &["init", "-b", "main"])?;
+    git(&repo, &["commit", "--allow-empty", "-m", "base"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+    let root = git(&repo, &["rev-parse", "--show-toplevel"])?;
+    let mut st = State::open(&tmp.path().join("db"))?;
+    let (ran, runs) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
+        if invocation.schema.is_some() {
+            let ctx: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("context")?)?;
+            let content = field(
+                ctx["messages"]
+                    .as_array()
+                    .and_then(|items| items.last())
+                    .context("last message")?,
+                "content",
+            )?;
+            let intervene = content.starts_with("干预");
+            let decision = if ctx["targetTask"]["id"].is_string() {
+                json!({
+                    "intent": if intervene { "intervene" } else { "execute" },
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "title": "导出",
+                    "message": content,
+                    "question": null
+                })
+            } else {
+                let target_id = field(&ctx["tasks"][0], "id")?;
+                json!({
+                    "intent": if intervene { "intervene" } else { "supplement" },
+                    "targetTaskId": target_id,
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "title": "导出",
+                    "message": content,
+                    "question": null,
+                    "cancelTasks": [],
+                    "tasks": [],
+                    "boardPosts": []
+                })
+            };
+            return Ok(decision.to_string());
+        }
+        let spec: Value =
+            serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+        let source_line = invocation
+            .prompt
+            .lines()
+            .rev()
+            .nth(1)
+            .and_then(|line| line.strip_prefix("派工来源 "))
+            .context("worker source message")?;
+        let source: Value = serde_json::from_str(source_line)?;
+        let inputs = source["taskInputs"].as_array().context("task inputs")?;
+        ensure!(!inputs.is_empty(), "missing claimed task input");
+        let key = field(&spec, "key")?;
+        fs::write(invocation.dir.join(key), key)?;
+        ran.send(key.to_owned())?;
+        if let Some(ids) = source["correctionIds"].as_array() {
+            ensure!(!ids.is_empty(), "missing correction ids");
+            let reports: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"id": id, "status": "applied", "summary": "已按修正更新"}))
+                .collect();
+            Ok(format!(
+                "完成\n---CORRECTIONS---\n{}\n---COMMIT---\n更新导出模块 {key}",
+                Value::Array(reports)
+            ))
+        } else {
+            Ok(format!("完成\n---COMMIT---\n更新导出模块 {key}"))
+        }
+    }));
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        Ok(())
+    })?;
+    let cases = [
+        ("failed-supplement", "failed", "failed", true, false),
+        ("failed-intervene", "failed", "failed", true, true),
+        ("stopped-supplement", "stopped", "stopped", true, false),
+        ("stopped-intervene", "stopped", "stopped", true, true),
+        (
+            "resume-failed-supplement",
+            "paused",
+            "resume_failed",
+            true,
+            false,
+        ),
+        (
+            "resume-failed-intervene",
+            "paused",
+            "resume_failed",
+            true,
+            true,
+        ),
+        (
+            "resume-failed-main-supplement",
+            "paused",
+            "resume_failed",
+            false,
+            false,
+        ),
+    ];
+    for (sid, session_state, task_state, targeted, intervene) in cases {
+        let tid = format!("task-{sid}");
+        let key = format!("work-{sid}");
+        let spec = json!({
+            "key": key,
+            "title": key,
+            "delivery": key,
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null
+        });
+        st.write(&root, |db| {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,error,skip_module_verification,skip_full_verification)
+                 VALUES(?1,?2,'导出','main',?3,?4,'旧会话错误',1,1)",
+                params![sid, root, base, session_state],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?,'user','实现导出')",
+                [sid],
+            )?;
+            let source = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,stage,error)
+                 VALUES(?1,?2,?3,?4,?5,0,?6,'阻塞','任务旧错误')",
+                params![tid, sid, source, key, spec, task_state],
+            )?;
+            Ok(())
+        })?;
+        let text = if intervene {
+            format!("干预：修复 {sid}")
+        } else {
+            format!("补充：完善 {sid}")
+        };
+        let mut body = json!({
+            "root": root,
+            "requirement": sid,
+            "action": "discuss",
+            "text": text
+        });
+        if targeted {
+            body["targetTaskId"] = json!(tid);
+        }
+        request(&st, "/coordinator", &body)?;
+        st.drain(sid);
+        assert_eq!(runs.try_iter().collect::<Vec<_>>(), [key.clone()], "{sid}");
+        st.read(|db| {
+            let sess = session(db, sid)?;
+            assert_eq!(sess["state"], "artifact_ready", "{sid}: {}", sess["error"]);
+            assert!(sess["error"].is_null(), "{sid}: {}", sess["error"]);
+            assert_eq!(sess["analyzing"], 0, "{sid}");
+            let task = one(db, "SELECT * FROM tasks WHERE id=?", [&tid])?;
+            assert_eq!(task["state"], "artifact_ready", "{sid}: {}", task["error"]);
+            assert!(task["error"].is_null(), "{sid}: {}", task["error"]);
+            let msg = one(
+                db,
+                "SELECT delivery_status,analysis_state,correction AS 'correction:json'
+                 FROM messages WHERE requirement=? AND role='user' AND content=?",
+                params![sid, text],
+            )?;
+            assert_eq!(msg["delivery_status"], "agentReceived", "{sid}");
+            assert!(msg["analysis_state"].is_null(), "{sid}");
+            if intervene {
+                assert_eq!(msg["correction"]["result"]["status"], "applied", "{sid}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn route_task_message_respects_manual_pause_and_wakes_waiting_sessions() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Case<'a> {
+        sid: &'a str,
+        session_state: &'a str,
+        session_error: Option<&'a str>,
+        task_state: &'a str,
+        task_stage: &'a str,
+        task_error: Option<&'a str>,
+        intent: &'a str,
+        from_main: bool,
+        expected_task_state: &'a str,
+        expected_task_stage: &'a str,
+        expected_session_state: &'a str,
+        expect_session_error_null: bool,
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let mut st = State::open(tmp.path())?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, _, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        bail!("paused session should not start analysis")
+    }));
+    st.repos
+        .lock()
+        .unwrap()
+        .insert("root".into(), json!({"root":"root"}));
+    st.write("root", |db| {
+        db.execute("INSERT INTO projects VALUES('root')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,error)
+             VALUES('manual-pause','root','导出','main','base','paused','手动暂停')",
+            [],
+        )?;
+        for (tid, state) in [("failed-task", "failed"), ("stopped-task", "stopped")] {
+            db.execute(
+                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,stage,error)
+                 VALUES(?1,'manual-pause',?1,'{}',0,?2,'阻塞','旧错误')",
+                params![tid, state],
+            )?;
+        }
+        Ok(())
+    })?;
+    for tid in ["failed-task", "stopped-task"] {
+        request(
+            &st,
+            "/coordinator",
+            &json!({
+                "root": "root",
+                "requirement": "manual-pause",
+                "action": "discuss",
+                "targetTaskId": tid,
+                "text": format!("暂停期间补充 {tid}")
+            }),
+        )?;
+    }
+    st.drain("manual-pause");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    st.read(|db| {
+        let sess = session(db, "manual-pause")?;
+        assert_eq!(sess["state"], "paused");
+        assert_eq!(sess["analyzing"], 0);
+        let states: Vec<String> = rows(
+            db,
+            "SELECT analysis_state FROM messages WHERE requirement='manual-pause' AND role='user' ORDER BY id",
+            [],
+        )?
+        .into_iter()
+        .map(|row| field(&row, "analysis_state").map(str::to_owned))
+        .collect::<Result<_>>()?;
+        assert_eq!(states, ["queued", "queued"]);
+        Ok(())
+    })?;
+
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(include_str!("../../../schema.sql"))?;
+    db.execute("INSERT INTO projects VALUES('root')", [])?;
+    let cases = [
+        Case {
+            sid: "paused-failed",
+            session_state: "paused",
+            session_error: Some("手动暂停"),
+            task_state: "failed",
+            task_stage: "失败",
+            task_error: Some("任务失败"),
+            intent: "execute",
+            from_main: false,
+            expected_task_state: "stopped",
+            expected_task_stage: "已停止",
+            expected_session_state: "paused",
+            expect_session_error_null: false,
+        },
+        Case {
+            sid: "paused-stopped",
+            session_state: "paused",
+            session_error: Some("手动暂停"),
+            task_state: "stopped",
+            task_stage: "已停止",
+            task_error: Some("遗留错误"),
+            intent: "supplement",
+            from_main: true,
+            expected_task_state: "stopped",
+            expected_task_stage: "已停止",
+            expected_session_state: "paused",
+            expect_session_error_null: false,
+        },
+        Case {
+            sid: "paused-resume-failed",
+            session_state: "paused",
+            session_error: Some("恢复失败"),
+            task_state: "resume_failed",
+            task_stage: "会话恢复暂停",
+            task_error: Some("原会话不可用"),
+            intent: "intervene",
+            from_main: false,
+            expected_task_state: "waiting",
+            expected_task_stage: "等待依赖",
+            expected_session_state: "running",
+            expect_session_error_null: true,
+        },
+        Case {
+            sid: "running-failed",
+            session_state: "running",
+            session_error: None,
+            task_state: "failed",
+            task_stage: "失败",
+            task_error: Some("任务失败"),
+            intent: "execute",
+            from_main: false,
+            expected_task_state: "waiting",
+            expected_task_stage: "等待依赖",
+            expected_session_state: "running",
+            expect_session_error_null: true,
+        },
+        Case {
+            sid: "failed-waiting",
+            session_state: "failed",
+            session_error: Some("会话失败"),
+            task_state: "waiting",
+            task_stage: "等待依赖",
+            task_error: None,
+            intent: "execute",
+            from_main: false,
+            expected_task_state: "waiting",
+            expected_task_stage: "等待依赖",
+            expected_session_state: "running",
+            expect_session_error_null: true,
+        },
+        Case {
+            sid: "stopped-waiting",
+            session_state: "stopped",
+            session_error: Some("会话停止"),
+            task_state: "waiting",
+            task_stage: "等待依赖",
+            task_error: None,
+            intent: "intervene",
+            from_main: false,
+            expected_task_state: "waiting",
+            expected_task_stage: "等待依赖",
+            expected_session_state: "running",
+            expect_session_error_null: true,
+        },
+        Case {
+            sid: "paused-waiting",
+            session_state: "paused",
+            session_error: Some("手动暂停"),
+            task_state: "waiting",
+            task_stage: "等待依赖",
+            task_error: None,
+            intent: "execute",
+            from_main: false,
+            expected_task_state: "waiting",
+            expected_task_stage: "等待依赖",
+            expected_session_state: "paused",
+            expect_session_error_null: false,
+        },
+        Case {
+            sid: "running-running",
+            session_state: "running",
+            session_error: None,
+            task_state: "running",
+            task_stage: "执行中",
+            task_error: None,
+            intent: "intervene",
+            from_main: false,
+            expected_task_state: "running",
+            expected_task_stage: "执行中",
+            expected_session_state: "running",
+            expect_session_error_null: true,
+        },
+    ];
+    for case in cases {
+        let tid = format!("t-{}", case.sid);
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,error)
+             VALUES(?1,'root','导出','main','base',?2,?3)",
+            params![case.sid, case.session_state, case.session_error],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,stage,error)
+             VALUES(?1,?2,'work','{}',0,?3,?4,?5)",
+            params![
+                tid,
+                case.sid,
+                case.task_state,
+                case.task_stage,
+                case.task_error
+            ],
+        )?;
+        if case.from_main {
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?,'user','补充要求')",
+                [case.sid],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO messages(requirement,role,content,target_task_id,delivery_status)
+                 VALUES(?1,'user','补充要求',?2,'coordinatorReceived')",
+                params![case.sid, tid],
+            )?;
+        }
+        let mid = db.last_insert_rowid();
+        let mut decision_json = json!({
+            "intent": case.intent,
+            "title": "导出",
+            "message": "按新要求处理",
+            "tasks": [],
+            "cancelTasks": [],
+            "boardPosts": []
+        });
+        if case.from_main {
+            decision_json["targetTaskId"] = json!(tid);
+        }
+        let decision: Decision = serde_json::from_value(decision_json)?;
+        let stopped = route_task_message(&db, case.sid, mid, &tid, &decision)?;
+        assert!(stopped.is_empty(), "{}", case.sid);
+        let task = one(
+            &db,
+            "SELECT state,stage,error FROM tasks WHERE id=?",
+            [&tid],
+        )?;
+        assert_eq!(task["state"], case.expected_task_state, "{}", case.sid);
+        assert_eq!(task["stage"], case.expected_task_stage, "{}", case.sid);
+        assert!(task["error"].is_null(), "{}", case.sid);
+        let sess = session(&db, case.sid)?;
+        assert_eq!(sess["state"], case.expected_session_state, "{}", case.sid);
+        assert_eq!(
+            sess["error"].is_null(),
+            case.expect_session_error_null,
+            "{}",
+            case.sid
+        );
+        let msg = one(
+            &db,
+            "SELECT target_task_id,delivery_status FROM messages WHERE id=?",
+            [mid],
+        )?;
+        assert_eq!(msg["target_task_id"], tid, "{}", case.sid);
+        assert_eq!(msg["delivery_status"], "queuedForNextRun", "{}", case.sid);
+    }
+    Ok(())
+}
+
+#[test]
+fn critical_path_priority_ranks_depth_then_dedup_descendants_then_ordinal_with_cycle_guard() {
+    let make_task = |key: &str, deps: &[&str]| {
+        json!({
+            "plan_key": key,
+            "definition": json!({
+                "key": key,
+                "title": key,
+                "delivery": key,
+                "dependsOn": deps,
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null
+            }).to_string()
+        })
+    };
+
+    let tasks = vec![
+        make_task("leaf_a", &[]),
+        make_task("leaf_b", &[]),
+        make_task("fanout_root", &[]),
+        make_task("f1", &["fanout_root"]),
+        make_task("f2", &["fanout_root"]),
+        make_task("f3", &["fanout_root"]),
+        make_task("diamond_root", &[]),
+        make_task("d1", &["diamond_root"]),
+        make_task("d2", &["diamond_root"]),
+        make_task("d3", &["diamond_root"]),
+        make_task("d_sink", &["d1", "d2", "d3"]),
+        make_task("wide_deep_root", &[]),
+        make_task("w1", &["wide_deep_root"]),
+        make_task("w2", &["w1"]),
+        make_task("w3", &["wide_deep_root"]),
+        make_task("w4", &["wide_deep_root"]),
+        make_task("w5", &["wide_deep_root"]),
+        make_task("deep_chain_root", &[]),
+        make_task("c1", &["deep_chain_root"]),
+        make_task("c2", &["c1"]),
+        make_task("c3", &["c2"]),
+    ];
+
+    let priorities = task_priorities(&tasks);
+    let idx = |key: &str| -> usize {
+        tasks
+            .iter()
+            .position(|t| t["plan_key"] == key)
+            .expect("task exists")
+    };
+
+    assert_eq!(priorities[idx("deep_chain_root")].max_depth, 3);
+    assert_eq!(priorities[idx("deep_chain_root")].descendants, 3);
+    assert_eq!(priorities[idx("wide_deep_root")].max_depth, 2);
+    assert_eq!(priorities[idx("wide_deep_root")].descendants, 5);
+    assert_eq!(priorities[idx("diamond_root")].max_depth, 2);
+    assert_eq!(priorities[idx("diamond_root")].descendants, 4);
+    assert_eq!(priorities[idx("fanout_root")].max_depth, 1);
+    assert_eq!(priorities[idx("fanout_root")].descendants, 3);
+    assert_eq!(priorities[idx("leaf_a")].max_depth, 0);
+    assert_eq!(priorities[idx("leaf_a")].descendants, 0);
+
+    let mut roots = vec![
+        idx("leaf_a"),
+        idx("leaf_b"),
+        idx("fanout_root"),
+        idx("diamond_root"),
+        idx("wide_deep_root"),
+        idx("deep_chain_root"),
+    ];
+    roots.sort_by_key(|&i| priorities[i].sort_key());
+    let ordered: Vec<&str> = roots
+        .into_iter()
+        .map(|i| tasks[i]["plan_key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            "deep_chain_root",
+            "wide_deep_root",
+            "diamond_root",
+            "fanout_root",
+            "leaf_a",
+            "leaf_b",
+        ]
+    );
+
+    let cyclic = vec![
+        make_task("self_loop", &["self_loop"]),
+        make_task("cyc_a", &["cyc_b"]),
+        make_task("cyc_b", &["cyc_a"]),
+        make_task("entry", &[]),
+        make_task("into_cyc", &["entry", "cyc_a"]),
+    ];
+    let cyc_priorities = task_priorities(&cyclic);
+    assert_eq!(cyc_priorities[0].max_depth, 0);
+    assert_eq!(cyc_priorities[0].descendants, 0);
+    assert_eq!(cyc_priorities[3].descendants, 1);
+}
+
+#[test]
+fn schedule_prioritizes_critical_path_and_fanout_with_diamond_dedup_over_leaves() -> Result<()> {
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    st.set_max_global_workers(1);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, _| {
+        let spec: Value =
+            serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+        let key = field(&spec, "key")?;
+        fs::write(invocation.dir.join(key), key)?;
+        started_tx.send(key.to_owned())?;
+        Ok(format!("完成\n---COMMIT---\n更新导出模块 {key}"))
+    }));
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_running_session(
+            db,
+            &root,
+            &base,
+            "s",
+            &[
+                ("leaf", &[]),
+                ("fanout", &[]),
+                ("diamond", &[]),
+                ("deep_wide", &[]),
+                ("f1", &["fanout"]),
+                ("f2", &["fanout"]),
+                ("f3", &["fanout"]),
+                ("f4", &["fanout"]),
+                ("d1", &["diamond"]),
+                ("d2", &["diamond"]),
+                ("d_sink", &["d1", "d2"]),
+                ("w1", &["deep_wide"]),
+                ("w2", &["w1"]),
+                ("w3", &["deep_wide"]),
+                ("w4", &["deep_wide"]),
+            ],
+        )
+    })?;
+
+    schedule(&st, &root, "s")?;
+    st.drain("s");
+
+    let started: Vec<String> = started_rx.try_iter().collect();
+    assert_eq!(started.len(), 15, "{started:?}");
+    assert_eq!(
+        &started[..6],
+        ["deep_wide", "diamond", "fanout", "d1", "d2", "w1"].as_slice(),
+        "{started:?}"
+    );
+    assert_eq!(started[6], "leaf", "{started:?}");
+    let sess = st.read(|db| session(db, "s"))?;
+    assert_eq!(sess["state"], "artifact_ready", "{}", sess["error"]);
+    assert_eq!(st.active_worker_slots(), 0);
+    Ok(())
+}
+
+#[test]
+fn global_concurrency_caps_cross_session_workers_and_wakes_on_completion() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    st.set_max_global_workers(2);
+    let gate = Arc::new(MockGate::new());
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_observed = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    {
+        let gate = Arc::clone(&gate);
+        let active = Arc::clone(&active);
+        let max_observed = Arc::clone(&max_observed);
+        Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, cancel| {
+            let spec: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+            let key = field(&spec, "key")?;
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_observed.fetch_max(current, Ordering::SeqCst);
+            let _counter = ActiveCounterGuard(Arc::clone(&active));
+            started_tx.send(key.to_owned())?;
+            gate.wait(key, cancel)?;
+            fs::write(invocation.dir.join(key), key)?;
+            Ok(format!("完成\n---COMMIT---\n更新导出模块 {key}"))
+        }));
+    }
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_running_session(db, &root, &base, "s1", &[("s1_a", &[]), ("s1_b", &[])])?;
+        seed_running_session(db, &root, &base, "s_paused", &[("sp_a", &[])])?;
+        seed_running_session(db, &root, &base, "s2", &[("s2_a", &[])])?;
+        seed_running_session(db, &root, &base, "s3", &[("s3_a", &[])])?;
+        Ok(())
+    })?;
+
+    schedule(&st, &root, "s1")?;
+    let timeout = std::time::Duration::from_secs(10);
+    let mut initial = HashSet::new();
+    initial.insert(started_rx.recv_timeout(timeout)?);
+    initial.insert(started_rx.recv_timeout(timeout)?);
+    assert_eq!(
+        initial,
+        HashSet::from(["s1_a".to_owned(), "s1_b".to_owned()])
+    );
+    assert_eq!(st.active_worker_slots(), 2);
+    assert_eq!(max_observed.load(Ordering::SeqCst), 2);
+
+    schedule(&st, &root, "s_paused")?;
+    schedule(&st, &root, "s2")?;
+    schedule(&st, &root, "s3")?;
+    st.read(|db| {
+        for sid in ["s_paused", "s2", "s3"] {
+            assert_eq!(session(db, sid)?["state"], "running", "{sid}");
+        }
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='s2-s2_a'", [])?["state"],
+            "waiting"
+        );
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='s3-s3_a'", [])?["state"],
+            "waiting"
+        );
+        Ok(())
+    })?;
+    assert!(started_rx.try_recv().is_err());
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_paused", "action": "pause"}),
+    )?;
+
+    gate.release("s1_a");
+    assert_eq!(started_rx.recv_timeout(timeout)?, "s2_a");
+    assert!(max_observed.load(Ordering::SeqCst) <= 2);
+    st.read(|db| {
+        assert_eq!(session(db, "s3")?["state"], "running");
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='s3-s3_a'", [])?["state"],
+            "waiting"
+        );
+        Ok(())
+    })?;
+
+    gate.release("s1_b");
+    assert_eq!(started_rx.recv_timeout(timeout)?, "s3_a");
+    assert!(max_observed.load(Ordering::SeqCst) <= 2);
+
+    gate.release("s2_a");
+    gate.release("s3_a");
+    st.drain("s1");
+    st.drain("s2");
+    st.drain("s3");
+
+    st.read(|db| {
+        for sid in ["s1", "s2", "s3"] {
+            let sess = session(db, sid)?;
+            assert_eq!(sess["state"], "artifact_ready", "{sid}: {}", sess["error"]);
+        }
+        assert_eq!(session(db, "s_paused")?["state"], "paused");
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='s_paused-sp_a'", [])?["state"],
+            "stopped"
+        );
+        Ok(())
+    })?;
+    assert_eq!(max_observed.load(Ordering::SeqCst), 2);
+    assert_eq!(st.active_worker_slots(), 0);
+    Ok(())
+}
+
+#[test]
+fn throttled_session_wakes_when_active_session_is_cancelled_and_skips_deleted() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    st.set_max_global_workers(1);
+    let gate = Arc::new(MockGate::new());
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_observed = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    {
+        let gate = Arc::clone(&gate);
+        let active = Arc::clone(&active);
+        let max_observed = Arc::clone(&max_observed);
+        Arc::get_mut(&mut st).unwrap().agent.mock = Some(Box::new(move |_, invocation, cancel| {
+            let spec: Value =
+                serde_json::from_str(invocation.prompt.lines().last().context("task spec")?)?;
+            let key = field(&spec, "key")?;
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_observed.fetch_max(current, Ordering::SeqCst);
+            let _counter = ActiveCounterGuard(Arc::clone(&active));
+            started_tx.send(key.to_owned())?;
+            gate.wait(key, cancel)?;
+            fs::write(invocation.dir.join(key), key)?;
+            Ok(format!("完成\n---COMMIT---\n更新导出模块 {key}"))
+        }));
+    }
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_running_session(db, &root, &base, "s1", &[("s1_a", &[])])?;
+        seed_running_session(db, &root, &base, "s_deleted", &[("sd_a", &[])])?;
+        seed_running_session(db, &root, &base, "s2", &[("s2_a", &[])])?;
+        Ok(())
+    })?;
+
+    let timeout = std::time::Duration::from_secs(10);
+    schedule(&st, &root, "s1")?;
+    assert_eq!(started_rx.recv_timeout(timeout)?, "s1_a");
+    assert_eq!(st.active_worker_slots(), 1);
+
+    schedule(&st, &root, "s_deleted")?;
+    schedule(&st, &root, "s2")?;
+    st.read(|db| {
+        assert_eq!(session(db, "s2")?["state"], "running");
+        assert_eq!(
+            one(db, "SELECT state FROM tasks WHERE id='s2-s2_a'", [])?["state"],
+            "waiting"
+        );
+        Ok(())
+    })?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s_deleted", "action": "delete"}),
+    )?;
+
+    request(
+        &st,
+        "/coordinator",
+        &json!({"root": root, "requirement": "s1", "action": "stop"}),
+    )?;
+    st.drain("s1");
+
+    assert_eq!(started_rx.recv_timeout(timeout)?, "s2_a");
+    assert_eq!(max_observed.load(Ordering::SeqCst), 1);
+
+    gate.release("s2_a");
+    st.drain("s2");
+
+    st.read(|db| {
+        assert_eq!(session(db, "s1")?["state"], "stopped");
+        let s2 = session(db, "s2")?;
+        assert_eq!(s2["state"], "artifact_ready", "{}", s2["error"]);
+        Ok(())
+    })?;
+    assert_eq!(st.active_worker_slots(), 0);
+    Ok(())
+}
