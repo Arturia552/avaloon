@@ -1879,6 +1879,125 @@ pub struct Invocation<'a> {
     pub images: &'a [String],
 }
 
+pub(crate) struct UsageNormalizer {
+    cli: Cli,
+    provider: &'static str,
+    model: Option<String>,
+    codex_thread: Option<String>,
+    codex_base: [Option<u64>; 3],
+}
+
+impl UsageNormalizer {
+    pub(crate) fn new(config: &RoleConfig) -> Self {
+        let provider = match config.cli {
+            Cli::Codex => "codex",
+            Cli::Antigravity => "antigravity",
+        };
+        let model = config
+            .model()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        Self {
+            cli: config.cli,
+            provider,
+            model,
+            codex_thread: None,
+            codex_base: [Some(0), Some(0), Some(0)],
+        }
+    }
+
+    fn observe_codex_thread(&mut self, event: &Value, always_reset_on_change: bool) {
+        if self.cli != Cli::Codex {
+            return;
+        }
+        let Some(thread) = event["thread"].as_str().filter(|t| !t.is_empty()) else {
+            return;
+        };
+        let changed = match self.codex_thread.as_deref() {
+            Some(prev) => prev != thread,
+            None => always_reset_on_change,
+        };
+        if changed {
+            self.codex_base = [Some(0), Some(0), Some(0)];
+        }
+        self.codex_thread = Some(thread.to_owned());
+    }
+
+    fn stamp(&self, event: &Value) -> Value {
+        let mut cleaned = event.clone();
+        if let Some(obj) = cleaned.as_object_mut() {
+            obj.remove("update");
+            if obj.get("provider").is_none_or(Value::is_null) {
+                obj.insert("provider".into(), json!(self.provider));
+            }
+            let explicit_model = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "default");
+            if explicit_model.is_none() {
+                if let Some(model) = &self.model {
+                    obj.insert("model".into(), json!(model));
+                } else {
+                    obj.remove("model");
+                }
+            }
+        }
+        cleaned
+    }
+
+    pub(crate) fn normalize(&mut self, event: &Value) -> Option<Value> {
+        match event["kind"].as_str() {
+            Some("usage_request" | "session_config") => {
+                if let Some(model) = event["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && *m != "default")
+                {
+                    self.model = Some(model.to_owned());
+                }
+                None
+            }
+            Some("turn_received") => {
+                self.observe_codex_thread(event, false);
+                None
+            }
+            Some("thread") => {
+                self.observe_codex_thread(event, true);
+                Some(self.stamp(event))
+            }
+            Some("context_usage") => Some(self.stamp(event)),
+            Some("turn_status") => {
+                self.observe_codex_thread(event, false);
+                Some(self.stamp(event))
+            }
+            Some("usage" | "usage_partial") => {
+                let mut out = self.stamp(event);
+                out["kind"] = json!("usage");
+                let eff_provider = out["provider"].as_str().unwrap_or(self.provider);
+                if eff_provider == "codex" {
+                    if out["tokenSource"].is_null() {
+                        for (idx, key) in ["input", "cached", "output"].iter().enumerate() {
+                            let cur = event[key].as_u64();
+                            let delta = cur
+                                .zip(self.codex_base[idx])
+                                .and_then(|(n, b)| n.checked_sub(b));
+                            self.codex_base[idx] = cur;
+                            out[*key] = json!(delta);
+                        }
+                        out["tokenSource"] = json!("thread_delta");
+                    }
+                } else if out["tokenSource"].is_null() {
+                    out["tokenSource"] = json!("response");
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}
+
 fn combined_prompt<'a>(
     system_prompt: Option<&'a str>,
     prompt: &'a str,
@@ -2488,6 +2607,36 @@ impl Agent {
         timeout: Duration,
         cancel: &Cancellation,
     ) -> Result<String> {
+        self.run_composer_predict_with_events_async(
+            options_dir,
+            stored,
+            resolve_lowest_effort,
+            system_prompt,
+            prompt,
+            schema,
+            timeout,
+            cancel,
+            |_| {},
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "composer prediction needs distinct options_dir, config, effort policy, prompt parts, schema, timeout, cancellation, and event observer"
+    )]
+    pub(crate) async fn run_composer_predict_with_events_async(
+        &self,
+        options_dir: &Path,
+        stored: crate::AgentConfig,
+        resolve_lowest_effort: bool,
+        system_prompt: Option<&str>,
+        prompt: &str,
+        schema: &str,
+        timeout: Duration,
+        cancel: &Cancellation,
+        mut on_event: impl FnMut(Value) + Send,
+    ) -> Result<String> {
         ensure!(!cancel.is_cancelled(), "已停止");
         let deadline = tokio::time::Instant::now() + timeout;
         let mut config = RoleConfig::try_from(stored.clone())?;
@@ -2529,6 +2678,38 @@ impl Agent {
             schema: Some(schema),
             images: &[],
         };
+        let mut normalizer = UsageNormalizer::new(&config);
+        let mut emit_raw = |raw: Value| {
+            if let Some(ev) = normalizer.normalize(&raw) {
+                on_event(ev);
+            }
+        };
+        #[cfg(test)]
+        if let Some(mock) = &self.mock_session {
+            return if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| {
+                    mock(
+                        &config,
+                        &args,
+                        AgentSession::Ephemeral,
+                        None,
+                        None,
+                        cancel,
+                        &mut emit_raw,
+                    )
+                })
+            } else {
+                mock(
+                    &config,
+                    &args,
+                    AgentSession::Ephemeral,
+                    None,
+                    None,
+                    cancel,
+                    &mut emit_raw,
+                )
+            };
+        }
         #[cfg(test)]
         if let Some(mock) = &self.mock {
             return if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
@@ -2558,7 +2739,7 @@ impl Agent {
                         request,
                         None,
                         cancel,
-                        |_| {},
+                        emit_raw,
                     )
                     .await
             }
@@ -2578,7 +2759,7 @@ impl Agent {
                         cancel,
                         None,
                         self.agy_ephemeral_cleanup(),
-                        |_| {},
+                        emit_raw,
                     )
                     .await;
                 self.clean_agy_conversations(&ephemeral);
@@ -2664,6 +2845,7 @@ impl Agent {
         clippy::too_many_arguments,
         reason = "candidate review needs model config, workspace dir, base ref, prompt, schema, optional board MCP endpoint, cancellation, and progress callback"
     )]
+    #[allow(dead_code)]
     pub(crate) fn review(
         &self,
         stored: crate::AgentConfig,
@@ -2673,7 +2855,36 @@ impl Agent {
         schema: &str,
         board_mcp: Option<&BoardMcpEndpoint>,
         cancel: &Cancellation,
+        progress: impl FnMut(&str) -> Result<()> + Send,
+    ) -> Result<String> {
+        self.review_with_events(
+            stored,
+            dir,
+            base,
+            prompt,
+            schema,
+            board_mcp,
+            cancel,
+            progress,
+            |_| {},
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "candidate review needs model config, workspace dir, base ref, prompt, schema, optional board MCP endpoint, cancellation, progress callback, and metering event callback"
+    )]
+    pub(crate) fn review_with_events(
+        &self,
+        stored: crate::AgentConfig,
+        dir: &Path,
+        base: &str,
+        prompt: &str,
+        schema: &str,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        cancel: &Cancellation,
         mut progress: impl FnMut(&str) -> Result<()> + Send,
+        mut on_event: impl FnMut(Value) + Send,
     ) -> Result<String> {
         #[cfg(test)]
         if let Some(mock) = &self.review_mock {
@@ -2681,6 +2892,9 @@ impl Agent {
         }
         #[cfg(not(test))]
         let _ = base;
+        let mut normalizer = RoleConfig::try_from(stored.clone())
+            .ok()
+            .map(|cfg| UsageNormalizer::new(&cfg));
         progress("已启动审查员，正在检查候选改动")?;
         let mut step_error = Ok(());
         let reply = runtime()?.block_on(self.run_session_with_board_async(
@@ -2700,6 +2914,11 @@ impl Agent {
             None,
             cancel,
             |event| {
+                if let Some(norm) = normalizer.as_mut()
+                    && let Some(metering_event) = norm.normalize(&event)
+                {
+                    on_event(metering_event);
+                }
                 if step_error.is_err() {
                     return;
                 }

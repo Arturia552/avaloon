@@ -18,16 +18,83 @@ impl Counter {
 }
 
 #[derive(Default)]
+struct KnownCounter {
+    records: usize,
+    sum: u64,
+    overflow: bool,
+}
+
+impl KnownCounter {
+    fn add(&mut self, value: Option<u64>) {
+        if let Some(n) = value {
+            self.records += 1;
+            if let Some(next) = self.sum.checked_add(n) {
+                self.sum = next;
+            } else {
+                self.overflow = true;
+            }
+        }
+    }
+
+    fn value(&self) -> Option<u64> {
+        (self.records != 0 && !self.overflow).then_some(self.sum)
+    }
+}
+
+#[derive(Default)]
+struct PairedCache {
+    records: usize,
+    input: u64,
+    cached: u64,
+    overflow: bool,
+}
+
+impl PairedCache {
+    fn add(&mut self, input: Option<u64>, cached: Option<u64>) {
+        if let (Some(i), Some(c)) = (input, cached) {
+            self.records += 1;
+            match (self.input.checked_add(i), self.cached.checked_add(c)) {
+                (Some(next_i), Some(next_c)) => {
+                    self.input = next_i;
+                    self.cached = next_c;
+                }
+                _ => self.overflow = true,
+            }
+        }
+    }
+
+    fn hit_rate(&self) -> Option<f64> {
+        (self.records != 0 && !self.overflow)
+            .then(|| hit_rate(self.cached, self.input))
+            .flatten()
+    }
+}
+
+#[derive(Default)]
 struct Totals {
     records: usize,
     recorded: bool,
     input: Counter,
     cached: Counter,
     output: Counter,
+    known_cached: KnownCounter,
+    paired: PairedCache,
 }
 
 fn hit_rate(cached: u64, input: u64) -> Option<f64> {
     (input > 0).then(|| (cached as f64 / input as f64 * 1000.0).round() / 1000.0)
+}
+
+pub(super) fn is_review_attempt(attempt: &str) -> bool {
+    attempt.starts_with("review:")
+}
+
+pub(super) fn is_predict_attempt(attempt: &str) -> bool {
+    attempt.starts_with("predict:")
+}
+
+pub(super) fn is_auxiliary_attempt(attempt: &str) -> bool {
+    is_review_attempt(attempt) || is_predict_attempt(attempt)
 }
 
 impl Totals {
@@ -37,6 +104,8 @@ impl Totals {
         self.input.add(input);
         self.cached.add(cached);
         self.output.add(output);
+        self.known_cached.add(cached);
+        self.paired.add(input, cached);
     }
 
     fn fields(&self, mut row: Value) -> Value {
@@ -52,6 +121,9 @@ impl Totals {
         row["total"] = json!(input.zip(output).and_then(|(i, o)| i.checked_add(o)));
         row["uncached"] = json!(input.zip(cached).and_then(|(i, c)| i.checked_sub(c)));
         row["cacheHitRate"] = json!(input.zip(cached).and_then(|(i, c)| hit_rate(c, i)));
+        row["pairedCacheHitRate"] = json!(self.paired.hit_rate());
+        row["knownCached"] = json!(self.known_cached.value());
+        row["cachedRecords"] = json!(self.known_cached.records);
         row
     }
 }
@@ -340,8 +412,16 @@ pub(super) fn collect(
         };
         let role = if task.is_some() {
             "worker"
-        } else if attempt.is_some_and(|a| builds.contains(a)) {
-            "build"
+        } else if let Some(a) = attempt {
+            if is_review_attempt(a) {
+                "review"
+            } else if is_predict_attempt(a) {
+                "predict"
+            } else if builds.contains(a) {
+                "build"
+            } else {
+                "lead"
+            }
         } else {
             "lead"
         };
@@ -475,6 +555,15 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect(
+        rows: &[Value],
+        titles: &HashMap<String, String>,
+        builds: &HashSet<String>,
+        origin: i64,
+    ) -> Value {
+        super::collect(rows, titles, &HashMap::new(), builds, origin).tokens
+    }
 
     fn row(
         id: i64,
@@ -800,5 +889,121 @@ mod tests {
         assert_eq!(by_model[1]["input"], 2_000);
         assert_eq!(by_model[1]["cached"], 800);
         assert_eq!(by_model[1]["uncached"], 1_200);
+    }
+
+    #[test]
+    fn review_and_predict_roles_and_paired_cache_fields_keep_strict_completeness() {
+        let rows = vec![
+            // Cold-start lead call missing cached.
+            row(
+                1,
+                None,
+                Some("lead-1"),
+                1_000,
+                None,
+                None,
+                json!({
+                    "kind": "coordinator_call",
+                    "provider": "codex",
+                    "model": "gpt-5",
+                    "tokenSource": "thread_delta",
+                    "input": 2_000,
+                    "cached": null,
+                    "output": 200
+                }),
+            ),
+            // Candidate review call with warm cache.
+            row(
+                2,
+                None,
+                Some("review:v1"),
+                2_000,
+                None,
+                None,
+                json!({
+                    "kind": "usage",
+                    "provider": "codex",
+                    "model": "gpt-5",
+                    "tokenSource": "thread_delta",
+                    "input": 4_000,
+                    "cached": 3_000,
+                    "output": 300
+                }),
+            ),
+            // Composer predict call with Antigravity inclusive usage.
+            row(
+                3,
+                None,
+                Some("predict:req-9"),
+                3_000,
+                None,
+                None,
+                json!({
+                    "kind": "usage",
+                    "provider": "antigravity",
+                    "model": "gemini-3-flash",
+                    "tokenSource": "response",
+                    "input": 1_000,
+                    "cached": 500,
+                    "output": 40,
+                    "inputIncludesCache": true
+                }),
+            ),
+        ];
+
+        let tokens = collect(&rows, &HashMap::new(), &HashSet::new(), 1_000);
+        let summary = &tokens["breakdown"]["summary"];
+        assert_eq!(summary["records"], 3);
+        assert_eq!(summary["input"], 7_000);
+        assert_eq!(summary["output"], 540);
+        assert_eq!(summary["total"], 7_540);
+        // Strict completeness preserved when lead-1 lacks cached.
+        assert!(summary["cached"].is_null());
+        assert!(summary["uncached"].is_null());
+        assert!(summary["cacheHitRate"].is_null());
+        // Paired subset fields expose known cached sum and hit rate (3500 / 5000 = 0.7).
+        assert_eq!(summary["knownCached"], 3_500);
+        assert_eq!(summary["cachedRecords"], 2);
+        assert_eq!(summary["pairedCacheHitRate"], 0.7);
+
+        let by_role = tokens["breakdown"]["byRole"].as_array().expect("byRole");
+        assert_eq!(by_role.len(), 3);
+        assert_eq!(by_role[0]["role"], "lead");
+        assert!(by_role[0]["cached"].is_null());
+        assert!(by_role[0]["pairedCacheHitRate"].is_null());
+        assert!(by_role[0]["knownCached"].is_null());
+        assert_eq!(by_role[0]["cachedRecords"], 0);
+
+        assert_eq!(by_role[1]["role"], "predict");
+        assert_eq!(by_role[1]["input"], 1_000);
+        assert_eq!(by_role[1]["cached"], 500);
+        assert_eq!(by_role[1]["cacheHitRate"], 0.5);
+        assert_eq!(by_role[1]["pairedCacheHitRate"], 0.5);
+        assert_eq!(by_role[1]["knownCached"], 500);
+        assert_eq!(by_role[1]["cachedRecords"], 1);
+
+        assert_eq!(by_role[2]["role"], "review");
+        assert_eq!(by_role[2]["input"], 4_000);
+        assert_eq!(by_role[2]["cached"], 3_000);
+        assert_eq!(by_role[2]["cacheHitRate"], 0.75);
+        assert_eq!(by_role[2]["pairedCacheHitRate"], 0.75);
+        assert_eq!(by_role[2]["knownCached"], 3_000);
+        assert_eq!(by_role[2]["cachedRecords"], 1);
+
+        assert!(tokens["breakdown"]["byTask"].as_array().unwrap().is_empty());
+        let by_attempt = tokens["breakdown"]["byAttempt"]
+            .as_array()
+            .expect("byAttempt");
+        assert_eq!(by_attempt.len(), 3);
+        assert!(
+            by_attempt
+                .iter()
+                .any(|a| a["role"] == "review" && a["attempt"] == "review:v1")
+        );
+        assert!(
+            by_attempt
+                .iter()
+                .any(|a| a["role"] == "predict" && a["attempt"] == "predict:req-9")
+        );
     }
 }

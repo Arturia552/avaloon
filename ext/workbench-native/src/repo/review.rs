@@ -556,7 +556,8 @@ pub(super) fn spawn_advisory(
                 crate::board_mcp::BoardTokenSpec::observer(&root, &session_id, "candidate-reviewer")
                     .with_limits(st.board_limits()),
             )?;
-            let text = st.agent.review(
+            let review_attempt = format!("review:{version}");
+            let text = st.agent.review_with_events(
                 reviewer,
                 &dir,
                 &base,
@@ -572,6 +573,14 @@ pub(super) fn spawn_advisory(
                         )?;
                         Ok(())
                     })
+                },
+                |event| {
+                    if matches!(
+                        event["kind"].as_str(),
+                        Some("usage" | "context_usage" | "turn_status" | "thread")
+                    ) {
+                        let _ = log_agent_event(&st, &root, &session_id, &review_attempt, &event);
+                    }
                 },
             )?;
             drop(board_guard);
@@ -1141,6 +1150,170 @@ mod tests {
             &json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}}),
         )?;
         assert_eq!(status, 401, "revoked reviewer observer token must return 401");
+        Ok(())
+    }
+
+    #[test]
+    fn spawn_advisory_meters_codex_and_antigravity_review_events_into_timeline() -> Result<()> {
+        let (_tmp, repo, root, base, candidate_sha, mut st) = init_review_repo()?;
+        let call_seq = Arc::new(Mutex::new(0_usize));
+        {
+            let call_seq = Arc::clone(&call_seq);
+            Arc::get_mut(&mut st)
+                .expect("fresh state is unique")
+                .agent
+                .mock_session = Some(Box::new(move |role, _, _, _, _, _, emit| {
+                let mut seq = call_seq.lock().expect("seq lock poisoned");
+                *seq += 1;
+                match role.cli {
+                    process::Cli::Codex => {
+                        emit(json!({"kind": "thread", "thread": "th-rev-codex"}));
+                        emit(json!({"kind": "context_usage", "used": 24_000, "size": 128_000}));
+                        emit(json!({
+                            "kind": "usage",
+                            "input": 5_000,
+                            "cached": 3_000,
+                            "output": 400
+                        }));
+                        emit(json!({
+                            "kind": "turn_status",
+                            "thread": "th-rev-codex",
+                            "turnId": "turn-rev-1",
+                            "status": "completed"
+                        }));
+                        // Non-metering progress events must not leak into timeline.
+                        emit(json!({"kind": "command", "op": "c1", "command": "git diff"}));
+                        Ok(json!({
+                            "verdict": "correct",
+                            "justification": "Codex 审查通过",
+                            "findings": []
+                        })
+                        .to_string())
+                    }
+                    process::Cli::Antigravity => {
+                        emit(json!({
+                            "kind": "usage_request",
+                            "model": "gemini-3-pro",
+                            "schemaBytes": 512
+                        }));
+                        emit(json!({"kind": "context_usage", "used": 40_000, "size": 200_000}));
+                        emit(json!({
+                            "kind": "usage",
+                            "input": 12_000,
+                            "cached": 9_000,
+                            "output": 600,
+                            "inputIncludesCache": true
+                        }));
+                        // Simulate failed review reply so pre-failure usage persistence is verified too.
+                        Err(anyhow::anyhow!("模拟审查结构化输出失败"))
+                    }
+                }
+            }));
+        }
+
+        let wt_dir = repo.parent().unwrap().join("cand-wt-meter");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_dir.to_str().context("wt path")?,
+                &candidate_sha,
+            ],
+        )?;
+        let wt_str = wt_dir.to_str().context("wt path")?.to_owned();
+
+        st.write(&root, |db| {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,reviewer_enabled,lead_config)
+                 VALUES('s_meter',?1,'review metering','main',?2,'artifact_ready',1,?3,?4,1,?5)",
+                params![
+                    &root,
+                    &base,
+                    &candidate_sha,
+                    &wt_str,
+                    json!({"provider": "codex", "model": "gpt-5", "effort": "medium"}).to_string(),
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO candidate_reviews(version,requirement,rev,base,candidate,status,step,started_at)
+                 VALUES('v_codex','s_meter',1,?1,?2,'running','启动',1)",
+                params![&base, &candidate_sha],
+            )?;
+            Ok(())
+        })?;
+
+        spawn_advisory(
+            &st,
+            &root,
+            "s_meter",
+            "v_codex".into(),
+            Some(wt_dir.clone()),
+            base.clone(),
+            candidate_sha.clone(),
+        );
+        st.drain("s_meter");
+
+        st.write(&root, |db| {
+            db.execute(
+                "DELETE FROM candidate_reviews WHERE version='v_codex'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE sessions SET lead_config=?1 WHERE id='s_meter'",
+                [json!({"provider": "antigravity", "model": null, "effort": null}).to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO candidate_reviews(version,requirement,rev,base,candidate,status,step,started_at)
+                 VALUES('v_agy','s_meter',1,?1,?2,'running','启动',2)",
+                params![&base, &candidate_sha],
+            )?;
+            Ok(())
+        })?;
+
+        spawn_advisory(
+            &st,
+            &root,
+            "s_meter",
+            "v_agy".into(),
+            Some(wt_dir),
+            base,
+            candidate_sha,
+        );
+        st.drain("s_meter");
+
+        let retro = crate::retro::request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s_meter"}),
+        )?;
+        assert_eq!(retro["metrics"]["leadMs"], 0);
+        assert_eq!(retro["spans"].as_array().unwrap().len(), 0);
+        assert_eq!(retro["metrics"]["commandCount"], 0);
+
+        let summary = &retro["metrics"]["tokens"]["breakdown"]["summary"];
+        assert_eq!(summary["input"], 17_000);
+        assert_eq!(summary["cached"], 12_000);
+        assert_eq!(summary["output"], 1_000);
+
+        let by_role = retro["metrics"]["tokens"]["breakdown"]["byRole"]
+            .as_array()
+            .unwrap();
+        assert_eq!(by_role.len(), 1);
+        assert_eq!(by_role[0]["role"], "review");
+        assert_eq!(by_role[0]["input"], 17_000);
+
+        let by_attempt = retro["metrics"]["tokens"]["breakdown"]["byAttempt"]
+            .as_array()
+            .unwrap();
+        assert_eq!(by_attempt.len(), 2);
+        assert_eq!(by_attempt[0]["attempt"], "review:v_agy");
+        assert_eq!(by_attempt[0]["input"], 12_000);
+        assert_eq!(by_attempt[0]["contextUsage"]["used"], 40_000);
+        assert_eq!(by_attempt[1]["attempt"], "review:v_codex");
+        assert_eq!(by_attempt[1]["input"], 5_000);
+        assert_eq!(by_attempt[1]["contextUsage"]["used"], 24_000);
         Ok(())
     }
 }

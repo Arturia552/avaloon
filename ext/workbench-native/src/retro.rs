@@ -663,6 +663,8 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
 
     let mut origin = i64::MAX;
     let mut last_at = 0_i64;
+    let mut aux_origin = i64::MAX;
+    let mut aux_last_at = 0_i64;
     let mut cmd_map: BTreeMap<(String, String, String), CommandStat> = BTreeMap::new();
     let mut cmd_seq = 0_usize;
     let mut sys_groups: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
@@ -683,9 +685,18 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
 
     for row in &timeline {
         let at = row["at"].as_i64().unwrap_or(0);
+        let is_aux = row["task"].is_null()
+            && row["attempt"]
+                .as_str()
+                .is_some_and(tokens::is_auxiliary_attempt);
         if at > 0 {
-            origin = origin.min(at);
-            last_at = last_at.max(at);
+            if is_aux {
+                aux_origin = aux_origin.min(at);
+                aux_last_at = aux_last_at.max(at);
+            } else {
+                origin = origin.min(at);
+                last_at = last_at.max(at);
+            }
         }
         let ev = &row["event"];
         let kind = ev["kind"].as_str();
@@ -820,12 +831,17 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 .entry(attempt)
                 .or_default()
                 .push(row);
-        } else if row["attempt"].is_string() {
+        } else if let Some(att) = row["attempt"].as_str()
+            && !tokens::is_auxiliary_attempt(att)
+        {
             sys_groups.entry(attempt).or_default().push(row);
         }
     }
     if origin == i64::MAX {
-        origin = 0;
+        origin = if aux_origin == i64::MAX { 0 } else { aux_origin };
+    }
+    if last_at == 0 && aux_last_at > 0 {
+        last_at = aux_last_at;
     }
 
     let build_attempts: HashSet<String> = sys_groups
@@ -842,6 +858,10 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         stat.owner = if tid.is_empty() {
             if build_attempts.contains(attempt) {
                 "候选合成".to_owned()
+            } else if tokens::is_review_attempt(attempt) {
+                "候选审查".to_owned()
+            } else if tokens::is_predict_attempt(attempt) {
+                "输入预测".to_owned()
             } else {
                 "协调员".to_owned()
             }
@@ -2459,6 +2479,159 @@ mod tests {
         assert_eq!(span["sleepMs"], 5000);
         assert_eq!(payload["boardMetrics"]["sleepCount"], 1);
         assert_eq!(payload["watchdogMetrics"]["l3PauseCount"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn review_and_predict_attempts_do_not_inflate_lead_spans_and_expose_paired_cache_stats()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        seed_session(&st, "s-aux", "artifact_ready", None)?;
+
+        // Coordinator round 1 (cold start missing cached).
+        push_event(
+            &st,
+            "s-aux",
+            None,
+            Some("lead-1"),
+            1_000,
+            &json!({
+                "kind": "coordinator_call",
+                "provider": "antigravity",
+                "model": "gemini-3-pro",
+                "tokenSource": "response",
+                "input": 2_000,
+                "cached": null,
+                "output": 200
+            }),
+        )?;
+        push_event(
+            &st,
+            "s-aux",
+            None,
+            Some("lead-1"),
+            1_500,
+            &json!({"kind": "coordinator_analysis"}),
+        )?;
+
+        // Build round.
+        push_event(
+            &st,
+            "s-aux",
+            None,
+            Some("build:1"),
+            1_600,
+            &json!({"kind": "stage", "text": "合成候选"}),
+        )?;
+        push_event(
+            &st,
+            "s-aux",
+            None,
+            Some("build:1"),
+            2_000,
+            &json!({"kind": "stage", "text": "候选合成完成"}),
+        )?;
+
+        // Candidate review attempt after build.
+        push_event(
+            &st,
+            "s-aux",
+            None,
+            Some("review:ver-1"),
+            2_200,
+            &json!({"kind": "context_usage", "provider": "codex", "model": "gpt-5", "used": 30_000, "size": 128_000}),
+        )?;
+        push_event(
+            &st,
+            "s-aux",
+            None,
+            Some("review:ver-1"),
+            3_500,
+            &json!({
+                "kind": "usage",
+                "provider": "codex",
+                "model": "gpt-5",
+                "tokenSource": "thread_delta",
+                "input": 6_000,
+                "cached": 4_500,
+                "output": 400
+            }),
+        )?;
+        push_event(
+            &st,
+            "s-aux",
+            None,
+            Some("review:ver-1"),
+            3_510,
+            &json!({
+                "kind": "turn_status",
+                "provider": "codex",
+                "model": "gpt-5",
+                "thread": "th-rev",
+                "turnId": "turn-rev",
+                "status": "completed"
+            }),
+        )?;
+
+        // Composer predict attempt triggered much later while viewing session.
+        push_event(
+            &st,
+            "s-aux",
+            None,
+            Some("predict:req-7"),
+            60_000,
+            &json!({
+                "kind": "usage",
+                "provider": "antigravity",
+                "model": "gemini-3-flash",
+                "tokenSource": "response",
+                "input": 2_000,
+                "cached": 1_500,
+                "output": 50,
+                "inputIncludesCache": true
+            }),
+        )?;
+
+        let payload = request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s-aux"}),
+        )?;
+
+        // Execution timeline spans and lead/wall durations must exclude review:* and predict:*.
+        let metrics = &payload["metrics"];
+        assert_eq!(metrics["leadMs"], 500);
+        assert_eq!(metrics["leadWallMs"], 500);
+        assert_eq!(metrics["buildMs"], 400);
+        assert_eq!(metrics["wallMs"], 1_000);
+
+        let spans = payload["spans"].as_array().expect("spans");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0]["role"], "lead");
+        assert_eq!(spans[0]["label"], "协调员分析");
+        assert_eq!(spans[1]["role"], "build");
+
+        // Token metrics must include lead + review + predict and compute paired subset hit rate.
+        let summary = &metrics["tokens"]["breakdown"]["summary"];
+        assert_eq!(summary["records"], 3);
+        assert_eq!(summary["input"], 10_000);
+        assert_eq!(summary["output"], 650);
+        assert_eq!(summary["total"], 10_650);
+        assert!(summary["cached"].is_null());
+        assert!(summary["uncached"].is_null());
+        assert!(summary["cacheHitRate"].is_null());
+        assert_eq!(summary["knownCached"], 6_000);
+        assert_eq!(summary["cachedRecords"], 2);
+        assert_eq!(summary["pairedCacheHitRate"], 0.75);
+
+        let by_role = metrics["tokens"]["breakdown"]["byRole"]
+            .as_array()
+            .expect("byRole");
+        assert_eq!(by_role.len(), 3);
+        assert_eq!(by_role[0]["role"], "lead");
+        assert_eq!(by_role[1]["role"], "predict");
+        assert_eq!(by_role[2]["role"], "review");
         Ok(())
     }
 }

@@ -27,6 +27,9 @@ export type RetroTokenBucket={
   total:number|null;
   uncached:number|null;
   cacheHitRate:number|null;
+  pairedCacheHitRate?:number|null;
+  knownCached?:number|null;
+  cachedRecords?:number;
   byModel?:TokenCostModel[];
 };
 
@@ -323,6 +326,7 @@ export function buildRetroMarkdown(d:RetroData,prices:SavedTokenPrices|null=null
         `- ${workspaceLabel(ws.workspace)}：${ws.succeededTasks}/${ws.taskCount} 成功（${formatPercentRate(ws.successRate)}） | 活跃 ${formatDuration(ws.activeMs)}`
         +(ws.sleepMs>0?` | 休眠 ${formatDuration(ws.sleepMs)}`:'')
         +` | Token ${formatCompactTokens(ws.tokens)}`
+        +(ws.tokens?.cacheHitRate==null && ws.tokens?.pairedCacheHitRate!=null?`（配对命中 ${formatPercentRate(ws.tokens.pairedCacheHitRate)}）`:'')
         +(costText?` | 估算费用 ${costText}`:'')
       );
     }
@@ -518,7 +522,13 @@ function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()
             const tokenSummary=computed(()=>{
               const t=ws().tokens;
               const base='Token '+formatCompactTokens(t);
-              const hit=t?.recorded && t.cacheHitRate!=null?' · 缓存命中 '+formatPercentRate(t.cacheHitRate):'';
+              const hit=t?.recorded
+                ? (t.cacheHitRate!=null
+                    ? ' · 缓存命中 '+formatPercentRate(t.cacheHitRate)
+                    : t.pairedCacheHitRate!=null
+                      ? ' · 配对命中 '+formatPercentRate(t.pairedCacheHitRate)
+                      : '')
+                : '';
               const usd=cost()?' · 估算 '+cost():'';
               return base+hit+usd;
             });

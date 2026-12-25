@@ -35,13 +35,15 @@ Codex 按线程累计值做差，重复 turn 不再入账。恢复缺基线或�
 | 字段 | 内容 |
 | --- | --- |
 | summary | 会话汇总 |
-| byRole[] | 按 role 分组，取值为 lead、worker、build |
+| byRole[] | 按 role 分组，取值为 lead、worker、build、review（候选审查，attempt 为 `review:<version>`）、predict（输入预测，attempt 为 `predict:<request_id>`） |
 | byTask[] | 仅含有 taskId 的记录，附 taskTitle |
 | byAttempt[] | 按 role、taskId、attempt 分组，附最近一次有效的 contextUsage |
 | byModel[] | 按 provider、model 分组，历史记录缺失的标识为 null |
 | timeline[] | 按 at 和事件 ID 排序，at 为 Unix 毫秒，offsetMs 相对复盘起点。每条包含 role、taskId、attempt、provider、model、source、tokenSource 和 contextUsage |
 
-汇总和各行均含 `records`（包含缺报占位的记录数）、`recorded`（至少一项计数已报告，含真实零值）及可空的 `input`、`cached`、`output`、`total`、`uncached`、`cacheHitRate`。任一记录缺报会使该列汇总及依赖它的计算值为 null。total 为 input + output，uncached 为 input - cached，命中率是 0 到 1 的比值，输入为零时为 null。历史兼容规则：对未带 `inputIncludesCache: true` 的历史 Antigravity 记录（非 `missing`，且 `provider == "antigravity"` 或 `provider` 缺失但 `tokenSource == "response"`），当 `input` 与 `cached` 均存在时规范化为 `input = raw_input + raw_cached`、`cached = raw_cached`（溢出时 `input` 为 null），不再因 `raw_cached > raw_input` 丢弃缓存，且对 `raw_cached <= raw_input` 的历史记录同样补算；`cached` 缺失时保持 `(raw_input, null)`。对带 `inputIncludesCache: true` 的新版 Antigravity 与 Codex 记录，沿用含缓存输入校验（`cached <= input`，超出时缓存按缺报处理），避免重复累加。`summary`、`byRole`、`byTask`、`byAttempt`、`byModel`、`timeline` 以及顶层兼容字段全部使用规范化后的计数。
+候选审查（`task = null, attempt = "review:<version>"`）与输入框预测（`task = null, attempt = "predict:<request_id>"`）产生的 `usage`、`context_usage`、`turn_status`、`thread` 事件计入会话总 Token、`byRole`、`byAttempt`、`byModel` 与 `timeline`，并在执行时间轴跨度生成中与协调员 `lead` 隔离，不归入协调员分析轮次或 `leadMs`。
+
+汇总和各行均含 `records`（包含缺报占位的记录数）、`recorded`（至少一项计数已报告，含真实零值）及可空的 `input`、`cached`、`output`、`total`、`uncached`、`cacheHitRate`，并增量提供配对子集统计字段 `pairedCacheHitRate`、`knownCached`、`cachedRecords`。原 `cached`、`uncached`、`cacheHitRate` 保持严格完整性语义：任一记录缺报会使该列汇总及依赖它的计算值为 null。`pairedCacheHitRate` 仅对规范化后 `input` 与 `cached` 均非空的配对记录子集计算 `cached / input`（四舍五入保留 3 位小数，无配对样本或配对输入合计为零时为 null）；`cachedRecords` 为规范化后 `cached` 非空的记录数，`knownCached` 为对应已知缓存读取 token 合计（`cachedRecords` 为 0 时为 null）。total 为 input + output，uncached 为 input - cached，命中率是 0 到 1 的比值，输入为零时为 null。历史兼容规则：对未带 `inputIncludesCache: true` 的历史 Antigravity 记录（非 `missing`，且 `provider == "antigravity"` 或 `provider` 缺失但 `tokenSource == "response"`），当 `input` 与 `cached` 均存在时规范化为 `input = raw_input + raw_cached`、`cached = raw_cached`（溢出时 `input` 为 null），不再因 `raw_cached > raw_input` 丢弃缓存，且对 `raw_cached <= raw_input` 的历史记录同样补算；`cached` 缺失时保持 `(raw_input, null)`。对带 `inputIncludesCache: true` 的新版 Antigravity 与 Codex 记录，沿用含缓存输入校验（`cached <= input`，超出时缓存按缺报处理），避免重复累加。`summary`、`byRole`、`byTask`、`byAttempt`、`byModel`、`timeline` 以及顶层兼容字段全部使用规范化后的计数。
 
 同轮次的 source 优先取每条 coordinator_call，其次取 usage，仅剩分析汇总时取最后一条 coordinator_analysis。缺少用量但有上下文或执行记录时标为 missing。tokenSource 中 thread_delta 是已做差的线程增量，response 是单次响应，未知为 null。线程累计值和派生基线不参与加总。contextUsage 为 null 或含 used、size、source 的窗口快照，source 为 estimated、reported 或 null。
 

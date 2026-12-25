@@ -6,7 +6,7 @@ import {
   formatDuration,layoutSpace,mobileMinimalCardSurface,motion,spring,tabular,typeClass
 } from '../../shared/ui';
 
-export type TokenRole='lead'|'worker'|'build';
+export type TokenRole='lead'|'worker'|'build'|'review'|'predict';
 type Counts={
   recorded:boolean;
   records:number;
@@ -16,6 +16,9 @@ type Counts={
   uncached:number|null;
   output:number|null;
   cacheHitRate:number|null;
+  pairedCacheHitRate?:number|null;
+  knownCached?:number|null;
+  cachedRecords?:number;
 };
 type Context={used:number;size:number;source:'estimated'|'reported'|null};
 type Task=Counts & {taskId:string;taskTitle:string|null};
@@ -44,7 +47,7 @@ export type RetroTokens={
   breakdown?:Breakdown|null;
 };
 
-type Metric=Exclude<keyof Counts,'recorded'|'records'>;
+type Metric='total'|'input'|'cached'|'uncached'|'output'|'cacheHitRate';
 const metrics:Array<{key:Metric;label:string}>=[
   {key:'total',label:'总量'},{key:'input',label:'输入'},{key:'cached',label:'缓存读取'},
   {key:'uncached',label:'非缓存输入'},{key:'output',label:'输出'},{key:'cacheHitRate',label:'命中率'}
@@ -53,6 +56,8 @@ const metrics:Array<{key:Metric;label:string}>=[
 export function roleLabel(role:TokenRole){
   if(role==='lead')return '协调员';
   if(role==='build')return '候选整合';
+  if(role==='review')return '候选审查';
+  if(role==='predict')return '输入预测';
   return '子任务';
 }
 
@@ -60,6 +65,18 @@ function percent(rate:number|null){
   if(rate==null)return '未知';
   if(rate>0 && rate<0.001)return '<0.1%';
   return Math.round(rate*1000)/10+'%';
+}
+
+function hasPairedFallback(row:Counts):row is Counts & {pairedCacheHitRate:number}{
+  return row.cacheHitRate==null && row.pairedCacheHitRate!=null;
+}
+
+function pairedHitDetail(row:Counts):string{
+  if(!hasPairedFallback(row))return '';
+  const parts=['配对命中率 '+percent(row.pairedCacheHitRate)];
+  if(row.knownCached!=null)parts.push('已知缓存读取 '+row.knownCached);
+  if(row.cachedRecords!=null)parts.push(row.cachedRecords+'/'+row.records+' 条');
+  return parts.join('，');
 }
 
 function share(row:Counts,summary:Counts){
@@ -71,7 +88,9 @@ function metricValue(row:Counts,key:Metric){
 }
 
 function usage(row:Counts){
-  return metrics.map(m=>m.label+' '+metricValue(row,m.key)).join(' / ');
+  const base=metrics.map(m=>m.label+' '+metricValue(row,m.key)).join(' / ');
+  const detail=pairedHitDetail(row);
+  return detail?base+'（'+detail+'）':base;
 }
 
 function fmtTokens(n:number|null){
@@ -86,9 +105,12 @@ export function tokenCard(tokens?:RetroTokens|null){
   if(!row?.recorded)return {value:'未记录',sub:''};
   const total='total' in row?row.total:
     row.input!=null && row.output!=null?row.input+row.output:null;
+  const hit='total' in row && hasPairedFallback(row)
+    ? '缓存命中 未知（配对 '+percent(row.pairedCacheHitRate)+'）'
+    : '缓存命中 '+percent(row.cacheHitRate);
   return {
     value:total==null?'数据不完整':fmtTokens(total),
-    sub:'缓存命中 '+percent(row.cacheHitRate)+' / 输出 '+fmtTokens(row.output)
+    sub:hit+' / 输出 '+fmtTokens(row.output)
   };
 }
 
@@ -99,7 +121,9 @@ function fallback(tokens?:RetroTokens|null){
 }
 
 function summaryNote(row:Counts){
-  return row.recorded?'输入已包含缓存读取。缺报的指标显示为未知。':'本次会话未报告 Token 用量，仅有执行或上下文记录。';
+  if(!row.recorded)return '本次会话未报告 Token 用量，仅有执行或上下文记录。';
+  const detail=pairedHitDetail(row);
+  return '输入已包含缓存读取。缺报的指标显示为未知。'+(detail?'已上报缓存子集：'+detail+'。':'');
 }
 
 function taskLabel(task:Task){
@@ -327,6 +351,9 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean}){
         <View class="flex-1 gap-1" style={{minWidth:88}}>
           <Text class={captionClass}>{m().label}</Text>
           <Text class={`${typeClass.title} text-foreground`} style={tabular}>{metricValue(summary(),m().key)}</Text>
+          <If when={m().key==='cacheHitRate' && hasPairedFallback(summary())}>
+            <Text class={captionClass} style={tabular}>{'配对 '+percent(summary().pairedCacheHitRate??null)}</Text>
+          </If>
         </View>
       }</Each>
     </View>
@@ -338,7 +365,10 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean}){
         return <View class="gap-1">
           <View class="flex-row flex-wrap justify-between gap-1">
             <Text class={captionClass}>{roleLabel(r().role)}</Text>
-            <Text class={captionClass} style={tabular}>{metricValue(r(),'total')+' / '+percent(ratio())}</Text>
+            <Text class={captionClass} style={tabular}>
+              {metricValue(r(),'total')+' / '+percent(ratio())
+                +(hasPairedFallback(r())?' (配对命中 '+percent(r().pairedCacheHitRate??null)+')':'')}
+            </Text>
           </View>
           <If when={ratio()!=null}>
             <AppProgress class="w-full" value={ratio()!*100} accessibilityLabel={roleLabel(r().role)+' Token 占比'}

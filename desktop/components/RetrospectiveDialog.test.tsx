@@ -13,6 +13,7 @@ import {
   type RetroData,
   type RetroTokenBucket
 } from './RetrospectiveDialog';
+import {roleLabel,tokenCard,tokenMarkdown,type RetroTokens} from './TokenAnalysis';
 
 function makeTokenBucket(overrides:Partial<RetroTokenBucket>={}):RetroTokenBucket{
   const input=overrides.input===undefined?100_000:overrides.input;
@@ -283,4 +284,162 @@ test('architecture metric helpers handle filtering, fallbacks, cost estimation, 
   expect(watchdogIncidentLabel('repeated_command_failure_loop')).toBe('命令重复失败空转');
   expect(watchdogIncidentLabel('active_worker_stall')).toBe('活跃任务空转');
   expect(watchdogIncidentLabel('excessive_context_rollover')).toBe('高频上下文重开');
+});
+
+test('review and predict token roles and paired cache hit rate fallback render when cache is partially missing',()=>{
+  expect(roleLabel('lead')).toBe('协调员');
+  expect(roleLabel('worker')).toBe('子任务');
+  expect(roleLabel('build')).toBe('候选整合');
+  expect(roleLabel('review')).toBe('候选审查');
+  expect(roleLabel('predict')).toBe('输入预测');
+
+  const tokens:RetroTokens={
+    recorded:true,
+    input:7000,
+    cached:3500,
+    output:540,
+    cacheHitRate:0.7,
+    breakdown:{
+      summary:{
+        recorded:true,
+        records:3,
+        total:7540,
+        input:7000,
+        cached:null,
+        uncached:null,
+        output:540,
+        cacheHitRate:null,
+        pairedCacheHitRate:0.7,
+        knownCached:3500,
+        cachedRecords:2
+      },
+      byRole:[
+        {
+          role:'lead',
+          recorded:true,
+          records:1,
+          total:2200,
+          input:2000,
+          cached:null,
+          uncached:null,
+          output:200,
+          cacheHitRate:null,
+          pairedCacheHitRate:null,
+          knownCached:null,
+          cachedRecords:0
+        },
+        {
+          role:'review',
+          recorded:true,
+          records:1,
+          total:4300,
+          input:4000,
+          cached:3000,
+          uncached:1000,
+          output:300,
+          cacheHitRate:0.75,
+          pairedCacheHitRate:0.75,
+          knownCached:3000,
+          cachedRecords:1
+        },
+        {
+          role:'predict',
+          recorded:true,
+          records:1,
+          total:1040,
+          input:1000,
+          cached:500,
+          uncached:500,
+          output:40,
+          cacheHitRate:0.5,
+          pairedCacheHitRate:0.5,
+          knownCached:500,
+          cachedRecords:1
+        }
+      ],
+      byTask:[],
+      byAttempt:[
+        {
+          role:'review',
+          taskId:null,
+          attempt:'review:v1',
+          recorded:true,
+          records:1,
+          total:4300,
+          input:4000,
+          cached:3000,
+          uncached:1000,
+          output:300,
+          cacheHitRate:0.75,
+          pairedCacheHitRate:0.75,
+          knownCached:3000,
+          cachedRecords:1,
+          contextUsage:{used:24000,size:128000,source:'estimated'}
+        },
+        {
+          role:'predict',
+          taskId:null,
+          attempt:'predict:req-1',
+          recorded:true,
+          records:1,
+          total:1040,
+          input:1000,
+          cached:500,
+          uncached:500,
+          output:40,
+          cacheHitRate:0.5,
+          pairedCacheHitRate:0.5,
+          knownCached:500,
+          cachedRecords:1,
+          contextUsage:null
+        }
+      ],
+      byModel:[],
+      timeline:[]
+    }
+  };
+
+  const card=tokenCard(tokens);
+  expect(card.value).toBe('7.5k');
+  expect(card.sub).toBe('缓存命中 未知（配对 70%） / 输出 540');
+
+  const tokenMd=tokenMarkdown(tokens);
+  expect(tokenMd).toContain('缓存读取 未知 / 非缓存输入 未知 / 输出 540 / 命中率 未知（配对命中率 70%，已知缓存读取 3500，2/3 条）');
+  expect(tokenMd).toContain('已上报缓存子集：配对命中率 70%，已知缓存读取 3500，2/3 条。');
+  expect(tokenMd).toContain('- 候选审查 57% / 总量 4300 / 输入 4000 / 缓存读取 3000 / 非缓存输入 1000 / 输出 300 / 命中率 75%');
+  expect(tokenMd).toContain('- 输入预测 13.8% / 总量 1040 / 输入 1000 / 缓存读取 500 / 非缓存输入 500 / 输出 40 / 命中率 50%');
+  expect(tokenMd).toContain('候选审查 / 轮次 review:v1');
+  expect(tokenMd).toContain('输入预测 / 轮次 predict:req-1');
+
+  const retro=makeBaseRetro({
+    metrics:{...makeBaseRetro().metrics,tokens},
+    workspaceBreakdown:[
+      {
+        workspace:'worktree',
+        taskCount:2,
+        succeededTasks:2,
+        failedTasks:0,
+        successRate:1,
+        activeMs:15_000,
+        activeWallMs:15_000,
+        sleepMs:0,
+        tokens:makeTokenBucket({
+          records:2,
+          input:60_000,
+          cached:null,
+          uncached:null,
+          output:6_000,
+          total:66_000,
+          cacheHitRate:null,
+          pairedCacheHitRate:0.6,
+          knownCached:24_000,
+          cachedRecords:1
+        })
+      }
+    ]
+  });
+  const fullMd=buildRetroMarkdown(retro);
+  expect(fullMd).toContain('候选审查');
+  expect(fullMd).toContain('输入预测');
+  expect(fullMd).toContain('Token 66.0k（配对命中 60%）');
 });

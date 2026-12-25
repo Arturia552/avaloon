@@ -1,6 +1,6 @@
 use crate::{
     AgentConfig, process, prompts,
-    state::{State, field, json_hash, one, rows},
+    state::{State, field, id, json_hash, one, rows},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -488,6 +488,10 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
         }));
     }
 
+    let predict_attempt = match request_id.as_deref() {
+        Some(req_id) => format!("predict:{req_id}"),
+        None => format!("predict:{}", id()),
+    };
     let slot_guard = st.begin_predict(&root, &requirement, request_id);
     let cancel = slot_guard.cancellation();
 
@@ -518,6 +522,7 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
     let exec_st = Arc::clone(st);
     let exec_cancel = cancel.clone();
     let exec_root = root.clone();
+    let exec_req = requirement.clone();
     // Keep the inner execution un-aborted on timeout/cancel so provider cleanup always finishes.
     tokio::spawn(async move {
         let options_dir = if Path::new(&exec_root).is_dir() {
@@ -525,9 +530,11 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
         } else {
             exec_st.dir.clone()
         };
+        let mut captured = Vec::new();
+        let mut has_valid_usage = false;
         let res = exec_st
             .agent
-            .run_composer_predict_async(
+            .run_composer_predict_with_events_async(
                 &options_dir,
                 effective_config,
                 resolve_lowest_effort,
@@ -536,8 +543,36 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
                 schema,
                 PREDICT_TIMEOUT,
                 &exec_cancel,
+                |event| {
+                    if matches!(event["kind"].as_str(), Some("usage" | "turn_status")) {
+                        if event["kind"] == "usage"
+                            && (event["input"].is_u64()
+                                || event["cached"].is_u64()
+                                || event["output"].is_u64())
+                        {
+                            has_valid_usage = true;
+                        }
+                        captured.push(event);
+                    }
+                },
             )
             .await;
+        let should_persist = has_valid_usage
+            || (!exec_cancel.is_cancelled() && res.is_ok() && !captured.is_empty());
+        if should_persist {
+            let persist_st = Arc::clone(&exec_st);
+            let persist_handle = tokio::task::spawn_blocking(move || {
+                let _ = persist_st.write_silent(|db| {
+                    for ev in &captured {
+                        super::log(db, &exec_req, None, Some(&predict_attempt), ev)?;
+                    }
+                    Ok(())
+                });
+            });
+            if !exec_cancel.is_cancelled() {
+                let _ = persist_handle.await;
+            }
+        }
         let _ = done_tx.send(res);
     });
 
@@ -911,6 +946,160 @@ mod tests {
                 .len(),
             1
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn predict_meters_usage_on_success_failure_and_cancel_without_poisoning_empty_cancels()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_string_lossy().into_owned();
+        let seq = Arc::new(Mutex::new(0_usize));
+        let seq_seen = Arc::clone(&seq);
+
+        let mut st = State::open(&tmp.path().join("state"))?;
+        let runner = &mut Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent;
+        runner.mock_models = Some(json!([{
+            "model": "fixture-predict",
+            "displayName": "Predict",
+            "hidden": false,
+            "isDefault": true,
+            "defaultReasoningEffort": "low",
+            "inputModalities": ["text"],
+            "supportedReasoningEfforts": [
+                { "reasoningEffort": "low", "description": "Low" }
+            ]
+        }]));
+        runner.mock_session = Some(Box::new(move |_config, _args, _, _, _, cancel, emit| {
+            let call_no = {
+                let mut guard = seq_seen.lock().expect("seq lock poisoned");
+                *guard += 1;
+                *guard
+            };
+            match call_no {
+                1 => {
+                    emit(json!({
+                        "kind": "usage",
+                        "input": 1_200,
+                        "cached": 900,
+                        "output": 40
+                    }));
+                    emit(json!({
+                        "kind": "turn_status",
+                        "thread": "th-pred-1",
+                        "turnId": "turn-pred-1",
+                        "status": "completed"
+                    }));
+                    Ok(json!({ "suggestion": "运行验证" }).to_string())
+                }
+                2 => {
+                    emit(json!({
+                        "kind": "usage_partial",
+                        "input": 800,
+                        "cached": null,
+                        "output": 20
+                    }));
+                    emit(json!({
+                        "kind": "turn_status",
+                        "thread": "th-pred-2",
+                        "turnId": "turn-pred-2",
+                        "status": "failed"
+                    }));
+                    Err(anyhow::anyhow!("模拟预测调用失败"))
+                }
+                _ => {
+                    cancel.cancel();
+                    emit(json!({
+                        "kind": "turn_status",
+                        "thread": "th-pred-3",
+                        "turnId": "turn-pred-3",
+                        "status": "interrupted"
+                    }));
+                    Err(anyhow::anyhow!("已停止"))
+                }
+            }
+        }));
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES(?1)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, branch, base, lead_config)
+                 VALUES('s_pred_meter', ?1, '测试预测计量', 'main', 'main', ?2)",
+                params![
+                    &root,
+                    json!({
+                        "provider": "codex",
+                        "model": "fixture-predict",
+                        "effort": "low"
+                    })
+                    .to_string(),
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO messages(id, requirement, role, content)
+                 VALUES(1, 's_pred_meter', 'user', '测试消息')",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        let ok_res = request_async(
+            &st,
+            PREDICT_ROUTE,
+            &json!({ "root": &root, "requirement": "s_pred_meter", "requestId": "req-ok" }),
+        )
+        .await?;
+        assert_eq!(ok_res["suggestion"], "运行验证");
+
+        let fail_res = request_async(
+            &st,
+            PREDICT_ROUTE,
+            &json!({ "root": &root, "requirement": "s_pred_meter", "requestId": "req-fail" }),
+        )
+        .await?;
+        assert!(fail_res["suggestion"].is_null());
+
+        let cancel_res = request_async(
+            &st,
+            PREDICT_ROUTE,
+            &json!({ "root": &root, "requirement": "s_pred_meter", "requestId": "req-empty-cancel" }),
+        )
+        .await?;
+        assert!(cancel_res["suggestion"].is_null());
+
+        let retro = crate::retro::request(
+            &st,
+            "/retrospective",
+            &json!({"kind": "repo", "id": "s_pred_meter"}),
+        )?;
+        assert_eq!(retro["metrics"]["leadMs"], 0);
+        assert_eq!(retro["spans"].as_array().unwrap().len(), 0);
+
+        let summary = &retro["metrics"]["tokens"]["breakdown"]["summary"];
+        assert_eq!(summary["records"], 2);
+        assert_eq!(summary["input"], 2_000);
+        assert_eq!(summary["output"], 60);
+        assert_eq!(summary["total"], 2_060);
+        assert!(summary["cached"].is_null());
+        assert!(summary["cacheHitRate"].is_null());
+        assert_eq!(summary["knownCached"], 900);
+        assert_eq!(summary["cachedRecords"], 1);
+        assert_eq!(summary["pairedCacheHitRate"], 0.75);
+
+        let by_role = retro["metrics"]["tokens"]["breakdown"]["byRole"]
+            .as_array()
+            .unwrap();
+        assert_eq!(by_role.len(), 1);
+        assert_eq!(by_role[0]["role"], "predict");
+
+        let by_attempt = retro["metrics"]["tokens"]["breakdown"]["byAttempt"]
+            .as_array()
+            .unwrap();
+        assert_eq!(by_attempt.len(), 2);
+        assert_eq!(by_attempt[0]["attempt"], "predict:req-fail");
+        assert_eq!(by_attempt[1]["attempt"], "predict:req-ok");
         Ok(())
     }
 }
