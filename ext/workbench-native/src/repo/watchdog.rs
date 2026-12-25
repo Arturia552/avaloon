@@ -28,6 +28,12 @@ pub(crate) const DEFAULT_WATCHDOG_SLEEP_TIMEOUT_MS: i64 = 5 * 60 * 1_000;
 pub(crate) const DEFAULT_WATCHDOG_BLOCKER_TIMEOUT_MS: i64 = 3 * 60 * 1_000;
 /// Default minimum interval between timed L1 -> L2 -> L3 escalation steps (1 min).
 pub(crate) const DEFAULT_WATCHDOG_ESCALATION_STEP_MS: i64 = 60 * 1_000;
+/// Default consecutive identical failed commands in one running attempt before Watchdog flags a loop.
+pub(crate) const DEFAULT_WATCHDOG_REPEATED_COMMAND_FAILURE_THRESHOLD: usize = 3;
+/// Default maximum idle duration without progress for a running worker before stall triggers (8 min).
+pub(crate) const DEFAULT_WATCHDOG_ACTIVE_WORKER_STALL_TIMEOUT_MS: i64 = 8 * 60 * 1_000;
+/// Default overflow compact recoveries within a single running attempt before Watchdog intervenes.
+pub(crate) const DEFAULT_WATCHDOG_EXCESSIVE_CONTEXT_ROLLOVER_THRESHOLD: usize = 2;
 
 /// Injectable millisecond wall clock for deterministic Watchdog tests.
 pub(crate) trait Clock: Send + Sync {
@@ -55,6 +61,12 @@ pub(crate) struct WatchdogConfig {
     pub blocker_timeout_ms: i64,
     /// Minimum wait before stepping L1 -> L2 -> L3 on time-based or non-waking incidents.
     pub escalation_step_ms: i64,
+    /// Consecutive identical failed commands in a running attempt before flagging a loop; `0` disables.
+    pub repeated_command_failure_threshold: usize,
+    /// Maximum duration a running worker may go without progress before stall triggers; `<= 0` disables.
+    pub active_worker_stall_timeout_ms: i64,
+    /// Overflow compact recoveries in one running attempt before flagging; `0` disables.
+    pub excessive_context_rollover_threshold: usize,
 }
 
 impl WatchdogConfig {
@@ -65,6 +77,9 @@ impl WatchdogConfig {
             sleep_timeout_ms: DEFAULT_WATCHDOG_SLEEP_TIMEOUT_MS,
             blocker_timeout_ms: DEFAULT_WATCHDOG_BLOCKER_TIMEOUT_MS,
             escalation_step_ms: DEFAULT_WATCHDOG_ESCALATION_STEP_MS,
+            repeated_command_failure_threshold: DEFAULT_WATCHDOG_REPEATED_COMMAND_FAILURE_THRESHOLD,
+            active_worker_stall_timeout_ms: DEFAULT_WATCHDOG_ACTIVE_WORKER_STALL_TIMEOUT_MS,
+            excessive_context_rollover_threshold: DEFAULT_WATCHDOG_EXCESSIVE_CONTEXT_ROLLOVER_THRESHOLD,
         }
     }
 }
@@ -94,9 +109,9 @@ impl WatchdogLevel {
     }
 }
 
-/// Concrete deterministic stall condition detected for a running session.
+/// Concrete deterministic stall or active-idle condition detected for a running session.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum WatchdogIssue {
+pub(crate) enum WatchdogIncident {
     WaitCycle {
         cycle: Vec<String>,
         task_ids: Vec<String>,
@@ -121,9 +136,37 @@ pub(crate) enum WatchdogIssue {
         author_task_id: Option<String>,
         age_ms: i64,
     },
+    RepeatedCommandFailureLoop {
+        task_id: String,
+        task_key: String,
+        attempt: Option<String>,
+        command: String,
+        failure_count: usize,
+    },
+    ActiveWorkerStall {
+        task_id: String,
+        task_key: String,
+        attempt: Option<String>,
+        idle_ms: i64,
+    },
+    ExcessiveContextRollover {
+        task_id: String,
+        task_key: String,
+        attempt: Option<String>,
+        rollover_count: usize,
+    },
 }
 
-impl WatchdogIssue {
+fn truncate_command_excerpt(cmd: &str, max_chars: usize) -> String {
+    let count = cmd.chars().count();
+    if count <= max_chars {
+        return cmd.to_owned();
+    }
+    let prefix: String = cmd.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{prefix}...")
+}
+
+impl WatchdogIncident {
     #[must_use]
     pub(crate) const fn kind(&self) -> &'static str {
         match self {
@@ -132,6 +175,9 @@ impl WatchdogIssue {
             Self::AllSleepingDeadlock { .. } => "all_sleeping_deadlock",
             Self::SleepTimeout { .. } => "sleep_timeout",
             Self::UnresolvedBlocker { .. } => "unresolved_blocker",
+            Self::RepeatedCommandFailureLoop { .. } => "repeated_command_failure_loop",
+            Self::ActiveWorkerStall { .. } => "active_worker_stall",
+            Self::ExcessiveContextRollover { .. } => "excessive_context_rollover",
         }
     }
 
@@ -141,6 +187,25 @@ impl WatchdogIssue {
             self,
             Self::WaitCycle { .. } | Self::OrphanSleep { .. } | Self::AllSleepingDeadlock { .. }
         )
+    }
+
+    #[must_use]
+    pub(crate) const fn is_active_worker(&self) -> bool {
+        matches!(
+            self,
+            Self::RepeatedCommandFailureLoop { .. }
+                | Self::ActiveWorkerStall { .. }
+                | Self::ExcessiveContextRollover { .. }
+        )
+    }
+
+    fn attempt(&self) -> Option<&str> {
+        match self {
+            Self::RepeatedCommandFailureLoop { attempt, .. }
+            | Self::ActiveWorkerStall { attempt, .. }
+            | Self::ExcessiveContextRollover { attempt, .. } => attempt.as_deref(),
+            _ => None,
+        }
     }
 
     const fn blocker_post_id(&self) -> Option<i64> {
@@ -166,6 +231,27 @@ impl WatchdogIssue {
             Self::UnresolvedBlocker { post_id, .. } => {
                 format!("unresolved_blocker:{post_id}")
             }
+            Self::RepeatedCommandFailureLoop {
+                task_id,
+                attempt,
+                command,
+                ..
+            } => format!(
+                "repeated_command_failure_loop:{task_id}:{}:{command}",
+                attempt.as_deref().unwrap_or("-")
+            ),
+            Self::ActiveWorkerStall {
+                task_id, attempt, ..
+            } => format!(
+                "active_worker_stall:{task_id}:{}",
+                attempt.as_deref().unwrap_or("-")
+            ),
+            Self::ExcessiveContextRollover {
+                task_id, attempt, ..
+            } => format!(
+                "excessive_context_rollover:{task_id}:{}",
+                attempt.as_deref().unwrap_or("-")
+            ),
         }
     }
 
@@ -179,6 +265,9 @@ impl WatchdogIssue {
             Self::UnresolvedBlocker { author_task_id, .. } => {
                 author_task_id.iter().cloned().collect()
             }
+            Self::RepeatedCommandFailureLoop { task_id, .. }
+            | Self::ActiveWorkerStall { task_id, .. }
+            | Self::ExcessiveContextRollover { task_id, .. } => vec![task_id.clone()],
         }
     }
 
@@ -190,6 +279,9 @@ impl WatchdogIssue {
             | Self::AllSleepingDeadlock { task_keys, .. }
             | Self::SleepTimeout { task_keys, .. } => task_keys.clone(),
             Self::UnresolvedBlocker { author_key, .. } => vec![author_key.clone()],
+            Self::RepeatedCommandFailureLoop { task_key, .. }
+            | Self::ActiveWorkerStall { task_key, .. }
+            | Self::ExcessiveContextRollover { task_key, .. } => vec![task_key.clone()],
         }
     }
 
@@ -234,15 +326,37 @@ impl WatchdogIssue {
                 "检测到未决 blocker：帖子 #{post_id}（来自 {author_key}）已滞留 {} 秒未获裁决或回复",
                 age_ms / 1_000
             ),
+            Self::RepeatedCommandFailureLoop {
+                task_key,
+                command,
+                failure_count,
+                ..
+            } => format!(
+                "检测到重复失败命令空转：任务 {task_key} 已连续 {failure_count} 次执行 `{}` 失败",
+                truncate_command_excerpt(command, 120)
+            ),
+            Self::ActiveWorkerStall {
+                task_key, idle_ms, ..
+            } => format!(
+                "检测到活跃任务无进展停滞：任务 {task_key} 已持续 {} 秒无新进展",
+                idle_ms / 1_000
+            ),
+            Self::ExcessiveContextRollover {
+                task_key,
+                rollover_count,
+                ..
+            } => format!(
+                "检测到高频上下文超限恢复：任务 {task_key} 当前轮次已连续触发 {rollover_count} 次超限紧凑恢复"
+            ),
         }
     }
 }
 
-/// Result returned when [`Watchdog::check_session`] takes an action.
+/// Result returned when [`check_session`] or [`scan_session`] takes an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WatchdogAction {
     pub level: WatchdogLevel,
-    pub issue: WatchdogIssue,
+    pub issue: WatchdogIncident,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +367,8 @@ struct IncidentState {
     last_action_at: i64,
     l1_woke_tasks: bool,
     l2_escalated: bool,
+    is_active_worker: bool,
+    attempt: Option<String>,
     involved_task_ids: Vec<String>,
     blocker_post_id: Option<i64>,
 }
@@ -260,7 +376,7 @@ struct IncidentState {
 impl IncidentState {
     fn new(
         rev: i64,
-        issue: &WatchdogIssue,
+        issue: &WatchdogIncident,
         level: WatchdogLevel,
         now_ms: i64,
         l1_woke_tasks: bool,
@@ -273,6 +389,8 @@ impl IncidentState {
             last_action_at: now_ms,
             l1_woke_tasks,
             l2_escalated,
+            is_active_worker: issue.is_active_worker(),
+            attempt: issue.attempt().map(str::to_owned),
             involved_task_ids: issue.involved_task_ids(),
             blocker_post_id: issue.blocker_post_id(),
         }
@@ -527,60 +645,129 @@ pub(crate) fn on_transition(st: &Arc<State>, root: &str, session_id: &str) {
     }
 }
 
+/// Returns all running non-read-only sessions with sleeping/running tasks or active worker blockers
+/// that need periodic Watchdog inspection.
+///
+/// # Errors
+/// Returns an error if querying active sessions from SQLite fails.
+pub(crate) fn find_sessions_needing_scan(db: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT s.root, s.id
+         FROM sessions s
+         WHERE s.state = 'running'
+           AND s.read_only = 0
+           AND s.plan IS NULL
+           AND s.candidate IS NULL
+           AND (
+               EXISTS(
+                   SELECT 1 FROM tasks t
+                   WHERE t.requirement = s.id AND t.enabled = 1 AND t.state IN ('sleeping', 'running')
+               )
+               OR EXISTS(
+                   SELECT 1 FROM board_posts p
+                   WHERE p.requirement = s.id
+                     AND p.kind = 'blocker'
+                     AND p.author_kind = 'worker'
+                     AND NOT EXISTS(
+                         SELECT 1 FROM board_posts newer
+                         WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+                     )
+               )
+           )
+         ORDER BY s.rowid ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Runs a full Watchdog scan (structural, timed, and active-worker detectors) for one session.
+///
+/// # Errors
+/// Returns an error if SQLite inspection or intervention persistence fails.
+pub(crate) fn scan_session(
+    st: &Arc<State>,
+    root: &str,
+    session_id: &str,
+) -> Result<Option<WatchdogAction>> {
+    check_session(st, root, session_id, true)
+}
+
 /// Runs one lightweight periodic sweep across all running non-read-only sessions that have
-/// sleeping tasks or active worker blockers.
+/// sleeping tasks, active running tasks, or active worker blockers.
 ///
 /// # Errors
 /// Returns an error if querying active sessions from SQLite fails.
 pub(crate) fn scan_once(st: &Arc<State>) -> Result<Vec<(String, WatchdogAction)>> {
-    let candidates: Vec<(String, String)> = st.read(|db| {
-        let mut stmt = db.prepare_cached(
-            "SELECT s.root, s.id
-             FROM sessions s
-             WHERE s.state = 'running'
-               AND s.read_only = 0
-               AND s.plan IS NULL
-               AND s.candidate IS NULL
-               AND (
-                   EXISTS(
-                       SELECT 1 FROM tasks t
-                       WHERE t.requirement = s.id AND t.enabled = 1 AND t.state = 'sleeping'
-                   )
-                   OR EXISTS(
-                       SELECT 1 FROM board_posts p
-                       WHERE p.requirement = s.id
-                         AND p.kind = 'blocker'
-                         AND p.author_kind = 'worker'
-                         AND NOT EXISTS(
-                             SELECT 1 FROM board_posts newer
-                             WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
-                         )
-                   )
-               )
-             ORDER BY s.rowid ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })?;
-
+    let candidates = st.read(find_sessions_needing_scan)?;
     let mut actions = Vec::new();
     for (root, session_id) in candidates {
-        if let Some(action) = check_session(st, &root, &session_id, true)? {
+        if let Some(action) = scan_session(st, &root, &session_id)? {
             actions.push((session_id, action));
         }
     }
     Ok(actions)
 }
 
+#[derive(Debug, Clone)]
+struct RunningTaskRuntime {
+    id: String,
+    key: String,
+    attempt: Option<String>,
+    stopping: bool,
+}
+
 struct SessionObservation {
     rev: i64,
     tasks: Vec<board::ActiveTask>,
+    running_tasks: Vec<RunningTaskRuntime>,
     cursors: HashMap<String, board::BoardCursor>,
     has_sleeping: bool,
+    has_running: bool,
     has_worker_blocker: bool,
-    issue: Option<WatchdogIssue>,
+    coordinator_busy: bool,
+    issue: Option<WatchdogIncident>,
+}
+
+fn load_running_tasks(
+    db: &Connection,
+    session_id: &str,
+    tasks: &[board::ActiveTask],
+) -> Result<Vec<RunningTaskRuntime>> {
+    let mut meta_by_id: HashMap<String, (Option<String>, String)> = HashMap::new();
+    let mut stmt = db.prepare_cached(
+        "SELECT id, current_attempt, stage
+         FROM tasks
+         WHERE requirement = ?1 AND enabled = 1 AND state = 'running'",
+    )?;
+    for row in stmt.query_map([session_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (id, attempt, stage) = row?;
+        meta_by_id.insert(id, (attempt, stage));
+    }
+
+    let mut out = Vec::new();
+    for task in tasks {
+        if task.state != "running" {
+            continue;
+        }
+        let (attempt, stage) = meta_by_id.remove(&task.id).unwrap_or_default();
+        let stopping = matches!(stage.as_str(), "自动核验执行者停止" | "等待执行者停止");
+        out.push(RunningTaskRuntime {
+            id: task.id.clone(),
+            key: task.key.clone(),
+            attempt: attempt.filter(|s| !s.is_empty()),
+            stopping,
+        });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
 }
 
 fn observe_session(
@@ -612,6 +799,7 @@ fn observe_session(
 
     let rev = r["rev"].as_i64().context("缺少会话版本")?;
     let tasks = board::load_active_tasks(db, session_id)?;
+    let running_tasks = load_running_tasks(db, session_id, &tasks)?;
 
     let mut cursors = HashMap::new();
     for cur in board::list_cursors(db, session_id)? {
@@ -619,6 +807,7 @@ fn observe_session(
     }
 
     let has_sleeping = tasks.iter().any(|t| t.state == "sleeping");
+    let has_running = !running_tasks.is_empty();
     let has_worker_blocker: bool = db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM board_posts p
@@ -653,9 +842,12 @@ fn observe_session(
         return Ok(Some(SessionObservation {
             rev,
             tasks,
+            running_tasks,
             cursors,
             has_sleeping,
+            has_running,
             has_worker_blocker,
+            coordinator_busy: true,
             issue: None,
         }));
     }
@@ -666,6 +858,7 @@ fn observe_session(
             db,
             session_id,
             &tasks,
+            &running_tasks,
             &cursors,
             now_ms,
             config,
@@ -676,9 +869,12 @@ fn observe_session(
     Ok(Some(SessionObservation {
         rev,
         tasks,
+        running_tasks,
         cursors,
         has_sleeping,
+        has_running,
         has_worker_blocker,
+        coordinator_busy: false,
         issue,
     }))
 }
@@ -686,7 +882,7 @@ fn observe_session(
 fn detect_structural_issue(
     tasks: &[board::ActiveTask],
     cursors: &HashMap<String, board::BoardCursor>,
-) -> Option<WatchdogIssue> {
+) -> Option<WatchdogIncident> {
     let by_key: BTreeMap<&str, &board::ActiveTask> =
         tasks.iter().map(|t| (t.key.as_str(), t)).collect();
 
@@ -701,7 +897,7 @@ fn detect_structural_issue(
             .iter()
             .filter_map(|k| by_key.get(k.as_str()).map(|t| t.id.clone()))
             .collect();
-        return Some(WatchdogIssue::WaitCycle { cycle, task_ids });
+        return Some(WatchdogIncident::WaitCycle { cycle, task_ids });
     }
 
     let running_count = tasks.iter().filter(|t| t.state == "running").count();
@@ -748,7 +944,7 @@ fn detect_structural_issue(
     }
     if !orphan_keys.is_empty() {
         orphan_keys.sort();
-        return Some(WatchdogIssue::OrphanSleep {
+        return Some(WatchdogIncident::OrphanSleep {
             task_ids: orphan_ids,
             task_keys: orphan_keys,
             dead_targets: dead_targets.into_iter().collect(),
@@ -771,7 +967,7 @@ fn detect_structural_issue(
                 .iter()
                 .filter_map(|k| by_key.get(k.as_str()).map(|t| t.id.clone()))
                 .collect();
-            return Some(WatchdogIssue::AllSleepingDeadlock {
+            return Some(WatchdogIncident::AllSleepingDeadlock {
                 task_ids,
                 task_keys,
             });
@@ -912,15 +1108,248 @@ fn is_wait_target_alive(
     alive
 }
 
+fn normalize_command_signature(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandOutcomeKind {
+    Running,
+    Failed,
+    NonFailed,
+}
+
+struct RecordedCommand {
+    command: String,
+    state: CommandOutcomeKind,
+}
+
+struct TaskRuntimeStats {
+    overflow_rollover_count: usize,
+    trailing_failed_command: Option<(String, usize)>,
+    last_progress_at: Option<i64>,
+}
+
+fn collect_running_task_stats(
+    db: &Connection,
+    session_id: &str,
+    task: &RunningTaskRuntime,
+) -> Result<TaskRuntimeStats> {
+    let mut stmt = db.prepare_cached(
+        "SELECT at, event
+         FROM timeline
+         WHERE requirement = ?1
+           AND task = ?2
+           AND ((?3 IS NOT NULL AND attempt = ?3) OR (?3 IS NULL AND attempt IS NULL))
+         ORDER BY id ASC",
+    )?;
+    let mut rows = stmt.query(params![session_id, &task.id, task.attempt.as_deref()])?;
+
+    let mut attempt_started_at: Option<i64> = None;
+    let mut last_progress_at: Option<i64> = None;
+    let mut compact_recovery_events = 0_usize;
+    let mut max_recovery_count = 0_usize;
+    let mut commands: Vec<RecordedCommand> = Vec::new();
+    let mut command_by_op: HashMap<String, usize> = HashMap::new();
+
+    while let Some(row) = rows.next()? {
+        let at: i64 = row.get(0)?;
+        let raw_event = row.get_ref(1)?.as_str()?;
+        let Ok(ev) = serde_json::from_str::<serde_json::Value>(raw_event) else {
+            continue;
+        };
+        let kind = ev["kind"].as_str().unwrap_or("");
+        attempt_started_at = Some(attempt_started_at.map_or(at, |prev| prev.min(at)));
+
+        let is_bookkeeping = matches!(
+            kind,
+            "usage"
+                | "context_usage"
+                | "acp"
+                | "thread"
+                | "codex_fork"
+                | "turn_status"
+                | "watchdog"
+        );
+        if !is_bookkeeping {
+            last_progress_at = Some(last_progress_at.map_or(at, |prev| prev.max(at)));
+        }
+
+        if kind == "worker_context_rollover" {
+            let trigger = ev["trigger"].as_str();
+            let recovery_count = ev["recoveryCount"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let is_overflow_recovery = trigger == Some("compact_recovery")
+                || (trigger != Some("proactive") && recovery_count > 0);
+            if is_overflow_recovery {
+                compact_recovery_events += 1;
+                max_recovery_count = max_recovery_count.max(recovery_count);
+            }
+        } else if kind == "command" {
+            let command = ev["command"]
+                .as_str()
+                .map(normalize_command_signature)
+                .unwrap_or_default();
+            let state = match ev["outcome"].as_str() {
+                Some("failed") => CommandOutcomeKind::Failed,
+                Some(_) => CommandOutcomeKind::NonFailed,
+                None => match ev["exit"].as_i64() {
+                    Some(0) => CommandOutcomeKind::NonFailed,
+                    Some(_) => CommandOutcomeKind::Failed,
+                    None => CommandOutcomeKind::Running,
+                },
+            };
+            if let Some(op) = ev["op"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(&idx) = command_by_op.get(op) {
+                    if !command.is_empty() {
+                        commands[idx].command = command;
+                    }
+                    commands[idx].state = state;
+                } else {
+                    let idx = commands.len();
+                    command_by_op.insert(op.to_owned(), idx);
+                    commands.push(RecordedCommand { command, state });
+                }
+            } else {
+                commands.push(RecordedCommand { command, state });
+            }
+        }
+    }
+
+    let last_board_post_at: Option<i64> = db.query_row(
+        "SELECT max(created_at)
+         FROM board_posts
+         WHERE requirement = ?1
+           AND author_task_id = ?2
+           AND (?3 IS NULL OR author_attempt IS NULL OR author_attempt = ?3)",
+        params![session_id, &task.id, task.attempt.as_deref()],
+        |r| r.get(0),
+    )?;
+    if let Some(post_at) = last_board_post_at {
+        last_progress_at = Some(last_progress_at.map_or(post_at, |prev| prev.max(post_at)));
+    }
+
+    let mut trailing_failed_command: Option<(String, usize)> = None;
+    for entry in commands.iter().rev() {
+        match entry.state {
+            CommandOutcomeKind::Running => continue,
+            CommandOutcomeKind::NonFailed => break,
+            CommandOutcomeKind::Failed => {
+                if entry.command.is_empty() {
+                    break;
+                }
+                match &mut trailing_failed_command {
+                    None => {
+                        trailing_failed_command = Some((entry.command.clone(), 1));
+                    }
+                    Some((cmd, count)) if *cmd == entry.command => {
+                        *count += 1;
+                    }
+                    Some(_) => break,
+                }
+            }
+        }
+    }
+
+    Ok(TaskRuntimeStats {
+        overflow_rollover_count: compact_recovery_events.max(max_recovery_count),
+        trailing_failed_command,
+        last_progress_at: last_progress_at.or(attempt_started_at),
+    })
+}
+
+fn detect_active_worker_issue(
+    db: &Connection,
+    session_id: &str,
+    running_tasks: &[RunningTaskRuntime],
+    now_ms: i64,
+    config: &WatchdogConfig,
+) -> Result<Option<WatchdogIncident>> {
+    if running_tasks.is_empty()
+        || (config.excessive_context_rollover_threshold == 0
+            && config.repeated_command_failure_threshold == 0
+            && config.active_worker_stall_timeout_ms <= 0)
+    {
+        return Ok(None);
+    }
+
+    let mut collected: Vec<(&RunningTaskRuntime, TaskRuntimeStats)> = Vec::new();
+    for task in running_tasks {
+        if task.stopping {
+            continue;
+        }
+        let stats = collect_running_task_stats(db, session_id, task)?;
+        collected.push((task, stats));
+    }
+
+    if config.excessive_context_rollover_threshold > 0 {
+        for (task, stats) in &collected {
+            if stats.overflow_rollover_count >= config.excessive_context_rollover_threshold {
+                return Ok(Some(WatchdogIncident::ExcessiveContextRollover {
+                    task_id: task.id.clone(),
+                    task_key: task.key.clone(),
+                    attempt: task.attempt.clone(),
+                    rollover_count: stats.overflow_rollover_count,
+                }));
+            }
+        }
+    }
+
+    if config.repeated_command_failure_threshold > 0 {
+        for (task, stats) in &collected {
+            if let Some((command, failure_count)) = &stats.trailing_failed_command
+                && *failure_count >= config.repeated_command_failure_threshold
+            {
+                return Ok(Some(WatchdogIncident::RepeatedCommandFailureLoop {
+                    task_id: task.id.clone(),
+                    task_key: task.key.clone(),
+                    attempt: task.attempt.clone(),
+                    command: command.clone(),
+                    failure_count: *failure_count,
+                }));
+            }
+        }
+    }
+
+    if config.active_worker_stall_timeout_ms > 0 {
+        let mut worst: Option<(&RunningTaskRuntime, i64)> = None;
+        for (task, stats) in &collected {
+            let Some(last_at) = stats.last_progress_at else {
+                continue;
+            };
+            let idle_ms = now_ms.saturating_sub(last_at).max(0);
+            if idle_ms >= config.active_worker_stall_timeout_ms
+                && worst.is_none_or(|(_, best_idle)| idle_ms > best_idle)
+            {
+                worst = Some((task, idle_ms));
+            }
+        }
+        if let Some((task, idle_ms)) = worst {
+            return Ok(Some(WatchdogIncident::ActiveWorkerStall {
+                task_id: task.id.clone(),
+                task_key: task.key.clone(),
+                attempt: task.attempt.clone(),
+                idle_ms,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn detect_timed_issue(
     db: &Connection,
     session_id: &str,
     tasks: &[board::ActiveTask],
+    running_tasks: &[RunningTaskRuntime],
     cursors: &HashMap<String, board::BoardCursor>,
     now_ms: i64,
     config: &WatchdogConfig,
     has_worker_blocker: bool,
-) -> Result<Option<WatchdogIssue>> {
+) -> Result<Option<WatchdogIncident>> {
     // 4. Timed-out sleeping tasks.
     let mut timed_out: Vec<(&board::ActiveTask, i64)> = Vec::new();
     for task in tasks {
@@ -943,75 +1372,74 @@ fn detect_timed_issue(
         let oldest_wait_ms = timed_out.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
         let task_ids = timed_out.iter().map(|(t, _)| t.id.clone()).collect();
         let task_keys = timed_out.iter().map(|(t, _)| t.key.clone()).collect();
-        return Ok(Some(WatchdogIssue::SleepTimeout {
+        return Ok(Some(WatchdogIncident::SleepTimeout {
             task_ids,
             task_keys,
             oldest_wait_ms,
         }));
     }
 
-    if !has_worker_blocker {
-        return Ok(None);
-    }
-
     // 5. Unresolved worker blockers exceeding blocker_timeout_ms.
-    let active = board::read_posts(
-        db,
-        session_id,
-        &board::BoardReadQuery {
-            include_superseded: false,
-            limit: Some(board::MAX_READ_LIMIT),
-            ..Default::default()
-        },
-    )?;
-    let task_by_id: HashMap<&str, &board::ActiveTask> =
-        tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-    for (idx, post) in active.posts.iter().enumerate() {
-        if post.kind != board::BoardPostKind::Blocker
-            || post.author_kind != board::BoardAuthorKind::Worker
-        {
-            continue;
-        }
-        let age_ms = now_ms.saturating_sub(post.created_at);
-        if age_ms < config.blocker_timeout_ms {
-            continue;
-        }
-        if let Some(tid) = post.author_task_id.as_deref() {
-            match task_by_id.get(tid) {
-                None => continue,
-                Some(task) if task.state == "artifact_ready" => continue,
-                Some(_) => {}
+    if has_worker_blocker {
+        let active = board::read_posts(
+            db,
+            session_id,
+            &board::BoardReadQuery {
+                include_superseded: false,
+                limit: Some(board::MAX_READ_LIMIT),
+                ..Default::default()
+            },
+        )?;
+        let task_by_id: HashMap<&str, &board::ActiveTask> =
+            tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+        for (idx, post) in active.posts.iter().enumerate() {
+            if post.kind != board::BoardPostKind::Blocker
+                || post.author_kind != board::BoardAuthorKind::Worker
+            {
+                continue;
             }
-        }
-        let resolved = active.posts[idx + 1..].iter().any(|later| {
-            if later.author_key == post.author_key {
-                return false;
+            let age_ms = now_ms.saturating_sub(post.created_at);
+            if age_ms < config.blocker_timeout_ms {
+                continue;
             }
-            if later.reply_to == Some(post.id) {
-                return true;
+            if let Some(tid) = post.author_task_id.as_deref() {
+                match task_by_id.get(tid) {
+                    None => continue,
+                    Some(task) if task.state == "artifact_ready" => continue,
+                    Some(_) => {}
+                }
             }
-            matches!(
-                later.author_kind,
-                board::BoardAuthorKind::Coordinator | board::BoardAuthorKind::User
-            ) && matches!(
-                later.kind,
-                board::BoardPostKind::Decision
-                    | board::BoardPostKind::Contract
-                    | board::BoardPostKind::Answer
-            ) && (later.mentions.is_empty()
-                || later.mentions.iter().any(|m| m == &post.author_key))
-        });
-        if !resolved {
-            return Ok(Some(WatchdogIssue::UnresolvedBlocker {
-                post_id: post.id,
-                author_key: post.author_key.clone(),
-                author_task_id: post.author_task_id.clone(),
-                age_ms,
-            }));
+            let resolved = active.posts[idx + 1..].iter().any(|later| {
+                if later.author_key == post.author_key {
+                    return false;
+                }
+                if later.reply_to == Some(post.id) {
+                    return true;
+                }
+                matches!(
+                    later.author_kind,
+                    board::BoardAuthorKind::Coordinator | board::BoardAuthorKind::User
+                ) && matches!(
+                    later.kind,
+                    board::BoardPostKind::Decision
+                        | board::BoardPostKind::Contract
+                        | board::BoardPostKind::Answer
+                ) && (later.mentions.is_empty()
+                    || later.mentions.iter().any(|m| m == &post.author_key))
+            });
+            if !resolved {
+                return Ok(Some(WatchdogIncident::UnresolvedBlocker {
+                    post_id: post.id,
+                    author_key: post.author_key.clone(),
+                    author_task_id: post.author_task_id.clone(),
+                    age_ms,
+                }));
+            }
         }
     }
 
-    Ok(None)
+    // 6-8. Active running worker idle/loop/rollover detection.
+    detect_active_worker_issue(db, session_id, running_tasks, now_ms, config)
 }
 
 fn incident_resolved(
@@ -1019,25 +1447,44 @@ fn incident_resolved(
     session_id: &str,
     incident: &IncidentState,
     obs: &SessionObservation,
+    checked_timed: bool,
 ) -> Result<bool> {
     if obs.rev != incident.rev {
         return Ok(true);
+    }
+    if obs.coordinator_busy {
+        return Ok(false);
+    }
+    if incident.is_active_worker {
+        if checked_timed {
+            return Ok(true);
+        }
+        let still_same_running_attempt = incident.involved_task_ids.iter().all(|tid| {
+            obs.running_tasks
+                .iter()
+                .any(|rt| &rt.id == tid && !rt.stopping && rt.attempt == incident.attempt)
+        });
+        return Ok(!still_same_running_attempt);
     }
     if let Some(post_id) = incident.blocker_post_id {
         let still_open = detect_timed_issue(
             db,
             session_id,
             &obs.tasks,
+            &[],
             &obs.cursors,
             i64::MAX / 4,
             &WatchdogConfig {
                 sleep_timeout_ms: i64::MAX,
                 blocker_timeout_ms: 0,
+                repeated_command_failure_threshold: 0,
+                active_worker_stall_timeout_ms: 0,
+                excessive_context_rollover_threshold: 0,
                 ..WatchdogConfig::default()
             },
             obs.has_worker_blocker,
         )?
-        .is_some_and(|issue| matches!(issue, WatchdogIssue::UnresolvedBlocker { post_id: id, .. } if id == post_id));
+        .is_some_and(|issue| matches!(issue, WatchdogIncident::UnresolvedBlocker { post_id: id, .. } if id == post_id));
         return Ok(!still_open);
     }
     if incident.involved_task_ids.is_empty() {
@@ -1058,7 +1505,7 @@ fn record_watchdog_post(
     session_id: &str,
     rev: i64,
     level: WatchdogLevel,
-    issue: &WatchdogIssue,
+    issue: &WatchdogIncident,
     fp: &str,
     summary: &str,
     kind: board::BoardPostKind,
@@ -1094,6 +1541,7 @@ fn record_watchdog_post(
             "level": level.as_str(),
             "rev": rev,
             "issue": issue.kind(),
+            "incident": issue.kind(),
             "fingerprint": fp,
             "postId": post.id,
             "summary": summary,
@@ -1123,19 +1571,19 @@ pub(crate) fn check_session(
             arm_periodic: bool,
         },
         L1 {
-            issue: WatchdogIssue,
+            issue: WatchdogIncident,
             rev: i64,
             nudge_post_id: i64,
             woke_any: bool,
             notify_running: Vec<String>,
         },
         L2 {
-            issue: WatchdogIssue,
+            issue: WatchdogIncident,
             rev: i64,
             blocker_post_id: i64,
         },
         L3 {
-            issue: WatchdogIssue,
+            issue: WatchdogIncident,
             summary: String,
         },
     }
@@ -1168,10 +1616,10 @@ pub(crate) fn check_session(
                     arm_periodic: false,
                 });
             };
-            let arm_periodic = obs.has_sleeping || obs.has_worker_blocker;
+            let arm_periodic = obs.has_sleeping || obs.has_running || obs.has_worker_blocker;
             let Some(issue) = obs.issue.clone() else {
                 let clear = match existing_incident.as_ref() {
-                    Some(inc) => incident_resolved(db, session_id, inc, &obs)?,
+                    Some(inc) => incident_resolved(db, session_id, inc, &obs, check_timed)?,
                     None => false,
                 };
                 return Ok(CommitPlan::None {
@@ -1522,6 +1970,7 @@ mod tests {
             sleep_timeout_ms: 60_000,
             blocker_timeout_ms: 60_000,
             escalation_step_ms: 10_000,
+            ..WatchdogConfig::default()
         };
 
         // 1. Wait cycle: a <-> b even while unrelated c is running.
@@ -1535,7 +1984,7 @@ mod tests {
             let obs = observe_session(db, "/repo", "s1", 10_000, &cfg, false)?.unwrap();
             assert_eq!(
                 obs.issue,
-                Some(WatchdogIssue::WaitCycle {
+                Some(WatchdogIncident::WaitCycle {
                     cycle: vec!["a".into(), "b".into()],
                     task_ids: vec!["t-a".into(), "t-b".into()],
                 })
@@ -1550,7 +1999,7 @@ mod tests {
             seed_task(db, "t-b", "b", &["a"], "waiting")?;
             seed_sleep(db, "t-a", &["b"], 10_000)?;
             let obs = observe_session(db, "/repo", "s1", 10_000, &cfg, false)?.unwrap();
-            assert!(matches!(obs.issue, Some(WatchdogIssue::WaitCycle { .. })));
+            assert!(matches!(obs.issue, Some(WatchdogIncident::WaitCycle { .. })));
             Ok(())
         })?;
 
@@ -1564,7 +2013,7 @@ mod tests {
             let obs = observe_session(db, "/repo", "s1", 10_000, &cfg, false)?.unwrap();
             assert_eq!(
                 obs.issue,
-                Some(WatchdogIssue::OrphanSleep {
+                Some(WatchdogIncident::OrphanSleep {
                     task_ids: vec!["t-a".into()],
                     task_keys: vec!["a".into()],
                     dead_targets: vec!["b".into(), "ghost".into()],
@@ -1586,7 +2035,7 @@ mod tests {
             let obs = observe_session(db, "/repo", "s1", 10_000, &cfg, false)?.unwrap();
             assert_eq!(
                 obs.issue,
-                Some(WatchdogIssue::AllSleepingDeadlock {
+                Some(WatchdogIncident::AllSleepingDeadlock {
                     task_ids: vec!["t-a".into()],
                     task_keys: vec!["a".into()],
                 })
@@ -1604,6 +2053,7 @@ mod tests {
             sleep_timeout_ms: 5_000,
             blocker_timeout_ms: 3_000,
             escalation_step_ms: 2_000,
+            ..WatchdogConfig::default()
         };
         let dir = tempfile::tempdir()?;
         let mut st = State::open(dir.path())?;
@@ -1665,7 +2115,7 @@ mod tests {
         assert_eq!(l1[0].1.level, WatchdogLevel::L1);
         assert!(matches!(
             l1[0].1.issue,
-            WatchdogIssue::UnresolvedBlocker { post_id, .. } if post_id == blocker_id
+            WatchdogIncident::UnresolvedBlocker { post_id, .. } if post_id == blocker_id
         ));
         let mut saw_mention = false;
         while let Ok(topic) = events.try_recv() {
@@ -1745,5 +2195,432 @@ mod tests {
             "watchdog background loop must not hold strong Arc<State>"
         );
         Ok(())
+    }
+
+    fn seed_running_task_with_attempt(
+        db: &Connection,
+        id: &str,
+        key: &str,
+        attempt: &str,
+    ) -> Result<()> {
+        seed_task(db, id, key, &[], "running")?;
+        db.execute(
+            "UPDATE tasks SET current_attempt = ?1, stage = '执行中' WHERE id = ?2",
+            params![attempt, id],
+        )?;
+        Ok(())
+    }
+
+    fn insert_task_timeline(
+        db: &Connection,
+        task_id: &str,
+        attempt: &str,
+        at: i64,
+        event: &serde_json::Value,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO timeline(requirement, task, attempt, at, event)
+             VALUES('s1', ?1, ?2, ?3, ?4)",
+            params![task_id, attempt, at, event.to_string()],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn active_worker_repeated_command_failure_loop_escalates_and_clears_on_success() -> Result<()> {
+        let base_ts = 2_000_000_i64;
+        let clock = Arc::new(ManualClock::new(base_ts));
+        let cfg = WatchdogConfig {
+            scan_interval: Duration::ZERO,
+            escalation_step_ms: 2_000,
+            repeated_command_failure_threshold: 3,
+            active_worker_stall_timeout_ms: 600_000,
+            excessive_context_rollover_threshold: 2,
+            ..WatchdogConfig::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let mut st = State::open(dir.path())?;
+        let lead_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let lead_calls = Arc::clone(&lead_calls);
+            Arc::get_mut(&mut st).expect("fresh state").agent.mock = Some(Box::new(move |_, _, _| {
+                lead_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "intent": "reply",
+                    "title": "已提示",
+                    "message": "继续观察",
+                    "question": null,
+                    "targetTaskId": null,
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "cancelTasks": [],
+                    "tasks": [],
+                    "boardPosts": []
+                })
+                .to_string())
+            }));
+        }
+        st.watchdog.set_clock(clock.clone());
+        st.watchdog.set_config(cfg);
+        let mut events = st.events.subscribe();
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+                 VALUES('s1', '/repo', 'active loop test', 'running', 1, 'main', 'base1')",
+                [],
+            )?;
+            seed_running_task_with_attempt(db, "t-run", "worker-a", "att-1")?;
+            // Two consecutive failures are below threshold (3).
+            insert_task_timeline(
+                db,
+                "t-run",
+                "att-1",
+                base_ts,
+                &json!({"kind": "command", "op": "c1", "command": "cargo test --lib", "outcome": "failed", "exit": 1}),
+            )?;
+            insert_task_timeline(
+                db,
+                "t-run",
+                "att-1",
+                base_ts + 100,
+                &json!({"kind": "command", "op": "c2", "command": "cargo test --lib", "outcome": "failed", "exit": 1}),
+            )?;
+            Ok(())
+        })?;
+
+        // Active running session (without sleeping tasks or blockers) must be discovered by find_sessions_needing_scan.
+        let candidates = st.read(find_sessions_needing_scan)?;
+        assert_eq!(candidates, vec![("/repo".to_owned(), "s1".to_owned())]);
+        assert!(scan_once(&st)?.is_empty());
+
+        // 3rd failure with same op start+finish deduplicates to 1 failure (total 3) and normalizes whitespace.
+        st.write_silent(|db| {
+            insert_task_timeline(
+                db,
+                "t-run",
+                "att-1",
+                base_ts + 200,
+                &json!({"kind": "command", "op": "c3", "command": "cargo   test   --lib", "exit": null}),
+            )?;
+            insert_task_timeline(
+                db,
+                "t-run",
+                "att-1",
+                base_ts + 250,
+                &json!({"kind": "command", "op": "c3", "command": "cargo   test   --lib", "outcome": "failed", "exit": 101}),
+            )?;
+            Ok(())
+        })?;
+
+        let l1 = scan_once(&st)?;
+        assert_eq!(l1.len(), 1);
+        assert_eq!(l1[0].1.level, WatchdogLevel::L1);
+        assert_eq!(
+            l1[0].1.issue,
+            WatchdogIncident::RepeatedCommandFailureLoop {
+                task_id: "t-run".into(),
+                task_key: "worker-a".into(),
+                attempt: Some("att-1".into()),
+                command: "cargo test --lib".into(),
+                failure_count: 3,
+            }
+        );
+
+        let mut saw_mention = false;
+        while let Ok(topic) = events.try_recv() {
+            if topic.starts_with("board_mention:t-run:") {
+                saw_mention = true;
+            }
+        }
+        assert!(saw_mention, "L1 must push live mention to running worker");
+
+        st.read(|db| {
+            let ev: serde_json::Value = db.query_row(
+                "SELECT event FROM timeline WHERE requirement='s1' AND json_extract(event,'$.kind')='watchdog' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(ev["incident"], "repeated_command_failure_loop");
+            assert_eq!(ev["issue"], "repeated_command_failure_loop");
+            assert_eq!(ev["level"], "L1");
+            Ok(())
+        })?;
+
+        // 4th failure within cooldown must NOT reset L1 or re-trigger before escalation_step_ms.
+        st.write_silent(|db| {
+            insert_task_timeline(
+                db,
+                "t-run",
+                "att-1",
+                base_ts + 500,
+                &json!({"kind": "command", "op": "c4", "command": "cargo test --lib", "outcome": "failed", "exit": 1}),
+            )?;
+            Ok(())
+        })?;
+        clock.advance(1_000);
+        assert!(scan_once(&st)?.is_empty());
+
+        // A succeeding command breaks the trailing failure streak and clears the tracked incident cleanly.
+        st.write_silent(|db| {
+            insert_task_timeline(
+                db,
+                "t-run",
+                "att-1",
+                base_ts + 1_200,
+                &json!({"kind": "command", "op": "c5", "command": "cargo test --lib", "outcome": "success", "exit": 0}),
+            )?;
+            Ok(())
+        })?;
+        assert!(scan_once(&st)?.is_empty());
+        assert!(
+            !st.watchdog.has_incident("s1"),
+            "resolving the failing command streak must clear the tracked Watchdog incident"
+        );
+        st.read(|db| {
+            assert_eq!(crate::repo::session(db, "s1")?["state"], "running");
+            Ok(())
+        })?;
+
+        // A fresh repeated failure loop re-enters L1 and escalates to L2 @coordinator after escalation_step_ms.
+        st.write_silent(|db| {
+            for (idx, op) in ["c6", "c7", "c8"].iter().enumerate() {
+                insert_task_timeline(
+                    db,
+                    "t-run",
+                    "att-1",
+                    base_ts + 1_300 + (idx as i64) * 50,
+                    &json!({"kind": "command", "op": op, "command": "cargo clippy", "outcome": "failed", "exit": 1}),
+                )?;
+            }
+            Ok(())
+        })?;
+        let l1_again = scan_once(&st)?;
+        assert_eq!(l1_again.len(), 1);
+        assert_eq!(l1_again[0].1.level, WatchdogLevel::L1);
+        assert_eq!(l1_again[0].1.issue.kind(), "repeated_command_failure_loop");
+
+        clock.advance(2_000);
+        let l2 = scan_once(&st)?;
+        assert_eq!(l2.len(), 1);
+        assert_eq!(l2[0].1.level, WatchdogLevel::L2);
+        assert_eq!(l2[0].1.issue.kind(), "repeated_command_failure_loop");
+        st.drain("s1");
+        assert_eq!(lead_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn active_worker_stall_detects_idle_and_ignores_bookkeeping_only_events() -> Result<()> {
+        let base_ts = 3_000_000_i64;
+        let clock = Arc::new(ManualClock::new(base_ts));
+        let cfg = WatchdogConfig {
+            scan_interval: Duration::ZERO,
+            escalation_step_ms: 2_000,
+            active_worker_stall_timeout_ms: 10_000,
+            ..WatchdogConfig::default()
+        };
+        let (_dir, st) = setup_watchdog_state(clock.clone(), cfg)?;
+
+        st.write_silent(|db| {
+            seed_running_task_with_attempt(db, "t-stall", "worker-s", "att-s1")?;
+            insert_task_timeline(
+                db,
+                "t-stall",
+                "att-s1",
+                base_ts,
+                &json!({"kind": "stage", "text": "执行中"}),
+            )?;
+            Ok(())
+        })?;
+
+        // Bookkeeping events alone do not reset the stall timer.
+        clock.advance(9_999);
+        st.write_silent(|db| {
+            insert_task_timeline(
+                db,
+                "t-stall",
+                "att-s1",
+                base_ts + 8_000,
+                &json!({"kind": "context_usage", "used": 40_000, "size": 200_000}),
+            )?;
+            insert_task_timeline(
+                db,
+                "t-stall",
+                "att-s1",
+                base_ts + 9_000,
+                &json!({"kind": "usage", "input": 1000}),
+            )?;
+            Ok(())
+        })?;
+        assert!(scan_session(&st, "/repo", "s1")?.is_none());
+
+        // Reaching active_worker_stall_timeout_ms triggers L1 ActiveWorkerStall.
+        clock.advance(1);
+        let l1 = scan_session(&st, "/repo", "s1")?.expect("stall L1 action");
+        assert_eq!(l1.level, WatchdogLevel::L1);
+        assert_eq!(
+            l1.issue,
+            WatchdogIncident::ActiveWorkerStall {
+                task_id: "t-stall".into(),
+                task_key: "worker-s".into(),
+                attempt: Some("att-s1".into()),
+                idle_ms: 10_000,
+            }
+        );
+
+        st.read(|db| {
+            let incident: String = db.query_row(
+                "SELECT json_extract(event, '$.incident') FROM timeline
+                 WHERE requirement='s1' AND json_extract(event,'$.kind')='watchdog'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(incident, "active_worker_stall");
+            Ok(())
+        })?;
+
+        // Real progress clears the stall incident on next scan.
+        st.write_silent(|db| {
+            insert_task_timeline(
+                db,
+                "t-stall",
+                "att-s1",
+                base_ts + 10_000,
+                &json!({"kind": "file_change", "files": [{"path": "src/lib.rs", "kind": "update"}]}),
+            )?;
+            Ok(())
+        })?;
+        assert!(scan_session(&st, "/repo", "s1")?.is_none());
+        assert!(!st.watchdog.has_incident("s1"));
+        Ok(())
+    }
+
+    #[test]
+    fn active_worker_excessive_context_rollover_ignores_proactive_and_escalates_to_l3() -> Result<()> {
+        let base_ts = 4_000_000_i64;
+        let clock = Arc::new(ManualClock::new(base_ts));
+        let cfg = WatchdogConfig {
+            scan_interval: Duration::ZERO,
+            escalation_step_ms: 2_000,
+            excessive_context_rollover_threshold: 2,
+            active_worker_stall_timeout_ms: 600_000,
+            ..WatchdogConfig::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let mut st = State::open(dir.path())?;
+        let lead_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let lead_calls = Arc::clone(&lead_calls);
+            Arc::get_mut(&mut st).expect("fresh state").agent.mock = Some(Box::new(move |_, _, _| {
+                lead_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "intent": "reply",
+                    "title": "观察中",
+                    "message": "暂未拆解任务",
+                    "question": null,
+                    "targetTaskId": null,
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "cancelTasks": [],
+                    "tasks": [],
+                    "boardPosts": []
+                })
+                .to_string())
+            }));
+        }
+        st.watchdog.set_clock(clock.clone());
+        st.watchdog.set_config(cfg);
+
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+                 VALUES('s1', '/repo', 'rollover test', 'running', 1, 'main', 'base1')",
+                [],
+            )?;
+            seed_running_task_with_attempt(db, "t-ro", "worker-r", "att-r1")?;
+            // 1 proactive rollover + 1 compact recovery stay below threshold 2.
+            insert_task_timeline(
+                db,
+                "t-ro",
+                "att-r1",
+                base_ts,
+                &json!({"kind": "worker_context_rollover", "trigger": "proactive", "recoveryCount": 0}),
+            )?;
+            insert_task_timeline(
+                db,
+                "t-ro",
+                "att-r1",
+                base_ts + 100,
+                &json!({"kind": "worker_context_rollover", "trigger": "compact_recovery", "recoveryCount": 1}),
+            )?;
+            Ok(())
+        })?;
+        assert!(scan_once(&st)?.is_empty());
+
+        // 2nd compact recovery hits threshold 2 -> L1 -> L2 -> L3.
+        st.write_silent(|db| {
+            insert_task_timeline(
+                db,
+                "t-ro",
+                "att-r1",
+                base_ts + 200,
+                &json!({"kind": "worker_context_rollover", "trigger": "compact_recovery", "recoveryCount": 2}),
+            )?;
+            Ok(())
+        })?;
+
+        let l1 = scan_once(&st)?;
+        assert_eq!(l1.len(), 1);
+        assert_eq!(l1[0].1.level, WatchdogLevel::L1);
+        assert_eq!(
+            l1[0].1.issue,
+            WatchdogIncident::ExcessiveContextRollover {
+                task_id: "t-ro".into(),
+                task_key: "worker-r".into(),
+                attempt: Some("att-r1".into()),
+                rollover_count: 2,
+            }
+        );
+
+        clock.advance(2_000);
+        let l2 = scan_once(&st)?;
+        assert_eq!(l2.len(), 1);
+        assert_eq!(l2[0].1.level, WatchdogLevel::L2);
+        st.drain("s1");
+        assert_eq!(lead_calls.load(Ordering::SeqCst), 1);
+
+        let state_after_l2 = st.read(|db| Ok(crate::repo::session(db, "s1")?["state"].clone()))?;
+        if state_after_l2 == "running" {
+            let l3 = scan_once(&st)?;
+            assert_eq!(l3.len(), 1);
+            assert_eq!(l3[0].1.level, WatchdogLevel::L3);
+        }
+
+        st.read(|db| {
+            let sess = crate::repo::session(db, "s1")?;
+            assert_eq!(sess["state"], "paused");
+            let incidents: Vec<(String, String)> = db
+                .prepare(
+                    "SELECT json_extract(event, '$.level'), json_extract(event, '$.incident')
+                     FROM timeline
+                     WHERE requirement = 's1' AND json_extract(event, '$.kind') = 'watchdog'
+                     ORDER BY id ASC",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                incidents,
+                vec![
+                    ("L1".into(), "excessive_context_rollover".into()),
+                    ("L2".into(), "excessive_context_rollover".into()),
+                    ("L3".into(), "excessive_context_rollover".into()),
+                ]
+            );
+            Ok(())
+        })
     }
 }

@@ -1235,6 +1235,7 @@ mod board_lifecycle_tests {
             sleep_timeout_ms: 60_000,
             blocker_timeout_ms: 60_000,
             escalation_step_ms: 10_000,
+            ..WatchdogConfig::default()
         });
         seed_running_session(
             &st,

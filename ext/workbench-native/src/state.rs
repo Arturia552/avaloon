@@ -972,7 +972,12 @@ impl State {
             AND ((state='running' AND stage='自动核验执行者停止')
               OR (state='resume_failed' AND stage='停止核验暂停')
               OR (state='waiting' AND current_attempt IS NOT NULL AND stage IN ('等待修正续跑','等待公告板新帖续跑')))
-            AND requirement IN (SELECT id FROM sessions WHERE state='running');
+            AND requirement IN (SELECT id FROM sessions WHERE state='running')
+            UNION
+            SELECT s.id AS requirement FROM sessions s
+            WHERE s.state='running' AND s.read_only=0 AND s.plan IS NULL AND s.candidate IS NULL
+              AND EXISTS(SELECT 1 FROM tasks t WHERE t.requirement=s.id AND t.enabled=1 AND t.state='sleeping')
+              AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.requirement=s.id AND t.enabled=1 AND t.state NOT IN ('sleeping','artifact_ready'));
           UPDATE tasks SET state='stopped',stage='已停止' WHERE
             (state='running' AND NOT (stage='自动核验执行者停止' AND enabled=1 AND requirement IN (SELECT requirement FROM recovering_sessions)))
             OR (state='waiting' AND requirement NOT IN (SELECT requirement FROM recovering_sessions)
@@ -2432,6 +2437,105 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
             assert_eq!(cur.sleep_after_post_id, Some(0));
             assert_eq!(cur.sleep_reason.as_deref(), Some("等待协调员确认契约"));
             assert_eq!(cur.sleep_wait_for, vec!["coordinator"]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn startup_recovery_keeps_pure_sleeping_session_running_and_starts_watchdog() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        st.write_silent(|db| {
+            db.execute("INSERT INTO projects(root) VALUES('/repo')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, rev, branch, base) VALUES
+                 ('s-pure-sleep', '/repo', 'pure sleeping recovery', 'running', 1, 'main', 'base1'),
+                 ('s-mixed', '/repo', 'mixed interrupted recovery', 'running', 1, 'main', 'base1')",
+                [],
+            )?;
+            for (id, req, key, state, stage, ordinal) in [
+                ("t-pure-sleep", "s-pure-sleep", "k-sleep", "sleeping", "等待用户确认", 0),
+                ("t-pure-done", "s-pure-sleep", "k-done", "artifact_ready", "已完成", 1),
+                ("t-mix-run", "s-mixed", "k-run", "running", "执行中", 0),
+                ("t-mix-sleep", "s-mixed", "k-msleep", "sleeping", "等待协调员", 1),
+            ] {
+                db.execute(
+                    "INSERT INTO tasks(id, requirement, plan_key, definition, ordinal, state, stage)
+                     VALUES(?1, ?2, ?3, '{}', ?4, ?5, ?6)",
+                    params![id, req, key, ordinal, state, stage],
+                )?;
+            }
+            crate::repo::board::record_sleep_intent(
+                db,
+                &crate::repo::board::BoardSleepInput {
+                    requirement: "s-pure-sleep".into(),
+                    task_id: "t-pure-sleep".into(),
+                    after_post_id: Some(0),
+                    reason: "等待用户补充验收要求".into(),
+                    wait_for: vec!["user".into()],
+                },
+            )?;
+            crate::repo::board::record_sleep_intent(
+                db,
+                &crate::repo::board::BoardSleepInput {
+                    requirement: "s-mixed".into(),
+                    task_id: "t-mix-sleep".into(),
+                    after_post_id: Some(0),
+                    reason: "等待协调员确认".into(),
+                    wait_for: vec!["coordinator".into()],
+                },
+            )?;
+            Ok(())
+        })?;
+        drop(st);
+
+        let restarted = State::open(dir.path())?;
+        restarted.drain("s-pure-sleep");
+        assert!(
+            restarted.watchdog.is_background_running(),
+            "pure sleeping session recovery must arm Watchdog background takeover"
+        );
+        restarted.read(|db| {
+            assert_fk_clean(db)?;
+            let pure_state: String = db.query_row(
+                "SELECT state FROM sessions WHERE id='s-pure-sleep'",
+                [],
+                |r| r.get(0),
+            )?;
+            let mixed_state: String = db.query_row(
+                "SELECT state FROM sessions WHERE id='s-mixed'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(pure_state, "running");
+            assert_eq!(mixed_state, "stopped");
+
+            let pure_tasks: Vec<(String, String)> = db
+                .prepare("SELECT id, state FROM tasks WHERE requirement='s-pure-sleep' ORDER BY ordinal")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                pure_tasks,
+                vec![
+                    ("t-pure-sleep".into(), "sleeping".into()),
+                    ("t-pure-done".into(), "artifact_ready".into()),
+                ]
+            );
+            let cur = crate::repo::board::cursor(db, "s-pure-sleep", "t-pure-sleep")?
+                .expect("pure sleeping cursor preserved");
+            assert!(cur.is_sleeping());
+
+            let mixed_tasks: Vec<(String, String)> = db
+                .prepare("SELECT id, state FROM tasks WHERE requirement='s-mixed' ORDER BY ordinal")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                mixed_tasks,
+                vec![
+                    ("t-mix-run".into(), "stopped".into()),
+                    ("t-mix-sleep".into(), "sleeping".into()),
+                ]
+            );
             Ok(())
         })
     }

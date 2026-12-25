@@ -1,6 +1,10 @@
-import {computed,View} from 'nsh';
-import {Action,IconButton,hapticImpact,layoutSpace,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
-import {canResumeCandidate,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,isControlAction,isTaskActive,shouldDemoteCandidateDelivery,skipFullVerificationOf,type RepoStore,type TaskRow} from '../store/repoStore';
+import {computed,platform,Text,View} from 'nsh';
+import {Action,color,hapticImpact,IconButton,layoutSpace,StatusDot,typeClass,type ActionVariant,type ControlSize,type SymbolName} from '../../shared/ui';
+import {
+  canResumeCandidate,canResumeRequirement,canReviewCandidate,canSimplifyCandidate,canWakeSleepingTask,
+  isControlAction,isRequirementHandedOff,isTaskActive,isTaskSleeping,shouldDemoteCandidateDelivery,skipFullVerificationOf,
+  type RepoStore,type Requirement,type TaskRow
+} from '../store/repoStore';
 
 const waits={
   resume:'正在继续执行',pause:'正在暂停',stop:'正在停止',start:'正在启动开发',
@@ -218,5 +222,113 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
         }</Each>
       </View>
     </If>
+  </If>;
+}
+
+export type RestartSleepingRecoveryState={
+  visible:boolean;
+  sleepingCount:number;
+  stoppedCount:number;
+  canResume:boolean;
+  title:string;
+  description:string;
+  actionLabel:string;
+};
+
+const EMPTY_RESTART_SLEEPING_RECOVERY:RestartSleepingRecoveryState={
+  visible:false,
+  sleepingCount:0,
+  stoppedCount:0,
+  canResume:false,
+  title:'',
+  description:'',
+  actionLabel:'一键继续执行'
+};
+
+export function getRestartSleepingRecoveryState(
+  req:Requirement|undefined,
+  tasks:readonly TaskRow[],
+  options?:{readOnly?:boolean;sessionReadOnly?:boolean}
+):RestartSleepingRecoveryState{
+  if(!req || req.readOnly || options?.sessionReadOnly || isRequirementHandedOff(req)){
+    return EMPTY_RESTART_SLEEPING_RECOVERY;
+  }
+  const exec=req.executionState??req.state;
+  const enabled=tasks.filter(t=>t.requirement===req.id && !!t.enabled);
+  const sleepingFromTasks=enabled.filter(t=>isTaskSleeping(t.state)).length;
+  const sleepingCount=typeof req.sleepingCount==='number'?req.sleepingCount:sleepingFromTasks;
+  const stoppedCount=enabled.filter(t=>t.state==='stopped').length;
+  const isRestartSleeping=req.restartSleepingRecovery===true
+    || (req.restartSleepingRecovery!==false && exec==='stopped' && req.state==='stopped' && sleepingCount>0);
+  if(!isRestartSleeping || sleepingCount<=0){
+    return EMPTY_RESTART_SLEEPING_RECOVERY;
+  }
+  const canResume=!options?.readOnly && canResumeRequirement(req,enabled);
+  const title=`重启后有 ${sleepingCount} 个任务保持休眠`;
+  const description=stoppedCount>0
+    ? `应用重启中断了 ${stoppedCount} 个任务，${sleepingCount} 个休眠任务与公告板游标已保留。点击继续执行将恢复会话、重置 Watchdog 并触发唤醒检查。`
+    : `会话已停止但仍保留 ${sleepingCount} 个休眠任务与公告板游标。点击继续执行将恢复会话、重置 Watchdog 并触发唤醒检查。`;
+  return {
+    visible:true,
+    sleepingCount,
+    stoppedCount,
+    canResume,
+    title,
+    description,
+    actionLabel:'一键继续执行'
+  };
+}
+
+function restartSleepingCardSurface(mobileGlass?:boolean){
+  if(mobileGlass){
+    return {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder};
+  }
+  if(!platform.desktop){
+    return {backgroundColor:color.tintWarning,borderWidth:1,borderColor:color.tintWarningBorder,borderRadius:16};
+  }
+  return {borderWidth:1,borderColor:color.tintWarningBorder};
+}
+
+export function RestartSleepingRecoveryBanner(p:{repo:RepoStore;compact?:boolean;mobileGlass?:boolean}){
+  const r=p.repo;
+  const recovery=computed(()=>getRestartSleepingRecoveryState(
+    r.selectedRequirement(),
+    r.enabledSessionTasks(),
+    {readOnly:r.readOnly(),sessionReadOnly:r.sessionReadOnly()}
+  ));
+  const cardClass=()=>`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass
+    ? 'rounded-xl'
+    : !platform.desktop
+      ? ''
+      : 'rounded-[10px] bg-warning/10');
+  const resumeDisabled=()=>!!r.selectedRequirement()?.stopping || r.disconnected() || r.discussing();
+
+  return <If when={recovery().visible}>
+    <View testID="restart-sleeping-recovery-banner" class={cardClass()} style={restartSleepingCardSurface(p.mobileGlass)}>
+      <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+        <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>
+        <Text class={`flex-1 ${typeClass.caption} font-semibold text-warning`} style={{minWidth:0}}>
+          {recovery().title}
+        </Text>
+      </View>
+      <Text testID="restart-sleeping-recovery-desc" class={`${typeClass.caption} text-foreground/90`} style={{userSelect:'text'}}>
+        {recovery().description}
+      </Text>
+      <If when={!recovery().canResume && !r.readOnly()}>
+        <Text class={`${typeClass.micro} text-muted-foreground`}>
+          请先处理下方需要恢复的任务，再继续执行。
+        </Text>
+      </If>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <If when={recovery().canResume}>
+          <View testID="restart-sleeping-recovery-resume">
+            <CoordinatorAction repo={r} action="resume" variant="primary" size="sm" compact touch={p.compact}
+              disabled={resumeDisabled()} label={recovery().actionLabel}/>
+          </View>
+        </If>
+        <Action variant="secondary" size="sm" compact touch={p.compact} label="查看公告板"
+          onPress={()=>r.openBoardInspector()}/>
+      </View>
+    </View>
   </If>;
 }

@@ -92,6 +92,7 @@ export type Requirement={
   id:string;rev:number;goal:string;state:string;analysis?:string|null;analysisStartedAt?:number|null;plan:string|null;error:string|null;question:(ChoiceQuestion & {mergeCandidate?:string;rev?:number;targetTaskId?:string|null;sourceMessages?:number[]})|null;
   planTasks?:TaskSpec[];discussionPlan?:boolean;analysisSteps?:AnalysisStep[];analysisGroups?:AnalysisGroup[];buildView?:BuildView|null;
   executionState?:string;candidateRun?:string|null;stopping?:boolean;canResume?:boolean;
+  sleepingCount?:number;restartSleepingRecovery?:boolean;
   skipVerification?:boolean;skipModuleVerification?:boolean;skipFullVerification?:boolean;
   reviewerEnabled?:boolean;reviewerConfig?:AgentConfig|null;
   handoffToPc?:string|null;handoffFromPc?:string|null;

@@ -4,7 +4,7 @@ import {formatAccessError} from '../../shared/request';
 import {activityTitle,isAgentOperation,shouldShowWorkspaceBadge,taskWorkspace,type TaskActivity} from '../../shared/tasks';
 import {ReportBody} from '../WorkbenchUI';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
-import {CoordinatorAction,TaskActions} from './CoordinatorAction';
+import {CoordinatorAction,RestartSleepingRecoveryBanner,TaskActions} from './CoordinatorAction';
 import {
   InspectorAttentionBanner,InspectorEmptyCard,TaskStatusHint,TaskWorkspaceBadge,fileKindMeta,formatTaskSleepSummary,
   isTaskDiffable,normalizeRepoPath,splitPathParts,stageToneClass,stripShellWrapper,taskStage
@@ -1703,6 +1703,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
     <AppScroll class="flex-1">
       <View class={`${layoutSpace.cardPad} ${layoutSpace.cardGap}`} style={mobileGlassScrollStyle(p)}>
         <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass}/>
+        <RestartSleepingRecoveryBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass}/>
         <If when={r.sessionReadOnly() && tasks().length>0}>
           <View testID="inspector-tasks-readonly-hint"
             class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}

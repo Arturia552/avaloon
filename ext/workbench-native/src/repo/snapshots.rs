@@ -229,6 +229,25 @@ pub(crate) fn snapshot_response(
             "SELECT t.* FROM tasks t JOIN sessions s ON s.id=t.requirement WHERE s.root=? ORDER BY t.rowid",
             [root],
         )?;
+        let mut sleeping_counts: HashMap<String, usize> = HashMap::new();
+        for task in &tasks {
+            if task["enabled"] == 1
+                && task["state"].as_str() == Some("sleeping")
+                && let Some(rid) = task["requirement"].as_str()
+            {
+                *sleeping_counts.entry(rid.to_owned()).or_insert(0) += 1;
+            }
+        }
+        for r in &mut requirements {
+            let rid = r["id"].as_str().unwrap_or_default();
+            let sleeping_count = sleeping_counts.get(rid).copied().unwrap_or(0);
+            let restart_sleeping_recovery = !r["readOnly"].as_bool().unwrap_or(false)
+                && r["executionState"].as_str() == Some("stopped")
+                && r["state"].as_str() == Some("stopped")
+                && sleeping_count > 0;
+            r["sleepingCount"] = json!(sleeping_count);
+            r["restartSleepingRecovery"] = json!(restart_sleeping_recovery);
+        }
         viewmodel::attach_snapshot_views(&st.snapshot_views, db, root, seq, &mut requirements, &mut tasks)?;
         let spaces = query_spaces(db, st, root, None)?;
         let (pending_memory_count, active_memory_count) = snapshot_memory_counts(db, root)?;
@@ -802,3 +821,72 @@ pub(super) fn truncate_remote_diff(diff: String, budget_bytes: usize) -> Result<
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod restart_sleeping_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_exposes_sleeping_count_and_restart_sleeping_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        st.repos
+            .lock()
+            .expect("repos lock")
+            .insert("root".into(), json!({"root": "root", "branch": "main"}));
+
+        st.write_silent(|db| {
+            db.execute_batch(
+                "INSERT INTO projects VALUES('root');
+                 INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only,analyzing) VALUES
+                   ('s_stopped_sleep','root','重启后休眠','stopped',1,'main','base',0,0),
+                   ('s_running_sleep','root','运行中休眠','running',1,'main','base',0,0),
+                   ('s_stopped_clean','root','普通停止','stopped',1,'main','base',0,0),
+                   ('s_readonly_sleep','root','只读停止','stopped',1,'main','base',1,0),
+                   ('s_stopped_planning','root','分析中停止','stopped',1,'main','base',0,1);
+                 INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled) VALUES
+                   ('t1','s_stopped_sleep','k1','{}',0,'sleeping',1),
+                   ('t2','s_stopped_sleep','k2','{}',1,'stopped',1),
+                   ('t3','s_stopped_sleep','k3','{}',2,'sleeping',0),
+                   ('t4','s_running_sleep','k4','{}',0,'sleeping',1),
+                   ('t5','s_stopped_clean','k5','{}',0,'stopped',1),
+                   ('t6','s_readonly_sleep','k6','{}',0,'sleeping',1),
+                   ('t7','s_stopped_planning','k7','{}',0,'sleeping',1);",
+            )?;
+            Ok(())
+        })?;
+
+        let snap = snapshot(&st, "root")?;
+        let reqs = snap["requirements"]
+            .as_array()
+            .context("requirements array")?;
+        let find = |sid: &str| {
+            reqs.iter()
+                .find(|r| r["id"] == sid)
+                .unwrap_or_else(|| panic!("missing requirement {sid}"))
+        };
+
+        let stopped_sleep = find("s_stopped_sleep");
+        assert_eq!(stopped_sleep["sleepingCount"], 1);
+        assert_eq!(stopped_sleep["restartSleepingRecovery"], true);
+        assert_eq!(stopped_sleep["canResume"], true);
+
+        let running_sleep = find("s_running_sleep");
+        assert_eq!(running_sleep["sleepingCount"], 1);
+        assert_eq!(running_sleep["restartSleepingRecovery"], false);
+
+        let stopped_clean = find("s_stopped_clean");
+        assert_eq!(stopped_clean["sleepingCount"], 0);
+        assert_eq!(stopped_clean["restartSleepingRecovery"], false);
+
+        let readonly_sleep = find("s_readonly_sleep");
+        assert_eq!(readonly_sleep["sleepingCount"], 1);
+        assert_eq!(readonly_sleep["restartSleepingRecovery"], false);
+
+        let stopped_planning = find("s_stopped_planning");
+        assert_eq!(stopped_planning["state"], "planning");
+        assert_eq!(stopped_planning["sleepingCount"], 1);
+        assert_eq!(stopped_planning["restartSleepingRecovery"], false);
+        Ok(())
+    }
+}

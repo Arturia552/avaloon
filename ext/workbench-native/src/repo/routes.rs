@@ -1455,7 +1455,7 @@ pub(crate) fn request_for(
             "resume" => {
                 ensure!(can_resume_tasks(db, &s)?, "请先为暂停的任务选择重试恢复或新开会话");
                 db.execute("UPDATE tasks SET state='waiting',stage='等待依赖' WHERE requirement=? AND enabled=1 AND state='stopped'", [&s])?;
-                db.execute("UPDATE sessions SET state='running' WHERE id=?", [&s])?;
+                db.execute("UPDATE sessions SET state='running',error=NULL WHERE id=?", [&s])?;
                 reset_watchdog = true;
                 schedule_next = true;
             }
@@ -1540,7 +1540,8 @@ pub(crate) fn request_for(
         refresh_meta(st, &root)?;
     }
     if schedule_next {
-        schedule(st, &root, &s)?
+        schedule(st, &root, &s)?;
+        st.watchdog.ensure_started(st);
     }
     let mut next = snapshot_response(st, &root, b, device.is_some())?;
     next["requirement"] = json!(s);
@@ -1659,6 +1660,201 @@ mod board_readonly_route_tests {
                 .prepare("SELECT 1 FROM receipts WHERE id=?")?
                 .exists([&req_id])?;
             assert!(!receipt_exists);
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod restart_sleeping_resume_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn init_temp_git_repo(repo_dir: &Path) -> Result<String> {
+        fs::create_dir_all(repo_dir)?;
+        git(repo_dir, &["init", "-b", "main"])?;
+        fs::write(repo_dir.join("README.md"), "hello\n")?;
+        git(repo_dir, &["add", "."])?;
+        git(
+            repo_dir,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )?;
+        git(repo_dir, &["rev-parse", "HEAD"])
+    }
+
+    fn setup_mock_repo_state() -> Result<(tempfile::TempDir, String, String, Arc<State>)> {
+        let tmp = tempfile::tempdir()?;
+        let repo_dir = tmp.path().join("repo");
+        let base = init_temp_git_repo(&repo_dir)?;
+        let mut st = State::open(&tmp.path().join("state"))?;
+        {
+            let runner = &mut Arc::get_mut(&mut st)
+                .expect("fresh state is unique")
+                .agent;
+            runner.mock_session = Some(Box::new(|_, _, _, _, _, _, _| Ok("任务完成".to_owned())));
+            runner.mock_models = Some(json!([{
+                "model": "fixture-worker",
+                "displayName": "Worker",
+                "hidden": false,
+                "isDefault": true,
+                "defaultReasoningEffort": "low",
+                "inputModalities": ["text", "image"],
+                "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Low"}]
+            }]));
+        }
+        let opened = request(&st, "/open", &json!({"path": repo_dir}))?;
+        let root = field(&opened["repo"], "root")?.to_owned();
+        Ok((tmp, root, base, st))
+    }
+
+    fn seed_sleeping_session(
+        st: &Arc<State>,
+        root: &str,
+        base: &str,
+        sid: &str,
+        session_state: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let limits = st.board_limits();
+        st.write(root, |db| {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,error,skip_module_verification,skip_full_verification)
+                 VALUES(?1,?2,'sleep recovery',?3,1,'main',?4,?5,1,1)",
+                params![sid, root, session_state, base, error],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content) VALUES(?1,'user','继续协作')",
+                [sid],
+            )?;
+            let src = db.last_insert_rowid();
+            let def = json!({
+                "key": "worker-sleep",
+                "title": "休眠任务",
+                "delivery": "读取契约并完成",
+                "dependsOn": [],
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "workspace": "readonly"
+            })
+            .to_string();
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,stage,enabled)
+                 VALUES(?1,?2,?3,'worker-sleep',?4,0,'sleeping','等待公告板回复',1)",
+                params![format!("{sid}-sleep"), sid, src, def],
+            )?;
+            board::record_sleep_intent(
+                db,
+                &board::BoardSleepInput {
+                    requirement: sid.into(),
+                    task_id: format!("{sid}-sleep"),
+                    after_post_id: Some(0),
+                    reason: "等待契约更新".into(),
+                    wait_for: vec!["coordinator".into()],
+                },
+            )?;
+            board::create_post(
+                db,
+                &board::BoardPostInput {
+                    requirement: sid.into(),
+                    rev: Some(1),
+                    author_kind: board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: board::BoardPostKind::Decision,
+                    body: "契约已确认，可以继续".into(),
+                    mentions: vec!["worker-sleep".into()],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &limits,
+            )?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn resume_on_stopped_sleeping_session_resets_watchdog_and_wakes_missed_posts() -> Result<()> {
+        let (_tmp, root, base, st) = setup_mock_repo_state()?;
+        seed_sleeping_session(
+            &st,
+            &root,
+            &base,
+            "s_stopped",
+            "stopped",
+            Some("Watchdog L3 已暂停会话：历史异常"),
+        )?;
+
+        let before = snapshots::snapshot(&st, &root)?;
+        let req_before = before["requirements"]
+            .as_array()
+            .context("requirements")?
+            .iter()
+            .find(|r| r["id"] == "s_stopped")
+            .context("s_stopped before resume")?;
+        assert_eq!(req_before["sleepingCount"], 1);
+        assert_eq!(req_before["restartSleepingRecovery"], true);
+
+        let after = request(
+            &st,
+            "/coordinator",
+            &json!({"root": root, "requirement": "s_stopped", "action": "resume"}),
+        )?;
+        assert!(
+            st.watchdog.is_background_running(),
+            "resume must arm Watchdog background scan"
+        );
+        let req_after = after["requirements"]
+            .as_array()
+            .context("requirements")?
+            .iter()
+            .find(|r| r["id"] == "s_stopped")
+            .context("s_stopped after resume")?;
+        assert_eq!(req_after["restartSleepingRecovery"], false);
+        assert!(req_after["error"].is_null());
+
+        assert!(st.drain_timeout("s_stopped", Duration::from_secs(15)));
+        st.read(|db| {
+            assert_eq!(session(db, "s_stopped")?["state"], "completed");
+            let task_state: String = db.query_row(
+                "SELECT state FROM tasks WHERE id='s_stopped-sleep'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(task_state, "artifact_ready");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn recover_task_sessions_wakes_missed_posts_and_arms_watchdog() -> Result<()> {
+        let (_tmp, root, base, st) = setup_mock_repo_state()?;
+        seed_sleeping_session(&st, &root, &base, "s_recover", "running", None)?;
+
+        worker::recover_task_sessions(&st)?;
+        assert!(
+            st.watchdog.is_background_running(),
+            "recover_task_sessions must arm Watchdog for sleeping sessions"
+        );
+        assert!(st.drain_timeout("s_recover", Duration::from_secs(15)));
+        st.read(|db| {
+            assert_eq!(session(db, "s_recover")?["state"], "completed");
+            let task_state: String = db.query_row(
+                "SELECT state FROM tasks WHERE id='s_recover-sleep'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(task_state, "artifact_ready");
             Ok(())
         })
     }
