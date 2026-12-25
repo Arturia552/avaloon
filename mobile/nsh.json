@@ -1,7 +1,7 @@
 {
   "id": "dev.workbench.mobile",
   "name": "Avalonz",
-  "version": "0.0.11",
+  "version": "0.0.12",
   "build": 60,
   "entry": "App.tsx",
   "icon": "../desktop/icon.png",
