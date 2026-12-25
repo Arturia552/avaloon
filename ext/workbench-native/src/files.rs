@@ -1349,6 +1349,7 @@ pub(crate) fn classify_local_open_target(path: &Path, is_dir: bool) -> LocalOpen
 
 /// Validates an existing canonicalized local path and classifies its safe desktop open action.
 pub(crate) fn classify_local_open_path(path: &Path) -> Result<LocalOpenAction> {
+    ensure!(!path_has_git_dir_component(path), "禁止访问 .git 内部文件");
     let meta = fs::metadata(path).with_context(|| format!("无法访问路径 {}", path.display()))?;
     ensure!(
         meta.is_dir() || meta.is_file(),
@@ -2422,6 +2423,42 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn classify_local_open_path_blocks_git_internals_and_allows_github_and_gitignore() -> Result<()>
+    {
+        let base = tempfile::tempdir()?;
+        let repo = base.path().join("repo");
+        let git_dir = repo.join(".git");
+        let github_dir = repo.join(".github");
+        fs::create_dir_all(&git_dir)?;
+        fs::create_dir_all(&github_dir)?;
+        let git_config = git_dir.join("config");
+        let git_desc = git_dir.join("description.txt");
+        let github_ci = github_dir.join("ci.yml");
+        let gitignore = repo.join(".gitignore");
+        fs::write(&git_config, "[core]\n")?;
+        fs::write(&git_desc, "repo description\n")?;
+        fs::write(&github_ci, "name: CI\n")?;
+        fs::write(&gitignore, "target/\n")?;
+
+        for blocked in [&git_dir, &git_config, &git_desc] {
+            let err = classify_local_open_path(blocked).unwrap_err();
+            assert!(
+                err.to_string().contains("禁止访问 .git 内部文件"),
+                "path {}: {err:#}",
+                blocked.display()
+            );
+        }
+
+        assert_eq!(classify_local_open_path(&github_dir)?, LocalOpenAction::Open);
+        assert_eq!(classify_local_open_path(&github_ci)?, LocalOpenAction::Open);
+        assert_eq!(
+            classify_local_open_path(&gitignore)?,
+            LocalOpenAction::Reveal
+        );
         Ok(())
     }
 }

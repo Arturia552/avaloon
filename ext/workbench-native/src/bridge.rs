@@ -1413,4 +1413,138 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn resolve_local_open_target_blocks_absolute_and_file_url_git_paths_while_allowing_github_and_gitignore()
+    -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let st = State::open(&base.path().join("state"))?;
+
+        let repo = base.path().join("active-repo");
+        let other_repo = base.path().join("other-repo");
+        std::fs::create_dir_all(repo.join(".git"))?;
+        std::fs::create_dir_all(repo.join(".github").join("workflows"))?;
+        std::fs::create_dir_all(other_repo.join(".git"))?;
+        std::fs::create_dir_all(other_repo.join(".github"))?;
+
+        std::fs::write(repo.join(".git").join("config"), "[core]\n")?;
+        std::fs::write(repo.join(".git").join("description.txt"), "active\n")?;
+        std::fs::write(
+            repo.join(".github").join("workflows").join("ci.yml"),
+            "name: CI\n",
+        )?;
+        std::fs::write(repo.join(".gitignore"), "target/\n")?;
+
+        std::fs::write(other_repo.join(".git").join("config"), "[core]\n")?;
+        std::fs::write(other_repo.join(".git").join("description.txt"), "other\n")?;
+        std::fs::write(other_repo.join(".github").join("ci.yml"), "name: Other\n")?;
+        std::fs::write(other_repo.join(".gitignore"), "dist/\n")?;
+
+        let repo_canon = files::canonicalize_local_path(&repo)?;
+        let repo_str = repo_canon.to_string_lossy().into_owned();
+
+        let git_targets = [
+            files::canonicalize_local_path(&repo.join(".git"))?,
+            files::canonicalize_local_path(&repo.join(".git").join("config"))?,
+            files::canonicalize_local_path(&repo.join(".git").join("description.txt"))?,
+            files::canonicalize_local_path(&other_repo.join(".git"))?,
+            files::canonicalize_local_path(&other_repo.join(".git").join("config"))?,
+            files::canonicalize_local_path(&other_repo.join(".git").join("description.txt"))?,
+        ];
+
+        for target in &git_targets {
+            let abs = target.to_string_lossy().into_owned();
+            let file_url = url::Url::from_file_path(target)
+                .expect("git target file url")
+                .to_string();
+            for body in [
+                json!({ "path": abs }),
+                json!({ "path": abs, "root": repo_str }),
+                json!({ "path": file_url }),
+                json!({ "path": file_url, "root": repo_str }),
+            ] {
+                let err = resolve_local_open_target(&st, &body).unwrap_err();
+                assert!(
+                    err.to_string().contains("禁止访问 .git 内部文件"),
+                    "expected .git block for {body}, got: {err:#}"
+                );
+            }
+        }
+
+        // Symlink resolving into `.git` must also be blocked after canonicalization.
+        let link_file = base.path().join("alias.txt");
+        let symlink_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(other_repo.join(".git").join("description.txt"), &link_file)
+                    .is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(
+                    other_repo.join(".git").join("description.txt"),
+                    &link_file,
+                )
+                .is_ok()
+            }
+        };
+        if symlink_created {
+            let err = resolve_local_open_target(
+                &st,
+                &json!({ "path": link_file.to_string_lossy() }),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("禁止访问 .git 内部文件"),
+                "expected symlink .git block, got: {err:#}"
+            );
+        }
+
+        // Non-`.git` dot-paths (`.github`, `.gitignore`) remain allowed for relative, absolute,
+        // and `file://` inputs both inside and outside the active repository.
+        let allowed_cases = [
+            (
+                json!({ "path": ".github", "root": repo_str }),
+                files::canonicalize_local_path(&repo.join(".github"))?,
+                files::LocalOpenAction::Open,
+            ),
+            (
+                json!({ "path": ".github/workflows/ci.yml", "root": repo_str }),
+                files::canonicalize_local_path(&repo.join(".github").join("workflows").join("ci.yml"))?,
+                files::LocalOpenAction::Open,
+            ),
+            (
+                json!({ "path": ".gitignore", "root": repo_str }),
+                files::canonicalize_local_path(&repo.join(".gitignore"))?,
+                files::LocalOpenAction::Reveal,
+            ),
+            (
+                json!({
+                    "path": files::canonicalize_local_path(&other_repo.join(".github").join("ci.yml"))?
+                        .to_string_lossy()
+                }),
+                files::canonicalize_local_path(&other_repo.join(".github").join("ci.yml"))?,
+                files::LocalOpenAction::Open,
+            ),
+            (
+                json!({
+                    "path": url::Url::from_file_path(files::canonicalize_local_path(
+                        &other_repo.join(".gitignore")
+                    )?)
+                    .expect("gitignore url")
+                    .to_string()
+                }),
+                files::canonicalize_local_path(&other_repo.join(".gitignore"))?,
+                files::LocalOpenAction::Reveal,
+            ),
+        ];
+        for (body, expected_path, expected_action) in allowed_cases {
+            let (resolved, action) = resolve_local_open_target(&st, &body)
+                .with_context(|| format!("expected allowed for {body}"))?;
+            assert_eq!(resolved, expected_path, "body {body}");
+            assert_eq!(action, expected_action, "body {body}");
+        }
+
+        Ok(())
+    }
 }
