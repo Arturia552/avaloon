@@ -11,6 +11,7 @@ import {
   stageToneClass,taskActivity,taskStage,taskTone
 } from '../components/inspectorShared';
 import {requirementInlineStatus} from '../components/RepoSidebar';
+import {queuedAttachmentCount,summarizeQueuedMessage} from '../components/NativeQueueTray';
 import {createPeerStore,createScopedPeerRequest} from './peerStore';
 import {boardPostCursor,messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
 import {
@@ -19,7 +20,7 @@ import {
   DIRECT_ROLLBACK_CONFLICT_MARKER,extractDirectRollbackConflict,filterBoardPosts,getMessageAttachments,
   getSessionBoardAttention,getTaskSpec,isControlAction,isTaskActive,isTaskSleeping,pinnedActiveBoardPosts,
   reqStateLabels,requirementStateLabel,shouldDemoteCandidateDelivery,supersededBoardPostMap,
-  type BoardPost,type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement,type TaskDirectSafety,type TaskRow
+  type BoardPost,type QueuedNativeMessage,type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement,type TaskDirectSafety,type TaskRow
 } from './repoStore';
 
 registerNativeEngines({FederationSnapshotStore,SnapshotEngine});
@@ -1724,6 +1725,318 @@ test('direct safety selectors, conflict extraction, rollback force flow, and pro
     expect(store.selectedRequirement()?.candidate).toBe('cand-999');
     expect(store.sessionTasksById().get('t2')?.view?.directSafety?.promoted).toBe(true);
     expect(notices.some(n=>n.tone==='success' && n.message.includes('已转入候选'))).toBe(true);
+  }finally{
+    alive.set(false);
+  }
+});
+
+test('native conversation queue, interrupt, promote, recall draft refill, and delete follow wire contract',async()=>{
+  const root='/repo/native-queue';
+  let seq=1;
+  let nextQueueId=101;
+  let nextMsgId=2;
+  const recorded:Array<Record<string,unknown>>=[];
+
+  let nativeReq:Requirement={
+    id:'r-native',rev:1,readOnly:true,goal:'原生硬打断测试',state:'planning',executionState:'draft',
+    analysis:'att-1',analysisStartedAt:1000,plan:null,error:null,question:null,
+    base:'aaa',branch:'main',candidate:null,dir:null,
+    queuedMessages:[],interrupting:false
+  };
+  let orchReq:Requirement={
+    id:'r-orch',rev:1,readOnly:false,goal:'编排模式对照',state:'planning',executionState:'draft',
+    analysis:'att-o1',analysisStartedAt:1000,plan:null,error:null,question:null,
+    base:'aaa',branch:'main',candidate:null,dir:null
+  };
+  let currentMessages:RepoMessage[]=[
+    {id:1,requirement:'r-native',role:'user',content:'第一轮问题',attachments:'[]',createdAt:1000}
+  ];
+
+  let deferNextDiscuss=false;
+  let releaseDiscuss:(()=>void)|null=null;
+  let failNextDiscuss=false;
+  let deferNextPromote=false;
+  let releasePromote:(()=>void)|null=null;
+
+  const makeSnap=():RepoSnapshot=>({
+    seq,stateHash:'nq-'+seq,
+    repo:{root,branch:'main',head:'aaa',changes:[]},
+    project:{root},spaces:[],tasks:[],timeline:[],boardPosts:[],
+    requirements:[nativeReq,orchReq],
+    messages:currentMessages
+  });
+
+  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
+    const body=rawBody as Record<string,unknown>;
+    if(route==='/projects/migrate' || route==='/projects')return [root] as T;
+    if(route==='/open' || route==='/snapshot')return makeSnap() as T;
+    if(route==='/attachments/preview')return {mime:'image/png',dataUrl:'data:image/png;base64,AA=='} as T;
+    if(route==='/coordinator'){
+      recorded.push(body);
+      const rid=String(body.requirement??'');
+      if(body.action==='discuss'){
+        if(deferNextDiscuss){
+          deferNextDiscuss=false;
+          await new Promise<void>(resolve=>{releaseDiscuss=resolve;});
+        }
+        if(failNextDiscuss){
+          failNextDiscuss=false;
+          throw new Error('队列写入失败');
+        }
+        seq++;
+        if(rid==='r-native' && nativeReq.state==='planning'){
+          if(body.mode==='interrupt'){
+            nativeReq={...nativeReq,interrupting:true};
+            return {...makeSnap(),requirement:'r-native'} as T;
+          }
+          const rawAtts=Array.isArray(body.attachments)?body.attachments as string[]:[];
+          const parsedAtts=rawAtts.map((p,i)=>({
+            name:p.split('/').at(-1)||`f${i}.txt`,
+            path:p.startsWith('mobile-upload/')?p:`repo-file:q-${nextQueueId}-${i}`,
+            mime:p.endsWith('.png')?'image/png':'text/plain',
+            bytes:128
+          }));
+          const qItem:QueuedNativeMessage={
+            id:nextQueueId++,
+            content:String(body.text??''),
+            attachments:JSON.stringify(parsedAtts),
+            parsedAttachments:parsedAtts,
+            createdAt:2000+seq
+          };
+          nativeReq={...nativeReq,queuedMessages:[...(nativeReq.queuedMessages??[]),qItem]};
+          return {...makeSnap(),requirement:'r-native'} as T;
+        }
+        const msg:RepoMessage={
+          id:nextMsgId++,requirement:rid,role:'user',content:String(body.text??''),attachments:'[]',createdAt:3000+seq
+        };
+        currentMessages=[...currentMessages,msg];
+        return {...makeSnap(),requirement:rid} as T;
+      }
+      if(body.action==='recall-queued'){
+        const qid=Number(body.queueId);
+        const target=(nativeReq.queuedMessages??[]).find(item=>item.id===qid);
+        if(!target)throw new Error('排队消息不存在');
+        seq++;
+        nativeReq={...nativeReq,queuedMessages:(nativeReq.queuedMessages??[]).filter(item=>item.id!==qid)};
+        const recalledAttachments=qid===102
+          ? [
+            {name:'log.txt',path:'repo-file:f102',mime:'text/plain',bytes:64},
+            {name:'shot.png',path:'mobile-upload/u2/256/shot.png',mime:'image/png',bytes:256}
+          ]
+          : (target.parsedAttachments??[]);
+        return {
+          ...makeSnap(),
+          requirement:'r-native',
+          recalled:{id:qid,content:target.content,attachments:recalledAttachments}
+        } as T;
+      }
+      if(body.action==='promote-queued'){
+        const qid=Number(body.queueId);
+        if(deferNextPromote){
+          deferNextPromote=false;
+          await new Promise<void>(resolve=>{releasePromote=resolve;});
+        }
+        const target=(nativeReq.queuedMessages??[]).find(item=>item.id===qid);
+        if(!target)throw new Error('排队消息不存在');
+        seq++;
+        const wasPlanning=nativeReq.state==='planning';
+        nativeReq={
+          ...nativeReq,
+          state:'planning',
+          interrupting:wasPlanning,
+          queuedMessages:(nativeReq.queuedMessages??[]).filter(item=>item.id!==qid)
+        };
+        if(!wasPlanning){
+          currentMessages=[...currentMessages,{
+            id:nextMsgId++,requirement:'r-native',role:'user',content:target.content,attachments:target.attachments,createdAt:4000+seq
+          }];
+        }
+        return {...makeSnap(),requirement:'r-native'} as T;
+      }
+      if(body.action==='delete-queued'){
+        const qid=Number(body.queueId);
+        seq++;
+        nativeReq={...nativeReq,queuedMessages:(nativeReq.queuedMessages??[]).filter(item=>item.id!==qid)};
+        return {...makeSnap(),requirement:'r-native'} as T;
+      }
+    }
+    throw new Error('unexpected route '+route);
+  };
+
+  const mem=new Map<string,string>();
+  const kv={
+    getItem:async(k:string)=>mem.get(k)??null,
+    setItem:async(k:string,v:string)=>{mem.set(k,v);},
+    removeItem:async(k:string)=>{mem.delete(k);}
+  };
+
+  const alive=signal(true);
+  let store!:ReturnType<typeof createRepoStore>;
+  effect(()=>{
+    if(alive())store=createRepoStore({request,storage:kv});
+  });
+
+  try{
+    await waitForState(()=>!!store.snapshots()[root]);
+    await store.selectRequirement(root,'r-native');
+    expect(store.sessionReadOnly()).toBe(true);
+
+    // 1) Default queue send while generating shows optimistic entry in queuedMessages without jumping main messages.
+    deferNextDiscuss=true;
+    const queuePromise=store.sendDiscussion('排队消息一',['mobile-upload/h1/128/pic.png']);
+    await waitForState(()=>releaseDiscuss!==null);
+
+    expect(store.messages().length).toBe(1);
+    expect(store.discussing()).toBe(false);
+    expect(store.queuedMessages().length).toBe(1);
+    expect(store.queuedMessages()[0].id).toBeLessThan(0);
+    expect(store.queuedMessages()[0].content).toBe('排队消息一');
+    expect(queuedAttachmentCount(store.queuedMessages()[0])).toBe(1);
+    // Optimistic negative IDs cannot fire server queue actions yet.
+    expect(await store.promoteQueuedMessage(store.queuedMessages()[0].id)).toBe(false);
+
+    releaseDiscuss!();
+    releaseDiscuss=null;
+    expect(await queuePromise).toBe(true);
+    expect(recorded.at(-1)).toMatchObject({action:'discuss',readOnly:true,text:'排队消息一'});
+    expect('mode' in recorded.at(-1)!).toBe(false);
+    expect(store.messages().length).toBe(1);
+    expect(store.queuedMessages().map(q=>q.id)).toEqual([101]);
+
+    // 2) Failed explicit mode='queue' send rolls back optimistic queue entry and reports composerError.
+    failNextDiscuss=true;
+    expect(await store.sendDiscussion('失败排队',[],undefined,'queue')).toBe(false);
+    expect(recorded.at(-1)).toMatchObject({action:'discuss',readOnly:true,mode:'queue',text:'失败排队'});
+    expect(store.queuedMessages().map(q=>q.id)).toEqual([101]);
+    expect(store.composerError()).toContain('队列写入失败');
+
+    // 3) Enqueue item #102 and recall it -> removes from queue and refills draft text + attachments.
+    expect(await store.sendDiscussion('补充说明',[],undefined,'queue')).toBe(true);
+    expect(store.queuedMessages().map(q=>q.id)).toEqual([101,102]);
+    expect(await store.recallQueuedMessage(102)).toBe(true);
+    expect(recorded.at(-1)).toMatchObject({action:'recall-queued',queueId:102});
+    expect(store.queuedMessages().map(q=>q.id)).toEqual([101]);
+    expect(store.draftValue()).toBe('补充说明');
+    expect(store.draftAttachments()).toEqual([
+      'repo-file:f102/64/log.txt',
+      'mobile-upload/u2/256/shot.png'
+    ]);
+
+    // 4) Recall when draft already has text merges recalled content ahead of existing draft without data loss.
+    expect(await store.sendDiscussion('先撤回这段',[],undefined,'queue')).toBe(true);
+    expect(store.queuedMessages().map(q=>q.id)).toEqual([101,103]);
+    store.setDraftValue('已有草稿');
+    expect(await store.recallQueuedMessage(103)).toBe(true);
+    expect(store.draftValue()).toBe('先撤回这段\n\n已有草稿');
+    store.setDraftValue('');
+
+    // 5) mode='interrupt' while generating sets interrupting optimistically & preserves queuedMessages order.
+    deferNextDiscuss=true;
+    const interruptPromise=store.sendDiscussion('紧急修正',[],undefined,'interrupt');
+    await waitForState(()=>releaseDiscuss!==null);
+    expect(store.messages().length).toBe(1);
+    expect(store.discussing()).toBe(false);
+    expect(store.interrupting()).toBe(true);
+    expect(store.queuedMessages().map(q=>q.id)).toEqual([101]);
+
+    releaseDiscuss!();
+    releaseDiscuss=null;
+    expect(await interruptPromise).toBe(true);
+    expect(recorded.at(-1)).toMatchObject({action:'discuss',readOnly:true,mode:'interrupt',text:'紧急修正'});
+    expect(store.interrupting()).toBe(true);
+    expect(store.queuedMessages().map(q=>q.id)).toEqual([101]);
+
+    // Interrupted assistant reply in snapshot preserves interrupted=true and clears interrupting when turn settles.
+    seq++;
+    nativeReq={...nativeReq,interrupting:false};
+    currentMessages=[
+      ...currentMessages,
+      {
+        id:nextMsgId++,requirement:'r-native',role:'lead',content:'半截回答',attachments:'[]',
+        interrupted:true,analysisDurationMs:1400,analysisSteps:[{kind:'tool',label:'读取文件',running:false}]
+      },
+      {id:nextMsgId++,requirement:'r-native',role:'user',content:'紧急修正',attachments:'[]',createdAt:3500}
+    ];
+    await store.refresh(root);
+    expect(store.interrupting()).toBe(false);
+    expect(store.messages()[1].interrupted).toBe(true);
+
+    // 6) promoteQueuedMessage while generating marks interrupting in-flight and removes item from queue.
+    deferNextPromote=true;
+    const promoteLive=store.promoteQueuedMessage(101);
+    await waitForState(()=>releasePromote!==null);
+    expect(store.interrupting()).toBe(true);
+    releasePromote!();
+    releasePromote=null;
+    expect(await promoteLive).toBe(true);
+    expect(recorded.at(-1)).toMatchObject({action:'promote-queued',queueId:101});
+    expect(store.queuedMessages()).toEqual([]);
+
+    // 7) Paused-after-stop queue blocks mode switch, supports delete and immediate promote without interrupting.
+    seq++;
+    nativeReq={
+      ...nativeReq,
+      state:'stopped',executionState:'stopped',interrupting:false,
+      queuedMessages:[
+        {id:104,content:'  暂停后\n  第一条  ',attachments:'[]',createdAt:5001},
+        {id:105,content:'',attachments:'[{"name":"a.png","path":"repo-file:a"}]',createdAt:5002}
+      ]
+    };
+    await store.refresh(root);
+    expect(store.sessionModeError(false)).toContain('待发送队列');
+    expect(summarizeQueuedMessage(store.queuedMessages()[0])).toBe('暂停后 第一条');
+    expect(summarizeQueuedMessage(store.queuedMessages()[1])).toBe('仅附件消息');
+    expect(queuedAttachmentCount(store.queuedMessages()[1])).toBe(1);
+
+    expect(await store.deleteQueuedMessage(105)).toBe(true);
+    expect(recorded.at(-1)).toMatchObject({action:'delete-queued',queueId:105});
+    expect(store.queuedMessages().map(q=>q.id)).toEqual([104]);
+
+    deferNextPromote=true;
+    const promotePaused=store.promoteQueuedMessage(104);
+    await waitForState(()=>releasePromote!==null);
+    expect(store.interrupting()).toBe(false);
+    releasePromote!();
+    releasePromote=null;
+    expect(await promotePaused).toBe(true);
+    expect(recorded.at(-1)).toMatchObject({action:'promote-queued',queueId:104});
+    expect(store.selectedRequirement()?.state).toBe('planning');
+    expect(store.queuedMessages()).toEqual([]);
+
+    // 8) Orchestration mode ignores native queue actions and keeps optimistic user bubble without mode field.
+    await store.selectRequirement(root,'r-orch');
+    expect(store.sessionReadOnly()).toBe(false);
+    expect(store.queuedMessages()).toEqual([]);
+    const recordedBeforeOrch=recorded.length;
+    expect(await store.promoteQueuedMessage(104)).toBe(false);
+    expect(await store.recallQueuedMessage(104)).toBe(false);
+    expect(await store.deleteQueuedMessage(104)).toBe(false);
+    expect(recorded.length).toBe(recordedBeforeOrch);
+
+    deferNextDiscuss=true;
+    const orchPromise=store.sendDiscussion('编排追问',[],undefined,'interrupt');
+    await waitForState(()=>releaseDiscuss!==null);
+    expect(store.discussing()).toBe(true);
+    expect(store.messages().at(-1)?.content).toBe('编排追问');
+    releaseDiscuss!();
+    releaseDiscuss=null;
+    expect(await orchPromise).toBe(true);
+    expect('mode' in recorded.at(-1)!).toBe(false);
+
+    // 9) insertComposerNewline delegates to onModEnter handler when bound and falls back to newline otherwise.
+    const inserted:string[]=[];
+    let intercept=true;
+    const fakeInput={
+      focus(){},blur(){},setSelection(){},
+      insertText(text:string){inserted.push(text);}
+    } as unknown as Parameters<typeof store.bindComposer>[0];
+    store.bindComposer(fakeInput,()=>{},()=>intercept);
+    store.insertComposerNewline();
+    expect(inserted).toEqual([]);
+    intercept=false;
+    store.insertComposerNewline();
+    expect(inserted).toEqual(['\n']);
+    store.unbindComposer(fakeInput);
   }finally{
     alive.set(false);
   }

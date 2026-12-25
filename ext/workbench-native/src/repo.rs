@@ -32,6 +32,7 @@ pub mod memory;
 mod memory_auto;
 pub(crate) mod memory_routes;
 pub(crate) mod merge;
+pub(crate) mod native_queue;
 mod planning;
 pub(crate) mod predict;
 pub(crate) mod review;

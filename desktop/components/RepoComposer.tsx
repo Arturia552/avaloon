@@ -1,4 +1,4 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,lifecycle,linkedSignal,motions,Overlay,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type Signal,type ViewRef} from 'nsh';
+import {Animated,batch,cleanup,computed,createAnimatedValue,createMotion,effect,fontScale,keyboardFrame,keymap,lifecycle,linkedSignal,motions,Overlay,platform,reduceMotion,signal,Text,untracked,View,windowSize,type CompositeAnimation,type InputRef,type Signal,type ViewRef} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   applyPickedSkill,hasLeadingSkillMention,inferCaret,removeSkillMention,skillAtCaret,skillCatalogTtlMs,splitLeadingSkills,type ChatSkill,type SkillWorkflow
@@ -10,10 +10,11 @@ import {SkillPicker} from '../SkillPicker';
 import {ComposerAttachments,ComposerUploadStatus} from './ComposerAttachments';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {ComposerSettingsBar} from './ComposerSettingsBar';
+import {NativeQueueTray} from './NativeQueueTray';
 import {ComposerSkillTags,SkillInput} from './SkillInput';
 import {createComposerPredictController} from '../store/composerPredictStore';
 import {parseCodeReferenceTarget} from '../store/diffReference';
-import {isRequirementActive,type RepoStore} from '../store/repoStore';
+import {isRequirementActive,type NativeDiscussMode,type RepoStore} from '../store/repoStore';
 
 export type SelectedOption={index:number;label:string};
 
@@ -235,8 +236,15 @@ export function RepoComposer(p:{
   };
   const draftTask=()=>r.sessionReadOnly()?undefined:r.draftTask();
   const hasDraft=computed(()=>!!r.draftValue().trim() || attachments().length>0 || codeRefs().length>0 || optionLabels().length>0);
+  const nativeLive=computed(()=>r.sessionReadOnly() && !!r.requirement() && (req()?.state==='planning' || r.interrupting()));
+  const nativeQueueMode=computed(()=>nativeLive() && hasDraft());
+  const sendingMode=signal<'send'|NativeDiscussMode|null>(null);
+  const nativeDualSend=computed(()=>nativeQueueMode() || (nativeLive() && r.actionBusy('discuss')));
+  const queueSending=computed(()=>r.actionBusy('discuss') && sendingMode()==='queue');
+  const interruptSending=computed(()=>r.actionBusy('discuss') && sendingMode()==='interrupt');
+  const interruptShortcutLabel=()=>keymap.label('mod+enter');
   const reviewIdle=()=>!!p.review && !composerFocused() && !editing() && !hasDraft() && !draftTask() && !stopAction() && !settingsPopupOpen();
-  const chipSummary=computed(()=>selectedOptions().length+':'+codeRefs().length+':'+attachments().length+':'+(draftTask()?.id??''));
+  const chipSummary=computed(()=>selectedOptions().length+':'+codeRefs().length+':'+attachments().length+':'+(draftTask()?.id??'')+':'+(r.mobile && nativeDualSend()?1:0));
   let lastChipDraftKey=untracked(()=>r.draftKey());
   let lastChipSummary=untracked(chipSummary);
   effect(()=>{
@@ -321,8 +329,8 @@ export function RepoComposer(p:{
   };
   const stopAction=computed(()=>{
     if(r.mobile && r.actionBusy('stop-analysis'))return 'stop-analysis';
-    if(hasDraft() || r.discussing())return null;
-    if(req()?.state==='planning' || r.actionBusy('stop-analysis'))return 'stop-analysis';
+    if(hasDraft() || r.discussing() || (nativeLive() && r.actionBusy('discuss')))return null;
+    if(req()?.state==='planning' || r.interrupting() || r.actionBusy('stop-analysis'))return 'stop-analysis';
     if(!r.mobile && !r.sessionReadOnly() && (execution()==='running' || execution()==='pausing'))return 'stop';
     return null;
   });
@@ -332,7 +340,7 @@ export function RepoComposer(p:{
   const isCentered=()=>!!p.centered?.();
   const isFloating=()=>typeof p.floating==='function'?p.floating():!!p.floating;
   const bottomInset=()=>p.bottomInset?.()??0;
-  const composerBusy=()=>isRequirementActive(req()?.state) || r.discussing();
+  const composerBusy=()=>isRequirementActive(req()?.state) || r.interrupting() || r.discussing();
   const isDragOver=()=>!!p.dragOver?.();
   const composerLit=()=>editing() || isDragOver();
 
@@ -507,7 +515,26 @@ export function RepoComposer(p:{
     dismissedSkillStart.set(rawSkillToken()?.start??null);
   }
 
-  async function sendMessage(){
+  let lastModEnterInterruptAt=0;
+  function triggerInterruptShortcut():boolean{
+    if(r.mobile || composing() || pickerOpen())return false;
+    if(nativeQueueMode() && !sendDisabled()){
+      lastModEnterInterruptAt=Date.now();
+      void sendMessage('interrupt');
+      return true;
+    }
+    if(lastModEnterInterruptAt && Date.now()-lastModEnterInterruptAt<80){
+      return true;
+    }
+    return false;
+  }
+
+  if(!r.mobile && platform.os==='macos')effect(()=>{
+    if(!editing() || composing() || pickerOpen() || !nativeQueueMode())return;
+    return keymap.bind('ctrl+enter',()=>{void triggerInterruptShortcut();},{when:'always'});
+  });
+
+  async function sendMessage(mode?:NativeDiscussMode){
     if(sendDisabled())return;
     const key=r.draftKey();
     const sent=r.draftValue();
@@ -518,16 +545,20 @@ export function RepoComposer(p:{
     const body=formatOptionReply(choices,sent);
     const text=[...sentRefs.map(item=>item.text),body].filter(s=>s.trim()).join('\n\n');
     if(!text && !sentFiles.length)return;
-    hapticImpact('light');
-    const receipt=r.sendDiscussion(text,sentFiles,questionTaskId);
+    const effectiveMode:NativeDiscussMode|undefined=nativeLive()?(mode??'queue'):undefined;
+    hapticImpact(effectiveMode==='interrupt'?'medium':'light');
+    sendingMode.set(effectiveMode??'send');
+    const receipt=r.sendDiscussion(text,sentFiles,questionTaskId,effectiveMode);
     r.clearDraftFor(key,sent,sentFiles,sentRefs.map(item=>item.id));
     p.onClearOptions?.();
     composerHeight.reset();
     caret.set({start:0,end:0});
     workflowSkill.set(null);
     dismissedSkillStart.set(null);
-    p.onSending?.();
-    if(!(await receipt)){
+    if(effectiveMode!=='queue')p.onSending?.();
+    const ok=await receipt;
+    if(!disposed && sendingMode()!==null)sendingMode.set(null);
+    if(!ok){
       batch(()=>{
         const restoreCaret=key===r.draftKey() && !r.draftValue();
         r.restoreDraftFor(key,body,sentFiles,sentRefs);
@@ -559,11 +590,11 @@ export function RepoComposer(p:{
       onRemove={removeSkill}
       inputRef={el=>{
         composerInput=el;
-        r.bindComposer(el,pos=>{workflowSkill.set(null);dismissedSkillStart.set(null);focusAt(pos);});
+        r.bindComposer(el,pos=>{workflowSkill.set(null);dismissedSkillStart.set(null);focusAt(pos);},triggerInterruptShortcut);
         scheduleAutoFocus(untracked(()=>p.autoFocusRequest?.()??0),el);
       }}
       accessibilityLabel="输入消息或补充说明"
-      placeholder={inactive() || r.sessionReadOnly()?'输入消息或问题':r.mobile?'继续补充或调整':'继续补充或调整后，会重新评估相关任务'}
+      placeholder={nativeLive()?(r.mobile?'输入下一条消息（默认排队）':'输入消息：Enter 排队，'+interruptShortcutLabel()+' 打断并发送'):inactive() || r.sessionReadOnly()?'输入消息或问题':r.mobile?'继续补充或调整':'继续补充或调整后，会重新评估相关任务'}
       prediction={desktopPrediction}
       predictionActive={()=>!r.mobile && editing() && !pickerOpen()}
       onAcceptPrediction={acceptPrediction}
@@ -573,25 +604,51 @@ export function RepoComposer(p:{
       onBlur={()=>setEditing(false)}
       onCompositionChange={e=>setComposing(e.composing)}
       onPaste={e=>void r.pasteFromEvent(e)}
+      onKeyPress={e=>{
+        if(!r.mobile && e.key==='Enter' && (e.ctrlKey || e.metaKey) && !e.altKey){
+          triggerInterruptShortcut();
+        }
+      }}
       onSelectionChange={e=>{
         const next={start:e.start,end:e.end};
         caret.set(next);
         clearDismissedIfMoved(r.draftValue(),next);
       }}
       onContentSizeChange={e=>composerHeight.onContentSizeChange(e.size.height)}
-      onSubmit={()=>{if(!pickerOpen())void sendMessage();}}
+      onSubmit={()=>{if(!pickerOpen())void sendMessage(nativeLive()?'queue':undefined);}}
       onChange={e=>onDraftChange(e.value)}/>;
   }
 
   function SendControls(){
     return <If when={!!stopAction()} else={
-      <View style={reduceMotion()?undefined:{transform:[{scale:sendScale}]}}>
-        <Action variant="primary" shape="composer" centered touch={r.mobile || p.compact()}
-          icon="send"
-          disabled={sendDisabled()}
-          busy={r.discussing()} label={r.discussing()?'发送中':'发送'} hint={r.discussing()?undefined:'发送 (Enter)'}
-          onPress={()=>void sendMessage()}/>
-      </View>
+      <If when={nativeDualSend()} else={
+        <View style={reduceMotion()?undefined:{transform:[{scale:sendScale}]}}>
+          <Action variant="primary" shape="composer" centered touch={r.mobile || p.compact()}
+            icon="send"
+            disabled={sendDisabled()}
+            busy={r.discussing()} label={r.discussing()?'发送中':'发送'} hint={r.discussing()?undefined:'发送 (Enter)'}
+            onPress={()=>void sendMessage()}/>
+        </View>
+      }>
+        <View testID="composer-native-send-controls" class="flex-row items-center gap-2 shrink-0">
+          <Action variant="tonal" size={r.mobile?'md':p.compact()?'sm':'md'} shape={r.mobile?'default':'composer'} centered touch={r.mobile}
+            leadingIcon="send"
+            disabled={sendDisabled()}
+            busy={interruptSending()} busyLabel="打断中"
+            label="打断并发送"
+            hint={r.mobile?undefined:'打断当前回复并发送 ('+interruptShortcutLabel()+')'}
+            onPress={()=>void sendMessage('interrupt')}/>
+          <View style={reduceMotion()?undefined:{transform:[{scale:sendScale}]}}>
+            <Action variant="primary" size={r.mobile?'md':p.compact()?'sm':'md'} shape={r.mobile?'default':'composer'} centered touch={r.mobile}
+              leadingIcon="plus"
+              disabled={sendDisabled()}
+              busy={queueSending()} busyLabel="入队中"
+              label="排队"
+              hint={r.mobile?undefined:'加入待发送队列 (Enter)'}
+              onPress={()=>void sendMessage('queue')}/>
+          </View>
+        </View>
+      </If>
     }>
       <Action variant="danger" centered touch={r.mobile || p.compact()} shape="composer"
         icon="stop"
@@ -671,6 +728,7 @@ export function RepoComposer(p:{
           </Button>
         </View>}
       </If>
+      <NativeQueueTray repo={r} compact={p.compact} onPromote={p.onSending}/>
       <PrismComposerShell active={editing()} busy={composerBusy()} dragOver={isDragOver()} floating={isFloating()} mobilePill={r.mobile}>
       <View testID={editing()?'repo-composer-focused':'repo-composer'}
         ref={v=>{
@@ -929,8 +987,13 @@ export function RepoComposer(p:{
               </>
             </AppMenu>
             <View class="flex-1" style={{minWidth:0}}><Input/></View>
-            <SendControls/>
+            <If when={!nativeDualSend()}><SendControls/></If>
           </View>
+          <If when={nativeDualSend()}>
+            <View class="flex-row items-center justify-end gap-2 pt-1 pr-1">
+              <SendControls/>
+            </View>
+          </If>
         </If>
       </View>
     </PrismComposerShell>

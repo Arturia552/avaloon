@@ -1,10 +1,14 @@
 use super::usage;
 use crate::{
     AgentConfig,
-    process::{Agent, AgentSession, BoardMcpEndpoint, Cancellation, CodexPolicy, Invocation},
+    process::{
+        Agent, AgentSession, BoardMcpEndpoint, Cancellation, CodexPolicy, Invocation,
+        NativeNextTurn, NativeTurnControl, NativeTurnOutcome, NativeTurnRequest,
+    },
 };
 use anyhow::Result;
 use serde_json::Value;
+use std::{future::Future, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Recovery {
@@ -15,10 +19,45 @@ pub(super) enum Recovery {
 pub(super) struct Outcome {
     pub thread: Option<String>,
     pub session_model: Option<Option<String>>,
-    pub session_title: Option<String>,
     pub reply: Result<String>,
     pub recovery: Option<Recovery>,
     pub context_usage: Option<Value>,
+}
+
+#[derive(Default)]
+pub(super) struct ObservedEvent {
+    pub thread: Option<String>,
+    pub session_model: Option<Option<String>>,
+    pub session_title: Option<String>,
+    pub context_usage: Option<Value>,
+    pub no_retry: bool,
+}
+
+pub(super) fn observe_event(event: &Value, observed: &mut ObservedEvent) {
+    match event["kind"].as_str() {
+        Some("thread") => observed.thread = event["thread"].as_str().map(str::to_owned),
+        Some("session_config") => {
+            observed.session_model = Some(
+                event["model"]
+                    .as_str()
+                    .filter(|m| !m.is_empty() && *m != "default")
+                    .map(str::to_owned),
+            );
+        }
+        Some("session_title") => {
+            if let Some(title) = event["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                observed.session_title = Some(title.to_owned());
+            }
+        }
+        Some("context_usage") => observed.context_usage = Some(event.clone()),
+        Some("usage_request") if event["correctionBytes"].is_u64() => observed.no_retry = true,
+        Some("turn_status") if event["status"] == "interrupted" => observed.no_retry = true,
+        _ => {}
+    }
 }
 
 pub(crate) fn is_context_overflow_error(error: &anyhow::Error) -> bool {
@@ -40,7 +79,7 @@ pub(crate) fn is_context_overflow_error(error: &anyhow::Error) -> bool {
     .any(|s| message.contains(s))
 }
 
-fn recovery(error: &anyhow::Error, resumed: bool, opened: bool) -> Option<Recovery> {
+pub(super) fn recovery(error: &anyhow::Error, resumed: bool, opened: bool) -> Option<Recovery> {
     if is_context_overflow_error(error) {
         return Some(Recovery::Compact);
     }
@@ -91,11 +130,7 @@ pub(super) async fn invoke(
     cancel: &Cancellation,
     mut on_event: impl FnMut(&Value) + Send,
 ) -> Outcome {
-    let mut thread = None;
-    let mut session_model = None;
-    let mut session_title = None;
-    let mut context_usage = None;
-    let mut no_retry = false;
+    let mut observed = ObservedEvent::default();
     let mut meter = usage::Meter::new(lead, session, &invocation);
     let reply = agent
         .run_session_with_board_async(
@@ -109,51 +144,60 @@ pub(super) async fn invoke(
             None,
             cancel,
             |event| {
-                match event["kind"].as_str() {
-                    Some("thread") => thread = event["thread"].as_str().map(str::to_owned),
-                    Some("session_config") => {
-                        session_model = Some(
-                            event["model"]
-                                .as_str()
-                                .filter(|m| !m.is_empty() && *m != "default")
-                                .map(str::to_owned),
-                        );
-                    }
-                    Some("session_title") => {
-                        if let Some(title) = event["title"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|t| !t.is_empty())
-                        {
-                            session_title = Some(title.to_owned());
-                        }
-                    }
-                    Some("context_usage") => context_usage = Some(event.clone()),
-                    Some("usage_request") if event["correctionBytes"].is_u64() => no_retry = true,
-                    Some("turn_status") if event["status"] == "interrupted" => no_retry = true,
-                    _ => {}
-                }
+                observe_event(&event, &mut observed);
                 meter.observe(&event, &mut on_event);
             },
         )
         .await;
     on_event(&meter.finish(usage::outcome(&reply, cancel)));
     let recovery = reply.as_ref().err().and_then(|error| {
-        if cancel.is_cancelled() || no_retry {
+        if cancel.is_cancelled() || observed.no_retry {
             return None;
         }
         recovery(
             error,
             matches!(session, AgentSession::Resume { .. }),
-            thread.is_some(),
+            observed.thread.is_some(),
         )
     });
     Outcome {
-        thread,
-        session_model,
-        session_title,
+        thread: observed.thread,
+        session_model: observed.session_model,
         reply,
         recovery,
-        context_usage,
+        context_usage: observed.context_usage,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards native loop workspace dir, initial request, session mode, optional board MCP endpoint, native control, cancellation, event sink, and continuation callback"
+)]
+pub(super) async fn invoke_native_loop<F, Fut>(
+    agent: &Agent,
+    dir: &Path,
+    initial: NativeTurnRequest,
+    session: AgentSession<'_>,
+    board_mcp: Option<&BoardMcpEndpoint>,
+    control: NativeTurnControl,
+    cancel: &Cancellation,
+    on_event: impl FnMut(Value) + Send,
+    on_turn_done: F,
+) -> Result<()>
+where
+    F: FnMut(NativeTurnOutcome) -> Fut + Send,
+    Fut: Future<Output = Result<NativeNextTurn>> + Send,
+{
+    agent
+        .run_native_loop_async(
+            dir,
+            initial,
+            session,
+            board_mcp,
+            control,
+            cancel,
+            on_event,
+            on_turn_done,
+        )
+        .await
 }

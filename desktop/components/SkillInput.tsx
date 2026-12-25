@@ -6,7 +6,7 @@ import {SkillStarIcon} from './SkillBadge';
 
 export type ParsedLeadingSkills={skills:ChatSkill[];prefix:string;body:string};
 
-type KeyPressLike={
+export type KeyPressLike={
   key:string;
   shiftKey?:boolean;
   ctrlKey?:boolean;
@@ -103,7 +103,7 @@ export function SkillInput(p:{
   onBlur:()=>void;
   onCompositionChange:InputProps['onCompositionChange'];
   onPaste:InputProps['onPaste'];
-  onKeyPress?:InputProps['onKeyPress'];
+  onKeyPress?:(e:KeyPressLike)=>void;
   onSelectionChange:InputProps['onSelectionChange'];
   onContentSizeChange:InputProps['onContentSizeChange'];
   onSubmit:InputProps['onSubmit'];

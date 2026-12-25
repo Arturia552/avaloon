@@ -115,7 +115,7 @@ function visibleRows(groups:AnalysisGroup[],expanded:Set<string>){
 }
 
 export function CoordinatorThinking(p:{
-  id:string;steps?:AnalysisStep[];groups?:AnalysisGroup[];duration?:string;live?:boolean;status?:string;stopping?:boolean;focused?:boolean;
+  id:string;steps?:AnalysisStep[];groups?:AnalysisGroup[];duration?:string;live?:boolean;status?:string;stopping?:boolean;interrupting?:boolean;interrupted?:boolean;focused?:boolean;
   expansion?:Signal<Map<string,Set<string>>>;
 }){
   const expansion=p.expansion??signal(new Map<string,Set<string>>());
@@ -128,9 +128,19 @@ export function CoordinatorThinking(p:{
     return total;
   });
   const open=()=>stepCount()>0 && expanded()!==undefined;
-  const title=()=>p.stopping?'正在停止分析':p.live?'思考中':p.duration?'已思考':'思考过程';
+  const title=()=>p.stopping
+    ?'正在停止分析'
+    :p.live && p.interrupting
+      ?'正在打断上一轮...'
+      :p.live
+        ?'思考中'
+        :p.interrupted
+          ?'已中断'
+          :p.duration
+            ?'已思考'
+            :'思考过程';
   const summary=computed(()=>{
-    if(!p.live || p.stopping)return '';
+    if(!p.live || p.stopping || p.interrupting)return '';
     const text=p.status || groups().at(-1)?.summary || '';
     return text===title() || (open() && text===groups().at(-1)?.summary)?'':text;
   });
@@ -232,16 +242,20 @@ export function CoordinatorThinking(p:{
       accessibilityHint={stepCount()?(open()?'收起思考过程':'展开思考过程'):undefined}
       onPress={()=>toggle()} activeStyle={pressScale()}
       style={{minWidth:0,minHeight:mobileTouchSize(),paddingVertical:space.xs,...pressTransition()}}>
-      <If when={p.live} else={<Glyph name="skill" size={markerSize} tone="muted"/>}>
-        <AgentStatus state={p.stopping?'waiting':'thinking'} active={p.focused}/>
+      <If when={p.live} else={
+        <If when={p.interrupted} else={<Glyph name="skill" size={markerSize} tone="muted"/>}>
+          <Glyph name="stop" size={11} tone="warning"/>
+        </If>
+      }>
+        <AgentStatus state={p.stopping || p.interrupting?'waiting':'thinking'} active={p.focused}/>
       </If>
-      <Text class={mobile?'text-foreground':'text-muted-foreground'}
+      <Text class={p.interrupted || (p.live && p.interrupting)?'text-warning':mobile?'text-foreground':'text-muted-foreground'}
         style={{...chatType.role,...singleLine,flexShrink:1,flexGrow:mobile && !summary()?1:0}}>{title()}</Text>
       <If when={!!summary()}><LiveSummary id={p.id} text={summary()}/></If>
       <If when={p.duration}>{duration=>
         <Text testID={p.id+'-duration'} class={captionClass} style={{...chatType.meta,...tabular,...singleLine}}>{duration()}</Text>
       }</If>
-      <If when={!p.live}>
+      <If when={!p.live && stepCount()>0}>
         <Text class={captionClass} style={{...chatType.meta,...tabular,...singleLine,flexShrink:1}}>{count()}</Text>
       </If>
       <If when={stepCount()>0}>

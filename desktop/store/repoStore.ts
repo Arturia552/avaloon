@@ -6,8 +6,8 @@ import type {ChatSkill} from '../../shared/skills';
 import {errorCode,formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../shared/request';
 
 import type {
-  BoardPost,DeliveryError,DiffOptions,DiffResponse,DiffSide,FederationBindings,
-  PeerRole,RepoInspectorItem,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,Requirement,
+  BoardPost,DeliveryError,DiffOptions,DiffResponse,DiffSide,FederationBindings,NativeDiscussMode,
+  PeerRole,QueuedNativeMessage,RecalledNativeMessage,RepoInspectorItem,RepoMessage,RepoMessageAttachment,RepoSnapshot,RepoSnapshotResponse,Requirement,
   SessionSearchHit,SessionSearchQuery,StoreConfirmFn,StoreNotifyFn,TaskRow
 } from './repoTypes';
 import {
@@ -24,8 +24,8 @@ import {
   recordBoardPostCursor,recordMessageCursor
 } from './repoSnapshot';
 import {
-  canonicalRepoFilePath,draftAttachmentBytes,draftAttachmentName,formatRepoFileDraftPath,isDraftImageAttachment,
-  isImageFilename,isReusableRepoFile,mobileUploadPrefix,newId,releasePreviewUrl,repoFilePrefix
+  canonicalRepoFilePath,draftAttachmentBytes,draftAttachmentName,formatMobileUploadPath,formatRepoFileDraftPath,isDraftImageAttachment,
+  isImageFilename,isReusableRepoFile,mobileUploadPrefix,newId,parseMobileUploadRef,releasePreviewUrl,repoFilePrefix
 } from '../../shared/chat';
 import {createAttachmentPaste} from './pasteImage';
 import {
@@ -92,6 +92,7 @@ export type CandidateCardUiState={detailsExpanded:boolean;deliveryDetailError:De
 export type CandidateReviewUiState={editedFindings:string[];lastSubmittedCount:number};
 
 const EMPTY_TASKS:TaskRow[]=[];
+const EMPTY_QUEUED_MESSAGES:QueuedNativeMessage[]=[];
 const EMPTY_TASK_MAP:ReadonlyMap<string,TaskRow>=new Map();
 const EMPTY_CANDIDATE_CARD_UI:CandidateCardUiState={detailsExpanded:false,deliveryDetailError:null};
 const EMPTY_CANDIDATE_REVIEW_UI:CandidateReviewUiState={editedFindings:[],lastSubmittedCount:0};
@@ -309,6 +310,9 @@ export function createRepoStore(options:{
     ? currentBusy()
     : readOnly() || working().some(item=>item.root===(root??activeRepo()) && item.id===(id??requirement()));
   const pending=signal<Record<string,RepoSnapshot['messages']>>({});
+  const pendingQueued=signal<Record<string,QueuedNativeMessage[]>>({});
+  const interruptingPending=signal<Record<string,number>>({});
+  let nextOptimisticQueueId=-1;
   const answeredQuestions=signal<Record<string,string>>({});
   const discussing=computed(()=>!!pending()[currentDraftKey()]);
   function clearPending(key:string,prune=true){
@@ -316,6 +320,24 @@ export function createRepoStore(options:{
     delete next[key];
     pending.set(next);
     if(prune)pruneDraftPreviews();
+  }
+  function clearPendingQueued(key:string,clientId:string,prune=true){
+    const current=untracked(pendingQueued)[key];
+    if(!current?.length)return;
+    const rest=current.filter(item=>item.clientId!==clientId);
+    const next={...untracked(pendingQueued)};
+    if(rest.length)next[key]=rest;
+    else delete next[key];
+    pendingQueued.set(next);
+    if(prune)pruneDraftPreviews();
+  }
+  function setInterruptingPending(key:string,delta:1|-1){
+    const cur=untracked(interruptingPending);
+    const nextCount=(cur[key]??0)+delta;
+    const next={...cur};
+    if(nextCount>0)next[key]=nextCount;
+    else delete next[key];
+    interruptingPending.set(next);
   }
 
   // Dialogs & overlays
@@ -1643,6 +1665,14 @@ export function createRepoStore(options:{
   });
   const savedMessages=computed(()=>selectedMessages().rows);
   const messages=computed(()=>pending()[draftKey()]??savedMessages());
+  const queuedMessages=computed<QueuedNativeMessage[]>(()=>{
+    if(!requirement() || !sessionReadOnly())return EMPTY_QUEUED_MESSAGES;
+    const server=selectedRequirement()?.queuedMessages??EMPTY_QUEUED_MESSAGES;
+    const optimistic=pendingQueued()[currentDraftKey()];
+    if(!optimistic?.length)return server;
+    return server.length?[...server,...optimistic]:optimistic;
+  });
+  const interrupting=computed(()=>!!selectedRequirement()?.interrupting || (interruptingPending()[currentDraftKey()]??0)>0);
   const snapshotTasks=computed(()=>snapshot()?.tasks);
   const snapshotBoardPosts=computed(()=>snapshot()?.boardPosts);
   const sessionTasks=computed<TaskRow[]>((previous:TaskRow[]|undefined)=>{
@@ -1699,8 +1729,11 @@ export function createRepoStore(options:{
     const req=selectedRequirement();
     if(!req)return '会话状态加载中，暂不可切换';
     const exec=req.executionState??req.state;
-    if(req.state==='planning' || exec==='planning' || messages().some(m=>!!m.analysisState)){
+    if(req.state==='planning' || exec==='planning' || req.interrupting || messages().some(m=>!!m.analysisState)){
       return '正在分析回复中，请等待完成后再切换';
+    }
+    if(req.readOnly && (queuedMessages().length>0 || (req.queuedMessages?.length??0)>0)){
+      return '当前有待发送队列消息，请先处理后再切换';
     }
     if(req.plan!=null || req.state==='ready' || exec==='ready'){
       return '当前有待确认计划，请先处理后再切换';
@@ -1806,12 +1839,12 @@ export function createRepoStore(options:{
   function sendCoordinator(actionName:string,text:string,task?:string,attachments?:string[],candidate?:string){
     return coordinatorAction(actionName,text,{task,attachments,candidate});
   }
-  function sendDiscussion(text:string,attachments:string[],questionTaskId?:string|null){
+  function sendDiscussion(text:string,attachments:string[],questionTaskId?:string|null,mode?:NativeDiscussMode){
     if(!sessionReadOnly() && questionTaskId && draftTasks()[draftKey()]?.id!==questionTaskId){
       const task=sessionTasksById().get(questionTaskId);
       setDraftTask(questionTaskId,task?getTaskSpec(task).title:questionTaskId);
     }
-    return coordinatorAction('discuss',text,{attachments});
+    return coordinatorAction('discuss',text,{attachments,mode});
   }
   function confirmDiscussion(discussionMessage:number,start:boolean){
     return coordinatorAction(start?'start':'confirm-discussion','',{discussionMessage});
@@ -1822,14 +1855,16 @@ export function createRepoStore(options:{
   const readOnlyBlockedActions=new Set([
     'verify','continue-verification','new-task-session','retry','start','resume','pause','stop','stop-task','review','stop-review','confirm-discussion','plan-discussion','rollback-direct-task','promote-direct'
   ]);
-  function coordinatorAction(actionName:string,text:string,{task,attachments,candidate,discussionMessage}:{
-    task?:string;attachments?:string[];candidate?:string;discussionMessage?:number
+  function coordinatorAction(actionName:string,text:string,{task,attachments,candidate,discussionMessage,mode}:{
+    task?:string;attachments?:string[];candidate?:string;discussionMessage?:number;mode?:NativeDiscussMode
   }){
     const isDelivery=isDeliveryAction(actionName);
     if(sessionReadOnly() && (isDelivery || readOnlyBlockedActions.has(actionName)))return Promise.resolve(false);
     const isDiscuss=actionName==='discuss';
     const key=draftKey();
     const sentTask=isDiscuss && !sessionReadOnly()?draftTasks()[key]:undefined;
+    let optimisticQueuedId='';
+    let optimisticInterruptKey='';
     return runAction({action:actionName,root:activeRepo(),id:requirement(),task},async()=>{
       if(isDelivery)deliveryError.set(null);
       const current=repo();
@@ -1854,6 +1889,10 @@ export function createRepoStore(options:{
       const useExpectedRev=!!rid && snapReq?.rev!==undefined && !['stop','stop-analysis','stop-task','stop-review','pause'].includes(actionName);
       const newDiscussion=isDiscuss && !rid;
       const readOnlyMode=isDiscuss && sessionReadOnly();
+      const discussMode:NativeDiscussMode|undefined=isDiscuss && readOnlyMode?mode:undefined;
+      const nativeLive=isDiscuss && readOnlyMode && !!rid && (snapReq?.state==='planning' || !!snapReq?.interrupting);
+      const optimisticQueue=nativeLive && discussMode!=='interrupt';
+      const optimisticInterrupt=nativeLive && discussMode==='interrupt';
       const wireAttachments=attachments?.length
         ? attachments.map(p=>isReusableRepoFile(p)?canonicalRepoFilePath(p):p)
         : undefined;
@@ -1880,6 +1919,7 @@ export function createRepoStore(options:{
         ...(wireAgents?{agents:wireAgents}:{}),
         ...(rid && agentDraft?{expectedAgents:agentDraft.expectedAgents}:{}),
         ...(isDiscuss && (readOnlyMode || snapReq?.readOnly!==undefined)?{readOnly:readOnlyMode}:{}),
+        ...(discussMode?{mode:discussMode}:{}),
         ...(newDiscussion?{
           ...(!readOnlyMode && reviewerEnabled()?{reviewerEnabled:true}:{}),
           ...(draftReviewerConfig?{reviewerConfig:draftReviewerConfig}:{})
@@ -1915,14 +1955,32 @@ export function createRepoStore(options:{
             ...(Number.isFinite(bytes) && bytes>=0?{bytes}:{})
           };
         });
-        const message:RepoMessage={clientId:retry.id,requirement:rid,role:'user',content:text,createdAt:Date.now(),analysisState:'queued',
-          ...(sentTask?{targetTaskId:sentTask.id}:{}),
-          attachments:JSON.stringify(parsedAttachments),parsedAttachments};
-        // A pushed snapshot can already contain this send before its receipt arrives.
-        const messages=priorMessages.slice(0,retry.messageCount);
-        messages.push(message);
-        pending.set({...pending(),[key]:messages});
-        setComposerError('',key);
+        if(optimisticQueue){
+          const queuedItem:QueuedNativeMessage={
+            id:nextOptimisticQueueId--,
+            clientId:retry.id,
+            content:text,
+            attachments:JSON.stringify(parsedAttachments),
+            parsedAttachments,
+            createdAt:Date.now()
+          };
+          optimisticQueuedId=retry.id;
+          pendingQueued.set({...untracked(pendingQueued),[key]:[...(untracked(pendingQueued)[key]??[]),queuedItem]});
+          setComposerError('',key);
+        }else if(optimisticInterrupt){
+          optimisticInterruptKey=key;
+          setInterruptingPending(key,1);
+          setComposerError('',key);
+        }else{
+          const message:RepoMessage={clientId:retry.id,requirement:rid,role:'user',content:text,createdAt:Date.now(),analysisState:'queued',
+            ...(sentTask?{targetTaskId:sentTask.id}:{}),
+            attachments:JSON.stringify(parsedAttachments),parsedAttachments};
+          // A pushed snapshot can already contain this send before its receipt arrives.
+          const messages=priorMessages.slice(0,retry.messageCount);
+          messages.push(message);
+          pending.set({...pending(),[key]:messages});
+          setComposerError('',key);
+        }
       }
       let next:RepoSnapshot;
       let nextReq=rid;
@@ -1953,7 +2011,17 @@ export function createRepoStore(options:{
       attempts.delete(retryKey);
       batch(()=>{
         if(answering)answeredQuestions.set({...answeredQuestions(),[key]:answering});
-        if(isDiscuss)clearPending(key);
+        if(isDiscuss){
+          if(optimisticQueuedId){
+            clearPendingQueued(key,optimisticQueuedId);
+            optimisticQueuedId='';
+          }else if(optimisticInterruptKey){
+            setInterruptingPending(optimisticInterruptKey,-1);
+            optimisticInterruptKey='';
+          }else{
+            clearPending(key);
+          }
+        }
         if(sentTask && draftTasks()[key]===sentTask)removeDraftTask(key);
         if(newDiscussion && draftReadOnly()[current.root]!==undefined){
           const remaining={...draftReadOnly()};
@@ -1990,8 +2058,206 @@ export function createRepoStore(options:{
       else if(actionName==='rebase')notify('已开始基于目标分支最新提交重建候选');
       else if(actionName==='resolve')notify('已派发冲突解决任务');
     },message=>{
-      if(isDiscuss)batch(()=>{clearPending(key,false);setComposerError(message,key);});
+      if(isDiscuss)batch(()=>{
+        if(optimisticQueuedId){
+          clearPendingQueued(key,optimisticQueuedId,false);
+          optimisticQueuedId='';
+        }else if(optimisticInterruptKey){
+          setInterruptingPending(optimisticInterruptKey,-1);
+          optimisticInterruptKey='';
+        }else{
+          clearPending(key,false);
+        }
+        setComposerError(message,key);
+      });
       else if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  function applyRecalledDraft(key:string,recalled:RecalledNativeMessage){
+    if(closed)return;
+    const crossDevice=mobile || isRemotePeer;
+    const items:RepoMessageAttachment[]=[];
+    const seen=new Set<string>();
+    for(const item of recalled.attachments??[]){
+      if(!item?.path)continue;
+      const canonical=canonicalRepoFilePath(item.path);
+      if(seen.has(canonical))continue;
+      seen.add(canonical);
+      items.push(item);
+    }
+    const recalledFiles:string[]=[];
+    const skipped:Array<{name:string;reason:string}>=[];
+    for(const item of items){
+      if(item.path.startsWith(mobileUploadPrefix)){
+        if(parseMobileUploadRef(item.path)){
+          recalledFiles.push(item.path);
+        }else{
+          const handle=item.path.slice(mobileUploadPrefix.length).split('/')[0];
+          recalledFiles.push(handle?formatMobileUploadPath(handle,item.bytes??0,item.name||handle):item.path);
+        }
+        continue;
+      }
+      if(isReusableRepoFile(item.path)){
+        recalledFiles.push(formatRepoFileDraftPath(item.path,item.name,item.bytes,item.mime));
+        continue;
+      }
+      if(isBoardFilePath(canonicalAttachmentPath(item.path))){
+        recalledFiles.push(item.path);
+        continue;
+      }
+      if(crossDevice){
+        skipped.push({name:item.name || draftAttachmentName(item.path),reason:'不可跨端回填'});
+      }else{
+        recalledFiles.push(item.path);
+      }
+    }
+    const prevText=untracked(drafts)[key]??'';
+    const recalledText=recalled.content??'';
+    const nextText=prevText.trim()
+      ? (recalledText.trim()?recalledText+'\n\n'+prevText:prevText)
+      : recalledText;
+    const prevFiles=untracked(draftFiles)[key]??[];
+    const nextFiles=recalledFiles.length
+      ? [...new Set([...recalledFiles,...prevFiles])].slice(0,16)
+      : prevFiles;
+    const seedPreviews:Record<string,string>={};
+    const previewToLoad:string[]=[];
+    const msgPrevs=untracked(messagePreviews);
+    const imgPrevs=untracked(imagePreviews);
+    for(const filePath of recalledFiles){
+      if(!nextFiles.includes(filePath) || !isDraftImageAttachment(filePath))continue;
+      const canonical=canonicalRepoFilePath(filePath);
+      const existing=msgPrevs[canonical] ?? msgPrevs[filePath] ?? imgPrevs[filePath];
+      if(existing && !existing.startsWith('blob:')){
+        seedPreviews[filePath]=existing;
+      }else{
+        previewToLoad.push(filePath);
+      }
+    }
+    batch(()=>{
+      if(key===draftKey())fillDraftSeq++;
+      discussionRetries.delete(key);
+      drafts.set({...untracked(drafts),[key]:nextText});
+      if(nextFiles!==prevFiles){
+        const nextDraftFiles={...untracked(draftFiles)};
+        if(nextFiles.length)nextDraftFiles[key]=nextFiles;
+        else delete nextDraftFiles[key];
+        draftFiles.set(nextDraftFiles);
+      }
+      setComposerError('',key);
+      if(Object.keys(seedPreviews).length){
+        imagePreviews.set({...untracked(imagePreviews),...seedPreviews});
+      }
+      pruneDraftPreviews();
+      for(const filePath of previewToLoad){
+        loadAttachmentPreview(filePath,false);
+      }
+    });
+    persistDrafts(true);
+    if(draftKey()===key)focusComposerAt?.(nextText.length);
+    if(skipped.length){
+      notify(formatSkippedAttachmentsToast(skipped,crossDevice),'warning');
+    }
+  }
+
+  function promoteQueuedMessage(queueId:number):Promise<boolean>{
+    const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
+    if(!root || !rid || !selected || !sessionReadOnly() || readOnly() || isDisconnected())return Promise.resolve(false);
+    if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
+    const key=draftKey(),visit=navigation;
+    let markedInterrupt=false;
+    return runAction({action:'promote-queued',root,id:rid,task:String(queueId)},async()=>{
+      const prev=snapshots()[root];
+      const latestReq=prev?.requirements.find(r=>r.id===rid)??selected;
+      if(latestReq.state==='planning' || !!latestReq.interrupting){
+        markedInterrupt=true;
+        setInterruptingPending(key,1);
+      }
+      try{
+        const {snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string}>(
+          root,
+          {root,requirement:rid,action:'promote-queued',queueId,id:newId(),...snapshotCursor(prev,root)},
+          prev
+        );
+        batch(()=>{
+          if(markedInterrupt){
+            setInterruptingPending(key,-1);
+            markedInterrupt=false;
+          }
+          storeSnapshot(root,next);
+          if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
+        });
+      }catch(e){
+        if(markedInterrupt){
+          setInterruptingPending(key,-1);
+          markedInterrupt=false;
+        }
+        void refresh(root);
+        throw e;
+      }
+    },message=>{
+      if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  function recallQueuedMessage(queueId:number):Promise<boolean>{
+    const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
+    if(!root || !rid || !selected || !sessionReadOnly() || readOnly() || isDisconnected())return Promise.resolve(false);
+    if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
+    const key=draftKey(),visit=navigation;
+    const fallbackItem=(selected.queuedMessages??[]).find(item=>item.id===queueId);
+    return runAction({action:'recall-queued',root,id:rid,task:String(queueId)},async()=>{
+      const prev=snapshots()[root];
+      try{
+        const {response,snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string;recalled?:RecalledNativeMessage}>(
+          root,
+          {root,requirement:rid,action:'recall-queued',queueId,id:newId(),...snapshotCursor(prev,root)},
+          prev
+        );
+        const recalled=response.recalled??(fallbackItem
+          ? {id:fallbackItem.id,content:fallbackItem.content,attachments:getMessageAttachments(fallbackItem)}
+          : undefined);
+        batch(()=>{
+          storeSnapshot(root,next);
+          if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
+        });
+        if(recalled)applyRecalledDraft(key,recalled);
+      }catch(e){
+        void refresh(root);
+        throw e;
+      }
+    },message=>{
+      if(key===draftKey())setStatus(message);
+      else notify(message,'danger');
+    });
+  }
+
+  function deleteQueuedMessage(queueId:number):Promise<boolean>{
+    const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
+    if(!root || !rid || !selected || !sessionReadOnly() || readOnly() || isDisconnected())return Promise.resolve(false);
+    if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
+    const key=draftKey(),visit=navigation;
+    return runAction({action:'delete-queued',root,id:rid,task:String(queueId)},async()=>{
+      const prev=snapshots()[root];
+      try{
+        const {snapshot:next}=await requestCoordinatorSnapshot<RepoSnapshotResponse & {requirement?:string}>(
+          root,
+          {root,requirement:rid,action:'delete-queued',queueId,id:newId(),...snapshotCursor(prev,root)},
+          prev
+        );
+        batch(()=>{
+          storeSnapshot(root,next);
+          if(visit===navigation && activeRepo()===root && requirement()===rid)setStatus('');
+        });
+      }catch(e){
+        void refresh(root);
+        throw e;
+      }
+    },message=>{
+      if(key===draftKey())setStatus(message);
       else notify(message,'danger');
     });
   }
@@ -2554,6 +2820,7 @@ export function createRepoStore(options:{
     focusComposerAt?.(nextText.length);
   }
   let focusComposerAt:((pos:number)=>void)|undefined;
+  let composerModEnter:(()=>boolean)|undefined;
   async function fillDraft(text:string,attachments:readonly RepoMessageAttachment[]=[]){
     if(closed)return;
     const key=draftKey(),root=activeRepo(),rid=requirement(),seq=++fillDraftSeq;
@@ -2665,12 +2932,15 @@ export function createRepoStore(options:{
     composerInput?.blur();
   }
   function insertComposerNewline(){
-    if(!composerComposing())composerInput?.insertText('\n');
+    if(composerComposing())return;
+    if(composerModEnter?.())return;
+    composerInput?.insertText('\n');
   }
-  function bindComposer(ref:InputRef,focusAt:(pos:number)=>void){
+  function bindComposer(ref:InputRef,focusAt:(pos:number)=>void,onModEnter?:()=>boolean){
     const replaced=Boolean(composerInput && composerInput!==ref);
     composerInput=ref;
     focusComposerAt=focusAt;
+    composerModEnter=onModEnter;
     if(replaced && (untracked(composerEditing) || untracked(composerComposing))){
       queueMicrotask(()=>{
         if(closed || composerInput!==ref)return;
@@ -2685,6 +2955,7 @@ export function createRepoStore(options:{
     if(composerInput!==ref)return;
     composerInput=undefined;
     focusComposerAt=undefined;
+    composerModEnter=undefined;
     if(untracked(composerEditing) || untracked(composerComposing)){
       queueMicrotask(()=>{
         if(closed || composerInput)return;
@@ -2737,6 +3008,11 @@ export function createRepoStore(options:{
       for(const path of list)live.add(path);
     }
     for(const list of Object.values(untracked(pending))){
+      for(const msg of list){
+        for(const item of getMessageAttachments(msg))if(item.path)live.add(item.path);
+      }
+    }
+    for(const list of Object.values(untracked(pendingQueued))){
       for(const msg of list){
         for(const item of getMessageAttachments(msg))if(item.path)live.add(item.path);
       }
@@ -3365,7 +3641,7 @@ export function createRepoStore(options:{
       return typeof res==='string'?res:(res?.content??'');
     },
     askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
-    snapshot,repo,requirement,selectedRequirement,messages,activeQuestion,questionKey,
+    snapshot,repo,requirement,selectedRequirement,messages,queuedMessages,interrupting,activeQuestion,questionKey,
     sessionTasks,enabledSessionTasks,sessionTasksById,
     candidateCardState,setCandidateCardState,candidateReviewState,setCandidateReviewState,
     sessionHandedOff,reclaimSession,
@@ -3383,7 +3659,7 @@ export function createRepoStore(options:{
     setCanDock:(fn:()=>boolean)=>{canDockInspector=fn;},
     openInspector,closeInspector,stepBackInspector,toggleTasksInspector,openBoardInspector,toggleSourceInspector,
     removeRepo,toggleRepoExpanded,selectRequirement,startNewRequirement,refresh,refreshWorkspace,
-    sendCoordinator,sendDiscussion,confirmDiscussion,planDiscussion,submitFindings,wakeTask,
+    sendCoordinator,sendDiscussion,promoteQueuedMessage,recallQueuedMessage,deleteQueuedMessage,confirmDiscussion,planDiscussion,submitFindings,wakeTask,
     rollbackDirectTask,promoteDirectTasks,directRollbackConflict,clearDirectRollbackConflict,directPromoteError,clearDirectPromoteError,
     setSkipVerification,reviewerEnabled,setReviewerEnabled,reviewerConfig,setReviewerConfig,manage,diff,reveal,removeWorktree,pruneWorktrees,
     canAppendDraftText,appendDraftText,

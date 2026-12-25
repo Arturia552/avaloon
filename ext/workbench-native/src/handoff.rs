@@ -1677,7 +1677,7 @@ fn export_session_package(
         let mut messages = rows(
             db,
             "SELECT id,role,content,attachments,discussion,author_device,author_name,target_task_id,delivery_status,task_instruction,created_at,analysis_duration_ms,
-                    analysis_steps AS 'analysis_steps:json',delivery_attempt,correction AS 'correction:json'
+                    analysis_steps AS 'analysis_steps:json',delivery_attempt,correction AS 'correction:json',interrupted
              FROM messages WHERE requirement=? ORDER BY id ASC",
             [requirement],
         )?;
@@ -1743,6 +1743,101 @@ fn export_session_package(
                 }
                 if rewritten {
                     msg["attachments"] = json!(serde_json::to_string(&parsed)?);
+                }
+            }
+        }
+        let mut native_queued_messages = rows(
+            db,
+            "SELECT id,content,attachments,author_device,author_name,created_at
+             FROM native_queued_messages WHERE requirement=? ORDER BY id ASC",
+            [requirement],
+        )?;
+        let mut queue_id_to_idx: HashMap<i64, usize> =
+            HashMap::with_capacity(native_queued_messages.len());
+        for (queue_idx, queued) in native_queued_messages.iter().enumerate() {
+            let queue_id = queued["id"].as_i64().context("缺少排队消息 ID")?;
+            queue_id_to_idx.insert(queue_id, queue_idx);
+        }
+        let all_queued_files = rows(
+            db,
+            "SELECT qf.id,qf.queue_id,qf.name,qf.mime,qf.content
+             FROM native_queued_files qf JOIN native_queued_messages q ON q.id=qf.queue_id
+             WHERE q.requirement=? ORDER BY q.id ASC, qf.rowid ASC",
+            [requirement],
+        )?;
+        let mut native_queued_files = Vec::with_capacity(all_queued_files.len());
+        for f in all_queued_files {
+            if let Some(qid) = f["queue_id"].as_i64()
+                && let Some(&queue_idx) = queue_id_to_idx.get(&qid)
+            {
+                native_queued_files.push(json!({
+                    "id": f["id"],
+                    "queueIndex": queue_idx,
+                    "name": f["name"],
+                    "mime": f["mime"],
+                    "content": f["content"],
+                }));
+            }
+        }
+        for (queue_idx, queued) in native_queued_messages.iter_mut().enumerate() {
+            // Convert any local-path attachments into portable native_queued_files entries.
+            if let Some(raw_att) = queued["attachments"].as_str()
+                && let Ok(mut parsed) = serde_json::from_str::<Vec<Value>>(raw_att)
+            {
+                let mut rewritten = false;
+                for item in &mut parsed {
+                    let Some(p) = item["path"].as_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if p.starts_with("repo-file:") {
+                        continue;
+                    }
+                    let path_obj = Path::new(&p);
+                    if path_obj.is_absolute()
+                        && path_obj.is_file()
+                        && let Ok((encoded, mime, _)) = crate::files::content(path_obj)
+                    {
+                        let fid = id();
+                        let name = item["name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                path_obj
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| "attachment".into());
+                        let stored_mime = if !mime.is_empty() {
+                            mime
+                        } else {
+                            item["mime"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("text/plain")
+                                .to_owned()
+                        };
+                        native_queued_files.push(json!({
+                            "id": fid,
+                            "queueIndex": queue_idx,
+                            "name": name,
+                            "mime": stored_mime,
+                            "content": encoded,
+                        }));
+                        item["path"] = json!(format!("repo-file:{fid}"));
+                        item["mime"] = json!(stored_mime);
+                        if item.get("bytes").is_none_or(Value::is_null)
+                            && let Ok(bytes) =
+                                crate::uploads::message_file_bytes(&stored_mime, &encoded)
+                        {
+                            item["bytes"] = json!(bytes);
+                        }
+                        rewritten = true;
+                    }
+                }
+                if rewritten {
+                    queued["attachments"] = json!(serde_json::to_string(&parsed)?);
                 }
             }
         }
@@ -1818,6 +1913,8 @@ fn export_session_package(
             "session": exported_session,
             "messages": messages,
             "messageFiles": message_files,
+            "nativeQueuedMessages": native_queued_messages,
+            "nativeQueuedFiles": native_queued_files,
             "tasks": mapped_tasks,
             "timeline": timeline,
             "candidateReviews": candidate_reviews,
@@ -2014,6 +2111,10 @@ fn finalize_transfer_session(
         )?;
         db.execute(
             "DELETE FROM board_cursors WHERE requirement=?",
+            [&prepared.requirement],
+        )?;
+        db.execute(
+            "DELETE FROM native_queued_messages WHERE requirement=?",
             [&prepared.requirement],
         )?;
         repo::coordinator::storage::reset_for_handoff(db, &prepared.requirement)
@@ -2332,6 +2433,10 @@ pub(crate) fn receive_session(
         db.execute("DELETE FROM board_posts WHERE requirement=?", [requirement])?;
         db.execute("DELETE FROM worktrees WHERE requirement=?", [requirement])?;
         db.execute("DELETE FROM tasks WHERE requirement=?", [requirement])?;
+        db.execute(
+            "DELETE FROM native_queued_messages WHERE requirement=?",
+            [requirement],
+        )?;
         db.execute("DELETE FROM messages WHERE requirement=?", [requirement])?;
         db.execute("DELETE FROM timeline WHERE requirement=?", [requirement])?;
         db.execute(
@@ -2343,8 +2448,8 @@ pub(crate) fn receive_session(
         let mut message_ids = HashMap::new();
         {
             let mut stmt = db.prepare_cached(
-                "INSERT INTO messages(requirement,role,content,attachments,discussion,author_device,author_name,target_task_id,delivery_status,task_instruction,created_at,analysis_duration_ms,analysis_steps,delivery_attempt,correction)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO messages(requirement,role,content,attachments,discussion,author_device,author_name,target_task_id,delivery_status,task_instruction,created_at,analysis_duration_ms,analysis_steps,delivery_attempt,correction,interrupted)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?;
             for m in pkg["messages"].as_array().into_iter().flatten() {
                 let disc_str = match m.get("discussion") {
@@ -2362,6 +2467,14 @@ pub(crate) fn receive_session(
                     }
                     status => status,
                 };
+                let interrupted = m
+                    .get("interrupted")
+                    .and_then(|v| {
+                        v.as_i64()
+                            .map(|n| i64::from(n != 0))
+                            .or_else(|| v.as_bool().map(i64::from))
+                    })
+                    .unwrap_or(0);
                 stmt.execute(params![
                     requirement,
                     m["role"].as_str().unwrap_or("user"),
@@ -2378,6 +2491,7 @@ pub(crate) fn receive_session(
                     m.get("analysis_steps").filter(|steps| steps.is_array()),
                     m["delivery_attempt"].as_str(),
                     correction,
+                    interrupted,
                 ])?;
                 let new_id = db.last_insert_rowid();
                 inserted_msg_ids.push(new_id);
@@ -2408,6 +2522,62 @@ pub(crate) fn receive_session(
                         mf["name"].as_str().unwrap_or("file"),
                         mf["mime"].as_str().unwrap_or(""),
                         mf["content"].as_str().unwrap_or(""),
+                    ])?;
+                }
+            }
+        }
+
+        let mut inserted_queue_ids = Vec::new();
+        {
+            let mut stmt = db.prepare_cached(
+                "INSERT INTO native_queued_messages(requirement,content,attachments,author_device,author_name,created_at)
+                 VALUES(?,?,?,?,?,?)",
+            )?;
+            for q in pkg
+                .get("nativeQueuedMessages")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                stmt.execute(params![
+                    requirement,
+                    q["content"].as_str().unwrap_or(""),
+                    q["attachments"].as_str().unwrap_or("[]"),
+                    q.get("author_device")
+                        .or_else(|| q.get("authorDevice"))
+                        .and_then(Value::as_str),
+                    q.get("author_name")
+                        .or_else(|| q.get("authorName"))
+                        .and_then(Value::as_str),
+                    q.get("created_at")
+                        .or_else(|| q.get("createdAt"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or_else(now),
+                ])?;
+                inserted_queue_ids.push(db.last_insert_rowid());
+            }
+        }
+        {
+            let mut stmt = db.prepare_cached(
+                "INSERT OR REPLACE INTO native_queued_files(id,queue_id,requirement,name,mime,content)
+                 VALUES(?,?,?,?,?,?)",
+            )?;
+            for qf in pkg
+                .get("nativeQueuedFiles")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(idx) = qf["queueIndex"].as_u64().map(|n| n as usize)
+                    && let Some(&new_qid) = inserted_queue_ids.get(idx)
+                {
+                    stmt.execute(params![
+                        field(qf, "id")?,
+                        new_qid,
+                        requirement,
+                        qf["name"].as_str().unwrap_or("file"),
+                        qf["mime"].as_str().unwrap_or(""),
+                        qf["content"].as_str().unwrap_or(""),
                     ])?;
                 }
             }

@@ -964,6 +964,9 @@ pub fn request_response_with_conn(
                                 | "wake-task"
                                 | "rollback-direct-task"
                                 | "promote-direct"
+                                | "promote-queued"
+                                | "recall-queued"
+                                | "delete-queued"
                         ),
                         "此操作仅限桌面"
                     );

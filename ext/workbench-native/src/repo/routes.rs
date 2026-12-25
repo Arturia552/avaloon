@@ -44,6 +44,15 @@ fn ensure_native_direct_action_allowed(r: &Value, action: &str) -> Result<()> {
     Ok(())
 }
 
+fn clear_stale_native_analysis_state(db: &Connection, session: &str) -> Result<()> {
+    db.execute(
+        "UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
+         WHERE requirement=? AND analysis_state IN ('queued','running')",
+        [session],
+    )?;
+    Ok(())
+}
+
 fn check_agent_baseline(
     stored: &crate::SessionAgents,
     expected: &crate::SessionAgents,
@@ -134,7 +143,7 @@ pub(crate) fn request_for(
             rows(
                 db,
                 "SELECT DISTINCT s.id FROM sessions s JOIN messages m ON m.requirement=s.id
-            WHERE s.root=? AND s.analyzing=0 AND m.analysis_state='queued'",
+            WHERE s.root=? AND s.read_only=0 AND s.analyzing=0 AND m.analysis_state='queued'",
                 [&root],
             )
         })?;
@@ -159,6 +168,23 @@ pub(crate) fn request_for(
     let rid = b["requirement"].as_str().unwrap_or("");
     let request_id = b["id"].as_str().unwrap_or("");
     let action = field(b, "action")?;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum NativeDiscussMode {
+        Queue,
+        Interrupt,
+    }
+    let discuss_mode = if action == "discuss" {
+        match b.get("mode") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(match v.as_str() {
+                Some("queue") => NativeDiscussMode::Queue,
+                Some("interrupt") => NativeDiscussMode::Interrupt,
+                _ => bail!("无效的发送模式"),
+            }),
+        }
+    } else {
+        None
+    };
     let read_only = match action {
         "discuss" => b.get("readOnly"),
         "set-read-only" => b.get("readOnly").or_else(|| b.get("enabled")),
@@ -327,6 +353,7 @@ pub(crate) fn request_for(
     let mut board_events: Vec<board::BoardEvent> = Vec::new();
     let mut response_board_post: Option<board::BoardPost> = None;
     let mut response_woken_task: Option<String> = None;
+    let mut response_recalled: Option<native_queue::RecalledNativeMessage> = None;
     let mut reset_watchdog = false;
     if rid.is_empty()
         && let Some(expected_val) = b.get("expectedRev").filter(|v| !v.is_null())
@@ -866,6 +893,7 @@ pub(crate) fn request_for(
         }
         ensure_native_direct_action_allowed(&r, action)?;
         if matches!(action, "stop-analysis" | "stop" | "pause")
+            && !(action == "stop-analysis" && session_read_only(&r))
             && let Some(token) = r["analysis"].as_str()
         {
             discarded_thread = coordinator::storage::discard_unconfirmed(db, &s, token)?;
@@ -882,21 +910,189 @@ pub(crate) fn request_for(
                     .map(|v| v.as_str().context("目标任务 ID 无效")).transpose()?;
                 if is_native_direct {
                     ensure!(explicit_target.is_none(), "原生对话会话不支持指定任务");
-                }
+                    let (author_device, author_name) = resolve_author(db, b, device)?;
+                    let mut queued_attachments = Vec::new();
+                    if let Some(device) = device {
+                        let raw_items = b
+                            .get("attachments")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let claimed = crate::uploads::claim(db, st, device, &root, &s, b)?;
+                        for (idx, file) in claimed.into_iter().enumerate() {
+                            let reused_fid = raw_items
+                                .get(idx)
+                                .and_then(Value::as_str)
+                                .and_then(|raw| raw.strip_prefix(crate::uploads::REPO_FILE_PREFIX));
+                            if let Some(fid) = reused_fid
+                                && file.handle.is_none()
+                            {
+                                queued_attachments.push(
+                                    native_queue::QueuedAttachmentInput::ReusedRepoFile {
+                                        fid: fid.to_owned(),
+                                        name: file.name,
+                                        mime: file.mime,
+                                        bytes: file.bytes,
+                                    },
+                                );
+                            } else {
+                                if let Some(handle) = file.handle.clone() {
+                                    consumed.push(handle);
+                                }
+                                queued_attachments.push(
+                                    native_queue::QueuedAttachmentInput::Stored(
+                                        native_queue::QueuedFileInput::from(file),
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        let mut total: i64 = 0;
+                        for attachment in desktop_attachments {
+                            match attachment {
+                                DesktopAttachment::RepoFile(fid) => {
+                                    let file = crate::uploads::load_reused_file(db, &root, &s, fid)?;
+                                    total = total.saturating_add(file.bytes);
+                                    ensure!(
+                                        total <= crate::uploads::MAX_TOTAL_BYTES,
+                                        "附件合计超过 32 MiB"
+                                    );
+                                    queued_attachments.push(
+                                        native_queue::QueuedAttachmentInput::ReusedRepoFile {
+                                            fid: fid.to_owned(),
+                                            name: file.name,
+                                            mime: file.mime,
+                                            bytes: file.bytes,
+                                        },
+                                    );
+                                }
+                                DesktopAttachment::LocalImage {
+                                    path,
+                                    content,
+                                    mime,
+                                    bytes,
+                                } => {
+                                    total = total.saturating_add(bytes);
+                                    ensure!(
+                                        total <= crate::uploads::MAX_TOTAL_BYTES,
+                                        "附件合计超过 32 MiB"
+                                    );
+                                    let name = path
+                                        .file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    queued_attachments.push(
+                                        native_queue::QueuedAttachmentInput::Stored(
+                                            native_queue::QueuedFileInput {
+                                                name,
+                                                mime,
+                                                content,
+                                                bytes,
+                                            },
+                                        ),
+                                    );
+                                }
+                                DesktopAttachment::LocalPath { path, bytes } => {
+                                    total = total.saturating_add(bytes);
+                                    ensure!(
+                                        total <= crate::uploads::MAX_TOTAL_BYTES,
+                                        "附件合计超过 32 MiB"
+                                    );
+                                    let raw_path = path.to_string_lossy().into_owned();
+                                    let name = path
+                                        .file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    ensure!(
+                                        !raw_path.trim().is_empty() && !name.trim().is_empty(),
+                                        "附件路径无效"
+                                    );
+                                    queued_attachments.push(
+                                        native_queue::QueuedAttachmentInput::LocalPath {
+                                            path: raw_path,
+                                            name,
+                                            mime: None,
+                                            bytes: (bytes > 0).then_some(bytes),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ensure!(
+                        !text.trim().is_empty() || !queued_attachments.is_empty(),
+                        "请输入消息"
+                    );
+                    let enqueue_input = native_queue::EnqueueInput {
+                        requirement: s.clone(),
+                        content: text.to_owned(),
+                        attachments: queued_attachments,
+                        author_device,
+                        author_name,
+                    };
+                    if r["analyzing"] == 1 {
+                        match discuss_mode.unwrap_or(NativeDiscussMode::Queue) {
+                            NativeDiscussMode::Queue => {
+                                native_queue::enqueue(db, &enqueue_input)?;
+                            }
+                            NativeDiscussMode::Interrupt => {
+                                match st.notify_native_interrupt(
+                                    &s,
+                                    crate::state::NativeInterruptTarget::Direct(enqueue_input),
+                                ) {
+                                    crate::state::NativeInterruptOutcome::Accepted {
+                                        displaced_direct,
+                                    } => {
+                                        if let Some(displaced) = displaced_direct {
+                                            push_front_native_queue(db, &displaced, None)?;
+                                        }
+                                    }
+                                    crate::state::NativeInterruptOutcome::NotActive(
+                                        crate::state::NativeInterruptTarget::Direct(input),
+                                    ) => {
+                                        if let Some(token) = r["analysis"].as_str() {
+                                            discarded_thread =
+                                                coordinator::storage::discard_unconfirmed(
+                                                    db, &s, token,
+                                                )?;
+                                        }
+                                        clear_stale_native_analysis_state(db, &s)?;
+                                        let source = insert_native_input_to_message(
+                                            db,
+                                            &input,
+                                            native_queue::PromotedAnalysisState::Running,
+                                        )?;
+                                        analysis = Some((id(), source, process::runtime()?));
+                                    }
+                                    crate::state::NativeInterruptOutcome::NotActive(_) => {
+                                        unreachable!("direct interrupt target returned non-direct variant")
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        clear_stale_native_analysis_state(db, &s)?;
+                        let source = insert_native_input_to_message(
+                            db,
+                            &enqueue_input,
+                            native_queue::PromotedAnalysisState::Running,
+                        )?;
+                        analysis = Some((id(), source, process::runtime()?));
+                    }
+                } else {
+                ensure!(discuss_mode.is_none(), "仅原生对话会话支持发送模式设置");
                 let question = &r["question"];
                 let choices = text.split("\n\n").next().unwrap_or("").trim();
-                let target = if is_native_direct {
-                    None
-                } else {
-                    explicit_target.or_else(|| {
-                        let id = question["targetTaskId"].as_str()?;
-                        let options = question["options"].as_array()?;
-                        (!choices.is_empty() && choices.lines().all(|line| {
-                            let choice = line.trim().trim_start_matches("- ");
-                            options.iter().any(|v| v == choice)
-                        })).then_some(id)
-                    })
-                };
+                let target = explicit_target.or_else(|| {
+                    let id = question["targetTaskId"].as_str()?;
+                    let options = question["options"].as_array()?;
+                    (!choices.is_empty() && choices.lines().all(|line| {
+                        let choice = line.trim().trim_start_matches("- ");
+                        options.iter().any(|v| v == choice)
+                    })).then_some(id)
+                });
                 if let Some(target) = target {
                     ensure!(db.prepare("SELECT 1 FROM tasks WHERE id=? AND requirement=?")?
                         .exists(params![target, s])?, "目标任务不属于当前会话");
@@ -996,6 +1192,77 @@ pub(crate) fn request_for(
                     let source = db.query_row("UPDATE messages SET analysis_state='running',delivery_seq=(SELECT n+1 FROM sequence) WHERE id=(SELECT min(id) FROM messages WHERE requirement=? AND analysis_state='queued') RETURNING id", [&s], |r| r.get(0))?;
                     analysis = Some((id(), source, process::runtime()?));
                 }
+                }
+            }
+            "promote-queued" => {
+                ensure!(session_read_only(&r), "仅原生对话会话支持待发送队列操作");
+                let queue_id = b["queueId"].as_i64().context("缺少队列消息标识")?;
+                ensure!(
+                    db.prepare_cached(
+                        "SELECT 1 FROM native_queued_messages WHERE id=?1 AND requirement=?2",
+                    )?
+                    .exists(params![queue_id, s])?,
+                    "待发送消息不存在或已处理"
+                );
+                if r["analyzing"] == 1 {
+                    match st.notify_native_interrupt(
+                        &s,
+                        crate::state::NativeInterruptTarget::Queued(queue_id),
+                    ) {
+                        crate::state::NativeInterruptOutcome::Accepted { displaced_direct } => {
+                            if let Some(displaced) = displaced_direct {
+                                let (_, remapped) =
+                                    push_front_native_queue(db, &displaced, Some(queue_id))?;
+                                if let Some(new_id) = remapped
+                                    && new_id != queue_id
+                                {
+                                    st.remap_native_interrupt_queued_id(&s, queue_id, new_id);
+                                }
+                            }
+                        }
+                        crate::state::NativeInterruptOutcome::NotActive(_) => {
+                            if let Some(token) = r["analysis"].as_str() {
+                                discarded_thread =
+                                    coordinator::storage::discard_unconfirmed(db, &s, token)?;
+                            }
+                            clear_stale_native_analysis_state(db, &s)?;
+                            let promoted = native_queue::promote_to_message(
+                                db,
+                                &s,
+                                queue_id,
+                                native_queue::PromotedAnalysisState::Running,
+                            )?
+                            .context("待发送消息不存在或已处理")?;
+                            analysis = Some((id(), promoted.message_id, process::runtime()?));
+                        }
+                    }
+                } else {
+                    clear_stale_native_analysis_state(db, &s)?;
+                    let promoted = native_queue::promote_to_message(
+                        db,
+                        &s,
+                        queue_id,
+                        native_queue::PromotedAnalysisState::Running,
+                    )?
+                    .context("待发送消息不存在或已处理")?;
+                    analysis = Some((id(), promoted.message_id, process::runtime()?));
+                }
+            }
+            "recall-queued" => {
+                ensure!(session_read_only(&r), "仅原生对话会话支持待发送队列操作");
+                let queue_id = b["queueId"].as_i64().context("缺少队列消息标识")?;
+                let recalled = native_queue::recall(db, st, &s, queue_id, device)?;
+                st.clear_native_interrupt_if_queued(&s, queue_id);
+                response_recalled = Some(recalled);
+            }
+            "delete-queued" => {
+                ensure!(session_read_only(&r), "仅原生对话会话支持待发送队列操作");
+                let queue_id = b["queueId"].as_i64().context("缺少队列消息标识")?;
+                ensure!(
+                    native_queue::delete(db, &s, queue_id)?,
+                    "待发送消息不存在或已处理"
+                );
+                st.clear_native_interrupt_if_queued(&s, queue_id);
             }
             "submit-findings" => {
                 if let Some((source, version)) = submit_findings(db, &r, b, device)? {
@@ -1039,6 +1306,9 @@ pub(crate) fn request_for(
                             "SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL",
                         )?
                         .exists([&s])?;
+                    let has_native_queued = db
+                        .prepare("SELECT 1 FROM native_queued_messages WHERE requirement=?")?
+                        .exists([&s])?;
                     let has_active_tasks = db
                         .prepare(
                             "SELECT 1 FROM tasks WHERE requirement=? AND enabled=1 AND state IN ('running','waiting','sleeping')",
@@ -1049,6 +1319,7 @@ pub(crate) fn request_for(
                             && r["plan"].is_null()
                             && !st.is_busy(&s, "candidate")
                             && !has_pending_analysis
+                            && !has_native_queued
                             && !matches!(
                                 state,
                                 "running"
@@ -1238,17 +1509,39 @@ pub(crate) fn request_for(
                 {
                     ensure!(expected == &r["analysis"], "当前分析已更新");
                 }
-                db.execute(
-                    "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
-                    [&s],
-                )?;
-                db.execute("UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence) WHERE requirement=? AND analysis_state='running'", [&s])?;
-                db.execute(
-                    "UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed')
-                     WHERE requirement=? AND rev=? AND candidate=? AND json_extract(submission,'$.status')='pending'",
-                    params![s, r["rev"], r["candidate"]],
-                )?;
-                stop.push("analysis".to_owned());
+                if session_read_only(&r) {
+                    match st.pure_stop(&s) {
+                        crate::state::NativeInterruptOutcome::Accepted { displaced_direct } => {
+                            if let Some(displaced) = displaced_direct {
+                                push_front_native_queue(db, &displaced, None)?;
+                            }
+                        }
+                        crate::state::NativeInterruptOutcome::NotActive(_) => {
+                            if let Some(token) = r["analysis"].as_str() {
+                                discarded_thread =
+                                    coordinator::storage::discard_unconfirmed(db, &s, token)?;
+                            }
+                            db.execute(
+                                "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
+                                [&s],
+                            )?;
+                            clear_stale_native_analysis_state(db, &s)?;
+                            stop.push("analysis".to_owned());
+                        }
+                    }
+                } else {
+                    db.execute(
+                        "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
+                        [&s],
+                    )?;
+                    db.execute("UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence) WHERE requirement=? AND analysis_state='running'", [&s])?;
+                    db.execute(
+                        "UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed')
+                         WHERE requirement=? AND rev=? AND candidate=? AND json_extract(submission,'$.status')='pending'",
+                        params![s, r["rev"], r["candidate"]],
+                    )?;
+                    stop.push("analysis".to_owned());
+                }
             }
             "stop-task" | "retry" | "new-task-session" => {
                 let task = field(b, "task")?;
@@ -1566,6 +1859,9 @@ pub(crate) fn request_for(
     }
     if let Some(task_id) = response_woken_task {
         next["task"] = json!(task_id);
+    }
+    if let Some(recalled) = response_recalled {
+        next["recalled"] = serde_json::to_value(recalled)?;
     }
     Ok(next)
 }

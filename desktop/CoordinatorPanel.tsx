@@ -90,6 +90,7 @@ export function sameThreadRow(a:ThreadRow,b:ThreadRow):boolean{
     const x=a.message,y=b.message;
     return x===y || (x.id===y.id && x.content===y.content && x.role===y.role && x.authorName===y.authorName && x.attachments===y.attachments &&
       x.createdAt===y.createdAt && x.analysisState===y.analysisState && x.analysisDurationMs===y.analysisDurationMs &&
+      Boolean(x.interrupted)===Boolean(y.interrupted) &&
       sameAnalysisSteps(x.analysisSteps,y.analysisSteps) &&
       sameAnalysisGroups(x.analysisGroups,y.analysisGroups) &&
       sameTaskDelivery(x,y) &&
@@ -510,7 +511,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     });
     return ()=>{active=false;anim?.stop();};
   });
-  const showLiveStatus=computed(()=>req()?.state==='planning' && !r.discussing());
+  const showLiveStatus=computed(()=>(req()?.state==='planning' || !!req()?.interrupting || r.interrupting()) && !r.discussing());
   let lastUnreadCount=untracked(unread);
   effect(()=>{
     const count=unread();
@@ -936,43 +937,48 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const historyGroups=computed(()=>!outgoing() && m().analysisGroups?.length?m().analysisGroups:undefined,{equals:sameAnalysisGroups});
     const historySteps=computed(()=>!outgoing() && m().analysisGroups===undefined && m().analysisSteps?.length?m().analysisSteps:undefined,{equals:sameAnalysisSteps});
     const hasHistory=()=>!!(historyGroups() || historySteps());
-    const message=<Message rowKey={key()} searchTokens={matchKey()===key()?r.messageSearch():undefined}
-      wide={!p.compact()} mobile={r.mobile} hoverActions={!p.compact() && !row().latestAssistant} role="协调员"
-      outgoing={outgoing()} sending={sending()} time={messageTime()} duration={hasHistory()?undefined:replyDuration()}
-      streaming={row().current && !outgoing() && (m().analysisState==='running' || showLiveStatus())}
-      body={m().content} repo={r} onPreview={p.onPreview}
-      enter={(void unread(),enteringMessages.has(m()))} onEntered={()=>{enteringMessages.delete(m());}}
-      meta={m().authorName || undefined}
-      expandedSkill={expandedSkills()[key()]??''}
-      onSkillChange={name=>{
-        const k=key();
-        expandedSkills.update(prev=>{
-          const next={...prev};
-          if(name)next[k]=name;else delete next[k];
-          return next;
-        });
-      }}
-      skills={skills()}
-      attachments={onLongPress=><>
-        {renderMessageAttachments(m,outgoing,onLongPress)}
-        <If when={taskTitle() || deliveryLabel()}>
-          <View class="flex-row flex-wrap items-center justify-end gap-2 pt-1">
-            <If when={taskTitle()}>{title=><View testID={'message-task-tag-'+key()} accessibilityLabel={'消息目标任务 '+title()} class="px-2 py-1 rounded-md bg-muted/75 border border-border/60" style={{maxWidth:'100%'}}>
-              <Text class={`${typeClass.caption} font-medium text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{title()}</Text>
-            </View>}</If>
-            <If when={deliveryLabel()}>{label=><Text accessibilityLiveRegion="polite" class={captionClass} style={{maxWidth:'100%'}}>{label()}</Text>}</If>
-          </View>
-        </If>
-      </>}
-      footerEnd={hasDiscussion()?renderDiscussion:undefined}
-      reuseDisabled={r.readOnly()}
-      onReuse={m().role==='user'?()=>{if(!r.readOnly())void r.fillDraft(m().content,getMessageAttachments(m()));}:undefined}/>;
+    const interrupted=()=>!outgoing() && !!m().interrupted;
+    const hasBody=()=>!!m().content.trim() || getMessageAttachments(m()).length>0 || !!m().discussion;
+    const showThinking=()=>hasHistory() || interrupted();
     return <>
-      <If when={hasHistory()}>
+      <If when={showThinking()}>
         <CoordinatorThinking id={'repo-coordinator-history-'+key()} expansion={expandedThinking}
-          groups={historyGroups()} steps={historySteps()} duration={replyDuration()}/>
+          groups={historyGroups()} steps={historySteps()} duration={replyDuration()} interrupted={interrupted()}/>
       </If>
-      {message}
+      <If when={!interrupted() || hasBody()}>
+        <Message rowKey={key()} searchTokens={matchKey()===key()?r.messageSearch():undefined}
+          wide={!p.compact()} mobile={r.mobile} hoverActions={!p.compact() && !row().latestAssistant} role="协调员"
+          badge={interrupted()?'已中断':undefined}
+          outgoing={outgoing()} sending={sending()} time={messageTime()} duration={showThinking()?undefined:replyDuration()}
+          streaming={row().current && !outgoing() && !interrupted() && (m().analysisState==='running' || showLiveStatus())}
+          body={m().content} repo={r} onPreview={p.onPreview}
+          enter={(void unread(),enteringMessages.has(m()))} onEntered={()=>{enteringMessages.delete(m());}}
+          meta={m().authorName || undefined}
+          expandedSkill={expandedSkills()[key()]??''}
+          onSkillChange={name=>{
+            const k=key();
+            expandedSkills.update(prev=>{
+              const next={...prev};
+              if(name)next[k]=name;else delete next[k];
+              return next;
+            });
+          }}
+          skills={skills()}
+          attachments={onLongPress=><>
+            {renderMessageAttachments(m,outgoing,onLongPress)}
+            <If when={taskTitle() || deliveryLabel()}>
+              <View class="flex-row flex-wrap items-center justify-end gap-2 pt-1">
+                <If when={taskTitle()}>{title=><View testID={'message-task-tag-'+key()} accessibilityLabel={'消息目标任务 '+title()} class="px-2 py-1 rounded-md bg-muted/75 border border-border/60" style={{maxWidth:'100%'}}>
+                  <Text class={`${typeClass.caption} font-medium text-muted-foreground`} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{title()}</Text>
+                </View>}</If>
+                <If when={deliveryLabel()}>{label=><Text accessibilityLiveRegion="polite" class={captionClass} style={{maxWidth:'100%'}}>{label()}</Text>}</If>
+              </View>
+            </If>
+          </>}
+          footerEnd={hasDiscussion()?renderDiscussion:undefined}
+          reuseDisabled={r.readOnly()}
+          onReuse={m().role==='user'?()=>{if(!r.readOnly())void r.fillDraft(m().content,getMessageAttachments(m()));}:undefined}/>
+      </If>
     </>;
   }
 
@@ -1113,7 +1119,9 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         <Each of={liveAttempts()} key={attempt=>attempt}>{()=>
           <CoordinatorThinking id="repo-coordinator-live" expansion={expandedThinking} live
             groups={analysisGroups()} steps={analysisSteps()}
-            stopping={r.actionBusy('stop-analysis')} focused={!viewedTask()}
+            stopping={r.actionBusy('stop-analysis')}
+            interrupting={r.interrupting()}
+            focused={!viewedTask()}
             duration={analysisStartedAt()==null?undefined:formatDuration(Math.max(0,now()-analysisStartedAt()!),true)}/>
         }</Each>
       </If>

@@ -1,8 +1,9 @@
 use super::{
-    AgentSession, BoardMcpEndpoint, COMMAND_ERROR_TAIL_CHARS, Cancellation, CodexPolicy,
-    ExecutionTimeouts, FRAME_LIMIT, Invocation, ProcessTree, RoleConfig, SessionPurpose,
-    StopTarget, TaskControl, TaskControlEvent, TaskInstruction, TaskRunError, TimeoutKind,
-    bound_command_output, command_error_tail,
+    AgentSession, BoardMcpEndpoint, COMMAND_ERROR_TAIL_CHARS, Cancellation, Cli, CodexPolicy,
+    ExecutionTimeouts, FRAME_LIMIT, Invocation, NativeNextTurn, NativeTurnCommand,
+    NativeTurnControl, NativeTurnOutcome, NativeTurnRequest, ProcessTree, RoleConfig,
+    SessionPurpose, StopTarget, TaskControl, TaskControlEvent, TaskInstruction, TaskRunError,
+    TimeoutKind, bound_command_output, command_error_tail,
     command_event::{CommandEvent, CommandOutcome},
     encode_image,
 };
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    future::Future,
     path::Path,
     process::Command,
     sync::Arc,
@@ -1565,6 +1567,7 @@ impl OpenedSession {
                 usage_command: self.early.usage_command,
                 ..SessionMeta::default()
             },
+            closed: false,
         };
         (
             runner,
@@ -2505,6 +2508,7 @@ struct PromptEventState<'a> {
     structured: bool,
     auto_review_supported: bool,
     reply: String,
+    commentary: Vec<String>,
     message_id: Option<String>,
     received: bool,
     calls: HashMap<String, ToolCall>,
@@ -2518,6 +2522,7 @@ impl PromptEventState<'_> {
         if !self.structured {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
+                self.commentary.push(trimmed.to_owned());
                 emit(json!({
                     "kind": "commentary",
                     "op": format!("acp-commentary-{}", uuid::Uuid::new_v4()),
@@ -2525,6 +2530,19 @@ impl PromptEventState<'_> {
                 }));
             }
         }
+    }
+
+    fn partial_reply(&self) -> String {
+        let tail = self.reply.trim();
+        if self.commentary.is_empty() {
+            return tail.to_owned();
+        }
+        let mut out = self.commentary.join("\n\n");
+        if !tail.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(tail);
+        }
+        out
     }
 
     fn handle(
@@ -2604,6 +2622,7 @@ struct SessionRunner<'a, E> {
     watchdog: PromptWatchdog,
     emit: E,
     meta: SessionMeta,
+    closed: bool,
 }
 
 impl<E> SessionRunner<'_, E> {
@@ -2612,12 +2631,13 @@ impl<E> SessionRunner<'_, E> {
     }
 
     fn close_attempted(&self) -> bool {
-        self.control.as_ref().is_some_and(|control| {
-            matches!(
-                control.state,
-                ControlState::Closing | ControlState::WaitingForStop | ControlState::Stopped
-            )
-        })
+        self.closed
+            || self.control.as_ref().is_some_and(|control| {
+                matches!(
+                    control.state,
+                    ControlState::Closing | ControlState::WaitingForStop | ControlState::Stopped
+                )
+            })
     }
 
     async fn close(self) {
@@ -3351,6 +3371,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             structured,
             auto_review_supported: self.client().capabilities().antigravity.auto_review,
             reply: String::new(),
+            commentary: Vec::new(),
             message_id: None,
             received: false,
             calls: HashMap::new(),
@@ -3613,6 +3634,346 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         }
         Ok((events.reply, events.message_id))
     }
+
+    fn drain_idle_meta(&mut self, options: &mut SessionOptions) {
+        let mut updated = Value::Null;
+        for event in self.sub.drain_buffered() {
+            self.apply_meta_event(&mut updated, event);
+        }
+        if updated.is_array() {
+            options.update(&json!({"configOptions": updated}));
+        }
+    }
+
+    async fn native_interrupt_prompt(
+        &mut self,
+        prompt_pending: &mut InFlight,
+        events: &mut PromptEventState<'_>,
+    ) -> Result<NativeTurnOutcome> {
+        let limit = self.watchdog.stop_confirm;
+        let deadline = tokio::time::Instant::now() + limit;
+        let cancel = self.cancel;
+        let cancelled = cancel.cancelled();
+        tokio::pin!(cancelled);
+        let notify_sent = {
+            let notify = self
+                .client()
+                .notify("session/cancel", json!({"sessionId": self.id}));
+            tokio::pin!(notify);
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => bail!("已停止"),
+                res = timeout(limit, &mut notify) => matches!(res, Ok(Ok(()))),
+            }
+        };
+        let confirmed = if notify_sent {
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+            let mut sub_open = true;
+            let reply = loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => bail!("已停止"),
+                    _ = &mut sleep => break None,
+                    event = self.sub.recv(), if sub_open => match event {
+                        Some(event) => events.handle(&mut self.emit, &mut self.meta, event),
+                        None => sub_open = false,
+                    },
+                    res = prompt_pending.recv() => break Some(res),
+                }
+            };
+            for event in self.sub.drain_buffered() {
+                events.handle(&mut self.emit, &mut self.meta, event);
+            }
+            match reply {
+                Some(Ok(result)) if result.is_object() && prompt_stopped(&result) => {
+                    emit_prompt_usage(&result, &mut self.emit);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            for event in self.sub.drain_buffered() {
+                events.handle(&mut self.emit, &mut self.meta, event);
+            }
+            false
+        };
+        events.reasoning.flush(&mut self.emit);
+        let fallback_error = if confirmed {
+            "已停止"
+        } else {
+            "未能确认 Antigravity 轮次已停止"
+        };
+        for (id, call) in events.calls.drain() {
+            (self.emit)(call.event(&id, Some(CommandOutcome::Cancelled), Some(fallback_error)));
+        }
+        if !confirmed {
+            let _ = self.client().close_session(&self.id, CLOSE_TIMEOUT).await;
+            self.closed = true;
+            self.client().drain_when_idle();
+        }
+        (self.emit)(json!({
+            "kind": "turn_status",
+            "thread": self.id,
+            "status": if confirmed { "interrupted" } else { "unknown" },
+        }));
+        Ok(NativeTurnOutcome::Interrupted {
+            partial_reply: events.partial_reply(),
+            confirmed,
+        })
+    }
+
+    async fn prompt_native(
+        &mut self,
+        prompt: Vec<Value>,
+        cwd: &Path,
+        ephemeral: bool,
+        control: &mut NativeTurnControl,
+    ) -> Result<NativeTurnOutcome> {
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        if control.take_pending().is_some() {
+            (self.emit)(json!({
+                "kind": "turn_status",
+                "thread": self.id,
+                "status": "interrupted",
+            }));
+            return Ok(NativeTurnOutcome::Interrupted {
+                partial_reply: String::new(),
+                confirmed: true,
+            });
+        }
+        let mut params = json!({"sessionId": self.id});
+        params["prompt"] = Value::Array(prompt);
+        let (mut prompt_pending, prompt_frame) = self
+            .client()
+            .prepare("session/prompt", params)
+            .map_err(|err| map_request_error("session/prompt", err))?;
+        let mut events = PromptEventState {
+            cwd,
+            structured: false,
+            auto_review_supported: self.client().capabilities().antigravity.auto_review,
+            reply: String::new(),
+            commentary: Vec::new(),
+            message_id: None,
+            received: false,
+            calls: HashMap::new(),
+            reasoning: ReasoningAccumulator::default(),
+        };
+        enum SendExit {
+            Sent,
+            Cancelled,
+            Interrupted,
+        }
+        let send_exit = {
+            let send = prompt_pending.send(prompt_frame);
+            tokio::pin!(send);
+            let mut control_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => break SendExit::Cancelled,
+                    cmd = control.recv(), if control_open => match cmd {
+                        Some(NativeTurnCommand::Interrupt) => break SendExit::Interrupted,
+                        None => control_open = false,
+                    },
+                    res = &mut send => match res {
+                        Ok(()) => break SendExit::Sent,
+                        Err(err) => return Err(map_request_error("session/prompt", err)),
+                    },
+                }
+            }
+        };
+        match send_exit {
+            SendExit::Sent => {}
+            SendExit::Cancelled => {
+                if !prompt_pending.try_cancel() {
+                    let _ = self
+                        .cancel_prompt(&mut prompt_pending, self.watchdog.stop_confirm)
+                        .await;
+                }
+                bail!("已停止");
+            }
+            SendExit::Interrupted => {
+                if prompt_pending.try_cancel() {
+                    (self.emit)(json!({
+                        "kind": "turn_status",
+                        "thread": self.id,
+                        "status": "interrupted",
+                    }));
+                    return Ok(NativeTurnOutcome::Interrupted {
+                        partial_reply: String::new(),
+                        confirmed: true,
+                    });
+                }
+                return self
+                    .native_interrupt_prompt(&mut prompt_pending, &mut events)
+                    .await;
+            }
+        }
+        let cancel = self.cancel;
+        let cancelled = cancel.cancelled();
+        tokio::pin!(cancelled);
+        let turn_start = tokio::time::Instant::now();
+        let total_deadline = self
+            .watchdog
+            .timeouts
+            .total
+            .and_then(|limit| turn_start.checked_add(limit).map(|at| (at, limit)));
+        let total_sleep = async {
+            match total_deadline {
+                Some((deadline, limit)) => {
+                    tokio::time::sleep_until(deadline).await;
+                    limit
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(total_sleep);
+        let silence_sleep = tokio::time::sleep_until(
+            self.watchdog
+                .timeouts
+                .silence
+                .and_then(|limit| turn_start.checked_add(limit))
+                .unwrap_or(turn_start),
+        );
+        tokio::pin!(silence_sleep);
+        let mut silence_armed = self
+            .watchdog
+            .timeouts
+            .silence
+            .and_then(|limit| turn_start.checked_add(limit))
+            .is_some();
+        let mut sub_open = true;
+        let mut control_open = true;
+        let mut timed_out = false;
+        let result: Result<Value> = loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => {
+                    if !prompt_pending.try_cancel() {
+                        let _ = self
+                            .cancel_prompt(&mut prompt_pending, self.watchdog.stop_confirm)
+                            .await;
+                    }
+                    break Err(anyhow!("已停止"));
+                }
+                limit = &mut total_sleep => {
+                    timed_out = true;
+                    break Err(self
+                        .abort_prompt_on_timeout(
+                            &mut prompt_pending,
+                            None,
+                            None,
+                            TimeoutKind::Total(limit),
+                        )
+                        .await);
+                }
+                _ = &mut silence_sleep, if silence_armed => {
+                    timed_out = true;
+                    let limit = self
+                        .watchdog
+                        .timeouts
+                        .silence
+                        .expect("silence timeout enabled");
+                    break Err(self
+                        .abort_prompt_on_timeout(
+                            &mut prompt_pending,
+                            None,
+                            None,
+                            TimeoutKind::Silence(limit),
+                        )
+                        .await);
+                }
+                event = self.sub.recv(), if sub_open => match event {
+                    Some(event) => {
+                        if let Some(limit) = self.watchdog.timeouts.silence {
+                            if let Some(deadline) = tokio::time::Instant::now().checked_add(limit) {
+                                silence_sleep.as_mut().reset(deadline);
+                                silence_armed = true;
+                            } else {
+                                silence_armed = false;
+                            }
+                        }
+                        events.handle(&mut self.emit, &mut self.meta, event);
+                    }
+                    None => sub_open = false,
+                },
+                cmd = control.recv(), if control_open => match cmd {
+                    Some(NativeTurnCommand::Interrupt) => {
+                        return self
+                            .native_interrupt_prompt(&mut prompt_pending, &mut events)
+                            .await;
+                    }
+                    None => control_open = false,
+                },
+                res = prompt_pending.recv() => match res {
+                    Ok(result) => {
+                        if !result.is_object() {
+                            break Err(anyhow!("ACP 响应缺少有效 result"));
+                        }
+                        break Ok(result);
+                    }
+                    Err(err) => break Err(map_request_error("session/prompt", err)),
+                },
+            }
+        };
+        if result.is_ok() {
+            for event in self.sub.drain_buffered() {
+                events.handle(&mut self.emit, &mut self.meta, event);
+            }
+        }
+        let result = result.inspect(|result| emit_prompt_usage(result, &mut self.emit));
+        let cancelled = !timed_out
+            && (self.cancel.is_cancelled()
+                || result
+                    .as_ref()
+                    .is_ok_and(|r| r["stopReason"] == "cancelled"));
+        let result = result.and_then(|result| match result["stopReason"].as_str() {
+            Some("end_turn") => Ok(result),
+            Some("cancelled") => Err(anyhow!("已停止")),
+            reason => Err(anyhow!(
+                "Antigravity 未返回完整的轮次: {}",
+                reason.unwrap_or("缺少 stopReason")
+            )),
+        });
+        events.reasoning.flush(&mut self.emit);
+        if !events.calls.is_empty() {
+            let fallback_error = result
+                .as_ref()
+                .err()
+                .map_or_else(|| "ACP 未报告工具结束状态".to_owned(), ToString::to_string);
+            let outcome = if cancelled {
+                CommandOutcome::Cancelled
+            } else {
+                CommandOutcome::Failed
+            };
+            for (id, call) in events.calls {
+                (self.emit)(call.event(&id, Some(outcome), Some(&fallback_error)));
+            }
+        }
+        result?;
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        ensure!(!events.reply.trim().is_empty(), "Antigravity 没有返回答复");
+        (self.emit)(json!({
+            "kind": "final_answer",
+            "op": format!("acp-final-{}", uuid::Uuid::new_v4()),
+            "text": &events.reply,
+        }));
+        if !ephemeral
+            && let Some(ref message_id) = events.message_id
+        {
+            (self.emit)(json!({
+                "kind": "turn_status",
+                "thread": self.id,
+                "messageId": message_id,
+                "status": "completed",
+            }));
+        }
+        Ok(NativeTurnOutcome::Completed {
+            reply: events.reply,
+            message_id: events.message_id,
+        })
+    }
 }
 
 impl Manager {
@@ -3834,45 +4195,49 @@ impl Manager {
                 let (reply, message_id) = runner
                     .prompt(prompt_blocks, &cwd, validator.is_some())
                     .await?;
-                let reply = if let Some(validator) = validator {
-                    let object = match parse_structured_reply(&reply, &validator) {
-                        Ok(object) => object,
-                        Err(error) if runner.close_attempted() => return Err(error.into_error()),
-                        Err(error) => {
-                            let correction = prompts::acp_correction_prompt(
-                                &error.correction_detail(),
-                                policy,
-                            );
-                            (runner.emit)(json!({
-                                "kind": "usage_request",
-                                "correctionBytes": correction.len(),
-                            }));
-                            runner.meta.last_usage = None;
-                            let (fixed, _) = runner
-                                .prompt(
-                                    vec![json!({"type": "text", "text": correction})],
-                                    &cwd,
-                                    true,
-                                )
-                                .await?;
-                            parse_structured_reply(&fixed, &validator)
-                                .map_err(StructuredReplyError::into_error)?
-                        }
-                    };
-                    object.to_string()
+                let (reply, final_message_id) = if let Some(validator) = validator {
+                    let (object, final_message_id) =
+                        match parse_structured_reply(&reply, &validator) {
+                            Ok(object) => (object, message_id),
+                            Err(error) if runner.close_attempted() => {
+                                return Err(error.into_error());
+                            }
+                            Err(error) => {
+                                let correction = prompts::acp_correction_prompt(
+                                    &error.correction_detail(),
+                                    policy,
+                                );
+                                (runner.emit)(json!({
+                                    "kind": "usage_request",
+                                    "correctionBytes": correction.len(),
+                                }));
+                                runner.meta.last_usage = None;
+                                let (fixed, fixed_message_id) = runner
+                                    .prompt(
+                                        vec![json!({"type": "text", "text": correction})],
+                                        &cwd,
+                                        true,
+                                    )
+                                    .await?;
+                                let object = parse_structured_reply(&fixed, &validator)
+                                    .map_err(StructuredReplyError::into_error)?;
+                                (object, fixed_message_id.or(message_id))
+                            }
+                        };
+                    (object.to_string(), final_message_id)
                 } else {
-                    if !matches!(session, AgentSession::Ephemeral)
-                        && let Some(message_id) = message_id
-                    {
-                        (runner.emit)(json!({
-                            "kind": "turn_status",
-                            "thread": runner.id,
-                            "messageId": message_id,
-                            "status": "completed",
-                        }));
-                    }
-                    reply
+                    (reply, message_id)
                 };
+                if !matches!(session, AgentSession::Ephemeral)
+                    && let Some(message_id) = final_message_id
+                {
+                    (runner.emit)(json!({
+                        "kind": "turn_status",
+                        "thread": runner.id,
+                        "messageId": message_id,
+                        "status": "completed",
+                    }));
+                }
                 if let Some(cache) = quota
                     && !cancel.is_cancelled()
                     && !runner.close_attempted()
@@ -3897,6 +4262,301 @@ impl Manager {
             }
             control.finish();
         }
+        (result, ephemeral)
+    }
+
+    #[allow(dead_code)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "native hot loop mirrors execute parameters with native turn control and continuation callback"
+    )]
+    pub(crate) async fn execute_native_loop<F, Fut>(
+        &self,
+        server: Config,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        control: NativeTurnControl,
+        cancel: &Cancellation,
+        quota: Option<&crate::quota::AntigravityCache>,
+        on_ephemeral: Option<EphemeralCleanup>,
+        event: impl FnMut(Value) + Send,
+        on_turn_done: F,
+    ) -> (Result<()>, Vec<String>)
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = Result<NativeNextTurn>> + Send,
+    {
+        self.execute_native_loop_with_watchdog(
+            server,
+            dir,
+            initial,
+            session,
+            board_mcp,
+            control,
+            cancel,
+            quota,
+            on_ephemeral,
+            PromptWatchdog::for_session(SessionPurpose::Standard(CodexPolicy::NativeDirect)),
+            event,
+            on_turn_done,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal native hot loop entry point injects watchdog thresholds for tests"
+    )]
+    async fn execute_native_loop_with_watchdog<F, Fut>(
+        &self,
+        server: Config,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        mut control: NativeTurnControl,
+        cancel: &Cancellation,
+        quota: Option<&crate::quota::AntigravityCache>,
+        on_ephemeral: Option<EphemeralCleanup>,
+        watchdog: PromptWatchdog,
+        event: impl FnMut(Value) + Send,
+        mut on_turn_done: F,
+    ) -> (Result<()>, Vec<String>)
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = Result<NativeNextTurn>> + Send,
+    {
+        let mut ephemeral = Vec::new();
+        let result = async {
+            ensure!(!cancel.is_cancelled(), "已停止");
+            let initial_role = RoleConfig::try_from(initial.config)?;
+            ensure!(
+                initial_role.cli == Cli::Antigravity,
+                "Antigravity 原生循环仅支持 antigravity 代理引擎"
+            );
+            let prepare_dir = dir.to_owned();
+            let initial_system_prompt = initial.system_prompt;
+            let initial_prompt_text = initial.prompt;
+            let initial_images = initial.images;
+            let initial_has_images = !initial_images.is_empty();
+            let prompt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!("已停止"),
+                prepared = tokio::task::spawn_blocking(move || {
+                    prepare_prompt(
+                        &Invocation {
+                            dir: &prepare_dir,
+                            system_prompt: initial_system_prompt.as_deref(),
+                            prompt: &initial_prompt_text,
+                            schema: None,
+                            images: &initial_images,
+                        },
+                        SchemaInstructionMode::Inline,
+                    )
+                }) => prepared.context("准备 Antigravity 提示词任务异常退出")??,
+            };
+            let cwd = std::path::absolute(dir)?;
+            let options_cache_key = DefaultOptionsKey::new(&server, &cwd);
+            let needs_options_cache = match session {
+                AgentSession::New => true,
+                AgentSession::Ephemeral => false,
+                AgentSession::Resume {
+                    model_override,
+                    effort_override,
+                    ..
+                }
+                | AgentSession::Fork {
+                    model_override,
+                    effort_override,
+                    ..
+                } => {
+                    model_override
+                        || effort_override
+                        || initial_role.model().is_some()
+                        || initial_role.effort().is_some()
+                }
+            };
+            let options_cache = needs_options_cache.then(|| {
+                let cache = self.default_options_cache();
+                DefaultOptionsContext {
+                    cache,
+                    key: options_cache_key.clone(),
+                    generation: cache.generation(),
+                }
+            });
+            let lease = connect_session_cancellable(self, server, cancel).await?;
+            let opened = open_session(
+                &lease,
+                &cwd,
+                session,
+                board_mcp,
+                None,
+                initial_has_images,
+                &prompt,
+                cancel,
+                &on_ephemeral,
+            )
+            .await?;
+            let is_ephemeral = matches!(session, AgentSession::Ephemeral);
+            if is_ephemeral {
+                push_unique(&mut ephemeral, opened.id.clone());
+            }
+            if cancel.is_cancelled() {
+                let id = opened.close(&lease).await;
+                drop(lease);
+                if matches!(session, AgentSession::New | AgentSession::Fork { .. }) {
+                    push_unique(&mut ephemeral, id);
+                }
+                bail!("已停止");
+            }
+            let (mut runner, mut options, early, system_prompt_injected) =
+                opened.into_runner(&lease, board_mcp.cloned(), cancel, None, event);
+            runner.watchdog = watchdog;
+            let loop_result: Result<bool> = async {
+                if !is_ephemeral {
+                    (runner.emit)(json!({"kind": "thread", "thread": runner.id}));
+                }
+                for (used, size) in early.usages {
+                    runner.emit_usage(used, size);
+                }
+                for title in early.session_titles {
+                    runner.emit_session_title(title);
+                }
+                runner
+                    .configure(
+                        &cwd,
+                        &mut options,
+                        &initial_role,
+                        session,
+                        &mut ephemeral,
+                        &on_ephemeral,
+                        options_cache,
+                    )
+                    .await?;
+                if !is_ephemeral {
+                    (runner.emit)(
+                        json!({"kind": "session_config", "model": options.current_model}),
+                    );
+                }
+                let mut prev_model = initial_role.model().map(str::to_owned);
+                let mut prev_effort = initial_role.effort().map(str::to_owned);
+                let (mut prompt_blocks, _) = prompt.into_parts(system_prompt_injected);
+                let session_id = runner.id.clone();
+                loop {
+                    ensure!(!cancel.is_cancelled(), "已停止");
+                    let outcome = runner
+                        .prompt_native(prompt_blocks, &cwd, is_ephemeral, &mut control)
+                        .await?;
+                    control.clear_pending();
+                    let confirmed = !matches!(
+                        outcome,
+                        NativeTurnOutcome::Interrupted {
+                            confirmed: false,
+                            ..
+                        }
+                    );
+                    let completed = matches!(outcome, NativeTurnOutcome::Completed { .. });
+                    match on_turn_done(outcome).await? {
+                        NativeNextTurn::Stop => break Ok(completed),
+                        NativeNextTurn::Continue(next_req) => {
+                            ensure!(
+                                confirmed,
+                                "未能确认 Antigravity 轮次已停止，无法原位热接续"
+                            );
+                            ensure!(!cancel.is_cancelled(), "已停止");
+                            let next_role = RoleConfig::try_from(next_req.config)?;
+                            ensure!(
+                                next_role.cli == Cli::Antigravity,
+                                "已有会话不能切换代理引擎"
+                            );
+                            ensure!(
+                                next_req.images.is_empty()
+                                    || runner.client().capabilities().antigravity.image,
+                                "Antigravity ACP 不支持图片"
+                            );
+                            runner.drain_idle_meta(&mut options);
+                            if next_role.model() != prev_model.as_deref()
+                                || next_role.effort() != prev_effort.as_deref()
+                            {
+                                let current_session_model = options.current_model.clone();
+                                let synthetic_session = AgentSession::Resume {
+                                    thread: &session_id,
+                                    session_model: current_session_model.as_deref(),
+                                    model_override: prev_model.is_some(),
+                                    effort_override: prev_effort.is_some(),
+                                };
+                                let cache = self.default_options_cache();
+                                let next_options_cache = Some(DefaultOptionsContext {
+                                    cache,
+                                    key: options_cache_key.clone(),
+                                    generation: cache.generation(),
+                                });
+                                runner
+                                    .configure(
+                                        &cwd,
+                                        &mut options,
+                                        &next_role,
+                                        synthetic_session,
+                                        &mut ephemeral,
+                                        &on_ephemeral,
+                                        next_options_cache,
+                                    )
+                                    .await?;
+                                if !is_ephemeral {
+                                    (runner.emit)(json!({
+                                        "kind": "session_config",
+                                        "model": options.current_model,
+                                    }));
+                                }
+                                prev_model = next_role.model().map(str::to_owned);
+                                prev_effort = next_role.effort().map(str::to_owned);
+                            }
+                            let prepare_dir = dir.to_owned();
+                            let next_system_prompt = next_req.system_prompt;
+                            let next_prompt_text = next_req.prompt;
+                            let next_images = next_req.images;
+                            let next_prompt = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => bail!("已停止"),
+                                prepared = tokio::task::spawn_blocking(move || {
+                                    prepare_prompt(
+                                        &Invocation {
+                                            dir: &prepare_dir,
+                                            system_prompt: next_system_prompt.as_deref(),
+                                            prompt: &next_prompt_text,
+                                            schema: None,
+                                            images: &next_images,
+                                        },
+                                        SchemaInstructionMode::Inline,
+                                    )
+                                }) => prepared.context("准备 Antigravity 提示词任务异常退出")??,
+                            };
+                            runner.meta.last_usage = None;
+                            (prompt_blocks, _) = next_prompt.into_parts(false);
+                        }
+                    }
+                }
+            }
+            .await;
+            if matches!(loop_result, Ok(true))
+                && let Some(cache) = quota
+                && !cancel.is_cancelled()
+                && !runner.close_attempted()
+                && runner.meta.usage_command == Some(true)
+                && let Some(_refresh) = cache.begin_acp_refresh()
+                && let Ok(data) = runner.query_usage(TURN_USAGE_TIMEOUT).await
+            {
+                let _ = cache.update(&data);
+            }
+            runner.close().await;
+            drop(lease);
+            ensure!(!cancel.is_cancelled(), "已停止");
+            loop_result?;
+            Ok(())
+        }
+        .await;
         (result, ephemeral)
     }
 

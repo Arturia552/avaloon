@@ -31,7 +31,7 @@ const COORDINATOR_TASK_RULES: &str = concat!(
     "readonly 与 direct 均不得指定非空 reusePaths，reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话；",
     "需要隔离开发、多任务并行修改、自动合成候选提交并统一验证交付时用 worktree。",
     "同一会话可按任务混用三档模式（如先 readonly 调研再 direct 或 worktree 实现，或 direct 与 worktree 分工协作）。",
-    "每项可选填 forkFrom（默认 null）：填同会话已完成上游任务 key 或 \"coordinator\" 以热派生其线程上下文（如先 readonly 调研再由下游 worktree/direct 任务从调研任务或协调员热派生，避免重复探索）；禁止与 reuseAttempt 同时设置；指向任务 key 时须列入 dependsOn 或为同会话已完成任务；若 provider 不匹配或缺少可派生凭据，系统会自动降级为新开会话而不阻塞任务。",
+    "每项支持 forkFrom（默认 null）以热派生已有线程上下文：对无 reuseAttempt 的新任务，若存在更贴合的已完成或前置上游任务（如先 readonly 调研或前序实现任务），优先填该上游任务 key；否则当你已深入阅读目标文件且无更贴合的上游任务时，优先填写 forkFrom: \"coordinator\" 以复用热上下文、避免冷启重复探索；仅在需要完全独立干净上下文时留 null。禁止与 reuseAttempt 同时设置；指向任务 key 时须列入 dependsOn 或为同会话已完成任务；若 provider 不匹配或缺少可派生凭据，系统会自动降级为新开会话而不阻塞任务。",
     "需要按同构目标清单批量生成独立分片任务时，可在 Decision.fanOut 中声明分片组（无需扇出填 []），每组包含 keyPrefix、titlePrefix、deliveryTemplate（支持 {target}/{key}/{index}/{paths}/{note} 占位符）、1 到 16 个 items（每项含可选 key、target、paths、可选 note）、workspace、dependsOn、forkFrom、sharedPaths（及启用任务技能时的 skills），系统在规划落库阶段确定性展开为标准 TaskSpec 并统一校验 DAG 与唯一性；fanOut 适用于 readonly 并行调研或 worktree 并行实现，direct 模式严禁通过多条目 fanOut 并发无序写主工作区（多任务改主工作区请在 tasks 中用 dependsOn 串行）。",
     "跨模式与上下游协作统一以会话公告板为唯一真源：共享契约与裁决由你在 boardPosts 发布，上游子代理通过公告板 handoff 帖向已依赖它的下游交接结论与接口，工作台会自动向子代理注入活跃契约、上游 handoff 帖与未读 @提及；仅 worktree 任务会进入候选合成与合并。",
     "涉及 UI/前端页面视觉改动或界面验收的任务，可在 delivery 中提示子代理在具备截图条件时将关键页面截图通过 board_post 的 attachments 附带工作区内路径贴到会话公告板便于核验。",
@@ -3573,6 +3573,9 @@ mod tests {
         assert!(rules.contains("readonly 与 direct 均不得指定非空 reusePaths"));
         assert!(rules.contains("reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话"));
         assert!(rules.contains("forkFrom"));
+        assert!(rules.contains("forkFrom: \"coordinator\""));
+        assert!(rules.contains("避免冷启重复探索"));
+        assert!(rules.contains("禁止与 reuseAttempt 同时设置"));
         assert!(rules.contains("Decision.fanOut"));
         assert!(rules.contains("keyPrefix"));
         assert!(rules.contains("deliveryTemplate"));

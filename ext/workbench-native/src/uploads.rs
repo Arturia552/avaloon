@@ -6,13 +6,21 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::{fs, io::Write, path::Path, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const STAGING: &str = "uploaded-files";
+const RECALLED_STAGING: &str = "recalled-files";
+pub(crate) const MAX_FILE_BYTES: usize = FILE_LIMIT;
 pub(crate) const MAX_ATTACHMENTS: usize = 16;
 pub(crate) const MAX_TOTAL_BYTES: i64 = 32 * 1024 * 1024;
 pub(crate) const REPO_FILE_PREFIX: &str = "repo-file:";
+pub(crate) const MOBILE_UPLOAD_PREFIX: &str = "mobile-upload/";
 
 pub(crate) fn upload_bytes(
     st: &State,
@@ -123,6 +131,165 @@ pub(crate) fn message_file_bytes(mime: &str, content: &str) -> Result<i64> {
     Ok(i64::try_from(len)?)
 }
 
+#[allow(dead_code)]
+pub(crate) fn decode_stored_file_bytes(mime: &str, content: &str) -> Result<Vec<u8>> {
+    if mime.starts_with("image/") {
+        STANDARD.decode(content).context("存储图片附件内容无效")
+    } else {
+        Ok(content.as_bytes().to_vec())
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn format_mobile_upload_path(handle: &str, bytes: i64, name: &str) -> String {
+    let safe_bytes = bytes.max(0);
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let cleaned = if leaf.is_empty() { handle } else { leaf };
+    format!("{MOBILE_UPLOAD_PREFIX}{handle}/{safe_bytes}/{cleaned}")
+}
+
+fn image_ext_for_mime(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => "png",
+    }
+}
+
+fn sanitize_recalled_leaf(name: &str, mime: &str) -> String {
+    let raw = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let mut cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '#' | '%'
+            ) || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_owned();
+    if cleaned.is_empty() || matches!(cleaned.as_str(), "." | "..") {
+        cleaned = "attachment".to_owned();
+    }
+    if mime.starts_with("image/") && files::image_mime(Path::new(&cleaned)).is_none() {
+        cleaned.push('.');
+        cleaned.push_str(image_ext_for_mime(mime));
+    }
+    const MAX_LEAF_BYTES: usize = 128;
+    if cleaned.len() > MAX_LEAF_BYTES {
+        let ext = Path::new(&cleaned)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && s.len() <= 16)
+            .map(str::to_owned);
+        if let Some(ext) = ext {
+            let budget = MAX_LEAF_BYTES.saturating_sub(ext.len() + 1);
+            let stem_end = cleaned.floor_char_boundary(budget);
+            let stem = cleaned[..stem_end].trim_end_matches(['.', ' ']);
+            let stem = if stem.is_empty() { "attachment" } else { stem };
+            cleaned = format!("{stem}.{ext}");
+        } else {
+            let end = cleaned.floor_char_boundary(MAX_LEAF_BYTES);
+            cleaned.truncate(end);
+            cleaned = cleaned.trim_end_matches(['.', ' ']).to_owned();
+            if cleaned.is_empty() {
+                cleaned = "attachment".to_owned();
+            }
+        }
+    }
+    cleaned
+}
+
+#[allow(dead_code)]
+pub(crate) struct StagedRecalledUpload {
+    pub handle: String,
+    pub name: String,
+    pub disk_path: PathBuf,
+}
+
+#[allow(dead_code)]
+pub(crate) fn stage_recalled_upload(
+    db: &Connection,
+    st: &State,
+    device: &str,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<StagedRecalledUpload> {
+    ensure!(bytes.len() <= FILE_LIMIT, "附件超过 8 MiB");
+    let effective_mime = if mime.trim().is_empty() {
+        "text/plain"
+    } else {
+        mime.trim()
+    };
+    ensure!(
+        effective_mime.len() <= 255 && !effective_mime.chars().any(char::is_control),
+        "附件类型无效"
+    );
+    let safe_name = sanitize_recalled_leaf(name, effective_mime);
+    let dir = st.dir.join(STAGING);
+    fs::create_dir_all(&dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.write_all(bytes)?;
+    let handle = id();
+    let disk_path = dir.join(&handle);
+    temp.persist_noclobber(&disk_path)?;
+    if let Err(err) = db.execute(
+        "INSERT INTO uploads(handle,device,name,mime,bytes,created_at) VALUES(?,?,?,?,?,?)",
+        params![
+            handle,
+            device,
+            safe_name,
+            effective_mime,
+            i64::try_from(bytes.len())?,
+            now()
+        ],
+    ) {
+        let _ = fs::remove_file(&disk_path);
+        return Err(err.into());
+    }
+    Ok(StagedRecalledUpload {
+        handle,
+        name: safe_name,
+        disk_path,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) struct MaterializedRecalledFile {
+    pub file_path: PathBuf,
+    pub parent_dir: PathBuf,
+}
+
+#[allow(dead_code)]
+pub(crate) fn materialize_recalled_file(
+    st: &State,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<MaterializedRecalledFile> {
+    ensure!(bytes.len() <= FILE_LIMIT, "附件超过 8 MiB");
+    let safe_name = sanitize_recalled_leaf(name, mime);
+    let parent_dir = st.dir.join(RECALLED_STAGING).join(id());
+    fs::create_dir_all(&parent_dir)?;
+    let file_path = parent_dir.join(&safe_name);
+    if let Err(err) = fs::write(&file_path, bytes) {
+        let _ = fs::remove_dir_all(&parent_dir);
+        return Err(err.into());
+    }
+    Ok(MaterializedRecalledFile {
+        file_path,
+        parent_dir,
+    })
+}
+
 pub(crate) fn load_reused_file(
     db: &Connection,
     root: &str,
@@ -222,6 +389,160 @@ pub(crate) fn unlink(st: &State, handle: &str) {
     let _ = fs::remove_file(st.dir.join(STAGING).join(handle));
 }
 
+fn is_expired(modified: SystemTime, ttl: Duration) -> bool {
+    modified.elapsed().is_ok_and(|age| age >= ttl)
+}
+
+fn remove_file_ignoring_not_found(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_dir_all_ignoring_not_found(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn sweep_staging_dir(db: &Connection, dir: &Path, ttl: Duration) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let file_type = match entry.file_type() {
+            Ok(ty) => ty,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+            Ok(modified) => modified,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if is_expired(modified, ttl)
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM uploads WHERE handle=?)",
+                [entry.file_name().to_string_lossy().as_ref()],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            remove_file_ignoring_not_found(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn latest_recalled_subdir_mtime(dir: &Path) -> Result<Option<SystemTime>> {
+    let root_mtime = match fs::metadata(dir).and_then(|meta| meta.modified()) {
+        Ok(modified) => modified,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut latest_file: Option<SystemTime> = None;
+    let mut latest_dir = root_mtime;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = match fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if current == dir {
+                    return Ok(None);
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let file_type = match entry.file_type() {
+                Ok(ty) => ty,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+                Ok(modified) => modified,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if file_type.is_dir() {
+                if modified > latest_dir {
+                    latest_dir = modified;
+                }
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                latest_file = Some(match latest_file {
+                    Some(prev) => prev.max(modified),
+                    None => modified,
+                });
+            }
+        }
+    }
+    Ok(Some(latest_file.unwrap_or(latest_dir)))
+}
+
+fn sweep_recalled_dir(dir: &Path, ttl: Duration) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let file_type = match entry.file_type() {
+            Ok(ty) => ty,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            if let Some(latest) = latest_recalled_subdir_mtime(&path)?
+                && is_expired(latest, ttl)
+            {
+                remove_dir_all_ignoring_not_found(&path)?;
+            }
+        } else if file_type.is_file() {
+            let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+                Ok(modified) => modified,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if is_expired(modified, ttl) {
+                remove_file_ignoring_not_found(&path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn sweep(db: &Connection, dir: &Path) -> Result<()> {
     let ttl = Duration::from_secs(24 * 3600);
     let cutoff = now() - ttl.as_millis() as i64;
@@ -232,27 +553,7 @@ pub(crate) fn sweep(db: &Connection, dir: &Path) -> Result<()> {
     for handle in expired {
         let _ = fs::remove_file(dir.join(STAGING).join(handle));
     }
-    let entries = match fs::read_dir(dir.join(STAGING)) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && entry
-                .metadata()?
-                .modified()?
-                .elapsed()
-                .is_ok_and(|age| age >= ttl)
-            && !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM uploads WHERE handle=?)",
-                [entry.file_name().to_string_lossy().as_ref()],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            fs::remove_file(entry.path())?;
-        }
-    }
+    sweep_staging_dir(db, &dir.join(STAGING), ttl)?;
+    sweep_recalled_dir(&dir.join(RECALLED_STAGING), ttl)?;
     Ok(())
 }

@@ -5117,3 +5117,245 @@ fn worker_resume_skips_redecoding_source_images_uses_slim_anchor_and_delivers_ne
         Ok(())
     })
 }
+
+#[test]
+fn antigravity_coordinator_structured_turn_anchor_enables_worker_fork_from_coordinator()
+-> Result<()> {
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    let coord_thread = "283efe9a-38da-4fa6-91df-caf472044b13";
+    let schema = r#"{"type":"object","required":["intent","message"],"properties":{"intent":{"type":"string","enum":["execute"]},"message":{"type":"string"}},"additionalProperties":false}"#;
+
+    let observed_fork = Arc::new(std::sync::Mutex::new(None::<String>));
+    {
+        let observed_fork = Arc::clone(&observed_fork);
+        Arc::get_mut(&mut st).unwrap().agent.mock_session = Some(Box::new(
+            move |_, inv, session, _, _, _, emit| {
+                let process::AgentSession::Fork { thread, .. } = session else {
+                    bail!("expected worker to fork from Antigravity coordinator");
+                };
+                ensure!(thread == coord_thread, "unexpected fork thread {thread}");
+                ensure!(inv.prompt.contains("【跨任务上下文切换】"));
+                ensure!(inv.prompt.contains("协调员会话"));
+                *observed_fork.lock().unwrap() = Some(thread.to_owned());
+                emit(json!({"kind": "thread", "thread": "57aa4bf8-c7c5-453d-8017-8b504ba87113"}));
+                Ok("Antigravity 协调员热派生核验完成".into())
+            },
+        ));
+    }
+
+    refresh_meta(&st, &root)?;
+    let agy_cfg_struct = crate::AgentConfig {
+        provider: "antigravity".into(),
+        model: None,
+        effort: None,
+    };
+    let agy_cfg = serde_json::to_string(&agy_cfg_struct)?;
+    st.write(&root, |db| {
+        db.execute("INSERT OR IGNORE INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,lead_config,worker_config,skip_module_verification,skip_full_verification)
+             VALUES('s_agy_coord_fork',?,'Agy协调员热派生','main',?,'running',?3,?3,1,1)",
+            params![root, base, agy_cfg],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('s_agy_coord_fork','user','从协调员热派生')",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    // Run a real Antigravity ACP structured turn (including Schema correction retry) and persist
+    // its emitted events through log_agent_event into timeline, mirroring coordinator::Analysis::ask.
+    let script = r#"
+        const assert = require('node:assert/strict');
+        const sid = process.argv[1];
+        const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
+        let promptCount = 0;
+        require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+            const { id, method, params } = JSON.parse(line);
+            if (method === 'initialize') {
+                return send({
+                    id,
+                    result: {
+                        protocolVersion: 1,
+                        agentCapabilities: { sessionCapabilities: { close: {}, resume: {} } },
+                    },
+                });
+            }
+            if (method === 'session/new') {
+                return send({ id, result: { sessionId: sid } });
+            }
+            if (method === 'session/prompt') {
+                assert.equal(params.sessionId, sid);
+                promptCount += 1;
+                if (promptCount === 1) {
+                    send({
+                        method: 'session/update',
+                        params: {
+                            sessionId: sid,
+                            update: {
+                                sessionUpdate: 'agent_message_chunk',
+                                messageId: 'msg-coord-invalid-1',
+                                content: { type: 'text', text: '{"intent":"bad"}' },
+                            },
+                        },
+                    });
+                    return send({ id, result: { stopReason: 'end_turn' } });
+                }
+                assert.equal(promptCount, 2);
+                send({
+                    method: 'session/update',
+                    params: {
+                        sessionId: sid,
+                        update: {
+                            sessionUpdate: 'agent_message_chunk',
+                            messageId: 'msg-coord-fixed-2',
+                            content: { type: 'text', text: '{"intent":"execute","message":"已派工"}' },
+                        },
+                    },
+                });
+                return send({ id, result: { stopReason: 'end_turn' } });
+            }
+            if (method === 'session/close') {
+                return send({ id, result: {} });
+            }
+            assert.fail(`unexpected method ${method}`);
+        });
+    "#;
+    let mut cmd = std::process::Command::new("node");
+    cmd.args(["-e", script, coord_thread]);
+    let server = process::antigravity::Config::from_command(Path::new(&root), cmd);
+    let mut emitted_events = Vec::new();
+    let (reply, _) = process::runtime()?.block_on(st.acp_servers.execute(
+        server,
+        process::Invocation {
+            dir: Path::new(&root),
+            system_prompt: None,
+            prompt: "规划并派发任务",
+            schema: Some(schema),
+            images: &[],
+        },
+        &process::RoleConfig {
+            cli: process::Cli::Antigravity,
+            model: None,
+            effort: None,
+        },
+        process::AgentSession::New,
+        process::CodexPolicy::Coordinator,
+        None,
+        None,
+        None,
+        &Cancellation::default(),
+        None,
+        None,
+        |ev| emitted_events.push(ev),
+    ));
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply?)?,
+        json!({"intent": "execute", "message": "已派工"})
+    );
+    assert!(
+        emitted_events.iter().any(|ev| {
+            ev["kind"] == "turn_status"
+                && ev["thread"] == coord_thread
+                && ev["messageId"] == "msg-coord-fixed-2"
+                && ev["status"] == "completed"
+        }),
+        "structured Antigravity coordinator turn must emit turn_status(messageId): {emitted_events:?}"
+    );
+    for ev in &emitted_events {
+        crate::repo::log_agent_event(&st, &root, "s_agy_coord_fork", "coord-tok", ev)?;
+    }
+
+    st.write(&root, |db| {
+        let src: i64 = db.query_row(
+            "SELECT id FROM messages WHERE requirement='s_agy_coord_fork' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('s_agy_coord_fork','antigravity',NULL,?1,7,?2,'{}',1)",
+            params![coord_thread, src],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+             VALUES('s_agy_coord_fork','antigravity',?1,'{\"used\":8000,\"size\":100000}')",
+            [coord_thread],
+        )?;
+
+        // Verify fork resolution produces Fork with the final corrected messageId, never missing_fork_turn.
+        match resolve_cross_task_fork(
+            db,
+            "s_agy_coord_fork",
+            "coordinator",
+            &agy_cfg_struct,
+            process::Cli::Antigravity,
+        )? {
+            CrossTaskForkResolution::Fork { run, origin } => {
+                assert_eq!(run["thread"], coord_thread);
+                assert_eq!(run["last_turn"], "msg-coord-fixed-2");
+                assert_eq!(origin.source_kind, "coordinator");
+                assert_eq!(origin.from, "coordinator");
+            }
+            CrossTaskForkResolution::Fallback(fb) => {
+                bail!("unexpected cross_task_fork_fallback: {}", fb.reason);
+            }
+        }
+
+        let worker_spec = json!({
+            "key": "agy_from_coord",
+            "title": "Agy协调员热派生任务",
+            "delivery": "复用协调员热上下文完成核验",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "forkFrom": "coordinator",
+            "workspace": "readonly"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+             VALUES('s_agy_coord_fork-worker','s_agy_coord_fork',?1,'agy_from_coord',?2,0,'waiting',1)",
+            params![src, worker_spec.to_string()],
+        )?;
+        Ok(())
+    })?;
+
+    schedule(&st, &root, "s_agy_coord_fork")?;
+    assert!(st.drain_timeout("s_agy_coord_fork", std::time::Duration::from_secs(20)));
+    assert_eq!(observed_fork.lock().unwrap().as_deref(), Some(coord_thread));
+
+    st.read(|db| {
+        let task = one(
+            db,
+            "SELECT state, current_attempt FROM tasks WHERE id='s_agy_coord_fork-worker'",
+            [],
+        )?;
+        assert_eq!(task["state"], "artifact_ready", "{task}");
+        let attempt = field(&task, "current_attempt")?;
+        let fork_ev: Value = db.query_row(
+            "SELECT event FROM timeline
+             WHERE requirement='s_agy_coord_fork' AND task='s_agy_coord_fork-worker' AND attempt=?1
+               AND json_extract(event,'$.kind')='cross_task_fork'
+             ORDER BY id DESC LIMIT 1",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fork_ev["sourceKind"], "coordinator");
+        assert_eq!(fork_ev["forkFrom"], "coordinator");
+        assert_eq!(fork_ev["provider"], "antigravity");
+        assert_eq!(fork_ev["parentThread"], coord_thread);
+        assert_eq!(fork_ev["messageId"], "msg-coord-fixed-2");
+
+        let fallback_count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM timeline
+             WHERE requirement='s_agy_coord_fork' AND task='s_agy_coord_fork-worker'
+               AND json_extract(event,'$.kind')='cross_task_fork_fallback'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fallback_count, 0);
+        Ok(())
+    })
+}

@@ -1,4 +1,7 @@
-use crate::process::{Cancellation, TaskControl, TaskControlSender, TaskInstruction, TaskReceipt};
+use crate::process::{
+    Cancellation, NativeTurnControl, NativeTurnControlSender, TaskControl, TaskControlSender,
+    TaskInstruction, TaskReceipt,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Params, TransactionBehavior, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
@@ -236,6 +239,44 @@ pub fn one(db: &Connection, sql: &str, args: impl Params) -> Result<Value> {
         .context("记录不存在或已删除")
 }
 
+/// Pending post-interrupt action for an active native direct analysis job.
+#[derive(Clone, Debug)]
+pub(crate) enum NativeInterruptTarget {
+    /// Interrupt the current turn and immediately execute this newly submitted direct user input.
+    Direct(crate::repo::native_queue::EnqueueInput),
+    /// Interrupt the current turn and immediately promote and execute this queued item ID.
+    Queued(i64),
+    /// Gracefully stop the current turn, keep the hot thread valid, and do not auto-consume the queue.
+    PureStop,
+}
+
+/// Result of attempting to signal an interrupt to an active native direct analysis job.
+#[derive(Debug)]
+pub(crate) enum NativeInterruptOutcome {
+    /// Interrupt signal was accepted by the active native analysis loop.
+    /// Any previously staged unstarted direct input that was overwritten is returned here
+    /// so the caller can push it back to the head of `native_queued_messages`.
+    Accepted {
+        displaced_direct: Option<crate::repo::native_queue::EnqueueInput>,
+    },
+    /// No active native analysis handle is currently accepting interrupts.
+    NotActive(NativeInterruptTarget),
+}
+
+#[derive(Debug)]
+struct NativeAnalysisState {
+    token: String,
+    sender: NativeTurnControlSender,
+    pending_target: Option<NativeInterruptTarget>,
+    interrupting: bool,
+    closed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct NativeAnalysisHandle {
+    state: Arc<Mutex<NativeAnalysisState>>,
+}
+
 struct CandidateRun {
     queue: Option<String>,
     root: String,
@@ -247,6 +288,7 @@ struct CandidateRun {
 struct Job {
     candidate: Option<CandidateRun>,
     task: Option<(String, TaskControlSender)>,
+    native_analysis: Option<NativeAnalysisHandle>,
     owner: String,
     key: String,
     cancel: Cancellation,
@@ -257,6 +299,7 @@ impl Job {
         Self {
             candidate: None,
             task: None,
+            native_analysis: None,
             owner: owner.to_owned(),
             key: key.to_owned(),
             cancel: Cancellation::default(),
@@ -302,6 +345,19 @@ impl RegisteredJob {
 impl Drop for RegisteredJob {
     fn drop(&mut self) {
         let mut jobs = self.state.jobs.lock().expect("job lock poisoned");
+        for job in jobs
+            .iter()
+            .filter(|job| job.cancel.same_channel(&self.cancel))
+        {
+            if let Some(handle) = &job.native_analysis {
+                let mut state = handle
+                    .state
+                    .lock()
+                    .expect("native analysis handle lock poisoned");
+                state.closed = true;
+                state.interrupting = false;
+            }
+        }
         jobs.retain(|job| !job.cancel.same_channel(&self.cancel));
         self.state.finished.notify_all();
         drop(jobs);
@@ -939,6 +995,11 @@ impl State {
                 "ALTER TABLE board_cursors ADD COLUMN last_delivered_post_id INTEGER NOT NULL DEFAULT 0 CHECK(last_delivered_post_id>=0)",
             )?;
         }
+        if !tx.column_exists(None, "messages", "interrupted")? {
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         tx.execute_batch(
             "DROP TABLE IF EXISTS design_assets; DROP TABLE IF EXISTS design_projects; DROP TABLE IF EXISTS retrospectives;",
         )?;
@@ -957,9 +1018,33 @@ impl State {
             attempt TEXT NOT NULL, provider TEXT NOT NULL, target TEXT NOT NULL,
             confirmed INTEGER NOT NULL DEFAULT 0
           ) STRICT;
+          CREATE TABLE IF NOT EXISTS native_queued_messages(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            content TEXT NOT NULL,
+            attachments TEXT NOT NULL DEFAULT '[]',
+            author_device TEXT,
+            author_name TEXT,
+            created_at INTEGER NOT NULL
+          ) STRICT;
+          CREATE INDEX IF NOT EXISTS native_queued_messages_session ON native_queued_messages(requirement,id);
+          CREATE TABLE IF NOT EXISTS native_queued_files(
+            id TEXT PRIMARY KEY,
+            queue_id INTEGER NOT NULL REFERENCES native_queued_messages(id) ON DELETE CASCADE,
+            requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            content TEXT NOT NULL
+          ) STRICT;
+          CREATE INDEX IF NOT EXISTS native_queued_files_queue ON native_queued_files(queue_id);
           DELETE FROM integration_results WHERE worktree IS NULL;
           UPDATE coordinator_threads SET valid=0 WHERE session_id IN (SELECT id FROM sessions WHERE analyzing=1);
-          UPDATE messages SET analysis_state='queued' WHERE analysis_state='running';
+          UPDATE messages SET analysis_state='queued'
+            WHERE analysis_state='running'
+              AND requirement IN (SELECT id FROM sessions WHERE read_only=0);
+          UPDATE messages SET analysis_state=NULL
+            WHERE analysis_state IS NOT NULL
+              AND requirement IN (SELECT id FROM sessions WHERE read_only=1);
           UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed') WHERE json_extract(submission,'$.status')='pending';
           UPDATE candidate_reviews SET status='failed',finished_at=unixepoch('subsec')*1000,error='应用退出，候选审查中断' WHERE status='running';
           UPDATE tasks SET stage='自动核验执行者停止' WHERE enabled=1 AND state='running'
@@ -1485,6 +1570,170 @@ impl State {
     }
     pub(crate) fn register_job(self: &Arc<Self>, owner: &str, key: &str) -> RegisteredJob {
         self.register(Job::new(owner, key))
+    }
+    pub(crate) fn register_native_analysis(
+        self: &Arc<Self>,
+        owner: &str,
+        token: &str,
+    ) -> (RegisteredJob, NativeTurnControl) {
+        let mut job = Job::new(owner, "analysis");
+        let (sender, control) = NativeTurnControl::channel();
+        job.native_analysis = Some(NativeAnalysisHandle {
+            state: Arc::new(Mutex::new(NativeAnalysisState {
+                token: token.to_owned(),
+                sender,
+                pending_target: None,
+                interrupting: false,
+                closed: false,
+            })),
+        });
+        (self.register(job), control)
+    }
+    fn find_latest_native_analysis(&self, owner: &str) -> Option<NativeAnalysisHandle> {
+        let jobs = self.jobs.lock().expect("job lock poisoned");
+        jobs.iter()
+            .rev()
+            .find(|job| job.owner == owner && job.key == "analysis" && !job.cancel.is_cancelled())
+            .and_then(|job| job.native_analysis.clone())
+    }
+    fn find_native_analysis_by_cancel(
+        &self,
+        owner: &str,
+        cancel: &Cancellation,
+    ) -> Option<NativeAnalysisHandle> {
+        let jobs = self.jobs.lock().expect("job lock poisoned");
+        jobs.iter()
+            .rev()
+            .find(|job| {
+                job.owner == owner
+                    && job.key == "analysis"
+                    && job.cancel.same_channel(cancel)
+            })
+            .and_then(|job| job.native_analysis.clone())
+    }
+    pub(crate) fn is_analysis_interrupting(&self, owner: &str) -> bool {
+        let Some(handle) = self.find_latest_native_analysis(owner) else {
+            return false;
+        };
+        let state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        !state.closed && state.interrupting
+    }
+    pub(crate) fn notify_native_interrupt(
+        &self,
+        owner: &str,
+        target: NativeInterruptTarget,
+    ) -> NativeInterruptOutcome {
+        let Some(handle) = self.find_latest_native_analysis(owner) else {
+            return NativeInterruptOutcome::NotActive(target);
+        };
+        let mut state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        if state.closed {
+            return NativeInterruptOutcome::NotActive(target);
+        }
+        let _ = state.sender.interrupt();
+        state.interrupting = true;
+        let displaced_direct = match state.pending_target.replace(target) {
+            Some(NativeInterruptTarget::Direct(input)) => Some(input),
+            _ => None,
+        };
+        NativeInterruptOutcome::Accepted { displaced_direct }
+    }
+    pub(crate) fn pure_stop(&self, owner: &str) -> NativeInterruptOutcome {
+        self.notify_native_interrupt(owner, NativeInterruptTarget::PureStop)
+    }
+    pub(crate) fn remap_native_interrupt_queued_id(&self, owner: &str, old_id: i64, new_id: i64) {
+        let Some(handle) = self.find_latest_native_analysis(owner) else {
+            return;
+        };
+        let mut state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        if !state.closed
+            && matches!(state.pending_target, Some(NativeInterruptTarget::Queued(id)) if id == old_id)
+        {
+            state.pending_target = Some(NativeInterruptTarget::Queued(new_id));
+        }
+    }
+    pub(crate) fn clear_native_interrupt_if_queued(&self, owner: &str, queue_id: i64) {
+        let Some(handle) = self.find_latest_native_analysis(owner) else {
+            return;
+        };
+        let mut state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        if !state.closed
+            && matches!(state.pending_target, Some(NativeInterruptTarget::Queued(id)) if id == queue_id)
+        {
+            state.pending_target = Some(NativeInterruptTarget::PureStop);
+        }
+    }
+    pub(crate) fn consume_native_interrupt_target(
+        &self,
+        owner: &str,
+        cancel: &Cancellation,
+    ) -> Option<NativeInterruptTarget> {
+        let handle = self.find_native_analysis_by_cancel(owner, cancel)?;
+        let mut state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        state.interrupting = false;
+        state.sender.clear_pending();
+        state.pending_target.take()
+    }
+    pub(crate) fn set_native_analysis_token(&self, owner: &str, cancel: &Cancellation, token: &str) {
+        let Some(handle) = self.find_native_analysis_by_cancel(owner, cancel) else {
+            return;
+        };
+        let mut state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        if !state.closed {
+            state.token = token.to_owned();
+        }
+    }
+    pub(crate) fn rebind_native_analysis_control(
+        &self,
+        owner: &str,
+        cancel: &Cancellation,
+    ) -> Option<NativeTurnControl> {
+        let handle = self.find_native_analysis_by_cancel(owner, cancel)?;
+        let mut state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        if state.closed || cancel.is_cancelled() {
+            return None;
+        }
+        let (sender, control) = NativeTurnControl::channel();
+        if state.interrupting || state.pending_target.is_some() {
+            let _ = sender.interrupt();
+        }
+        state.sender = sender;
+        Some(control)
+    }
+    pub(crate) fn close_native_analysis(
+        &self,
+        owner: &str,
+        cancel: &Cancellation,
+    ) -> Option<NativeInterruptTarget> {
+        let handle = self.find_native_analysis_by_cancel(owner, cancel)?;
+        let mut state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        state.closed = true;
+        state.interrupting = false;
+        state.pending_target.take()
     }
     pub(crate) fn register_task(
         self: &Arc<Self>,
@@ -2991,5 +3240,126 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
             assert_eq!((rem_msg, rem_post, rem_tl, rem_mem), (0, 0, 0, 0));
             Ok(())
         })
+    }
+
+    #[test]
+    fn startup_initializes_native_queue_tables_and_messages_interrupted_idempotently() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let fresh_dir = tempfile::tempdir()?;
+        let fresh_st = State::open(fresh_dir.path())?;
+
+        // Build a pre-migration schema-132 database lacking messages.interrupted and native_queued_* tables.
+        drop(State::open(dir.path())?);
+        let db_path = dir.path().join("workbench.sqlite");
+        let db = Connection::open(&db_path)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.execute_batch(
+            "DROP TABLE native_queued_files;
+             DROP TABLE native_queued_messages;
+             ALTER TABLE messages DROP COLUMN interrupted;
+             INSERT INTO projects(root) VALUES('/repo-nq');
+             INSERT INTO sessions(id, root, goal, state, rev, branch, base, read_only)
+               VALUES('s-nq', '/repo-nq', 'native session', 'draft', 0, 'main', 'base1', 1);
+             INSERT INTO messages(requirement, role, content)
+               VALUES('s-nq', 'user', 'legacy message');",
+        )?;
+        drop(db);
+
+        let table_columns = |conn: &Connection, table: &str| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(cols)
+        };
+        let queue_indexes = |conn: &Connection| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_schema
+                 WHERE type='index'
+                   AND tbl_name IN ('native_queued_messages','native_queued_files')
+                   AND sql IS NOT NULL
+                 ORDER BY name",
+            )?;
+            let names = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(names)
+        };
+
+        let st = State::open(dir.path())?;
+        st.write_silent(|db| {
+            assert_fk_clean(db)?;
+            let interrupted: i64 = db.query_row(
+                "SELECT interrupted FROM messages WHERE requirement='s-nq'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(interrupted, 0, "legacy message must default interrupted=0");
+
+            fresh_st.read(|fresh_db| {
+                for table in ["messages", "native_queued_messages", "native_queued_files"] {
+                    assert_eq!(
+                        table_columns(db, table)?,
+                        table_columns(fresh_db, table)?,
+                        "column mismatch on {table}"
+                    );
+                }
+                assert_eq!(queue_indexes(db)?, queue_indexes(fresh_db)?);
+                Ok(())
+            })?;
+
+            // Verify FK cascade deletes from native_queued_messages and sessions.
+            db.execute(
+                "INSERT INTO native_queued_messages(requirement, content, attachments, created_at)
+                 VALUES('s-nq', 'q1', '[]', 100), ('s-nq', 'q2', '[]', 101)",
+                [],
+            )?;
+            let (q1, q2): (i64, i64) = (
+                db.query_row(
+                    "SELECT id FROM native_queued_messages WHERE content='q1'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT id FROM native_queued_messages WHERE content='q2'",
+                    [],
+                    |r| r.get(0),
+                )?,
+            );
+            db.execute(
+                "INSERT INTO native_queued_files(id, queue_id, requirement, name, mime, content)
+                 VALUES('f1', ?1, 's-nq', 'a.txt', 'text/plain', 'aaa'),
+                       ('f2', ?2, 's-nq', 'b.txt', 'text/plain', 'bbb')",
+                params![q1, q2],
+            )?;
+            db.execute("DELETE FROM native_queued_messages WHERE id=?1", [q1])?;
+            let f1_rem: i64 = db.query_row(
+                "SELECT count(*) FROM native_queued_files WHERE id='f1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(f1_rem, 0, "deleting queued message must cascade queued files");
+
+            db.execute("DELETE FROM sessions WHERE id='s-nq'", [])?;
+            let q_rem: i64 = db.query_row(
+                "SELECT count(*) FROM native_queued_messages WHERE requirement='s-nq'",
+                [],
+                |r| r.get(0),
+            )?;
+            let f_rem: i64 = db.query_row(
+                "SELECT count(*) FROM native_queued_files WHERE requirement='s-nq'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!((q_rem, f_rem), (0, 0), "deleting session must cascade queue");
+            assert_fk_clean(db)?;
+            Ok(())
+        })?;
+        drop(st);
+        drop(fresh_st);
+
+        let reopened = State::open(dir.path())?;
+        reopened.read(assert_fk_clean)
     }
 }

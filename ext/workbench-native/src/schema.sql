@@ -24,12 +24,34 @@ CREATE TABLE messages(
     role TEXT NOT NULL, content TEXT NOT NULL, attachments TEXT NOT NULL DEFAULT '[]',
     discussion TEXT, author_device TEXT, author_name TEXT, target_task_id TEXT, delivery_status TEXT,
     delivery_attempt TEXT, task_instruction TEXT, delivery_seq INTEGER, analysis_state TEXT,
-    created_at INTEGER, analysis_duration_ms INTEGER, analysis_steps TEXT, correction TEXT
+    created_at INTEGER, analysis_duration_ms INTEGER, analysis_steps TEXT, correction TEXT,
+    interrupted INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX messages_session ON messages(requirement,id);
 CREATE INDEX messages_target ON messages(requirement,target_task_id,delivery_status) WHERE target_task_id IS NOT NULL;
 CREATE INDEX messages_delivery_seq ON messages(requirement,delivery_seq) WHERE delivery_seq IS NOT NULL;
 CREATE INDEX messages_pending_analysis ON messages(requirement,id) WHERE analysis_state IS NOT NULL;
+
+CREATE TABLE native_queued_messages(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    attachments TEXT NOT NULL DEFAULT '[]',
+    author_device TEXT,
+    author_name TEXT,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX native_queued_messages_session ON native_queued_messages(requirement,id);
+
+CREATE TABLE native_queued_files(
+    id TEXT PRIMARY KEY,
+    queue_id INTEGER NOT NULL REFERENCES native_queued_messages(id) ON DELETE CASCADE,
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    content TEXT NOT NULL
+) STRICT;
+CREATE INDEX native_queued_files_queue ON native_queued_files(queue_id);
 
 CREATE TABLE tasks(
     id TEXT PRIMARY KEY, requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

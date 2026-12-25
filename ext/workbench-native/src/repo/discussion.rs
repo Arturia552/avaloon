@@ -799,6 +799,111 @@ pub(super) fn insert_analysis_reply(
     Ok(())
 }
 
+pub(super) fn insert_interrupted_reply(
+    db: &Connection,
+    r: &Value,
+    partial_reply: &str,
+) -> Result<Option<i64>> {
+    let s = field(r, "id")?;
+    let steps = viewmodel::completed_analysis_steps(db, s, r["analysis"].as_str())?;
+    let trimmed = partial_reply.trim();
+    if trimmed.is_empty() && steps.is_none() {
+        return Ok(None);
+    }
+    let content = if trimmed.is_empty() {
+        ""
+    } else {
+        partial_reply.trim_end()
+    };
+    let created_at = now();
+    let duration_ms = r["analysis_started_at"]
+        .as_i64()
+        .map(|started_at| created_at.saturating_sub(started_at).max(0));
+    db.execute(
+        "INSERT INTO messages(requirement,role,content,created_at,analysis_duration_ms,analysis_steps,interrupted)
+         VALUES(?1,'lead',?2,?3,?4,?5,1)",
+        params![s, content, created_at, duration_ms, steps],
+    )?;
+    Ok(Some(db.last_insert_rowid()))
+}
+
+pub(super) fn insert_native_input_to_message(
+    db: &Connection,
+    input: &native_queue::EnqueueInput,
+    analysis_state: native_queue::PromotedAnalysisState,
+) -> Result<i64> {
+    let queued = native_queue::enqueue(db, input)?;
+    let promoted =
+        native_queue::promote_to_message(db, &input.requirement, queued.id, analysis_state)?
+            .context("原生对话消息写入失败")?;
+    Ok(promoted.message_id)
+}
+
+pub(super) fn push_front_native_queue(
+    db: &Connection,
+    input: &native_queue::EnqueueInput,
+    remap_queue_id: Option<i64>,
+) -> Result<(native_queue::QueuedNativeMessage, Option<i64>)> {
+    struct ExistingQueuedRow {
+        id: i64,
+        content: String,
+        attachments: String,
+        author_device: Option<String>,
+        author_name: Option<String>,
+        created_at: i64,
+    }
+
+    let existing: Vec<ExistingQueuedRow> = {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, content, attachments, author_device, author_name, created_at
+             FROM native_queued_messages
+             WHERE requirement = ?1
+             ORDER BY id ASC",
+        )?;
+        stmt.query_map([&input.requirement], |row| {
+            Ok(ExistingQueuedRow {
+                id: row.get(0)?,
+                content: row.get(1)?,
+                attachments: row.get(2)?,
+                author_device: row.get(3)?,
+                author_name: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let head = native_queue::enqueue(db, input)?;
+    let mut remapped = remap_queue_id;
+    for row in existing {
+        db.execute(
+            "INSERT INTO native_queued_messages(requirement, content, attachments, author_device, author_name, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                input.requirement,
+                row.content,
+                row.attachments,
+                row.author_device,
+                row.author_name,
+                row.created_at
+            ],
+        )?;
+        let new_id = db.last_insert_rowid();
+        db.execute(
+            "UPDATE native_queued_files SET queue_id = ?1 WHERE queue_id = ?2 AND requirement = ?3",
+            params![new_id, row.id, input.requirement],
+        )?;
+        let deleted = db.execute(
+            "DELETE FROM native_queued_messages WHERE id = ?1 AND requirement = ?2",
+            params![row.id, input.requirement],
+        )?;
+        ensure!(deleted == 1, "待发送队列状态已变化");
+        if remapped == Some(row.id) {
+            remapped = Some(new_id);
+        }
+    }
+    Ok((head, remapped))
+}
+
 fn wake_task_for_instruction(
     db: &Connection,
     s: &str,
@@ -1063,7 +1168,7 @@ pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Res
     let _guard = gate.lock().expect("session lock poisoned");
     let pending_message = st.read(|db| {
         let pending = db.query_row("SELECT m.id FROM messages m JOIN sessions s ON s.id=m.requirement
-            WHERE m.requirement=? AND m.analysis_state='queued' AND s.analyzing=0
+            WHERE m.requirement=? AND s.read_only=0 AND m.analysis_state='queued' AND s.analyzing=0
             AND s.state NOT IN ('deleting','handed_off','handing_off','delivering') ORDER BY m.id LIMIT 1",
             [s], |r| r.get::<_, i64>(0)).optional()?;
         if let Some(source) = pending {

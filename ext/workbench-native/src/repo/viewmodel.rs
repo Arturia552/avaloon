@@ -928,6 +928,8 @@ impl AnalysisAcc {
 
     fn record(&mut self, ev: &Value, label: String, error: Option<String>) {
         let kind = ev["kind"].as_str().unwrap_or_default();
+        let finished = ev.get("outcome").is_some_and(|v| !v.is_null())
+            || ev.get("exit").is_some_and(|v| !v.is_null());
         let item = AnalysisStep {
             kind: kind.to_owned(),
             label,
@@ -936,8 +938,7 @@ impl AnalysisAcc {
             } else {
                 None
             },
-            running: matches!(kind, "command" | "tool" | "search" | "subagent_call")
-                && ev["exit"].is_null(),
+            running: matches!(kind, "command" | "tool" | "search" | "subagent_call") && !finished,
             error,
         };
         if let Some(op) = ev
@@ -958,7 +959,7 @@ impl AnalysisAcc {
     }
 }
 
-pub(super) fn completed_analysis_steps(
+pub(crate) fn completed_analysis_steps(
     db: &Connection,
     session: &str,
     attempt: Option<&str>,
@@ -1568,6 +1569,12 @@ pub(super) fn attach_snapshot_views(
 
 pub(super) fn attach_message_views(messages: &mut [Value]) {
     for msg in messages {
+        if msg.get("interrupted") == Some(&json!(1)) || msg.get("interrupted") == Some(&json!(true))
+        {
+            msg["interrupted"] = json!(true);
+        } else if let Some(obj) = msg.as_object_mut() {
+            obj.remove("interrupted");
+        }
         if msg["analysisSteps"].is_null() {
             if let Some(obj) = msg.as_object_mut() {
                 obj.remove("analysisSteps");
@@ -1575,10 +1582,19 @@ pub(super) fn attach_message_views(messages: &mut [Value]) {
             }
         } else if let Some(steps_val) = msg.get("analysisSteps")
             && steps_val.is_array()
-            && let Ok(steps) = serde_json::from_value::<Vec<AnalysisStep>>(steps_val.clone())
-            && let Ok(groups) = serde_json::to_value(group_analysis_steps(&steps))
+            && let Ok(mut steps) = serde_json::from_value::<Vec<AnalysisStep>>(steps_val.clone())
         {
-            msg["analysisGroups"] = groups;
+            if steps.iter().any(|step| step.running) {
+                for step in &mut steps {
+                    step.running = false;
+                }
+                if let Ok(normalized) = serde_json::to_value(&steps) {
+                    msg["analysisSteps"] = normalized;
+                }
+            }
+            if let Ok(groups) = serde_json::to_value(group_analysis_steps(&steps)) {
+                msg["analysisGroups"] = groups;
+            }
         }
         let parsed = parse_attachments(msg.get("attachments").and_then(Value::as_str));
         msg["parsedAttachments"] = Value::Array(parsed);

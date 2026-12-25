@@ -1,23 +1,36 @@
-//! Native direct-conversation preparation, active repository memory injection, and reply commit.
+//! Native direct-conversation preparation, hot-loop orchestration, active repository memory
+//! injection, and reply/interrupt commit.
 
 use super::{
-    Analysis, HotCapsulePlan, PrepareStep, Prepared, PreparedMode, capsule, cleanup,
-    insert_analysis_reply, memory, prepare_attachments, provider, reply_excerpt,
-    session::Session, storage,
+    Analysis, HotCapsulePlan, PrepareStep, Prepared, PreparedMode, analysis_session, capsule,
+    cleanup, insert_analysis_reply, insert_interrupted_reply, insert_native_input_to_message,
+    log_agent_event, memory, native_queue, prepare_attachments, provider, reply_excerpt,
+    session::Session, storage, usage,
 };
 use crate::{
+    AgentConfig, State,
+    board_mcp::BoardTokenSpec,
     files,
-    process::CodexPolicy,
+    process::{
+        AgentSession, CodexPolicy, Invocation, NativeNextTurn, NativeTurnControl,
+        NativeTurnOutcome, NativeTurnRequest,
+    },
     prompts::{
         HISTORY_MESSAGE_MAX_CHARS, HISTORY_MESSAGES_TOTAL_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
         format_memory_item_line, truncate_chars_counted, truncate_history_messages,
     },
-    state::{one, rows},
+    repo::AnalysisKind,
+    state::{NativeInterruptTarget, one, rows},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{fmt::Write as _, path::Path};
+use std::{
+    fmt::Write as _,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 const NATIVE_HISTORY_LIMIT: usize = 32;
 const NATIVE_COMPLETED_TASKS_LIMIT: usize = 8;
@@ -282,82 +295,870 @@ fn native_direct_title(db: &Connection, session_id: &str) -> Result<Option<Strin
     }))
 }
 
-impl Analysis {
-    pub(super) async fn finish_native_direct(
-        &mut self,
-        prepared: Prepared,
-        reply: &str,
-        session_title: Option<String>,
-    ) -> Result<()> {
-        if reply.trim().is_empty() {
-            let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
-            anyhow::bail!("代理没有返回答复");
-        }
-        let reply = reply.to_owned();
-        let mut blocking = self.clone_for_blocking();
-        blocking.provider_session = std::mem::take(&mut self.provider_session);
-        let (provider_session, result) = tokio::task::spawn_blocking(move || {
-            let result = blocking.commit_native(&prepared, &reply, session_title.as_deref());
-            drop(prepared);
-            (blocking.provider_session, result)
-        })
-        .await
-        .context("提交原生对话回复任务异常退出")?;
-        self.provider_session = provider_session;
-        result
-    }
+struct PreparedNextNative {
+    attachments: tempfile::TempDir,
+    images: Vec<String>,
+    prompt: String,
+}
 
-    fn commit_native(
+fn prepare_native_turn_message(
+    st: &State,
+    session: &str,
+    source: i64,
+) -> Result<PreparedNextNative> {
+    let mut current_message = st.read(|db| {
+        one(
+            db,
+            "SELECT id,role,content,attachments AS 'attachments:json'
+             FROM messages WHERE requirement=? AND id=?",
+            params![session, source],
+        )
+    })?;
+    let image_dir = tempfile::tempdir()?;
+    let images = prepare_attachments(st, &mut current_message, image_dir.path(), true)?;
+    let text_attachments: Vec<String> = current_message["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| !is_image_attachment(item))
+        .filter_map(|item| item["path"].as_str().map(str::to_owned))
+        .collect();
+    let prompt = format_native_user_message(
+        current_message["content"].as_str().unwrap_or(""),
+        &text_attachments,
+    );
+    Ok(PreparedNextNative {
+        attachments: image_dir,
+        images,
+        prompt,
+    })
+}
+
+enum NativeLoopExit {
+    Done,
+    DegradeToNextTurn {
+        next_source: i64,
+        next_token: String,
+        next_auto_title: Option<String>,
+    },
+}
+
+struct NativeLoopShared {
+    token: String,
+    source: i64,
+    lead: AgentConfig,
+    sync_mode: &'static str,
+    turn_started: Instant,
+    record_opened: bool,
+    resumed: bool,
+    thread_opened: bool,
+    provider_session: Session,
+    meter: usage::Meter,
+    meter_finished: bool,
+    session_title: Option<String>,
+    no_retry: bool,
+    active_attachments: Option<tempfile::TempDir>,
+    exit_action: NativeLoopExit,
+}
+
+struct NativeWriterEvent {
+    token: String,
+    provider: String,
+    record_opened: bool,
+    call_meta: usage::CallMeta,
+    event: Value,
+}
+
+enum NativeWriterMsg {
+    Event(Box<NativeWriterEvent>),
+    Flush(tokio::sync::oneshot::Sender<Result<bool>>),
+}
+
+enum TurnCommitDecision {
+    Stop,
+    Next {
+        next_source: i64,
+        next_token: String,
+        next_lead: AgentConfig,
+    },
+}
+
+fn spawn_native_event_writer(
+    st: Arc<State>,
+    root: String,
+    session: String,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<NativeWriterMsg>,
+    tokio::task::JoinHandle<Result<bool>>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<NativeWriterMsg>();
+    let handle = tokio::spawn(async move {
+        let mut registered: Result<bool> = Ok(true);
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                NativeWriterMsg::Flush(ack) => {
+                    let result = std::mem::replace(&mut registered, Ok(true));
+                    let _ = ack.send(result);
+                }
+                NativeWriterMsg::Event(first) => {
+                    let mut batch = vec![*first];
+                    let mut pending_flush = None;
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            NativeWriterMsg::Event(ev) => batch.push(*ev),
+                            NativeWriterMsg::Flush(ack) => {
+                                pending_flush = Some(ack);
+                                break;
+                            }
+                        }
+                    }
+                    let st = Arc::clone(&st);
+                    let root = root.clone();
+                    let session = session.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        let mut opened = None;
+                        for item in &batch {
+                            if item.record_opened
+                                && item.event["kind"] == "thread"
+                                && let Some(thread) = item.event["thread"].as_str()
+                            {
+                                opened = Some(st.write_silent(|db| {
+                                    storage::opened(
+                                        db,
+                                        &session,
+                                        &item.token,
+                                        &item.provider,
+                                        thread,
+                                    )
+                                }));
+                            }
+                            if item.event["kind"] != "coordinator_call" {
+                                let _ = log_agent_event(
+                                    &st,
+                                    &root,
+                                    &session,
+                                    &item.token,
+                                    &item.event,
+                                );
+                                continue;
+                            }
+                            if let Err(e) = st.write_silent(|db| {
+                                usage::record_call(
+                                    db,
+                                    &session,
+                                    &item.token,
+                                    &item.event,
+                                    &item.call_meta,
+                                )
+                            }) {
+                                log::warn!("无法记录协调员调用用量: {e}");
+                            }
+                        }
+                        opened
+                    })
+                    .await
+                    {
+                        Ok(Some(res)) => registered = res,
+                        Ok(None) => {}
+                        Err(join_err) => {
+                            registered =
+                                Err(anyhow::anyhow!("协调员事件写入任务异常退出: {join_err}"));
+                        }
+                    }
+                    if let Some(ack) = pending_flush {
+                        let result = std::mem::replace(&mut registered, Ok(true));
+                        let _ = ack.send(result);
+                    }
+                }
+            }
+        }
+        registered
+    });
+    (tx, handle)
+}
+
+impl Analysis {
+    pub(super) async fn run_native_direct(
         &mut self,
-        prepared: &Prepared,
-        reply: &str,
-        session_title: Option<&str>,
+        mut native_control: Option<NativeTurnControl>,
     ) -> Result<()> {
-        let mut provider_session = std::mem::take(&mut self.provider_session);
-        let st = &self.st;
-        let root = &self.root;
-        let s = &self.session;
-        let gate = st.gate("session", s);
-        let _guard = gate.lock().expect("session lock poisoned");
-        let write_result = st.write(root, |db| {
-            let r = self.current(db)?;
+        let mut recovery = None;
+        let mut capsule_rebuilt = false;
+        loop {
             ensure!(!self.cancel.is_cancelled(), "已停止");
-            let current_goal = r["goal"].as_str().unwrap_or("");
-            let is_default_goal = matches!(current_goal, "" | "新仓库会话");
-            let matches_auto_title = provider_session
-                .auto_title
-                .as_deref()
-                .is_some_and(|auto| auto == current_goal);
-            let acp_title = session_title.map(str::trim).filter(|t| !t.is_empty());
-            let next_goal = if !is_default_goal && !matches_auto_title {
-                provider_session.auto_title = None;
-                None
-            } else if let Some(acp_title) = acp_title {
-                provider_session.auto_title = Some(acp_title.to_owned());
-                Some(acp_title.to_owned())
-            } else if is_default_goal {
-                let fallback = native_direct_title(db, s)?;
-                provider_session.auto_title = fallback.clone();
-                fallback
-            } else {
-                None
+            let mut blocking = self.clone_for_blocking();
+            blocking.provider_session = std::mem::take(&mut self.provider_session);
+            let (step, provider_session) = tokio::task::spawn_blocking(move || {
+                let step = blocking.prepare_native_direct_step(recovery, capsule_rebuilt)?;
+                Ok::<_, anyhow::Error>((step, blocking.provider_session))
+            })
+            .await
+            .context("准备原生对话上下文任务异常退出")??;
+            self.provider_session = provider_session;
+            let prepared = match step {
+                PrepareStep::Ready(prepared) => prepared,
+                PrepareStep::RebuildCapsule(plan) => {
+                    self.extract_and_save_capsule(*plan).await?;
+                    capsule_rebuilt = true;
+                    continue;
+                }
             };
-            provider_session.commit_native(db, self, &prepared.lead)?;
-            self.clear_running_message(db)?;
-            insert_analysis_reply(db, &r, reply, None, None)?;
-            db.execute(
-                "UPDATE sessions
-                 SET analyzing=0,analysis=NULL,analysis_started_at=NULL,error=NULL,
-                     goal=coalesce(?1,goal)
-                 WHERE id=?2",
-                params![next_goal, s],
-            )?;
-            Ok(())
-        });
-        self.provider_session = provider_session;
-        write_result?;
-        crate::gateway::repo_notice(root, s, "协调员已回复", reply_excerpt(reply));
-        Ok(())
+            let Prepared {
+                _attachments: initial_attachments,
+                images: initial_images,
+                lead: initial_lead,
+                mode:
+                    PreparedMode::NativeDirect {
+                        prompt: initial_prompt,
+                        sync_mode: initial_sync_mode,
+                    },
+            } = prepared
+            else {
+                unreachable!("prepare_native_direct_step always produces NativeDirect");
+            };
+
+            let control = native_control
+                .take()
+                .or_else(|| {
+                    self.st
+                        .rebind_native_analysis_control(&self.session, &self.cancel)
+                })
+                .unwrap_or_else(|| NativeTurnControl::channel().1);
+
+            let initial_thread = self.provider_session.thread.clone();
+            let initial_session_model = self.provider_session.session_model.clone();
+            let initial_model_override = self.provider_session.model_override;
+            let initial_effort_override = self.provider_session.effort_override;
+            let initial_session = match initial_thread.as_deref() {
+                Some(thread) => AgentSession::Resume {
+                    thread,
+                    session_model: initial_session_model.as_deref(),
+                    model_override: initial_model_override,
+                    effort_override: initial_effort_override,
+                },
+                None => AgentSession::New,
+            };
+            let initial_meter = usage::Meter::new(
+                &initial_lead,
+                initial_session,
+                &Invocation {
+                    dir: Path::new(&self.root),
+                    system_prompt: None,
+                    prompt: &initial_prompt,
+                    schema: None,
+                    images: &initial_images,
+                },
+            )
+            .with_thread(initial_thread.as_deref());
+
+            let board_spec = BoardTokenSpec::observer(&self.root, &self.session, "native")
+                .with_limits(self.st.board_limits());
+            let (board_endpoint, _board_guard) = self.st.register_board_token(board_spec)?;
+
+            let shared = Arc::new(Mutex::new(NativeLoopShared {
+                token: self.token.clone(),
+                source: self.source,
+                lead: initial_lead.clone(),
+                sync_mode: initial_sync_mode,
+                turn_started: Instant::now(),
+                record_opened: matches!(initial_session, AgentSession::New),
+                resumed: matches!(initial_session, AgentSession::Resume { .. }),
+                thread_opened: false,
+                provider_session: std::mem::take(&mut self.provider_session),
+                meter: initial_meter,
+                meter_finished: false,
+                session_title: None,
+                no_retry: false,
+                active_attachments: Some(initial_attachments),
+                exit_action: NativeLoopExit::Done,
+            }));
+
+            let (writer_tx, writer) = spawn_native_event_writer(
+                Arc::clone(&self.st),
+                self.root.clone(),
+                self.session.clone(),
+            );
+
+            let event_shared = Arc::clone(&shared);
+            let event_tx = writer_tx.clone();
+            let on_event = move |event: Value| {
+                let mut guard = event_shared
+                    .lock()
+                    .expect("native loop state lock poisoned");
+                let mut observed = provider::ObservedEvent::default();
+                provider::observe_event(&event, &mut observed);
+                if let Some(thread) = observed.thread {
+                    guard.thread_opened = true;
+                    guard.provider_session.thread = Some(thread);
+                }
+                if let Some(model) = observed.session_model {
+                    guard.provider_session.observed_session_model = Some(model);
+                }
+                if let Some(title) = observed.session_title {
+                    guard.session_title = Some(title);
+                }
+                if let Some(usage) = observed.context_usage {
+                    guard.provider_session.usage = usage;
+                }
+                if observed.no_retry {
+                    guard.no_retry = true;
+                }
+                let token = guard.token.clone();
+                let provider_name = guard.lead.provider.clone();
+                let call_meta = usage::CallMeta::NativeDirect {
+                    sync_mode: guard.sync_mode,
+                };
+                let record_opened = guard.record_opened && event["kind"] == "thread";
+                if record_opened {
+                    guard.record_opened = false;
+                }
+                guard.meter.observe(&event, &mut |emitted| {
+                    if !super::super::skip_agent_event(emitted) {
+                        let _ = event_tx.send(NativeWriterMsg::Event(Box::new(NativeWriterEvent {
+                            token: token.clone(),
+                            provider: provider_name.clone(),
+                            record_opened: record_opened && emitted["kind"] == "thread",
+                            call_meta: call_meta.clone(),
+                            event: emitted.clone(),
+                        })));
+                    }
+                });
+            };
+
+            let cb_st = Arc::clone(&self.st);
+            let cb_root = self.root.clone();
+            let cb_session = self.session.clone();
+            let cb_cancel = self.cancel.clone();
+            let cb_shared = Arc::clone(&shared);
+            let cb_writer_tx = writer_tx.clone();
+            let on_turn_done = move |outcome: NativeTurnOutcome| {
+                let st = Arc::clone(&cb_st);
+                let root = cb_root.clone();
+                let session = cb_session.clone();
+                let cancel = cb_cancel.clone();
+                let shared = Arc::clone(&cb_shared);
+                let writer_tx = cb_writer_tx.clone();
+                async move {
+                    ensure!(!cancel.is_cancelled(), "已停止");
+                    if matches!(
+                        &outcome,
+                        NativeTurnOutcome::Completed { reply, .. } if reply.trim().is_empty()
+                    ) {
+                        let (token, provider_name, call_meta, call_event) = {
+                            let mut guard =
+                                shared.lock().expect("native loop state lock poisoned");
+                            guard.meter_finished = true;
+                            (
+                                guard.token.clone(),
+                                guard.lead.provider.clone(),
+                                usage::CallMeta::NativeDirect {
+                                    sync_mode: guard.sync_mode,
+                                },
+                                guard.meter.finish("failed"),
+                            )
+                        };
+                        let _ = writer_tx.send(NativeWriterMsg::Event(Box::new(
+                            NativeWriterEvent {
+                                token,
+                                provider: provider_name,
+                                record_opened: false,
+                                call_meta,
+                                event: call_event,
+                            },
+                        )));
+                        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                        let _ = writer_tx.send(NativeWriterMsg::Flush(ack_tx));
+                        let _ = ack_rx.await;
+                        anyhow::bail!("代理没有返回答复");
+                    }
+
+                    let meter_outcome = match &outcome {
+                        NativeTurnOutcome::Completed { .. } => "completed",
+                        NativeTurnOutcome::Interrupted { .. } => "interrupted",
+                    };
+                    let (
+                        turn_token,
+                        turn_source,
+                        turn_lead,
+                        turn_started,
+                        session_title,
+                        mut provider_session,
+                    ) = {
+                        let mut guard = shared.lock().expect("native loop state lock poisoned");
+                        guard.meter_finished = true;
+                        let call_event = guard.meter.finish(meter_outcome);
+                        let _ = writer_tx.send(NativeWriterMsg::Event(Box::new(
+                            NativeWriterEvent {
+                                token: guard.token.clone(),
+                                provider: guard.lead.provider.clone(),
+                                record_opened: false,
+                                call_meta: usage::CallMeta::NativeDirect {
+                                    sync_mode: guard.sync_mode,
+                                },
+                                event: call_event,
+                            },
+                        )));
+                        (
+                            guard.token.clone(),
+                            guard.source,
+                            guard.lead.clone(),
+                            guard.turn_started,
+                            guard.session_title.take(),
+                            std::mem::take(&mut guard.provider_session),
+                        )
+                    };
+
+                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    let _ = writer_tx.send(NativeWriterMsg::Flush(ack_tx));
+                    let registered = ack_rx
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(anyhow::anyhow!("协调员事件写入任务异常退出: {e}"))
+                        })?;
+                    if !registered {
+                        if let Some(thread) = provider_session.thread.take() {
+                            cleanup(&st, Some((turn_lead.provider.clone(), thread)));
+                        }
+                        anyhow::bail!("分析已被替换");
+                    }
+
+                    let confirmed = !matches!(
+                        outcome,
+                        NativeTurnOutcome::Interrupted {
+                            confirmed: false,
+                            ..
+                        }
+                    );
+                    let turn_duration_ms = turn_started.elapsed().as_millis();
+                    let shared_blocking = Arc::clone(&shared);
+                    tokio::task::spawn_blocking(move || -> Result<NativeNextTurn> {
+                        let gate = st.gate("session", &session);
+                        let _guard = gate.lock().expect("session lock poisoned");
+                        let (decision, removed_thread) = st.write(&root, |db| {
+                            let r = analysis_session(
+                                db,
+                                &session,
+                                &turn_token,
+                                &AnalysisKind::Normal,
+                            )?;
+                            ensure!(!cancel.is_cancelled(), "已停止");
+                            let pending_target =
+                                st.consume_native_interrupt_target(&session, &cancel);
+                            if let Err(e) = usage::record_analysis(
+                                db,
+                                &session,
+                                &turn_token,
+                                turn_source,
+                                turn_duration_ms,
+                                meter_outcome,
+                            ) {
+                                log::warn!("无法记录原生对话分析用量: {e}");
+                            }
+                            let current_goal = r["goal"].as_str().unwrap_or("");
+                            let is_default_goal = matches!(current_goal, "" | "新仓库会话");
+                            let matches_auto_title = provider_session
+                                .auto_title
+                                .as_deref()
+                                .is_some_and(|auto| auto == current_goal);
+                            let acp_title = session_title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty());
+                            let next_goal = if !is_default_goal && !matches_auto_title {
+                                provider_session.auto_title = None;
+                                None
+                            } else if let Some(acp_title) = acp_title {
+                                provider_session.auto_title = Some(acp_title.to_owned());
+                                Some(acp_title.to_owned())
+                            } else if is_default_goal {
+                                let fallback = native_direct_title(db, &session)?;
+                                provider_session.auto_title = fallback.clone();
+                                fallback
+                            } else {
+                                None
+                            };
+
+                            match &outcome {
+                                NativeTurnOutcome::Completed { reply, .. } => {
+                                    insert_analysis_reply(db, &r, reply, None, None)?;
+                                }
+                                NativeTurnOutcome::Interrupted { partial_reply, .. } => {
+                                    insert_interrupted_reply(db, &r, partial_reply)?;
+                                }
+                            }
+                            db.execute(
+                                "UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
+                                 WHERE id=? AND analysis_state='running'",
+                                [turn_source],
+                            )?;
+
+                            let next_source = match (&outcome, pending_target) {
+                                (_, Some(NativeInterruptTarget::PureStop)) => None,
+                                (_, Some(NativeInterruptTarget::Direct(input))) => {
+                                    Some(insert_native_input_to_message(
+                                        db,
+                                        &input,
+                                        native_queue::PromotedAnalysisState::Running,
+                                    )?)
+                                }
+                                (_, Some(NativeInterruptTarget::Queued(queue_id))) => {
+                                    native_queue::promote_to_message(
+                                        db,
+                                        &session,
+                                        queue_id,
+                                        native_queue::PromotedAnalysisState::Running,
+                                    )?
+                                    .map(|p| p.message_id)
+                                }
+                                (NativeTurnOutcome::Completed { .. }, None) => {
+                                    native_queue::pop_head_to_message(
+                                        db,
+                                        &session,
+                                        native_queue::PromotedAnalysisState::Running,
+                                    )?
+                                    .map(|p| p.message_id)
+                                }
+                                (NativeTurnOutcome::Interrupted { .. }, None) => None,
+                            };
+
+                            let next_lead = next_source
+                                .map(|_| {
+                                    crate::SessionRef::Repository(&session)
+                                        .read_agents(db)
+                                        .map(|a| a.lead)
+                                })
+                                .transpose()?;
+                            let provider_switched = next_lead
+                                .as_ref()
+                                .is_some_and(|lead| lead.provider != turn_lead.provider);
+
+                            let removed_thread = if !confirmed || provider_switched {
+                                let removed = storage::delete(db, &session, Some(&turn_token))?;
+                                let fallback = provider_session
+                                    .thread
+                                    .take()
+                                    .map(|thread| (turn_lead.provider.clone(), thread));
+                                removed.or(fallback)
+                            } else {
+                                provider_session.commit_native_turn(
+                                    db,
+                                    &session,
+                                    &turn_token,
+                                    turn_source,
+                                    &turn_lead,
+                                )?;
+                                None
+                            };
+
+                            if let (Some(next_source), Some(next_lead)) = (next_source, next_lead) {
+                                let next_token = crate::state::id();
+                                db.execute(
+                                    "UPDATE sessions
+                                     SET analyzing=1,analysis=?1,analysis_started_at=?2,error=NULL,
+                                         goal=coalesce(?3,goal)
+                                     WHERE id=?4",
+                                    params![next_token, crate::state::now(), next_goal, session],
+                                )?;
+                                st.set_native_analysis_token(&session, &cancel, &next_token);
+                                Ok((
+                                    TurnCommitDecision::Next {
+                                        next_source,
+                                        next_token,
+                                        next_lead,
+                                    },
+                                    removed_thread,
+                                ))
+                            } else {
+                                db.execute(
+                                    "UPDATE sessions
+                                     SET analyzing=0,analysis=NULL,analysis_started_at=NULL,error=NULL,
+                                         goal=coalesce(?1,goal)
+                                     WHERE id=?2",
+                                    params![next_goal, session],
+                                )?;
+                                let _ = st.close_native_analysis(&session, &cancel);
+                                Ok((TurnCommitDecision::Stop, removed_thread))
+                            }
+                        })?;
+
+                        cleanup(&st, removed_thread);
+                        if let NativeTurnOutcome::Completed { reply, .. } = &outcome {
+                            crate::gateway::repo_notice(
+                                &root,
+                                &session,
+                                "协调员已回复",
+                                reply_excerpt(reply),
+                            );
+                        }
+
+                        match decision {
+                            TurnCommitDecision::Stop => {
+                                let mut guard = shared_blocking
+                                    .lock()
+                                    .expect("native loop state lock poisoned");
+                                guard.provider_session = provider_session;
+                                guard.exit_action = NativeLoopExit::Done;
+                                Ok(NativeNextTurn::Stop)
+                            }
+                            TurnCommitDecision::Next {
+                                next_source,
+                                next_token,
+                                next_lead,
+                            } => {
+                                {
+                                    let mut guard = shared_blocking
+                                        .lock()
+                                        .expect("native loop state lock poisoned");
+                                    guard.source = next_source;
+                                    guard.token = next_token.clone();
+                                    guard.lead = next_lead.clone();
+                                    guard.turn_started = Instant::now();
+                                    guard.session_title = None;
+                                    guard.no_retry = false;
+                                }
+                                if !confirmed || next_lead.provider != turn_lead.provider {
+                                    let mut guard = shared_blocking
+                                        .lock()
+                                        .expect("native loop state lock poisoned");
+                                    let next_auto_title = provider_session.auto_title.clone();
+                                    guard.provider_session = provider_session;
+                                    guard.exit_action = NativeLoopExit::DegradeToNextTurn {
+                                        next_source,
+                                        next_token,
+                                        next_auto_title,
+                                    };
+                                    return Ok(NativeNextTurn::Stop);
+                                }
+                                let next_prepared =
+                                    prepare_native_turn_message(&st, &session, next_source)?;
+                                if provider_session.thread.is_some()
+                                    && provider_session
+                                        .window()
+                                        .should_rebuild(next_prepared.prompt.chars().count() as u64)
+                                {
+                                    let mut guard = shared_blocking
+                                        .lock()
+                                        .expect("native loop state lock poisoned");
+                                    let next_auto_title = provider_session.auto_title.clone();
+                                    guard.provider_session = provider_session;
+                                    guard.exit_action = NativeLoopExit::DegradeToNextTurn {
+                                        next_source,
+                                        next_token,
+                                        next_auto_title,
+                                    };
+                                    return Ok(NativeNextTurn::Stop);
+                                }
+                                if provider_session.thread.is_some() {
+                                    st.write_silent(|db| {
+                                        ensure!(
+                                            storage::invalidate(db, &session, &next_token)?,
+                                            "分析已被替换"
+                                        );
+                                        Ok(())
+                                    })?;
+                                }
+                                let next_meter = usage::Meter::new(
+                                    &next_lead,
+                                    provider_session.mode(),
+                                    &Invocation {
+                                        dir: Path::new(&root),
+                                        system_prompt: None,
+                                        prompt: &next_prepared.prompt,
+                                        schema: None,
+                                        images: &next_prepared.images,
+                                    },
+                                )
+                                .with_thread(provider_session.thread.as_deref());
+                                {
+                                    let mut guard = shared_blocking
+                                        .lock()
+                                        .expect("native loop state lock poisoned");
+                                    guard.sync_mode = "resume";
+                                    guard.resumed = true;
+                                    guard.meter = next_meter;
+                                    guard.meter_finished = false;
+                                    guard.provider_session = provider_session;
+                                    guard.active_attachments = Some(next_prepared.attachments);
+                                    guard.exit_action = NativeLoopExit::Done;
+                                }
+                                Ok(NativeNextTurn::Continue(NativeTurnRequest {
+                                    config: next_lead,
+                                    prompt: next_prepared.prompt,
+                                    system_prompt: None,
+                                    images: next_prepared.images,
+                                }))
+                            }
+                        }
+                    })
+                    .await
+                    .context("提交原生对话轮次任务异常退出")?
+                }
+            };
+
+            let loop_result = provider::invoke_native_loop(
+                &self.st.agent,
+                Path::new(&self.root),
+                NativeTurnRequest {
+                    config: initial_lead,
+                    prompt: initial_prompt,
+                    system_prompt: None,
+                    images: initial_images,
+                },
+                initial_session,
+                Some(&board_endpoint),
+                control,
+                &self.cancel,
+                on_event,
+                on_turn_done,
+            )
+            .await;
+
+            drop(_board_guard);
+            if loop_result.is_err() {
+                let pending_call = {
+                    let mut guard = shared.lock().expect("native loop state lock poisoned");
+                    if guard.meter_finished {
+                        None
+                    } else {
+                        guard.meter_finished = true;
+                        let outcome_str = usage::outcome(&loop_result, &self.cancel);
+                        Some((
+                            guard.token.clone(),
+                            guard.lead.provider.clone(),
+                            usage::CallMeta::NativeDirect {
+                                sync_mode: guard.sync_mode,
+                            },
+                            guard.meter.finish(outcome_str),
+                        ))
+                    }
+                };
+                if let Some((token, provider_name, call_meta, call_event)) = pending_call {
+                    let _ = writer_tx.send(NativeWriterMsg::Event(Box::new(NativeWriterEvent {
+                        token,
+                        provider: provider_name,
+                        record_opened: false,
+                        call_meta,
+                        event: call_event,
+                    })));
+                }
+            }
+            drop(writer_tx);
+            let registered = writer
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("协调员事件写入任务异常退出: {e}")));
+
+            let (
+                final_token,
+                final_source,
+                final_lead_provider,
+                final_turn_started,
+                final_resumed,
+                final_thread_opened,
+                final_no_retry,
+                final_session,
+                final_attachments,
+                exit_action,
+            ) = {
+                let mut guard = shared.lock().expect("native loop state lock poisoned");
+                (
+                    guard.token.clone(),
+                    guard.source,
+                    guard.lead.provider.clone(),
+                    guard.turn_started,
+                    guard.resumed,
+                    guard.thread_opened,
+                    guard.no_retry,
+                    std::mem::take(&mut guard.provider_session),
+                    guard.active_attachments.take(),
+                    std::mem::replace(&mut guard.exit_action, NativeLoopExit::Done),
+                )
+            };
+            let _ = tokio::task::spawn_blocking(move || drop(final_attachments)).await;
+            self.token = final_token;
+            self.source = final_source;
+            self.provider_session = final_session;
+
+            match loop_result {
+                Ok(()) => {
+                    if final_thread_opened && !registered? {
+                        if let Some(thread) = self.provider_session.thread.take() {
+                            cleanup(&self.st, Some((final_lead_provider, thread)));
+                        }
+                        anyhow::bail!("分析已被替换");
+                    }
+                    ensure!(!self.cancel.is_cancelled(), "已停止");
+                    match exit_action {
+                        NativeLoopExit::Done => return Ok(()),
+                        NativeLoopExit::DegradeToNextTurn {
+                            next_source,
+                            next_token,
+                            next_auto_title,
+                        } => {
+                            self.source = next_source;
+                            self.token = next_token;
+                            self.provider_session = Session {
+                                auto_title: next_auto_title,
+                                ..Session::default()
+                            };
+                            recovery = None;
+                            capsule_rebuilt = false;
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    if final_thread_opened && !registered? {
+                        if let Some(thread) = self.provider_session.thread.take() {
+                            cleanup(&self.st, Some((final_lead_provider, thread)));
+                        }
+                        anyhow::bail!("分析已被替换");
+                    }
+                    if recovery.is_none()
+                        && !self.cancel.is_cancelled()
+                        && !final_no_retry
+                        && let Some(next_recovery) =
+                            provider::recovery(&error, final_resumed, final_thread_opened)
+                    {
+                        recovery = Some(next_recovery);
+                        let auto_title = self.provider_session.auto_title.take();
+                        self.provider_session = Session {
+                            auto_title,
+                            ..Session::default()
+                        };
+                        if next_recovery == provider::Recovery::Compact {
+                            self.synthesize_compact_capsule().await?;
+                        }
+                        continue;
+                    }
+                    let st_record = Arc::clone(&self.st);
+                    let session_record = self.session.clone();
+                    let token_record = self.token.clone();
+                    let source_record = self.source;
+                    let duration_ms = final_turn_started.elapsed().as_millis();
+                    let outcome_str = if self.cancel.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = st_record.write_silent(|db| {
+                            usage::record_analysis(
+                                db,
+                                &session_record,
+                                &token_record,
+                                source_record,
+                                duration_ms,
+                                outcome_str,
+                            )
+                        }) {
+                            log::warn!("无法记录原生对话失败用量: {e}");
+                        }
+                    })
+                    .await;
+                    return Err(error);
+                }
+            }
+        }
     }
 
     #[cfg(test)]

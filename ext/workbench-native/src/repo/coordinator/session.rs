@@ -39,6 +39,13 @@ pub(super) struct Session {
     pub effort_override: bool,
 }
 
+struct CommittedSessionMeta {
+    updated_at: i64,
+    session_model: Option<String>,
+    model_override: bool,
+    effort_override: bool,
+}
+
 impl Session {
     fn from_saved(db: &Connection, id: &str, saved: storage::CoordinatorState) -> Result<Self> {
         let usage =
@@ -160,25 +167,29 @@ impl Session {
         }
     }
 
-    fn commit_state(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "commits coordinator thread and usage metadata with explicit identifiers"
+    )]
+    fn commit_state_fields(
         &self,
         db: &Connection,
-        analysis: &Analysis,
+        id: &str,
+        token: &str,
+        last_message_id: i64,
         lead: &AgentConfig,
         protocol_version: i64,
         context_snapshot: Value,
-    ) -> Result<()> {
+    ) -> Result<Option<CommittedSessionMeta>> {
         let Some(thread) = &self.thread else {
-            return Ok(());
+            return Ok(None);
         };
-        let id = &analysis.session;
-        let token = &analysis.token;
         let state = storage::CoordinatorState {
             provider: lead.provider.clone(),
             model: lead.model.clone(),
             thread: thread.clone(),
             protocol_version,
-            last_message_id: analysis.source,
+            last_message_id,
             context_snapshot,
             valid: true,
         };
@@ -195,13 +206,16 @@ impl Session {
                 }
             }),
         };
+        let updated_at = crate::state::now();
+        let model_override = explicit_model.is_some();
+        let effort_override = explicit_effort.is_some();
         let mut usage = json!({
             "used": self.usage["used"],
             "size": self.usage["size"],
-            "updatedAt": crate::state::now(),
+            "updatedAt": updated_at,
             "sessionModel": session_model,
-            "modelOverride": explicit_model.is_some(),
-            "effortOverride": explicit_effort.is_some(),
+            "modelOverride": model_override,
+            "effortOverride": effort_override,
         });
         if protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION {
             if let Some(auto_title) = self
@@ -220,7 +234,12 @@ impl Session {
             storage::save_usage(db, id, token, &lead.provider, thread, &usage)?,
             "分析已被替换"
         );
-        Ok(())
+        Ok(Some(CommittedSessionMeta {
+            updated_at,
+            session_model,
+            model_override,
+            effort_override,
+        }))
     }
 
     pub fn commit(
@@ -230,28 +249,42 @@ impl Session {
         lead: &AgentConfig,
         snapshot: &ContextSnapshot,
     ) -> Result<()> {
-        self.commit_state(
+        let _ = self.commit_state_fields(
             db,
-            analysis,
+            &analysis.session,
+            &analysis.token,
+            analysis.source,
             lead,
             PROTOCOL_VERSION,
             serde_json::to_value(snapshot)?,
-        )
+        )?;
+        Ok(())
     }
 
-    pub fn commit_native(
-        &self,
+    pub fn commit_native_turn(
+        &mut self,
         db: &Connection,
-        analysis: &Analysis,
+        session_id: &str,
+        token: &str,
+        last_message_id: i64,
         lead: &AgentConfig,
     ) -> Result<()> {
-        self.commit_state(
+        if let Some(meta) = self.commit_state_fields(
             db,
-            analysis,
+            session_id,
+            token,
+            last_message_id,
             lead,
             NATIVE_DIRECT_PROTOCOL_VERSION,
             json!({}),
-        )
+        )? {
+            self.last_message_id = last_message_id;
+            self.updated_at = Some(meta.updated_at);
+            self.session_model = meta.session_model;
+            self.model_override = meta.model_override;
+            self.effort_override = meta.effort_override;
+        }
+        Ok(())
     }
 }
 

@@ -74,6 +74,13 @@ impl Meter {
         }
     }
 
+    pub(super) fn with_thread(mut self, thread: Option<&str>) -> Self {
+        if let Some(thread) = thread {
+            self.call["thread"] = json!(thread);
+        }
+        self
+    }
+
     pub(super) fn observe(&mut self, event: &Value, emit: &mut impl FnMut(&Value)) {
         match event["kind"].as_str() {
             Some("usage_request") if event["correctionBytes"].is_u64() => {

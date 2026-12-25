@@ -18,9 +18,10 @@ use super::{
     AnalysisKind, CandidateAction, Decision, DiscussionStatus, Intent, ReviewRepair,
     ScheduleDependencyConflicts, analysis_session, awaiting_merge_command, board,
     board_escalation_eligible, build_coordinator_context, candidate, capsule,
-    coordinator_skill_references, delivery, insert_analysis_reply, install_with_posts, log,
-    log_agent_event, memory, next_pending_analysis, pending_plan, prepare_attachments,
-    publish_decision_board_posts, record_confirmed_discussion_observation, record_plan_observation,
+    coordinator_skill_references, delivery, insert_analysis_reply, insert_interrupted_reply,
+    insert_native_input_to_message, install_with_posts, log, log_agent_event, memory, native_queue,
+    next_pending_analysis, pending_plan, prepare_attachments, publish_decision_board_posts,
+    push_front_native_queue, record_confirmed_discussion_observation, record_plan_observation,
     repair_dependencies, reply_excerpt, route_escalation_task_message, route_task_message,
     schedule, session_read_only, validate_decision_board_posts_in_db, validate_merge_request,
     validate_schedule,
@@ -28,7 +29,7 @@ use super::{
 use crate::{
     AgentConfig, State,
     board_mcp::BoardTokenSpec,
-    process::{AgentSession, Cancellation, CodexPolicy, Invocation},
+    process::{AgentSession, Cancellation, CodexPolicy, Invocation, NativeTurnControl},
     prompts::{
         CoordinatorPrompt,
         context::{ContextSnapshot, ContextWindow},
@@ -42,7 +43,7 @@ pub(crate) use escalation::{
 use protocol::DecisionProtocol;
 pub(crate) use protocol::PROTOCOL_VERSION;
 pub(crate) use provider::is_context_overflow_error;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use session::Session;
 pub(crate) use session::cleanup;
@@ -172,7 +173,25 @@ pub(super) fn analyze(
     source: i64,
     kind: AnalysisKind,
 ) {
-    let job = st.register_job(&session, "analysis");
+    let is_native_direct = matches!(kind, AnalysisKind::Normal)
+        && st
+            .read(|db| {
+                Ok(db
+                    .query_row(
+                        "SELECT read_only FROM sessions WHERE id = ?",
+                        [&session],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    == Some(1))
+            })
+            .unwrap_or(false);
+    let (job, native_control) = if is_native_direct {
+        let (job, control) = st.register_native_analysis(&session, &token);
+        (job, Some(control))
+    } else {
+        (st.register_job(&session, "analysis"), None)
+    };
     job.start_async(runtime, move |st, cancel| async move {
         let mut analysis = Analysis {
             st,
@@ -186,8 +205,15 @@ pub(super) fn analyze(
             repair_conflicts: None,
         };
         let started = Instant::now();
-        let result = analysis.run().await;
+        let result = analysis.run_with_native_control(native_control).await;
         let _ = tokio::task::spawn_blocking(move || {
+            let displaced_direct = match analysis
+                .st
+                .close_native_analysis(&analysis.session, &analysis.cancel)
+            {
+                Some(crate::state::NativeInterruptTarget::Direct(input)) => Some(input),
+                _ => None,
+            };
             if let Err(e) = analysis.st.write_silent(|db| {
                 usage::record_analysis(
                     db,
@@ -201,7 +227,16 @@ pub(super) fn analyze(
                 log::warn!("无法记录协调员分析用量: {e}");
             }
             if let Err(error) = result {
-                analysis.fail(error);
+                analysis.fail_with_displaced(error, displaced_direct);
+            } else if let Some(input) = displaced_direct {
+                let gate = analysis.st.gate("session", &analysis.session);
+                let _guard = gate.lock().expect("session lock poisoned");
+                if let Err(e) = analysis.st.write(&analysis.root, |db| {
+                    push_front_native_queue(db, &input, None)?;
+                    Ok(())
+                }) {
+                    log::error!("回压未启动的原生直发消息到队首失败: {e}");
+                }
             }
             if let Err(e) = next_pending_analysis(&analysis.st, &analysis.session, &analysis.root) {
                 log::error!("无法处理排队的协调员消息: {e}");
@@ -226,7 +261,22 @@ impl Analysis {
         }
     }
 
-    async fn run(&mut self) -> Result<()> {
+    async fn run_with_native_control(
+        &mut self,
+        native_control: Option<NativeTurnControl>,
+    ) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "已停止");
+        let blocking = self.clone_for_blocking();
+        let is_native_direct = tokio::task::spawn_blocking(move || {
+            blocking
+                .st
+                .read(|db| Ok(session_read_only(&blocking.current(db)?)))
+        })
+        .await
+        .context("读取会话模式任务异常退出")??;
+        if is_native_direct {
+            return self.run_native_direct(native_control).await;
+        }
         let mut recovery = None;
         let mut capsule_rebuilt = false;
         loop {
@@ -259,15 +309,8 @@ impl Analysis {
                     )
                     .await
                 }
-                PreparedMode::NativeDirect { prompt, .. } => {
-                    self.ask(
-                        AskSession::Main(&prepared),
-                        CodexPolicy::NativeDirect,
-                        None,
-                        prompt,
-                        None,
-                    )
-                    .await
+                PreparedMode::NativeDirect { .. } => {
+                    unreachable!("native direct runs via run_native_direct")
                 }
             };
             let outcome = match outcome {
@@ -288,8 +331,7 @@ impl Analysis {
             return match outcome.reply {
                 Ok(reply) => match prepared.mode {
                     PreparedMode::NativeDirect { .. } => {
-                        self.finish_native_direct(prepared, &reply, outcome.session_title)
-                            .await
+                        unreachable!("native direct runs via run_native_direct")
                     }
                     PreparedMode::Coordinator(_) => self.decide(prepared, &reply).await,
                 },
@@ -1266,7 +1308,11 @@ impl Analysis {
         Ok(())
     }
 
-    fn fail(&self, e: anyhow::Error) {
+    fn fail_with_displaced(
+        &self,
+        e: anyhow::Error,
+        displaced_direct: Option<native_queue::EnqueueInput>,
+    ) {
         let s = &self.session;
         let root = &self.root;
         let error = if let Some(conflicts) = &self.repair_conflicts {
@@ -1290,6 +1336,9 @@ impl Analysis {
         let gate = self.st.gate("session", s);
         let _guard = gate.lock().expect("session lock poisoned");
         let changed = self.st.write(root, |db| {
+            if let Some(input) = &displaced_direct {
+                push_front_native_queue(db, input, None)?;
+            }
             let removed = if self.kind.is_board_escalation() {
                 None
             } else {

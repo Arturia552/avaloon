@@ -86,12 +86,28 @@ export type BuildStep={id:number;text:string;kind:'stage'|'note';duration?:numbe
 export type BuildView={startedAt:number;stage:string|null;lastEvent:BuildLastEvent|null;steps:BuildStep[]};
 export type AutoResolvedConflicts={source:'synthesis'|'delivery'|'rebase';paths:string[]};
 
+export type NativeDiscussMode='queue'|'interrupt';
+export type QueuedNativeMessage={
+  id:number;
+  clientId?:string;
+  content:string;
+  attachments:string;
+  parsedAttachments?:RepoMessageAttachment[];
+  createdAt:number;
+};
+export type RecalledNativeMessage={
+  id:number;
+  content:string;
+  attachments?:RepoMessageAttachment[];
+};
+
 export type Requirement={
   agents?:SessionAgents;
   readOnly?:boolean;
   id:string;rev:number;goal:string;state:string;analysis?:string|null;analysisStartedAt?:number|null;plan:string|null;error:string|null;question:(ChoiceQuestion & {mergeCandidate?:string;rev?:number;targetTaskId?:string|null;sourceMessages?:number[]})|null;
   planTasks?:TaskSpec[];discussionPlan?:boolean;analysisSteps?:AnalysisStep[];analysisGroups?:AnalysisGroup[];buildView?:BuildView|null;
   executionState?:string;candidateRun?:string|null;stopping?:boolean;canResume?:boolean;
+  queuedMessages?:QueuedNativeMessage[];interrupting?:boolean;
   sleepingCount?:number;restartSleepingRecovery?:boolean;
   skipVerification?:boolean;skipModuleVerification?:boolean;skipFullVerification?:boolean;
   reviewerEnabled?:boolean;reviewerConfig?:AgentConfig|null;
@@ -117,6 +133,7 @@ export type TaskCorrection={
 };
 export type RepoMessage={id?:number;clientId?:string;requirement:string;role:string;content:string;attachments:string;parsedAttachments?:RepoMessageAttachment[];discussion?:DiscussionRound|null;authorName?:string|null;authorDevice?:string|null;
   createdAt?:number|null;analysisState?:'queued'|'running'|null;analysisDurationMs?:number|null;analysisSteps?:AnalysisStep[];analysisGroups?:AnalysisGroup[];
+  interrupted?:boolean;
   targetTaskId?:string|null;deliveryStatus?:'coordinatorReceived'|'agentReceived'|'queuedForNextRun'|null;correction?:TaskCorrection|null};
 export type RepoSnapshot={
   seq:number;stateHash?:string;cached?:boolean;repo:RepoInfo;project:{root:string};spaces:Space[];

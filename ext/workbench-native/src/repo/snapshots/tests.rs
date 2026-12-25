@@ -871,3 +871,281 @@ fn snapshot_exposes_direct_safety_view_and_updates_across_rollback_and_promote()
     );
     Ok(())
 }
+
+#[test]
+fn snapshot_serializes_native_queue_interrupted_flag_and_monotonic_delta_cursors() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let dir = tempfile::tempdir()?;
+    let st = State::open(dir.path())?;
+    {
+        let mut repos = st.repos.lock().expect("repos lock");
+        repos.insert("root".into(), json!({"root": "root", "branch": "main"}));
+        repos.insert("other".into(), json!({"root": "other", "branch": "main"}));
+    }
+
+    let mut png_buf = Cursor::new(Vec::new());
+    RgbImage::from_pixel(2, 2, Rgb([5, 6, 7])).write_to(&mut png_buf, ImageFormat::Png)?;
+    let png = png_buf.into_inner();
+    let png_b64 = STANDARD.encode(&png);
+
+    let (m1_id, q1_id, q2_id) = st.write("root", |db| {
+        db.execute_batch(
+            "INSERT INTO projects VALUES('root'),('other');
+             INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only,analyzing,analysis) VALUES
+               ('s-native','root','原生热接续测试','draft',0,'main','base',1,1,'att-1'),
+               ('s-other','other','他仓原生','draft',0,'main','base',1,0,NULL);",
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,analysis_state,created_at)
+             VALUES('s-native','user','第一轮提问','running',1000)",
+            [],
+        )?;
+        let m1_id = db.last_insert_rowid();
+
+        let q1 = native_queue::enqueue(
+            db,
+            &native_queue::EnqueueInput {
+                requirement: "s-native".into(),
+                content: "队列一".into(),
+                attachments: vec![native_queue::QueuedAttachmentInput::Stored(
+                    native_queue::QueuedFileInput {
+                        name: "a.txt".into(),
+                        mime: "text/plain".into(),
+                        content: "hello".into(),
+                        bytes: 5,
+                    },
+                )],
+                author_device: None,
+                author_name: None,
+            },
+        )?;
+        let q2 = native_queue::enqueue(
+            db,
+            &native_queue::EnqueueInput {
+                requirement: "s-native".into(),
+                content: "队列二插队".into(),
+                attachments: vec![native_queue::QueuedAttachmentInput::Stored(
+                    native_queue::QueuedFileInput {
+                        name: "pic.png".into(),
+                        mime: "image/png".into(),
+                        content: png_b64.clone(),
+                        bytes: i64::try_from(png.len())?,
+                    },
+                )],
+                author_device: None,
+                author_name: None,
+            },
+        )?;
+        // Other root queue must not leak into "root" snapshot.
+        native_queue::enqueue(
+            db,
+            &native_queue::EnqueueInput {
+                requirement: "s-other".into(),
+                content: "他仓消息".into(),
+                attachments: vec![],
+                author_device: None,
+                author_name: None,
+            },
+        )?;
+        Ok((m1_id, q1.id, q2.id))
+    })?;
+
+    // Full snapshot: Requirement has queuedMessages (with parsedAttachments) and interrupting=false;
+    // normal message omits interrupted.
+    let full = snapshot_response(&st, "root", &json!({}), false)?;
+    let req1 = &full["requirements"][0];
+    assert_eq!(req1["id"], "s-native");
+    assert_eq!(req1["interrupting"], json!(false));
+    let queued = req1["queuedMessages"]
+        .as_array()
+        .context("queuedMessages array")?;
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0]["id"], q1_id);
+    assert_eq!(queued[0]["content"], "队列一");
+    assert_eq!(queued[0]["parsedAttachments"][0]["name"], "a.txt");
+    assert_eq!(queued[0]["parsedAttachments"][0]["mime"], "text/plain");
+    assert_eq!(queued[0]["parsedAttachments"][0]["bytes"], 5);
+    assert!(queued[0]["createdAt"].is_i64());
+    assert_eq!(queued[1]["id"], q2_id);
+    assert_eq!(queued[1]["parsedAttachments"][0]["name"], "pic.png");
+
+    let msgs1 = full["messages"].as_array().context("messages array")?;
+    assert_eq!(msgs1.len(), 1);
+    assert_eq!(msgs1[0]["id"], m1_id);
+    assert!(
+        msgs1[0].get("interrupted").is_none(),
+        "normal message must omit interrupted field"
+    );
+
+    // Matching cursor returns unchanged=true.
+    let seq1 = full["seq"].as_i64().context("seq1")?;
+    let hash1 = full["stateHash"].as_str().context("hash1")?.to_owned();
+    let unchanged = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq1,
+            "stateHash": hash1,
+            "afterTimeline": 0,
+            "afterMessage": m1_id,
+            "afterBoardPost": 0,
+            "includeTimeline": false
+        }),
+        false,
+    )?;
+    assert_eq!(unchanged["unchanged"], json!(true));
+
+    // Simulate hard interrupt of turn 1 (interrupted=1 partial assistant reply with unfinished steps)
+    // followed by promoting q2 into messages.
+    let (interrupted_id, promoted_q2_id) = st.write("root", |db| {
+        log(
+            db,
+            "s-native",
+            None,
+            Some("att-1"),
+            &json!({"kind": "command", "op": "c1", "command": "rg foo src", "exit": null}),
+        )?;
+        log(
+            db,
+            "s-native",
+            None,
+            Some("att-1"),
+            &json!({"kind": "tool", "op": "t1", "text": "read_file src/lib.rs", "outcome": "cancelled", "exit": null}),
+        )?;
+        log(
+            db,
+            "s-native",
+            None,
+            Some("att-1"),
+            &json!({"kind": "search", "op": "s1", "text": "search docs", "exit": null}),
+        )?;
+        log(
+            db,
+            "s-native",
+            None,
+            Some("att-1"),
+            &json!({"kind": "subagent_call", "op": "a1", "text": "子代理 检查代码", "exit": null}),
+        )?;
+        let steps = viewmodel::completed_analysis_steps(db, "s-native", Some("att-1"))?
+            .context("expected completed analysis steps")?;
+        let parsed_steps: Vec<Value> = serde_json::from_str(&steps)?;
+        assert_eq!(parsed_steps.len(), 4);
+        assert!(
+            parsed_steps.iter().all(|step| step["running"] == json!(false)),
+            "completed_analysis_steps must settle unfinished steps to running=false: {parsed_steps:?}"
+        );
+
+        db.execute(
+            "UPDATE messages SET analysis_state=NULL, delivery_seq=(SELECT n+1 FROM sequence) WHERE id=?1",
+            [m1_id],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,created_at,analysis_steps,interrupted)
+             VALUES('s-native','lead','中断前的部分回复',2000,?1,1)",
+            [steps],
+        )?;
+        let interrupted_id = db.last_insert_rowid();
+
+        let promoted = native_queue::promote_to_message(
+            db,
+            "s-native",
+            q2_id,
+            native_queue::PromotedAnalysisState::Running,
+        )?
+        .context("q2 promoted")?;
+        Ok((interrupted_id, promoted.message_id))
+    })?;
+    assert!(m1_id < interrupted_id && interrupted_id < promoted_q2_id);
+
+    // Delta snapshot from afterMessage = m1_id with messageUpdates=true stays valid, updates queuedMessages
+    // via stateHash, updates m1, and streams both the interrupted assistant message and promoted user message in order.
+    let delta = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq1,
+            "stateHash": hash1,
+            "afterTimeline": 0,
+            "afterMessage": m1_id,
+            "afterBoardPost": 0,
+            "messageUpdates": true,
+            "includeTimeline": false
+        }),
+        false,
+    )?;
+    assert_eq!(delta["delta"], json!(true));
+    assert_ne!(delta["stateHash"], hash1);
+    let delta_req = &delta["requirements"][0];
+    let delta_queued = delta_req["queuedMessages"]
+        .as_array()
+        .context("delta queuedMessages")?;
+    assert_eq!(delta_queued.len(), 1);
+    assert_eq!(delta_queued[0]["id"], q1_id);
+
+    let delta_msgs = delta["messages"].as_array().context("delta messages")?;
+    assert_eq!(delta_msgs.len(), 3);
+    assert_eq!(delta_msgs[0]["id"], m1_id);
+    assert!(delta_msgs[0]["analysisState"].is_null());
+    assert!(delta_msgs[0].get("interrupted").is_none());
+
+    assert_eq!(delta_msgs[1]["id"], interrupted_id);
+    assert_eq!(delta_msgs[1]["interrupted"], json!(true));
+    let steps_arr = delta_msgs[1]["analysisSteps"]
+        .as_array()
+        .context("analysisSteps")?;
+    assert!(steps_arr.iter().all(|s| s["running"] == json!(false)));
+    let groups_arr = delta_msgs[1]["analysisGroups"]
+        .as_array()
+        .context("analysisGroups")?;
+    assert!(!groups_arr.is_empty());
+    assert!(groups_arr.iter().all(|g| {
+        g["running"] == json!(false)
+            && !g["summary"].as_str().unwrap_or_default().starts_with("正在")
+    }));
+
+    assert_eq!(delta_msgs[2]["id"], promoted_q2_id);
+    assert_eq!(delta_msgs[2]["content"], "队列二插队");
+    assert_eq!(delta_msgs[2]["analysisState"], "running");
+    assert!(delta_msgs[2].get("interrupted").is_none());
+    assert_eq!(delta_msgs[2]["parsedAttachments"][0]["name"], "pic.png");
+
+    // Popping remaining q1 advances message cursor again and clears queuedMessages cleanly.
+    let seq2 = delta["seq"].as_i64().context("seq2")?;
+    let hash2 = delta["stateHash"].as_str().context("hash2")?.to_owned();
+    let popped_q1_id = st.write("root", |db| {
+        let popped = native_queue::pop_head_to_message(
+            db,
+            "s-native",
+            native_queue::PromotedAnalysisState::Running,
+        )?
+        .context("q1 popped")?;
+        Ok(popped.message_id)
+    })?;
+    assert!(popped_q1_id > promoted_q2_id);
+
+    let delta2 = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq2,
+            "stateHash": hash2,
+            "afterTimeline": 0,
+            "afterMessage": promoted_q2_id,
+            "afterBoardPost": 0,
+            "includeTimeline": false
+        }),
+        false,
+    )?;
+    assert_eq!(delta2["delta"], json!(true));
+    assert_ne!(delta2["stateHash"], hash2);
+    assert_eq!(delta2["requirements"][0]["queuedMessages"], json!([]));
+    let delta2_msgs = delta2["messages"].as_array().context("delta2 messages")?;
+    assert_eq!(delta2_msgs.len(), 1);
+    assert_eq!(delta2_msgs[0]["id"], popped_q1_id);
+    assert_eq!(delta2_msgs[0]["content"], "队列一");
+    assert_eq!(delta2_msgs[0]["parsedAttachments"][0]["name"], "a.txt");
+    Ok(())
+}

@@ -1,9 +1,12 @@
 use super::{
-    Cancellation, CodexPolicy, ExecutionTimeouts, FRAME_LIMIT, IdleLifecycleDecision,
-    JsonRpcReadError, LifecycleAction, ProcessTree, SessionPurpose, StopTarget, TaskControl,
-    TaskControlEvent, TaskInstruction, TaskRunError, TimeoutKind, codex_command,
+    AgentSession, BoardMcpEndpoint, Cancellation, Cli, CodexPolicy, ExecutionTimeouts, FRAME_LIMIT,
+    IdleLifecycleDecision, Invocation, JsonRpcReadError, LifecycleAction, NativeNextTurn,
+    NativeTurnCommand, NativeTurnControl, NativeTurnOutcome, NativeTurnRequest, ProcessTree,
+    RoleConfig, SessionPurpose, StopTarget, TaskControl, TaskControlEvent, TaskInstruction,
+    TaskRunError, TimeoutKind, codex_command,
     codex_events::{CodexTurn, consistent_ids, resolve_validator, turn_failure},
     codex_policy::CodexRequest,
+    command_event::{CommandEvent, CommandOutcome, CommandOutputBuffer},
     parse_jsonrpc_response, read_jsonrpc_frame, watch_lifecycle, write_frame,
 };
 pub use super::{LifecyclePolicy, RpcError};
@@ -13,6 +16,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     ffi::OsString,
     fmt,
+    future::Future,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -58,6 +62,250 @@ enum TurnStopReason<'a> {
     Cancelled,
     Intervened(&'a mut TaskControl),
     TimedOut(TimeoutKind),
+}
+
+fn decline_approval_request(method: &str) -> Option<Value> {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            Some(json!({"decision":"decline"}))
+        }
+        "item/permissions/requestApproval" => Some(json!({"permissions":{},"scope":"turn"})),
+        _ => None,
+    }
+}
+
+struct NativeMessageSlot {
+    hidden: bool,
+    text: String,
+}
+
+struct NativeOpenCommand {
+    command: String,
+    output: CommandOutputBuffer,
+    started: Instant,
+}
+
+struct NativeOpenTool {
+    kind: &'static str,
+    text: Value,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct NativeCodexPartial {
+    order: Vec<String>,
+    messages: HashMap<String, NativeMessageSlot>,
+    open_commands: HashMap<String, NativeOpenCommand>,
+    open_tools: HashMap<String, NativeOpenTool>,
+}
+
+fn codex_tool_event_meta(kind: &str, item: &Value) -> (&'static str, Value) {
+    if kind == "webSearch" {
+        return ("search", item["query"].clone());
+    }
+    let tool = item["tool"].as_str().unwrap_or_default();
+    if kind == "collabAgentToolCall" {
+        let targets = item["receiverThreadIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|id| match item["agentsStates"][id]["status"].as_str() {
+                Some(status) => format!("{id} ({status})"),
+                None => id.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let label = format!("子代理 {tool} {targets}").trim_end().to_owned();
+        return ("subagent_call", json!(label));
+    }
+    let label = if let Some(server) = item["server"]
+        .as_str()
+        .or_else(|| item["namespace"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        format!("{server}.{tool}")
+    } else {
+        tool.to_owned()
+    };
+    ("tool", json!(label))
+}
+
+impl NativeCodexPartial {
+    fn ensure_message_slot(&mut self, id: &str) -> &mut NativeMessageSlot {
+        if !self.messages.contains_key(id) {
+            self.order.push(id.to_owned());
+        }
+        self.messages
+            .entry(id.to_owned())
+            .or_insert_with(|| NativeMessageSlot {
+                hidden: false,
+                text: String::new(),
+            })
+    }
+
+    fn observe_item(&mut self, item: &Value, done: bool) {
+        let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let kind = item["type"].as_str().unwrap_or_default();
+        let done = done && !(kind == "commandExecution" && item["status"] == "inProgress");
+        match kind {
+            "agentMessage" => {
+                let slot = self.ensure_message_slot(id);
+                let moderated = matches!(
+                    item["moderation"]["display"]["mode"].as_str(),
+                    Some("hide" | "block")
+                );
+                let hidden_phase = item["phase"].as_str().is_some_and(|phase| {
+                    !matches!(phase, "partial_answer" | "commentary" | "final_answer")
+                        && item["delivery"] != "async"
+                });
+                if moderated || hidden_phase {
+                    slot.hidden = true;
+                }
+                if done
+                    && let Some(text) = item["text"].as_str().filter(|s| !s.is_empty())
+                {
+                    slot.text = text.to_owned();
+                }
+            }
+            "commandExecution" => {
+                if !done {
+                    let command = item["command"].as_str().unwrap_or_default().to_owned();
+                    self.open_commands
+                        .entry(id.to_owned())
+                        .or_insert_with(|| NativeOpenCommand {
+                            command,
+                            output: CommandOutputBuffer::default(),
+                            started: Instant::now(),
+                        });
+                } else {
+                    self.open_commands.remove(id);
+                }
+            }
+            "webSearch" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
+                if !done {
+                    let (event_kind, label) = codex_tool_event_meta(kind, item);
+                    self.open_tools
+                        .entry(id.to_owned())
+                        .or_insert_with(|| NativeOpenTool {
+                            kind: event_kind,
+                            text: label,
+                            started: Instant::now(),
+                        });
+                } else {
+                    self.open_tools.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn observe(&mut self, method: &str, params: &Value) {
+        match method {
+            "item/started" => self.observe_item(&params["item"], false),
+            "item/completed" => self.observe_item(&params["item"], true),
+            "item/agentMessage/delta" => {
+                if let (Some(id), Some(delta)) = (
+                    params["itemId"].as_str().filter(|s| !s.is_empty()),
+                    params["delta"].as_str().filter(|s| !s.is_empty()),
+                ) {
+                    self.ensure_message_slot(id).text.push_str(delta);
+                }
+            }
+            "item/commandExecution/outputDelta" => {
+                if let (Some(id), Some(delta)) =
+                    (params["itemId"].as_str(), params["delta"].as_str())
+                    && let Some(cmd) = self.open_commands.get_mut(id)
+                {
+                    cmd.output.push_str(delta);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn observe_turn_completed(
+        &mut self,
+        thread: &str,
+        turn_id: &str,
+        turn_value: &Value,
+        turn: &mut CodexTurn<'_>,
+        emit: &mut impl FnMut(Value),
+    ) {
+        let Some(items) = turn_value["items"].as_array() else {
+            return;
+        };
+        for item in items {
+            let kind = item["type"].as_str().unwrap_or_default();
+            if kind == "agentMessage" {
+                self.observe_item(item, true);
+            } else if matches!(
+                kind,
+                "commandExecution"
+                    | "webSearch"
+                    | "mcpToolCall"
+                    | "dynamicToolCall"
+                    | "collabAgentToolCall"
+            ) && item["status"] != "inProgress"
+            {
+                self.observe_item(item, true);
+                turn.notify(
+                    "item/completed",
+                    &json!({"threadId": thread, "turnId": turn_id, "item": item}),
+                    emit,
+                );
+            }
+        }
+    }
+
+    fn partial_reply(&self) -> String {
+        let mut parts = Vec::new();
+        for id in &self.order {
+            if let Some(slot) = self.messages.get(id)
+                && !slot.hidden
+            {
+                let trimmed = slot.text.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed);
+                }
+            }
+        }
+        parts.join("\n\n")
+    }
+
+    fn cancel_open_tools(&mut self, turn_id: &str, emit: &mut impl FnMut(Value)) {
+        for (id, tool) in self.open_tools.drain() {
+            let duration = tool.started.elapsed().as_millis() as u64;
+            emit(json!({
+                "kind": tool.kind,
+                "op": format!("codex:{turn_id}:item:{id}"),
+                "text": tool.text,
+                "exit": CommandOutcome::Cancelled.exit(None),
+                "outcome": "cancelled",
+                "duration": duration,
+                "error": "已停止",
+            }));
+        }
+    }
+
+    fn cancel_open_commands(&mut self, turn_id: &str, emit: &mut impl FnMut(Value)) {
+        for (id, cmd) in self.open_commands.drain() {
+            let output = cmd.output.render();
+            let event = CommandEvent {
+                command: &cmd.command,
+                status: None,
+                code: None,
+                error: None,
+                output: Some(output.as_str()),
+                full_output: None,
+            };
+            let op = format!("codex:{turn_id}:item:{id}");
+            let duration = cmd.started.elapsed().as_millis() as u64;
+            emit(event.progress(&op, Some(duration), Some(CommandOutcome::Cancelled)));
+        }
+    }
 }
 
 fn not_started(task: bool, error: impl Into<anyhow::Error>) -> anyhow::Error {
@@ -767,6 +1015,201 @@ impl Manager {
         reply
     }
 
+    #[allow(dead_code)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "native hot loop takes server config, workspace dir, initial request, session mode, optional board MCP endpoint, native control, cancellation, event sink, and continuation callback"
+    )]
+    pub(super) async fn execute_native_loop<F, Fut>(
+        &self,
+        config: Config,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        control: NativeTurnControl,
+        cancel: &Cancellation,
+        emit: impl FnMut(Value) + Send,
+        on_turn_done: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = anyhow::Result<NativeNextTurn>> + Send,
+    {
+        self.execute_native_loop_with_watchdog(
+            config,
+            dir,
+            initial,
+            session,
+            board_mcp,
+            TurnWatchdog::for_session(SessionPurpose::Standard(CodexPolicy::NativeDirect)),
+            control,
+            cancel,
+            emit,
+            on_turn_done,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal native hot loop entry point injects watchdog thresholds for tests"
+    )]
+    async fn execute_native_loop_with_watchdog<F, Fut>(
+        &self,
+        config: Config,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        watchdog: TurnWatchdog,
+        mut control: NativeTurnControl,
+        cancel: &Cancellation,
+        mut emit: impl FnMut(Value) + Send,
+        mut on_turn_done: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = anyhow::Result<NativeNextTurn>> + Send,
+    {
+        ensure!(!cancel.is_cancelled(), "已停止");
+        let policy = CodexPolicy::NativeDirect;
+        let initial_role = RoleConfig::try_from(initial.config)?;
+        ensure!(
+            initial_role.cli == Cli::Codex,
+            "Codex 原生循环仅支持 codex 代理引擎"
+        );
+        let initial_inv = Invocation {
+            dir,
+            system_prompt: initial.system_prompt.as_deref(),
+            prompt: &initial.prompt,
+            schema: None,
+            images: &initial.images,
+        };
+        let request = policy.request(&initial_role, &initial_inv, session, None, board_mcp)?;
+        let (client, lease) = tokio::select! {
+            _ = cancel.cancelled() => bail!("已停止"),
+            result = self.connect_session(config, Some(policy)) => result?,
+        };
+        ensure!(!cancel.is_cancelled(), "已停止");
+        let expected = request.thread["threadId"]
+            .as_str()
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .context("原 Codex 会话标识无效")?;
+        let persistent = request.thread["ephemeral"] != true;
+        let method = request.method;
+        let (mut pending, frame) = client.prepare(method, request.thread)?;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                pending.cancel_thread(method, expected, lease)?;
+                bail!("已停止");
+            }
+            result = pending.call(method, frame, REPLY_TIMEOUT) => result?,
+        };
+        let thread = confirmed_thread(&result, method, expected)?;
+        let validation = (|| {
+            if expected.is_some() {
+                let cwd = Path::new(request.turn["cwd"].as_str().context("缺少任务工作目录")?);
+                let paths = [result.get("cwd"), result["thread"].get("cwd")];
+                ensure!(
+                    paths.iter().any(Option::is_some),
+                    "Codex 未确认任务工作目录"
+                );
+                for path in paths.into_iter().flatten() {
+                    let path = Path::new(path.as_str().context("Codex 未确认任务工作目录")?);
+                    ensure!(
+                        path == cwd
+                            || (path.is_absolute()
+                                && path.canonicalize().context("Codex 会话工作目录无效")?
+                                    == cwd.canonicalize()?),
+                        "Codex 会话工作目录与任务工作区不一致"
+                    );
+                }
+                ensure!(
+                    !matches!(
+                        result["thread"]["status"]["type"].as_str(),
+                        Some("active" | "systemError")
+                    ),
+                    "Codex 任务会话正在使用或不可用"
+                );
+            }
+            ensure!(
+                result["thread"]["ephemeral"]
+                    .as_bool()
+                    .is_none_or(|value| value != persistent),
+                "Codex 会话持久化模式不匹配"
+            );
+            policy.check_permissions(&result)
+        })();
+        let loop_result: anyhow::Result<()> = async {
+            validation?;
+            ensure!(!cancel.is_cancelled(), "已停止");
+            if persistent {
+                emit(json!({"kind":"thread","thread":thread}));
+            }
+            let mut turn_params = request.turn;
+            loop {
+                ensure!(!cancel.is_cancelled(), "已停止");
+                let outcome = client
+                    .run_native_turn(
+                        thread,
+                        turn_params,
+                        IO_TIMEOUT,
+                        watchdog,
+                        &mut control,
+                        cancel,
+                        &mut emit,
+                    )
+                    .await?;
+                control.clear_pending();
+                let confirmed = !matches!(
+                    outcome,
+                    NativeTurnOutcome::Interrupted {
+                        confirmed: false,
+                        ..
+                    }
+                );
+                match on_turn_done(outcome).await? {
+                    NativeNextTurn::Stop => break,
+                    NativeNextTurn::Continue(next_req) => {
+                        ensure!(confirmed, "未能确认 Codex 轮次已停止，无法原位热接续");
+                        ensure!(!cancel.is_cancelled(), "已停止");
+                        let next_role = RoleConfig::try_from(next_req.config)?;
+                        ensure!(next_role.cli == Cli::Codex, "已有会话不能切换代理引擎");
+                        let next_inv = Invocation {
+                            dir,
+                            system_prompt: next_req.system_prompt.as_deref(),
+                            prompt: &next_req.prompt,
+                            schema: None,
+                            images: &next_req.images,
+                        };
+                        let next_request = policy.request(
+                            &next_role,
+                            &next_inv,
+                            AgentSession::Resume {
+                                thread,
+                                session_model: None,
+                                model_override: false,
+                                effort_override: false,
+                            },
+                            None,
+                            None,
+                        )?;
+                        turn_params = next_request.turn;
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        // Release the thread and its per-worktree environment, keeping the server alive.
+        client.unsubscribe(thread).await;
+        drop(lease);
+        loop_result
+    }
+
     pub(crate) fn close_policy_clients(&self) {
         let stale: Vec<Client> = {
             let mut pool = self.clients.lock().expect("app server lock poisoned");
@@ -1472,6 +1915,334 @@ impl Client {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors run_turn with native turn control instead of worker TaskControl"
+    )]
+    async fn run_native_turn(
+        &self,
+        thread: &str,
+        mut params: Value,
+        start_timeout: Duration,
+        watchdog: TurnWatchdog,
+        control: &mut NativeTurnControl,
+        cancel: &Cancellation,
+        emit: &mut (impl FnMut(Value) + Send),
+    ) -> anyhow::Result<NativeTurnOutcome> {
+        ensure!(!cancel.is_cancelled(), "已停止");
+        if control.take_pending().is_some() {
+            return Ok(NativeTurnOutcome::Interrupted {
+                partial_reply: String::new(),
+                confirmed: true,
+            });
+        }
+        params["threadId"] = json!(thread);
+        let _cwd = params["cwd"].as_str().context("缺少任务工作目录")?;
+        // Notifications may arrive before the turn/start response.
+        let mut events = self.subscribe(Route::Thread(thread.to_owned()));
+        // Once submitted, obtain the server ID even if cancellation or interrupt races the response.
+        let (id, failure) = match self.request("turn/start", params, start_timeout).await {
+            Ok(started) => {
+                let turn = &started["turn"];
+                let notified = events.started_turn(thread)?;
+                let id = turn["id"]
+                    .as_str()
+                    .or(notified.as_deref())
+                    .filter(|id| !id.trim().is_empty())
+                    .context("Codex 未确认轮次")?;
+                ensure!(
+                    consistent_ids(&started, thread, id)
+                        && notified.as_deref().is_none_or(|other| other == id),
+                    "Codex 轮次标识不匹配"
+                );
+                let failure = (turn["status"] != "inProgress" || !turn["error"].is_null())
+                    .then(|| turn_failure(&turn["error"]));
+                (id.to_owned(), failure)
+            }
+            Err(error) => {
+                if let Some(id) = events.started_turn(thread)? {
+                    if !matches!(error, Error::OutcomeUnknown { .. }) {
+                        return Err(error.into());
+                    }
+                    (id, None)
+                } else {
+                    return Err(error.into());
+                }
+            }
+        };
+        let id = id.as_str();
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let mut turn = CodexTurn::new(thread, id, None);
+        let mut partial = NativeCodexPartial::default();
+        turn.received(emit);
+        let turn_start = Instant::now();
+        let total_deadline = watchdog
+            .timeouts
+            .total
+            .and_then(|limit| turn_start.checked_add(limit).map(|at| (at, limit)));
+        let total_sleep = async {
+            match total_deadline {
+                Some((deadline, limit)) => {
+                    tokio::time::sleep_until(deadline).await;
+                    limit
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(total_sleep);
+        let silence_sleep = tokio::time::sleep_until(
+            watchdog
+                .timeouts
+                .silence
+                .and_then(|limit| turn_start.checked_add(limit))
+                .unwrap_or(turn_start),
+        );
+        tokio::pin!(silence_sleep);
+        let mut silence_armed = watchdog
+            .timeouts
+            .silence
+            .and_then(|limit| turn_start.checked_add(limit))
+            .is_some();
+        let mut control_open = true;
+
+        enum NativeStopReason {
+            Cancelled,
+            Interrupted,
+            TimedOut(TimeoutKind),
+        }
+
+        let stop_reason = loop {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break NativeStopReason::Cancelled,
+                limit = &mut total_sleep => break NativeStopReason::TimedOut(TimeoutKind::Total(limit)),
+                _ = &mut silence_sleep, if silence_armed => {
+                    let limit = watchdog.timeouts.silence.expect("silence timeout enabled");
+                    break NativeStopReason::TimedOut(TimeoutKind::Silence(limit));
+                }
+                cmd = control.recv(), if control_open => match cmd {
+                    Some(NativeTurnCommand::Interrupt) => break NativeStopReason::Interrupted,
+                    None => {
+                        control_open = false;
+                        continue;
+                    }
+                },
+                event = events.recv() => match event {
+                    Some(event) => event,
+                    None => {
+                        partial.cancel_open_tools(id, emit);
+                        partial.cancel_open_commands(id, emit);
+                        turn.finish("unknown", emit);
+                        let _ = timeout(watchdog.stop_confirm, self.wait_for_exit()).await;
+                        bail!("Codex 事件流已断开，轮次未完成");
+                    }
+                },
+            };
+            match event {
+                Event::Request { message, reply, .. } => {
+                    if consistent_ids(&message.params, thread, id)
+                        && message.thread_id() == Some(thread)
+                        && let Some(limit) = watchdog.timeouts.silence
+                        && let Some(deadline) = Instant::now().checked_add(limit)
+                    {
+                        silence_sleep.as_mut().reset(deadline);
+                        silence_armed = true;
+                    }
+                    if let Some(result) = decline_approval_request(&message.method) {
+                        let _ = reply.send(Ok(result));
+                    }
+                }
+                Event::Notification(message) => {
+                    if is_turn_activity(&message.params, thread, id) {
+                        if let Some(limit) = watchdog.timeouts.silence
+                            && let Some(deadline) = Instant::now().checked_add(limit)
+                        {
+                            silence_sleep.as_mut().reset(deadline);
+                            silence_armed = true;
+                        }
+                        partial.observe(&message.method, &message.params);
+                    }
+                    if let Some(reply) = turn.notify(&message.method, &message.params, emit) {
+                        return reply.map(|reply| NativeTurnOutcome::Completed {
+                            reply,
+                            message_id: None,
+                        });
+                    }
+                }
+            }
+        };
+
+        match stop_reason {
+            NativeStopReason::Interrupted => {
+                enum NativeInterruptWait {
+                    Confirmed(&'static str),
+                    Unconfirmed,
+                    Cancelled,
+                }
+                let wait = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => NativeInterruptWait::Cancelled,
+                    res = timeout(
+                        watchdog.stop_confirm,
+                        self.native_interrupt(thread, id, &mut events, &mut turn, &mut partial, emit),
+                    ) => match res {
+                        Ok(Some(status)) => NativeInterruptWait::Confirmed(status),
+                        Ok(None) | Err(_) => NativeInterruptWait::Unconfirmed,
+                    },
+                };
+                match wait {
+                    NativeInterruptWait::Cancelled => {
+                        partial.cancel_open_tools(id, emit);
+                        partial.cancel_open_commands(id, emit);
+                        turn.finish("unknown", emit);
+                        bail!("已停止");
+                    }
+                    NativeInterruptWait::Confirmed(status) => {
+                        partial.cancel_open_tools(id, emit);
+                        if status != "interrupted" {
+                            partial.cancel_open_commands(id, emit);
+                        }
+                        turn.finish(status, emit);
+                        Ok(NativeTurnOutcome::Interrupted {
+                            partial_reply: partial.partial_reply(),
+                            confirmed: true,
+                        })
+                    }
+                    NativeInterruptWait::Unconfirmed => {
+                        self.0
+                            .registry
+                            .lock()
+                            .expect("app server lock poisoned")
+                            .draining = true;
+                        self.0.lifecycle_notify.notify_one();
+                        partial.cancel_open_tools(id, emit);
+                        partial.cancel_open_commands(id, emit);
+                        turn.finish("unknown", emit);
+                        Ok(NativeTurnOutcome::Interrupted {
+                            partial_reply: partial.partial_reply(),
+                            confirmed: false,
+                        })
+                    }
+                }
+            }
+            NativeStopReason::Cancelled | NativeStopReason::TimedOut(_) => {
+                let status = timeout(
+                    watchdog.stop_confirm,
+                    self.interrupt(thread, id, &mut events, &mut turn, emit),
+                )
+                .await
+                .ok()
+                .flatten();
+                if status.is_none() {
+                    self.0
+                        .registry
+                        .lock()
+                        .expect("app server lock poisoned")
+                        .draining = true;
+                    self.0.lifecycle_notify.notify_one();
+                }
+                partial.cancel_open_tools(id, emit);
+                if status != Some("interrupted") {
+                    partial.cancel_open_commands(id, emit);
+                }
+                turn.finish(status.unwrap_or("unknown"), emit);
+                match stop_reason {
+                    NativeStopReason::Cancelled => {
+                        ensure!(status.is_some(), "未能确认 Codex 轮次已停止");
+                        bail!("已停止");
+                    }
+                    NativeStopReason::TimedOut(kind) => {
+                        let detail = kind.describe("Codex 轮次");
+                        if status.is_some() {
+                            bail!("{detail}，已中断当前轮次");
+                        }
+                        bail!("{detail}，且未能确认 Codex 轮次已停止");
+                    }
+                    NativeStopReason::Interrupted => unreachable!(),
+                }
+            }
+        }
+    }
+
+    async fn native_interrupt(
+        &self,
+        thread: &str,
+        id: &str,
+        events: &mut Subscription,
+        turn: &mut CodexTurn<'_>,
+        partial: &mut NativeCodexPartial,
+        emit: &mut impl FnMut(Value),
+    ) -> Option<&'static str> {
+        let interrupt = self.request(
+            "turn/interrupt",
+            json!({"threadId":thread,"turnId":id}),
+            IO_TIMEOUT,
+        );
+        tokio::pin!(interrupt);
+        let mut awaiting_reply = true;
+        loop {
+            // An interrupt acknowledgement is not a terminal event.
+            let event = tokio::select! {
+                biased;
+                _ = &mut interrupt, if awaiting_reply => {
+                    awaiting_reply = false;
+                    continue;
+                }
+                event = events.recv() => match event {
+                    Some(event) => event,
+                    // A disconnected connection cannot be reused in-place.
+                    None => return None,
+                },
+            };
+            match event {
+                Event::Request { message, reply, .. } => {
+                    if let Some(result) = decline_approval_request(&message.method) {
+                        let _ = reply.send(Ok(result));
+                    }
+                }
+                Event::Notification(message) => {
+                    if message.params["threadId"] != thread
+                        || !consistent_ids(&message.params, thread, id)
+                    {
+                        continue;
+                    }
+                    if message.turn_id() != Some(id) {
+                        continue;
+                    }
+                    match message.method.as_str() {
+                        "thread/tokenUsage/updated" => {
+                            turn.notify(&message.method, &message.params, emit);
+                        }
+                        "item/commandExecution/outputDelta"
+                        | "item/agentMessage/delta"
+                        | "item/started"
+                        | "item/completed" => {
+                            partial.observe(&message.method, &message.params);
+                            turn.notify(&message.method, &message.params, emit);
+                        }
+                        "turn/completed" => {
+                            if let Some(status) =
+                                terminal_status(&message.params["turn"], thread, id)
+                            {
+                                partial.observe_turn_completed(
+                                    thread,
+                                    id,
+                                    &message.params["turn"],
+                                    turn,
+                                    emit,
+                                );
+                                return Some(status);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -2812,5 +3583,671 @@ mod tests {
             TurnWatchdog::for_session(CodexPolicy::Worker(Subagents::Disabled).into()).timeouts,
             base
         );
+    }
+
+    fn codex_native_req(
+        prompt: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> NativeTurnRequest {
+        NativeTurnRequest {
+            config: crate::AgentConfig {
+                provider: "codex".into(),
+                model: model.map(str::to_owned),
+                effort: effort.map(str::to_owned),
+            },
+            prompt: prompt.into(),
+            system_prompt: None,
+            images: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn native_loop_interrupt_continues_in_place_on_same_thread_with_partial_reply_and_settled_tools()
+    -> anyhow::Result<()> {
+        let config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            saved ??= { starts: 0, turns: 0, unsubscribed: 0 };
+            if (method === 'thread/start') {
+                saved.starts += 1;
+                assert.equal(saved.starts, 1, 'thread/start must only be called once');
+                return send({ id, result: { cwd: params.cwd, thread: { id: threadId, cwd: params.cwd, ephemeral: false } } });
+            }
+            if (method === 'thread/resume') {
+                assert.fail('hot continue must not call thread/resume');
+            }
+            if (method === 'turn/start') {
+                assert.equal(params.threadId, threadId);
+                assert.equal(saved.unsubscribed, 0, 'must not unsubscribe before hot continue');
+                saved.turns += 1;
+                const turnId = `turn-${saved.turns}`;
+                const turn = { id: turnId, status: 'inProgress', error: null };
+                send({ id, result: { threadId, turn } });
+                send({ method: 'turn/started', params: { threadId, turn } });
+                if (saved.turns === 1) {
+                    assert.equal(params.input[0].text, 'first native turn');
+                    send({
+                        method: 'item/completed',
+                        params: {
+                            threadId,
+                            turnId,
+                            item: { id: 'msg-1', type: 'agentMessage', phase: 'commentary', text: '先定位模块' },
+                        },
+                    });
+                    send({
+                        method: 'item/started',
+                        params: {
+                            threadId,
+                            turnId,
+                            item: { id: 'cmd-1', type: 'commandExecution', command: 'cargo check', status: 'inProgress' },
+                        },
+                    });
+                    send({
+                        method: 'item/commandExecution/outputDelta',
+                        params: { threadId, turnId, itemId: 'cmd-1', delta: 'compiling...' },
+                    });
+                    send({
+                        method: 'item/started',
+                        params: {
+                            threadId,
+                            turnId,
+                            item: { id: 'msg-2', type: 'agentMessage', phase: 'final_answer' },
+                        },
+                    });
+                    send({
+                        method: 'item/agentMessage/delta',
+                        params: { threadId, turnId, itemId: 'msg-2', delta: '发现两处问题：' },
+                    });
+                    send({
+                        method: 'item/started',
+                        params: {
+                            threadId,
+                            turnId,
+                            item: { id: 'mcp-1', type: 'mcpToolCall', server: 'workbench_board', tool: 'board_read', status: 'inProgress' },
+                        },
+                    });
+                    return;
+                }
+                assert.equal(saved.turns, 2);
+                assert.equal(params.input[0].text, 'second native turn');
+                send({
+                    method: 'item/completed',
+                    params: {
+                        threadId,
+                        turnId,
+                        item: { id: 'msg-3', type: 'agentMessage', phase: 'final_answer', text: '热接续已回答' },
+                    },
+                });
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId,
+                        turn: { id: turnId, status: 'completed', error: null, items: [] },
+                    },
+                });
+            }
+            if (method === 'turn/interrupt') {
+                assert.deepEqual(params, { threadId, turnId: 'turn-1' });
+                send({ id, result: {} });
+                // Mismatched turnId must be ignored.
+                send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId: 'other-turn',
+                        turn: { id: 'other-turn', status: 'interrupted', error: null, items: [] },
+                    },
+                });
+                send({
+                    method: 'item/agentMessage/delta',
+                    params: { threadId, turnId: 'turn-1', itemId: 'msg-2', delta: '1. 队列' },
+                });
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        turn: { id: 'turn-1', status: 'interrupted', error: null, items: [] },
+                    },
+                });
+            }
+            if (method === 'thread/unsubscribe') {
+                assert.equal(params.threadId, threadId);
+                saved.unsubscribed += 1;
+                return send({ id, result: {} });
+            }
+            assert.fail(`unexpected method ${method}`);
+            "#,
+        );
+        let manager = Manager::default();
+        let cancel = Cancellation::default();
+        let (sender, control) = NativeTurnControl::channel();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let events_sink = Arc::clone(&events);
+        let outcomes = Arc::new(Mutex::new(Vec::<NativeTurnOutcome>::new()));
+        let outcomes_cb = Arc::clone(&outcomes);
+        let dir = config.cwd.clone();
+
+        let (res, ()) = tokio::join!(
+            manager.execute_native_loop_with_watchdog(
+                config,
+                &dir,
+                codex_native_req("first native turn", None, None),
+                AgentSession::New,
+                None,
+                TurnWatchdog {
+                    timeouts: ExecutionTimeouts::none(),
+                    stop_confirm: Duration::from_secs(2),
+                },
+                control,
+                &cancel,
+                move |event| {
+                    if event["kind"] == "tool"
+                        && event["op"] == "codex:turn-1:item:mcp-1"
+                        && let Some(tx) = ready_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    events_sink.lock().unwrap().push(event);
+                },
+                move |outcome| {
+                    let outcomes_cb = Arc::clone(&outcomes_cb);
+                    async move {
+                        let mut list = outcomes_cb.lock().unwrap();
+                        let idx = list.len();
+                        list.push(outcome.clone());
+                        drop(list);
+                        if idx == 0 {
+                            assert_eq!(
+                                outcome,
+                                NativeTurnOutcome::Interrupted {
+                                    partial_reply: "先定位模块\n\n发现两处问题：1. 队列".into(),
+                                    confirmed: true,
+                                }
+                            );
+                            Ok(NativeNextTurn::Continue(codex_native_req(
+                                "second native turn",
+                                None,
+                                None,
+                            )))
+                        } else {
+                            assert_eq!(
+                                outcome,
+                                NativeTurnOutcome::Completed {
+                                    reply: "热接续已回答".into(),
+                                    message_id: None,
+                                }
+                            );
+                            Ok(NativeNextTurn::Stop)
+                        }
+                    }
+                },
+            ),
+            async {
+                timeout(Duration::from_secs(5), ready_rx)
+                    .await
+                    .expect("ready timeout")
+                    .expect("ready signal");
+                assert!(sender.interrupt());
+            }
+        );
+        res?;
+        assert_eq!(outcomes.lock().unwrap().len(), 2);
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.iter().any(|e| {
+                e["kind"] == "command"
+                    && e["op"] == "codex:turn-1:item:cmd-1"
+                    && e["outcome"] == "cancelled"
+                    && e["output"] == "compiling..."
+            }),
+            "unfinished command must be settled as cancelled: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|e| {
+                e["kind"] == "tool"
+                    && e["op"] == "codex:turn-1:item:mcp-1"
+                    && e["outcome"] == "cancelled"
+                    && e["exit"] == 1
+            }),
+            "unfinished mcp tool must be settled as cancelled: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e["kind"] == "turn_status" && e["turnId"] == "turn-1" && e["status"] == "interrupted"),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e["kind"] == "turn_status" && e["turnId"] == "turn-2" && e["status"] == "completed"),
+            "{recorded:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_loop_pure_stop_returns_partial_reply_and_keeps_server_healthy()
+    -> anyhow::Result<()> {
+        let config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            if (method === 'thread/start') {
+                return send({ id, result: { cwd: params.cwd, thread: { id: threadId, cwd: params.cwd, ephemeral: false } } });
+            }
+            if (method === 'turn/start') {
+                const turn = { id: 'turn-1', status: 'inProgress', error: null };
+                send({ id, result: { threadId, turn } });
+                send({ method: 'turn/started', params: { threadId, turn } });
+                send({
+                    method: 'item/agentMessage/delta',
+                    params: { threadId, turnId: 'turn-1', itemId: 'msg-1', delta: '纯停止半截文本' },
+                });
+                send({
+                    method: 'item/started',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        item: { id: 's-1', type: 'webSearch', query: 'rust' },
+                    },
+                });
+                return;
+            }
+            if (method === 'turn/interrupt') {
+                send({ id, result: {} });
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        turn: { id: 'turn-1', status: 'interrupted', error: null, items: [] },
+                    },
+                });
+            }
+            if (method === 'thread/unsubscribe') {
+                return send({ id, result: {} });
+            }
+            assert.fail(`unexpected method ${method}`);
+            "#,
+        );
+        let manager = Manager::default();
+        let (first, first_lease) = manager
+            .connect_session(config.clone(), Some(CodexPolicy::NativeDirect))
+            .await?;
+        drop(first_lease);
+        let cancel = Cancellation::default();
+        let (sender, control) = NativeTurnControl::channel();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+        let dir = config.cwd.clone();
+
+        let (res, ()) = tokio::join!(
+            manager.execute_native_loop_with_watchdog(
+                config.clone(),
+                &dir,
+                codex_native_req("stop me", None, None),
+                AgentSession::New,
+                None,
+                TurnWatchdog {
+                    timeouts: ExecutionTimeouts::none(),
+                    stop_confirm: Duration::from_secs(2),
+                },
+                control,
+                &cancel,
+                move |event| {
+                    if event["kind"] == "search"
+                        && let Some(tx) = ready_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                },
+                |outcome| async move {
+                    assert_eq!(
+                        outcome,
+                        NativeTurnOutcome::Interrupted {
+                            partial_reply: "纯停止半截文本".into(),
+                            confirmed: true,
+                        }
+                    );
+                    Ok(NativeNextTurn::Stop)
+                },
+            ),
+            async {
+                timeout(Duration::from_secs(5), ready_rx)
+                    .await
+                    .expect("ready timeout")
+                    .expect("ready signal");
+                assert!(sender.interrupt());
+            }
+        );
+        res?;
+        let (second, _second_lease) = manager
+            .connect_session(config, Some(CodexPolicy::NativeDirect))
+            .await?;
+        assert!(
+            first.same_connection(&second),
+            "confirmed pure stop must not mark Codex server draining"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_loop_updates_model_and_effort_in_place_on_same_thread() -> anyhow::Result<()> {
+        let config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            saved ??= { turns: 0, unsubscribed: 0 };
+            if (method === 'thread/start') {
+                assert.equal(params.model, 'gpt-5');
+                return send({ id, result: { cwd: params.cwd, thread: { id: threadId, cwd: params.cwd, ephemeral: false } } });
+            }
+            if (method === 'turn/start') {
+                assert.equal(params.threadId, threadId);
+                assert.equal(saved.unsubscribed, 0);
+                saved.turns += 1;
+                const turnId = `turn-${saved.turns}`;
+                const turn = { id: turnId, status: 'inProgress', error: null };
+                send({ id, result: { threadId, turn } });
+                send({ method: 'turn/started', params: { threadId, turn } });
+                if (saved.turns === 1) {
+                    assert.equal(params.model, 'gpt-5');
+                    assert.equal(params.effort, 'low');
+                    send({
+                        method: 'item/agentMessage/delta',
+                        params: { threadId, turnId, itemId: 'm-1', delta: '旧模型输出' },
+                    });
+                    send({
+                        method: 'item/started',
+                        params: {
+                            threadId,
+                            turnId,
+                            item: { id: 't-1', type: 'mcpToolCall', server: 'board', tool: 'read' },
+                        },
+                    });
+                    return;
+                }
+                assert.equal(saved.turns, 2);
+                assert.equal(params.model, 'gpt-5-mini');
+                assert.equal(params.effort, 'high');
+                send({
+                    method: 'item/completed',
+                    params: {
+                        threadId,
+                        turnId,
+                        item: { id: 'm-2', type: 'agentMessage', phase: 'final_answer', text: 'switched-ok' },
+                    },
+                });
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId,
+                        turn: { id: turnId, status: 'completed', error: null, items: [] },
+                    },
+                });
+            }
+            if (method === 'turn/interrupt') {
+                send({ id, result: {} });
+                return send({
+                    method: 'turn/completed',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        turn: { id: 'turn-1', status: 'interrupted', error: null, items: [] },
+                    },
+                });
+            }
+            if (method === 'thread/unsubscribe') {
+                saved.unsubscribed += 1;
+                return send({ id, result: {} });
+            }
+            assert.fail(`unexpected method ${method}`);
+            "#,
+        );
+        let manager = Manager::default();
+        let cancel = Cancellation::default();
+        let (sender, control) = NativeTurnControl::channel();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+        let dir = config.cwd.clone();
+        let mut turn = 0usize;
+
+        let (res, ()) = tokio::join!(
+            manager.execute_native_loop_with_watchdog(
+                config,
+                &dir,
+                codex_native_req("turn 1", Some("gpt-5"), Some("low")),
+                AgentSession::New,
+                None,
+                TurnWatchdog {
+                    timeouts: ExecutionTimeouts::none(),
+                    stop_confirm: Duration::from_secs(2),
+                },
+                control,
+                &cancel,
+                move |event| {
+                    if event["kind"] == "tool"
+                        && let Some(tx) = ready_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                },
+                move |outcome| {
+                    let current = turn;
+                    turn += 1;
+                    async move {
+                        if current == 0 {
+                            assert_eq!(
+                                outcome,
+                                NativeTurnOutcome::Interrupted {
+                                    partial_reply: "旧模型输出".into(),
+                                    confirmed: true,
+                                }
+                            );
+                            Ok(NativeNextTurn::Continue(codex_native_req(
+                                "turn 2",
+                                Some("gpt-5-mini"),
+                                Some("high"),
+                            )))
+                        } else {
+                            assert_eq!(
+                                outcome,
+                                NativeTurnOutcome::Completed {
+                                    reply: "switched-ok".into(),
+                                    message_id: None,
+                                }
+                            );
+                            Ok(NativeNextTurn::Stop)
+                        }
+                    }
+                },
+            ),
+            async {
+                timeout(Duration::from_secs(5), ready_rx)
+                    .await
+                    .expect("ready timeout")
+                    .expect("ready signal");
+                assert!(sender.interrupt());
+            }
+        );
+        res?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_loop_interrupt_timeout_marks_draining_and_returns_unconfirmed()
+    -> anyhow::Result<()> {
+        assert_eq!(STOP_CONFIRM_TIMEOUT, Duration::from_secs(5));
+        let config = server(
+            r#"
+            const threadId = '283efe9a-38da-4fa6-91df-caf472044b13';
+            if (method === 'thread/start') {
+                return send({ id, result: { cwd: params.cwd, thread: { id: threadId, cwd: params.cwd, ephemeral: false } } });
+            }
+            if (method === 'turn/start') {
+                const turn = { id: 'turn-1', status: 'inProgress', error: null };
+                send({ id, result: { threadId, turn } });
+                send({ method: 'turn/started', params: { threadId, turn } });
+                send({
+                    method: 'item/agentMessage/delta',
+                    params: { threadId, turnId: 'turn-1', itemId: 'm-1', delta: '超时半截文本' },
+                });
+                send({
+                    method: 'item/started',
+                    params: {
+                        threadId,
+                        turnId: 'turn-1',
+                        item: { id: 'cmd-hang', type: 'commandExecution', command: 'sleep 60', status: 'inProgress' },
+                    },
+                });
+                return;
+            }
+            if (method === 'turn/interrupt') {
+                // Ack interrupt RPC only; never send turn/completed.
+                return send({ id, result: {} });
+            }
+            if (method === 'thread/unsubscribe') {
+                return send({ id, result: {} });
+            }
+            assert.fail(`unexpected method ${method}`);
+            "#,
+        );
+        let manager = Manager::default();
+        let (first, first_lease) = manager
+            .connect_session(config.clone(), Some(CodexPolicy::NativeDirect))
+            .await?;
+        drop(first_lease);
+        let cancel = Cancellation::default();
+        let (sender, control) = NativeTurnControl::channel();
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let events_sink = Arc::clone(&events);
+        let dir = config.cwd.clone();
+        let short_watchdog = TurnWatchdog {
+            timeouts: ExecutionTimeouts::none(),
+            stop_confirm: Duration::from_millis(250),
+        };
+
+        let (res, ()) = tokio::join!(
+            manager.execute_native_loop_with_watchdog(
+                config.clone(),
+                &dir,
+                codex_native_req("hang", None, None),
+                AgentSession::New,
+                None,
+                short_watchdog,
+                control,
+                &cancel,
+                move |event| {
+                    if event["kind"] == "command"
+                        && event["op"] == "codex:turn-1:item:cmd-hang"
+                        && event["exit"].is_null()
+                        && let Some(tx) = ready_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    events_sink.lock().unwrap().push(event);
+                },
+                |outcome| async move {
+                    assert_eq!(
+                        outcome,
+                        NativeTurnOutcome::Interrupted {
+                            partial_reply: "超时半截文本".into(),
+                            confirmed: false,
+                        }
+                    );
+                    Ok(NativeNextTurn::Stop)
+                },
+            ),
+            async {
+                timeout(Duration::from_secs(5), ready_rx)
+                    .await
+                    .expect("ready timeout")
+                    .expect("ready signal");
+                assert!(sender.interrupt());
+            }
+        );
+        res?;
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.iter().any(|e| {
+                e["kind"] == "command"
+                    && e["op"] == "codex:turn-1:item:cmd-hang"
+                    && e["outcome"] == "cancelled"
+                    && e["exit"] == 1
+            }),
+            "unfinished command must be settled as cancelled on timeout: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e["kind"] == "turn_status" && e["status"] == "unknown"),
+            "{recorded:?}"
+        );
+
+        let (second, _second_lease) = manager
+            .connect_session(config.clone(), Some(CodexPolicy::NativeDirect))
+            .await?;
+        assert!(
+            !first.same_connection(&second),
+            "timeout must mark server draining so next session rotates to a fresh app-server"
+        );
+
+        // Returning Continue after confirmed=false must fail fast instead of reusing the wedged thread.
+        let (sender2, control2) = NativeTurnControl::channel();
+        let (ready_tx2, ready_rx2) = oneshot::channel::<()>();
+        let ready_tx2 = Arc::new(Mutex::new(Some(ready_tx2)));
+        let (res2, ()) = tokio::join!(
+            manager.execute_native_loop_with_watchdog(
+                config,
+                &dir,
+                codex_native_req("hang-2", None, None),
+                AgentSession::New,
+                None,
+                short_watchdog,
+                control2,
+                &cancel,
+                move |event| {
+                    if event["kind"] == "command"
+                        && event["exit"].is_null()
+                        && let Some(tx) = ready_tx2.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                },
+                |outcome| async move {
+                    assert!(matches!(
+                        outcome,
+                        NativeTurnOutcome::Interrupted {
+                            confirmed: false,
+                            ..
+                        }
+                    ));
+                    Ok(NativeNextTurn::Continue(codex_native_req(
+                        "should-not-run",
+                        None,
+                        None,
+                    )))
+                },
+            ),
+            async {
+                timeout(Duration::from_secs(5), ready_rx2)
+                    .await
+                    .expect("ready 2 timeout")
+                    .expect("ready 2 signal");
+                assert!(sender2.interrupt());
+            }
+        );
+        let err = res2.unwrap_err().to_string();
+        assert!(err.contains("未能确认 Codex 轮次已停止"), "{err}");
+        Ok(())
     }
 }

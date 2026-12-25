@@ -20,8 +20,12 @@ const SNAPSHOT_MESSAGES: &str = "SELECT m.id,m.requirement,m.role,m.content,m.at
     m.target_task_id AS targetTaskId,m.delivery_status AS deliveryStatus,m.correction AS 'correction:json',
     m.created_at AS createdAt,
     m.analysis_state AS analysisState,m.analysis_duration_ms AS analysisDurationMs,
-    m.analysis_steps AS 'analysisSteps:json'
+    m.analysis_steps AS 'analysisSteps:json',m.interrupted
     FROM messages m JOIN sessions s ON s.id=m.requirement WHERE s.root=?";
+
+fn is_analysis_interrupting(st: &State, requirement: &str) -> bool {
+    st.is_analysis_interrupting(requirement)
+}
 
 const SNAPSHOT_BOARD_POSTS: &str = "SELECT p.id,p.requirement,p.rev,
     p.author_kind AS authorKind,p.author_task_id AS authorTaskId,p.author_key AS authorKey,
@@ -204,6 +208,7 @@ pub(crate) fn snapshot_response(
             [root],
         )?;
         let mut auto_resolved_map = auto_resolved_conflicts_by_root(db, root)?;
+        let mut queued_by_session = native_queue::list_for_root(db, root)?;
         for r in &mut requirements {
             let rid = field(r, "id")?.to_owned();
             let review = review::current(db, r)?;
@@ -217,6 +222,9 @@ pub(crate) fn snapshot_response(
             r["skipModuleVerification"] = json!(skip_module);
             r["skipFullVerification"] = json!(skip_full);
             r["skipVerification"] = json!(skip_module && skip_full);
+            let queued = queued_by_session.remove(&rid).unwrap_or_default();
+            r["queuedMessages"] = serde_json::to_value(queued)?;
+            r["interrupting"] = json!(is_analysis_interrupting(st, &rid));
             if let Some(token) = r["candidateRun"].as_str() {
                 r["stopping"] = json!(st.candidate_stopping(&rid, token));
             }

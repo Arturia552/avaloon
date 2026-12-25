@@ -358,6 +358,192 @@ impl TaskControl {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeTurnCommand {
+    Interrupt,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct NativeTurnRequest {
+    pub(crate) config: crate::AgentConfig,
+    pub(crate) prompt: String,
+    pub(crate) system_prompt: Option<String>,
+    pub(crate) images: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NativeTurnOutcome {
+    Completed {
+        reply: String,
+        message_id: Option<String>,
+    },
+    Interrupted {
+        partial_reply: String,
+        confirmed: bool,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) enum NativeNextTurn {
+    Continue(NativeTurnRequest),
+    Stop,
+}
+
+struct NativeTurnControlState {
+    pending: Option<NativeTurnCommand>,
+    closed: bool,
+}
+
+struct NativeTurnControlInner {
+    state: Mutex<NativeTurnControlState>,
+    notify: tokio::sync::Notify,
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct NativeTurnControlSender(std::sync::Arc<NativeTurnControlInner>);
+
+impl std::fmt::Debug for NativeTurnControlSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self
+            .0
+            .state
+            .lock()
+            .expect("native turn control lock poisoned");
+        f.debug_struct("NativeTurnControlSender")
+            .field("pending", &state.pending)
+            .field("closed", &state.closed)
+            .finish()
+    }
+}
+
+#[allow(dead_code)]
+impl NativeTurnControlSender {
+    pub(crate) fn send(&self, command: NativeTurnCommand) -> bool {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .expect("native turn control lock poisoned");
+        if state.closed {
+            return false;
+        }
+        state.pending = Some(command);
+        drop(state);
+        self.0.notify.notify_waiters();
+        true
+    }
+
+    pub(crate) fn interrupt(&self) -> bool {
+        self.send(NativeTurnCommand::Interrupt)
+    }
+
+    pub(crate) fn clear_pending(&self) {
+        self.0
+            .state
+            .lock()
+            .expect("native turn control lock poisoned")
+            .pending = None;
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .expect("native turn control lock poisoned")
+            .closed
+    }
+}
+
+pub(crate) struct NativeTurnControl {
+    inner: std::sync::Arc<NativeTurnControlInner>,
+}
+
+impl std::fmt::Debug for NativeTurnControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("native turn control lock poisoned");
+        f.debug_struct("NativeTurnControl")
+            .field("pending", &state.pending)
+            .field("closed", &state.closed)
+            .finish()
+    }
+}
+
+#[allow(dead_code)]
+impl NativeTurnControl {
+    pub(crate) fn channel() -> (NativeTurnControlSender, Self) {
+        let inner = std::sync::Arc::new(NativeTurnControlInner {
+            state: Mutex::new(NativeTurnControlState {
+                pending: None,
+                closed: false,
+            }),
+            notify: tokio::sync::Notify::new(),
+        });
+        (
+            NativeTurnControlSender(std::sync::Arc::clone(&inner)),
+            Self { inner },
+        )
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Option<NativeTurnCommand> {
+        self.inner
+            .state
+            .lock()
+            .expect("native turn control lock poisoned")
+            .pending
+            .take()
+    }
+
+    pub(crate) fn clear_pending(&mut self) {
+        let _ = self.take_pending();
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<NativeTurnCommand> {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            // Register before inspecting pending state so concurrent interrupts are never lost.
+            notified.as_mut().enable();
+            {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .expect("native turn control lock poisoned");
+                if let Some(command) = state.pending.take() {
+                    return Some(command);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for NativeTurnControl {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("native turn control lock poisoned");
+        state.closed = true;
+        state.pending = None;
+        drop(state);
+        self.inner.notify.notify_waiters();
+    }
+}
+
 const DEFAULT_LOG_HEAD_BYTES: usize = 8 * 1024;
 const DEFAULT_LOG_TAIL_BYTES: usize = 32 * 1024;
 /// Maximum raw output bytes captured verbatim for verification commands before head/tail truncation.
@@ -2177,6 +2363,21 @@ pub(crate) type MockSessionAgent = Box<
         + Sync,
 >;
 #[cfg(test)]
+pub(crate) type MockNativeLoopAgent = Box<
+    dyn Fn(
+            &RoleConfig,
+            &Invocation<'_>,
+            AgentSession<'_>,
+            Option<&BoardMcpEndpoint>,
+            usize,
+            &mut NativeTurnControl,
+            &Cancellation,
+            &mut dyn FnMut(Value),
+        ) -> Result<NativeTurnOutcome>
+        + Send
+        + Sync,
+>;
+#[cfg(test)]
 type MockReview = Box<dyn Fn(&Path, &str, &Cancellation) -> Result<String> + Send + Sync>;
 
 const AGY_OPTIONS_TTL: Duration = Duration::from_secs(300);
@@ -2307,6 +2508,8 @@ pub struct Agent {
     #[cfg(test)]
     pub(crate) mock_session: Option<MockSessionAgent>,
     #[cfg(test)]
+    pub(crate) mock_native_loop: Option<MockNativeLoopAgent>,
+    #[cfg(test)]
     pub review_mock: Option<MockReview>,
 }
 impl Agent {
@@ -2334,6 +2537,8 @@ impl Agent {
             #[cfg(test)]
             mock_session: None,
             #[cfg(test)]
+            mock_native_loop: None,
+            #[cfg(test)]
             review_mock: None,
         }
     }
@@ -2342,6 +2547,7 @@ impl Agent {
     fn skip_agy_cleanup(&self) -> bool {
         self.mock.is_some()
             || self.mock_session.is_some()
+            || self.mock_native_loop.is_some()
             || self.skip_agy_cleanup_override.load(Ordering::Relaxed)
     }
 
@@ -3078,6 +3284,274 @@ impl Agent {
                         self.agy_quota.as_deref(),
                         self.agy_ephemeral_cleanup(),
                         event,
+                    )
+                    .await;
+                drop(guard_lease);
+                self.clean_agy_conversations(&ephemeral);
+                result
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test mock dispatcher forwards native loop parameters, control channel, event sink, and continuation callback"
+    )]
+    async fn run_mock_native_loop<F, Fut>(
+        &self,
+        dir: &Path,
+        mut current: NativeTurnRequest,
+        initial_session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        mut control: NativeTurnControl,
+        cancel: &Cancellation,
+        mut event: impl FnMut(Value) + Send,
+        mut on_turn_done: F,
+    ) -> Result<()>
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = Result<NativeNextTurn>> + Send,
+    {
+        let initial_cli = Cli::try_from(current.config.provider.as_str())?;
+        let mut active_thread: Option<String> = match initial_session {
+            AgentSession::Resume { thread, .. } | AgentSession::Fork { thread, .. } => {
+                Some(thread.to_owned())
+            }
+            AgentSession::New | AgentSession::Ephemeral => None,
+        };
+        let mut prev_model_override = match initial_session {
+            AgentSession::Resume { model_override, .. }
+            | AgentSession::Fork { model_override, .. } => model_override,
+            AgentSession::New | AgentSession::Ephemeral => false,
+        };
+        let mut prev_effort_override = match initial_session {
+            AgentSession::Resume {
+                effort_override, ..
+            }
+            | AgentSession::Fork {
+                effort_override, ..
+            } => effort_override,
+            AgentSession::New | AgentSession::Ephemeral => false,
+        };
+        let mut prev_session_model: Option<String> = match initial_session {
+            AgentSession::Resume { session_model, .. }
+            | AgentSession::Fork { session_model, .. } => session_model.map(str::to_owned),
+            AgentSession::New | AgentSession::Ephemeral => None,
+        };
+        let mut turn_index = 0usize;
+        loop {
+            ensure!(!cancel.is_cancelled(), "已停止");
+            let role = RoleConfig::try_from(current.config.clone())?;
+            ensure!(role.cli == initial_cli, "已有会话不能切换代理引擎");
+            if role.cli == Cli::Codex {
+                tokio::select! {
+                    _ = cancel.cancelled() => bail!("已停止"),
+                    result = self.validate_codex(dir, &role, !current.images.is_empty()) => result?,
+                }
+            }
+            let turn_session = if turn_index == 0 {
+                initial_session
+            } else if let Some(thread) = active_thread.as_deref() {
+                AgentSession::Resume {
+                    thread,
+                    session_model: prev_session_model.as_deref(),
+                    model_override: prev_model_override,
+                    effort_override: prev_effort_override,
+                }
+            } else {
+                AgentSession::New
+            };
+            let inv = Invocation {
+                dir,
+                system_prompt: current.system_prompt.as_deref(),
+                prompt: &current.prompt,
+                schema: None,
+                images: &current.images,
+            };
+            let mut next_thread = None;
+            let mut next_session_model = None;
+            let outcome = {
+                let mut observe = |ev: Value| {
+                    if ev["kind"] == "thread"
+                        && let Some(thread) = ev["thread"].as_str()
+                    {
+                        next_thread = Some(thread.to_owned());
+                    } else if ev["kind"] == "session_config" {
+                        next_session_model = Some(
+                            ev["model"]
+                                .as_str()
+                                .filter(|m| !m.is_empty() && *m != "default")
+                                .map(str::to_owned),
+                        );
+                    }
+                    event(ev);
+                };
+                if let Some(mock) = &self.mock_native_loop {
+                    run_mock_blocking(|| {
+                        mock(
+                            &role,
+                            &inv,
+                            turn_session,
+                            board_mcp,
+                            turn_index,
+                            &mut control,
+                            cancel,
+                            &mut observe,
+                        )
+                    })?
+                } else if control.take_pending().is_some() {
+                    NativeTurnOutcome::Interrupted {
+                        partial_reply: String::new(),
+                        confirmed: true,
+                    }
+                } else if let Some(mock) = &self.mock_session {
+                    let reply = run_mock_blocking(|| {
+                        mock(
+                            &role,
+                            &inv,
+                            turn_session,
+                            board_mcp,
+                            None,
+                            cancel,
+                            &mut observe,
+                        )
+                    })?;
+                    NativeTurnOutcome::Completed {
+                        reply,
+                        message_id: None,
+                    }
+                } else if let Some(mock) = &self.mock {
+                    let reply = run_mock_blocking(|| mock(&role, &inv, cancel))?;
+                    NativeTurnOutcome::Completed {
+                        reply,
+                        message_id: None,
+                    }
+                } else {
+                    unreachable!("caller checks mock presence before run_mock_native_loop");
+                }
+            };
+            if let Some(thread) = next_thread {
+                active_thread = Some(thread);
+            }
+            if let Some(model) = next_session_model {
+                prev_session_model = model;
+            }
+            prev_model_override = role.model().is_some();
+            prev_effort_override = role.effort().is_some();
+            control.clear_pending();
+            let confirmed = !matches!(
+                outcome,
+                NativeTurnOutcome::Interrupted {
+                    confirmed: false,
+                    ..
+                }
+            );
+            match on_turn_done(outcome).await? {
+                NativeNextTurn::Stop => return Ok(()),
+                NativeNextTurn::Continue(next_req) => {
+                    ensure!(confirmed, "未能确认轮次已停止，无法原位热接续");
+                    current = next_req;
+                    turn_index += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "native hot loop takes workspace dir, initial request, session mode, optional board MCP endpoint, native turn control, cancellation, event sink, and continuation callback"
+    )]
+    pub(crate) async fn run_native_loop_async<F, Fut>(
+        &self,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        control: NativeTurnControl,
+        cancel: &Cancellation,
+        event: impl FnMut(Value) + Send,
+        mut on_turn_done: F,
+    ) -> Result<()>
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = Result<NativeNextTurn>> + Send,
+    {
+        ensure!(!cancel.is_cancelled(), "已停止");
+        #[cfg(test)]
+        if self.mock_native_loop.is_some() || self.mock_session.is_some() || self.mock.is_some() {
+            return self
+                .run_mock_native_loop(
+                    dir,
+                    initial,
+                    session,
+                    board_mcp,
+                    control,
+                    cancel,
+                    event,
+                    on_turn_done,
+                )
+                .await;
+        }
+        let initial_role = RoleConfig::try_from(initial.config.clone())?;
+        if initial_role.cli == Cli::Codex {
+            tokio::select! {
+                _ = cancel.cancelled() => bail!("已停止"),
+                result = self.validate_codex(dir, &initial_role, !initial.images.is_empty()) => result?,
+            }
+        }
+        let cli = initial_role.cli;
+        let cmd = tokio::task::spawn_blocking(move || cli.command())
+            .await
+            .context("解析 CLI 命令任务异常退出")?;
+        match cli {
+            Cli::Codex => {
+                let server = codex::Config::from_command(&self.server_dir, cmd);
+                self.servers
+                    .execute_native_loop(
+                        server,
+                        dir,
+                        initial,
+                        session,
+                        board_mcp,
+                        control,
+                        cancel,
+                        event,
+                        |outcome| {
+                            let fut = on_turn_done(outcome);
+                            async move {
+                                let next = fut.await?;
+                                if let NativeNextTurn::Continue(ref req) = next {
+                                    let role = RoleConfig::try_from(req.config.clone())?;
+                                    ensure!(role.cli == Cli::Codex, "已有会话不能切换代理引擎");
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => bail!("已停止"),
+                                        result = self.validate_codex(dir, &role, !req.images.is_empty()) => result?,
+                                    }
+                                }
+                                Ok(next)
+                            }
+                        },
+                    )
+                    .await
+            }
+            Cli::Antigravity => {
+                let (server, guard_lease) = self.acp_config(cmd, None)?;
+                let (result, ephemeral) = self
+                    .acp_servers
+                    .execute_native_loop(
+                        server,
+                        dir,
+                        initial,
+                        session,
+                        board_mcp,
+                        control,
+                        cancel,
+                        self.agy_quota.as_deref(),
+                        self.agy_ephemeral_cleanup(),
+                        event,
+                        on_turn_done,
                     )
                     .await;
                 drop(guard_lease);
@@ -3889,6 +4363,208 @@ mod bounded_log_tests {
         assert!(overflow.log.contains("\n...[已截断]...\n"));
         assert!(overflow.log.contains("TAIL_LINE"));
         assert!(overflow.log.len() <= FULL_VERIFICATION_LOG_MAX_BYTES);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod native_loop_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn native_turn_control_coalesces_interrupts_clears_and_closes_on_drop() {
+        let (sender, mut control) = NativeTurnControl::channel();
+        assert!(!sender.is_closed());
+        assert!(sender.interrupt());
+        assert!(sender.interrupt());
+        assert_eq!(control.recv().await, Some(NativeTurnCommand::Interrupt));
+        assert_eq!(control.take_pending(), None);
+
+        assert!(sender.interrupt());
+        sender.clear_pending();
+        assert_eq!(control.take_pending(), None);
+
+        drop(control);
+        assert!(sender.is_closed());
+        assert!(!sender.interrupt());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_run_native_loop_async_supports_mock_native_loop_and_mock_session_fallback()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = Cancellation::default();
+        let seen_turns = Arc::new(Mutex::new(Vec::<(usize, String, Option<String>, Option<String>)>::new()));
+        let seen_mock = Arc::clone(&seen_turns);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready_tx = Mutex::new(Some(ready_tx));
+
+        let agent = Arc::new(Agent {
+            mock_native_loop: Some(Box::new(
+                move |role, inv, session, _, turn_idx, control, _, emit| {
+                    let thread = match session {
+                        AgentSession::Resume { thread, .. } => Some(thread.to_owned()),
+                        _ => None,
+                    };
+                    seen_mock.lock().unwrap().push((
+                        turn_idx,
+                        inv.prompt.to_owned(),
+                        role.model.clone(),
+                        thread,
+                    ));
+                    if turn_idx == 0 {
+                        emit(json!({"kind": "thread", "thread": "mock-thread-1"}));
+                        if let Some(tx) = ready_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        let cmd = Handle::current().block_on(tokio::time::timeout(
+                            Duration::from_secs(5),
+                            control.recv(),
+                        ))?;
+                        assert_eq!(cmd, Some(NativeTurnCommand::Interrupt));
+                        return Ok(NativeTurnOutcome::Interrupted {
+                            partial_reply: "mock-partial".into(),
+                            confirmed: true,
+                        });
+                    }
+                    Ok(NativeTurnOutcome::Completed {
+                        reply: format!("done:{}", inv.prompt),
+                        message_id: Some("m-2".into()),
+                    })
+                },
+            )),
+            ..Agent::default()
+        });
+
+        let (sender, control) = NativeTurnControl::channel();
+        let outcomes = Arc::new(Mutex::new(Vec::<NativeTurnOutcome>::new()));
+        let outcomes_cb = Arc::clone(&outcomes);
+        let agent_spawn = Arc::clone(&agent);
+        let dir_path = dir.path().to_path_buf();
+        let cancel_spawn = cancel.clone();
+
+        // Spawn onto tokio runtime to assert Send bound on run_native_loop_async future.
+        let handle = tokio::spawn(async move {
+            agent_spawn
+                .run_native_loop_async(
+                    &dir_path,
+                    NativeTurnRequest {
+                        config: crate::AgentConfig {
+                            provider: "antigravity".into(),
+                            model: Some("model-a".into()),
+                            effort: None,
+                        },
+                        prompt: "turn-0".into(),
+                        system_prompt: None,
+                        images: Vec::new(),
+                    },
+                    AgentSession::New,
+                    None,
+                    control,
+                    &cancel_spawn,
+                    |_| {},
+                    move |outcome| {
+                        let outcomes_cb = Arc::clone(&outcomes_cb);
+                        async move {
+                            let mut guard = outcomes_cb.lock().unwrap();
+                            let idx = guard.len();
+                            guard.push(outcome);
+                            drop(guard);
+                            if idx == 0 {
+                                Ok(NativeNextTurn::Continue(NativeTurnRequest {
+                                    config: crate::AgentConfig {
+                                        provider: "antigravity".into(),
+                                        model: Some("model-b".into()),
+                                        effort: Some("high".into()),
+                                    },
+                                    prompt: "turn-1".into(),
+                                    system_prompt: None,
+                                    images: Vec::new(),
+                                }))
+                            } else {
+                                Ok(NativeNextTurn::Stop)
+                            }
+                        }
+                    },
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("mock ready timeout")
+            .expect("mock ready signal");
+        assert!(sender.interrupt());
+        handle.await??;
+
+        assert_eq!(
+            *seen_turns.lock().unwrap(),
+            vec![
+                (0, "turn-0".into(), Some("model-a".into()), None),
+                (
+                    1,
+                    "turn-1".into(),
+                    Some("model-b".into()),
+                    Some("mock-thread-1".into())
+                ),
+            ]
+        );
+        assert_eq!(
+            *outcomes.lock().unwrap(),
+            vec![
+                NativeTurnOutcome::Interrupted {
+                    partial_reply: "mock-partial".into(),
+                    confirmed: true,
+                },
+                NativeTurnOutcome::Completed {
+                    reply: "done:turn-1".into(),
+                    message_id: Some("m-2".into()),
+                },
+            ]
+        );
+
+        // Fallback compatibility with existing mock_session hooks.
+        let fallback_agent = Agent {
+            mock_session: Some(Box::new(|_, inv, _, _, _, _, emit| {
+                emit(json!({"kind": "thread", "thread": "legacy-thread"}));
+                Ok(format!("legacy:{}", inv.prompt))
+            })),
+            ..Agent::default()
+        };
+        let (_sender2, control2) = NativeTurnControl::channel();
+        let fallback_reply = Arc::new(Mutex::new(None::<NativeTurnOutcome>));
+        let fallback_cb = Arc::clone(&fallback_reply);
+        fallback_agent
+            .run_native_loop_async(
+                dir.path(),
+                NativeTurnRequest {
+                    config: crate::AgentConfig::default(),
+                    prompt: "hello".into(),
+                    system_prompt: None,
+                    images: Vec::new(),
+                },
+                AgentSession::New,
+                None,
+                control2,
+                &cancel,
+                |_| {},
+                move |outcome| {
+                    let fallback_cb = Arc::clone(&fallback_cb);
+                    async move {
+                        *fallback_cb.lock().unwrap() = Some(outcome);
+                        Ok(NativeNextTurn::Stop)
+                    }
+                },
+            )
+            .await?;
+        assert_eq!(
+            *fallback_reply.lock().unwrap(),
+            Some(NativeTurnOutcome::Completed {
+                reply: "legacy:hello".into(),
+                message_id: None,
+            })
+        );
         Ok(())
     }
 }

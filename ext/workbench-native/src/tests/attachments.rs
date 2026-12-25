@@ -293,3 +293,100 @@ fn remote_discuss_clones_reused_repo_files_with_mixed_uploads_and_auth() -> Resu
     assert!(!staged_rb.exists());
     Ok(())
 }
+
+fn set_file_modified(path: &Path, modified: std::time::SystemTime) -> Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(modified)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_dir_modified(path: &Path, modified: std::time::SystemTime) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+    };
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?
+        .set_modified(modified)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_dir_modified(path: &Path, modified: std::time::SystemTime) -> Result<()> {
+    fs::File::open(path)?.set_modified(modified)?;
+    Ok(())
+}
+
+#[test]
+fn uploads_sweep_cleans_expired_recalled_files_without_uploaded_files_dir() -> Result<()> {
+    use std::time::SystemTime;
+
+    let dir = TempDir::new()?;
+    let st = State::open(dir.path())?;
+    let uploaded_dir = st.dir.join("uploaded-files");
+    let recalled_root = st.dir.join("recalled-files");
+    assert!(!uploaded_dir.exists(), "uploaded-files must be absent");
+
+    let expired_time = SystemTime::now() - Duration::from_secs(25 * 3600);
+    let recent_time = SystemTime::now() - Duration::from_secs(3600);
+    let png = tiny_png_bytes()?;
+
+    // 1. Expired recalled attachment inside a fresh-mtime <uuid> parent dir -> removed by file mtime.
+    let expired = crate::uploads::materialize_recalled_file(&st, "old.png", "image/png", &png)?;
+    set_file_modified(&expired.file_path, expired_time)?;
+
+    // 2. Fresh recalled attachment -> kept.
+    let fresh = crate::uploads::materialize_recalled_file(&st, "fresh.png", "image/png", &png)?;
+
+    // 3. Mixed-age <uuid> dir (old file + recent sibling) -> kept because latest file mtime < 24h.
+    let mixed = crate::uploads::materialize_recalled_file(&st, "old.txt", "text/plain", b"old")?;
+    let mixed_recent = mixed.parent_dir.join("recent.txt");
+    fs::write(&mixed_recent, b"recent")?;
+    set_file_modified(&mixed.file_path, expired_time)?;
+    set_file_modified(&mixed_recent, recent_time)?;
+
+    // 4. Empty expired and fresh <uuid> subdirs.
+    let empty_expired = recalled_root.join("empty-expired");
+    fs::create_dir_all(&empty_expired)?;
+    set_dir_modified(&empty_expired, expired_time)?;
+    assert!(
+        fs::metadata(&empty_expired)?.modified()?.elapsed()? >= Duration::from_secs(24 * 3600)
+    );
+    let empty_fresh = recalled_root.join("empty-fresh");
+    fs::create_dir_all(&empty_fresh)?;
+
+    // 5. Stray top-level files directly under recalled-files/.
+    let stray_expired = recalled_root.join("stray-expired.tmp");
+    fs::write(&stray_expired, b"expired")?;
+    set_file_modified(&stray_expired, expired_time)?;
+    let stray_fresh = recalled_root.join("stray-fresh.tmp");
+    fs::write(&stray_fresh, b"fresh")?;
+
+    assert!(!uploaded_dir.exists());
+    st.write_silent(|db| crate::uploads::sweep(db, &st.dir))?;
+
+    assert!(!expired.parent_dir.exists(), "expired recalled dir must be removed");
+    assert!(fresh.file_path.is_file(), "fresh recalled file must be preserved");
+    assert_eq!(fs::read(&fresh.file_path)?, png);
+    assert!(mixed.file_path.is_file(), "mixed-age dir must keep older sibling");
+    assert!(mixed_recent.is_file(), "mixed-age dir must keep recent sibling");
+    assert!(!empty_expired.exists(), "expired empty dir must be removed");
+    assert!(empty_fresh.is_dir(), "fresh empty dir must be preserved");
+    assert!(!stray_expired.exists(), "expired stray file must be removed");
+    assert!(stray_fresh.is_file(), "fresh stray file must be preserved");
+
+    // Startup sweep via State::open also cleans newly expired recalled directories.
+    drop(st);
+    set_file_modified(&fresh.file_path, expired_time)?;
+    let _reopened = State::open(dir.path())?;
+    assert!(
+        !fresh.parent_dir.exists(),
+        "State::open startup sweep must remove expired recalled dir"
+    );
+    Ok(())
+}

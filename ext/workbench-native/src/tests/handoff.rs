@@ -1202,3 +1202,484 @@ fn handoff_legacy_package_without_capsule_falls_back_to_board_hydration() -> Res
     assert!(!coord_hydration.contains("会话交接胶囊"));
     Ok(())
 }
+
+#[tokio::test]
+async fn handoff_transfers_native_session_interrupted_messages_and_queued_files_and_clears_source_queue()
+-> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let tmp = tempfile::tempdir()?;
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let root_a = init_git_repo(&repo_a, "git diff --quiet HEAD")?;
+    let base = git(Path::new(&root_a), &["rev-parse", "HEAD"])?;
+
+    fs::create_dir_all(&repo_b)?;
+    git(&repo_b, &["init", "-b", "main"])?;
+    git(&repo_b, &["config", "core.autocrlf", "false"])?;
+    let root_b = git(&repo_b, &["rev-parse", "--show-toplevel"])?;
+
+    let st_a = State::open(&tmp.path().join("state-a"))?;
+    let st_b = State::open(&tmp.path().join("state-b"))?;
+    let (pc_a_id, _, _) = st_a.ensure_local_identity()?;
+    let (pc_b_id, _, _) = st_b.ensure_local_identity()?;
+    st_a.set_peer_transport(Arc::new(InProcessHandoffTransport {
+        target: st_b.clone(),
+    }));
+
+    let mut png_buf = Cursor::new(Vec::new());
+    RgbImage::from_pixel(2, 2, Rgb([42, 84, 126])).write_to(&mut png_buf, ImageFormat::Png)?;
+    let png = png_buf.into_inner();
+    let png_b64 = STANDARD.encode(&png);
+    let png_bytes = i64::try_from(png.len())?;
+
+    let local_note_path = tmp.path().join("local_handoff_note.txt");
+    let local_note_text = "local queued note line 1\nline 2";
+    fs::write(&local_note_path, local_note_text)?;
+
+    let rid = "sess-native-handoff";
+    let orig_rf_id = "orig-native-msg-file";
+
+    // Seed target PC with noise queue rows and a stale queue item for rid to verify cleanup + ID remapping.
+    st_b.write(&root_b, |db| {
+        db.execute("INSERT INTO projects(root) VALUES(?)", [&root_b])?;
+        db.execute("INSERT INTO listed_projects(root) VALUES(?)", [&root_b])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only) VALUES
+               ('noise-native',?1,'占位原生','draft',0,'main',?2,1),
+               (?3,?1,'旧原生会话','handed_off',0,'main',?2,1)",
+            rusqlite::params![&root_b, &base, rid],
+        )?;
+        for idx in 1..=3 {
+            db.execute(
+                "INSERT INTO native_queued_messages(requirement,content,attachments,created_at)
+                 VALUES('noise-native',?1,'[]',100)",
+                [format!("target-noise-{idx}")],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO native_queued_messages(requirement,content,attachments,created_at)
+             VALUES(?1,'stale-target-queued','[]',100)",
+            [rid],
+        )?;
+        let stale_qid = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO native_queued_files(id,queue_id,requirement,name,mime,content)
+             VALUES('stale-qf',?1,?2,'stale.txt','text/plain','stale')",
+            rusqlite::params![stale_qid, rid],
+        )?;
+        Ok(())
+    })?;
+
+    // Seed source PC native direct session with normal, partial-body interrupted, steps-only empty-body interrupted
+    // messages and two queued items (covering stored file, desktop local path, and reused message_files).
+    let (partial_steps, empty_steps) = (
+        json!([{"kind":"command","label":"rg handoff","command":"rg handoff","running":false}]),
+        json!([{"kind":"tool","label":"read_file src/handoff.rs","running":false}]),
+    );
+    let q1_stored_fid: String = st_a.write(&root_a, |db| {
+        db.execute("INSERT INTO projects(root) VALUES(?)", [&root_a])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
+             VALUES(?1,?2,'原生跨机迁移测试','draft',0,'main',?3,1)",
+            rusqlite::params![rid, &root_a, &base],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,attachments,created_at,interrupted)
+             VALUES(?1,'user','首轮问题',?2,1000,0)",
+            rusqlite::params![
+                rid,
+                json!([{
+                    "path": format!("{}{orig_rf_id}", crate::uploads::REPO_FILE_PREFIX),
+                    "name": "orig.txt",
+                    "mime": "text/plain",
+                    "bytes": 11,
+                }])
+                .to_string(),
+            ],
+        )?;
+        let first_msg_id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO message_files(id,message,name,mime,content)
+             VALUES(?1,?2,'orig.txt','text/plain','origin body')",
+            rusqlite::params![orig_rf_id, first_msg_id],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,created_at,analysis_duration_ms,analysis_steps,interrupted)
+             VALUES(?1,'lead','已输出一半的回复',1100,1234,?2,1)",
+            rusqlite::params![rid, partial_steps.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,created_at,analysis_duration_ms,analysis_steps,interrupted)
+             VALUES(?1,'lead','',1200,567,?2,1)",
+            rusqlite::params![rid, empty_steps.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,created_at,interrupted)
+             VALUES(?1,'lead','后续完整回复',1300,0)",
+            [rid],
+        )?;
+
+        let q1 = repo::native_queue::enqueue(
+            db,
+            &repo::native_queue::EnqueueInput {
+                requirement: rid.into(),
+                content: "排队一：含存储图片与本地文件".into(),
+                attachments: vec![
+                    repo::native_queue::QueuedAttachmentInput::Stored(
+                        repo::native_queue::QueuedFileInput {
+                            name: "shot.png".into(),
+                            mime: "image/png".into(),
+                            content: png_b64.clone(),
+                            bytes: png_bytes,
+                        },
+                    ),
+                    repo::native_queue::QueuedAttachmentInput::LocalPath {
+                        path: local_note_path.to_string_lossy().into_owned(),
+                        name: "local_handoff_note.txt".into(),
+                        mime: None,
+                        bytes: None,
+                    },
+                    repo::native_queue::QueuedAttachmentInput::ReusedRepoFile {
+                        fid: orig_rf_id.into(),
+                        name: "orig.txt".into(),
+                        mime: "text/plain".into(),
+                        bytes: 11,
+                    },
+                ],
+                author_device: Some("dev-phone".into()),
+                author_name: Some("Phone".into()),
+            },
+        )?;
+        repo::native_queue::enqueue(
+            db,
+            &repo::native_queue::EnqueueInput {
+                requirement: rid.into(),
+                content: "排队二：纯文本消息".into(),
+                attachments: vec![],
+                author_device: None,
+                author_name: None,
+            },
+        )?;
+        let fid = q1.parsed_attachments[0]
+            .path
+            .strip_prefix(crate::uploads::REPO_FILE_PREFIX)
+            .context("stored queued file id")?
+            .to_owned();
+        Ok(fid)
+    })?;
+
+    let receipt = crate::handoff::transfer_session_async(
+        &st_a,
+        &json!({
+            "root": root_a,
+            "requirement": rid,
+            "targetPcId": pc_b_id,
+            "targetRoot": root_b,
+        }),
+    )
+    .await?;
+    assert_eq!(receipt["ok"], json!(true));
+    assert_eq!(receipt["state"], "handed_off");
+
+    // Delete source local file after transfer to prove target PC owns a portable copy.
+    fs::remove_file(&local_note_path)?;
+
+    // Source PC must finalize to handed_off and clear native_queued_messages + native_queued_files.
+    st_a.read(|db| {
+        let (state, to_pc): (String, Option<String>) = db.query_row(
+            "SELECT state, handoff_to_pc FROM sessions WHERE id=?1",
+            [rid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(state, "handed_off");
+        assert_eq!(to_pc.as_deref(), Some(pc_b_id.as_str()));
+        let src_q: i64 = db.query_row(
+            "SELECT count(*) FROM native_queued_messages WHERE requirement=?1",
+            [rid],
+            |r| r.get(0),
+        )?;
+        let src_qf: i64 = db.query_row(
+            "SELECT count(*) FROM native_queued_files WHERE requirement=?1",
+            [rid],
+            |r| r.get(0),
+        )?;
+        assert_eq!((src_q, src_qf), (0, 0));
+        Ok(())
+    })?;
+    let _ = repo::refresh_meta(&st_a, &root_a)?;
+    let src_snap = repo::snapshot_response(&st_a, &root_a, &json!({}), false)?;
+    let src_req = src_snap["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == rid)
+        .context("source requirement missing")?;
+    assert_eq!(src_req["queuedMessages"], json!([]));
+
+    // Target PC must preserve read_only, interrupted flags (partial + empty-body), and portable queued items.
+    let imported_q1_id = st_b.read(|db| {
+        let (read_only, from_pc): (i64, Option<String>) = db.query_row(
+            "SELECT read_only, handoff_from_pc FROM sessions WHERE id=?1",
+            [rid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(read_only, 1);
+        assert_eq!(from_pc.as_deref(), Some(pc_a_id.as_str()));
+
+        let msg_rows: Vec<(String, String, i64)> = db
+            .prepare(
+                "SELECT role, content, interrupted FROM messages WHERE requirement=?1 ORDER BY id ASC",
+            )?
+            .query_map([rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            msg_rows,
+            vec![
+                ("user".into(), "首轮问题".into(), 0),
+                ("lead".into(), "已输出一半的回复".into(), 1),
+                ("lead".into(), "".into(), 1),
+                ("lead".into(), "后续完整回复".into(), 0),
+            ]
+        );
+
+        let queued = repo::native_queue::list_for_session(db, rid)?;
+        assert_eq!(queued.len(), 2);
+        assert!(queued[0].id > 4, "expected shifted target queue id");
+        assert_eq!(queued[0].content, "排队一：含存储图片与本地文件");
+        assert_eq!(queued[1].content, "排队二：纯文本消息");
+        assert_eq!(queued[0].parsed_attachments.len(), 3);
+        assert_eq!(
+            queued[0].parsed_attachments[0].path,
+            format!("{}{q1_stored_fid}", crate::uploads::REPO_FILE_PREFIX)
+        );
+        assert!(
+            queued[0].parsed_attachments[1]
+                .path
+                .starts_with(crate::uploads::REPO_FILE_PREFIX),
+            "local path attachment must be rewritten to portable repo-file:<fid>: {:?}",
+            queued[0].parsed_attachments[1]
+        );
+        assert_eq!(queued[0].parsed_attachments[1].name, "local_handoff_note.txt");
+        assert_eq!(
+            queued[0].parsed_attachments[2].path,
+            format!("{}{orig_rf_id}", crate::uploads::REPO_FILE_PREFIX)
+        );
+
+        let (dev, name): (Option<String>, Option<String>) = db.query_row(
+            "SELECT author_device, author_name FROM native_queued_messages WHERE id=?1",
+            [queued[0].id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(dev.as_deref(), Some("dev-phone"));
+        assert_eq!(name.as_deref(), Some("Phone"));
+
+        // Stale target native_queued_files was cleared and only the 2 portable files for q1 exist.
+        let stale_exists: i64 = db.query_row(
+            "SELECT count(*) FROM native_queued_files WHERE id='stale-qf'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(stale_exists, 0);
+        let qf_rows: Vec<(String, String, String, String)> = db
+            .prepare(
+                "SELECT id, name, mime, content FROM native_queued_files WHERE queue_id=?1 ORDER BY rowid ASC",
+            )?
+            .query_map([queued[0].id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(qf_rows.len(), 2);
+        assert_eq!(qf_rows[0], (q1_stored_fid.clone(), "shot.png".into(), "image/png".into(), png_b64.clone()));
+        let packed_local_fid = queued[0].parsed_attachments[1]
+            .path
+            .strip_prefix(crate::uploads::REPO_FILE_PREFIX)
+            .context("packed local fid")?;
+        assert_eq!(
+            qf_rows[1],
+            (
+                packed_local_fid.to_owned(),
+                "local_handoff_note.txt".into(),
+                "text/plain".into(),
+                local_note_text.into(),
+            )
+        );
+        Ok(queued[0].id)
+    })?;
+
+    // Target snapshot renders interrupted: true on both partial-body and steps-only empty-body replies
+    // and exposes queuedMessages with parsedAttachments.
+    let target_snap = repo::snapshot_response(&st_b, &root_b, &json!({}), false)?;
+    let target_msgs: Vec<&Value> = target_snap["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["requirement"] == rid)
+        .collect();
+    assert_eq!(target_msgs.len(), 4);
+    assert!(target_msgs[0].get("interrupted").is_none());
+    assert_eq!(target_msgs[1]["interrupted"], json!(true));
+    assert_eq!(target_msgs[1]["content"], "已输出一半的回复");
+    assert!(!target_msgs[1]["analysisSteps"].as_array().unwrap().is_empty());
+    assert_eq!(target_msgs[2]["interrupted"], json!(true));
+    assert_eq!(target_msgs[2]["content"], "");
+    assert!(!target_msgs[2]["analysisSteps"].as_array().unwrap().is_empty());
+    assert!(!target_msgs[2]["analysisGroups"].as_array().unwrap().is_empty());
+    assert!(target_msgs[3].get("interrupted").is_none());
+
+    let target_req = target_snap["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == rid)
+        .context("target requirement missing")?;
+    let snap_queued = target_req["queuedMessages"]
+        .as_array()
+        .context("target queuedMessages")?;
+    assert_eq!(snap_queued.len(), 2);
+    assert_eq!(snap_queued[0]["id"], imported_q1_id);
+    assert_eq!(snap_queued[0]["parsedAttachments"].as_array().unwrap().len(), 3);
+
+    // Popping q1 on target PC migrates stored image + packed local text and clones reused message_files.
+    st_b.write(&root_b, |db| {
+        let promoted = repo::native_queue::pop_head_to_message(
+            db,
+            rid,
+            repo::native_queue::PromotedAnalysisState::Running,
+        )?
+        .context("pop q1")?;
+        let atts = repo::viewmodel::parse_attachments(Some(&promoted.attachments));
+        assert_eq!(atts.len(), 3);
+        let fid0 = atts[0]["path"]
+            .as_str()
+            .and_then(|p| p.strip_prefix(crate::uploads::REPO_FILE_PREFIX))
+            .context("fid0")?;
+        let fid1 = atts[1]["path"]
+            .as_str()
+            .and_then(|p| p.strip_prefix(crate::uploads::REPO_FILE_PREFIX))
+            .context("fid1")?;
+        let fid2 = atts[2]["path"]
+            .as_str()
+            .and_then(|p| p.strip_prefix(crate::uploads::REPO_FILE_PREFIX))
+            .context("fid2")?;
+        assert_eq!(crate::uploads::load_reused_file(db, &root_b, rid, fid0)?.content, png_b64);
+        assert_eq!(
+            crate::uploads::load_reused_file(db, &root_b, rid, fid1)?.content,
+            local_note_text
+        );
+        assert_eq!(
+            crate::uploads::load_reused_file(db, &root_b, rid, fid2)?.content,
+            "origin body"
+        );
+        assert_ne!(fid2, orig_rf_id);
+        let rem = repo::native_queue::list_for_session(db, rid)?;
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].content, "排队二：纯文本消息");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn handoff_legacy_package_defaults_interrupted_and_native_queue_and_accepts_bool_interrupted()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let root_a = init_git_repo(&repo_a, "git diff --quiet HEAD")?;
+    let base = git(Path::new(&root_a), &["rev-parse", "HEAD"])?;
+    fs::create_dir_all(&repo_b)?;
+    git(&repo_b, &["init", "-b", "main"])?;
+    git(&repo_b, &["config", "core.autocrlf", "false"])?;
+    let root_b = git(&repo_b, &["rev-parse", "--show-toplevel"])?;
+
+    let st_b = State::open(&tmp.path().join("state-b"))?;
+    let rid = "sess-legacy-native";
+    st_b.write(&root_b, |db| {
+        db.execute("INSERT INTO projects(root) VALUES(?)", [&root_b])?;
+        db.execute("INSERT INTO listed_projects(root) VALUES(?)", [&root_b])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
+             VALUES(?1,?2,'旧目标会话','handed_off',0,'main',?3,1)",
+            rusqlite::params![rid, &root_b, &base],
+        )?;
+        db.execute(
+            "INSERT INTO native_queued_messages(requirement,content,attachments,created_at)
+             VALUES(?1,'stale-before-legacy-import','[]',50)",
+            [rid],
+        )?;
+        Ok(())
+    })?;
+
+    let bundle = crate::handoff::create_incremental_bundle(
+        Path::new(&root_a),
+        std::slice::from_ref(&base),
+        &[],
+    )?;
+    // Legacy package omits nativeQueuedMessages, nativeQueuedFiles, and messages[0].interrupted,
+    // while messages[1] and messages[2] use boolean interrupted values.
+    let legacy_meta = json!({
+        "sourcePcId": "pc-legacy",
+        "targetRoot": root_b,
+        "package": {
+            "session": {
+                "id": rid,
+                "root": root_a,
+                "goal": "旧包原生兼容测试",
+                "state": "draft",
+                "rev": 0,
+                "branch": "main",
+                "base": base,
+                "read_only": 1,
+            },
+            "messages": [
+                {"id": 1, "role": "user", "content": "无 interrupted 字段", "attachments": "[]"},
+                {"id": 2, "role": "lead", "content": "布尔 true 中断", "attachments": "[]", "interrupted": true},
+                {"id": 3, "role": "lead", "content": "布尔 false 正常", "attachments": "[]", "interrupted": false}
+            ],
+            "messageFiles": [],
+            "tasks": [],
+            "timeline": [],
+            "candidateReviews": []
+        }
+    });
+
+    let receipt = crate::handoff::handle_binary_upload(
+        &st_b,
+        "/handoff/receive-session",
+        &legacy_meta,
+        bundle,
+    )?;
+    assert_eq!(receipt["ok"], json!(true));
+
+    st_b.read(|db| {
+        let rows_out: Vec<(String, i64)> = db
+            .prepare("SELECT content, interrupted FROM messages WHERE requirement=?1 ORDER BY id ASC")?
+            .query_map([rid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            rows_out,
+            vec![
+                ("无 interrupted 字段".into(), 0),
+                ("布尔 true 中断".into(), 1),
+                ("布尔 false 正常".into(), 0),
+            ]
+        );
+        assert!(
+            repo::native_queue::list_for_session(db, rid)?.is_empty(),
+            "stale queue rows must be cleared when legacy package omits nativeQueuedMessages"
+        );
+        Ok(())
+    })?;
+
+    let snap = repo::snapshot_response(&st_b, &root_b, &json!({}), false)?;
+    let msgs = snap["messages"].as_array().context("messages")?;
+    assert_eq!(msgs.len(), 3);
+    assert!(msgs[0].get("interrupted").is_none());
+    assert_eq!(msgs[1]["interrupted"], json!(true));
+    assert!(msgs[2].get("interrupted").is_none());
+    assert_eq!(snap["requirements"][0]["queuedMessages"], json!([]));
+    Ok(())
+}
