@@ -5319,6 +5319,7 @@ mod tests {
                 scope,
                 &crate::repo::context_recall::ContextSearchQuery {
                     query: "MIDDLE_STACK_SECRET_TOKEN_9942".into(),
+                    scope: crate::repo::context_recall::RecallSearchScope::Session,
                     sources: vec![crate::repo::context_recall::RecallSearchSource::Verification],
                     limit: Some(5),
                     before_id: None,
@@ -5343,6 +5344,7 @@ mod tests {
                     &crate::repo::context_recall::ContextReadRequest {
                         source: crate::repo::context_recall::RecallItemSource::Timeline,
                         id: Some(timeline_id.to_string()),
+                        session_id: None,
                         offset_chars: offset,
                         max_chars: Some(crate::repo::context_recall::MAX_READ_MAX_CHARS),
                     },

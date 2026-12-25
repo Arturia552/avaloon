@@ -1,5 +1,6 @@
 //! Lossless FTS5 trigram recall search and UTF-8 character-paginated item reader
-//! strictly scoped to one `(root, requirement)` tenant boundary.
+//! scoped to one repository (`root`), supporting single-session (default) and same-repository
+//! cross-session recall without ever crossing repository boundaries.
 
 use crate::repo::{capsule, memory};
 use anyhow::{Context, Result, bail, ensure};
@@ -47,11 +48,70 @@ impl fmt::Display for ParseRecallEnumError {
 
 impl std::error::Error for ParseRecallEnumError {}
 
-/// Strict tenant boundary binding every recall query and read to one repository and session.
+/// Strict tenant boundary binding every recall query and read to one repository and caller session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecallScope<'a> {
     pub root: &'a str,
     pub requirement: &'a str,
+}
+
+/// Search scope boundary accepted by [`ContextSearchQuery::scope`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallSearchScope {
+    /// Restrict session-bound records to the caller's current session (plus active repository memories).
+    #[default]
+    Session,
+    /// Search across all historical sessions belonging to the caller's repository (`sessions.root = scope.root`).
+    Repository,
+}
+
+impl RecallSearchScope {
+    /// All supported [`RecallSearchScope`] variants.
+    pub const ALL: &'static [Self] = &[Self::Session, Self::Repository];
+
+    /// Canonical wire string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Repository => "repository",
+        }
+    }
+}
+
+impl fmt::Display for RecallSearchScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RecallSearchScope {
+    type Err = ParseRecallEnumError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "session" => Ok(Self::Session),
+            "repository" => Ok(Self::Repository),
+            _ => Err(ParseRecallEnumError {
+                kind: "RecallSearchScope",
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Summary metadata for the session owning a recalled record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecallSessionMeta {
+    pub id: String,
+    pub goal: String,
+    pub state: String,
+    pub branch: String,
+    pub current: bool,
 }
 
 /// Searchable corpus bucket accepted by [`ContextSearchQuery::sources`].
@@ -184,6 +244,9 @@ impl FromStr for RecallItemSource {
 pub struct ContextSearchQuery {
     /// Free-text search query (non-empty after trimming).
     pub query: String,
+    /// Optional search scope (`"session"` default, or `"repository"` for same-repository cross-session search).
+    #[serde(default)]
+    pub scope: RecallSearchScope,
     /// Optional corpus bucket filters; empty searches all buckets.
     #[serde(default)]
     pub sources: Vec<RecallSearchSource>,
@@ -208,6 +271,10 @@ pub struct ContextSearchHit {
     pub total_chars: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<RecallSessionMeta>,
 }
 
 /// Aggregated search response returned by [`search`].
@@ -215,6 +282,8 @@ pub struct ContextSearchHit {
 #[serde(rename_all = "camelCase")]
 pub struct ContextSearchResult {
     pub query: String,
+    #[serde(default)]
+    pub scope: RecallSearchScope,
     pub used_fts: bool,
     pub truncated: bool,
     pub hits: Vec<ContextSearchHit>,
@@ -228,6 +297,10 @@ pub struct ContextReadRequest {
     /// Item identifier (required for `message`, `board_post`, `timeline`, `memory`; optional for `capsule`).
     #[serde(default)]
     pub id: Option<String>,
+    /// Optional target session ID within the caller's repository (`sessions.root == scope.root`).
+    /// Defaults to the caller's current session (`scope.requirement`).
+    #[serde(default)]
+    pub session_id: Option<String>,
     /// Zero-based UTF-8 character offset into the full item content.
     #[serde(default)]
     pub offset_chars: usize,
@@ -246,6 +319,10 @@ pub struct ContextReadResult {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<RecallSessionMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
     pub content: String,
@@ -406,16 +483,49 @@ fn memory_matches_all_terms_lower(
     })
 }
 
-fn ensure_scope_valid(db: &Connection, scope: RecallScope<'_>) -> Result<()> {
+fn load_session_meta(
+    db: &Connection,
+    root: &str,
+    session_id: &str,
+    current_requirement: &str,
+) -> Result<Option<RecallSessionMeta>> {
+    db.prepare_cached("SELECT id, goal, state, branch FROM sessions WHERE id = ?1 AND root = ?2")?
+        .query_row(params![session_id, root], |r| {
+            let id: String = r.get(0)?;
+            Ok(RecallSessionMeta {
+                current: id == current_requirement,
+                id,
+                goal: r.get(1)?,
+                state: r.get(2)?,
+                branch: r.get(3)?,
+            })
+        })
+        .optional()
+        .map_err(Into::into)
+}
+
+fn ensure_scope_valid(db: &Connection, scope: RecallScope<'_>) -> Result<RecallSessionMeta> {
     ensure!(!scope.root.trim().is_empty(), "仓库根目录不能为空");
     ensure!(!scope.requirement.trim().is_empty(), "会话 ID 不能为空");
-    let valid: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND root = ?2)",
-        params![scope.requirement, scope.root],
-        |r| r.get(0),
-    )?;
-    ensure!(valid, "会话不存在或不属于当前仓库");
-    Ok(())
+    load_session_meta(db, scope.root, scope.requirement, scope.requirement)?
+        .context("会话不存在或不属于当前仓库")
+}
+
+fn make_session_meta(
+    id: String,
+    goal: String,
+    state: String,
+    branch: String,
+    current_requirement: &str,
+) -> RecallSessionMeta {
+    let current = id == current_requirement;
+    RecallSessionMeta {
+        id,
+        goal,
+        state,
+        branch,
+        current,
+    }
 }
 
 struct ScoredHit {
@@ -516,7 +626,7 @@ fn append_id_bounds(sql: &mut String, values: &mut Vec<SqlValue>, col: &str, que
 
 fn search_messages(
     db: &Connection,
-    requirement: &str,
+    scope: RecallScope<'_>,
     parsed: &ParsedQuery,
     query: &ContextSearchQuery,
     bucket_limit: usize,
@@ -526,21 +636,31 @@ fn search_messages(
     let mut values: Vec<SqlValue> = Vec::new();
     if let Some(ref fts) = parsed.fts_expr {
         sql.push_str(
-            "SELECT m.id, m.role, m.content, m.created_at, bm25(messages_fts)
+            "SELECT m.id, m.requirement, s.goal, s.state, s.branch, m.role, m.content, m.created_at, bm25(messages_fts)
              FROM messages_fts
              JOIN messages m ON m.id = messages_fts.rowid
-             WHERE messages_fts MATCH ? AND messages_fts.requirement = ? AND m.requirement = ?",
+             JOIN sessions s ON s.id = m.requirement
+             WHERE messages_fts MATCH ? AND s.root = ?",
         );
         values.push(SqlValue::Text(fts.clone()));
-        values.push(SqlValue::Text(requirement.to_owned()));
-        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        if query.scope == RecallSearchScope::Session {
+            sql.push_str(" AND messages_fts.requirement = ? AND m.requirement = ?");
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
     } else {
         sql.push_str(
-            "SELECT m.id, m.role, m.content, m.created_at, 0.0
+            "SELECT m.id, m.requirement, s.goal, s.state, s.branch, m.role, m.content, m.created_at, 0.0
              FROM messages m
-             WHERE m.requirement = ?",
+             JOIN sessions s ON s.id = m.requirement
+             WHERE s.root = ?",
         );
-        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        if query.scope == RecallSearchScope::Session {
+            sql.push_str(" AND m.requirement = ?");
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(" AND instr(lower(m.content), ?) > 0");
@@ -563,15 +683,26 @@ fn search_messages(
     let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let role: String = row.get(1)?;
-        let content: String = row.get(2)?;
+        let session_id: String = row.get(1)?;
+        let session_goal: String = row.get(2)?;
+        let session_state: String = row.get(3)?;
+        let session_branch: String = row.get(4)?;
+        let role: String = row.get(5)?;
+        let content: String = row.get(6)?;
         if has_rust_filter && !matches_all_terms_lower(&content, &parsed.rust_short_terms_lower) {
             continue;
         }
-        let created_at: Option<i64> = row.get(3)?;
-        let bm25: f64 = row.get(4)?;
+        let created_at: Option<i64> = row.get(7)?;
+        let bm25: f64 = row.get(8)?;
         let total_chars = content.chars().count();
         let snippet = build_centered_snippet(&content, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
+        let session = make_session_meta(
+            session_id.clone(),
+            session_goal,
+            session_state,
+            session_branch,
+            scope.requirement,
+        );
         out.push(ScoredHit {
             rank_score: bm25_to_rank(bm25),
             recency: created_at.unwrap_or(id),
@@ -583,6 +714,8 @@ fn search_messages(
                 snippet,
                 total_chars,
                 created_at,
+                session_id: Some(session_id),
+                session: Some(session),
             },
         });
         matched += 1;
@@ -595,7 +728,7 @@ fn search_messages(
 
 fn search_board(
     db: &Connection,
-    requirement: &str,
+    scope: RecallScope<'_>,
     parsed: &ParsedQuery,
     query: &ContextSearchQuery,
     bucket_limit: usize,
@@ -605,21 +738,31 @@ fn search_board(
     let mut values: Vec<SqlValue> = Vec::new();
     if let Some(ref fts) = parsed.fts_expr {
         sql.push_str(
-            "SELECT p.id, p.kind, p.author_key, p.body, p.created_at, bm25(board_posts_fts)
+            "SELECT p.id, p.requirement, s.goal, s.state, s.branch, p.kind, p.author_key, p.body, p.created_at, bm25(board_posts_fts)
              FROM board_posts_fts
              JOIN board_posts p ON p.id = board_posts_fts.rowid
-             WHERE board_posts_fts MATCH ? AND board_posts_fts.requirement = ? AND p.requirement = ?",
+             JOIN sessions s ON s.id = p.requirement
+             WHERE board_posts_fts MATCH ? AND s.root = ?",
         );
         values.push(SqlValue::Text(fts.clone()));
-        values.push(SqlValue::Text(requirement.to_owned()));
-        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        if query.scope == RecallSearchScope::Session {
+            sql.push_str(" AND board_posts_fts.requirement = ? AND p.requirement = ?");
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
     } else {
         sql.push_str(
-            "SELECT p.id, p.kind, p.author_key, p.body, p.created_at, 0.0
+            "SELECT p.id, p.requirement, s.goal, s.state, s.branch, p.kind, p.author_key, p.body, p.created_at, 0.0
              FROM board_posts p
-             WHERE p.requirement = ?",
+             JOIN sessions s ON s.id = p.requirement
+             WHERE s.root = ?",
         );
-        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        if query.scope == RecallSearchScope::Session {
+            sql.push_str(" AND p.requirement = ?");
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(" AND instr(lower(p.body), ?) > 0");
@@ -642,16 +785,27 @@ fn search_board(
     let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let kind: String = row.get(1)?;
-        let author_key: String = row.get(2)?;
-        let body: String = row.get(3)?;
+        let session_id: String = row.get(1)?;
+        let session_goal: String = row.get(2)?;
+        let session_state: String = row.get(3)?;
+        let session_branch: String = row.get(4)?;
+        let kind: String = row.get(5)?;
+        let author_key: String = row.get(6)?;
+        let body: String = row.get(7)?;
         if has_rust_filter && !matches_all_terms_lower(&body, &parsed.rust_short_terms_lower) {
             continue;
         }
-        let created_at: i64 = row.get(4)?;
-        let bm25: f64 = row.get(5)?;
+        let created_at: i64 = row.get(8)?;
+        let bm25: f64 = row.get(9)?;
         let total_chars = body.chars().count();
         let snippet = build_centered_snippet(&body, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
+        let session = make_session_meta(
+            session_id.clone(),
+            session_goal,
+            session_state,
+            session_branch,
+            scope.requirement,
+        );
         out.push(ScoredHit {
             rank_score: bm25_to_rank(bm25),
             recency: created_at,
@@ -663,6 +817,8 @@ fn search_board(
                 snippet,
                 total_chars,
                 created_at: Some(created_at),
+                session_id: Some(session_id),
+                session: Some(session),
             },
         });
         matched += 1;
@@ -707,7 +863,7 @@ fn merge_timeline_hit(dedup: &mut HashMap<i64, ScoredHit>, id: i64, candidate: S
 
 fn search_timeline_events(
     db: &Connection,
-    requirement: &str,
+    scope: RecallScope<'_>,
     parsed: &ParsedQuery,
     query: &ContextSearchQuery,
     kind_filter: TimelineKindFilter,
@@ -718,28 +874,40 @@ fn search_timeline_events(
     let mut values: Vec<SqlValue> = Vec::new();
     if let Some(ref fts) = parsed.fts_expr {
         sql.push_str(
-            "SELECT t.id, timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at,
+            "SELECT t.id, t.requirement, s.goal, s.state, s.branch,
+                    timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at,
                     length(o.content), bm25(timeline_fts)
              FROM timeline_fts
              JOIN timeline t ON t.id = timeline_fts.rowid
+             JOIN sessions s ON s.id = t.requirement
              LEFT JOIN timeline_outputs o
                ON o.timeline_id = t.id AND o.requirement = t.requirement
-             WHERE timeline_fts MATCH ? AND timeline_fts.requirement = ? AND t.requirement = ?",
+             WHERE timeline_fts MATCH ? AND s.root = ?",
         );
         values.push(SqlValue::Text(fts.clone()));
-        values.push(SqlValue::Text(requirement.to_owned()));
-        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        if query.scope == RecallSearchScope::Session {
+            sql.push_str(" AND timeline_fts.requirement = ? AND t.requirement = ?");
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
     } else {
         sql.push_str(
-            "SELECT t.id, timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at,
+            "SELECT t.id, t.requirement, s.goal, s.state, s.branch,
+                    timeline_fts.kind, timeline_fts.text, t.event, t.task, t.at,
                     length(o.content), 0.0
              FROM timeline t
+             JOIN sessions s ON s.id = t.requirement
              CROSS JOIN timeline_fts ON timeline_fts.rowid = t.id
              LEFT JOIN timeline_outputs o
                ON o.timeline_id = t.id AND o.requirement = t.requirement
-             WHERE t.requirement = ?",
+             WHERE s.root = ?",
         );
-        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        if query.scope == RecallSearchScope::Session {
+            sql.push_str(" AND t.requirement = ?");
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(" AND instr(lower(timeline_fts.text), ?) > 0");
@@ -764,22 +932,33 @@ fn search_timeline_events(
     let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let kind: String = row.get(1)?;
-        let indexed_text: String = row.get(2)?;
+        let session_id: String = row.get(1)?;
+        let session_goal: String = row.get(2)?;
+        let session_state: String = row.get(3)?;
+        let session_branch: String = row.get(4)?;
+        let kind: String = row.get(5)?;
+        let indexed_text: String = row.get(6)?;
         if has_rust_filter && !matches_all_terms_lower(&indexed_text, &parsed.rust_short_terms_lower)
         {
             continue;
         }
-        let raw_event: String = row.get(3)?;
-        let task_id: Option<String> = row.get(4)?;
-        let at: i64 = row.get(5)?;
+        let raw_event: String = row.get(7)?;
+        let task_id: Option<String> = row.get(8)?;
+        let at: i64 = row.get(9)?;
         let full_output_chars = row
-            .get::<_, Option<i64>>(6)?
+            .get::<_, Option<i64>>(10)?
             .and_then(|n| usize::try_from(n).ok());
-        let bm25: f64 = row.get(7)?;
+        let bm25: f64 = row.get(11)?;
         let total_chars = timeline_total_chars(&raw_event, full_output_chars);
         let snippet = build_centered_snippet(&indexed_text, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
         let title = task_id.map(|tid| format!("{kind} ({tid})"));
+        let session = make_session_meta(
+            session_id.clone(),
+            session_goal,
+            session_state,
+            session_branch,
+            scope.requirement,
+        );
         merge_timeline_hit(
             dedup,
             id,
@@ -794,6 +973,8 @@ fn search_timeline_events(
                     snippet,
                     total_chars,
                     created_at: Some(at),
+                    session_id: Some(session_id),
+                    session: Some(session),
                 },
             },
         );
@@ -807,7 +988,7 @@ fn search_timeline_events(
 
 fn search_timeline_outputs(
     db: &Connection,
-    requirement: &str,
+    scope: RecallScope<'_>,
     parsed: &ParsedQuery,
     query: &ContextSearchQuery,
     kind_filter: TimelineKindFilter,
@@ -818,28 +999,39 @@ fn search_timeline_outputs(
     let mut values: Vec<SqlValue> = Vec::new();
     if let Some(ref fts) = parsed.fts_expr {
         sql.push_str(
-            "SELECT t.id, o.kind, o.content, t.event, t.task, t.at, bm25(timeline_outputs_fts)
+            "SELECT t.id, t.requirement, s.goal, s.state, s.branch,
+                    o.kind, o.content, t.event, t.task, t.at, bm25(timeline_outputs_fts)
              FROM timeline_outputs_fts
              JOIN timeline_outputs o ON o.timeline_id = timeline_outputs_fts.rowid
-             JOIN timeline t ON t.id = o.timeline_id
-             WHERE timeline_outputs_fts MATCH ?
-               AND timeline_outputs_fts.requirement = ?
-               AND o.requirement = ?
-               AND t.requirement = ?",
+             JOIN timeline t ON t.id = o.timeline_id AND t.requirement = o.requirement
+             JOIN sessions s ON s.id = t.requirement
+             WHERE timeline_outputs_fts MATCH ? AND s.root = ?",
         );
         values.push(SqlValue::Text(fts.clone()));
-        values.push(SqlValue::Text(requirement.to_owned()));
-        values.push(SqlValue::Text(requirement.to_owned()));
-        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        if query.scope == RecallSearchScope::Session {
+            sql.push_str(
+                " AND timeline_outputs_fts.requirement = ? AND o.requirement = ? AND t.requirement = ?",
+            );
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
     } else {
         sql.push_str(
-            "SELECT t.id, o.kind, o.content, t.event, t.task, t.at, 0.0
+            "SELECT t.id, t.requirement, s.goal, s.state, s.branch,
+                    o.kind, o.content, t.event, t.task, t.at, 0.0
              FROM timeline_outputs o
-             JOIN timeline t ON t.id = o.timeline_id
-             WHERE o.requirement = ? AND t.requirement = ?",
+             JOIN timeline t ON t.id = o.timeline_id AND t.requirement = o.requirement
+             JOIN sessions s ON s.id = t.requirement
+             WHERE s.root = ?",
         );
-        values.push(SqlValue::Text(requirement.to_owned()));
-        values.push(SqlValue::Text(requirement.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        if query.scope == RecallSearchScope::Session {
+            sql.push_str(" AND o.requirement = ? AND t.requirement = ?");
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+            values.push(SqlValue::Text(scope.requirement.to_owned()));
+        }
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(" AND instr(lower(o.content), ?) > 0");
@@ -864,18 +1056,29 @@ fn search_timeline_outputs(
     let mut matched = 0usize;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let kind: String = row.get(1)?;
-        let content: String = row.get(2)?;
+        let session_id: String = row.get(1)?;
+        let session_goal: String = row.get(2)?;
+        let session_state: String = row.get(3)?;
+        let session_branch: String = row.get(4)?;
+        let kind: String = row.get(5)?;
+        let content: String = row.get(6)?;
         if has_rust_filter && !matches_all_terms_lower(&content, &parsed.rust_short_terms_lower) {
             continue;
         }
-        let raw_event: String = row.get(3)?;
-        let task_id: Option<String> = row.get(4)?;
-        let at: i64 = row.get(5)?;
-        let bm25: f64 = row.get(6)?;
+        let raw_event: String = row.get(7)?;
+        let task_id: Option<String> = row.get(8)?;
+        let at: i64 = row.get(9)?;
+        let bm25: f64 = row.get(10)?;
         let total_chars = timeline_total_chars(&raw_event, Some(content.chars().count()));
         let snippet = build_centered_snippet(&content, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
         let title = task_id.map(|tid| format!("{kind} ({tid})"));
+        let session = make_session_meta(
+            session_id.clone(),
+            session_goal,
+            session_state,
+            session_branch,
+            scope.requirement,
+        );
         merge_timeline_hit(
             dedup,
             id,
@@ -890,6 +1093,8 @@ fn search_timeline_outputs(
                     snippet,
                     total_chars,
                     created_at: Some(at),
+                    session_id: Some(session_id),
+                    session: Some(session),
                 },
             },
         );
@@ -903,7 +1108,7 @@ fn search_timeline_outputs(
 
 fn search_timeline(
     db: &Connection,
-    requirement: &str,
+    scope: RecallScope<'_>,
     parsed: &ParsedQuery,
     query: &ContextSearchQuery,
     kind_filter: TimelineKindFilter,
@@ -913,7 +1118,7 @@ fn search_timeline(
     let mut dedup: HashMap<i64, ScoredHit> = HashMap::new();
     search_timeline_events(
         db,
-        requirement,
+        scope,
         parsed,
         query,
         kind_filter,
@@ -922,7 +1127,7 @@ fn search_timeline(
     )?;
     search_timeline_outputs(
         db,
-        requirement,
+        scope,
         parsed,
         query,
         kind_filter,
@@ -942,7 +1147,7 @@ fn search_timeline(
 
 fn search_memories(
     db: &Connection,
-    root: &str,
+    scope: RecallScope<'_>,
     parsed: &ParsedQuery,
     bucket_limit: usize,
     out: &mut Vec<ScoredHit>,
@@ -952,24 +1157,28 @@ fn search_memories(
     if let Some(ref fts) = parsed.fts_expr {
         sql.push_str(
             "SELECT m.id, m.kind, m.title, m.body, m.tags, m.updated_at,
+                    s.id, s.goal, s.state, s.branch,
                     bm25(repo_memories_fts, 0.0, 0.0, 2.0, 1.0, 1.5)
              FROM repo_memories_fts
              JOIN repo_memories m ON m.id = repo_memories_fts.memory_id
+             LEFT JOIN sessions s ON s.id = m.source_session_id AND s.root = m.root
              WHERE repo_memories_fts MATCH ?
                AND repo_memories_fts.root = ?
                AND m.root = ?
                AND m.status = 'active'",
         );
         values.push(SqlValue::Text(fts.clone()));
-        values.push(SqlValue::Text(root.to_owned()));
-        values.push(SqlValue::Text(root.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
     } else {
         sql.push_str(
-            "SELECT m.id, m.kind, m.title, m.body, m.tags, m.updated_at, 0.0
+            "SELECT m.id, m.kind, m.title, m.body, m.tags, m.updated_at,
+                    s.id, s.goal, s.state, s.branch, 0.0
              FROM repo_memories m
+             LEFT JOIN sessions s ON s.id = m.source_session_id AND s.root = m.root
              WHERE m.root = ? AND m.status = 'active'",
         );
-        values.push(SqlValue::Text(root.to_owned()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
     }
     for term in &parsed.sql_short_terms_lower {
         sql.push_str(
@@ -1015,7 +1224,11 @@ fn search_memories(
             continue;
         }
         let updated_at: i64 = row.get(5)?;
-        let bm25: f64 = row.get(6)?;
+        let session_id: Option<String> = row.get(6)?;
+        let session_goal: Option<String> = row.get(7)?;
+        let session_state: Option<String> = row.get(8)?;
+        let session_branch: Option<String> = row.get(9)?;
+        let bm25: f64 = row.get(10)?;
         let total_chars = body.chars().count();
         let snippet_src = if find_earliest_char_match(&body, &parsed.all_terms_lower).is_some() {
             body
@@ -1025,6 +1238,16 @@ fn search_memories(
             format!("{title} [{}]\n{body}", parsed_tags.join(" "))
         };
         let snippet = build_centered_snippet(&snippet_src, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
+        let session = match (session_id.as_ref(), session_goal, session_state, session_branch) {
+            (Some(sid), Some(goal), Some(state), Some(branch)) => Some(make_session_meta(
+                sid.clone(),
+                goal,
+                state,
+                branch,
+                scope.requirement,
+            )),
+            _ => None,
+        };
         out.push(ScoredHit {
             rank_score: bm25_to_rank(bm25),
             recency: updated_at,
@@ -1036,6 +1259,8 @@ fn search_memories(
                 snippet,
                 total_chars,
                 created_at: Some(updated_at),
+                session_id,
+                session,
             },
         });
         matched += 1;
@@ -1046,7 +1271,12 @@ fn search_memories(
     Ok(())
 }
 
-/// Searches historical session records and active repository memories strictly within `scope`.
+/// Searches historical session records and active repository memories within `scope`.
+///
+/// When `query.scope` is [`RecallSearchScope::Session`] (default), searches records belonging to
+/// `scope.requirement` plus active memories for `scope.root`. When [`RecallSearchScope::Repository`],
+/// expands search across all sessions whose `sessions.root == scope.root` and attaches owning
+/// `session_id` and [`RecallSessionMeta`] to each hit.
 ///
 /// Queries containing terms of at least 3 Unicode characters run through SQLite FTS5 `trigram`
 /// with full operator/punctuation escaping; short terms (`< 3` chars) automatically fall back to
@@ -1073,16 +1303,16 @@ pub fn search(
 
     let mut scored = Vec::new();
     if has(RecallSearchSource::Messages) {
-        search_messages(db, scope.requirement, &parsed, query, bucket_limit, &mut scored)?;
+        search_messages(db, scope, &parsed, query, bucket_limit, &mut scored)?;
     }
     if has(RecallSearchSource::Board) {
-        search_board(db, scope.requirement, &parsed, query, bucket_limit, &mut scored)?;
+        search_board(db, scope, &parsed, query, bucket_limit, &mut scored)?;
     }
     match (has(RecallSearchSource::Verification), has(RecallSearchSource::Timeline)) {
         (true, true) => {
             search_timeline(
                 db,
-                scope.requirement,
+                scope,
                 &parsed,
                 query,
                 TimelineKindFilter::All,
@@ -1093,7 +1323,7 @@ pub fn search(
         (true, false) => {
             search_timeline(
                 db,
-                scope.requirement,
+                scope,
                 &parsed,
                 query,
                 TimelineKindFilter::VerificationOnly,
@@ -1104,7 +1334,7 @@ pub fn search(
         (false, true) => {
             search_timeline(
                 db,
-                scope.requirement,
+                scope,
                 &parsed,
                 query,
                 TimelineKindFilter::NonVerificationOnly,
@@ -1115,7 +1345,7 @@ pub fn search(
         (false, false) => {}
     }
     if has(RecallSearchSource::Memories) {
-        search_memories(db, scope.root, &parsed, bucket_limit, &mut scored)?;
+        search_memories(db, scope, &parsed, bucket_limit, &mut scored)?;
     }
 
     scored.sort_by(|a, b| {
@@ -1130,6 +1360,7 @@ pub fn search(
     let hits = scored.into_iter().take(limit).map(|s| s.hit).collect();
     Ok(ContextSearchResult {
         query: parsed.normalized,
+        scope: query.scope,
         used_fts: parsed.fts_expr.is_some(),
         truncated,
         hits,
@@ -1279,6 +1510,7 @@ fn build_read_result(
     kind: String,
     title: Option<String>,
     created_at: Option<i64>,
+    session: Option<RecallSessionMeta>,
     metadata: Option<Value>,
     full_text: &str,
     offset_chars: usize,
@@ -1286,12 +1518,15 @@ fn build_read_result(
 ) -> ContextReadResult {
     let (content, returned_chars, total_chars, next_offset) =
         slice_utf8_chars(full_text, offset_chars, max_chars);
+    let session_id = session.as_ref().map(|s| s.id.clone());
     ContextReadResult {
         source,
         id,
         kind,
         title,
         created_at,
+        session_id,
+        session,
         metadata,
         content,
         offset_chars,
@@ -1302,20 +1537,36 @@ fn build_read_result(
     }
 }
 
-/// Losslessly reads one record belonging to `scope` with UTF-8 character pagination.
+/// Losslessly reads one record belonging to `scope` (or another session in the same repository
+/// when `req.session_id` is explicitly provided) with UTF-8 character pagination.
 ///
-/// Enforces tenant ownership for every supported source (`message`, `board_post`, `timeline`,
-/// `memory`, `capsule`) and clamps `max_chars` to `1..=MAX_READ_MAX_CHARS` (default `4000`).
+/// Enforces repository ownership (`sessions.root == scope.root`) for every supported source
+/// (`message`, `board_post`, `timeline`, `memory`, `capsule`) and clamps `max_chars` to
+/// `1..=MAX_READ_MAX_CHARS` (default `4000`).
 ///
 /// # Errors
-/// Returns an error if `scope` is invalid, `id` is malformed, the target item does not exist or
-/// belongs to another session/repository, or SQLite queries fail.
+/// Returns an error if `scope` or `req.session_id` is invalid or belongs to another repository,
+/// `id` is malformed, the target item does not exist in the target session/repository, or SQLite
+/// queries fail.
 pub fn read_item(
     db: &Connection,
     scope: RecallScope<'_>,
     req: &ContextReadRequest,
 ) -> Result<ContextReadResult> {
-    ensure_scope_valid(db, scope)?;
+    let caller_session = ensure_scope_valid(db, scope)?;
+    let target_session = match req.session_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            ensure!(!trimmed.is_empty(), "sessionId 不能为空");
+            if trimmed == caller_session.id {
+                caller_session
+            } else {
+                load_session_meta(db, scope.root, trimmed, scope.requirement)?
+                    .context("目标会话不存在或不属于当前仓库")?
+            }
+        }
+        None => caller_session,
+    };
     let max_chars = req
         .max_chars
         .unwrap_or(DEFAULT_READ_MAX_CHARS)
@@ -1330,7 +1581,7 @@ pub fn read_item(
                      FROM messages
                      WHERE id = ?1 AND requirement = ?2",
                 )?
-                .query_row(params![msg_id, scope.requirement], |r| {
+                .query_row(params![msg_id, &target_session.id], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
@@ -1342,7 +1593,7 @@ pub fn read_item(
                     ))
                 })
                 .optional()?
-                .context("消息不存在或不属于当前会话")?;
+                .context("消息不存在或不属于目标会话")?;
             let attachments: Value = serde_json::from_str(&row.3).unwrap_or_else(|_| json!([]));
             let meta = json!({
                 "authorName": row.4,
@@ -1355,6 +1606,7 @@ pub fn read_item(
                 row.1,
                 None,
                 row.6,
+                Some(target_session),
                 Some(meta),
                 &row.2,
                 req.offset_chars,
@@ -1363,8 +1615,8 @@ pub fn read_item(
         }
         RecallItemSource::BoardPost => {
             let post_id = parse_positive_i64_id(req.id.as_deref(), "board_post")?;
-            let post = crate::repo::board::get_post(db, scope.requirement, post_id)?
-                .context("公告板帖子不存在或不属于当前会话")?;
+            let post = crate::repo::board::get_post(db, &target_session.id, post_id)?
+                .context("公告板帖子不存在或不属于目标会话")?;
             let title = format!("#{} {} ({})", post.id, post.author_key, post.kind);
             let meta = json!({
                 "rev": post.rev,
@@ -1383,6 +1635,7 @@ pub fn read_item(
                 post.kind.as_str().to_owned(),
                 Some(title),
                 Some(post.created_at),
+                Some(target_session),
                 Some(meta),
                 &post.body,
                 req.offset_chars,
@@ -1399,7 +1652,7 @@ pub fn read_item(
                        ON o.timeline_id = t.id AND o.requirement = t.requirement
                      WHERE t.id = ?1 AND t.requirement = ?2",
                 )?
-                .query_row(params![tl_id, scope.requirement], |r| {
+                .query_row(params![tl_id, &target_session.id], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, Option<String>>(1)?,
@@ -1410,7 +1663,7 @@ pub fn read_item(
                     ))
                 })
                 .optional()?
-                .context("时间线记录不存在或不属于当前会话")?;
+                .context("时间线记录不存在或不属于目标会话")?;
             let full_output = row.5.as_deref().filter(|s| !s.is_empty());
             let full_output_chars = full_output.map(|s| s.chars().count());
             let (kind, rendered) = render_timeline_event(&row.4, full_output);
@@ -1427,6 +1680,7 @@ pub fn read_item(
                 kind,
                 title,
                 Some(row.3),
+                Some(target_session),
                 Some(meta),
                 &rendered,
                 req.offset_chars,
@@ -1441,6 +1695,12 @@ pub fn read_item(
                 .filter(|s| !s.is_empty())
                 .context("读取 memory 时必须提供 id")?;
             let mem = memory::get(db, scope.root, mem_id)?.context("仓库记忆不存在或不属于当前仓库")?;
+            let source_session = mem
+                .source_session_id
+                .as_deref()
+                .map(|sid| load_session_meta(db, scope.root, sid, scope.requirement))
+                .transpose()?
+                .flatten();
             let meta = json!({
                 "status": mem.status,
                 "tags": mem.tags,
@@ -1457,6 +1717,7 @@ pub fn read_item(
                 mem.kind.as_str().to_owned(),
                 Some(mem.title),
                 Some(mem.updated_at),
+                source_session,
                 Some(meta),
                 &mem.body,
                 req.offset_chars,
@@ -1466,12 +1727,12 @@ pub fn read_item(
         RecallItemSource::Capsule => {
             if let Some(raw_id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && raw_id != "current"
-                && raw_id != scope.requirement
+                && raw_id != target_session.id
             {
-                bail!("交接胶囊不属于当前会话");
+                bail!("交接胶囊不属于目标会话");
             }
-            let record = capsule::load_capsule(db, scope.requirement)?
-                .context("当前会话尚未生成交接胶囊")?;
+            let record = capsule::load_capsule(db, &target_session.id)?
+                .context("目标会话尚未生成交接胶囊")?;
             let pretty = serde_json::to_string_pretty(&record.capsule)?;
             let meta = json!({
                 "version": record.version,
@@ -1484,6 +1745,7 @@ pub fn read_item(
                 record.source.as_str().to_owned(),
                 Some(format!("session_capsule v{}", record.version)),
                 Some(record.updated_at),
+                Some(target_session),
                 Some(meta),
                 &pretty,
                 req.offset_chars,
@@ -1765,7 +2027,7 @@ mod tests {
             assert_eq!(res.hits.len(), 1);
             assert!(res.hits[0].snippet.contains("in s-a1"));
 
-            // Cross-session read_item and cross-repo memory read_item are rejected.
+            // Cross-session read_item without session_id and cross-repo memory read_item are rejected.
             assert!(
                 read_item(
                     db,
@@ -1773,6 +2035,7 @@ mod tests {
                     &ContextReadRequest {
                         source: RecallItemSource::Message,
                         id: Some(a2_msg_id.to_string()),
+                        session_id: None,
                         offset_chars: 0,
                         max_chars: None,
                     },
@@ -1786,6 +2049,7 @@ mod tests {
                     &ContextReadRequest {
                         source: RecallItemSource::Memory,
                         id: Some(mem_b.id.clone()),
+                        session_id: None,
                         offset_chars: 0,
                         max_chars: None,
                     },
@@ -1912,6 +2176,7 @@ mod tests {
                     &ContextReadRequest {
                         source: RecallItemSource::Message,
                         id: Some(msg_id.to_string()),
+                        session_id: None,
                         offset_chars: offset,
                         max_chars: Some(17),
                     },
@@ -1940,6 +2205,7 @@ mod tests {
                 &ContextReadRequest {
                     source: RecallItemSource::Message,
                     id: Some(msg_id.to_string()),
+                    session_id: None,
                     offset_chars: 99_999,
                     max_chars: Some(100),
                 },
@@ -1956,6 +2222,7 @@ mod tests {
                 &ContextReadRequest {
                     source: RecallItemSource::BoardPost,
                     id: Some(post.id.to_string()),
+                    session_id: None,
                     offset_chars: 0,
                     max_chars: None,
                 },
@@ -1968,6 +2235,7 @@ mod tests {
                 &ContextReadRequest {
                     source: RecallItemSource::Timeline,
                     id: Some(tl_id.to_string()),
+                    session_id: None,
                     offset_chars: 0,
                     max_chars: None,
                 },
@@ -1980,6 +2248,7 @@ mod tests {
                 &ContextReadRequest {
                     source: RecallItemSource::Memory,
                     id: Some(mem.id),
+                    session_id: None,
                     offset_chars: 0,
                     max_chars: None,
                 },
@@ -1992,6 +2261,7 @@ mod tests {
                 &ContextReadRequest {
                     source: RecallItemSource::Capsule,
                     id: None,
+                    session_id: None,
                     offset_chars: 0,
                     max_chars: Some(99_999),
                 },
@@ -2394,6 +2664,7 @@ mod tests {
                     &ContextReadRequest {
                         source: RecallItemSource::Timeline,
                         id: Some(verify_id.to_string()),
+                        session_id: None,
                         offset_chars: offset,
                         max_chars: Some(311),
                     },
@@ -2439,7 +2710,7 @@ mod tests {
             assert_eq!(event_only_hit.hits[0].id, verify_id.to_string());
             assert_eq!(event_only_hit.hits[0].total_chars, total_chars.unwrap());
 
-            // 6. Cross-session & cross-repo timeline output reads are strictly rejected.
+            // 6. Cross-session (without session_id) & cross-repo timeline output reads are strictly rejected.
             for forbidden_id in [s_a2_id, s_b1_id] {
                 assert!(
                     read_item(
@@ -2448,12 +2719,355 @@ mod tests {
                         &ContextReadRequest {
                             source: RecallItemSource::Timeline,
                             id: Some(forbidden_id.to_string()),
+                            session_id: None,
                             offset_chars: 0,
                             max_chars: None,
                         },
                     )
                     .is_err()
                 );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn repository_scope_cross_session_search_and_read_enforce_same_root_boundary() -> Result<()> {
+        let (_dir, st) = setup_state()?;
+        st.write_silent(|db| {
+            // Update s-a2 metadata to verify session metadata returned in cross-session hits.
+            db.execute(
+                "UPDATE sessions SET goal = '历史迁移会话', state = 'merged', branch = 'feat/recall' WHERE id = 's-a2'",
+                [],
+            )?;
+            let a2_long_msg = format!(
+                "{}CrossSessionNeedle::RepoA 历史对话详细片段🚀短词死锁\n{}",
+                "历史对话前缀。".repeat(30),
+                "历史对话后缀。".repeat(30),
+            );
+            db.execute(
+                "INSERT INTO messages(requirement, role, content, created_at) VALUES
+                   ('s-a1', 'user', 'CrossSessionNeedle::RepoA 当前会话消息', 100),
+                   ('s-a2', 'assistant', ?1, 200),
+                   ('s-b1', 'user', 'CrossSessionNeedle::RepoA 跨仓库绝不可泄露 短词死锁', 300)",
+                params![a2_long_msg],
+            )?;
+            let a2_msg_id: i64 = db.query_row(
+                "SELECT id FROM messages WHERE requirement = 's-a2'",
+                [],
+                |r| r.get(0),
+            )?;
+            let b1_msg_id: i64 = db.query_row(
+                "SELECT id FROM messages WHERE requirement = 's-b1'",
+                [],
+                |r| r.get(0),
+            )?;
+
+            let a2_post = board::create_post(
+                db,
+                &BoardPostInput {
+                    requirement: "s-a2".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Decision,
+                    body: "CrossSessionNeedle::RepoA 历史公告板裁决 短词死锁".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &BoardCircuitLimits::default(),
+            )?;
+            let b1_post = board::create_post(
+                db,
+                &BoardPostInput {
+                    requirement: "s-b1".into(),
+                    rev: Some(1),
+                    author_kind: BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: BoardPostKind::Decision,
+                    body: "CrossSessionNeedle::RepoA 跨仓库公告板".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &BoardCircuitLimits::default(),
+            )?;
+
+            let a2_verify_id = crate::repo::log_with_output(
+                db,
+                "s-a2",
+                None,
+                Some("verify-a2"),
+                &json!({"kind": "verification", "status": "failed", "command": "cargo test"}),
+                Some("CrossSessionNeedle::RepoA 历史验证日志完整堆栈 短词死锁"),
+            )?;
+            let a2_cmd_id = crate::repo::log_with_output(
+                db,
+                "s-a2",
+                Some("t-old"),
+                Some("att-old"),
+                &json!({"kind": "command", "command": "cargo check"}),
+                Some("CrossSessionNeedle::RepoA 历史命令输出"),
+            )?;
+            let b1_verify_id = crate::repo::log_with_output(
+                db,
+                "s-b1",
+                None,
+                Some("verify-b1"),
+                &json!({"kind": "verification", "status": "failed"}),
+                Some("CrossSessionNeedle::RepoA 跨仓库验证日志"),
+            )?;
+
+            let _mem_a = memory::create(
+                db,
+                "/repo-a",
+                &CreateRepoMemoryInput {
+                    kind: RepoMemoryKind::Pitfall,
+                    title: "CrossSessionNeedle::RepoA 仓库记忆".into(),
+                    body: "同仓库长期记忆正文 短词死锁".into(),
+                    tags: vec!["recall".into()],
+                    pinned: false,
+                    status: Some(RepoMemoryStatus::Active),
+                    source_session_id: Some("s-a2".into()),
+                    source_post_id: Some(a2_post.id),
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+            let _mem_b = memory::create(
+                db,
+                "/repo-b",
+                &CreateRepoMemoryInput {
+                    kind: RepoMemoryKind::Pitfall,
+                    title: "CrossSessionNeedle::RepoA 跨仓库记忆".into(),
+                    body: "绝不可跨仓库泄露".into(),
+                    tags: vec![],
+                    pinned: false,
+                    status: Some(RepoMemoryStatus::Active),
+                    source_session_id: Some("s-b1".into()),
+                    source_post_id: None,
+                    supersedes_id: None,
+                    author_kind: None,
+                    author_key: None,
+                },
+            )?;
+
+            let _a2_cap = capsule::save_capsule(
+                db,
+                "s-a2",
+                CapsuleSource::Deterministic,
+                &SessionCapsule {
+                    goal: "历史胶囊目标".into(),
+                    ..SessionCapsule::default()
+                },
+            )?;
+            let _b1_cap = capsule::save_capsule(
+                db,
+                "s-b1",
+                CapsuleSource::Deterministic,
+                &SessionCapsule {
+                    goal: "跨仓库胶囊".into(),
+                    ..SessionCapsule::default()
+                },
+            )?;
+
+            let scope_a1 = RecallScope {
+                root: "/repo-a",
+                requirement: "s-a1",
+            };
+
+            // Default scope ("session") returns only s-a1 message + /repo-a active memory.
+            let sess_only = search(
+                db,
+                scope_a1,
+                &ContextSearchQuery {
+                    query: "CrossSessionNeedle::RepoA".into(),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(sess_only.scope, RecallSearchScope::Session);
+            assert_eq!(sess_only.hits.len(), 2);
+            assert!(
+                sess_only
+                    .hits
+                    .iter()
+                    .any(|h| h.source == RecallItemSource::Message && h.session_id.as_deref() == Some("s-a1"))
+            );
+
+            // Repository scope returns s-a1 + s-a2 across all 5 buckets, never leaking /repo-b.
+            let repo_wide = search(
+                db,
+                scope_a1,
+                &ContextSearchQuery {
+                    query: "CrossSessionNeedle::RepoA".into(),
+                    scope: RecallSearchScope::Repository,
+                    limit: Some(20),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(repo_wide.scope, RecallSearchScope::Repository);
+            assert!(repo_wide.used_fts);
+            assert_eq!(repo_wide.hits.len(), 6, "hits={:?}", repo_wide.hits);
+            for hit in &repo_wide.hits {
+                assert_ne!(hit.session_id.as_deref(), Some("s-b1"));
+                assert!(!hit.snippet.contains("跨仓库"));
+            }
+            let a2_board_hit = repo_wide
+                .hits
+                .iter()
+                .find(|h| h.source == RecallItemSource::BoardPost && h.id == a2_post.id.to_string())
+                .expect("s-a2 board hit");
+            assert_eq!(a2_board_hit.session_id.as_deref(), Some("s-a2"));
+            let a2_meta = a2_board_hit.session.as_ref().expect("session meta");
+            assert_eq!(a2_meta.id, "s-a2");
+            assert_eq!(a2_meta.goal, "历史迁移会话");
+            assert_eq!(a2_meta.state, "merged");
+            assert_eq!(a2_meta.branch, "feat/recall");
+            assert!(!a2_meta.current);
+
+            // Short-term fallback also works across same-repository sessions without leaking /repo-b.
+            let short_repo = search(
+                db,
+                scope_a1,
+                &ContextSearchQuery {
+                    query: "死锁".into(),
+                    scope: RecallSearchScope::Repository,
+                    limit: Some(20),
+                    ..Default::default()
+                },
+            )?;
+            assert!(!short_repo.used_fts);
+            assert_eq!(short_repo.hits.len(), 4);
+            assert!(short_repo.hits.iter().all(|h| h.session_id.as_deref() == Some("s-a2")));
+
+            // Paginated lossless context_read with explicit same-repo session_id succeeds for all sources.
+            let mut reassembled = String::new();
+            let mut offset = 0usize;
+            loop {
+                let page = read_item(
+                    db,
+                    scope_a1,
+                    &ContextReadRequest {
+                        source: RecallItemSource::Message,
+                        id: Some(a2_msg_id.to_string()),
+                        session_id: Some("s-a2".into()),
+                        offset_chars: offset,
+                        max_chars: Some(43),
+                    },
+                )?;
+                assert_eq!(page.session_id.as_deref(), Some("s-a2"));
+                assert_eq!(
+                    page.session.as_ref().map(|s| (s.goal.as_str(), s.current)),
+                    Some(("历史迁移会话", false))
+                );
+                reassembled.push_str(&page.content);
+                match page.next_offset {
+                    Some(next) => offset = next,
+                    None => break,
+                }
+            }
+            assert_eq!(reassembled, a2_long_msg);
+
+            let a2_bp = read_item(
+                db,
+                scope_a1,
+                &ContextReadRequest {
+                    source: RecallItemSource::BoardPost,
+                    id: Some(a2_post.id.to_string()),
+                    session_id: Some("s-a2".into()),
+                    offset_chars: 0,
+                    max_chars: None,
+                },
+            )?;
+            assert!(a2_bp.content.contains("历史公告板裁决"));
+
+            let a2_tl = read_item(
+                db,
+                scope_a1,
+                &ContextReadRequest {
+                    source: RecallItemSource::Timeline,
+                    id: Some(a2_verify_id.to_string()),
+                    session_id: Some("s-a2".into()),
+                    offset_chars: 0,
+                    max_chars: None,
+                },
+            )?;
+            assert!(a2_tl.content.contains("历史验证日志完整堆栈"));
+
+            let a2_cmd = read_item(
+                db,
+                scope_a1,
+                &ContextReadRequest {
+                    source: RecallItemSource::Timeline,
+                    id: Some(a2_cmd_id.to_string()),
+                    session_id: Some("s-a2".into()),
+                    offset_chars: 0,
+                    max_chars: None,
+                },
+            )?;
+            assert!(a2_cmd.content.contains("历史命令输出"));
+
+            let a2_cap = read_item(
+                db,
+                scope_a1,
+                &ContextReadRequest {
+                    source: RecallItemSource::Capsule,
+                    id: None,
+                    session_id: Some("s-a2".into()),
+                    offset_chars: 0,
+                    max_chars: None,
+                },
+            )?;
+            assert!(a2_cap.content.contains("历史胶囊目标"));
+            assert_eq!(a2_cap.session_id.as_deref(), Some("s-a2"));
+
+            // Cross-repo session_id is strictly rejected across all item sources.
+            for req in [
+                ContextReadRequest {
+                    source: RecallItemSource::Message,
+                    id: Some(b1_msg_id.to_string()),
+                    session_id: Some("s-b1".into()),
+                    offset_chars: 0,
+                    max_chars: None,
+                },
+                ContextReadRequest {
+                    source: RecallItemSource::BoardPost,
+                    id: Some(b1_post.id.to_string()),
+                    session_id: Some("s-b1".into()),
+                    offset_chars: 0,
+                    max_chars: None,
+                },
+                ContextReadRequest {
+                    source: RecallItemSource::Timeline,
+                    id: Some(b1_verify_id.to_string()),
+                    session_id: Some("s-b1".into()),
+                    offset_chars: 0,
+                    max_chars: None,
+                },
+                ContextReadRequest {
+                    source: RecallItemSource::Capsule,
+                    id: None,
+                    session_id: Some("s-b1".into()),
+                    offset_chars: 0,
+                    max_chars: None,
+                },
+            ] {
+                assert!(
+                    read_item(db, scope_a1, &req).is_err(),
+                    "cross-repo read must be rejected: {req:?}"
+                );
+            }
+
+            for &s in RecallSearchScope::ALL {
+                assert_eq!(RecallSearchScope::from_str(s.as_str())?, s);
             }
             Ok(())
         })

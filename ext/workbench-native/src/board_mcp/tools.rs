@@ -15,7 +15,7 @@ use crate::{
         },
         context_recall::{
             self, ContextReadRequest, ContextSearchQuery, RecallItemSource, RecallScope,
-            RecallSearchSource,
+            RecallSearchScope, RecallSearchSource,
         },
         memory::{
             self, ProposeRepoMemoryInput, RepoMemoryKind, RepoMemoryQuery, RepoMemoryStatus,
@@ -81,6 +81,8 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
     let all_kinds: Vec<&str> = BoardPostKind::ALL.iter().map(|k| k.as_str()).collect();
     let all_memory_kinds: Vec<&str> = RepoMemoryKind::ALL.iter().map(|k| k.as_str()).collect();
     let all_memory_statuses: Vec<&str> = RepoMemoryStatus::ALL.iter().map(|s| s.as_str()).collect();
+    let all_recall_search_scopes: Vec<&str> =
+        RecallSearchScope::ALL.iter().map(|s| s.as_str()).collect();
     let all_recall_search_sources: Vec<&str> =
         RecallSearchSource::ALL.iter().map(|s| s.as_str()).collect();
     let all_recall_item_sources: Vec<&str> =
@@ -406,7 +408,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
 
     tools.push(json!({
         "name": "context_search",
-        "description": "Search lossless historical session records (messages, board posts, verification/timeline events) and active repository memories within the current session and repository scope. Uses FTS5 trigram search with automatic short-term fallback.",
+        "description": "Search lossless historical session records (messages, board posts, verification/timeline events) and active repository memories within the current session (scope=\"session\", default) or across all sessions in the current repository (scope=\"repository\"). Uses FTS5 trigram search with automatic short-term fallback.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -415,6 +417,11 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     "minLength": 1,
                     "maxLength": context_recall::MAX_QUERY_CHARS,
                     "description": "Search query text (supports CJK, English, code symbols, and short 1-2 character terms)."
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": all_recall_search_scopes,
+                    "description": "Search scope: \"session\" (default, current session plus repository memories) or \"repository\" (cross-session search across all sessions in the current repository)."
                 },
                 "sources": {
                     "type": "array",
@@ -458,7 +465,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
 
     tools.push(json!({
         "name": "context_read",
-        "description": "Read the full lossless content of a specific session record, repository memory, or current session capsule with UTF-8 character pagination.",
+        "description": "Read the full lossless content of a specific session record, repository memory, or session capsule with UTF-8 character pagination. Pass optional sessionId to read historical records from another session in the same repository.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -471,6 +478,11 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     "type": "string",
                     "minLength": 1,
                     "description": "Record identifier returned by context_search (required for message, board_post, timeline, memory; optional for capsule)."
+                },
+                "sessionId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional session ID within the same repository to read historical records from. Defaults to the current session."
                 },
                 "offsetChars": {
                     "type": "integer",
@@ -589,6 +601,8 @@ struct MemoryProposeToolArgs {
 struct ContextSearchToolArgs {
     query: String,
     #[serde(default)]
+    scope: RecallSearchScope,
+    #[serde(default)]
     sources: Vec<RecallSearchSource>,
     limit: Option<usize>,
     #[serde(alias = "before_id")]
@@ -603,6 +617,8 @@ struct ContextReadToolArgs {
     source: RecallItemSource,
     #[serde(default)]
     id: Option<String>,
+    #[serde(default, alias = "session_id")]
+    session_id: Option<String>,
     #[serde(default, alias = "offset_chars")]
     offset_chars: usize,
     #[serde(alias = "max_chars")]
@@ -1158,6 +1174,7 @@ fn exec_context_search(
 
     let query = ContextSearchQuery {
         query: args.query,
+        scope: args.scope,
         sources: args.sources,
         limit: args.limit,
         before_id: args.before_id,
@@ -1187,6 +1204,13 @@ fn exec_context_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value)
     if args.id.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Ok(tool_err("context_read 参数无效: id 不能为空字符串"));
     }
+    if args
+        .session_id
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Ok(tool_err("context_read 参数无效: sessionId 不能为空字符串"));
+    }
     if let Some(max_chars) = args.max_chars
         && !(1..=context_recall::MAX_READ_MAX_CHARS).contains(&max_chars)
     {
@@ -1198,6 +1222,7 @@ fn exec_context_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value)
     let req = ContextReadRequest {
         source: args.source,
         id: args.id,
+        session_id: args.session_id,
         offset_chars: args.offset_chars,
         max_chars: args.max_chars,
     };

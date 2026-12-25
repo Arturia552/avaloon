@@ -11,9 +11,9 @@ import {
   type NativeFederationSnapshotStore,
   type NativeSnapshotSessionRepoInput
 } from '../../shared/nativeEngines';
-import {isRequirementActive,repoBasename,type RepoSnapshot,type RepoStore,type SessionSearchHit,type SessionSearchQuery} from '../store/repoStore';
+import {isRequirementActive,repoBasename,type RepoSnapshot,type RepoStore,type SessionSearchHit,type SessionSearchMatchSource,type SessionSearchQuery} from '../store/repoStore';
 import type {PeerStore} from '../store/peerStore';
-import {reqStatusTone,requirementInlineStatus} from './RepoSidebar';
+import {reqStatusTone,requirementInlineStatus,searchMatchSourceMeta} from './RepoSidebar';
 import {requirementActivity} from './inspectorShared';
 
 export type PaletteCategory='all'|'sessions'|'actions'|'repos';
@@ -36,6 +36,7 @@ type PaletteEntryMeta={
   icon?:SymbolName;
   tone?:SemanticTone;
   activity?:StatusDotProps['activity'];
+  matchSource?:SessionSearchMatchSource;
   badge?:string;
   shortcut?:string;
   run:()=>void;
@@ -328,6 +329,7 @@ function CommandPaletteContent(p:{
         items.push({id,label:hit.title,group:'会话'});
         meta.set(id,{
           kind:'session',title:hit.title,subtitle:hit.subtitle,tone:reqStatusTone(hit.state),activity:requirementActivity(hit.state),
+          matchSource:hit.matchSource,
           badge:federated() && src.pcName?src.pcName+' / '+repo:repo,
           run:()=>{
             const terms=platform.desktop?tokens():undefined;
@@ -403,9 +405,9 @@ function CommandPaletteContent(p:{
     }}>
         <Command
           ref={ref=>{cmdRef=ref;}}
-          accessibilityLabel="搜索会话、仓库或命令"
-          searchAccessibilityLabel="搜索会话、仓库或命令"
-          placeholder="搜索会话、消息、仓库或命令"
+          accessibilityLabel="搜索会话、消息、公告板、记忆或命令"
+          searchAccessibilityLabel="搜索会话、消息、公告板、记忆或命令"
+          placeholder="搜索会话、消息、公告板、记忆或命令"
           searchable
           filterable={false}
           loading={built().searching}
@@ -444,6 +446,7 @@ function CommandPaletteContent(p:{
           </View>}
           renderItem={entry=>{
             const info=()=>built().meta.get(entry.id);
+            const sourceBadge=()=>searchMatchSourceMeta(info()?.matchSource);
             const shortcutText=()=>entry.shortcutLabel || (info()?.shortcut?keymap.label(info()!.shortcut!):'');
             return <If when={info()}>{item=><View class="flex-row items-center gap-3" style={{minWidth:0}}>
               <View class="w-5 items-center justify-center shrink-0">
@@ -459,13 +462,23 @@ function CommandPaletteContent(p:{
                   tokens={tokens()}
                   class="text-foreground"
                   style={{...dialogStyles.label,numberOfLines:1,textOverflow:'ellipsis'}}/>
-                <If when={!!item().subtitle}>
-                  <HighlightedText
-                    text={item().subtitle}
-                    tokens={tokens()}
-                    class={captionClass}
-                    hitClass="font-semibold text-foreground"
-                    style={{...dialogStyles.description,numberOfLines:1,textOverflow:'ellipsis'}}/>
+                <If when={!!sourceBadge() || !!item().subtitle}>
+                  <View class="flex-row items-center gap-1" style={{minWidth:0}}>
+                    <If when={sourceBadge()}>
+                      {src=><View testID={'palette-match-source-'+item().matchSource}
+                        class={`shrink-0 px-1 rounded ${src().bg}`}>
+                        <Text class={`${typeClass.micro} font-medium ${src().text}`}>{src().label}</Text>
+                      </View>}
+                    </If>
+                    <If when={!!item().subtitle}>
+                      <HighlightedText
+                        text={item().subtitle}
+                        tokens={tokens()}
+                        class={`flex-1 ${captionClass}`}
+                        hitClass="font-semibold text-foreground"
+                        style={{...dialogStyles.description,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}/>
+                    </If>
+                  </View>
                 </If>
               </View>
               <View class="flex-row items-center gap-2 shrink-0">

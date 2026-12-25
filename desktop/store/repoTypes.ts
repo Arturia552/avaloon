@@ -144,8 +144,12 @@ export type RepoSnapshotDelta={
 };
 export type RepoSnapshotResponse=RepoSnapshot|RepoSnapshotUnchanged|RepoSnapshotDelta;
 
+export type SessionSearchMatchSource='metadata'|'message'|'board'|'timeline'|'memory';
 export type SessionSearchQuery={roots:{root:string;branch:string}[];pcName:string;tokens:string[];limit:number};
-export type SessionSearchHit={root:string;id:string;state:string;title:string;subtitle:string;score:number;rank:number;order:number};
+export type SessionSearchHit={
+  root:string;id:string;state:string;title:string;subtitle:string;score:number;rank:number;order:number;
+  matchSource?:SessionSearchMatchSource;
+};
 
 export type SourceTarget='candidate'|'workspace';
 export type SourceReadResponse={content:string;target:SourceTarget;writable:boolean};

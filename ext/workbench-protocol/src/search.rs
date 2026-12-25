@@ -162,6 +162,36 @@ impl SearchQuery {
     }
 }
 
+/// Corpus bucket that produced the primary match and snippet for a [`SearchHit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMatchSource {
+    /// Matched session metadata (title/goal, status label, repo basename, machine name, or branch).
+    Metadata,
+    /// Matched session chat message content.
+    Message,
+    /// Matched session coordination board post content.
+    Board,
+    /// Matched session timeline event or full verification/command output content.
+    Timeline,
+    /// Matched active repository memory (title, body, or tags).
+    Memory,
+}
+
+impl SearchMatchSource {
+    /// Returns the canonical wire string (`"metadata"`, `"message"`, `"board"`, `"timeline"`, or `"memory"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Metadata => "metadata",
+            Self::Message => "message",
+            Self::Board => "board",
+            Self::Timeline => "timeline",
+            Self::Memory => "memory",
+        }
+    }
+}
+
 /// Ranked session search result matching JS `SessionSearchHit`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,12 +207,16 @@ pub struct SearchHit {
     pub title: String,
     /// Matched snippet, status label, or `"暂无消息记录"`.
     pub subtitle: String,
-    /// `0` when all tokens match session metadata, `1` when message history is required.
+    /// `0` when all tokens match session metadata, `1` when content buckets are required.
     pub score: u8,
     /// Status priority group rank (`0..=3`).
     pub rank: u8,
     /// Monotonic traversal ordinal preserving deterministic tie-breaking.
     pub order: usize,
+    /// Matched corpus source (`"metadata"`, `"message"`, `"board"`, `"timeline"`, or `"memory"`),
+    /// omitted when the query has no tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_source: Option<SearchMatchSource>,
 }
 
 /// Lightweight borrowed session metadata yielded in newest-first order by a [`SessionSearchSource`].
@@ -199,7 +233,7 @@ pub struct SessionRecord<'a> {
     pub review: CandidateReviewState,
 }
 
-/// Lazy newest-first message stream for a single session.
+/// Lazy newest-first message and supplemental corpus stream for a single session.
 pub trait MessageCursor<E> {
     /// Visits message bodies for the current session from newest to oldest.
     ///
@@ -211,6 +245,21 @@ pub trait MessageCursor<E> {
         &mut self,
         visit: &mut dyn FnMut(&str) -> std::result::Result<ControlFlow<()>, E>,
     ) -> std::result::Result<(), E>;
+
+    /// Visits searchable content entries across corpus buckets (`message`, `board`, `timeline`,
+    /// `memory`) in priority and recency order.
+    ///
+    /// Default implementation delegates to [`Self::for_each_message`] tagged with
+    /// [`SearchMatchSource::Message`].
+    ///
+    /// # Errors
+    /// Returns the storage error if reading an entry fails.
+    fn for_each_entry(
+        &mut self,
+        visit: &mut dyn FnMut(SearchMatchSource, &str) -> std::result::Result<ControlFlow<()>, E>,
+    ) -> std::result::Result<(), E> {
+        self.for_each_message(&mut |body| visit(SearchMatchSource::Message, body))
+    }
 }
 
 /// Callback invoked by [`SessionSearchSource::for_each_session`] for each session record.
@@ -501,6 +550,7 @@ pub fn search_sessions<S: SessionSearchSource>(
     let mut hits: Vec<SearchHit> = Vec::with_capacity(limit.min(16));
     let mut scratch = SearchScratch {
         metadata: String::new(),
+        meta_covered: vec![false; tokens.len()],
         covered: vec![false; tokens.len()],
     };
     let mut order = 0usize;
@@ -539,7 +589,94 @@ struct RootSearchContext<'a> {
 
 struct SearchScratch {
     metadata: String,
+    meta_covered: Vec<bool>,
     covered: Vec<bool>,
+}
+
+fn scan_metadata_preview<E>(
+    tokens: &[String],
+    messages: &mut dyn MessageCursor<E>,
+) -> std::result::Result<Option<String>, E> {
+    let mut selected: Option<String> = None;
+    messages.for_each_message(&mut |body| {
+        if tokens.is_empty() {
+            selected = Some(body.to_owned());
+            return Ok(ControlFlow::Break(()));
+        }
+        let lower = to_lowercase_cow(body);
+        let full = tokens.iter().all(|tok| lower.contains(tok.as_str()));
+        if full || selected.is_none() {
+            selected = Some(body.to_owned());
+        }
+        if full {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    })?;
+    Ok(selected)
+}
+
+fn scan_content_entries<E>(
+    tokens: &[String],
+    messages: &mut dyn MessageCursor<E>,
+    scratch: &mut SearchScratch,
+) -> std::result::Result<Option<(SearchMatchSource, String)>, E> {
+    let mut selected: Option<(SearchMatchSource, String)> = None;
+    let mut best_rank: (u8, usize) = (0, 0);
+
+    messages.for_each_entry(&mut |source, body| {
+        let lower = to_lowercase_cow(body);
+        let mut full = true;
+        let mut covers_uncovered = true;
+        let mut matched_count = 0usize;
+        let mut uncovered_matched_count = 0usize;
+
+        for (idx, token) in tokens.iter().enumerate() {
+            let found = lower.contains(token.as_str());
+            if found {
+                matched_count += 1;
+                if !scratch.meta_covered[idx] {
+                    uncovered_matched_count += 1;
+                }
+                scratch.covered[idx] = true;
+            } else {
+                full = false;
+                if !scratch.meta_covered[idx] {
+                    covers_uncovered = false;
+                }
+            }
+        }
+
+        let tier = if full {
+            3
+        } else if covers_uncovered {
+            2
+        } else if uncovered_matched_count > 0 {
+            1
+        } else {
+            0
+        };
+        let rank_metric = if tier == 1 {
+            uncovered_matched_count
+        } else {
+            matched_count
+        };
+        if tier > 0 && (tier, rank_metric) > best_rank {
+            best_rank = (tier, rank_metric);
+            selected = Some((source, body.to_owned()));
+        }
+        if full || covers_uncovered {
+            Ok(ControlFlow::Break(()))
+        } else {
+            Ok(ControlFlow::Continue(()))
+        }
+    })?;
+
+    if !scratch.covered.iter().all(|&seen| seen) {
+        return Ok(None);
+    }
+    Ok(selected)
 }
 
 fn evaluate_session<E>(
@@ -575,9 +712,10 @@ fn evaluate_session<E>(
         scratch.metadata.push_str(to_lowercase_cow(status).as_ref());
         scratch.metadata.push_str(ctx.root_meta);
         let mut all_meta = true;
-        for (token, seen) in ctx.tokens.iter().zip(&mut scratch.covered) {
+        for (idx, token) in ctx.tokens.iter().enumerate() {
             let matched = scratch.metadata.contains(token.as_str());
-            *seen = matched;
+            scratch.meta_covered[idx] = matched;
+            scratch.covered[idx] = matched;
             all_meta &= matched;
         }
         u8::from(!all_meta)
@@ -588,35 +726,19 @@ fn evaluate_session<E>(
         return Ok(());
     }
 
-    let mut selected: Option<String> = None;
-    messages.for_each_message(&mut |body| {
-        if ctx.tokens.is_empty() {
-            selected = Some(body.to_owned());
-            return Ok(ControlFlow::Break(()));
-        }
-        let lower = to_lowercase_cow(body);
-        let mut full = true;
-        for (token, seen) in ctx.tokens.iter().zip(&mut scratch.covered) {
-            if !full && *seen {
-                continue;
-            }
-            let found = lower.contains(token.as_str());
-            *seen |= found;
-            full &= found;
-        }
-        if full || selected.is_none() {
-            selected = Some(body.to_owned());
-        }
-        if full {
-            Ok(ControlFlow::Break(()))
-        } else {
-            Ok(ControlFlow::Continue(()))
-        }
-    })?;
-
-    if !ctx.tokens.is_empty() && !scratch.covered.iter().all(|&seen| seen) {
-        return Ok(());
-    }
+    let (selected, match_source) = if ctx.tokens.is_empty() {
+        (scan_metadata_preview(ctx.tokens, messages)?, None)
+    } else if score == 0 {
+        (
+            scan_metadata_preview(ctx.tokens, messages)?,
+            Some(SearchMatchSource::Metadata),
+        )
+    } else {
+        let Some((source, body)) = scan_content_entries(ctx.tokens, messages, scratch)? else {
+            return Ok(());
+        };
+        (Some(body), Some(source))
+    };
 
     let subtitle = match selected.as_deref() {
         None | Some("") if status.is_empty() => "暂无消息记录".to_owned(),
@@ -634,6 +756,7 @@ fn evaluate_session<E>(
             score,
             rank,
             order: ordinal,
+            match_source,
         },
     );
     hits.truncate(ctx.limit);
@@ -851,4 +974,228 @@ fn utf16_floor_end_byte_index(s: &str, byte_start: usize, max_utf16: usize) -> u
         byte_end = byte_start + rel_idx + ch.len_utf8();
     }
     byte_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CandidateReviewState, MessageCursor, SearchHit, SearchMatchSource, SearchQuery, SearchRoot,
+        SessionRecord, SessionSearchSource, SessionVisitor, search_sessions,
+    };
+    use serde_json::json;
+    use std::{convert::Infallible, ops::ControlFlow};
+
+    struct MultiBucketSession {
+        id: &'static str,
+        goal: &'static str,
+        state: &'static str,
+        messages: Vec<&'static str>,
+        entries: Vec<(SearchMatchSource, &'static str)>,
+    }
+
+    struct MultiBucketCursor<'a> {
+        messages: &'a [&'static str],
+        entries: &'a [(SearchMatchSource, &'static str)],
+    }
+
+    impl MessageCursor<Infallible> for MultiBucketCursor<'_> {
+        fn for_each_message(
+            &mut self,
+            visit: &mut dyn FnMut(&str) -> Result<ControlFlow<()>, Infallible>,
+        ) -> Result<(), Infallible> {
+            for &msg in self.messages {
+                if visit(msg)?.is_break() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn for_each_entry(
+            &mut self,
+            visit: &mut dyn FnMut(SearchMatchSource, &str) -> Result<ControlFlow<()>, Infallible>,
+        ) -> Result<(), Infallible> {
+            for &(source, text) in self.entries {
+                if visit(source, text)?.is_break() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct MultiBucketSource {
+        root: &'static str,
+        sessions: Vec<MultiBucketSession>,
+    }
+
+    impl SessionSearchSource for MultiBucketSource {
+        type Error = Infallible;
+
+        fn for_each_session(
+            &mut self,
+            root: &str,
+            visit: &mut SessionVisitor<'_, Self::Error>,
+        ) -> Result<(), Self::Error> {
+            if root != self.root {
+                return Ok(());
+            }
+            for s in &self.sessions {
+                let mut cursor = MultiBucketCursor {
+                    messages: &s.messages,
+                    entries: &s.entries,
+                };
+                visit(
+                    SessionRecord {
+                        id: s.id,
+                        goal: s.goal,
+                        state: s.state,
+                        review: CandidateReviewState::Idle,
+                    },
+                    &mut cursor,
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn search_hit_match_source_serde_is_backward_compatible() {
+        // Legacy payload without matchSource deserializes cleanly with match_source = None.
+        let legacy_json = json!({
+            "root": "/repo",
+            "id": "s1",
+            "state": "running",
+            "title": "标题",
+            "subtitle": "摘录",
+            "score": 1,
+            "rank": 1,
+            "order": 0
+        });
+        let parsed: SearchHit = serde_json::from_value(legacy_json).expect("legacy SearchHit");
+        assert_eq!(parsed.match_source, None);
+        let reserialized = serde_json::to_value(&parsed).expect("serialize legacy hit");
+        assert!(reserialized.get("matchSource").is_none());
+
+        for (variant, expected) in [
+            (SearchMatchSource::Metadata, "metadata"),
+            (SearchMatchSource::Message, "message"),
+            (SearchMatchSource::Board, "board"),
+            (SearchMatchSource::Timeline, "timeline"),
+            (SearchMatchSource::Memory, "memory"),
+        ] {
+            assert_eq!(variant.as_str(), expected);
+            let mut hit = parsed.clone();
+            hit.match_source = Some(variant);
+            let serialized = serde_json::to_value(&hit).expect("serialize matchSource hit");
+            assert_eq!(serialized["matchSource"], json!(expected));
+            let roundtrip: SearchHit = serde_json::from_value(serialized).expect("roundtrip hit");
+            assert_eq!(roundtrip.match_source, Some(variant));
+        }
+    }
+
+    #[test]
+    fn search_sessions_attributes_match_source_across_metadata_and_content_buckets() {
+        let mut source = MultiBucketSource {
+            root: "/repo",
+            sessions: vec![
+                MultiBucketSession {
+                    id: "s-meta",
+                    goal: "重构缓存引擎",
+                    state: "running",
+                    messages: vec!["普通最新消息"],
+                    entries: vec![(SearchMatchSource::Message, "普通最新消息")],
+                },
+                MultiBucketSession {
+                    id: "s-board",
+                    goal: "重构公告板",
+                    state: "draft",
+                    messages: vec!["开始重构对话"],
+                    entries: vec![
+                        (SearchMatchSource::Message, "开始重构对话"),
+                        (SearchMatchSource::Board, "契约要求：禁止跨越仓库边界 deadlock_guard"),
+                    ],
+                },
+                MultiBucketSession {
+                    id: "s-timeline",
+                    goal: "修复验证流水线",
+                    state: "failed",
+                    messages: vec!["启动验证"],
+                    entries: vec![
+                        (SearchMatchSource::Message, "启动验证"),
+                        (SearchMatchSource::Timeline, "cargo test panic: StackOverflow::E77"),
+                    ],
+                },
+                MultiBucketSession {
+                    id: "s-memory",
+                    goal: "长期架构约定",
+                    state: "merged",
+                    messages: vec![],
+                    entries: vec![
+                        (SearchMatchSource::Memory, "Schema132 [sqlite] - 保持 5 张 FTS5 索引表"),
+                    ],
+                },
+                MultiBucketSession {
+                    id: "s-cross",
+                    goal: "跨桶多词检索",
+                    state: "draft",
+                    messages: vec!["消息命中 alpha_word"],
+                    entries: vec![
+                        (SearchMatchSource::Message, "消息命中 alpha_word"),
+                        (SearchMatchSource::Board, "公告板命中 beta_word"),
+                    ],
+                },
+            ],
+        };
+
+        let make_query = |tokens: &[&str]| SearchQuery {
+            roots: vec![SearchRoot {
+                root: "/repo".into(),
+                branch: "main".into(),
+            }],
+            pc_name: String::new(),
+            tokens: tokens.iter().map(|s| (*s).to_owned()).collect(),
+            limit: 10,
+        };
+
+        // Empty query leaves match_source as None.
+        let empty = search_sessions(&make_query(&[]), &mut source).expect("empty query");
+        assert_eq!(empty.len(), 5);
+        assert!(empty.iter().all(|h| h.match_source.is_none()));
+
+        // Metadata-only match sets match_source = Metadata with score = 0.
+        let meta = search_sessions(&make_query(&["缓存引擎"]), &mut source).expect("meta query");
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, "s-meta");
+        assert_eq!(meta[0].score, 0);
+        assert_eq!(meta[0].match_source, Some(SearchMatchSource::Metadata));
+
+        // Metadata + board split query selects the board snippet instead of a message repeating the title word.
+        let meta_board = search_sessions(&make_query(&["重构", "deadlock_guard"]), &mut source)
+            .expect("meta+board");
+        assert_eq!(meta_board.len(), 1);
+        assert_eq!(meta_board[0].id, "s-board");
+        assert_eq!(meta_board[0].score, 1);
+        assert_eq!(meta_board[0].match_source, Some(SearchMatchSource::Board));
+        assert!(meta_board[0].subtitle.contains("deadlock_guard"));
+
+        // Timeline and memory matches propagate their exact SearchMatchSource.
+        let tl = search_sessions(&make_query(&["StackOverflow::E77"]), &mut source).expect("tl");
+        assert_eq!(tl.len(), 1);
+        assert_eq!(tl[0].id, "s-timeline");
+        assert_eq!(tl[0].match_source, Some(SearchMatchSource::Timeline));
+
+        let mem = search_sessions(&make_query(&["Schema132", "FTS5"]), &mut source).expect("mem");
+        assert_eq!(mem.len(), 1);
+        assert_eq!(mem[0].id, "s-memory");
+        assert_eq!(mem[0].match_source, Some(SearchMatchSource::Memory));
+
+        // Multi-word AND across message + board satisfies all tokens.
+        let cross = search_sessions(&make_query(&["alpha_word", "beta_word"]), &mut source)
+            .expect("cross-bucket");
+        assert_eq!(cross.len(), 1);
+        assert_eq!(cross[0].id, "s-cross");
+        assert_eq!(cross[0].match_source, Some(SearchMatchSource::Message));
+        assert!(cross[0].subtitle.contains("alpha_word"));
+    }
 }

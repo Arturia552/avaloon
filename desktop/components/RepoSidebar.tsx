@@ -1,15 +1,16 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type GestureResponderEvent,type PressEvent,type ViewStyle} from 'nsh';
 import {Button} from 'nsh/base';
 import {
-  AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,Glyph,IconButton,MotionScope,StatusDot,
+  AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,Glyph,IconButton,MotionScope,Spinner,StatusDot,
   captionClass,chatLayout,chatType,color,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,mobileGlassBottomOffset,
   mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassCardSurface,mobileGlassEdgeMask,mobileGlassIslandSurface,
   mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,textScale,tooltip,typeClass,typeScale,type SemanticTone
 } from '../../shared/ui';
+import {matchRanges} from './matchRanges';
 import {
   isRequirementActive,isRequirementHandedOff,repoBasename,requirementGroup,requirementStateLabel,
-  type RepoStore,type Requirement,type TaskRow
+  type RepoStore,type Requirement,type SessionSearchHit,type SessionSearchMatchSource,type TaskRow
 } from '../store/repoStore';
 import type {CrossPcAttentionItem,PeerStore} from '../store/peerStore';
 import type {QuotaStore} from '../store/quotaStore';
@@ -179,7 +180,57 @@ function sessionButtonLabel(title:string){
   return platform.os==='android'?title.replace(/跳过/g,'跳 过'):title;
 }
 
-function MobileSessionRow(p:{label:string;hint:string;trailingStatus?:string;tone:SemanticTone;pulse?:boolean;dotTestID?:string;current:boolean;compact:boolean;disabled:boolean;onPressDown:()=>void;onPress:(e:PressEvent)=>void}){
+export type SearchMatchSourceMeta={label:string;bg:string;text:string};
+
+export function searchMatchSourceMeta(source:SessionSearchMatchSource|undefined):SearchMatchSourceMeta|undefined{
+  switch(source){
+    case 'metadata':return {label:'标题',bg:'bg-muted/80',text:'text-muted-foreground'};
+    case 'message':return {label:'消息',bg:'bg-secondary',text:'text-muted-foreground'};
+    case 'board':return {label:'公告板',bg:'bg-action-soft',text:'text-action-soft-foreground'};
+    case 'timeline':return {label:'时间线',bg:'bg-lead-avatar',text:'text-lead-ink'};
+    case 'memory':return {label:'记忆',bg:'bg-success/12',text:'text-success'};
+    default:return undefined;
+  }
+}
+
+function splitSidebarHighlight(text:string,tokens:readonly string[]):Array<{text:string;hit:boolean}>{
+  if(!text || !tokens.length)return [{text,hit:false}];
+  const out:Array<{text:string;hit:boolean}>=[];
+  let cursor=0;
+  for(const {start:s,end:e} of matchRanges(text,[...tokens])){
+    if(s>cursor)out.push({text:text.slice(cursor,s),hit:false});
+    out.push({text:text.slice(s,e),hit:true});
+    cursor=e;
+  }
+  if(cursor<text.length)out.push({text:text.slice(cursor),hit:false});
+  return out;
+}
+
+function SidebarSearchSnippet(p:{hit:SessionSearchHit;tokens:readonly string[];indent?:boolean}){
+  const badge=()=>searchMatchSourceMeta(p.hit.matchSource);
+  const parts=()=>splitSidebarHighlight(p.hit.subtitle,p.tokens);
+  return <If when={!!badge() || !!p.hit.subtitle}>
+    <View class={`flex-row items-center gap-1${p.indent?' pl-4':''}`} style={{minWidth:0}}>
+      <If when={badge()}>
+        {src=><View testID={'sidebar-match-source-'+p.hit.id+'-'+p.hit.matchSource}
+          class={`shrink-0 px-1 rounded ${src().bg}`}>
+          <Text class={`${typeClass.micro} font-medium ${src().text}`}>{src().label}</Text>
+        </View>}
+      </If>
+      <If when={!!p.hit.subtitle}>
+        <Text class={`flex-1 ${captionClass}`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+          <Each of={parts()} key="index">
+            {part=><If when={part().hit} else={part().text}>
+              <Text class="font-semibold text-foreground">{part().text}</Text>
+            </If>}
+          </Each>
+        </Text>
+      </If>
+    </View>
+  </If>;
+}
+
+function MobileSessionRow(p:{label:string;hint:string;trailingStatus?:string;tone:SemanticTone;pulse?:boolean;dotTestID?:string;current:boolean;compact:boolean;disabled:boolean;searchHit?:SessionSearchHit;searchTokens?:readonly string[];onPressDown:()=>void;onPress:(e:PressEvent)=>void}){
   const statusClass=()=>p.tone==='danger'?'text-destructive font-medium':p.tone==='warning'?'text-warning font-medium':'text-muted-foreground';
   return <View role="button" accessible focusable accessibilityLabel={sessionButtonLabel(p.label)} accessibilityHint={p.hint}
     accessibilityState={{selected:p.current}} disabled={p.disabled} onPressDown={p.onPressDown} onPress={p.onPress}
@@ -190,11 +241,18 @@ function MobileSessionRow(p:{label:string;hint:string;trailingStatus?:string;ton
       ...(p.compact && p.current?{backgroundColor:color.surfaceSubtle,borderRadius:12}:{}),
       ...pressTransition()
     }}>
-    <View testID={p.dotTestID} class="shrink-0"><StatusDot tone={p.tone} pulse={p.pulse}/></View>
-    <Text class="flex-1 text-foreground" style={{...typeScale.label,minWidth:0,flexShrink:1,fontWeight:p.current?600:500,numberOfLines:1,textOverflow:'ellipsis'}}>{p.label}</Text>
-    <If when={p.trailingStatus}>
-      {status=><Text class={`shrink-0 ${statusClass()}`} style={{...chatType.meta,numberOfLines:1}}>{status()}</Text>}
-    </If>
+    <View class="flex-1 gap-1" style={{minWidth:0}}>
+      <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+        <View testID={p.dotTestID} class="shrink-0"><StatusDot tone={p.tone} pulse={p.pulse}/></View>
+        <Text class="flex-1 text-foreground" style={{...typeScale.label,minWidth:0,flexShrink:1,fontWeight:p.current?600:500,numberOfLines:1,textOverflow:'ellipsis'}}>{p.label}</Text>
+        <If when={p.trailingStatus}>
+          {status=><Text class={`shrink-0 ${statusClass()}`} style={{...chatType.meta,numberOfLines:1}}>{status()}</Text>}
+        </If>
+      </View>
+      <If when={p.searchHit}>
+        {hit=><SidebarSearchSnippet hit={hit()} tokens={p.searchTokens??[]} indent/>}
+      </If>
+    </View>
   </View>;
 }
 
@@ -340,11 +398,18 @@ type SidebarRow=
   | {kind:'machine-header';key:string;machineId:string;name:string;isLocal:boolean;linkMode:PeerLinkMode;online:boolean}
   | {kind:'machine-empty';key:string;machineId:string;text:string}
   | {kind:'fed-repo';key:string;machineId:string;store:RepoStore;root:string;displayName:string;branch:string;isLocal:boolean;online:boolean;hasReqs:boolean;expanded:boolean}
-  | {kind:'fed-session';key:string;machineId:string;store:RepoStore;root:string;isLocal:boolean;online:boolean;item:Requirement}
+  | {kind:'fed-session';key:string;machineId:string;store:RepoStore;root:string;isLocal:boolean;online:boolean;item:Requirement;searchHit?:SessionSearchHit}
   | {kind:'phone-repo';key:string;root:string;displayName:string;branch:string;hasReqs:boolean;expanded:boolean}
-  | {kind:'phone-session';key:string;root:string;item:Requirement;first:boolean;last:boolean}
+  | {kind:'phone-session';key:string;root:string;item:Requirement;first:boolean;last:boolean;searchHit?:SessionSearchHit}
   | {kind:'repo';key:string;root:string;displayName:string;branch:string;hasReqs:boolean;expanded:boolean}
-  | {kind:'session';key:string;root:string;item:Requirement};
+  | {kind:'session';key:string;root:string;item:Requirement;searchHit?:SessionSearchHit};
+
+function sameSearchHit(a:SessionSearchHit|undefined,b:SessionSearchHit|undefined):boolean{
+  if(a===b)return true;
+  if(!a || !b)return false;
+  return a.root===b.root && a.id===b.id && a.subtitle===b.subtitle
+    && a.matchSource===b.matchSource && a.score===b.score && a.rank===b.rank && a.order===b.order;
+}
 
 function sameSidebarRow(a:SidebarRow,b:SidebarRow):boolean{
   if(a===b)return true;
@@ -376,7 +441,7 @@ function sameSidebarRow(a:SidebarRow,b:SidebarRow):boolean{
     case 'fed-session':{
       const o=b as typeof a;
       return a.machineId===o.machineId && a.store===o.store && a.root===o.root && a.isLocal===o.isLocal
-        && a.online===o.online && a.item===o.item;
+        && a.online===o.online && a.item===o.item && sameSearchHit(a.searchHit,o.searchHit);
     }
     case 'phone-repo':
     case 'repo':{
@@ -385,11 +450,11 @@ function sameSidebarRow(a:SidebarRow,b:SidebarRow):boolean{
     }
     case 'phone-session':{
       const o=b as typeof a;
-      return a.root===o.root && a.item===o.item && a.first===o.first && a.last===o.last;
+      return a.root===o.root && a.item===o.item && a.first===o.first && a.last===o.last && sameSearchHit(a.searchHit,o.searchHit);
     }
     case 'session':{
       const o=b as typeof a;
-      return a.root===o.root && a.item===o.item;
+      return a.root===o.root && a.item===o.item && sameSearchHit(a.searchHit,o.searchHit);
     }
   }
 }
@@ -461,6 +526,9 @@ export function RepoSidebar(p:{
   const searchOpen=signal(false);
   const filter=signal('');
   const query=computed(()=>filter().trim().toLowerCase());
+  const searchTokens=computed(()=>query().split(/\s+/).filter(Boolean));
+  const searchHitsByMachine=signal<Map<string,Map<string,SessionSearchHit>>>(new Map());
+  const sidebarSearching=signal(false);
   const focusedReqId=signal<string|null>(null);
   const mobileIslandSize=()=>mobileTouchSize()??44;
   const keyboardHeight=()=>keyboardFrame().height;
@@ -673,10 +741,11 @@ export function RepoSidebar(p:{
     if(!sessionsActive())return;
     hapticSelection();
     p.onCloseDrawer();
-    void r().selectRequirement(root,rid);
+    const terms=platform.desktop && searchTokens().length?searchTokens():undefined;
+    void r().selectRequirement(root,rid,terms);
   }
 
-  function mobileSessionRow(root:()=>string,item:()=>Requirement,trailingStatus:()=>string){
+  function mobileSessionRow(root:()=>string,item:()=>Requirement,trailingStatus:()=>string,searchHit?:()=>SessionSearchHit|undefined){
     const rid=()=>item().id;
     const key=()=>root()+'\0'+rid();
     const tone=()=>reqStatusTone(item().state);
@@ -686,6 +755,8 @@ export function RepoSidebar(p:{
       dotTestID={'sidebar-req-dot-'+rid()+'-'+tone()}
       current={r().activeRepo()===root() && r().requirement()===rid()}
       disabled={!sessionsActive()}
+      searchHit={searchHit?.()}
+      searchTokens={searchTokens()}
       onPressDown={sessionPress(()=>mobileTap!.begin(key()))}
       onPress={e=>{if(mobileTap!.accept(key(),e.clickCount))openRepoReq(root(),rid());}}/>;
   }
@@ -798,14 +869,152 @@ export function RepoSidebar(p:{
     return next;
   }
 
-  function filterRepoEntries(allRepos:StoreRepoEntry[],q:string):StoreRepoEntry[]{
+  type SidebarSearchTarget={machineId:string;pcName:string;store:RepoStore;roots:{root:string;branch:string}[]};
+  const sidebarSearchTargets=computed<SidebarSearchTarget[]>((previous:SidebarSearchTarget[]|undefined)=>{
+    const toks=searchTokens();
+    if(!toks.length)return previous?.length===0?previous:[];
+    const next:SidebarSearchTarget[]=[];
+    if(federated() && ps){
+      const localSnaps=ps.localRepo.snapshots();
+      next.push({
+        machineId:'local',
+        pcName:'本机',
+        store:ps.localRepo,
+        roots:ps.localRepo.repos().map(root=>({root,branch:localSnaps[root]?.repo?.branch??''}))
+      });
+      for(const peer of ps.peers()){
+        const store=ps.getStore(peer.pcId);
+        const snaps=store.snapshots();
+        next.push({
+          machineId:peer.pcId,
+          pcName:peer.name,
+          store,
+          roots:store.repos().map(root=>({root,branch:snaps[root]?.repo?.branch??''}))
+        });
+      }
+    }else{
+      const store=r();
+      const snaps=store.snapshots();
+      next.push({
+        machineId:'local',
+        pcName:'',
+        store,
+        roots:store.repos().map(root=>({root,branch:snaps[root]?.repo?.branch??''}))
+      });
+    }
+    if(previous && previous.length===next.length && previous.every((a,i)=>{
+      const b=next[i];
+      return a.machineId===b.machineId && a.pcName===b.pcName && a.store===b.store
+        && a.roots.length===b.roots.length
+        && a.roots.every((ra,j)=>ra.root===b.roots[j].root && ra.branch===b.roots[j].branch);
+    })){
+      return previous;
+    }
+    return next;
+  });
+
+  let sidebarSearchSeq=0;
+  let sidebarSearchControllers:AbortController[]=[];
+  function abortSidebarSearch(){
+    for(const c of sidebarSearchControllers)c.abort();
+    sidebarSearchControllers=[];
+  }
+  cleanup(()=>{sidebarSearchSeq++;abortSidebarSearch();});
+  effect(()=>{
+    const toks=searchTokens();
+    const targets=sidebarSearchTargets();
+    const seq=++sidebarSearchSeq;
+    abortSidebarSearch();
+    if(!toks.length || !targets.length){
+      queueMicrotask(()=>{
+        if(railDisposed || seq!==sidebarSearchSeq)return;
+        batch(()=>{
+          if(untracked(sidebarSearching))sidebarSearching.set(false);
+          if(untracked(searchHitsByMachine).size>0)searchHitsByMachine.set(new Map());
+        });
+      });
+      return;
+    }
+    const controllers:AbortController[]=[];
+    sidebarSearchControllers=controllers;
+    queueMicrotask(()=>{
+      if(railDisposed || seq!==sidebarSearchSeq)return;
+      sidebarSearching.set(true);
+      let pending=targets.length;
+      const nextMap=new Map<string,Map<string,SessionSearchHit>>();
+      const finish=(machineId:string,hits:SessionSearchHit[])=>{
+        if(railDisposed || seq!==sidebarSearchSeq)return;
+        if(hits.length){
+          const byKey=new Map<string,SessionSearchHit>();
+          for(const hit of hits)byKey.set(hit.root+'\0'+hit.id,hit);
+          nextMap.set(machineId,byKey);
+        }
+        pending--;
+        batch(()=>{
+          searchHitsByMachine.set(new Map(nextMap));
+          if(pending<=0)sidebarSearching.set(false);
+        });
+      };
+      for(const target of targets){
+        const controller=new AbortController();
+        controllers.push(controller);
+        if(!target.roots.length){
+          finish(target.machineId,[]);
+          continue;
+        }
+        const runOffline=():SessionSearchHit[]=>{
+          const nativeStore=ps?.snapshotStore()??(typeof target.store.snapshotStore==='function'?target.store.snapshotStore():null);
+          if(nativeStore){
+            try{
+              return nativeStore.searchMachine(target.machineId,target.roots,target.pcName,toks,40);
+            }catch{
+              return [];
+            }
+          }
+          return [];
+        };
+        const offline=target.store.disconnected();
+        if((offline && !target.store.mobile) || typeof target.store.searchSessions!=='function'){
+          finish(target.machineId,runOffline());
+          continue;
+        }
+        void target.store.searchSessions({roots:target.roots,pcName:target.pcName,tokens:toks,limit:40},controller.signal)
+          .then(hits=>{
+            if(!controller.signal.aborted)finish(target.machineId,hits);
+          })
+          .catch(()=>{
+            if(!controller.signal.aborted)finish(target.machineId,runOffline());
+          });
+      }
+    });
+  });
+
+  function filterRepoEntries(allRepos:StoreRepoEntry[],q:string,hitsForMachine?:Map<string,SessionSearchHit>):StoreRepoEntry[]{
     if(!q)return allRepos;
+    const toks=q.split(/\s+/).filter(Boolean);
     const out:StoreRepoEntry[]=[];
     for(const entry of allRepos){
-      const repoMatch=[repoBasename(entry.root),entry.displayName,entry.branch].some(v=>v.toLowerCase().includes(q));
-      const matchedReqs=repoMatch?entry.reqs:entry.reqs.filter(item=>(item.goal?.trim()||'未命名会话').toLowerCase().includes(q));
+      const repoHay=[repoBasename(entry.root),entry.displayName,entry.branch].join(' ').toLowerCase();
+      const repoMatch=toks.every(tok=>repoHay.includes(tok));
+      const matchedReqs=entry.reqs.filter(item=>{
+        if(repoMatch)return true;
+        if(hitsForMachine?.has(entry.root+'\0'+item.id))return true;
+        const goal=(item.goal?.trim()||'未命名会话').toLowerCase();
+        return toks.every(tok=>goal.includes(tok));
+      });
+      if(hitsForMachine?.size && matchedReqs.length>1){
+        matchedReqs.sort((a,b)=>{
+          const ha=hitsForMachine.get(entry.root+'\0'+a.id);
+          const hb=hitsForMachine.get(entry.root+'\0'+b.id);
+          if(ha && hb)return ha.score-hb.score || ha.rank-hb.rank || ha.order-hb.order;
+          if(ha)return -1;
+          if(hb)return 1;
+          return 0;
+        });
+      }
       if(repoMatch || matchedReqs.length){
-        out.push(matchedReqs===entry.reqs?entry:{root:entry.root,displayName:entry.displayName,branch:entry.branch,reqs:matchedReqs});
+        const sameRef=matchedReqs.length===entry.reqs.length && matchedReqs.every((req,idx)=>req===entry.reqs[idx]);
+        out.push(sameRef?entry:{root:entry.root,displayName:entry.displayName,branch:entry.branch,reqs:matchedReqs});
       }
     }
     return out;
@@ -910,9 +1119,11 @@ export function RepoSidebar(p:{
   const machineEntries=computed<MachineEntry[]>((previous:MachineEntry[]|undefined)=>{
     if(!federated() || !ps)return previous?.length===0?previous:[];
     const q=query();
+    const hitsMap=q?searchHitsByMachine():undefined;
     const list:MachineEntry[]=[];
-    const localSummary=readStoreSummary(ps.localRepo,q);
-    if(!q || localSummary.filtered.length>0){
+    const localSummary=readStoreSummary(ps.localRepo,'');
+    const localRepos=q?filterRepoEntries(localSummary.allRepos,q,hitsMap?.get('local')):localSummary.allRepos;
+    if(!q || localRepos.length>0){
       list.push({
         id:'local',
         name:'本机',
@@ -922,13 +1133,14 @@ export function RepoSidebar(p:{
         role:'owner',
         running:localSummary.running,
         store:ps.localRepo,
-        repos:localSummary.filtered
+        repos:localRepos
       });
     }
     for(const peer of ps.peers()){
       const pStore=ps.getStore(peer.pcId);
-      const pSummary=readStoreSummary(pStore,q);
-      if(q && !pSummary.filtered.length && !peer.name.toLowerCase().includes(q))continue;
+      const pSummary=readStoreSummary(pStore,'');
+      const peerRepos=q?filterRepoEntries(pSummary.allRepos,q,hitsMap?.get(peer.pcId)):pSummary.allRepos;
+      if(q && !peerRepos.length && !peer.name.toLowerCase().includes(q))continue;
       list.push({
         id:peer.pcId,
         name:peer.name,
@@ -938,7 +1150,7 @@ export function RepoSidebar(p:{
         role:peer.role,
         running:Math.max(pSummary.running,peer.activeJobs??0),
         store:pStore,
-        repos:q && !pSummary.filtered.length?pSummary.allRepos:pSummary.filtered
+        repos:q && !peerRepos.length?pSummary.allRepos:peerRepos
       });
     }
     if(previous && previous.length===list.length){
@@ -947,7 +1159,7 @@ export function RepoSidebar(p:{
         const a=previous[i],b=list[i];
         if(a.id!==b.id || a.name!==b.name || a.isLocal!==b.isLocal || a.linkMode!==b.linkMode
           || a.online!==b.online || a.role!==b.role || a.running!==b.running
-          || a.store!==b.store || a.repos!==b.repos){
+          || a.store!==b.store || !sameStoreRepoEntries(a.repos,b.repos)){
           same=false;
           break;
         }
@@ -972,7 +1184,9 @@ export function RepoSidebar(p:{
 
   const visibleRepos=computed<StoreRepoEntry[]>((previous:StoreRepoEntry[]|undefined)=>{
     if(federated())return previous?.length===0?previous:[];
-    const next=readStoreSummary(r(),query()).filtered;
+    const q=query();
+    const summary=readStoreSummary(r(),'');
+    const next=q?filterRepoEntries(summary.allRepos,q,searchHitsByMachine().get('local')):summary.allRepos;
     return previous && sameStoreRepoEntries(previous,next)?previous:next;
   });
   const visibleRepoNames=computed(()=>{
@@ -983,6 +1197,7 @@ export function RepoSidebar(p:{
 
   const sidebarRows=computed<SidebarRow[]>((previous:SidebarRow[]|undefined)=>{
     const q=query();
+    const hitsMap=q?searchHitsByMachine():undefined;
     const rows:SidebarRow[]=[];
     if(federated() && ps){
       if(!q){
@@ -1006,6 +1221,7 @@ export function RepoSidebar(p:{
       }
       const machines=q?machineEntries():(activeMachine()?[activeMachine()!]:[]);
       for(const machine of machines){
+        const machineHits=hitsMap?.get(machine.id);
         if(q){
           rows.push({
             kind:'machine-header',
@@ -1053,7 +1269,8 @@ export function RepoSidebar(p:{
                 root:entry.root,
                 isLocal:machine.isLocal,
                 online:machine.online,
-                item
+                item,
+                searchHit:machineHits?.get(entry.root+'\0'+item.id)
               });
             }
           }
@@ -1064,6 +1281,7 @@ export function RepoSidebar(p:{
       const disambiguated=visibleRepoNames();
       const expandedMap=q?null:r().expandedRepos();
       const isPhoneMode=phone();
+      const localHits=hitsMap?.get('local');
       for(const entry of repos){
         const displayName=disambiguated?.get(entry.root)??entry.displayName;
         const hasReqs=entry.reqs.length>0;
@@ -1086,7 +1304,8 @@ export function RepoSidebar(p:{
                 root:entry.root,
                 item:entry.reqs[i],
                 first:i===0,
-                last:i===entry.reqs.length-1
+                last:i===entry.reqs.length-1,
+                searchHit:localHits?.get(entry.root+'\0'+entry.reqs[i].id)
               });
             }
           }
@@ -1106,7 +1325,8 @@ export function RepoSidebar(p:{
                 kind:'session',
                 key:'session:'+entry.root+'\0'+item.id,
                 root:entry.root,
-                item
+                item,
+                searchHit:localHits?.get(entry.root+'\0'+item.id)
               });
             }
           }
@@ -1333,19 +1553,27 @@ export function RepoSidebar(p:{
         const cur=row();
         hapticSelection();
         p.onCloseDrawer();
-        if(ps)void ps.selectMachineRequirement(cur.machineId,cur.root,cur.item.id);
+        const terms=platform.desktop && searchTokens().length?searchTokens():undefined;
+        if(ps)void ps.selectMachineRequirement(cur.machineId,cur.root,cur.item.id,terms);
       })}
       class={'flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent '+focusRingClass}
       activeStyle={pressScale()}
       style={{minWidth:0,minHeight:34,...pressTransition()}}>
-      <View class="shrink-0"><StatusDot tone={tone()} pulse={pulse()}/></View>
-      <Text class="flex-1 text-foreground"
-        style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:selected()?600:500}}>
-        {title()}
-      </Text>
-      <If when={inline()}>
-        {st=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{st()}</Text>}
-      </If>
+      <View class="flex-1 gap-1" style={{minWidth:0}}>
+        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+          <View class="shrink-0"><StatusDot tone={tone()} pulse={pulse()}/></View>
+          <Text class="flex-1 text-foreground"
+            style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:selected()?600:500}}>
+            {title()}
+          </Text>
+          <If when={inline()}>
+            {st=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{st()}</Text>}
+          </If>
+        </View>
+        <If when={row().searchHit}>
+          {hit=><SidebarSearchSnippet hit={hit()} tokens={searchTokens()} indent/>}
+        </If>
+      </View>
     </Button>;
     return <View class="pl-3 pb-1">
       <AppContextMenu minWidth={196} trigger={trigger()}>
@@ -1437,7 +1665,7 @@ export function RepoSidebar(p:{
     const title=()=>item().goal?.trim()||'未命名会话';
     const status=()=>requirementStatus(root(),item());
     const tone=()=>reqStatusTone(item().state);
-    const trigger=()=>mobileSessionRow(root,item,()=>requirementBusyStatus(root(),item()) || requirementInlineStatus(item()));
+    const trigger=()=>mobileSessionRow(root,item,()=>requirementBusyStatus(root(),item()) || requirementInlineStatus(item()),()=>row().searchHit);
     return <View class={row().last?'pb-3':undefined}>
       <View class="px-2" style={{
         ...phoneCardPartStyle(row().last?'bottom':'middle'),
@@ -1543,22 +1771,29 @@ export function RepoSidebar(p:{
     const trigger=()=><View
       onFocusIn={()=>focusedReqId.set(rowKey())}
       onFocusOut={()=>{const k=rowKey();if(focusedReqId()===k)focusedReqId.set(null);}}>
-      {isMobile?mobileSessionRow(root,item,reqTrailingStatus):<Button accessibilityLabel={a11yLabel()} selected={isSel()}
+      {isMobile?mobileSessionRow(root,item,reqTrailingStatus,()=>row().searchHit):<Button accessibilityLabel={a11yLabel()} selected={isSel()}
         tooltip={tooltip(a11yLabel())}
         onPress={sessionPress(()=>openRepoReq(root(),rid()))}
         class={sidebarListRowClass('session',{mobile:isMobile,compact:false})}
         activeStyle={pressScale()}
         style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
-        <View testID={'sidebar-req-dot-'+rid()+'-'+tone()} class="shrink-0">
-          <StatusDot tone={tone()} pulse={isRequirementPulsing(item().state)}/>
+        <View class="flex-1 gap-1" style={{minWidth:0}}>
+          <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+            <View testID={'sidebar-req-dot-'+rid()+'-'+tone()} class="shrink-0">
+              <StatusDot tone={tone()} pulse={isRequirementPulsing(item().state)}/>
+            </View>
+            <Text class="flex-1 text-foreground"
+              style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isSel()?600:500}}>
+              {reqTitle()}
+            </Text>
+            <If when={reqTrailingStatus()}>
+              {status=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{status()}</Text>}
+            </If>
+          </View>
+          <If when={row().searchHit}>
+            {hit=><SidebarSearchSnippet hit={hit()} tokens={searchTokens()} indent/>}
+          </If>
         </View>
-        <Text class="flex-1 text-foreground"
-          style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isSel()?600:500}}>
-          {reqTitle()}
-        </Text>
-        <If when={reqTrailingStatus()}>
-          {status=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{status()}</Text>}
-        </If>
       </Button>}
     </View>;
     return <View class="pb-1">
@@ -1621,7 +1856,12 @@ export function RepoSidebar(p:{
 
   const renderEmptyList=()=><If when={!!query()}>
     <View class="py-6 items-center">
-      <Text class={captionClass}>无匹配结果</Text>
+      <If when={sidebarSearching()} else={<Text class={captionClass}>无匹配结果</Text>}>
+        <View class="flex-row items-center gap-2">
+          <Spinner size={14} tone="muted"/>
+          <Text class={captionClass}>正在检索...</Text>
+        </View>
+      </If>
     </View>
   </If>;
 
@@ -1639,9 +1879,12 @@ export function RepoSidebar(p:{
         ...(phone()?mobileGlassIslandSurface({elevated:focused()}):{})
       }}>
       <View class="shrink-0"><Glyph name="search" size={p.compact()?16:14} tone="muted"/></View>
-      <AppInput variant="plain" autoFocus={p.compact()} autoCorrect={false} accessibilityLabel="筛选仓库或会话" placeholder="仓库、分支或会话"
+      <AppInput variant="plain" autoFocus={p.compact()} autoCorrect={false} accessibilityLabel="搜索会话、消息、公告板或记忆" placeholder="搜索会话、消息、公告板或记忆"
         class={p.compact()?`flex-1 bg-transparent ${typeClass.body} text-foreground py-2`:`flex-1 bg-transparent ${typeClass.caption} text-foreground py-1`}
         style={{minWidth:0}} value={filter()} onChange={e=>filter.set(e.value)}/>
+      <If when={sidebarSearching()}>
+        <View class="shrink-0"><Spinner size={14} tone="muted"/></View>
+      </If>
       <If when={!p.compact() && !!filter()}>
         <IconButton size="sm" icon="close" label="清空筛选" onPress={()=>filter.set('')}/>
       </If>
