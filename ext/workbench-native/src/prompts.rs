@@ -1498,10 +1498,23 @@ fn append_coordinator_skills(
     append_skills(prefix_and_skills, skills, &rules)
 }
 
-fn coordinator_sections(
+/// Slim header emitted on unchanged coordinator `Resume` turns instead of repeating full static rules.
+pub(crate) const COORDINATOR_SLIM_RESUME_HEADER: &str =
+    "沿用本线程已确认的协调员场景规则、技能引用与 Decision JSON Schema。";
+
+const COORDINATOR_INCREMENTAL_NOTICE: &str = concat!(
+    "\n本轮为增量上下文。未提供的字段沿用上轮，null 表示清空，计划、讨论和任务定义整体替换。",
+    "消息、验证事件和任务按 id 更新，removedTaskIds 表示已撤销或删除的任务。",
+    "board 按帖子 id 增量更新，supersededPostIds 表示已失效或被替代的旧帖，wokenTaskIds 表示已结束休眠的任务。",
+    "repoMemory 按记忆 id 增量更新，removedIds 表示已失效、归档或移除的仓库记忆。",
+    "sessionCapsule 变更时整体替换（null 表示清空），observations 按 id 增量更新，removedObservationIds 表示已被胶囊吸收或移除的观察条目。",
+    "targetTask 变更只切换本轮目标，最新消息为本轮需求。"
+);
+
+fn coordinator_rule_sections(
     input: &CoordinatorPrompt<'_>,
-    model: &context::ModelContext,
-) -> PromptSections {
+    incremental: bool,
+) -> (String, String) {
     use CoordinatorScene::*;
     let scene = input.scene();
     let mode_rules = match scene {
@@ -1551,15 +1564,8 @@ fn coordinator_sections(
         prefix_and_skills.push_str(COORDINATOR_RECALL_RULES);
     }
 
-    if model.payload["incremental"] == true {
-        prefix_and_skills.push_str(concat!(
-            "\n本轮为增量上下文。未提供的字段沿用上轮，null 表示清空，计划、讨论和任务定义整体替换。",
-            "消息、验证事件和任务按 id 更新，removedTaskIds 表示已撤销或删除的任务。",
-            "board 按帖子 id 增量更新，supersededPostIds 表示已失效或被替代的旧帖，wokenTaskIds 表示已结束休眠的任务。",
-            "repoMemory 按记忆 id 增量更新，removedIds 表示已失效、归档或移除的仓库记忆。",
-            "sessionCapsule 变更时整体替换（null 表示清空），observations 按 id 增量更新，removedObservationIds 表示已被胶囊吸收或移除的观察条目。",
-            "targetTask 变更只切换本轮目标，最新消息为本轮需求。"
-        ));
+    if incremental {
+        prefix_and_skills.push_str(COORDINATOR_INCREMENTAL_NOTICE);
     }
     let host_constraints = append_coordinator_skills(
         &mut prefix_and_skills,
@@ -1567,6 +1573,37 @@ fn coordinator_sections(
         input.skills,
         matches!(scene, Discussion | Planning | Full),
     );
+    (prefix_and_skills, host_constraints)
+}
+
+pub(crate) fn coordinator_system_digest(input: &CoordinatorPrompt<'_>) -> String {
+    let (prefix_and_skills, host_constraints) = coordinator_rule_sections(input, false);
+    crate::state::json_hash(&json!([prefix_and_skills, host_constraints]))
+        .expect("coordinator rule sections are serializable")
+}
+
+fn coordinator_slim_resume_prefix() -> String {
+    format!(
+        "{COORDINATOR_SLIM_RESUME_HEADER}{COORDINATOR_INCREMENTAL_NOTICE}\n{DATA_BOUNDARY}\n\
+         - 范围：{READ_ONLY_RULES}不得直接执行子任务。\n\
+         - 输出格式：严格按本线程已确认的 Decision JSON Schema 输出纯 JSON 对象，不加说明或代码围栏，字符串中的双引号、反斜杠和换行须转义。\n\
+         - 验证禁令：{READ_ONLY_VERIFICATION}"
+    )
+}
+
+fn coordinator_sections(
+    input: &CoordinatorPrompt<'_>,
+    model: &context::ModelContext,
+) -> PromptSections {
+    let can_slim = model.slim_resume
+        && model.payload["incremental"] == true
+        && model.snapshot.system_digest == coordinator_system_digest(input)
+        && model.snapshot.schema_digest == context::coordinator_schema_digest(input);
+    let (prefix_and_skills, host_constraints) = if can_slim {
+        (coordinator_slim_resume_prefix(), String::new())
+    } else {
+        coordinator_rule_sections(input, model.payload["incremental"] == true)
+    };
 
     let mut user = String::new();
     let has_handoff = !model.handoff.is_empty();
@@ -3254,6 +3291,14 @@ pub(crate) fn acp_schema_instruction(schema: &str) -> String {
     format!(
         "仅输出符合 JSON Schema 的对象，不加说明或代码围栏。字符串中的双引号、反斜杠和换行须转义。\n{schema}"
     )
+}
+
+/// Returns whether `system_prompt` is the compact incremental coordinator `Resume` anchor.
+#[must_use]
+pub(crate) fn is_coordinator_slim_resume_system_prompt(system_prompt: &str) -> bool {
+    system_prompt
+        .trim_start()
+        .starts_with(COORDINATOR_SLIM_RESUME_HEADER)
 }
 
 #[must_use]

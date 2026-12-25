@@ -1,9 +1,10 @@
 use super::{
     BOARD_POST_ITEM_MAX_CHARS, COORDINATOR_VERIFICATION_ITEM_MAX_CHARS, CoordinatorMode,
-    CoordinatorPrompt, HISTORY_MESSAGE_MAX_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
+    CoordinatorPrompt, CoordinatorScene, HISTORY_MESSAGE_MAX_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
     PLAN_TASKS_TOTAL_CHARS, VERIFICATION_LOG_MAX_CHARS, budget_discussion, budget_history,
-    budget_plan, budget_question, budget_task, budget_tasks, cap_field, is_non_user_message,
-    truncate_head_tail_counted, truncate_verification_log, truncate_verification_logs,
+    budget_plan, budget_question, budget_task, budget_tasks, cap_field, coordinator_system_digest,
+    is_non_user_message, truncate_head_tail_counted, truncate_verification_log,
+    truncate_verification_logs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,6 +70,10 @@ pub(crate) struct ContextSnapshot {
     session_capsule_version: i64,
     #[serde(default)]
     observations: BTreeMap<i64, String>,
+    #[serde(default)]
+    pub(crate) system_digest: String,
+    #[serde(default)]
+    pub(crate) schema_digest: String,
     discussion: String,
     handoff: String,
 }
@@ -135,6 +140,7 @@ pub(crate) struct ModelContext {
     pub handoff: String,
     pub snapshot: ContextSnapshot,
     pub rebuild: bool,
+    pub slim_resume: bool,
 }
 
 impl ModelContext {
@@ -985,6 +991,47 @@ fn strip_board_post_id(board: &mut Value, post_id: i64) {
     }
 }
 
+pub(crate) fn coordinator_schema_digest(input: &CoordinatorPrompt<'_>) -> String {
+    use CoordinatorScene::*;
+    let scene = input.scene();
+    let mut intents: Vec<&str> = match scene {
+        Discussion => vec!["reply", "clarify"],
+        TargetTask => vec!["reply", "clarify", "execute", "intervene"],
+        CandidateDelivery => vec!["reply", "clarify", "merge"],
+        Grill | PlanFromDiscussion => vec!["reply", "clarify", "plan"],
+        ReviewFindings | Planning | BoardEscalation => {
+            vec!["reply", "clarify", "plan", "execute"]
+        }
+        Full => vec!["reply", "clarify", "plan", "execute", "merge"],
+    };
+    let tasks = input.routable_tasks(scene);
+    let target_task_ids = (!tasks.is_empty()).then(|| {
+        intents.extend(["intervene", "supplement"]);
+        if scene != BoardEscalation {
+            intents.push("clarifyTarget");
+        }
+        let mut ids = vec![Value::Null];
+        ids.extend(
+            tasks
+                .iter()
+                .filter_map(|task| task["id"].as_str().map(Value::from)),
+        );
+        ids
+    });
+    let allows_tasks = scene.allows_tasks();
+    digest(&json!({
+        "protocolVersion": crate::repo::coordinator::PROTOCOL_VERSION,
+        "intents": intents,
+        "targetTaskIds": target_task_ids,
+        "discussion": scene == Grill,
+        "verification": scene.allows_verification(),
+        "tasks": allows_tasks,
+        "history": allows_tasks && input.has_history(),
+        "taskSkills": allows_tasks && !input.task_skills(scene).is_empty(),
+        "boardPosts": scene.allows_board_posts(),
+    }))
+}
+
 pub(crate) fn coordinator_model_context(
     input: &CoordinatorPrompt<'_>,
     confirmed: Option<ContextSnapshot>,
@@ -1122,11 +1169,22 @@ pub(crate) fn coordinator_model_context(
         snapshot.handoff.clear();
     }
 
+    let current_system_digest = coordinator_system_digest(input);
+    let current_schema_digest = coordinator_schema_digest(input);
+    let slim_resume = incremental
+        && !snapshot.system_digest.is_empty()
+        && !snapshot.schema_digest.is_empty()
+        && snapshot.system_digest == current_system_digest
+        && snapshot.schema_digest == current_schema_digest;
+    snapshot.system_digest = current_system_digest;
+    snapshot.schema_digest = current_schema_digest;
+
     ModelContext {
         payload,
         handoff,
         snapshot,
         rebuild,
+        slim_resume,
     }
 }
 
@@ -1977,6 +2035,8 @@ mod tests {
         assert!(legacy_v6_with_mem.session_capsule.is_empty());
         assert_eq!(legacy_v6_with_mem.session_capsule_version(), 0);
         assert!(legacy_v6_with_mem.observations.is_empty());
+        assert!(legacy_v6_with_mem.system_digest.is_empty());
+        assert!(legacy_v6_with_mem.schema_digest.is_empty());
         assert_eq!(legacy_v6_with_mem.max_message_id(), 1);
         let migrated = coordinator_model_context(
             &input(&huge_ctx),
@@ -1986,8 +2046,26 @@ mod tests {
                 used: 5_000,
             },
         );
+        assert!(!migrated.slim_resume);
+        assert!(!migrated.snapshot.system_digest.is_empty());
+        assert!(!migrated.snapshot.schema_digest.is_empty());
         assert_eq!(migrated.payload["sessionCapsule"]["version"], 3);
         assert_eq!(migrated.snapshot.session_capsule_version(), 3);
+
+        let mut follow_up_ctx = huge_ctx.clone();
+        follow_up_ctx["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 12, "role": "user", "content": "再继续"}));
+        let slimmed_after_migration = coordinator_model_context(
+            &input(&follow_up_ctx),
+            Some(migrated.snapshot),
+            ContextWindow {
+                size: 100_000,
+                used: 8_000,
+            },
+        );
+        assert!(slimmed_after_migration.slim_resume);
 
         // Pre-fix v6 snapshot that already persisted sessionCapsule/observations without sessionCapsuleVersion.
         let legacy_v6_no_version: ContextSnapshot = serde_json::from_value(json!({

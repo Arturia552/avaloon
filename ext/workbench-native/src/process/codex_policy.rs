@@ -400,4 +400,128 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn coordinator_resume_shrinks_prompt_text_while_keeping_output_schema() -> Result<()> {
+        use crate::prompts::{
+            CoordinatorMode, CoordinatorPrompt, context::ContextWindow, coordinator_model_context,
+        };
+
+        let schema_v1 = r#"{"type":"object","required":["intent"],"properties":{"intent":{"type":"string","enum":["reply","clarify","plan","execute"]}}}"#;
+        let schema_v2 = r#"{"type":"object","required":["intent","targetTaskId"],"properties":{"intent":{"type":"string","enum":["reply","clarify","plan","execute","intervene","supplement","clarifyTarget"]},"targetTaskId":{"enum":[null,"t1"]}}}"#;
+
+        let mut ctx = json!({
+            "session": {"id": "s", "rev": 1, "candidate": null, "plan": null, "question": null},
+            "messages": [{"id": 1, "role": "user", "content": "规划模块拆分"}],
+            "tasks": [],
+            "verification": [],
+            "targetTask": null
+        });
+        fn make_input(context: &Value) -> CoordinatorPrompt<'_> {
+            CoordinatorPrompt {
+                mode: CoordinatorMode::Normal,
+                grill_active: false,
+                session_task_skills: &[],
+                skills: &[],
+                handoff_section: "",
+                context,
+            }
+        }
+        let input1 = make_input(&ctx);
+        let model1 = coordinator_model_context(&input1, None, ContextWindow::default());
+        assert!(!model1.slim_resume);
+        let (sys1, prompt1, bytes1) = model1.invocation_prompt("codex", &input1);
+        assert!(sys1.is_none());
+        let req1 = CodexPolicy::Coordinator.request(
+            &RoleConfig::default(),
+            &Invocation {
+                dir: Path::new("."),
+                system_prompt: sys1.as_deref(),
+                prompt: &prompt1,
+                schema: Some(schema_v1),
+                images: &[],
+            },
+            AgentSession::New,
+            None,
+            None,
+        )?;
+        assert_eq!(req1.method, "thread/start");
+        assert_eq!(req1.turn["outputSchema"], serde_json::from_str::<Value>(schema_v1)?);
+        let text1 = req1.turn["input"][0]["text"].as_str().expect("turn 1 text");
+        assert!(text1.contains("按独立交付单元拆分 tasks"));
+
+        // Unchanged Resume turn shrinks prompt rules while keeping turn.outputSchema intact.
+        ctx["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 2, "role": "user", "content": "补充一点约束"}));
+        let input2 = make_input(&ctx);
+        let model2 =
+            coordinator_model_context(&input2, Some(model1.snapshot), ContextWindow::default());
+        assert!(model2.slim_resume);
+        let (sys2, prompt2, bytes2) = model2.invocation_prompt("codex", &input2);
+        assert!(sys2.is_none());
+        assert!(
+            bytes2["prefixAndSkills"].as_u64().unwrap() * 2
+                < bytes1["prefixAndSkills"].as_u64().unwrap()
+        );
+        let thread_id = "283efe9a-38da-4fa6-91df-caf472044b13";
+        let resume_session = AgentSession::Resume {
+            thread: thread_id,
+            session_model: None,
+            model_override: false,
+            effort_override: false,
+        };
+        let req2 = CodexPolicy::Coordinator.request(
+            &RoleConfig::default(),
+            &Invocation {
+                dir: Path::new("."),
+                system_prompt: sys2.as_deref(),
+                prompt: &prompt2,
+                schema: Some(schema_v1),
+                images: &[],
+            },
+            resume_session,
+            None,
+            None,
+        )?;
+        assert_eq!(req2.method, "thread/resume");
+        assert_eq!(req2.turn["outputSchema"], serde_json::from_str::<Value>(schema_v1)?);
+        let text2 = req2.turn["input"][0]["text"].as_str().expect("turn 2 text");
+        assert!(!text2.contains("按独立交付单元拆分 tasks"));
+        assert!(text2.contains("本轮为增量上下文"));
+        assert!(text2.contains("严禁修改工作区任何文件"));
+        assert!(text2.len() * 2 < text1.len());
+
+        // Task list change on Resume automatically re-sends full coordinator rules and updated outputSchema.
+        ctx["tasks"] = json!([{"id": "t1", "definition": {"key": "a", "delivery": "实现"}, "state": "running"}]);
+        ctx["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 3, "role": "user", "content": "调整任务 t1"}));
+        let input3 = make_input(&ctx);
+        let model3 =
+            coordinator_model_context(&input3, Some(model2.snapshot), ContextWindow::default());
+        assert!(!model3.slim_resume);
+        let (sys3, prompt3, _) = model3.invocation_prompt("codex", &input3);
+        let req3 = CodexPolicy::Coordinator.request(
+            &RoleConfig::default(),
+            &Invocation {
+                dir: Path::new("."),
+                system_prompt: sys3.as_deref(),
+                prompt: &prompt3,
+                schema: Some(schema_v2),
+                images: &[],
+            },
+            resume_session,
+            None,
+            None,
+        )?;
+        assert_eq!(req3.method, "thread/resume");
+        assert_eq!(req3.turn["outputSchema"], serde_json::from_str::<Value>(schema_v2)?);
+        let text3 = req3.turn["input"][0]["text"].as_str().expect("turn 3 text");
+        assert!(text3.contains("按独立交付单元拆分 tasks"));
+        assert!(text3.contains("targetTaskId 填该任务的 id"));
+        Ok(())
+    }
 }

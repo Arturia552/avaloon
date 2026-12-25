@@ -4533,4 +4533,299 @@ mod prompt_usage_tests {
         );
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn coordinator_resume_omits_unchanged_inline_schema_preserves_correction_and_resends_on_change()
+    -> Result<()> {
+        use crate::prompts::{
+            CoordinatorMode, CoordinatorPrompt, SkillReference, context::ContextWindow,
+            coordinator_model_context,
+        };
+
+        let schema_planning = r#"{"type":"object","required":["intent","title","message"],"properties":{"intent":{"type":"string","enum":["reply","clarify","plan","execute"]},"title":{"type":"string"},"message":{"type":"string"}},"additionalProperties":false}"#;
+        let schema_with_tasks = r#"{"type":"object","required":["intent","title","message","targetTaskId"],"properties":{"intent":{"type":"string","enum":["reply","clarify","plan","execute","intervene","supplement","clarifyTarget"]},"title":{"type":"string"},"message":{"type":"string"},"targetTaskId":{"enum":[null,"t1"]}},"additionalProperties":false}"#;
+        let init_caps = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": { "close": {}, "resume": {} },
+                "_meta": { "antigravity": { "systemPrompt": { "append": true } } }
+            }
+        });
+        let skills = [SkillReference::new(
+            "review",
+            "SKILL_BODY_LARGE_CONTENT_".to_owned() + &"r".repeat(1_200),
+        )];
+
+        // Turn 1 (AgentSession::New): injects static prefix via session/new and sends full rules + inline schema.
+        let mut ctx = json!({
+            "session": {"id": "s", "rev": 1, "candidate": null, "plan": null, "question": null},
+            "messages": [{"id": 1, "role": "user", "content": "先讨论拆分方案"}],
+            "tasks": [],
+            "verification": [],
+            "targetTask": null
+        });
+        fn make_input<'a>(
+            context: &'a Value,
+            skills: &'a [SkillReference],
+        ) -> CoordinatorPrompt<'a> {
+            CoordinatorPrompt {
+                mode: CoordinatorMode::Normal,
+                grill_active: false,
+                session_task_skills: &[],
+                skills,
+                handoff_section: "",
+                context,
+            }
+        }
+        let input1 = make_input(&ctx, &skills);
+        let model1 = coordinator_model_context(&input1, None, ContextWindow::default());
+        assert!(!model1.slim_resume);
+        let (sys1, user1, _) = model1.invocation_prompt("antigravity", &input1);
+
+        let script_turn1 = r#"
+            const assert = require('node:assert/strict');
+            const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}));
+            const init = JSON.parse(process.argv[1]);
+            const sid = process.argv[2];
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id, method, params} = JSON.parse(line);
+                if (method === 'initialize') return send({id, result: init});
+                if (method === 'session/new') {
+                    assert.equal(
+                        params._meta.antigravity.systemPrompt.append,
+                        '你是只读仓库协调员。可按需联网搜索，调用工具、MCP、插件和子代理。所有调用均须遵守文件只读和本轮分工。'
+                    );
+                    return send({id, result: {sessionId: sid}});
+                }
+                if (method === 'session/prompt') {
+                    assert.equal(params.prompt.length, 3);
+                    const joined = params.prompt.map(b => b.text).join('\n');
+                    assert.ok(joined.includes('按独立交付单元拆分 tasks'));
+                    assert.ok(joined.includes('SKILL_BODY_LARGE_CONTENT_'));
+                    assert.ok(joined.includes('仅输出符合 JSON Schema 的对象'));
+                    send({method:'session/update', params:{sessionId:sid, update:{
+                        sessionUpdate:'agent_message_chunk',
+                        content:{type:'text', text:'{"intent":"reply","title":"初稿","message":"ok"}'}
+                    }}});
+                    return send({id, result:{stopReason:'end_turn'}});
+                }
+                if (method === 'session/close') return send({id, result:{}});
+            });
+        "#;
+        let mut cmd1 = Command::new("node");
+        cmd1.args(["-e", script_turn1, &init_caps.to_string(), ORIGINAL]);
+        let manager = Manager::new();
+        let mut events1 = Vec::new();
+        let (res1, _) = manager
+            .execute(
+                Config::from_command(Path::new("."), cmd1),
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: sys1.as_deref(),
+                    prompt: &user1,
+                    schema: Some(schema_planning),
+                    images: &[],
+                },
+                &RoleConfig::default(),
+                AgentSession::New,
+                CodexPolicy::Coordinator,
+                None,
+                None,
+                None,
+                &Cancellation::default(),
+                None,
+                None,
+                |e| events1.push(e),
+            )
+            .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&res1?)?,
+            json!({"intent": "reply", "title": "初稿", "message": "ok"})
+        );
+        let schema_bytes_1 = events1
+            .iter()
+            .find(|e| e["kind"] == "usage_request" && e.get("schemaBytes").is_some())
+            .and_then(|e| e["schemaBytes"].as_u64());
+        assert_eq!(
+            schema_bytes_1,
+            Some(prompts::acp_schema_instruction(schema_planning).len() as u64)
+        );
+
+        // Turn 2 (AgentSession::Resume, unchanged scene/tasks/skills): omits inline schema instruction
+        // AND still validates + runs single correction turn on malformed / invalid JSON reply!
+        ctx["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 2, "role": "user", "content": "补充一句细化说明"}));
+        let input2 = make_input(&ctx, &skills);
+        let model2 =
+            coordinator_model_context(&input2, Some(model1.snapshot), ContextWindow::default());
+        assert!(model2.slim_resume);
+        let (sys2, user2, _) = model2.invocation_prompt("antigravity", &input2);
+        let resume_session = AgentSession::Resume {
+            thread: ORIGINAL,
+            session_model: None,
+            model_override: false,
+            effort_override: false,
+        };
+
+        let script_turn2 = r#"
+            const assert = require('node:assert/strict');
+            const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}));
+            const init = JSON.parse(process.argv[1]);
+            const sid = process.argv[2];
+            let promptCount = 0;
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id, method, params} = JSON.parse(line);
+                if (method === 'initialize') return send({id, result: init});
+                if (method === 'session/resume') return send({id, result: {sessionId: sid}});
+                if (method === 'session/prompt') {
+                    promptCount += 1;
+                    if (promptCount === 1) {
+                        assert.equal(params.prompt.length, 2, 'unchanged Resume must omit schema block');
+                        const joined = params.prompt.map(b => b.text).join('\n');
+                        assert.ok(joined.includes('沿用本线程已确认的协调员场景规则'));
+                        assert.ok(joined.includes('本轮为增量上下文'));
+                        assert.ok(joined.includes('严禁修改工作区任何文件'));
+                        assert.ok(!joined.includes('按独立交付单元拆分 tasks'));
+                        assert.ok(!joined.includes('SKILL_BODY_LARGE_CONTENT_'));
+                        assert.ok(!joined.includes('仅输出符合 JSON Schema 的对象'));
+                        assert.ok(!joined.includes('additionalProperties'));
+                        send({method:'session/update', params:{sessionId:sid, update:{
+                            sessionUpdate:'agent_message_chunk',
+                            content:{type:'text', text:'{"intent":"invalid_enum","title":"错"}'}
+                        }}});
+                        return send({id, result:{stopReason:'end_turn'}});
+                    }
+                    assert.equal(promptCount, 2);
+                    const corr = params.prompt.map(b => b.text).join('\n');
+                    assert.ok(corr.includes('仅修正上一条答复的格式'));
+                    assert.ok(corr.includes('不要重新执行任务。'));
+                    assert.ok(corr.includes('JSON Schema 校验失败'));
+                    send({method:'session/update', params:{sessionId:sid, update:{
+                        sessionUpdate:'agent_message_chunk',
+                        content:{type:'text', text:'{"intent":"reply","title":"已修正","message":"续聊完成"}'}
+                    }}});
+                    return send({id, result:{stopReason:'end_turn'}});
+                }
+                if (method === 'session/close') return send({id, result:{}});
+            });
+        "#;
+        let mut cmd2 = Command::new("node");
+        cmd2.args(["-e", script_turn2, &init_caps.to_string(), ORIGINAL]);
+        let mut events2 = Vec::new();
+        let (res2, _) = manager
+            .execute(
+                Config::from_command(Path::new("."), cmd2),
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: sys2.as_deref(),
+                    prompt: &user2,
+                    schema: Some(schema_planning),
+                    images: &[],
+                },
+                &RoleConfig::default(),
+                resume_session,
+                CodexPolicy::Coordinator,
+                None,
+                None,
+                None,
+                &Cancellation::default(),
+                None,
+                None,
+                |e| events2.push(e),
+            )
+            .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&res2?)?,
+            json!({"intent": "reply", "title": "已修正", "message": "续聊完成"})
+        );
+        let schema_bytes_2 = events2
+            .iter()
+            .find(|e| e["kind"] == "usage_request" && e.get("schemaBytes").is_some())
+            .and_then(|e| e["schemaBytes"].as_u64());
+        assert_eq!(schema_bytes_2, Some(0));
+        assert!(
+            events2
+                .iter()
+                .any(|e| e["kind"] == "usage_request" && e["correctionBytes"].as_u64().unwrap_or(0) > 0)
+        );
+
+        // Turn 3 (AgentSession::Resume, available targetTaskId list changes): automatically re-sends full rules + schema.
+        ctx["tasks"] = json!([{"id": "t1", "definition": {"key": "impl", "delivery": "实现"}, "state": "running"}]);
+        ctx["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": 3, "role": "user", "content": "向任务补充说明"}));
+        let input3 = make_input(&ctx, &skills);
+        let model3 =
+            coordinator_model_context(&input3, Some(model2.snapshot), ContextWindow::default());
+        assert!(!model3.slim_resume);
+        let (sys3, user3, _) = model3.invocation_prompt("antigravity", &input3);
+
+        let script_turn3 = r#"
+            const assert = require('node:assert/strict');
+            const send = msg => console.log(JSON.stringify({jsonrpc:'2.0', ...msg}));
+            const init = JSON.parse(process.argv[1]);
+            const sid = process.argv[2];
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                const {id, method, params} = JSON.parse(line);
+                if (method === 'initialize') return send({id, result: init});
+                if (method === 'session/resume') return send({id, result: {sessionId: sid}});
+                if (method === 'session/prompt') {
+                    assert.equal(params.prompt.length, 3, 'changed Resume must resend inline schema block');
+                    const joined = params.prompt.map(b => b.text).join('\n');
+                    assert.ok(joined.includes('按独立交付单元拆分 tasks'));
+                    assert.ok(joined.includes('targetTaskId 填该任务的 id'));
+                    assert.ok(joined.includes('SKILL_BODY_LARGE_CONTENT_'));
+                    assert.ok(joined.includes('仅输出符合 JSON Schema 的对象'));
+                    assert.ok(joined.includes('"targetTaskId"'));
+                    send({method:'session/update', params:{sessionId:sid, update:{
+                        sessionUpdate:'agent_message_chunk',
+                        content:{type:'text', text:'{"intent":"supplement","title":"补充","message":"已补充","targetTaskId":"t1"}'}
+                    }}});
+                    return send({id, result:{stopReason:'end_turn'}});
+                }
+                if (method === 'session/close') return send({id, result:{}});
+            });
+        "#;
+        let mut cmd3 = Command::new("node");
+        cmd3.args(["-e", script_turn3, &init_caps.to_string(), ORIGINAL]);
+        let mut events3 = Vec::new();
+        let (res3, _) = manager
+            .execute(
+                Config::from_command(Path::new("."), cmd3),
+                Invocation {
+                    dir: Path::new("."),
+                    system_prompt: sys3.as_deref(),
+                    prompt: &user3,
+                    schema: Some(schema_with_tasks),
+                    images: &[],
+                },
+                &RoleConfig::default(),
+                resume_session,
+                CodexPolicy::Coordinator,
+                None,
+                None,
+                None,
+                &Cancellation::default(),
+                None,
+                None,
+                |e| events3.push(e),
+            )
+            .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&res3?)?,
+            json!({"intent": "supplement", "title": "补充", "message": "已补充", "targetTaskId": "t1"})
+        );
+        let schema_bytes_3 = events3
+            .iter()
+            .find(|e| e["kind"] == "usage_request" && e.get("schemaBytes").is_some())
+            .and_then(|e| e["schemaBytes"].as_u64());
+        assert_eq!(
+            schema_bytes_3,
+            Some(prompts::acp_schema_instruction(schema_with_tasks).len() as u64)
+        );
+        Ok(())
+    }
 }

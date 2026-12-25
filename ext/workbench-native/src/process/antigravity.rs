@@ -3699,17 +3699,30 @@ impl Manager {
             let prompt_text = args.prompt.to_owned();
             let schema = args.schema.map(str::to_owned);
             let images = args.images.to_vec();
+            let schema_mode = if matches!(session, AgentSession::Resume { .. })
+                && policy == CodexPolicy::Coordinator
+                && args
+                    .system_prompt
+                    .is_some_and(prompts::is_coordinator_slim_resume_system_prompt)
+            {
+                SchemaInstructionMode::OmitOnUnchangedResume
+            } else {
+                SchemaInstructionMode::Inline
+            };
             let mut prompt = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => bail!("已停止"),
                 prepared = tokio::task::spawn_blocking(move || {
-                    prepare_prompt(&Invocation {
-                        dir: &dir,
-                        system_prompt: system_prompt.as_deref(),
-                        prompt: &prompt_text,
-                        schema: schema.as_deref(),
-                        images: &images,
-                    })
+                    prepare_prompt(
+                        &Invocation {
+                            dir: &dir,
+                            system_prompt: system_prompt.as_deref(),
+                            prompt: &prompt_text,
+                            schema: schema.as_deref(),
+                            images: &images,
+                        },
+                        schema_mode,
+                    )
                 }) => prepared.context("准备 Antigravity 提示词任务异常退出")??,
             };
             if matches!(session, AgentSession::New) && policy == CodexPolicy::Coordinator {
@@ -3809,11 +3822,12 @@ impl Manager {
                         json!({"kind": "session_config", "model": options.current_model}),
                     );
                 }
-                if let Some(schema) = &prompt.schema_instruction {
+                if prompt.validator.is_some() {
+                    let schema_bytes = prompt.schema_instruction.as_ref().map_or(0, String::len);
                     (runner.emit)(json!({
                         "kind": "usage_request",
                         "model": options.current_model,
-                        "schemaBytes": schema.len(),
+                        "schemaBytes": schema_bytes,
                     }));
                 }
                 let (prompt_blocks, validator) = prompt.into_parts(system_prompt_injected);
@@ -4160,7 +4174,16 @@ fn user_blocks(dir: &Path, text: &str, images: &[String]) -> Result<Vec<Value>> 
     Ok(user_blocks)
 }
 
-fn prepare_prompt(args: &Invocation<'_>) -> Result<Prompt> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchemaInstructionMode {
+    Inline,
+    OmitOnUnchangedResume,
+}
+
+fn prepare_prompt(
+    args: &Invocation<'_>,
+    schema_mode: SchemaInstructionMode,
+) -> Result<Prompt> {
     let user_blocks = user_blocks(args.dir, args.prompt, args.images)?;
     let system_prompt = args
         .system_prompt
@@ -4172,10 +4195,11 @@ fn prepare_prompt(args: &Invocation<'_>) -> Result<Prompt> {
             serde_json::from_str(schema).context("Antigravity JSON Schema 无效")?;
         let validator =
             jsonschema::validator_for(&document).context("Antigravity JSON Schema 无效")?;
-        (
-            Some(prompts::acp_schema_instruction(schema)),
-            Some(validator),
-        )
+        let instruction = match schema_mode {
+            SchemaInstructionMode::Inline => Some(prompts::acp_schema_instruction(schema)),
+            SchemaInstructionMode::OmitOnUnchangedResume => None,
+        };
+        (instruction, Some(validator))
     } else {
         (None, None)
     };

@@ -5493,3 +5493,400 @@ fn expired_hot_thread_skips_llm_capsule_extract_and_saves_updated_at_in_usage() 
         Ok(())
     })
 }
+
+#[test]
+fn coordinator_resume_slims_unchanged_rules_and_schema_resends_on_drift_and_meters_prompt_bytes()
+-> Result<()> {
+    use crate::prompts::{
+        CoordinatorMode, CoordinatorPrompt, SkillReference,
+        context::{coordinator_schema_digest, ContextWindow},
+        coordinator_system_digest, is_coordinator_slim_resume_system_prompt,
+    };
+    use std::sync::Mutex;
+
+    // 1. Lockstep digest check: coordinator_schema_digest tracks DecisionProtocol::new(input)?.schema
+    //    across scene switches, targetTaskId list mutations, history state, and task skills.
+    let base_ctx = json!({
+        "session": {"id": "s", "rev": 1, "state": "artifact_ready", "candidate": null, "plan": null, "question": null},
+        "messages": [{"id": 1, "role": "user", "content": "规划方案"}],
+        "tasks": []
+    });
+    let full_ctx = json!({
+        "session": {"id": "s", "rev": 1, "state": "artifact_ready", "candidate": "sha-1", "plan": null, "question": null},
+        "messages": [{"id": 1, "role": "user", "content": "规划方案"}],
+        "tasks": []
+    });
+    let tasks_one_ctx = json!({
+        "session": {"id": "s", "rev": 1, "state": "running", "candidate": null, "plan": null, "question": null},
+        "messages": [{"id": 1, "role": "user", "content": "继续"}],
+        "tasks": [{"id": "t1"}]
+    });
+    let tasks_two_ctx = json!({
+        "session": {"id": "s", "rev": 1, "state": "running", "candidate": null, "plan": null, "question": null},
+        "messages": [{"id": 1, "role": "user", "content": "继续"}],
+        "tasks": [{"id": "t1"}, {"id": "t2"}]
+    });
+    let target_ctx = json!({
+        "session": {"id": "s", "rev": 1, "state": "running", "candidate": null, "plan": null, "question": null},
+        "messages": [{"id": 1, "role": "user", "content": "任务追问"}],
+        "tasks": [{"id": "t1"}],
+        "targetTask": {"id": "t1"}
+    });
+    let simplify_skills = ["simplify".to_owned()];
+    let skill_ref_a = [SkillReference::new("review", "审查规范 A")];
+    let skill_ref_b = [SkillReference::new("review", "审查规范 B")];
+
+    let variants = [
+        CoordinatorPrompt {
+            mode: CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &base_ctx,
+        },
+        CoordinatorPrompt {
+            mode: CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &full_ctx,
+        },
+        CoordinatorPrompt {
+            mode: CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &tasks_one_ctx,
+        },
+        CoordinatorPrompt {
+            mode: CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &tasks_two_ctx,
+        },
+        CoordinatorPrompt {
+            mode: CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &simplify_skills,
+            skills: &[],
+            handoff_section: "",
+            context: &tasks_two_ctx,
+        },
+        CoordinatorPrompt {
+            mode: CoordinatorMode::Normal,
+            grill_active: true,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &base_ctx,
+        },
+        CoordinatorPrompt {
+            mode: CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &target_ctx,
+        },
+        CoordinatorPrompt {
+            mode: CoordinatorMode::BoardEscalation,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &tasks_one_ctx,
+        },
+    ];
+    for (i, a) in variants.iter().enumerate() {
+        let schema_a = DecisionProtocol::new(a)?.schema;
+        let digest_a = coordinator_schema_digest(a);
+        for b in &variants[i + 1..] {
+            let schema_b = DecisionProtocol::new(b)?.schema;
+            let digest_b = coordinator_schema_digest(b);
+            assert_eq!(
+                schema_a == schema_b,
+                digest_a == digest_b,
+                "schema digest equivalence violated"
+            );
+        }
+    }
+    let sys_with_a = coordinator_system_digest(&CoordinatorPrompt {
+        skills: &skill_ref_a,
+        ..variants[0]
+    });
+    let sys_with_b = coordinator_system_digest(&CoordinatorPrompt {
+        skills: &skill_ref_b,
+        ..variants[0]
+    });
+    assert_ne!(sys_with_a, sys_with_b);
+
+    // 2. End-to-end Analysis persistence & promptBytes metering across New -> unchanged Resume ->
+    //    targetTaskId list change -> unchanged Resume -> scene switch (Grill).
+    #[derive(Debug)]
+    struct CapturedCall {
+        is_resume: bool,
+        system_prompt: Option<String>,
+        prompt: String,
+        schema: String,
+        slim: bool,
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let captured = Arc::new(Mutex::new(Vec::<CapturedCall>::new()));
+    let thread_id = uuid::Uuid::new_v4().to_string();
+
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let captured = Arc::clone(&captured);
+        let thread_id = thread_id.clone();
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
+            let is_resume = matches!(session, AgentSession::Resume { .. });
+            let slim = is_resume
+                && invocation
+                    .system_prompt
+                    .is_some_and(is_coordinator_slim_resume_system_prompt);
+            let schema = invocation.schema.unwrap_or_default().to_owned();
+            let schema_bytes = if slim {
+                0
+            } else {
+                crate::prompts::acp_schema_instruction(&schema).len()
+            };
+            captured.lock().unwrap().push(CapturedCall {
+                is_resume,
+                system_prompt: invocation.system_prompt.map(str::to_owned),
+                prompt: invocation.prompt.to_owned(),
+                schema,
+                slim,
+            });
+            emit(json!({"kind": "thread", "thread": thread_id}));
+            emit(json!({
+                "kind": "usage_request",
+                "model": "gemini-3-pro",
+                "schemaBytes": schema_bytes
+            }));
+            emit(json!({
+                "kind": "usage",
+                "input": 2_000,
+                "cached": 1_500,
+                "output": 120,
+                "inputIncludesCache": true
+            }));
+            emit(json!({"kind": "context_usage", "used": 10_000, "size": 200_000}));
+
+            let reply = if invocation.prompt.contains("进入方案拷问") {
+                json!({
+                    "intent": "clarify",
+                    "title": "拷问澄清",
+                    "message": "请确认范围",
+                    "question": {
+                        "mode": "single",
+                        "prompt": "确认方案边界？",
+                        "options": ["方案 A", "方案 B"],
+                        "recommendedIndex": 0,
+                        "recommendation": "改动更小"
+                    },
+                    "discussion": {
+                        "status": "awaitingAnswer",
+                        "summary": "",
+                        "confirmedItems": ["保留向后兼容"]
+                    },
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "cancelTasks": [],
+                    "tasks": [],
+                    "fanOut": [],
+                    "boardPosts": []
+                })
+            } else {
+                json!({
+                    "intent": "reply",
+                    "title": "分析回复",
+                    "message": "已完成协调员判断",
+                    "question": null,
+                    "targetTaskId": null,
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "cancelTasks": [],
+                    "tasks": [],
+                    "fanOut": [],
+                    "boardPosts": []
+                })
+            };
+            Ok(reply.to_string())
+        }));
+    }
+
+    let agy_cfg =
+        json!({"provider": "antigravity", "model": "gemini-3-pro", "effort": null}).to_string();
+    st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,lead_config,worker_config)
+             VALUES('coord_slim_e2e',?,'续聊瘦身验收','draft',1,'main','',?2,?2)",
+            params![&root, &agy_cfg],
+        )?;
+        Ok(())
+    })?;
+
+    // Turn 1: New thread -> full rules + full schemaBytes, persists systemDigest & schemaDigest.
+    run_scripted_turn(&st, &root, "coord_slim_e2e", "tok-s1", "先讨论整体架构")?;
+    let (snap1, analysis1) = st.read(|db| {
+        let saved = storage::load(db, "coord_slim_e2e")?.context("missing saved turn 1")?;
+        let snap: crate::prompts::context::ContextSnapshot =
+            serde_json::from_value(saved.context_snapshot)?;
+        let analysis = usage::analysis(db, "coord_slim_e2e", "tok-s1")?.context("missing a1")?;
+        Ok((snap, analysis))
+    })?;
+    assert!(!snap1.system_digest.is_empty());
+    assert!(!snap1.schema_digest.is_empty());
+    assert!(analysis1["promptBytes"]["schema"].as_u64().unwrap() > 1_000);
+    let prefix_bytes_1 = analysis1["promptBytes"]["prefixAndSkills"].as_u64().unwrap();
+    assert!(prefix_bytes_1 > 4_000);
+
+    // Turn 2: Same scene (Planning) & empty tasks -> slim rules + schemaBytes == 0, preserves digests.
+    run_scripted_turn(&st, &root, "coord_slim_e2e", "tok-s2", "补充一个边界问题")?;
+    let (snap2, analysis2) = st.read(|db| {
+        let saved = storage::load(db, "coord_slim_e2e")?.context("missing saved turn 2")?;
+        let snap: crate::prompts::context::ContextSnapshot =
+            serde_json::from_value(saved.context_snapshot)?;
+        let analysis = usage::analysis(db, "coord_slim_e2e", "tok-s2")?.context("missing a2")?;
+        Ok((snap, analysis))
+    })?;
+    assert_eq!(snap2.system_digest, snap1.system_digest);
+    assert_eq!(snap2.schema_digest, snap1.schema_digest);
+    assert_eq!(analysis2["promptBytes"]["schema"], json!(0));
+    assert_eq!(analysis2["promptBytes"]["hostConstraints"], json!(0));
+    let prefix_bytes_2 = analysis2["promptBytes"]["prefixAndSkills"].as_u64().unwrap();
+    assert!(
+        prefix_bytes_2 * 3 < prefix_bytes_1,
+        "expected dramatic prefix reduction: {prefix_bytes_2} vs {prefix_bytes_1}"
+    );
+
+    // Seed active task t1 -> Turn 3 sees tasks=["t1"], re-sends full rules + schema and updates digests.
+    st.write(&root, |db| {
+        let def1 = json!({
+            "key": "task-1",
+            "title": "子任务1",
+            "delivery": "只读调研1",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "readonly"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
+             VALUES('t_slim_1','coord_slim_e2e','task-1',?1,0,'artifact_ready',1)",
+            [def1.to_string()],
+        )?;
+        Ok(())
+    })?;
+    run_scripted_turn(&st, &root, "coord_slim_e2e", "tok-s3", "查看 t_slim_1 结论")?;
+    let (snap3, analysis3) = st.read(|db| {
+        let saved = storage::load(db, "coord_slim_e2e")?.context("missing saved turn 3")?;
+        let snap: crate::prompts::context::ContextSnapshot =
+            serde_json::from_value(saved.context_snapshot)?;
+        let analysis = usage::analysis(db, "coord_slim_e2e", "tok-s3")?.context("missing a3")?;
+        Ok((snap, analysis))
+    })?;
+    assert_ne!(snap3.system_digest, snap2.system_digest);
+    assert_ne!(snap3.schema_digest, snap2.schema_digest);
+    assert!(analysis3["promptBytes"]["schema"].as_u64().unwrap() > 1_000);
+
+    // Seed second active task t2 -> Turn 4 has IDENTICAL rule prose (route_by_id & has_history already true),
+    // ONLY targetTaskId enum in DecisionProtocol.schema changed! Must still resend full rules + schema!
+    st.write(&root, |db| {
+        let def2 = json!({
+            "key": "task-2",
+            "title": "子任务2",
+            "delivery": "只读调研2",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "readonly"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
+             VALUES('t_slim_2','coord_slim_e2e','task-2',?1,1,'artifact_ready',1)",
+            [def2.to_string()],
+        )?;
+        Ok(())
+    })?;
+    run_scripted_turn(&st, &root, "coord_slim_e2e", "tok-s4", "综合两个任务结果")?;
+    let (snap4, analysis4) = st.read(|db| {
+        let saved = storage::load(db, "coord_slim_e2e")?.context("missing saved turn 4")?;
+        let snap: crate::prompts::context::ContextSnapshot =
+            serde_json::from_value(saved.context_snapshot)?;
+        let analysis = usage::analysis(db, "coord_slim_e2e", "tok-s4")?.context("missing a4")?;
+        Ok((snap, analysis))
+    })?;
+    assert_eq!(snap4.system_digest, snap3.system_digest);
+    assert_ne!(snap4.schema_digest, snap3.schema_digest);
+    assert!(analysis4["promptBytes"]["schema"].as_u64().unwrap() > 1_000);
+
+    // Turn 5: Unchanged with [t_slim_1, t_slim_2] -> slims again!
+    run_scripted_turn(&st, &root, "coord_slim_e2e", "tok-s5", "再确认一个细节")?;
+    let analysis5 = st.read(|db| {
+        usage::analysis(db, "coord_slim_e2e", "tok-s5")?.context("missing a5")
+    })?;
+    assert_eq!(analysis5["promptBytes"]["schema"], json!(0));
+    assert_eq!(
+        analysis5["promptBytes"]["prefixAndSkills"],
+        json!(prefix_bytes_2)
+    );
+
+    // Turn 6: Scene switch to Grill ($grill-me) -> automatically resends full Grill rules + Discussion schema!
+    run_scripted_turn(
+        &st,
+        &root,
+        "coord_slim_e2e",
+        "tok-s6",
+        "$grill-me 进入方案拷问",
+    )?;
+    let (snap6, analysis6) = st.read(|db| {
+        let saved = storage::load(db, "coord_slim_e2e")?.context("missing saved turn 6")?;
+        let snap: crate::prompts::context::ContextSnapshot =
+            serde_json::from_value(saved.context_snapshot)?;
+        let analysis = usage::analysis(db, "coord_slim_e2e", "tok-s6")?.context("missing a6")?;
+        Ok((snap, analysis))
+    })?;
+    assert_ne!(snap6.system_digest, snap4.system_digest);
+    assert_ne!(snap6.schema_digest, snap4.schema_digest);
+    assert!(analysis6["promptBytes"]["schema"].as_u64().unwrap() > 1_000);
+
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(!calls[0].is_resume && !calls[0].slim);
+    assert!(calls[1].is_resume && calls[1].slim);
+    let sys_turn2 = calls[1].system_prompt.as_deref().context("turn 2 sys")?;
+    assert!(sys_turn2.contains("本轮为增量上下文"));
+    assert!(sys_turn2.contains("严禁修改工作区任何文件"));
+    assert!(sys_turn2.contains("Decision JSON Schema"));
+    assert!(!sys_turn2.contains("按独立交付单元拆分 tasks"));
+    assert!(!sys_turn2.contains("context_search"));
+    assert!(calls[2].is_resume && !calls[2].slim);
+    assert!(calls[2].schema.contains("t_slim_1"));
+    assert!(calls[3].is_resume && !calls[3].slim);
+    assert!(calls[3].schema.contains("t_slim_2"));
+    assert!(calls[4].is_resume && calls[4].slim);
+    assert!(calls[5].is_resume && !calls[5].slim);
+    assert!(
+        calls[5]
+            .system_prompt
+            .as_deref()
+            .unwrap_or_default()
+            .contains("confirmedItems")
+    );
+    let _ = ContextWindow::default();
+    Ok(())
+}
