@@ -633,7 +633,7 @@ async fn watch_task_signals(
                 board_due = Instant::now() + sweep;
                 continue;
             }
-            board::delivery_batch(&mut posts);
+            board::delivery_batch(&mut posts, &HashSet::new());
             let max_id = posts.last().expect("non-empty board posts").id;
             let instruction = process::TaskInstruction::AppendBoard {
                 prompt: crate::prompts::worker_board_mention_prompt(&posts),
@@ -1396,15 +1396,17 @@ fn current_attempt_task_inputs(
     )
 }
 
-fn trim_compact_mentions_batch(posts: &mut Vec<board::BoardPost>) {
+fn trim_compact_mentions_batch(
+    posts: &mut Vec<board::BoardPost>,
+    upper_post_ids: &HashSet<i64>,
+) {
     let mut budget = crate::prompts::WORKER_COMPACT_BOARD_MENTIONS_CHARS;
     for (i, post) in posts.iter().enumerate() {
-        let cost = post
-            .body
-            .trim()
-            .chars()
-            .take(crate::prompts::WORKER_COMPACT_BOARD_POST_MAX_CHARS)
-            .count();
+        let cost = crate::prompts::worker_board_mention_cost(
+            post,
+            crate::prompts::WORKER_COMPACT_BOARD_POST_MAX_CHARS,
+            upper_post_ids,
+        );
         if cost > budget {
             posts.truncate(i);
             break;
@@ -2101,7 +2103,56 @@ fn build_worker_prompt_bundle(
             (message, effective_skills, has_current_inputs)
         }
     };
-    let images = prepare_attachments(st, &mut message, round_image_dir, true)?;
+    let images = match session_mode {
+        crate::prompts::WorkerSessionMode::Fresh => {
+            prepare_attachments(st, &mut message, round_image_dir, true)?
+        }
+        crate::prompts::WorkerSessionMode::Resume => {
+            let current_input_ids: HashSet<i64> = message["taskInputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["id"].as_i64())
+                .collect();
+            let mut source_attachments = Vec::new();
+            let mut current_input_attachments = Vec::new();
+            for att in message["attachments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                if let Some(mid) = att["sourceMessageId"].as_i64() {
+                    if current_input_ids.contains(&mid) {
+                        current_input_attachments.push(att);
+                    }
+                } else if is_fresh
+                    || !att["path"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("repo-file:"))
+                {
+                    source_attachments.push(att);
+                }
+            }
+            message["attachments"] = Value::Array(source_attachments);
+            let mut images = prepare_attachments(st, &mut message, round_image_dir, is_fresh)?;
+            if current_input_attachments.is_empty() {
+                message["attachments"] = Value::Array(Vec::new());
+            } else {
+                let mut input_holder = json!({
+                    "id": message["id"],
+                    "attachments": current_input_attachments,
+                });
+                images.extend(prepare_attachments(
+                    st,
+                    &mut input_holder,
+                    round_image_dir,
+                    true,
+                )?);
+                message["attachments"] = input_holder["attachments"].take();
+            }
+            images
+        }
+    };
     let mut skill_refs = Vec::new();
     for name in &effective_skills {
         if let Some(body) =
@@ -2125,12 +2176,13 @@ fn build_worker_prompt_bundle(
         )?;
         Ok((board_context, pinned_memories))
     })?;
+    let upper_post_ids = board_context.displayed_upper_post_ids(budget_mode);
     match budget_mode {
         crate::prompts::WorkerBudgetMode::Normal => {
-            board::delivery_batch(&mut board_context.unread_mentions);
+            board::delivery_batch(&mut board_context.unread_mentions, &upper_post_ids);
         }
         crate::prompts::WorkerBudgetMode::Compact => {
-            trim_compact_mentions_batch(&mut board_context.unread_mentions);
+            trim_compact_mentions_batch(&mut board_context.unread_mentions, &upper_post_ids);
         }
     }
     let initial_board_post_id = board_context
@@ -3597,6 +3649,15 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                 && spec.reuse_attempt.is_none()
                 && checkpoint.is_none();
             let mut resuming = !is_fresh && !is_cross_task_fork;
+            let same_task_resume = match &active_session_plan {
+                TaskSessionPlan::Resume(run)
+                | TaskSessionPlan::Fork {
+                    run,
+                    cross_task: None,
+                    ..
+                } => run["task"].as_str() == Some(tid.as_str()),
+                TaskSessionPlan::New | TaskSessionPlan::Fork { cross_task: Some(_), .. } => false,
+            };
             let mut image_dir: Option<tempfile::TempDir> = None;
             let result = async {
                 let (
@@ -3627,7 +3688,8 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                             let has_handoff_from = sess["handoff_from_pc"].is_string();
                             let message = one(db, "SELECT m.id,m.content,m.attachments AS 'attachments:json' FROM tasks t JOIN messages m ON m.id=t.source WHERE t.id=?", [&tid])?;
                             let additions = claim_task_inputs(db, &s, &tid, &attempt)?;
-                            let previous_inputs = received_task_inputs(db, &s, &tid, resuming)?;
+                            let previous_inputs =
+                                received_task_inputs(db, &s, &tid, same_task_resume)?;
                             let texts: Vec<String> = db
                                 .prepare("SELECT content FROM messages WHERE requirement=? AND role='user'
                                     AND (target_task_id IS NULL OR target_task_id=?) ORDER BY id")?
@@ -3668,7 +3730,22 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                         if !correction_ids.is_empty() {
                             message["correctionIds"] = Value::Array(correction_ids);
                         }
-                        append_task_inputs(&st, &mut message, "priorTaskInputs", previous_inputs, &round_dir, &mut source_mentions)?;
+                        if same_task_resume {
+                            for prev in &previous_inputs {
+                                if let Some(text) = prev["content"].as_str() {
+                                    source_mentions.extend(crate::skills::mentioned_names(text));
+                                }
+                            }
+                        } else {
+                            append_task_inputs(
+                                &st,
+                                &mut message,
+                                "priorTaskInputs",
+                                previous_inputs,
+                                &round_dir,
+                                &mut source_mentions,
+                            )?;
+                        }
                         append_task_inputs(&st, &mut message, "taskInputs", additions, &round_dir, &mut source_mentions)?;
                         let effective_skills =
                             effective_task_skills(&spec_skills, &source_mentions, &allowed_user_skills);
@@ -4023,7 +4100,7 @@ pub(super) fn schedule(st: &Arc<State>, root: &str, s: &str) -> Result<()> {
                     let allowed_user_skills = allowed_user_skills.clone();
                     let repair = repair.clone();
                     let existing_skills = effective_skills.clone();
-                    let session_mode = if resuming {
+                    let session_mode = if same_task_resume {
                         crate::prompts::WorkerSessionMode::Resume
                     } else {
                         crate::prompts::WorkerSessionMode::Fresh

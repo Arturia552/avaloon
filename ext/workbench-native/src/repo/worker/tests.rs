@@ -4740,3 +4740,376 @@ fn cross_task_hot_fork_degrades_gracefully_to_new_with_timeline_event_without_bl
         Ok(())
     })
 }
+
+#[test]
+fn board_upper_contract_and_handoff_pointers_do_not_trigger_spurious_retry_board() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let calls = Arc::clone(&calls);
+        Arc::get_mut(&mut st).unwrap().agent.mock_session =
+            Some(Box::new(move |_, inv, session, _, _, _, emit| {
+                let round = calls.fetch_add(1, Ordering::SeqCst);
+                ensure!(
+                    round == 0 && matches!(session, process::AgentSession::New),
+                    "upper-section folded pointers must fit in round 0 without triggering RetryBoard (round={round})"
+                );
+                ensure!(inv.prompt.contains("CONTRACT_HEAD_MARKER"));
+                ensure!(inv.prompt.contains("HANDOFF_HEAD_MARKER"));
+                ensure!(inv.prompt.contains("REAL_MENTION_REQUEST_MARKER"));
+                ensure!(inv.prompt.contains("（内容见上方，已 @提及或回复你）"));
+                emit(json!({"kind": "thread", "thread": "th-no-spurious-retry"}));
+                emit(json!({"kind": "turn_received"}));
+                Ok("单轮完成全部公告板提及".into())
+            }));
+    }
+
+    refresh_meta(&st, &root)?;
+    st.write(&root, |db| {
+        seed_workspace_session(
+            db,
+            &root,
+            &base,
+            "s_fold",
+            &[
+                ("up", TaskWorkspace::Readonly, &[], &[]),
+                ("work", TaskWorkspace::Readonly, &["up"], &[]),
+            ],
+        )?;
+        db.execute(
+            "UPDATE tasks SET state='artifact_ready', current_attempt='att-up', dir=?1 WHERE id='s_fold-up'",
+            [&root],
+        )?;
+        let limits = st.board_limits();
+        board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s_fold".into(),
+                rev: Some(0),
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Contract,
+                body: format!("CONTRACT_HEAD_MARKER {}", "c".repeat(1_850)),
+                mentions: vec!["work".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: true,
+            },
+            &limits,
+        )?;
+        board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s_fold".into(),
+                rev: Some(0),
+                author_kind: board::BoardAuthorKind::Worker,
+                author_task_id: Some("s_fold-up".into()),
+                author_key: "up".into(),
+                author_attempt: Some("att-up".into()),
+                kind: board::BoardPostKind::Handoff,
+                body: format!("HANDOFF_HEAD_MARKER {}", "h".repeat(1_800)),
+                mentions: vec!["work".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+        board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s_fold".into(),
+                rev: Some(0),
+                author_kind: board::BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Request,
+                body: format!("REAL_MENTION_REQUEST_MARKER {}", "r".repeat(1_500)),
+                mentions: vec!["work".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &limits,
+        )?;
+
+        // Also verify compact mention batching charges pointer costs for displayed upper posts.
+        let ctx = board::worker_board_context(db, "s_fold", "s_fold-work")?;
+        let compact_upper =
+            ctx.displayed_upper_post_ids(crate::prompts::WorkerBudgetMode::Compact);
+        assert_eq!(compact_upper.len(), 2);
+        let mut compact_posts = ctx.unread_mentions.clone();
+        trim_compact_mentions_batch(&mut compact_posts, &compact_upper);
+        assert_eq!(compact_posts.len(), 3);
+        Ok(())
+    })?;
+
+    schedule(&st, &root, "s_fold")?;
+    assert!(st.drain_timeout("s_fold", std::time::Duration::from_secs(20)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    st.read(|db| {
+        let task = one(db, "SELECT state FROM tasks WHERE id='s_fold-work'", [])?;
+        assert_eq!(task["state"], "artifact_ready");
+        assert!(!board::pending_important(db, "s_fold", "s_fold-work")?);
+        Ok(())
+    })
+}
+
+#[test]
+fn worker_resume_skips_redecoding_source_images_uses_slim_anchor_and_delivers_new_input_attachments()
+-> Result<()> {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (tmp, _repo, root, base, mut st) = init_worker_test_repo()?;
+    let make_png = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let img = RgbImage::from_pixel(12, 12, Rgb([r, g, b]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, ImageFormat::Png).expect("encode png");
+        out.into_inner()
+    };
+    let local_orig_png = tmp.path().join("orig_local.png");
+    fs::write(&local_orig_png, make_png(10, 20, 30))?;
+
+    let state_slot = Arc::new(std::sync::OnceLock::<std::sync::Weak<State>>::new());
+    let src_msg_slot = Arc::new(std::sync::OnceLock::<i64>::new());
+    let corr_msg_slot = Arc::new(std::sync::OnceLock::<i64>::new());
+    let new_png_bytes = make_png(200, 100, 50);
+    let expected_new_png = new_png_bytes.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let state_slot = Arc::clone(&state_slot);
+        let src_msg_slot = Arc::clone(&src_msg_slot);
+        let corr_msg_slot = Arc::clone(&corr_msg_slot);
+        let local_orig_for_mock = local_orig_png.clone();
+        let calls = Arc::clone(&calls);
+        Arc::get_mut(&mut st).unwrap().agent.mock_session = Some(Box::new(
+            move |_, inv, session, _, _, _, emit| {
+                let round = calls.fetch_add(1, Ordering::SeqCst);
+                let st_ref = state_slot
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .context("missing test state")?;
+                let tail: Value = serde_json::from_str(
+                    inv.prompt.lines().last().context("missing tail json")?,
+                )?;
+                ensure!(tail["key"] == "slim");
+
+                match round {
+                    0 => {
+                        ensure!(matches!(session, process::AgentSession::New));
+                        ensure!(
+                            inv.images.len() == 2,
+                            "round 0 Fresh must deliver both repo-file and local source images, got {:?}",
+                            inv.images
+                        );
+                        ensure!(inv.prompt.contains("派工来源 "));
+                        ensure!(inv.prompt.contains("INITIAL_SOURCE_PROMPT_TEXT"));
+                        ensure!(inv.prompt.contains("INITIAL_FULL_DELIVERY_SPEC"));
+
+                        // Poison/delete round-0 source image storage after round 0 receives them:
+                        // subsequent Resume turns must never re-read or re-decode them.
+                        let src_mid = *src_msg_slot.get().expect("src msg id");
+                        fs::remove_file(&local_orig_for_mock)?;
+                        st_ref.write_silent(|db| {
+                            db.execute(
+                                "UPDATE message_files SET content='!!!not_valid_base64!!!' WHERE message=?",
+                                [src_mid],
+                            )?;
+                            board::create_post(
+                                db,
+                                &board::BoardPostInput {
+                                    requirement: "s_slim".into(),
+                                    rev: Some(0),
+                                    author_kind: board::BoardAuthorKind::Coordinator,
+                                    author_task_id: None,
+                                    author_key: "coordinator".into(),
+                                    author_attempt: None,
+                                    kind: board::BoardPostKind::Decision,
+                                    body: "WAKE_BOARD_DECISION_FOR_ROUND_1".into(),
+                                    mentions: vec!["slim".into()],
+                                    reply_to: None,
+                                    supersedes: None,
+                                    pinned: false,
+                                },
+                                &st_ref.board_limits(),
+                            )?;
+                            Ok(())
+                        })?;
+
+                        emit(json!({"kind": "thread", "thread": "th-slim-warm"}));
+                        emit(json!({"kind": "turn_received"}));
+                        Ok("首轮完成，等待公告板续跑".into())
+                    }
+                    1 => {
+                        ensure!(
+                            matches!(session, process::AgentSession::Resume { thread: "th-slim-warm", .. }),
+                            "round 1 must resume warm thread"
+                        );
+                        ensure!(
+                            inv.images.is_empty(),
+                            "round 1 board-wake Resume must not resend source images: {:?}",
+                            inv.images
+                        );
+                        ensure!(inv.prompt.contains("WAKE_BOARD_DECISION_FOR_ROUND_1"));
+                        ensure!(inv.prompt.contains("续跑任务锚点"));
+                        ensure!(!inv.prompt.contains("派工来源 "));
+                        ensure!(!inv.prompt.contains("本轮新增输入 "));
+                        ensure!(!inv.prompt.contains("INITIAL_SOURCE_PROMPT_TEXT"));
+                        ensure!(!inv.prompt.contains("INITIAL_FULL_DELIVERY_SPEC"));
+                        ensure!(tail.get("delivery").is_none());
+
+                        // Queue a new correction input with both a new repo-file PNG and a new text attachment.
+                        let corr_mid = st_ref.write_silent(|db| -> Result<i64> {
+                            db.execute(
+                                "INSERT INTO messages(requirement,role,content,task_instruction,target_task_id,delivery_status,correction)
+                                 VALUES('s_slim','user','补充修正截图与说明','按新附件调整','s_slim-slim','queuedForNextRun','{\"retryCount\":0,\"missedAttempts\":[],\"sourceMessages\":[]}')",
+                                [],
+                            )?;
+                            let mid = db.last_insert_rowid();
+                            let img_att = save_message_file(
+                                db,
+                                mid,
+                                "delta.png",
+                                "image/png",
+                                &STANDARD.encode(&expected_new_png),
+                                expected_new_png.len() as i64,
+                            )?;
+                            let txt_att = save_message_file(
+                                db,
+                                mid,
+                                "delta_note.txt",
+                                "text/plain",
+                                "DELTA_ATTACHMENT_FILE_CONTENT",
+                                29,
+                            )?;
+                            db.execute(
+                                "UPDATE messages SET attachments=?1 WHERE id=?2",
+                                params![json!([img_att, txt_att]).to_string(), mid],
+                            )?;
+                            Ok(mid)
+                        })?;
+                        let _ = corr_msg_slot.set(corr_mid);
+
+                        emit(json!({"kind": "turn_received"}));
+                        Ok("次轮完成公告板处理，等待新补充修正".into())
+                    }
+                    2 => {
+                        ensure!(
+                            matches!(session, process::AgentSession::Resume { thread: "th-slim-warm", .. }),
+                            "round 2 must resume warm thread"
+                        );
+                        ensure!(
+                            inv.images.len() == 1,
+                            "round 2 Resume must deliver only the new taskInputs image, got {:?}",
+                            inv.images
+                        );
+                        ensure!(fs::read(&inv.images[0])? == expected_new_png);
+                        ensure!(inv.prompt.contains("本轮新增输入 "));
+                        ensure!(inv.prompt.contains("补充修正截图与说明"));
+                        ensure!(inv.prompt.contains("续跑任务锚点"));
+                        ensure!(!inv.prompt.contains("派工来源 "));
+                        ensure!(!inv.prompt.contains("INITIAL_SOURCE_PROMPT_TEXT"));
+                        ensure!(!inv.prompt.contains("INITIAL_FULL_DELIVERY_SPEC"));
+
+                        let delta_line = inv
+                            .prompt
+                            .lines()
+                            .find_map(|line| line.strip_prefix("本轮新增输入 "))
+                            .context("missing 本轮新增输入 line")?;
+                        let delta: Value = serde_json::from_str(delta_line)?;
+                        let corr_mid = *corr_msg_slot.get().expect("corr mid");
+                        ensure!(delta["correctionIds"] == json!([corr_mid]));
+                        let att_list = delta["attachments"]
+                            .as_array()
+                            .context("missing delta attachments")?;
+                        ensure!(att_list.len() == 2);
+                        ensure!(att_list.iter().all(|a| a["sourceMessageId"] == corr_mid));
+                        let txt_path = att_list
+                            .iter()
+                            .find(|a| a["name"] == "delta_note.txt")
+                            .and_then(|a| a["path"].as_str())
+                            .context("missing delta_note.txt path")?;
+                        ensure!(fs::read_to_string(txt_path)? == "DELTA_ATTACHMENT_FILE_CONTENT");
+
+                        emit(json!({"kind": "turn_received"}));
+                        Ok(format!(
+                            "增量续跑全部完成\n---CORRECTIONS---\n[{{\"id\":{corr_mid},\"status\":\"applied\",\"summary\":\"已按新增图片和说明处理\"}}]"
+                        ))
+                    }
+                    other => bail!("unexpected round {other}"),
+                }
+            },
+        ));
+    }
+    let _ = state_slot.set(Arc::downgrade(&st));
+
+    refresh_meta(&st, &root)?;
+    let orig_png_bytes = make_png(1, 2, 3);
+    let src_mid = st.write(&root, |db| -> Result<i64> {
+        db.execute("INSERT OR IGNORE INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,skip_module_verification,skip_full_verification)
+             VALUES('s_slim',?1,'续跑多模态瘦身','main',?2,'running',1,1)",
+            params![root, base],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content)
+             VALUES('s_slim','user','INITIAL_SOURCE_PROMPT_TEXT 初始含图需求')",
+            [],
+        )?;
+        let mid = db.last_insert_rowid();
+        let repo_img = save_message_file(
+            db,
+            mid,
+            "orig_repo.png",
+            "image/png",
+            &STANDARD.encode(&orig_png_bytes),
+            orig_png_bytes.len() as i64,
+        )?;
+        let local_img = json!({
+            "path": local_orig_png,
+            "name": "orig_local.png"
+        });
+        db.execute(
+            "UPDATE messages SET attachments=?1 WHERE id=?2",
+            params![json!([repo_img, local_img]).to_string(), mid],
+        )?;
+        let spec = TaskSpec {
+            key: "slim".into(),
+            title: "续跑瘦身核验".into(),
+            delivery: "INITIAL_FULL_DELIVERY_SPEC 完整首轮交付说明".into(),
+            depends_on: Vec::new(),
+            paths: vec!["src/only_in_full_spec.rs".into()],
+            reuse_paths: Vec::new(),
+            reuse_attempt: None,
+            fork_from: None,
+            skills: Vec::new(),
+            workspace: TaskWorkspace::Readonly,
+        };
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state)
+             VALUES('s_slim-slim','s_slim',?1,'slim',?2,0,'waiting')",
+            params![mid, serde_json::to_string(&spec)?],
+        )?;
+        Ok(mid)
+    })?;
+    let _ = src_msg_slot.set(src_mid);
+
+    schedule(&st, &root, "s_slim")?;
+    assert!(st.drain_timeout("s_slim", std::time::Duration::from_secs(20)));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    st.read(|db| {
+        let task = one(db, "SELECT state, error FROM tasks WHERE id='s_slim-slim'", [])?;
+        assert_eq!(task["state"], "artifact_ready", "{task}");
+        assert_eq!(session(db, "s_slim")?["state"], "completed");
+        Ok(())
+    })
+}

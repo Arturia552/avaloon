@@ -20,7 +20,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 pub(in crate::repo) fn get_post(
     db: &Connection,
@@ -666,16 +666,27 @@ pub(crate) fn live_mentions_after(
     Ok(rows)
 }
 
-pub(crate) fn delivery_batch(posts: &mut Vec<BoardPost>) {
+impl WorkerBoardContext {
+    /// Returns the IDs of posts rendered in the upper `active_contracts`, `pinned_posts`,
+    /// and `upstream_handoffs` sections under `budget_mode`.
+    #[must_use]
+    pub(crate) fn displayed_upper_post_ids(
+        &self,
+        budget_mode: crate::prompts::WorkerBudgetMode,
+    ) -> HashSet<i64> {
+        crate::prompts::worker_board_upper_post_ids(self, budget_mode)
+    }
+}
+
+pub(crate) fn delivery_batch(posts: &mut Vec<BoardPost>, upper_post_ids: &HashSet<i64>) {
     // The formatter takes the newest posts first. Only acknowledge a contiguous prefix.
     let mut budget = crate::prompts::WORKER_BOARD_MENTIONS_CHARS;
     for (i, post) in posts.iter().enumerate() {
-        let cost = post
-            .body
-            .trim()
-            .chars()
-            .take(crate::prompts::BOARD_POST_ITEM_MAX_CHARS)
-            .count();
+        let cost = crate::prompts::worker_board_mention_cost(
+            post,
+            crate::prompts::BOARD_POST_ITEM_MAX_CHARS,
+            upper_post_ids,
+        );
         if cost > budget {
             posts.truncate(i);
             break;

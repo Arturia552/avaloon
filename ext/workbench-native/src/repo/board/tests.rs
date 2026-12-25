@@ -573,7 +573,7 @@ fn deferred_board_context_batches_and_acknowledges_only_the_active_attempt() -> 
         let second = create_post(db, &input, &limits)?;
         let mut posts = worker_board_context(db, "s1", "t")?.unread_mentions;
         assert_eq!(posts.len(), 2);
-        delivery_batch(&mut posts);
+        delivery_batch(&mut posts, &std::collections::HashSet::new());
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].id, first.id);
         mark_live_mentions_delivered(db, "s1", "t", "old", second.id)?;
@@ -1522,4 +1522,150 @@ fn sandbox_attachment_validation_blocks_traversal_outside_roots_and_git_dir() ->
         assert!(attachments::resolve_sandboxed_path(&roots, "escape.txt").is_err());
     }
     Ok(())
+}
+
+#[test]
+fn delivery_batch_charges_pointer_cost_for_displayed_upper_posts_and_full_cost_when_overflowed()
+-> Result<()> {
+    let (_dir, st) = setup_state()?;
+    let limits = BoardCircuitLimits::default();
+
+    st.write_silent(|db| {
+        insert_task(db, "s1", "t-up", "upstream", &[], "artifact_ready", 1, Some("att-up"))?;
+        insert_task(
+            db,
+            "s1",
+            "t-work",
+            "worker",
+            &["upstream"],
+            "running",
+            1,
+            Some("att-work"),
+        )?;
+
+        let mut contract_in = post_input(
+            "s1",
+            BoardAuthorKind::Coordinator,
+            None,
+            "coordinator",
+            BoardPostKind::Contract,
+            &"c".repeat(1_800),
+        );
+        contract_in.pinned = true;
+        contract_in.mentions = vec!["worker".into()];
+        let contract = create_post(db, &contract_in, &limits)?;
+
+        let mut pinned_in = post_input(
+            "s1",
+            BoardAuthorKind::Coordinator,
+            None,
+            "coordinator",
+            BoardPostKind::Notice,
+            &"p".repeat(1_200),
+        );
+        pinned_in.pinned = true;
+        pinned_in.mentions = vec!["worker".into()];
+        let pinned_notice = create_post(db, &pinned_in, &limits)?;
+
+        let mut handoff_in = post_input(
+            "s1",
+            BoardAuthorKind::Worker,
+            Some("t-up"),
+            "upstream",
+            BoardPostKind::Handoff,
+            &"h".repeat(1_800),
+        );
+        handoff_in.mentions = vec!["worker".into()];
+        let handoff = create_post(db, &handoff_in, &limits)?;
+
+        let mut request_in = post_input(
+            "s1",
+            BoardAuthorKind::Coordinator,
+            None,
+            "coordinator",
+            BoardPostKind::Request,
+            &"r".repeat(1_500),
+        );
+        request_in.mentions = vec!["worker".into()];
+        let real_mention = create_post(db, &request_in, &limits)?;
+
+        let ctx = worker_board_context(db, "s1", "t-work")?;
+        assert_eq!(ctx.unread_mentions.len(), 4);
+
+        // Live AppendBoard path passes an empty set, charging full per-post body cost.
+        let mut live_batch = ctx.unread_mentions.clone();
+        delivery_batch(&mut live_batch, &std::collections::HashSet::new());
+        assert_eq!(live_batch.len(), 1);
+        assert_eq!(live_batch[0].id, contract.id);
+
+        // Prompt context path passes upper displayed IDs, charging ~48 chars per folded pointer.
+        let upper_ids = ctx.displayed_upper_post_ids(crate::prompts::WorkerBudgetMode::Normal);
+        assert!(upper_ids.contains(&contract.id));
+        assert!(upper_ids.contains(&pinned_notice.id));
+        assert!(upper_ids.contains(&handoff.id));
+        assert!(!upper_ids.contains(&real_mention.id));
+
+        let mut prompt_batch = ctx.unread_mentions.clone();
+        delivery_batch(&mut prompt_batch, &upper_ids);
+        assert_eq!(
+            prompt_batch.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![contract.id, pinned_notice.id, handoff.id, real_mention.id]
+        );
+        mark_live_mentions_delivered(db, "s1", "t-work", "att-work", real_mention.id)?;
+        assert!(!pending_important(db, "s1", "t-work")?);
+
+        // If an older unpinned contract overflows WORKER_BOARD_CONTRACTS_CHARS (3_000) so it is NOT
+        // displayed in the upper section, delivery_batch must charge its full body cost rather than ~48 chars.
+        insert_task(db, "s2", "t-w2", "worker", &[], "running", 1, Some("att-w2"))?;
+        let mut old_c_in = post_input(
+            "s2",
+            BoardAuthorKind::Coordinator,
+            None,
+            "coordinator",
+            BoardPostKind::Contract,
+            &"o".repeat(1_800),
+        );
+        old_c_in.mentions = vec!["worker".into()];
+        let old_c = create_post(db, &old_c_in, &limits)?;
+        for fill in ['x', 'y'] {
+            let mut newer_c = post_input(
+                "s2",
+                BoardAuthorKind::Coordinator,
+                None,
+                "coordinator",
+                BoardPostKind::Contract,
+                &fill.to_string().repeat(2_000),
+            );
+            newer_c.mentions = vec!["worker".into()];
+            create_post(db, &newer_c, &limits)?;
+        }
+        let ctx2 = worker_board_context(db, "s2", "t-w2")?;
+        let upper2 = ctx2.displayed_upper_post_ids(crate::prompts::WorkerBudgetMode::Normal);
+        assert!(
+            !upper2.contains(&old_c.id),
+            "overflowed older contract must not be marked as displayed in upper section"
+        );
+        let mut batch2 = ctx2.unread_mentions.clone();
+        delivery_batch(&mut batch2, &upper2);
+        // old_c costs 1_800 (not ~48), plus two folded pointers (~104 chars) <= 2_500.
+        assert_eq!(batch2.len(), 3);
+
+        let mut follow_req = post_input(
+            "s2",
+            BoardAuthorKind::Coordinator,
+            None,
+            "coordinator",
+            BoardPostKind::Request,
+            &"q".repeat(1_000),
+        );
+        follow_req.mentions = vec!["worker".into()];
+        create_post(db, &follow_req, &limits)?;
+        let ctx3 = worker_board_context(db, "s2", "t-w2")?;
+        let upper3 = ctx3.displayed_upper_post_ids(crate::prompts::WorkerBudgetMode::Normal);
+        let mut batch3 = ctx3.unread_mentions.clone();
+        delivery_batch(&mut batch3, &upper3);
+        // 1_800 + ~52 + ~52 + 1_000 > 2_500, so follow_req is deferred rather than silently dropped.
+        assert_eq!(batch3.len(), 3);
+        Ok(())
+    })
 }
