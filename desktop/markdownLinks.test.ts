@@ -371,6 +371,89 @@ test('maps repo files, managed worktree paths, /D:/ paths, and relative paths ac
   expect(resolveMarkdownTarget('file:///D:/rust/agent/.git/HEAD',{context:ctx}).kind).toBe('blocked');
 });
 
+test('blocks absolute and file:// .git paths across outside repos, cross-repo views, and missing context while allowing .github and .gitignore',()=>{
+  const activeCtx={repoRoot:'D:/rust/agent'};
+  const otherRepoCtx={repoRoot:'D:/rust/other-repo'};
+
+  const blockedGitTargets:Array<[string,string]>=[
+    ['D:/other-repo/.git','path'],
+    ['D:/other-repo/.git/','path'],
+    ['D:\\other-repo\\.git\\config','path'],
+    ['D:/other-repo/sub/../.git/description.txt','path'],
+    ['/Users/dev/other-repo/.GIT/HEAD','path'],
+    ['file:///D:/other-repo/.git','file:'],
+    ['file:///D:/other-repo/.git/','file:'],
+    ['file:///D:/other-repo/.git/config','file:'],
+    ['file:///D:/other-repo/.git/hooks/evil.png','file:'],
+    ['file:///D:/rust/agent/.git/config','file:'],
+    ['file:///D:/rust/agent/.git/evil.png','file:']
+  ];
+
+  for(const [input,expectedProtocol] of blockedGitTargets){
+    for(const ctx of [activeCtx,otherRepoCtx,undefined]){
+      expect(resolveMarkdownTarget(input,{context:ctx})).toEqual({
+        kind:'blocked',
+        protocol:expectedProtocol,
+        reason:'无法访问 .git 内部文件',
+        raw:input
+      });
+      expect(resolveMarkdownImage({src:input,alt:'GitSecret'},ctx)).toEqual({
+        kind:'blocked',
+        protocol:expectedProtocol,
+        reason:'无法访问 .git 内部文件',
+        raw:input
+      });
+    }
+  }
+
+  // Blocked outside-repo .git images must never enter extracted galleries.
+  const doc=TextView.parse(
+    '![OutGit](file:///D:/other-repo/.git/logo.png) ![GhBadge](file:///D:/other-repo/.github/badge.png)',
+    {math:false,html:false}
+  );
+  expect(collectDocumentImages(doc,{context:activeCtx}).map(img=>[img.path,img.source])).toEqual([
+    ['D:/other-repo/.github/badge.png','local']
+  ]);
+
+  // Non-.git dotfiles and directories (.github, .gitignore) continue resolving normally.
+  expect(resolveMarkdownTarget('file:///D:/rust/agent/.github/workflows/ci.yml',{context:activeCtx})).toEqual({
+    kind:'repo-file',
+    file:'.github/workflows/ci.yml',
+    displayPath:'.github/workflows/ci.yml',
+    raw:'file:///D:/rust/agent/.github/workflows/ci.yml'
+  });
+  expect(resolveMarkdownTarget('file:///D:/rust/agent/.gitignore',{context:activeCtx})).toEqual({
+    kind:'repo-file',
+    file:'.gitignore',
+    displayPath:'.gitignore',
+    raw:'file:///D:/rust/agent/.gitignore'
+  });
+  expect(resolveMarkdownTarget('file:///D:/other-repo/.github/workflows/ci.yml',{context:activeCtx})).toEqual({
+    kind:'local-path',
+    path:'D:/other-repo/.github/workflows/ci.yml',
+    displayPath:'D:/other-repo/.github/workflows/ci.yml',
+    raw:'file:///D:/other-repo/.github/workflows/ci.yml'
+  });
+  expect(resolveMarkdownTarget('D:/other-repo/.gitignore')).toEqual({
+    kind:'local-path',
+    path:'D:/other-repo/.gitignore',
+    displayPath:'D:/other-repo/.gitignore',
+    raw:'D:/other-repo/.gitignore'
+  });
+  expect(resolveMarkdownTarget('.github/workflows/ci.yml',{context:activeCtx})).toEqual({
+    kind:'repo-file',
+    file:'.github/workflows/ci.yml',
+    displayPath:'.github/workflows/ci.yml',
+    raw:'.github/workflows/ci.yml'
+  });
+  expect(resolveMarkdownTarget('.gitignore',{context:activeCtx})).toEqual({
+    kind:'repo-file',
+    file:'.gitignore',
+    displayPath:'.gitignore',
+    raw:'.gitignore'
+  });
+});
+
 test('resolves local, relative, board-file, repo-file, and data:image/ targets',()=>{
   const ctx={repoRoot:'D:/rust/agent'};
 
@@ -932,4 +1015,16 @@ test('dispatchMarkdownLink and dispatchMarkdownImage route repo files, local pat
     root:otherRoot
   });
   expect('requirement' in openLocalCalls[2]).toBe(false);
+
+  // Outside-repo .git paths, cross-repo views pointing at active repo .git, and no-repo context must all be blocked.
+  await dispatchMarkdownLink('file:///D:/other-repo/.git/config',{repo:mockRepo,onPreview});
+  await dispatchMarkdownLink('D:/other-repo/.git',{repo:mockRepo,onPreview});
+  await dispatchMarkdownLink('file:///D:/rust/agent/.git/config',{repo:mockRepo,repoRoot:otherRoot,onPreview});
+  await dispatchMarkdownLink('file:///D:/other-repo/.git/config',{onPreview});
+  await dispatchMarkdownImage({src:'file:///D:/other-repo/.git/evil.png',alt:'OutGitImg'},{repo:mockRepo,onPreview});
+  await dispatchMarkdownImage({src:'file:///D:/rust/agent/.git/evil.png',alt:'CrossGitImg'},{repo:mockRepo,repoRoot:otherRoot,onPreview});
+  await dispatchMarkdownImage({src:'file:///D:/other-repo/.git/evil.png',alt:'NoRepoGitImg'},{onPreview});
+  expect(openedInspectors.length).toBe(2);
+  expect(openLocalCalls.length).toBe(3);
+  expect(previewCalls.length).toBe(3);
 });

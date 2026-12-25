@@ -215,8 +215,8 @@ function normalizeRelativeSegments(rawPath:string):{path:string;escaped:boolean;
   return {path:parts.join('/'),escaped,isDir:isDir && parts.length>=0};
 }
 
-function isGitInternalPath(relPath:string):boolean{
-  return relPath.split('/').some(seg=>seg.toLowerCase()==='.git');
+function isGitInternalPath(path:string):boolean{
+  return path.split('/').some(seg=>seg.toLowerCase()==='.git');
 }
 
 function isWindowsFsPath(path:string):boolean{
@@ -656,10 +656,10 @@ export function resolveMarkdownTarget(
     const normAbs=normalizeAbsoluteFsPath(cleanPath);
     if(!normAbs)return {kind:'invalid',reason:'本地文件路径无效',raw:trimmed};
     const {path:absPath,isDir}=normAbs;
-    const mappedRel=mapAbsolutePathToRepoRelative(absPath,context);
-    if(mappedRel && isGitInternalPath(mappedRel)){
+    if(isGitInternalPath(absPath)){
       return {kind:'blocked',protocol:fromFileUrl?'file:':'path',reason:'无法访问 .git 内部文件',raw:trimmed};
     }
+    const mappedRel=mapAbsolutePathToRepoRelative(absPath,context);
     if(!isDir && (asImage || isImageFilename(absPath))){
       return {
         kind:'image',
