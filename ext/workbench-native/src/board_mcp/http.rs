@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     net::{SocketAddr, TcpListener as StdTcpListener},
     sync::{Arc, Mutex, Weak},
@@ -244,7 +244,10 @@ impl BoardTokenSpec {
     }
 
     pub(super) fn can_propose_memory(&self) -> bool {
-        matches!(self.principal, BoardPrincipal::Coordinator)
+        matches!(
+            self.principal,
+            BoardPrincipal::Coordinator | BoardPrincipal::Worker { .. }
+        )
     }
 
     pub(super) fn worker_task_id(&self) -> Option<&str> {
@@ -293,7 +296,7 @@ impl BoardTokenSpec {
                     TaskWorkspace::Worktree => "worktree",
                 };
                 format!(
-                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read, context search/read enabled).",
+                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read/propose, context search/read enabled).",
                     self.requirement
                 )
             }
@@ -352,11 +355,14 @@ struct ServerLifecycle {
     accept_task: Option<JoinHandle<()>>,
 }
 
+type WorkerAttemptKey = (String, String, String);
+
 /// In-process loopback Streamable HTTP MCP server mounted on [`State`].
 #[derive(Default)]
 pub(crate) struct BoardMcpServer {
     lifecycle: Mutex<ServerLifecycle>,
     tokens: Mutex<HashMap<[u8; 32], Arc<BoardTokenSpec>>>,
+    worker_memory_proposals: Mutex<HashMap<WorkerAttemptKey, HashSet<String>>>,
 }
 
 impl BoardMcpServer {
@@ -473,6 +479,70 @@ impl BoardMcpServer {
             .remove(token_hash);
     }
 
+    pub(super) fn worker_memory_proposal_count(
+        &self,
+        requirement: &str,
+        task_id: &str,
+        attempt: &str,
+    ) -> u32 {
+        let key = (
+            requirement.to_owned(),
+            task_id.to_owned(),
+            attempt.to_owned(),
+        );
+        let guard = self
+            .worker_memory_proposals
+            .lock()
+            .expect("board mcp memory proposal lock poisoned");
+        let count = guard.get(&key).map_or(0, HashSet::len);
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    pub(super) fn record_worker_memory_proposal(
+        &self,
+        requirement: &str,
+        task_id: &str,
+        attempt: &str,
+        memory_id: &str,
+    ) -> u32 {
+        let key = (
+            requirement.to_owned(),
+            task_id.to_owned(),
+            attempt.to_owned(),
+        );
+        let mut guard = self
+            .worker_memory_proposals
+            .lock()
+            .expect("board mcp memory proposal lock poisoned");
+        let entry = guard.entry(key).or_default();
+        entry.insert(memory_id.to_owned());
+        u32::try_from(entry.len()).unwrap_or(u32::MAX)
+    }
+
+    pub(super) fn remove_worker_memory_proposal(
+        &self,
+        requirement: &str,
+        task_id: &str,
+        attempt: &str,
+        memory_id: &str,
+    ) {
+        let key = (
+            requirement.to_owned(),
+            task_id.to_owned(),
+            attempt.to_owned(),
+        );
+        let mut guard = self
+            .worker_memory_proposals
+            .lock()
+            .expect("board mcp memory proposal lock poisoned");
+        if let Some(set) = guard.get_mut(&key) {
+            set.remove(memory_id);
+            if set.is_empty() {
+                guard.remove(&key);
+            }
+        }
+    }
+
     /// Stops accepting new connections, cancels in-flight handlers, and revokes all active tokens.
     pub(crate) fn shutdown(&self) {
         let (cancel, accept_task) = {
@@ -493,6 +563,10 @@ impl BoardMcpServer {
         self.tokens
             .lock()
             .expect("board mcp token lock poisoned")
+            .clear();
+        self.worker_memory_proposals
+            .lock()
+            .expect("board mcp memory proposal lock poisoned")
             .clear();
     }
 }

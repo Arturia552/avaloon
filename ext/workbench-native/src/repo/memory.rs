@@ -1120,21 +1120,36 @@ pub fn promote_board_post(
     )
 }
 
-/// Submits an agent-proposed memory (`status = 'proposed'`, `pinned = false`) for user review.
-/// Identical pending proposals `(kind, lower(title), body)` are deduplicated idempotently.
+/// Validates project existence, optional `(source_session_id, source_post_id)` ownership,
+/// and optional `supersedes_id` ownership for a repository memory proposal.
 ///
 /// # Errors
-/// Returns an error if validation fails or pending proposals exceed [`MAX_PENDING_PROPOSALS_PER_REPO`].
-pub fn propose_memory(
+/// Returns an error if the repository, session, board post, or target memory reference is invalid.
+pub(crate) fn validate_proposal_refs(
     db: &Connection,
     root: &str,
-    input: &ProposeRepoMemoryInput,
-) -> Result<RepoMemory> {
+    source_session_id: Option<&str>,
+    source_post_id: Option<i64>,
+    supersedes_id: Option<&str>,
+) -> Result<()> {
     ensure_project_exists(db, root)?;
-    let title = validate_title(&input.title)?;
-    let body = validate_body(&input.body)?;
+    let _ = resolve_source_refs(db, root, source_session_id, source_post_id)?;
+    let _ = resolve_supersedes_id(db, root, supersedes_id)?;
+    Ok(())
+}
 
-    if let Some(existing) = db
+/// Finds an existing `proposed` memory matching `(kind, lower(title), body)` within `root`.
+///
+/// # Errors
+/// Returns an error if the SQLite query or row deserialization fails.
+pub(crate) fn find_pending_proposal(
+    db: &Connection,
+    root: &str,
+    kind: RepoMemoryKind,
+    title: &str,
+    body: &str,
+) -> Result<Option<RepoMemory>> {
+    Ok(db
         .prepare_cached(&format!(
             "SELECT {MEMORY_COLUMNS}
              FROM repo_memories
@@ -1145,12 +1160,56 @@ pub fn propose_memory(
                AND body = ?4
              ORDER BY updated_at DESC LIMIT 1"
         ))?
-        .query_row(
-            params![root, input.kind.as_str(), &title, &body],
-            row_to_memory,
-        )
-        .optional()?
-    {
+        .query_row(params![root, kind.as_str(), title, body], row_to_memory)
+        .optional()?)
+}
+
+/// Counts repository memories proposed by a worker `author_key` within a specific session.
+///
+/// # Errors
+/// Returns an error if `author_key` fails normalization or the SQLite query fails.
+pub(crate) fn worker_session_proposal_count(
+    db: &Connection,
+    root: &str,
+    session_id: &str,
+    author_key: &str,
+) -> Result<u32> {
+    let normalized_key =
+        board::normalize_key(author_key)?.context("worker 仓库记忆统计必须指定 authorKey")?;
+    let count: i64 = db.query_row(
+        "SELECT count(*)
+         FROM repo_memories
+         WHERE root = ?1
+           AND source_session_id = ?2
+           AND author_kind = 'worker'
+           AND author_key = ?3",
+        params![root, session_id, normalized_key],
+        |r| r.get(0),
+    )?;
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// Submits an agent-proposed memory (`status = 'proposed'`, `pinned = false`) for user review.
+/// Identical pending proposals `(kind, lower(title), body)` are deduplicated idempotently.
+///
+/// # Errors
+/// Returns an error if validation fails or pending proposals exceed [`MAX_PENDING_PROPOSALS_PER_REPO`].
+pub fn propose_memory(
+    db: &Connection,
+    root: &str,
+    input: &ProposeRepoMemoryInput,
+) -> Result<RepoMemory> {
+    validate_proposal_refs(
+        db,
+        root,
+        input.source_session_id.as_deref(),
+        input.source_post_id,
+        input.supersedes_id.as_deref(),
+    )?;
+    let title = validate_title(&input.title)?;
+    let body = validate_body(&input.body)?;
+
+    if let Some(existing) = find_pending_proposal(db, root, input.kind, &title, &body)? {
         return Ok(existing);
     }
 

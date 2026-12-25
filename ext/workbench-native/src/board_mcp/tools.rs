@@ -10,8 +10,8 @@ use crate::{
     repo::{
         board::{
             self, BoardAuthorKind, BoardPost, BoardPostInput, BoardPostKind, BoardReadQuery,
-            BoardSleepInput, COORDINATOR_KEY, MAX_BOARD_ATTACHMENTS, MAX_POST_BODY_CHARS,
-            MAX_READ_LIMIT, MAX_SLEEP_REASON_CHARS,
+            BoardSleepInput, MAX_BOARD_ATTACHMENTS, MAX_POST_BODY_CHARS, MAX_READ_LIMIT,
+            MAX_SLEEP_REASON_CHARS,
         },
         context_recall::{
             self, ContextReadRequest, ContextSearchQuery, RecallItemSource, RecallScope,
@@ -336,12 +336,22 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
     }));
 
     if record.can_propose_memory() {
+        let description = if record.worker_task_id().is_some() {
+            format!(
+                "Propose a persistent repository-level memory for user approval (status='proposed'; worker quota: max {} per attempt, {} per task in this session, capped at {} pending proposals per repository).",
+                record.limits.max_memory_proposals_per_attempt,
+                record.limits.max_memory_proposals_per_task,
+                memory::MAX_PENDING_PROPOSALS_PER_REPO
+            )
+        } else {
+            format!(
+                "Propose a persistent repository-level memory for user approval (status='proposed'; capped at {} pending proposals per repository).",
+                memory::MAX_PENDING_PROPOSALS_PER_REPO
+            )
+        };
         tools.push(json!({
             "name": "memory_propose",
-            "description": format!(
-                "Propose a persistent repository-level memory for user approval (status='proposed', coordinator only; capped at {} pending proposals per repository).",
-                memory::MAX_PENDING_PROPOSALS_PER_REPO
-            ),
+            "description": description,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -983,8 +993,14 @@ fn exec_memory_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) 
 
 fn exec_memory_propose(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
     if !record.can_propose_memory() {
-        return Ok(tool_err("仅协调员可以提议仓库记忆"));
+        return Ok(tool_err(
+            "当前令牌无提议仓库记忆权限（仅协调员和 worker 可调用 memory_propose）",
+        ));
     }
+    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
+    else {
+        return Ok(tool_err("当前令牌无提议仓库记忆权限"));
+    };
     let args: MemoryProposeToolArgs = match serde_json::from_value(arguments) {
         Ok(args) => args,
         Err(err) => return Ok(tool_err(format!("memory_propose 参数无效: {err}"))),
@@ -997,16 +1013,94 @@ fn exec_memory_propose(st: &Arc<State>, record: &BoardTokenSpec, arguments: Valu
         source_session_id: Some(record.requirement.clone()),
         source_post_id: args.source_post_id,
         supersedes_id: args.supersedes_id,
-        author_kind: BoardAuthorKind::Coordinator,
-        author_key: COORDINATOR_KEY.to_owned(),
+        author_kind,
+        author_key: author_key.to_owned(),
     };
+    let worker_scope = match (author_kind, author_task_id, author_attempt) {
+        (BoardAuthorKind::Worker, Some(task_id), Some(attempt)) => Some((task_id, attempt)),
+        _ => None,
+    };
+    let mut recorded_attempt_mem_id: Option<String> = None;
     let write_result = st.write(&record.root, |db| {
-        let memory = memory::propose_memory(db, &record.root, &input)?;
-        let pending = memory::pending_proposal_count(db, &record.root)?;
-        Ok((memory, pending))
+        if let Some((task_id, attempt)) = worker_scope {
+            memory::validate_proposal_refs(
+                db,
+                &record.root,
+                input.source_session_id.as_deref(),
+                input.source_post_id,
+                input.supersedes_id.as_deref(),
+            )?;
+            let title = memory::validate_title(&input.title)?;
+            let body = memory::validate_body(&input.body)?;
+            let existing =
+                memory::find_pending_proposal(db, &record.root, input.kind, &title, &body)?;
+            if existing.is_none() {
+                let attempt_count = st.board_mcp.worker_memory_proposal_count(
+                    &record.requirement,
+                    task_id,
+                    attempt,
+                );
+                anyhow::ensure!(
+                    attempt_count < record.limits.max_memory_proposals_per_attempt,
+                    "当前 worker attempt 提议仓库记忆已达上限 ({attempt_count}/{})",
+                    record.limits.max_memory_proposals_per_attempt
+                );
+                let task_count = memory::worker_session_proposal_count(
+                    db,
+                    &record.root,
+                    &record.requirement,
+                    author_key,
+                )?;
+                anyhow::ensure!(
+                    task_count < record.limits.max_memory_proposals_per_task,
+                    "任务 {author_key} 本会话提议仓库记忆已达上限 ({task_count}/{})",
+                    record.limits.max_memory_proposals_per_task
+                );
+            }
+            let memory = memory::propose_memory(db, &record.root, &input)?;
+            let attempt_count = if existing.is_none() {
+                recorded_attempt_mem_id = Some(memory.id.clone());
+                st.board_mcp.record_worker_memory_proposal(
+                    &record.requirement,
+                    task_id,
+                    attempt,
+                    &memory.id,
+                )
+            } else {
+                st.board_mcp
+                    .worker_memory_proposal_count(&record.requirement, task_id, attempt)
+            };
+            let task_count = memory::worker_session_proposal_count(
+                db,
+                &record.root,
+                &record.requirement,
+                author_key,
+            )?;
+            let pending = memory::pending_proposal_count(db, &record.root)?;
+            Ok((memory, pending, Some((attempt_count, task_count))))
+        } else {
+            let memory = memory::propose_memory(db, &record.root, &input)?;
+            let pending = memory::pending_proposal_count(db, &record.root)?;
+            Ok((memory, pending, None))
+        }
     });
+    if write_result.is_err()
+        && let (Some((task_id, attempt)), Some(mem_id)) = (worker_scope, recorded_attempt_mem_id)
+    {
+        st.board_mcp
+            .remove_worker_memory_proposal(&record.requirement, task_id, attempt, &mem_id);
+    }
     match write_result {
-        Ok((memory, pending_proposal_count)) => tool_ok(json!({
+        Ok((memory, pending_proposal_count, Some((attempt_count, task_count)))) => tool_ok(json!({
+            "memory": memory,
+            "pendingProposalCount": pending_proposal_count,
+            "maxPendingProposals": memory::MAX_PENDING_PROPOSALS_PER_REPO,
+            "attemptProposalCount": attempt_count,
+            "maxProposalsPerAttempt": record.limits.max_memory_proposals_per_attempt,
+            "taskProposalCount": task_count,
+            "maxProposalsPerTask": record.limits.max_memory_proposals_per_task,
+        })),
+        Ok((memory, pending_proposal_count, None)) => tool_ok(json!({
             "memory": memory,
             "pendingProposalCount": pending_proposal_count,
             "maxPendingProposals": memory::MAX_PENDING_PROPOSALS_PER_REPO,

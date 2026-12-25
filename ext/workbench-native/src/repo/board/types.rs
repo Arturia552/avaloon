@@ -388,9 +388,9 @@ pub enum BoardWakeOutcome {
     },
 }
 
-/// Hard circuit-breaker thresholds for board posting and worker wake routing.
+/// Hard circuit-breaker thresholds for board posting, worker memory proposals, and wake routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct BoardCircuitLimits {
     /// Maximum posts a single worker task may publish within a session.
     pub max_posts_per_task: u32,
@@ -402,6 +402,10 @@ pub struct BoardCircuitLimits {
     pub max_rework_wakes_per_task: u32,
     /// Maximum reciprocal A<->B ping-pong wake bounces allowed before tripping.
     pub max_ping_pong_rounds: u32,
+    /// Maximum new repository memory proposals a single worker attempt may submit.
+    pub max_memory_proposals_per_attempt: u32,
+    /// Maximum new repository memory proposals a single worker task may submit within a session.
+    pub max_memory_proposals_per_task: u32,
 }
 
 impl BoardCircuitLimits {
@@ -413,6 +417,8 @@ impl BoardCircuitLimits {
             max_wakes_per_task: 6,
             max_rework_wakes_per_task: 3,
             max_ping_pong_rounds: 3,
+            max_memory_proposals_per_attempt: 2,
+            max_memory_proposals_per_task: 4,
         }
     }
 }

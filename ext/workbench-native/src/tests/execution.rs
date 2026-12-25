@@ -853,6 +853,7 @@ mod board_lifecycle_tests {
             max_wakes_per_task: 1,
             max_rework_wakes_per_task: 1,
             max_ping_pong_rounds: 1,
+            ..Default::default()
         });
         seed_running_session(
             &st,

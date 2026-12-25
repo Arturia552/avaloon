@@ -2660,6 +2660,10 @@ impl Agent {
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "candidate review needs model config, workspace dir, base ref, prompt, schema, optional board MCP endpoint, cancellation, and progress callback"
+    )]
     pub(crate) fn review(
         &self,
         stored: crate::AgentConfig,
@@ -2667,6 +2671,7 @@ impl Agent {
         base: &str,
         prompt: &str,
         schema: &str,
+        board_mcp: Option<&BoardMcpEndpoint>,
         cancel: &Cancellation,
         mut progress: impl FnMut(&str) -> Result<()> + Send,
     ) -> Result<String> {
@@ -2678,7 +2683,7 @@ impl Agent {
         let _ = base;
         progress("已启动审查员，正在检查候选改动")?;
         let mut step_error = Ok(());
-        let reply = runtime()?.block_on(self.run_session_async(
+        let reply = runtime()?.block_on(self.run_session_with_board_async(
             stored,
             Invocation {
                 dir,
@@ -2689,6 +2694,7 @@ impl Agent {
             },
             AgentSession::Ephemeral,
             None,
+            board_mcp,
             SessionPurpose::CandidateReview,
             None,
             None,

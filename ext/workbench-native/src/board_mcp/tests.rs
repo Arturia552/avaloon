@@ -553,6 +553,7 @@ async fn mcp_tools_roundtrip_permissions_three_workspaces_and_hooks() -> Result<
                 "board_post",
                 "board_sleep",
                 "memory_read",
+                "memory_propose",
                 "context_search",
                 "context_read"
             ]
@@ -1628,28 +1629,26 @@ async fn mcp_memory_read_and_propose_permissions_dedup_and_pending_cap() -> Resu
     .await?;
     assert_eq!(bad_root_arg["result"]["isError"], true);
 
-    // Workers (all 3 workspaces) and Observer are denied memory_propose.
-    for ep in [&ro_ep, &direct_ep, &wt_ep, &obs_ep] {
-        let (_, denied) = mcp_post(
-            ep,
-            None,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "method": "tools/call",
-                "params": {
-                    "name": "memory_propose",
-                    "arguments": {
-                        "kind": "convention",
-                        "title": "Unauthorized proposal",
-                        "body": "Workers cannot propose memories."
-                    }
+    // Observer remains denied memory_propose.
+    let (_, denied) = mcp_post(
+        &obs_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "convention",
+                    "title": "Unauthorized proposal",
+                    "body": "Observers cannot propose memories."
                 }
-            }),
-        )
-        .await?;
-        assert_eq!(denied["result"]["isError"], true);
-    }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(denied["result"]["isError"], true);
     assert_eq!(
         st.read_snapshot(|db| memory::pending_proposal_count(db, "/repo"))?,
         0
@@ -3660,5 +3659,529 @@ async fn mcp_context_recall_timeline_outputs_search_dedup_and_paginated_read() -
         .await?;
         assert_eq!(denied["result"]["isError"], true);
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_worker_memory_propose_author_binding_source_post_check_and_limits() -> Result<()> {
+    let default_limits = BoardCircuitLimits::default();
+    assert_eq!(default_limits.max_memory_proposals_per_attempt, 2);
+    assert_eq!(default_limits.max_memory_proposals_per_task, 4);
+    let legacy_limits: BoardCircuitLimits = serde_json::from_value(json!({
+        "maxPostsPerTask": 10,
+        "maxPostsPerSession": 100,
+        "maxWakesPerTask": 5,
+        "maxReworkWakesPerTask": 2,
+        "maxPingPongRounds": 2
+    }))?;
+    assert_eq!(legacy_limits.max_memory_proposals_per_attempt, 2);
+    assert_eq!(legacy_limits.max_memory_proposals_per_task, 4);
+
+    let (_dir, st) = setup_board_state()?;
+    let (s1_post_id, s2_post_id, other_repo_mem_id) = st.write_silent(|db| {
+        db.execute("INSERT INTO projects(root) VALUES('/other-repo')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+             VALUES('s2', '/repo', 'other session', 'running', 1, 'main', 'base1')",
+            [],
+        )?;
+        let p1 = board::create_post(
+            db,
+            &BoardPostInput {
+                requirement: "s1".into(),
+                rev: Some(3),
+                author_kind: BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: BoardPostKind::Contract,
+                body: "s1 contract".into(),
+                mentions: Vec::new(),
+                reply_to: None,
+                supersedes: None,
+                pinned: true,
+            },
+            &BoardCircuitLimits::default(),
+        )?;
+        let p2 = board::create_post(
+            db,
+            &BoardPostInput {
+                requirement: "s2".into(),
+                rev: Some(1),
+                author_kind: BoardAuthorKind::Coordinator,
+                author_task_id: None,
+                author_key: "coordinator".into(),
+                author_attempt: None,
+                kind: BoardPostKind::Contract,
+                body: "s2 contract".into(),
+                mentions: Vec::new(),
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &BoardCircuitLimits::default(),
+        )?;
+        let other_mem = memory::create(
+            db,
+            "/other-repo",
+            &CreateRepoMemoryInput {
+                kind: RepoMemoryKind::Decision,
+                title: "Other repo memory".into(),
+                body: "Isolated to /other-repo".into(),
+                tags: Vec::new(),
+                pinned: false,
+                status: Some(RepoMemoryStatus::Active),
+                source_session_id: None,
+                source_post_id: None,
+                supersedes_id: None,
+                author_kind: Some(BoardAuthorKind::User),
+                author_key: None,
+            },
+        )?;
+        Ok((p1.id, p2.id, other_mem.id))
+    })?;
+
+    let (coord_ep, _g_coord) =
+        st.register_board_token(BoardTokenSpec::coordinator("/repo", "s1"))?;
+    let (obs_ep, _g_obs) =
+        st.register_board_token(BoardTokenSpec::observer("/repo", "s1", "candidate-reviewer"))?;
+    let (ro_ep, _g_ro) = st.register_board_token(BoardTokenSpec::worker(
+        "/repo",
+        "s1",
+        "t-ro",
+        "audit",
+        "att-ro-1",
+        TaskWorkspace::Readonly,
+    ))?;
+    let (direct_ep, _g_direct) = st.register_board_token(BoardTokenSpec::worker(
+        "/repo",
+        "s1",
+        "t-direct",
+        "patch",
+        "att-direct-1",
+        TaskWorkspace::Direct,
+    ))?;
+    let (wt_att1_ep, _g_wt1) = st.register_board_token(BoardTokenSpec::worker(
+        "/repo",
+        "s1",
+        "t-wt",
+        "impl",
+        "att-wt-1",
+        TaskWorkspace::Worktree,
+    ))?;
+
+    // Observer still cannot see or call memory_propose.
+    let (_, obs_list) = mcp_post(
+        &obs_ep,
+        None,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await?;
+    assert!(
+        !obs_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "memory_propose")
+    );
+    let (_, obs_call) = mcp_post(
+        &obs_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "pitfall",
+                    "title": "Observer denied",
+                    "body": "Must fail"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(obs_call["result"]["isError"], true);
+
+    // Worker initialize instructions and tools/list expose memory_propose across all 3 workspaces.
+    for (ep, expected_key) in [
+        (&ro_ep, "audit"),
+        (&direct_ep, "patch"),
+        (&wt_att1_ep, "impl"),
+    ] {
+        let (_, init_resp) = mcp_post(
+            ep,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"}
+            }),
+        )
+        .await?;
+        assert!(
+            init_resp["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("memory read/propose")
+        );
+
+        let (_, list_resp) = mcp_post(
+            ep,
+            None,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+        )
+        .await?;
+        let tool = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "memory_propose")
+            .expect("worker must see memory_propose");
+        assert_eq!(tool["_meta"]["antigravity/alwaysLoad"], json!(true));
+        let desc = tool["description"].as_str().unwrap();
+        assert!(desc.contains("2 per attempt") && desc.contains("4 per task"));
+
+        // Each workspace tier can propose with its bound worker author identity & valid sourcePostId.
+        let (_, prop_resp) = mcp_post(
+            ep,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_propose",
+                    "arguments": {
+                        "kind": "pitfall",
+                        "title": format!("Finding from {expected_key}"),
+                        "body": format!("Detailed pitfall discovered by {expected_key}"),
+                        "tags": [expected_key],
+                        "sourcePostId": s1_post_id
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(prop_resp["result"]["isError"], false, "{prop_resp}");
+        let sc = &prop_resp["result"]["structuredContent"];
+        assert_eq!(sc["memory"]["status"], "proposed");
+        assert_eq!(sc["memory"]["pinned"], false);
+        assert_eq!(sc["memory"]["authorKind"], "worker");
+        assert_eq!(sc["memory"]["authorKey"], expected_key);
+        assert_eq!(sc["memory"]["sourceSessionId"], "s1");
+        assert_eq!(sc["memory"]["sourcePostId"], s1_post_id);
+        assert_eq!(sc["attemptProposalCount"], 1);
+        assert_eq!(sc["maxProposalsPerAttempt"], 2);
+        assert_eq!(sc["taskProposalCount"], 1);
+        assert_eq!(sc["maxProposalsPerTask"], 4);
+    }
+
+    // Invalid refs (cross-session sourcePostId, cross-repo supersedesId) and spoofed fields are rejected
+    // without consuming the worker's attempt/task quota (even when title/body matches an existing proposal).
+    for bad_args in [
+        json!({
+            "kind": "pitfall",
+            "title": "Finding from impl",
+            "body": "Detailed pitfall discovered by impl",
+            "sourcePostId": s2_post_id
+        }),
+        json!({
+            "kind": "pitfall",
+            "title": "Bad source post",
+            "body": "Cross-session post must fail",
+            "sourcePostId": s2_post_id
+        }),
+        json!({
+            "kind": "pitfall",
+            "title": "Bad supersedes",
+            "body": "Cross-repo supersedes must fail",
+            "supersedesId": other_repo_mem_id
+        }),
+        json!({
+            "kind": "pitfall",
+            "title": "Spoof author",
+            "body": "Must reject unknown authorKey field",
+            "authorKey": "coordinator"
+        }),
+    ] {
+        let (_, denied) = mcp_post(
+            &wt_att1_ep,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "memory_propose", "arguments": bad_args}
+            }),
+        )
+        .await?;
+        assert_eq!(denied["result"]["isError"], true, "args={bad_args}");
+    }
+
+    // Worker `impl` attempt 1 proposes its 2nd distinct memory -> reaches per-attempt limit (2/2).
+    let (_, att1_second) = mcp_post(
+        &wt_att1_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "architecture",
+                    "title": "Impl attempt 1 item 2",
+                    "body": "Second proposal in attempt 1"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(att1_second["result"]["isError"], false, "{att1_second}");
+    let att1_second_id = att1_second["result"]["structuredContent"]["memory"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        att1_second["result"]["structuredContent"]["attemptProposalCount"],
+        2
+    );
+    assert_eq!(
+        att1_second["result"]["structuredContent"]["taskProposalCount"],
+        2
+    );
+
+    // Re-submitting an identical pending proposal at 2/2 deduplicates cleanly without error.
+    let (_, att1_dedup) = mcp_post(
+        &wt_att1_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "architecture",
+                    "title": "impl attempt 1 item 2",
+                    "body": "Second proposal in attempt 1"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(att1_dedup["result"]["isError"], false, "{att1_dedup}");
+    assert_eq!(
+        att1_dedup["result"]["structuredContent"]["memory"]["id"],
+        att1_second_id
+    );
+    assert_eq!(
+        att1_dedup["result"]["structuredContent"]["attemptProposalCount"],
+        2
+    );
+
+    // 3rd distinct proposal in attempt 1 hits the per-attempt guardrail (2/2).
+    let (_, att1_overflow) = mcp_post(
+        &wt_att1_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "convention",
+                    "title": "Impl attempt 1 item 3",
+                    "body": "Must be blocked by attempt limit"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(att1_overflow["result"]["isError"], true);
+    assert!(
+        att1_overflow["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("2/2")
+    );
+
+    // Attempt 2 of `impl` gets a fresh attempt quota (0/2) and reaches per-task limit (4/4).
+    let (wt_att2_ep, _g_wt2) = st.register_board_token(BoardTokenSpec::worker(
+        "/repo",
+        "s1",
+        "t-wt",
+        "impl",
+        "att-wt-2",
+        TaskWorkspace::Worktree,
+    ))?;
+    for (idx, title) in [(3, "Impl attempt 2 item 3"), (4, "Impl attempt 2 item 4")] {
+        let (_, ok) = mcp_post(
+            &wt_att2_ep,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_propose",
+                    "arguments": {
+                        "kind": "workflow",
+                        "title": title,
+                        "body": format!("Body for {title}")
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(ok["result"]["isError"], false, "{ok}");
+        assert_eq!(ok["result"]["structuredContent"]["taskProposalCount"], idx);
+    }
+
+    // Even after one earlier proposal is accepted or rejected, attempt 3 of `impl` is blocked by the
+    // per-task session limit (4/4).
+    st.write_silent(|db| {
+        memory::set_status(db, "/repo", &att1_second_id, RepoMemoryStatus::Rejected)?;
+        Ok(())
+    })?;
+    let (wt_att3_ep, _g_wt3) = st.register_board_token(BoardTokenSpec::worker(
+        "/repo",
+        "s1",
+        "t-wt",
+        "impl",
+        "att-wt-3",
+        TaskWorkspace::Worktree,
+    ))?;
+    let (_, task_overflow) = mcp_post(
+        &wt_att3_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "workflow",
+                    "title": "Impl attempt 3 item 5",
+                    "body": "Must be blocked by task limit"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(task_overflow["result"]["isError"], true);
+    assert!(
+        task_overflow["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("4/4")
+    );
+
+    // Sibling worker `audit` and Coordinator remain unaffected by `impl`'s exhausted quota.
+    let (_, audit_second) = mcp_post(
+        &ro_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "convention",
+                    "title": "Audit item 2",
+                    "body": "Sibling task quota is independent"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(audit_second["result"]["isError"], false, "{audit_second}");
+
+    let (_, coord_ok) = mcp_post(
+        &coord_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "decision",
+                    "title": "Coordinator not bound by worker quota",
+                    "body": "Coordinator proposals only obey repository pending cap"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(coord_ok["result"]["isError"], false, "{coord_ok}");
+
+    // Custom BoardCircuitLimits overrides apply immediately.
+    let (custom_ep, _g_custom) = st.register_board_token(
+        BoardTokenSpec::worker(
+            "/repo",
+            "s1",
+            "t-direct",
+            "patch",
+            "att-direct-custom",
+            TaskWorkspace::Direct,
+        )
+        .with_limits(BoardCircuitLimits {
+            max_memory_proposals_per_attempt: 1,
+            max_memory_proposals_per_task: 2,
+            ..Default::default()
+        }),
+    )?;
+    let (_, custom_first) = mcp_post(
+        &custom_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "pitfall",
+                    "title": "Custom limit item 1",
+                    "body": "Uses 1/1 attempt and 2/2 task"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(custom_first["result"]["isError"], false, "{custom_first}");
+    let (_, custom_second) = mcp_post(
+        &custom_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {
+                    "kind": "pitfall",
+                    "title": "Custom limit item 2",
+                    "body": "Blocked by custom 1/1 attempt cap"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(custom_second["result"]["isError"], true);
+    assert!(
+        custom_second["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("1/1")
+    );
     Ok(())
 }
