@@ -4247,3 +4247,146 @@ fn delivery_interrupted_and_dirty_merge_converge_via_delivery_squash_with_branch
     })?;
     Ok(())
 }
+
+#[test]
+fn merge_rejects_target_branch_rolled_back_before_session_base() -> Result<()> {
+    let (_tmp, repo, root, rolled_back_head, st) = init_empty_delivery_repo()?;
+
+    fs::write(repo.join("upstream.txt"), "upstream\n")?;
+    git(&repo, &["add", "upstream.txt"])?;
+    git(&repo, &["commit", "-m", "上游基线提交"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+
+    fs::write(repo.join("single.txt"), "one\n")?;
+    git(&repo, &["add", "single.txt"])?;
+    git(&repo, &["commit", "-m", "单提交候选"])?;
+    let single_cand = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["tag", "cand-rb-single", &single_cand])?;
+
+    fs::write(repo.join("extra.txt"), "two\n")?;
+    git(&repo, &["add", "extra.txt"])?;
+    git(&repo, &["commit", "-m", "补充改动"])?;
+    let multi_cand = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["tag", "cand-rb-multi", &multi_cand])?;
+
+    // Roll main back to an ancestor before sessions.base so head -> base -> candidate.
+    git(&repo, &["reset", "--hard", &rolled_back_head])?;
+    refresh_meta(&st, &root)?;
+
+    for (sid, wt_id, cand) in [
+        ("s_rb_single", "wt-rb-single", &single_cand),
+        ("s_rb_multi", "wt-rb-multi", &multi_cand),
+    ] {
+        st.write(&root, |db| {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate)
+                 VALUES(?,?,'基线回退拦截','main',?,'artifact_ready',1,?)",
+                params![sid, root, base, cand],
+            )?;
+            Ok(())
+        })?;
+        let wt_dir = insert_candidate_worktree(&st, &repo, &root, sid, wt_id, &base, cand)?;
+        st.write(&root, |db| {
+            db.execute(
+                "UPDATE sessions SET dir=? WHERE id=?",
+                params![wt_dir.to_str().context("wt path")?, sid],
+            )?;
+            Ok(())
+        })?;
+
+        request(
+            &st,
+            "/coordinator",
+            &json!({"root": root, "requirement": sid, "action": "merge"}),
+        )?;
+        st.drain(sid);
+
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, rolled_back_head);
+        assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"])?, "1");
+        st.read(|db| {
+            let r = session(db, sid)?;
+            assert_eq!(r["state"], "artifact_ready");
+            assert!(
+                field(&r, "error")?.contains("目标分支历史已改写"),
+                "{sid}: unexpected error {}",
+                r["error"]
+            );
+            assert_eq!(r["base"], base);
+            assert_eq!(r["candidate"], *cand);
+            let squash_count: i64 = db.query_row(
+                "SELECT count(*) FROM timeline
+                 WHERE requirement=? AND json_extract(event,'$.kind')='delivery_squash'",
+                [sid],
+                |row| row.get(0),
+            )?;
+            assert_eq!(squash_count, 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn deliver_locked_rejects_target_branch_rolled_back_during_verification() -> Result<()> {
+    let (_tmp, repo, root, rolled_back_head, st) = init_empty_delivery_repo()?;
+
+    fs::write(repo.join("upstream.txt"), "upstream\n")?;
+    git(&repo, &["add", "upstream.txt"])?;
+    git(&repo, &["commit", "-m", "上游基线提交"])?;
+    let base = git(&repo, &["rev-parse", "HEAD"])?;
+
+    fs::write(repo.join("single.txt"), "one\n")?;
+    git(&repo, &["add", "single.txt"])?;
+    git(&repo, &["commit", "-m", "单提交候选"])?;
+    let single_cand = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["tag", "cand-dl-single", &single_cand])?;
+
+    fs::write(repo.join("second.txt"), "two\n")?;
+    git(&repo, &["add", "second.txt"])?;
+    git(&repo, &["commit", "-m", "第二提交"])?;
+    let multi_cand = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["tag", "cand-dl-multi", &multi_cand])?;
+
+    // Simulate main being reset before sessions.base after prepare/verification already finished.
+    git(&repo, &["reset", "--hard", &rolled_back_head])?;
+    refresh_meta(&st, &root)?;
+
+    for (sid, cand) in [
+        ("s_dl_single", &single_cand),
+        ("s_dl_multi", &multi_cand),
+    ] {
+        st.write(&root, |db| {
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,candidate_run)
+                 VALUES(?,?,'验证期间回退拦截','main',?,'building',1,?,'run-1')",
+                params![sid, root, base, cand],
+            )?;
+            Ok(())
+        })?;
+        let r = st.read(|db| session(db, sid))?;
+
+        let err = deliver_locked(&st, &root, sid, &r, false)
+            .expect_err("merge_target must reject target branch rolled back before sessions.base");
+        assert!(
+            err.to_string().contains("目标分支历史已改写"),
+            "{sid}: unexpected error {err:#}"
+        );
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, rolled_back_head);
+        assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"])?, "1");
+        st.read(|db| {
+            let after = session(db, sid)?;
+            assert_eq!(after["state"], "building");
+            assert_eq!(after["base"], base);
+            assert_eq!(after["candidate"], *cand);
+            let squash_count: i64 = db.query_row(
+                "SELECT count(*) FROM timeline
+                 WHERE requirement=? AND json_extract(event,'$.kind')='delivery_squash'",
+                [sid],
+                |row| row.get(0),
+            )?;
+            assert_eq!(squash_count, 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

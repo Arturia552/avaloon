@@ -35,6 +35,14 @@ pub(super) fn relation(root: &Path, head: &str, sha: &str) -> Result<Relation> {
     })
 }
 
+pub(super) fn ensure_base_included(root: &Path, head: &str, base: &str) -> Result<()> {
+    ensure!(
+        relation(root, head, base)? == Relation::Included,
+        "目标分支历史已改写，候选已保留，请先审查新的基线"
+    );
+    Ok(())
+}
+
 pub(super) fn delivered_commit_on_head(
     db: &Connection,
     root: &Path,
@@ -620,10 +628,7 @@ impl Delivery {
         let root = Path::new(&self.root);
         let sha = field(r, "candidate")?;
         let base = field(r, "base")?;
-        ensure!(
-            relation(root, head, base)? == Relation::Included,
-            "目标分支历史已改写，候选已保留，请先审查新的基线"
-        );
+        ensure_base_included(root, head, base)?;
         merge::check_history(root, base, &[], sha, cancel)?;
         let path = dir.to_str().context("候选工作区路径无效")?;
         st.write(&self.root,|db| {
@@ -808,7 +813,9 @@ impl Delivery {
                 IntegrationOutcome::Conflict(reason) => return Ok(Outcome::Conflict(reason)),
             }
         } else {
-            merge::check_history(root, field(&r, "base")?, &[], &original, cancel)?;
+            let base = field(&r, "base")?;
+            ensure_base_included(root, head, base)?;
+            merge::check_history(root, base, &[], &original, cancel)?;
         }
         if r["dir"].as_str().is_none_or(|p| !Path::new(p).is_dir()) {
             let restored = worktree_dir(st, root, "verify", "verify", &self.token);

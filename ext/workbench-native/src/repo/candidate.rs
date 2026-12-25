@@ -975,7 +975,9 @@ fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredC
                 "验证期间目标分支再次分叉，候选与验证记录已保留。再次交付时将整合这些提交：\n{commits}"
             );
         }
-        delivery::Relation::FastForward => {}
+        delivery::Relation::FastForward => {
+            delivery::ensure_base_included(repo_root, head, field(r, "base")?)?;
+        }
     }
     ensure!(
         meta["changes"].as_array().is_some_and(Vec::is_empty),
