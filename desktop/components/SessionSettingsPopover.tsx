@@ -105,7 +105,7 @@ export function resolveExecutionOptionsSummary(input:{
 }):ExecutionOptionsSummary{
   const {hasRequirement,skipModuleVerification,skipFullVerification,reviewerEnabled}=input;
   const details:string[]=[];
-  let label='选项';
+  let label='';
   let tone:ExecutionOptionsTone='muted';
   let active=false;
 
@@ -245,6 +245,15 @@ export function ExecutionOptionsTrigger(p:{
   const isWarning=()=>summary().tone==='warning';
   const isLead=()=>summary().tone==='lead';
   const isMuted=()=>summary().tone==='muted';
+  const hasLabel=()=>summary().label.length>0;
+  const triggerHitSlop=()=>{
+    if(!touch)return undefined;
+    const base=quietBarTouchHitSlop(visualHeight());
+    if(!base || hasLabel())return base;
+    const target=mobileTouchSize();
+    if(!target)return base;
+    return {...base,right:Math.max(base.right,target-visualHeight()-base.left)};
+  };
 
   function triggerButton(onPress?:()=>void){
     return <Button
@@ -254,10 +263,12 @@ export function ExecutionOptionsTrigger(p:{
       accessibilityLabel={summary().accessibilityLabel}
       accessibilityHint={summary().hint}
       tooltip={open()?undefined:tooltip(summary().hint)}
-      hitSlop={touch?quietBarTouchHitSlop(visualHeight()):undefined}
+      hitSlop={triggerHitSlop()}
       onPress={onPress}
-      class={`group flex-row items-center gap-1 px-2 rounded-lg shrink-0 ${focusRingClass}`}
+      class={`group flex-row items-center rounded-lg shrink-0 ${focusRingClass}`}
       classList={{
+        'gap-1 px-2':hasLabel(),
+        'justify-center':!hasLabel(),
         'bg-warning/10 hover:bg-warning/15 active:bg-warning/20':isWarning() && !open(),
         'bg-warning/15':isWarning() && open(),
         'bg-action-soft/80 hover:bg-action-soft active:bg-action-soft-hover':isLead() && !open(),
@@ -266,7 +277,7 @@ export function ExecutionOptionsTrigger(p:{
         'bg-muted/85':isMuted() && open()
       }}
       activeStyle={pressScale()}
-      style={{minHeight:visualHeight(),borderRadius:radius.md,flexShrink:0,...pressTransition()}}>
+      style={{minHeight:visualHeight(),minWidth:hasLabel()?undefined:visualHeight(),borderRadius:radius.md,flexShrink:0,...pressTransition()}}>
       <View accessible={false} class="shrink-0">
         <If when={busy()} else={
           <If when={isWarning()} else={
@@ -282,17 +293,19 @@ export function ExecutionOptionsTrigger(p:{
           <Spinner size={12} tone={isWarning()?'warning':isLead()?'lead':'muted'}/>
         </If>
       </View>
-      <Text
-        class={typeClass.caption+' font-medium'}
-        classList={{
-          'text-warning':isWarning(),
-          'text-lead-ink':isLead(),
-          'text-foreground':isMuted() && open(),
-          'text-muted-foreground group-hover:text-foreground':isMuted() && !open()
-        }}
-        style={{numberOfLines:1}}>
-        {summary().label}
-      </Text>
+      <If when={hasLabel()}>
+        <Text
+          class={typeClass.caption+' font-medium'}
+          classList={{
+            'text-warning':isWarning(),
+            'text-lead-ink':isLead(),
+            'text-foreground':isMuted() && open(),
+            'text-muted-foreground group-hover:text-foreground':isMuted() && !open()
+          }}
+          style={{numberOfLines:1}}>
+          {summary().label}
+        </Text>
+      </If>
     </Button>;
   }
 

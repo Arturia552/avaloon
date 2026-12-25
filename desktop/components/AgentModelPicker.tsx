@@ -13,15 +13,28 @@ import type {RepoStore} from '../store/repoStore';
 
 export const AGENT_PROVIDERS:readonly Provider[]=['codex','antigravity'];
 export const providerLabels={codex:'Codex CLI',antigravity:'Antigravity'} satisfies Record<Provider,string>;
-export const effortNames:Record<string,string>={low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高',ultra:'极限'};
-export const displayEffort=(effort:string)=>effortNames[effort]??effort;
+export const effortNames:Record<string,string>={
+  none:'None',
+  minimal:'Minimal',
+  low:'Low',
+  medium:'Medium',
+  high:'High',
+  xhigh:'XHigh',
+  max:'Max',
+  ultra:'Ultra'
+};
+function matchEffortName(effort:string):string|undefined{
+  if(Object.prototype.hasOwnProperty.call(effortNames,effort))return effortNames[effort];
+  const normalized=effort.trim().toLowerCase();
+  if(normalized && Object.prototype.hasOwnProperty.call(effortNames,normalized))return effortNames[normalized];
+  return undefined;
+}
+export const displayEffort=(effort:string)=>matchEffortName(effort)??effort;
 
 const inputNames:Record<string,string>={text:'文本',image:'图片',audio:'音频'};
 
-export function formatEffortLabel(effort:string,opts:AgentOptions|null,provider:Provider):string{
-  if(provider==='antigravity' && !platform.desktop)return opts?.efforts.find(e=>e.id===effort)?.label || displayEffort(effort);
-  if(effort in effortNames)return effortNames[effort];
-  return opts?.efforts.find(e=>e.id===effort)?.label || effort;
+export function formatEffortLabel(effort:string,opts:AgentOptions|null,_provider:Provider):string{
+  return matchEffortName(effort)??(opts?.efforts.find(e=>e.id===effort)?.label || effort);
 }
 
 function titleWord(word:string):string{

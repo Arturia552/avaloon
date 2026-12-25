@@ -23,7 +23,7 @@ function triggerSummary(selection:AgentSelection,includeFallback=false){
     parts.push(platform.desktop?formatAgentModelShort(lead):lead.model);
   }
   if(lead.effort)parts.push(displayEffort(lead.effort));
-  return parts.join(' · ');
+  return parts.join(' ');
 }
 
 export function formatQuietBarAgentSummary(selection:AgentSelection){
@@ -208,11 +208,13 @@ export function SessionAgentFields(p:OptionSource & {
   function triggerContent(){
     const summary=()=>triggerSummary(p.value,!!p.topBar || compactPill() || quietBar());
     return <>
-      <View accessibilityLabel={providerLabels[p.value.lead.provider]} class="shrink-0">
-        <ProviderGlyph provider={p.value.lead.provider}
-          size={quietBar()?(touch?14:13):compactPill()?13:stackedTopBar()?16:p.topBar?18:15}
-          tone={p.disabled?'muted':quietBar() && !open()?'muted':'default'}/>
-      </View>
+      <If when={!quietBar()}>
+        <View accessibilityLabel={providerLabels[p.value.lead.provider]} class="shrink-0">
+          <ProviderGlyph provider={p.value.lead.provider}
+            size={compactPill()?13:stackedTopBar()?16:p.topBar?18:15}
+            tone={p.disabled?'muted':'default'}/>
+        </View>
+      </If>
       <If when={!!summary()}>
         <Text class={p.topBar
           ? `${typeClass.heading} text-foreground`
@@ -233,9 +235,11 @@ export function SessionAgentFields(p:OptionSource & {
           </Text>
         </View>
       </If>
-      <View class="shrink-0">
-        <Glyph name={open()?'chevronUp':'chevronDown'} size={quietBar() || compactPill()?11:stackedTopBar()?12:13} tone="muted" animate={false}/>
-      </View>
+      <If when={!quietBar()}>
+        <View class="shrink-0">
+          <Glyph name={open()?'chevronUp':'chevronDown'} size={compactPill()?11:stackedTopBar()?12:13} tone="muted" animate={false}/>
+        </View>
+      </If>
     </>;
   }
 

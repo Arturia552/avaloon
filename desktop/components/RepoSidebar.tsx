@@ -1,7 +1,7 @@
-import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type GestureResponderEvent,type PressEvent,type ViewStyle} from 'nsh';
-import {Button} from 'nsh/base';
+import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type GestureResponderEvent,type JSX,type PressEvent} from 'nsh';
+import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button} from 'nsh/base';
 import {
-  AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,Glyph,IconButton,MotionScope,Spinner,StatusDot,
+  AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,Glyph,IconButton,MotionScope,Spinner,StatusDot,
   captionClass,chatLayout,chatType,color,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,mobileGlassBottomOffset,
   mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassCardSurface,mobileGlassEdgeMask,mobileGlassIslandSurface,
@@ -156,6 +156,59 @@ export function sidebarRepoTriggerSelectedBg(mobile:boolean,isCurrent:boolean,re
   return !mobile && isCurrent && !requirement;
 }
 
+const SIDEBAR_SESSION_VIRTUALIZE_THRESHOLD=24;
+
+function shouldVirtualizeSidebarSessions(
+  count:number,
+  threshold=SIDEBAR_SESSION_VIRTUALIZE_THRESHOLD
+):boolean{
+  return count>threshold;
+}
+
+function shouldRevealSidebarAccordion(reducedMotion:boolean,query:string):boolean{
+  return !reducedMotion && !query.trim();
+}
+
+type SidebarAccordionRepo={root:string;reqs:readonly Requirement[]};
+
+function resolveOpenAccordionRepos(
+  repos:readonly SidebarAccordionRepo[],
+  expandedRepos:Readonly<Record<string,boolean>>,
+  query:string
+):string[]{
+  const searching=!!query.trim();
+  const open:string[]=[];
+  for(const entry of repos){
+    if(entry.reqs.length>0 && (searching || !!expandedRepos[entry.root])){
+      open.push(entry.root);
+    }
+  }
+  return open;
+}
+
+function syncExpandedAccordionRepos(
+  repos:readonly SidebarAccordionRepo[],
+  expandedRepos:Readonly<Record<string,boolean>>,
+  nextOpen:readonly string[],
+  query:string,
+  toggleRepoExpanded:(root:string)=>void
+):boolean{
+  if(query.trim())return false;
+  const nextSet=new Set(nextOpen);
+  let changed=false;
+  batch(()=>{
+    for(const entry of repos){
+      if(!entry.reqs.length)continue;
+      const want=nextSet.has(entry.root);
+      if(!!expandedRepos[entry.root]!==want){
+        toggleRepoExpanded(entry.root);
+        changed=true;
+      }
+    }
+  });
+  return changed;
+}
+
 export function createMobileSessionTap(active:()=>boolean){
   let pressed:string|undefined;
   function cancel(){pressed=undefined;}
@@ -267,7 +320,10 @@ function MobileSessionRow(p:{label:string;hint:string;trailingStatus?:string;ton
 
 const EMPTY_REQUIREMENTS:Requirement[]=[];
 const EMPTY_STRING_SET:ReadonlySet<string>=new Set();
-const EMPTY_TARGETS:readonly {pcId:string;name:string;linkMode:PeerLinkMode}[]=[];
+const EMPTY_EXPANDED:Readonly<Record<string,boolean>>={};
+const INBOX_ACCORDION_ID='cross-pc-inbox';
+const INBOX_ACCORDION_OPEN=[INBOX_ACCORDION_ID];
+const INBOX_ACCORDION_CLOSED:string[]=[];
 
 function sameStringArray(a:readonly string[]|undefined,b:readonly string[]):boolean{
   if(a===b)return true;
@@ -343,33 +399,6 @@ function cachedRequirementsTone(reqs:readonly Requirement[]):SemanticTone|undefi
   return tone;
 }
 
-function segmentedCardPartStyle(base:ViewStyle,cornerRadius:number,part:'single'|'top'|'middle'|'bottom'):ViewStyle{
-  if(part==='single')return base;
-  const {borderRadius:_,borderWidth,...rest}=base;
-  const edgeBorders=borderWidth===undefined
-    ? (part==='top'?{borderBottomWidth:0}:part==='bottom'?{borderTopWidth:0}:{borderTopWidth:0,borderBottomWidth:0})
-    : {
-        borderLeftWidth:borderWidth,
-        borderRightWidth:borderWidth,
-        borderTopWidth:part==='top'?borderWidth:0,
-        borderBottomWidth:part==='bottom'?borderWidth:0
-      };
-  const corners=part==='top'
-    ? {borderTopLeftRadius:cornerRadius,borderTopRightRadius:cornerRadius,borderBottomLeftRadius:0,borderBottomRightRadius:0}
-    : part==='bottom'
-      ? {borderTopLeftRadius:0,borderTopRightRadius:0,borderBottomLeftRadius:cornerRadius,borderBottomRightRadius:cornerRadius}
-      : {borderRadius:0};
-  return {...rest,...edgeBorders,...corners};
-}
-
-function phoneCardPartStyle(part:'single'|'top'|'middle'|'bottom'):ViewStyle{
-  return segmentedCardPartStyle(mobileMinimalCardSurface({radius:20,shadow:false}),20,part);
-}
-
-function inboxCardPartStyle(part:'single'|'top'|'middle'|'bottom'):ViewStyle{
-  return segmentedCardPartStyle({borderColor:color.line,borderWidth:1,borderRadius:10},10,part);
-}
-
 type StoreRepoEntry={root:string;displayName:string;branch:string;reqs:Requirement[]};
 type CachedRootSummary={
   rawReqs:readonly Requirement[]|undefined;
@@ -397,97 +426,6 @@ type MachineEntry={
   store:RepoStore;
   repos:StoreRepoEntry[];
 };
-
-type SidebarRow=
-  | {kind:'inbox-header';key:string;count:number;expanded:boolean}
-  | {kind:'inbox-item';key:string;item:CrossPcAttentionItem;first:boolean;last:boolean}
-  | {kind:'machine-switcher';key:string}
-  | {kind:'machine-header';key:string;machineId:string;name:string;isLocal:boolean;linkMode:PeerLinkMode;online:boolean}
-  | {kind:'machine-empty';key:string;machineId:string;text:string}
-  | {kind:'fed-repo';key:string;machineId:string;store:RepoStore;root:string;displayName:string;branch:string;isLocal:boolean;online:boolean;hasReqs:boolean;expanded:boolean}
-  | {kind:'fed-session';key:string;machineId:string;store:RepoStore;root:string;isLocal:boolean;online:boolean;item:Requirement;searchHit?:SessionSearchHit}
-  | {kind:'phone-repo';key:string;root:string;displayName:string;branch:string;hasReqs:boolean;expanded:boolean}
-  | {kind:'phone-session';key:string;root:string;item:Requirement;first:boolean;last:boolean;searchHit?:SessionSearchHit}
-  | {kind:'repo';key:string;root:string;displayName:string;branch:string;hasReqs:boolean;expanded:boolean}
-  | {kind:'session';key:string;root:string;item:Requirement;searchHit?:SessionSearchHit};
-
-function sameSearchHit(a:SessionSearchHit|undefined,b:SessionSearchHit|undefined):boolean{
-  if(a===b)return true;
-  if(!a || !b)return false;
-  return a.root===b.root && a.id===b.id && a.subtitle===b.subtitle
-    && a.matchSource===b.matchSource && a.score===b.score && a.rank===b.rank && a.order===b.order;
-}
-
-function sameSidebarRow(a:SidebarRow,b:SidebarRow):boolean{
-  if(a===b)return true;
-  if(a.kind!==b.kind || a.key!==b.key)return false;
-  switch(a.kind){
-    case 'inbox-header':{
-      const o=b as typeof a;
-      return a.count===o.count && a.expanded===o.expanded;
-    }
-    case 'inbox-item':{
-      const o=b as typeof a;
-      return a.first===o.first && a.last===o.last && sameInboxItem(a.item,o.item);
-    }
-    case 'machine-switcher':
-      return true;
-    case 'machine-header':{
-      const o=b as typeof a;
-      return a.machineId===o.machineId && a.name===o.name && a.isLocal===o.isLocal && a.linkMode===o.linkMode && a.online===o.online;
-    }
-    case 'machine-empty':{
-      const o=b as typeof a;
-      return a.machineId===o.machineId && a.text===o.text;
-    }
-    case 'fed-repo':{
-      const o=b as typeof a;
-      return a.machineId===o.machineId && a.store===o.store && a.root===o.root && a.displayName===o.displayName
-        && a.branch===o.branch && a.isLocal===o.isLocal && a.online===o.online && a.hasReqs===o.hasReqs && a.expanded===o.expanded;
-    }
-    case 'fed-session':{
-      const o=b as typeof a;
-      return a.machineId===o.machineId && a.store===o.store && a.root===o.root && a.isLocal===o.isLocal
-        && a.online===o.online && a.item===o.item && sameSearchHit(a.searchHit,o.searchHit);
-    }
-    case 'phone-repo':
-    case 'repo':{
-      const o=b as typeof a;
-      return a.root===o.root && a.displayName===o.displayName && a.branch===o.branch && a.hasReqs===o.hasReqs && a.expanded===o.expanded;
-    }
-    case 'phone-session':{
-      const o=b as typeof a;
-      return a.root===o.root && a.item===o.item && a.first===o.first && a.last===o.last && sameSearchHit(a.searchHit,o.searchHit);
-    }
-    case 'session':{
-      const o=b as typeof a;
-      return a.root===o.root && a.item===o.item && sameSearchHit(a.searchHit,o.searchHit);
-    }
-  }
-}
-
-function stabilizeSidebarRows(previous:SidebarRow[]|undefined,next:SidebarRow[]):SidebarRow[]{
-  if(!previous?.length)return next;
-  const prevByKey=new Map<string,SidebarRow>();
-  for(const row of previous)prevByKey.set(row.key,row);
-  let allSame=previous.length===next.length;
-  for(let i=0;i<next.length;i++){
-    const prev=prevByKey.get(next[i].key);
-    if(prev && sameSidebarRow(prev,next[i]))next[i]=prev;
-    if(allSame && previous[i]!==next[i])allSame=false;
-  }
-  return allSame?previous:next;
-}
-
-function narrowSidebarRow<K extends SidebarRow['kind']>(
-  row:()=>SidebarRow,
-  kind:K
-):()=>Extract<SidebarRow,{kind:K}>{
-  return computed<Extract<SidebarRow,{kind:K}>>((previous:Extract<SidebarRow,{kind:K}>|undefined)=>{
-    const cur=row();
-    return cur.kind===kind?(cur as Extract<SidebarRow,{kind:K}>):previous!;
-  });
-}
 
 function peerLinkBadgeMeta(mode:PeerLinkMode,online:boolean):{label:string;bg:string;text:string}{
   if(!online || mode==='offline')return {label:'离线只读',bg:'bg-muted/75',text:'text-muted-foreground'};
@@ -1198,675 +1136,66 @@ export function RepoSidebar(p:{
     return repoDisplayNames(visibleRepos().map(x=>x.root));
   });
 
-  const sidebarRows=computed<SidebarRow[]>((previous:SidebarRow[]|undefined)=>{
+  const revealAccordion=()=>shouldRevealSidebarAccordion(reduceMotion(),query());
+
+  const openRepoRoots=computed<string[]>((previous:string[]|undefined)=>{
     const q=query();
-    const hitsMap=q?searchHitsByMachine():undefined;
-    const rows:SidebarRow[]=[];
-    if(federated() && ps){
-      if(!q){
-        const inbox=stableInbox();
-        if(inbox.length>0){
-          const expanded=ps.inboxExpanded();
-          rows.push({kind:'inbox-header',key:'inbox-header',count:inbox.length,expanded});
-          if(expanded){
-            for(let i=0;i<inbox.length;i++){
-              rows.push({
-                kind:'inbox-item',
-                key:'inbox:'+inbox[i].key,
-                item:inbox[i],
-                first:i===0,
-                last:i===inbox.length-1
-              });
-            }
-          }
-        }
-        rows.push({kind:'machine-switcher',key:'machine-switcher'});
-      }
-      const machines=q?machineEntries():(activeMachine()?[activeMachine()!]:[]);
-      for(const machine of machines){
-        const machineHits=hitsMap?.get(machine.id);
-        if(q){
-          rows.push({
-            kind:'machine-header',
-            key:'machine:'+machine.id,
-            machineId:machine.id,
-            name:machine.name,
-            isLocal:machine.isLocal,
-            linkMode:machine.linkMode,
-            online:machine.online
-          });
-        }
-        if(machine.repos.length===0){
-          rows.push({
-            kind:'machine-empty',
-            key:'machine-empty:'+machine.id,
-            machineId:machine.id,
-            text:machine.isLocal?'暂无本地仓库':(!machine.online?'离线未缓存仓库':'暂无可访问仓库')
-          });
-          continue;
-        }
-        const expandedMap=q?null:machine.store.expandedRepos();
-        for(const entry of machine.repos){
-          const hasReqs=entry.reqs.length>0;
-          const expanded=hasReqs && (!!q || !!expandedMap?.[entry.root]);
-          rows.push({
-            kind:'fed-repo',
-            key:'fed-repo:'+machine.id+'\0'+entry.root,
-            machineId:machine.id,
-            store:machine.store,
-            root:entry.root,
-            displayName:entry.displayName,
-            branch:entry.branch,
-            isLocal:machine.isLocal,
-            online:machine.online,
-            hasReqs,
-            expanded
-          });
-          if(expanded){
-            for(const item of entry.reqs){
-              rows.push({
-                kind:'fed-session',
-                key:'fed-session:'+machine.id+'\0'+entry.root+'\0'+item.id,
-                machineId:machine.id,
-                store:machine.store,
-                root:entry.root,
-                isLocal:machine.isLocal,
-                online:machine.online,
-                item,
-                searchHit:machineHits?.get(entry.root+'\0'+item.id)
-              });
-            }
-          }
-        }
-      }
-    }else{
-      const repos=visibleRepos();
-      const disambiguated=visibleRepoNames();
-      const expandedMap=q?null:r().expandedRepos();
-      const isPhoneMode=phone();
-      const localHits=hitsMap?.get('local');
-      for(const entry of repos){
-        const displayName=disambiguated?.get(entry.root)??entry.displayName;
-        const hasReqs=entry.reqs.length>0;
-        const expanded=hasReqs && (!!q || !!expandedMap?.[entry.root]);
-        if(isPhoneMode){
-          rows.push({
-            kind:'phone-repo',
-            key:'phone-repo:'+entry.root,
-            root:entry.root,
-            displayName,
-            branch:entry.branch,
-            hasReqs,
-            expanded
-          });
-          if(expanded){
-            for(let i=0;i<entry.reqs.length;i++){
-              rows.push({
-                kind:'phone-session',
-                key:'phone-session:'+entry.root+'\0'+entry.reqs[i].id,
-                root:entry.root,
-                item:entry.reqs[i],
-                first:i===0,
-                last:i===entry.reqs.length-1,
-                searchHit:localHits?.get(entry.root+'\0'+entry.reqs[i].id)
-              });
-            }
-          }
-        }else{
-          rows.push({
-            kind:'repo',
-            key:'repo:'+entry.root,
-            root:entry.root,
-            displayName,
-            branch:entry.branch,
-            hasReqs,
-            expanded
-          });
-          if(expanded){
-            for(const item of entry.reqs){
-              rows.push({
-                kind:'session',
-                key:'session:'+entry.root+'\0'+item.id,
-                root:entry.root,
-                item,
-                searchHit:localHits?.get(entry.root+'\0'+item.id)
-              });
-            }
-          }
-        }
-      }
-    }
-    return stabilizeSidebarRows(previous,rows);
+    const next=resolveOpenAccordionRepos(visibleRepos(),q?EMPTY_EXPANDED:r().expandedRepos(),q);
+    return previous && sameStringArray(previous,next)?previous:next;
   });
 
-  function renderInboxHeaderRow(row:()=>Extract<SidebarRow,{kind:'inbox-header'}>){
-    return <View class={row().expanded?undefined:'pb-2'}>
-      <View testID="cross-pc-inbox" class={`bg-card ${layoutSpace.rowPad}`}
-        style={inboxCardPartStyle(row().expanded?'top':'single')}>
-        <Button accessibilityLabel="跨机待办" expanded={row().expanded}
-          onPress={()=>{if(ps)ps.setInboxExpanded(!ps.inboxExpanded());}}
-          class={'w-full flex-row items-center justify-between gap-2 py-1 rounded-md '+focusRingClass}>
-          <View class="flex-row items-center gap-2">
-            <StatusDot tone="warning"/>
-            <Text class={`${typeClass.caption} font-semibold text-foreground`}>跨机待办</Text>
-          </View>
-          <View class="shrink-0 flex-row items-center gap-2">
-            <View class="px-2 rounded-full bg-muted/85">
-              <Text class={`${typeClass.micro} font-semibold text-foreground`}>{String(row().count)}</Text>
-            </View>
-            <View style={chevronStyle(row().expanded)}>
-              <Glyph name="chevronRight" size={12} tone="muted"/>
-            </View>
-          </View>
-        </Button>
-      </View>
-    </View>;
+  function handleRepoAccordionChange(next:string[]){
+    syncExpandedAccordionRepos(visibleRepos(),r().expandedRepos(),next,query(),r().toggleRepoExpanded);
   }
 
-  function renderInboxItemRow(row:()=>Extract<SidebarRow,{kind:'inbox-item'}>){
-    const item=()=>row().item;
-    return <View class={row().last?'pb-2':undefined}>
-      <View class="bg-card px-3"
-        style={{
-          ...inboxCardPartStyle(row().last?'bottom':'middle'),
-          paddingTop:row().first?space.xs:0,
-          paddingBottom:row().last?space.sm:space.xs
-        }}>
-        <Button testID={'inbox-item-'+item().pcId+'-'+item().requirementId}
-          accessibilityLabel={item().title+' - '+item().pcName+' - '+item().badge}
-          onPress={sessionPress(()=>{
-            const cur=item();
-            hapticSelection();
-            p.onCloseDrawer();
-            if(ps)void ps.selectMachineRequirement(cur.pcId,cur.root,cur.requirementId);
-          })}
-          class={'flex-row items-center gap-2 px-2 py-1 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent '+focusRingClass}
-          activeStyle={pressScale()}
-          style={{minWidth:0,...pressTransition()}}>
-          <View class="shrink-0"><StatusDot tone={item().tone}/></View>
-          <View class="flex-1" style={{minWidth:0}}>
-            <Text class={`${typeClass.caption} font-medium text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-              {item().title}
-            </Text>
-            <Text class={`${typeClass.micro} text-muted-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-              {item().pcName+' / '+item().repoName}
-            </Text>
-          </View>
-          <View class="shrink-0 px-2 rounded bg-muted/80">
-            <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>{item().badge}</Text>
-          </View>
-        </Button>
-      </View>
-    </View>;
+  const localSearchHits=()=>query()?searchHitsByMachine().get('local'):undefined;
+
+  function sessionEstimatedHeight(variant:'phone'|'single'|'federated'):number{
+    const base=variant==='phone'
+      ? (mobileTouchSize()??44)
+      : variant==='federated'
+        ? 34
+        : (isMobile?44:36);
+    return Math.round((base+(query()?14:0))*textScale());
   }
 
-  function renderMachineSwitcherRow(){
-    return <View class="pb-2">
-      <View testID="federated-machine-switcher" class="flex-row flex-wrap items-center gap-1">
-        <Each of={machineEntries()} key={m=>m.id}>
-          {machine=>{
-            const selected=()=>activeMachine()?.id===machine().id;
-            const linkBadge=()=>peerLinkBadgeMeta(machine().linkMode,machine().online);
-            return <Button testID={'machine-tab-'+machine().id}
-              accessibilityLabel={'切换至 '+machine().name+(machine().isLocal?'':' - '+linkBadge().label)}
-              selected={selected()}
-              onPress={()=>{hapticSelection();ps?.setSelectedMachine(machine().id);}}
-              class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
-              classList={{
-                'bg-accent border-border/80':selected(),
-                'bg-card/70 border-border/60 hover:bg-muted/80 active:bg-accent':!selected()
-              }}
-              activeStyle={pressScale()}
-              style={{maxWidth:'100%',minWidth:0,minHeight:28,...pressTransition()}}>
-              <Text class="text-foreground"
-                style={{...typeScale.caption,fontWeight:selected()?600:500,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-                {machine().name}
-              </Text>
-              <If when={!machine().isLocal}>
-                <View testID={'peer-link-badge-'+machine().id} class={'shrink-0 px-2 rounded '+linkBadge().bg}>
-                  <Text class={`${typeClass.micro} font-medium ${linkBadge().text}`}>{linkBadge().label}</Text>
-                </View>
-              </If>
-              <If when={machine().running>0}>
-                <Text class={`shrink-0 ${typeClass.micro} font-semibold text-primary`} style={tabular}>
-                  {String(machine().running)}
-                </Text>
-              </If>
-            </Button>;
-          }}
+  function renderRepoSessionItems(
+    reqs:()=>readonly Requirement[],
+    wrapperClass:string,
+    estimatedItemSize:()=>number,
+    renderItem:(item:()=>Requirement)=>JSX.Element
+  ){
+    return <If when={shouldVirtualizeSidebarSessions(reqs().length)} else={
+      <View class={`${wrapperClass} gap-1`} style={{minWidth:0}}>
+        <Each of={reqs()} key={item=>item.id}>
+          {item=>renderItem(item)}
         </Each>
       </View>
-    </View>;
-  }
-
-  function renderMachineHeaderRow(row:()=>Extract<SidebarRow,{kind:'machine-header'}>){
-    const badge=()=>peerLinkBadgeMeta(row().linkMode,row().online);
-    return <View testID={'machine-group-'+row().machineId} class="flex-row items-center justify-between gap-2 px-2 pt-1 pb-1">
-      <Text class={`${typeClass.caption} font-semibold text-muted-foreground`}
-        style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-        {row().name}
-      </Text>
-      <If when={!row().isLocal}>
-        <View testID={'peer-link-badge-'+row().machineId} class={'shrink-0 px-2 rounded '+badge().bg}>
-          <Text class={`${typeClass.micro} font-medium ${badge().text}`}>{badge().label}</Text>
-        </View>
-      </If>
-    </View>;
-  }
-
-  function renderFedRepoRow(row:()=>Extract<SidebarRow,{kind:'fed-repo'}>){
-    const isCurRepo=()=>!!ps && ps.selectedMachine()===row().machineId && row().store.activeRepo()===row().root;
-    const isEmptySelected=()=>isCurRepo() && !row().store.requirement();
-    const repoLabelContent=()=><>
-      <View class="shrink-0"><Glyph name="folder" size={14} tone={isCurRepo()?'default':'muted'}/></View>
-      <Text class="flex-1 text-foreground"
-        tooltip={tooltip(row().root+(row().branch?' ('+row().branch+')':''))}
-        style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isCurRepo()?600:500}}>
-        {row().displayName}
-      </Text>
-      <If when={!!row().branch}>
-        <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={{maxWidth:84,numberOfLines:1,textOverflow:'ellipsis'}}>
-          {row().branch}
-        </Text>
-      </If>
-    </>;
-    const repoMenuContent=()=><>
-      <If when={row().online}>
-        <AppMenuItem size="sm" icon="plus" label="新建会话"
-          onSelect={()=>{
-            const cur=row();
-            p.onCloseDrawer();
-            if(ps)void ps.startMachineNewRequirement(cur.machineId,cur.root);
-          }}/>
-      </If>
-      <If when={row().isLocal}>
-        <>
-          <AppMenuItem size="sm" icon="system" label="工作区管理"
-            onSelect={()=>{const cur=row();p.onCloseDrawer();cur.store.openWorkspaces(cur.root);}}/>
-          <AppMenuSeparator/>
-          <AppMenuItem size="sm" icon="minus" disabled={row().store.busy(row().root,'')} label="从列表移除" danger
-            onSelect={()=>{const cur=row();void cur.store.removeRepo(cur.root);}}/>
-        </>
-      </If>
-    </>;
-    return <View class="pb-1">
-      <AppContextMenu minWidth={176} trigger={
-        <View class="flex-row items-center gap-1">
-          <If when={row().hasReqs} else={
-            <Button accessibilityLabel={row().displayName}
-              selected={isEmptySelected()}
-              onPress={()=>{
-                const cur=row();
-                if(cur.online && ps){p.onCloseDrawer();void ps.startMachineNewRequirement(cur.machineId,cur.root);}
-              }}
-              class={'flex-1 flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent '+focusRingClass}
-              activeStyle={pressScale()}
-              style={{minWidth:0,minHeight:32,...pressTransition()}}>
-              {repoLabelContent()}
-            </Button>
-          }>
-            <Button accessibilityLabel={row().displayName}
-              expanded={row().expanded}
-              onPress={()=>{
-                if(!query()){
-                  const cur=row();
-                  cur.store.toggleRepoExpanded(cur.root);
-                }
-              }}
-              class={'flex-1 flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent '+focusRingClass}
-              classList={{'bg-accent':isEmptySelected()}}
-              style={{minWidth:0,minHeight:32,...pressTransition()}}>
-              <View style={chevronStyle(row().expanded)}><Glyph name="chevronRight" size={12} tone="muted"/></View>
-              {repoLabelContent()}
-            </Button>
-          </If>
-          <If when={row().online}>
-            <IconButton size="sm" icon="plus"
-              label={'在 '+row().displayName+' 新建会话'}
-              onPress={()=>{
-                const cur=row();
-                p.onCloseDrawer();
-                if(ps)void ps.startMachineNewRequirement(cur.machineId,cur.root);
-              }}/>
-          </If>
-        </View>
-      }>
-        {repoMenuContent()}
-      </AppContextMenu>
-    </View>;
-  }
-
-  function renderFedSessionRow(row:()=>Extract<SidebarRow,{kind:'fed-session'}>){
-    const item=()=>row().item;
-    const title=()=>item().goal?.trim()||'未命名会话';
-    const tone=()=>reqStatusTone(item().state);
-    const pulse=()=>isRequirementPulsing(item().state);
-    const selected=()=>!!ps && ps.selectedMachine()===row().machineId && row().store.activeRepo()===row().root && row().store.requirement()===item().id;
-    const inline=()=>requirementInlineStatus(item());
-    const handedOff=()=>isRequirementHandedOff(item());
-    const targets=computed(()=>ps?ps.handoffTargetsFor(row().machineId):EMPTY_TARGETS);
-    const canPatch=computed(()=>{
-      const cur=row();
-      return !!cur.item.candidate || readPatchableReqs(cur.store,cur.root).has(cur.item.id);
-    });
-    const trigger=()=><Button testID={'fed-req-'+row().machineId+'-'+item().id}
-      accessibilityLabel={title()}
-      selected={selected()}
-      onPress={sessionPress(()=>{
-        const cur=row();
-        hapticSelection();
-        p.onCloseDrawer();
-        const terms=platform.desktop && searchTokens().length?searchTokens():undefined;
-        if(ps)void ps.selectMachineRequirement(cur.machineId,cur.root,cur.item.id,terms);
-      })}
-      class={'flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent '+focusRingClass}
-      activeStyle={pressScale()}
-      style={{minWidth:0,minHeight:34,...pressTransition()}}>
-      <View class="flex-1 gap-1" style={{minWidth:0}}>
-        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
-          <View class="shrink-0"><StatusDot tone={tone()} pulse={pulse()}/></View>
-          <Text class="flex-1 text-foreground"
-            style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:selected()?600:500}}>
-            {title()}
-          </Text>
-          <If when={inline()}>
-            {st=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{st()}</Text>}
-          </If>
-        </View>
-        <If when={row().searchHit}>
-          {hit=><SidebarSearchSnippet hit={hit()} tokens={searchTokens()} indent/>}
-        </If>
+    }>
+      <View class={wrapperClass} style={{minWidth:0}}>
+        <List
+          viewport="parent"
+          each={reqs()}
+          keyExtractor={item=>item.id}
+          estimatedItemSize={estimatedItemSize()}
+          scrollbar={false}
+          class="w-full"
+          style={{minWidth:0}}
+          contentStyle={{gap:space.xs}}>
+          {item=>renderItem(item)}
+        </List>
       </View>
-    </Button>;
-    return <View class="pl-3 pb-1">
-      <AppContextMenu minWidth={196} trigger={trigger()}>
-        <AppMenuItem size="sm" icon="chat" label="打开会话"
-          onSelect={()=>{
-            const cur=row();
-            p.onCloseDrawer();
-            if(ps)void ps.selectMachineRequirement(cur.machineId,cur.root,cur.item.id);
-          }}/>
-        <If when={row().online && targets().length>0 && !handedOff()}>
-          <>
-            <AppMenuSeparator/>
-            <AppMenuItem size="sm" icon="remote" label="迁移会话"
-              onSelect={()=>{
-                const cur=row();
-                ps?.openHandoffDialog({mode:'transfer',sourcePcId:cur.machineId,root:cur.root,requirement:cur.item.id,candidate:cur.item.candidate});
-              }}/>
-            <If when={!item().readOnly}>
-              <AppMenuItem size="sm" icon="branch" disabled={!canPatch()} label="仅投递补丁"
-                onSelect={()=>{
-                  const cur=row();
-                  ps?.openHandoffDialog({mode:'patch',sourcePcId:cur.machineId,root:cur.root,requirement:cur.item.id,candidate:cur.item.candidate});
-                }}/>
-            </If>
-          </>
-        </If>
-        <If when={handedOff() && row().online}>
-          <>
-            <AppMenuSeparator/>
-            <AppMenuItem size="sm" icon="reuse" label={row().isLocal?'迁回本机':'迁回当前 PC'}
-              onSelect={()=>{const cur=row();void cur.store.reclaimSession(cur.root,cur.item.id);}}/>
-          </>
-        </If>
-        <If when={!row().store.readOnly() && !handedOff()}>
-          <>
-            <AppMenuSeparator/>
-            <AppMenuItem disabled={row().store.busy(row().root,item().id)} size="sm" icon="edit" label="重命名会话"
-              onSelect={()=>{const cur=row();void cur.store.manage(cur.root,cur.item.id,'rename');}}/>
-            <AppMenuSeparator/>
-            <AppMenuItem disabled={row().store.busy(row().root,item().id)} size="sm" icon="trash" label="删除会话" danger
-              onSelect={()=>{const cur=row();void cur.store.manage(cur.root,cur.item.id,'delete');}}/>
-          </>
-        </If>
-      </AppContextMenu>
-    </View>;
+    </If>;
   }
 
-  function renderPhoneRepoRow(row:()=>Extract<SidebarRow,{kind:'phone-repo'}>){
-    const repoMeta=()=><>
-      <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
-        {row().displayName}
-      </Text>
-      <If when={repoTransientStatus(row().root)}>
-        {status=><Text class={`shrink-0 ${captionClass}`} style={{numberOfLines:1}}>{status()}</Text>}
-      </If>
-    </>;
-    return <View class={row().expanded?undefined:'pb-3'}>
-      <View class="flex-row items-center gap-1 px-2 py-1" style={phoneCardPartStyle(row().expanded?'top':'single')}>
-        <If when={row().hasReqs} else={
-          <Button accessibilityLabel={row().displayName} accessibilityHint={row().branch || undefined}
-            onPress={()=>openNewReq(row().root)}
-            class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:true})}
-            activeStyle={pressScale()}
-            style={{minWidth:0,minHeight:44,...pressTransition()}}>
-            <View accessible={false} class="shrink-0 w-4 items-center justify-center">
-              <Glyph name="folder" size={14} tone="muted"/>
-            </View>
-            {repoMeta()}
-          </Button>
-        }>
-          <Button accessibilityLabel={row().displayName} expanded={row().expanded}
-            onPress={()=>{if(!query())r().toggleRepoExpanded(row().root);}}
-            class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:true})}
-            style={{minWidth:0,minHeight:44,...pressTransition()}}>
-            <View accessible={false} class="w-4 items-center justify-center" style={chevronStyle(row().expanded)}>
-              <Glyph name="chevronRight" size={12} tone="muted"/>
-            </View>
-            {repoMeta()}
-          </Button>
-        </If>
-        <IconButton size="sm" touch icon="plus" label={'在 '+row().displayName+' 新建会话'} onPress={()=>openNewReq(row().root)}/>
+  const renderEmptySearch=()=><View class="py-6 items-center">
+    <If when={sidebarSearching()} else={<Text class={captionClass}>无匹配结果</Text>}>
+      <View class="flex-row items-center gap-2">
+        <Spinner size={14} tone="muted"/>
+        <Text class={captionClass}>正在检索...</Text>
       </View>
-    </View>;
-  }
-
-  function renderPhoneSessionRow(row:()=>Extract<SidebarRow,{kind:'phone-session'}>){
-    const root=()=>row().root;
-    const item=()=>row().item;
-    const title=()=>item().goal?.trim()||'未命名会话';
-    const status=()=>requirementStatus(root(),item());
-    const tone=()=>reqStatusTone(item().state);
-    const trigger=()=>mobileSessionRow(root,item,()=>requirementBusyStatus(root(),item()) || requirementInlineStatus(item()),()=>row().searchHit);
-    return <View class={row().last?'pb-3':undefined}>
-      <View class="px-2" style={{
-        ...phoneCardPartStyle(row().last?'bottom':'middle'),
-        paddingTop:row().first?space.xs:0,
-        paddingBottom:row().last?space.sm:space.xs
-      }}>
-        <View class="ml-4 pl-2">
-          <AppContextMenu trigger={trigger()}>
-            <>
-              <View class={`${layoutSpace.rowPad} ${layoutSpace.tightGap}`}>
-                <Text class={`${typeClass.heading} text-foreground`}>{title()}</Text>
-                <View class="flex-row items-center gap-2">
-                  <View class="shrink-0"><StatusDot tone={tone()} pulse={isRequirementPulsing(item().state)}/></View>
-                  <Text class={`${typeClass.label} text-muted-foreground`}>{status()}</Text>
-                </View>
-              </View>
-              <AppMenuSeparator/>
-              <AppMenuItem size="sm" icon="chat" label="打开会话" onSelect={()=>openRepoReq(root(),item().id)}/>
-              <If when={!r().readOnly()}>
-                <>
-                  <AppMenuSeparator/>
-                  <AppMenuItem disabled={r().busy(root(),item().id)} size="sm" icon="edit" label="重命名会话"
-                    onSelect={()=>void r().manage(root(),item().id,'rename')}/>
-                  <AppMenuSeparator/>
-                  <AppMenuItem disabled={r().busy(root(),item().id)} size="sm" icon="trash" label="删除会话" danger
-                    onSelect={()=>void r().manage(root(),item().id,'delete')}/>
-                </>
-              </If>
-            </>
-          </AppContextMenu>
-        </View>
-      </View>
-    </View>;
-  }
-
-  function renderRepoRow(row:()=>Extract<SidebarRow,{kind:'repo'}>){
-    const rowHeight=isMobile?44:36;
-    const isCurrent=()=>r().activeRepo()===row().root;
-    const repoMenuContent=()=><>
-      <AppMenuItem size="sm" icon="plus" label="新建会话" onSelect={()=>openNewReq(row().root)}/>
-      <If when={!isMobile}>
-        <>
-          <AppMenuItem size="sm" icon="system" label="工作区管理" onSelect={()=>{p.onCloseDrawer();r().openWorkspaces(row().root);}}/>
-          <AppMenuSeparator/>
-          <AppMenuItem size="sm" icon="minus" disabled={r().busy(row().root,'')} label="从列表移除" danger onSelect={()=>r().removeRepo(row().root)}/>
-        </>
-      </If>
-    </>;
-    const repoLabelContent=()=><>
-      <View class="shrink-0"><Glyph name="folder" size={15} tone={isCurrent()?'default':'muted'}/></View>
-      <Text class="flex-1 text-foreground"
-        tooltip={tooltip(row().root+(row().branch?' ('+row().branch+')':''))}
-        style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isCurrent()?600:500}}>
-        {row().displayName}
-      </Text>
-      <If when={repoTransientStatus(row().root)}>
-        {status=><Text class={`shrink-0 ${captionClass}`} style={{numberOfLines:1}}>{status()}</Text>}
-      </If>
-    </>;
-    return <View class="pb-1">
-      <AppContextMenu minWidth={172} trigger={
-        <View class="flex-row items-center gap-1">
-          <If when={row().hasReqs} else={
-            <Button accessibilityLabel={row().displayName} selected={isCurrent() && !r().requirement()}
-              onPress={()=>openNewReq(row().root)}
-              class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:false})}
-              activeStyle={pressScale()}
-              style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
-              {repoLabelContent()}
-            </Button>
-          }>
-            <Button accessibilityLabel={row().displayName} expanded={row().expanded}
-              onPress={()=>{if(!query())r().toggleRepoExpanded(row().root);}}
-              class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:false})}
-              classList={{'bg-accent':sidebarRepoTriggerSelectedBg(isMobile,isCurrent(),r().requirement())}}
-              style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
-              <View style={chevronStyle(row().expanded)}><Glyph name="chevronRight" size={14} tone="muted"/></View>
-              {repoLabelContent()}
-            </Button>
-          </If>
-          <IconButton size="sm" icon="plus" label={'在 '+row().displayName+' 新建会话'} hint="新建会话"
-            onPress={()=>openNewReq(row().root)}/>
-        </View>
-      }>
-        {repoMenuContent()}
-      </AppContextMenu>
-    </View>;
-  }
-
-  function renderSessionRow(row:()=>Extract<SidebarRow,{kind:'session'}>){
-    const rowHeight=isMobile?44:36;
-    const root=()=>row().root;
-    const item=()=>row().item;
-    const rid=()=>item().id;
-    const reqTitle=()=>item().goal?.trim()||'未命名会话';
-    const fullStatus=()=>requirementStatus(root(),item());
-    const a11yLabel=()=>fullStatus()?reqTitle()+' · '+fullStatus():reqTitle();
-    const rowKey=()=>root()+'\0'+rid();
-    const reqFocused=()=>focusedReqId()===rowKey();
-    const reqTrailingStatus=()=>requirementBusyStatus(root(),item()) || (reqFocused()?fullStatus():requirementInlineStatus(item()));
-    const isSel=()=>r().activeRepo()===root() && r().requirement()===rid();
-    const tone=()=>reqStatusTone(item().state);
-    const trigger=()=><View
-      onFocusIn={()=>focusedReqId.set(rowKey())}
-      onFocusOut={()=>{const k=rowKey();if(focusedReqId()===k)focusedReqId.set(null);}}>
-      {isMobile?mobileSessionRow(root,item,reqTrailingStatus,()=>row().searchHit):<Button accessibilityLabel={a11yLabel()} selected={isSel()}
-        tooltip={tooltip(a11yLabel())}
-        onPress={sessionPress(()=>openRepoReq(root(),rid()))}
-        class={sidebarListRowClass('session',{mobile:isMobile,compact:false})}
-        activeStyle={pressScale()}
-        style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
-        <View class="flex-1 gap-1" style={{minWidth:0}}>
-          <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
-            <View testID={'sidebar-req-dot-'+rid()+'-'+tone()} class="shrink-0">
-              <StatusDot tone={tone()} pulse={isRequirementPulsing(item().state)}/>
-            </View>
-            <Text class="flex-1 text-foreground"
-              style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isSel()?600:500}}>
-              {reqTitle()}
-            </Text>
-            <If when={reqTrailingStatus()}>
-              {status=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{status()}</Text>}
-            </If>
-          </View>
-          <If when={row().searchHit}>
-            {hit=><SidebarSearchSnippet hit={hit()} tokens={searchTokens()} indent/>}
-          </If>
-        </View>
-      </Button>}
-    </View>;
-    return <View class="pb-1">
-      <If when={!r().readOnly()} else={trigger()}>
-        <AppContextMenu minWidth={platform.desktop?112:172} trigger={trigger()}>
-          <AppMenuItem disabled={r().busy(root(),rid())} size="sm" icon="edit" label={platform.desktop?'重命名':'重命名会话'}
-            accessibilityLabel="重命名会话" onSelect={()=>void r().manage(root(),rid(),'rename')}/>
-          <If when={!platform.desktop}><AppMenuSeparator/></If>
-          <AppMenuItem disabled={r().busy(root(),rid())} size="sm" icon="trash" label={platform.desktop?'删除':'删除会话'} danger
-            accessibilityLabel="删除会话" onSelect={()=>void r().manage(root(),rid(),'delete')}/>
-        </AppContextMenu>
-      </If>
-    </View>;
-  }
-
-  function renderMachineEmptyRow(row:()=>Extract<SidebarRow,{kind:'machine-empty'}>){
-    return <View class="pb-1">
-      <Text class={`${layoutSpace.rowPad} ${captionClass}`}>{row().text}</Text>
-    </View>;
-  }
-
-  function renderSidebarRow(row:()=>SidebarRow){
-    const kind=computed(()=>row().kind);
-    return <>
-      <If when={kind()==='inbox-header'}>{renderInboxHeaderRow(narrowSidebarRow(row,'inbox-header'))}</If>
-      <If when={kind()==='inbox-item'}>{renderInboxItemRow(narrowSidebarRow(row,'inbox-item'))}</If>
-      <If when={kind()==='machine-switcher'}>{renderMachineSwitcherRow()}</If>
-      <If when={kind()==='machine-header'}>{renderMachineHeaderRow(narrowSidebarRow(row,'machine-header'))}</If>
-      <If when={kind()==='machine-empty'}>{renderMachineEmptyRow(narrowSidebarRow(row,'machine-empty'))}</If>
-      <If when={kind()==='fed-repo'}>{renderFedRepoRow(narrowSidebarRow(row,'fed-repo'))}</If>
-      <If when={kind()==='fed-session'}>{renderFedSessionRow(narrowSidebarRow(row,'fed-session'))}</If>
-      <If when={kind()==='phone-repo'}>{renderPhoneRepoRow(narrowSidebarRow(row,'phone-repo'))}</If>
-      <If when={kind()==='phone-session'}>{renderPhoneSessionRow(narrowSidebarRow(row,'phone-session'))}</If>
-      <If when={kind()==='repo'}>{renderRepoRow(narrowSidebarRow(row,'repo'))}</If>
-      <If when={kind()==='session'}>{renderSessionRow(narrowSidebarRow(row,'session'))}</If>
-    </>;
-  }
-
-  const listContentStyle=computed(()=>{
-    if(phone()){
-      return {
-        paddingHorizontal:space.md,
-        paddingTop:phoneTopOverlayHeight()+space.sm,
-        paddingBottom:phoneBottomOverlayHeight()+space.md
-      };
-    }
-    if(p.compact()){
-      return {
-        paddingHorizontal:space.sm,
-        paddingTop:space.xs,
-        paddingBottom:48
-      };
-    }
-    return {
-      paddingHorizontal:space.md,
-      paddingTop:space.xs,
-      paddingBottom:space.lg
-    };
-  });
-
-  const renderEmptyList=()=><If when={!!query()}>
-    <View class="py-6 items-center">
-      <If when={sidebarSearching()} else={<Text class={captionClass}>无匹配结果</Text>}>
-        <View class="flex-row items-center gap-2">
-          <Spinner size={14} tone="muted"/>
-          <Text class={captionClass}>正在检索...</Text>
-        </View>
-      </If>
-    </View>
-  </If>;
+    </If>
+  </View>;
 
   function SearchField(){
     const focused=signal(false);
@@ -1940,24 +1269,544 @@ export function RepoSidebar(p:{
             </If>
           </View>
         </If>
-        <View testID={federated()?'federated-machine-groups':undefined} class="flex-1 flex-col" style={{minHeight:0}}>
-          <List
-            testID={federated() && !query() && activeMachine()?'machine-group-'+activeMachine()!.id:undefined}
-            class="flex-1"
-            each={sidebarRows()}
-            keyExtractor={row=>row.key}
-            estimatedItemSize={Math.round((phone() || isMobile?48:38)*textScale())}
-            scrollbar={platform.desktop}
-            {...sessionTouchHandlers}
-            scrollValue={phone() && !reduceMotion()?phoneHeaderMotion?.scrollY:undefined}
-            scrollbarInset={phone()?{top:phoneTopOverlayHeight(),bottom:phoneBottomOverlayHeight()}:undefined}
-            keyboardShouldPersistTaps={phone()?'handled':undefined}
-            style={{minHeight:0}}
-            contentStyle={listContentStyle()}
-            empty={renderEmptyList}>
-            {row=>renderSidebarRow(row)}
-          </List>
-        </View>
+        <AppScroll class="flex-1" {...sessionTouchHandlers}
+          scrollValue={phone() && !reduceMotion()?phoneHeaderMotion?.scrollY:undefined}
+          scrollbarInset={phone()?{top:phoneTopOverlayHeight(),bottom:phoneBottomOverlayHeight()}:undefined}
+          keyboardShouldPersistTaps={phone()?'handled':undefined}
+          style={{minHeight:0}}>
+          <View class={phone()?'px-3 gap-1':p.compact()?'px-2 pt-1 pb-12 gap-1':'px-3 pt-1 pb-4 gap-1'}
+            style={phone()?{paddingTop:phoneTopOverlayHeight()+space.sm,paddingBottom:phoneBottomOverlayHeight()+space.md}:undefined}>
+            <If when={federated() ? ps : undefined}>
+              {psAcc=>{
+                const peerStore=psAcc();
+                const renderedMachines=computed(()=>{
+                  if(query())return machineEntries();
+                  const cur=activeMachine();
+                  return cur?[cur]:[];
+                });
+                const renderMachineRepos=(machine:()=>MachineEntry)=>{
+                  const machineId=machine().id;
+                  const isActiveMachine=()=>peerStore.selectedMachine()===machineId;
+                  const targets=computed(()=>peerStore.handoffTargetsFor(machineId));
+                  const machineHits=()=>query()?searchHitsByMachine().get(machineId):undefined;
+                  const openMachineRepoRoots=computed<string[]>((previous:string[]|undefined)=>{
+                    const q=query();
+                    const cur=machine();
+                    const next=resolveOpenAccordionRepos(cur.repos,q?EMPTY_EXPANDED:cur.store.expandedRepos(),q);
+                    return previous && sameStringArray(previous,next)?previous:next;
+                  });
+                  function handleMachineRepoAccordionChange(next:string[]){
+                    const cur=machine();
+                    syncExpandedAccordionRepos(cur.repos,cur.store.expandedRepos(),next,query(),cur.store.toggleRepoExpanded);
+                  }
+                  return <View testID={'machine-group-'+machineId} class="gap-1">
+                    <If when={!!query()}>
+                      <View class="flex-row items-center justify-between gap-2 px-2 pt-1">
+                        <Text class={`${typeClass.caption} font-semibold text-muted-foreground`}
+                          style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                          {machine().name}
+                        </Text>
+                        <If when={!machine().isLocal}>
+                          <View testID={'peer-link-badge-'+machineId} class={'shrink-0 px-2 rounded '+peerLinkBadgeMeta(machine().linkMode,machine().online).bg}>
+                            <Text class={`${typeClass.micro} font-medium ${peerLinkBadgeMeta(machine().linkMode,machine().online).text}`}>
+                              {peerLinkBadgeMeta(machine().linkMode,machine().online).label}
+                            </Text>
+                          </View>
+                        </If>
+                      </View>
+                    </If>
+                    <If when={machine().repos.length===0}>
+                      <Text class={`${layoutSpace.rowPad} ${captionClass}`}>
+                        {machine().isLocal?'暂无本地仓库':(!machine().online?'离线未缓存仓库':'暂无可访问仓库')}
+                      </Text>
+                    </If>
+                    <If when={machine().repos.length>0}>
+                      <Accordion multiple value={openMachineRepoRoots()} class="gap-1"
+                        onChange={e=>handleMachineRepoAccordionChange(e.value)}>
+                        <Each of={machine().repos} key={entry=>entry.root}>
+                          {repoEntry=>{
+                            const store=()=>machine().store;
+                            const root=repoEntry().root;
+                            const repoOpen=()=>!!query() || !!store().expandedRepos()[root];
+                            const branch=()=>repoEntry().branch;
+                            const isCurRepo=()=>isActiveMachine() && store().activeRepo()===root;
+                            const canCreate=()=>machine().online;
+                            const repoLabelContent=()=><>
+                              <View class="shrink-0"><Glyph name="folder" size={14} tone={isCurRepo()?'default':'muted'}/></View>
+                              <Text class="flex-1 text-foreground"
+                                tooltip={tooltip(root+(branch()?' ('+branch()+')':''))}
+                                style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isCurRepo()?600:500}}>
+                                {repoEntry().displayName}
+                              </Text>
+                              <If when={!!branch()}>
+                                <Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`} style={{maxWidth:84,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                  {branch()}
+                                </Text>
+                              </If>
+                            </>;
+                            const repoMenuContent=()=><>
+                              <If when={canCreate()}>
+                                <AppMenuItem size="sm" icon="plus" label="新建会话"
+                                  onSelect={()=>{p.onCloseDrawer();void peerStore.startMachineNewRequirement(machineId,root);}}/>
+                              </If>
+                              <If when={machine().isLocal}>
+                                <>
+                                  <AppMenuItem size="sm" icon="system" label="工作区管理"
+                                    onSelect={()=>{p.onCloseDrawer();store().openWorkspaces(root);}}/>
+                                  <AppMenuSeparator/>
+                                  <AppMenuItem size="sm" icon="minus" disabled={store().busy(root,'')} label="从列表移除" danger
+                                    onSelect={()=>void store().removeRepo(root)}/>
+                                </>
+                              </If>
+                            </>;
+                            return <If when={repoEntry().reqs.length>0} else={
+                              <AppContextMenu minWidth={176} trigger={
+                                <View class="flex-row items-center gap-1">
+                                  <Button accessibilityLabel={repoEntry().displayName}
+                                    selected={isCurRepo() && !store().requirement()}
+                                    onPress={()=>{if(canCreate()){p.onCloseDrawer();void peerStore.startMachineNewRequirement(machineId,root);}}}
+                                    class={'flex-1 flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent '+focusRingClass}
+                                    activeStyle={pressScale()}
+                                    style={{minWidth:0,minHeight:32,...pressTransition()}}>
+                                    {repoLabelContent()}
+                                  </Button>
+                                  <If when={canCreate()}>
+                                    <IconButton size="sm" icon="plus"
+                                      label={'在 '+repoEntry().displayName+' 新建会话'}
+                                      onPress={()=>{p.onCloseDrawer();void peerStore.startMachineNewRequirement(machineId,root);}}/>
+                                  </If>
+                                </View>
+                              }>
+                                {repoMenuContent()}
+                              </AppContextMenu>
+                            }>
+                              <AccordionItem value={root}>
+                                <AppContextMenu minWidth={176} trigger={
+                                  <AccordionHeader class="flex-row items-center gap-1">
+                                    <AccordionTrigger accessibilityLabel={repoEntry().displayName}
+                                      class={'flex-1 flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent '+focusRingClass}
+                                      classList={{'bg-accent':isCurRepo() && !store().requirement()}}
+                                      style={{minWidth:0,minHeight:32,...pressTransition()}}>
+                                      <View style={chevronStyle(repoOpen())}><Glyph name="chevronRight" size={12} tone="muted"/></View>
+                                      {repoLabelContent()}
+                                    </AccordionTrigger>
+                                    <If when={canCreate()}>
+                                      <IconButton size="sm" icon="plus"
+                                        label={'在 '+repoEntry().displayName+' 新建会话'}
+                                        onPress={()=>{p.onCloseDrawer();void peerStore.startMachineNewRequirement(machineId,root);}}/>
+                                    </If>
+                                  </AccordionHeader>
+                                }>
+                                  {repoMenuContent()}
+                                </AppContextMenu>
+                                <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={repoEntry().displayName}>
+                                  {renderRepoSessionItems(()=>repoEntry().reqs,'pl-3 pt-1',()=>sessionEstimatedHeight('federated'),item=>{
+                                    const rid=()=>item().id;
+                                    const title=()=>item().goal?.trim()||'未命名会话';
+                                    const tone=()=>reqStatusTone(item().state);
+                                    const pulse=()=>isRequirementPulsing(item().state);
+                                    const selected=()=>isActiveMachine() && store().activeRepo()===root && store().requirement()===rid();
+                                    const inline=()=>requirementInlineStatus(item());
+                                    const handedOff=()=>isRequirementHandedOff(item());
+                                    const canPatch=()=>!!item().candidate || readPatchableReqs(store(),root).has(rid());
+                                    const hit=()=>machineHits()?.get(root+'\0'+rid());
+                                    const row=()=><Button testID={'fed-req-'+machineId+'-'+rid()}
+                                      accessibilityLabel={title()}
+                                      selected={selected()}
+                                      onPress={sessionPress(()=>{
+                                        const cur=item();
+                                        hapticSelection();
+                                        p.onCloseDrawer();
+                                        const terms=platform.desktop && searchTokens().length?searchTokens():undefined;
+                                        void peerStore.selectMachineRequirement(machineId,root,cur.id,terms);
+                                      })}
+                                      class={'flex-row items-center gap-2 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent selected:bg-accent '+focusRingClass}
+                                      activeStyle={pressScale()}
+                                      style={{minWidth:0,minHeight:34,...pressTransition()}}>
+                                      <View class="flex-1 gap-1" style={{minWidth:0}}>
+                                        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+                                          <View class="shrink-0"><StatusDot tone={tone()} pulse={pulse()}/></View>
+                                          <Text class="flex-1 text-foreground"
+                                            style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:selected()?600:500}}>
+                                            {title()}
+                                          </Text>
+                                          <If when={inline()}>
+                                            {st=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{st()}</Text>}
+                                          </If>
+                                        </View>
+                                        <If when={hit()}>
+                                          {h=><SidebarSearchSnippet hit={h()} tokens={searchTokens()} indent/>}
+                                        </If>
+                                      </View>
+                                    </Button>;
+                                    return <AppContextMenu minWidth={196} trigger={row()}>
+                                      <AppMenuItem size="sm" icon="chat" label="打开会话"
+                                        onSelect={()=>{const cur=item();p.onCloseDrawer();void peerStore.selectMachineRequirement(machineId,root,cur.id);}}/>
+                                      <If when={machine().online && targets().length>0 && !handedOff()}>
+                                        <>
+                                          <AppMenuSeparator/>
+                                          <AppMenuItem size="sm" icon="remote" label="迁移会话"
+                                            onSelect={()=>{
+                                              const cur=item();
+                                              peerStore.openHandoffDialog({mode:'transfer',sourcePcId:machineId,root,requirement:cur.id,candidate:cur.candidate});
+                                            }}/>
+                                          <If when={!item().readOnly}>
+                                            <AppMenuItem size="sm" icon="branch" disabled={!canPatch()} label="仅投递补丁"
+                                              onSelect={()=>{
+                                                const cur=item();
+                                                peerStore.openHandoffDialog({mode:'patch',sourcePcId:machineId,root,requirement:cur.id,candidate:cur.candidate});
+                                              }}/>
+                                          </If>
+                                        </>
+                                      </If>
+                                      <If when={handedOff() && machine().online}>
+                                        <>
+                                          <AppMenuSeparator/>
+                                          <AppMenuItem size="sm" icon="reuse" label={machine().isLocal?'迁回本机':'迁回当前 PC'}
+                                            onSelect={()=>void store().reclaimSession(root,rid())}/>
+                                        </>
+                                      </If>
+                                      <If when={!store().readOnly() && !handedOff()}>
+                                        <>
+                                          <AppMenuSeparator/>
+                                          <AppMenuItem disabled={store().busy(root,rid())} size="sm" icon="edit" label="重命名会话"
+                                            onSelect={()=>void store().manage(root,rid(),'rename')}/>
+                                          <AppMenuSeparator/>
+                                          <AppMenuItem disabled={store().busy(root,rid())} size="sm" icon="trash" label="删除会话" danger
+                                            onSelect={()=>void store().manage(root,rid(),'delete')}/>
+                                        </>
+                                      </If>
+                                    </AppContextMenu>;
+                                  })}
+                                </AccordionPanel>
+                              </AccordionItem>
+                            </If>;
+                          }}
+                        </Each>
+                      </Accordion>
+                    </If>
+                  </View>;
+                };
+                return <View class="gap-2 pb-1">
+                  <If when={!query() && stableInbox().length>0}>
+                    <View testID="cross-pc-inbox" class={`rounded-[10px] bg-card ${layoutSpace.rowPad} border border-border`}>
+                      <Accordion multiple value={peerStore.inboxExpanded()?INBOX_ACCORDION_OPEN:INBOX_ACCORDION_CLOSED}
+                        onChange={e=>{
+                          const next=e.value.includes(INBOX_ACCORDION_ID);
+                          if(peerStore.inboxExpanded()!==next)peerStore.setInboxExpanded(next);
+                        }}>
+                        <AccordionItem value={INBOX_ACCORDION_ID}>
+                          <AccordionHeader>
+                            <AccordionTrigger accessibilityLabel="跨机待办"
+                              class={'w-full flex-row items-center justify-between gap-2 py-1 rounded-md '+focusRingClass}>
+                              <View class="flex-row items-center gap-2">
+                                <StatusDot tone="warning"/>
+                                <Text class={`${typeClass.caption} font-semibold text-foreground`}>跨机待办</Text>
+                              </View>
+                              <View class="shrink-0 flex-row items-center gap-2">
+                                <View class="px-2 rounded-full bg-muted/85">
+                                  <Text class={`${typeClass.micro} font-semibold text-foreground`}>{String(stableInbox().length)}</Text>
+                                </View>
+                                <View style={chevronStyle(peerStore.inboxExpanded())}>
+                                  <Glyph name="chevronRight" size={12} tone="muted"/>
+                                </View>
+                              </View>
+                            </AccordionTrigger>
+                          </AccordionHeader>
+                          <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel="跨机待办">
+                            <View class="pt-2 gap-1">
+                              <Each of={stableInbox()} key={item=>item.key}>
+                                {item=><Button testID={'inbox-item-'+item().pcId+'-'+item().requirementId}
+                                  accessibilityLabel={item().title+' - '+item().pcName+' - '+item().badge}
+                                  onPress={sessionPress(()=>{
+                                    const cur=item();
+                                    hapticSelection();
+                                    p.onCloseDrawer();
+                                    void peerStore.selectMachineRequirement(cur.pcId,cur.root,cur.requirementId);
+                                  })}
+                                  class={'flex-row items-center gap-2 px-2 py-1 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent '+focusRingClass}
+                                  activeStyle={pressScale()}
+                                  style={{minWidth:0,...pressTransition()}}>
+                                  <View class="shrink-0"><StatusDot tone={item().tone}/></View>
+                                  <View class="flex-1" style={{minWidth:0}}>
+                                    <Text class={`${typeClass.caption} font-medium text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                      {item().title}
+                                    </Text>
+                                    <Text class={`${typeClass.micro} text-muted-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                      {item().pcName+' / '+item().repoName}
+                                    </Text>
+                                  </View>
+                                  <View class="shrink-0 px-2 rounded bg-muted/80">
+                                    <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>{item().badge}</Text>
+                                  </View>
+                                </Button>}
+                              </Each>
+                            </View>
+                          </AccordionPanel>
+                        </AccordionItem>
+                      </Accordion>
+                    </View>
+                  </If>
+
+                  <If when={!query()}>
+                    <View testID="federated-machine-switcher" class="flex-row flex-wrap items-center gap-1">
+                      <Each of={machineEntries()} key={m=>m.id}>
+                        {machine=>{
+                          const machineId=machine().id;
+                          const selected=()=>activeMachine()?.id===machineId;
+                          const linkBadge=()=>peerLinkBadgeMeta(machine().linkMode,machine().online);
+                          return <Button testID={'machine-tab-'+machineId}
+                            accessibilityLabel={'切换至 '+machine().name+(machine().isLocal?'':' - '+linkBadge().label)}
+                            selected={selected()}
+                            onPress={()=>{hapticSelection();peerStore.setSelectedMachine(machineId);}}
+                            class={'flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}
+                            classList={{
+                              'bg-accent border-border/80':selected(),
+                              'bg-card/70 border-border/60 hover:bg-muted/80 active:bg-accent':!selected()
+                            }}
+                            activeStyle={pressScale()}
+                            style={{maxWidth:'100%',minWidth:0,minHeight:28,...pressTransition()}}>
+                            <Text class="text-foreground"
+                              style={{...typeScale.caption,fontWeight:selected()?600:500,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                              {machine().name}
+                            </Text>
+                            <If when={!machine().isLocal}>
+                              <View testID={'peer-link-badge-'+machineId} class={'shrink-0 px-2 rounded '+linkBadge().bg}>
+                                <Text class={`${typeClass.micro} font-medium ${linkBadge().text}`}>{linkBadge().label}</Text>
+                              </View>
+                            </If>
+                            <If when={machine().running>0}>
+                              <Text class={`shrink-0 ${typeClass.micro} font-semibold text-primary`} style={tabular}>
+                                {String(machine().running)}
+                              </Text>
+                            </If>
+                          </Button>;
+                        }}
+                      </Each>
+                    </View>
+                  </If>
+
+                  <View testID="federated-machine-groups" class="gap-2">
+                    <Each of={renderedMachines()} key={m=>m.id}>
+                      {machine=>renderMachineRepos(machine)}
+                    </Each>
+                  </View>
+                  <If when={!!query() && machineEntries().length===0}>
+                    {renderEmptySearch()}
+                  </If>
+                </View>;
+              }}
+            </If>
+
+            <If when={phone() && visibleRepos().length>0}>
+              <Accordion multiple value={openRepoRoots()} class={layoutSpace.cardGap}
+                onChange={e=>handleRepoAccordionChange(e.value)}>
+                <Each of={visibleRepos()} key={repo=>repo.root}>
+                  {repo=>{
+                    const root=repo().root;
+                    const name=()=>visibleRepoNames()?.get(root)??repo().displayName;
+                    const expanded=()=>!!query() || !!r().expandedRepos()[root];
+                    const repoMeta=()=><>
+                      <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{name()}</Text>
+                      <If when={repoTransientStatus(root)}>
+                        {status=><Text class={`shrink-0 ${captionClass}`} style={{numberOfLines:1}}>{status()}</Text>}
+                      </If>
+                    </>;
+                    return <If when={repo().reqs.length>0} else={
+                      <View class="flex-row items-center gap-1 px-2 py-1" style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+                        <Button accessibilityLabel={name()} accessibilityHint={repo().branch || undefined}
+                          onPress={()=>openNewReq(root)}
+                          class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:true})}
+                          activeStyle={pressScale()}
+                          style={{minWidth:0,minHeight:44,...pressTransition()}}>
+                          <View accessible={false} class="shrink-0 w-4 items-center justify-center">
+                            <Glyph name="folder" size={14} tone="muted"/>
+                          </View>
+                          {repoMeta()}
+                        </Button>
+                        <IconButton size="sm" touch icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>openNewReq(root)}/>
+                      </View>
+                    }>
+                      <AccordionItem value={root}>
+                        <View class="px-2 py-1" style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+                          <AccordionHeader class="flex-row items-center gap-1">
+                            <AccordionTrigger accessibilityLabel={name()}
+                              class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:true})}
+                              style={{minWidth:0,minHeight:44,...pressTransition()}}>
+                              <View accessible={false} class="shrink-0 w-4 items-center justify-center" style={chevronStyle(expanded())}>
+                                <Glyph name="chevronRight" size={12} tone="muted"/>
+                              </View>
+                              {repoMeta()}
+                            </AccordionTrigger>
+                            <IconButton size="sm" touch icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>openNewReq(root)}/>
+                          </AccordionHeader>
+                          <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={name()}>
+                            {renderRepoSessionItems(()=>repo().reqs,'ml-4 pl-2 py-1',()=>sessionEstimatedHeight('phone'),item=>{
+                              const rid=()=>item().id;
+                              const title=()=>item().goal?.trim()||'未命名会话';
+                              const status=()=>requirementStatus(root,item());
+                              const tone=()=>reqStatusTone(item().state);
+                              const hit=()=>localSearchHits()?.get(root+'\0'+rid());
+                              const row=()=>mobileSessionRow(()=>root,item,()=>requirementBusyStatus(root,item()) || requirementInlineStatus(item()),hit);
+                              return <AppContextMenu trigger={row()}>
+                                <>
+                                  <View class={`${layoutSpace.rowPad} ${layoutSpace.tightGap}`}>
+                                    <Text class={`${typeClass.heading} text-foreground`}>{title()}</Text>
+                                    <View class="flex-row items-center gap-2">
+                                      <View class="shrink-0"><StatusDot tone={tone()} pulse={isRequirementPulsing(item().state)}/></View>
+                                      <Text class={`${typeClass.label} text-muted-foreground`}>{status()}</Text>
+                                    </View>
+                                  </View>
+                                  <AppMenuSeparator/>
+                                  <AppMenuItem size="sm" icon="chat" label="打开会话" onSelect={()=>openRepoReq(root,rid())}/>
+                                  <If when={!r().readOnly()}>
+                                    <>
+                                      <AppMenuSeparator/>
+                                      <AppMenuItem disabled={r().busy(root,rid())} size="sm" icon="edit" label="重命名会话" onSelect={()=>void r().manage(root,rid(),'rename')}/>
+                                      <AppMenuSeparator/>
+                                      <AppMenuItem disabled={r().busy(root,rid())} size="sm" icon="trash" label="删除会话" danger onSelect={()=>void r().manage(root,rid(),'delete')}/>
+                                    </>
+                                  </If>
+                                </>
+                              </AppContextMenu>;
+                            })}
+                          </AccordionPanel>
+                        </View>
+                      </AccordionItem>
+                    </If>;
+                  }}
+                </Each>
+              </Accordion>
+            </If>
+
+            <If when={!federated() && !phone() && visibleRepos().length>0}>
+              <Accordion multiple value={openRepoRoots()} class="gap-1"
+                onChange={e=>handleRepoAccordionChange(e.value)}>
+                <Each of={visibleRepos()} key={repo=>repo.root}>
+                  {repo=>{
+                    const root=repo().root;
+                    const name=()=>visibleRepoNames()?.get(root)??repo().displayName;
+                    const branch=()=>repo().branch;
+                    const isCurrent=()=>r().activeRepo()===root;
+                    const expanded=()=>!!query() || !!r().expandedRepos()[root];
+                    const rowHeight=isMobile?44:36;
+                    const repoMenuContent=()=><>
+                      <AppMenuItem size="sm" icon="plus" label="新建会话" onSelect={()=>openNewReq(root)}/>
+                      <If when={!isMobile}>
+                        <>
+                          <AppMenuItem size="sm" icon="system" label="工作区管理" onSelect={()=>{p.onCloseDrawer();r().openWorkspaces(root);}}/>
+                          <AppMenuSeparator/>
+                          <AppMenuItem size="sm" icon="minus" disabled={r().busy(root,'')} label="从列表移除" danger onSelect={()=>r().removeRepo(root)}/>
+                        </>
+                      </If>
+                    </>;
+                    const repoLabelContent=()=><>
+                      <View class="shrink-0"><Glyph name="folder" size={15} tone={isCurrent()?'default':'muted'}/></View>
+                      <Text class="flex-1 text-foreground"
+                        tooltip={tooltip(root+(branch()?' ('+branch()+')':''))}
+                        style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isCurrent()?600:500}}>
+                        {name()}
+                      </Text>
+                      <If when={repoTransientStatus(root)}>
+                        {status=><Text class={`shrink-0 ${captionClass}`} style={{numberOfLines:1}}>{status()}</Text>}
+                      </If>
+                    </>;
+                    return <If when={repo().reqs.length>0} else={
+                      <AppContextMenu minWidth={172} trigger={
+                        <View class="flex-row items-center gap-1">
+                          <Button accessibilityLabel={name()} selected={isCurrent() && !r().requirement()}
+                            onPress={()=>openNewReq(root)}
+                            class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:false})}
+                            activeStyle={pressScale()}
+                            style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
+                            {repoLabelContent()}
+                          </Button>
+                          <IconButton size="sm" icon="plus" label={'在 '+name()+' 新建会话'} hint="新建会话"
+                            onPress={()=>openNewReq(root)}/>
+                        </View>
+                      }>
+                        {repoMenuContent()}
+                      </AppContextMenu>
+                    }>
+                      <AccordionItem value={root}>
+                        <AppContextMenu minWidth={172} trigger={
+                          <AccordionHeader class="flex-row items-center gap-1">
+                            <AccordionTrigger accessibilityLabel={name()}
+                              class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:false})}
+                              classList={{'bg-accent':sidebarRepoTriggerSelectedBg(isMobile,isCurrent(),r().requirement())}}
+                              style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
+                              <View style={chevronStyle(expanded())}><Glyph name="chevronRight" size={14} tone="muted"/></View>
+                              {repoLabelContent()}
+                            </AccordionTrigger>
+                            <IconButton size="sm" icon="plus" label={'在 '+name()+' 新建会话'} hint="新建会话"
+                              onPress={()=>openNewReq(root)}/>
+                          </AccordionHeader>
+                        }>
+                          {repoMenuContent()}
+                        </AppContextMenu>
+                        <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={name()}>
+                          {renderRepoSessionItems(()=>repo().reqs,'py-1',()=>sessionEstimatedHeight('single'),item=>{
+                            const rid=()=>item().id;
+                            const reqTitle=()=>item().goal?.trim()||'未命名会话';
+                            const fullStatus=()=>requirementStatus(root,item());
+                            const a11yLabel=()=>fullStatus()?reqTitle()+' · '+fullStatus():reqTitle();
+                            const rowKey=()=>root+'\0'+rid();
+                            const reqFocused=()=>focusedReqId()===rowKey();
+                            const reqTrailingStatus=()=>requirementBusyStatus(root,item()) || (reqFocused()?fullStatus():requirementInlineStatus(item()));
+                            const isSel=()=>r().activeRepo()===root && r().requirement()===rid();
+                            const tone=()=>reqStatusTone(item().state);
+                            const hit=()=>localSearchHits()?.get(rowKey());
+                            const row=()=><View
+                              onFocusIn={()=>focusedReqId.set(rowKey())}
+                              onFocusOut={()=>{const k=rowKey();if(focusedReqId()===k)focusedReqId.set(null);}}>
+                              {isMobile?mobileSessionRow(()=>root,item,reqTrailingStatus,hit):<Button accessibilityLabel={a11yLabel()} selected={isSel()}
+                                tooltip={tooltip(a11yLabel())}
+                                onPress={sessionPress(()=>openRepoReq(root,rid()))}
+                                class={sidebarListRowClass('session',{mobile:isMobile,compact:false})}
+                                activeStyle={pressScale()}
+                                style={{minWidth:0,minHeight:rowHeight,...pressTransition()}}>
+                                <View class="flex-1 gap-1" style={{minWidth:0}}>
+                                  <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+                                    <View testID={'sidebar-req-dot-'+rid()+'-'+tone()} class="shrink-0">
+                                      <StatusDot tone={tone()} pulse={isRequirementPulsing(item().state)}/>
+                                    </View>
+                                    <Text class="flex-1 text-foreground"
+                                      style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isSel()?600:500}}>
+                                      {reqTitle()}
+                                    </Text>
+                                    <If when={reqTrailingStatus()}>
+                                      {status=><Text class="shrink-0 text-muted-foreground" style={{...chatType.meta,numberOfLines:1}}>{status()}</Text>}
+                                    </If>
+                                  </View>
+                                  <If when={hit()}>
+                                    {h=><SidebarSearchSnippet hit={h()} tokens={searchTokens()} indent/>}
+                                  </If>
+                                </View>
+                              </Button>}
+                            </View>;
+                            return <If when={!r().readOnly()} else={row()}>
+                              <AppContextMenu minWidth={platform.desktop?112:172} trigger={row()}>
+                                <AppMenuItem disabled={r().busy(root,rid())} size="sm" icon="edit" label={platform.desktop?'重命名':'重命名会话'}
+                                  accessibilityLabel="重命名会话" onSelect={()=>void r().manage(root,rid(),'rename')}/>
+                                <If when={!platform.desktop}><AppMenuSeparator/></If>
+                                <AppMenuItem disabled={r().busy(root,rid())} size="sm" icon="trash" label={platform.desktop?'删除':'删除会话'} danger
+                                  accessibilityLabel="删除会话" onSelect={()=>void r().manage(root,rid(),'delete')}/>
+                              </AppContextMenu>
+                            </If>;
+                          })}
+                        </AccordionPanel>
+                      </AccordionItem>
+                    </If>;
+                  }}
+                </Each>
+              </Accordion>
+            </If>
+
+            <If when={!federated() && !!query() && visibleRepos().length===0}>
+              {renderEmptySearch()}
+            </If>
+          </View>
+        </AppScroll>
         <If when={phone()} else={
           <>
             <View class="p-2 pt-3 gap-1">

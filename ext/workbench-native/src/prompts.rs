@@ -10,7 +10,10 @@ pub(crate) use context::coordinator_model_context;
 /// Invariant static prefix for all coordinator turns to maximize prompt prefix-cache hits.
 pub(crate) const COORDINATOR_STATIC_PREFIX: &str = "你是只读仓库协调员。可按需联网搜索，调用工具、MCP、插件和子代理。所有调用均须遵守文件只读和本轮分工。";
 
-const COORDINATOR_TEST_RULES: &str = "fullTest 默认为 false，仅在用户明确要求全量测试时设为 true。reviewTests 默认为 false，仅在用户明确要求审查或清理过时测试时设为 true。";
+const COORDINATOR_TEST_RULES: &str = concat!(
+    "fullTest 默认为 false，仅在用户明确要求全量测试时设为 true。reviewTests 默认为 false，仅在用户明确要求审查或清理过时测试时设为 true。",
+    "默认不为子任务拆分独立测试任务，也不要求子任务新增测试文件或测试用例（除非用户明确要求）；仅当代码改动直接影响既有测试断言时，允许同步更新受影响的既有断言。",
+);
 
 const COORDINATOR_NORMAL_RULES: &str = concat!(
     "提问或讨论返回 reply，复杂需求返回 plan 待用户确认，明确的小改动或返修返回 execute。",
@@ -141,6 +144,7 @@ const READ_ONLY_RULES: &str = "严禁修改工作区任何文件、暂存、提�
 const READ_ONLY_VERIFICATION: &str =
     "严禁运行任何测试命令、构建或耗时验证，包括单用例测试及其脚本和别名。";
 const WORKER_VERIFICATION: &str = "测试命令均留到候选阶段执行，包括单用例测试和可识别的测试别名。";
+const WORKER_TEST_SCOPE_RULE: &str = "默认不新增测试文件或测试用例（除非 delivery 或用户明确要求）；仅当本次改动直接影响既有测试断言时，按需同步更新受影响的既有断言。";
 const TASK_SKILL_FIELD_MAX_CHARS: usize = 320;
 const TRUNCATED_SUFFIX: &str = "...[已截断]";
 const HEAD_TAIL_MARKER: &str = "\n...[已截断]...\n";
@@ -2328,10 +2332,11 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
                  {WORKER_FORK_FANOUT_PROTOCOL}\n\
                  遇到阻塞先完成可独立推进的部分，说明阻塞原因和所需条件。交付前逐项核对 delivery。"
             );
-            let rules = "- 范围约束：本任务为主工作区原地读写模式（direct）。仅围绕派工任务原地修改相关文件，完整保留主工作区已有未提交现场与无关改动；禁止执行 git reset、git checkout --、git clean 等破坏本地现场的操作，不要自行暂存、提交或合并。\n\
+            let rules = format!(
+                "- 范围约束：本任务为主工作区原地读写模式（direct）。仅围绕派工任务原地修改相关文件，完整保留主工作区已有未提交现场与无关改动；禁止执行 git reset、git checkout --、git clean 等破坏本地现场的操作，不要自行暂存、提交或合并。{WORKER_TEST_SCOPE_RULE}\n\
                  - 输出格式：先用执行摘要简述实际改动、验证结果和未完成项。未执行的检查标明未验证。无需输出提交分隔符或提交文本，不要自行提交。\n\
                  - 验证方式：本任务不经过候选阶段，允许在主工作区直接执行与本任务相关的定向构建、类型检查或单测验证（优先最小范围），并在摘要中如实报告命令与结果。"
-                .to_owned();
+            );
             (prefix_and_skills, rules)
         }
         crate::repo::TaskWorkspace::Worktree => {
@@ -2356,7 +2361,7 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
                  遇到阻塞先完成可独立推进的部分，说明阻塞原因和所需条件。交付前逐项核对 delivery。"
             );
             let rules = format!(
-                "- 范围约束：仅在当前隔离工作区围绕派工任务完成改动，不要自行合并主仓库。\n\
+                "- 范围约束：仅在当前隔离工作区围绕派工任务完成改动，不要自行合并主仓库。{WORKER_TEST_SCOPE_RULE}\n\
                  - 输出格式：先用执行摘要简述实际改动、检查结果和未完成项。未执行的检查标明未验证。有改动时另起一行仅写 {}，下一行开始写提交文本。{}不要自行提交。\n\
                  - 验证禁令：{WORKER_VERIFICATION}{repo_checks}",
                 crate::repo::commit::SEPARATOR,

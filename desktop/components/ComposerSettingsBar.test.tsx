@@ -204,7 +204,7 @@ test('execution options summary copy and tone reflect default, AI review, and sk
     skipFullVerification:false,
     reviewerEnabled:false
   })).toEqual({
-    label:'选项',
+    label:'',
     tone:'muted',
     active:false,
     accessibilityLabel:'执行选项',
@@ -361,7 +361,7 @@ test('one-click direct toggles work uniformly on desktop and mobile without rest
 
     expect(state.toggleSkipFull()).toBe(true);
     expect(state.controls.skipFullVerification()).toBe(false);
-    expect(state.executionOptionsSummary().label).toBe('选项');
+    expect(state.executionOptionsSummary().label).toBe('');
 
     expect(mock.calls.skip).toEqual([
       {module:true},
@@ -421,15 +421,15 @@ test('desktop pause/resume availability, quiet-bar agent summary, and mobile tou
   mobile.selectedRequirement.set(makeRequirement({state:'paused',executionState:'paused'}));
   expect(mState.controls.canResume()).toBe(false);
 
-  // Quiet-bar agent summary uses short model name + localized effort and falls back to provider label.
+  // Quiet-bar agent summary uses space-separated short model name + English effort and falls back to provider label.
   expect(formatQuietBarAgentSummary({
     lead:{provider:'codex',model:'gpt-5.4',effort:'high'},
     worker:null
-  })).toBe('GPT-5.4 · 高');
+  })).toBe('GPT-5.4 High');
   expect(formatQuietBarAgentSummary({
     lead:{provider:'antigravity',model:'gemini-2.5-pro',effort:'medium'},
     worker:{provider:'codex',model:'gpt-5.4',effort:'low'}
-  })).toBe('Gemini 2.5 Pro · 中');
+  })).toBe('Gemini 2.5 Pro Medium');
   expect(formatQuietBarAgentSummary({
     lead:{provider:'codex',model:null,effort:null},
     worker:null
