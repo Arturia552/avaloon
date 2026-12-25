@@ -569,7 +569,7 @@ impl Analysis {
         let image_dir = tempfile::tempdir()?;
         let mut images = vec![];
         for message in context["messages"].as_array_mut().context("缺少仓库消息")? {
-            let current = message["id"] == source;
+            let current = !self.kind.is_board_escalation() && message["id"] == source;
             let prepared = prepare_attachments(st, message, image_dir.path(), current)?;
             if current {
                 images = prepared;
@@ -664,7 +664,7 @@ impl Analysis {
             && !self.kind.is_board_escalation()
             && session.thread.is_some()
         {
-            let allow_llm_extract = session.window().allows_hot_capsule_extract();
+            let allow_llm_extract = session.allows_hot_capsule_extract(crate::state::now());
             if allow_llm_extract {
                 let gate = st.gate("session", s);
                 let _guard = gate.lock().expect("session lock poisoned");

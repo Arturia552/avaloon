@@ -9,6 +9,9 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 pub(crate) const NATIVE_DIRECT_PROTOCOL_VERSION: i64 = -1;
+/// Prompt-cache TTL threshold (5 minutes) beyond which a warm thread's provider prefix cache
+/// is treated as cold and 75% proactive rebuild skips the extra LLM capsule extraction turn.
+pub(crate) const HOT_CAPSULE_CACHE_TTL_MS: i64 = 300_000;
 
 fn explicit_setting(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty() && *v != "default")
@@ -27,6 +30,7 @@ pub(super) struct Session {
     pub thread: Option<String>,
     pub last_message_id: i64,
     pub seen_capsule_version: i64,
+    pub updated_at: Option<i64>,
     pub usage: Value,
     pub session_model: Option<String>,
     pub observed_session_model: Option<Option<String>>,
@@ -44,12 +48,14 @@ impl Session {
             .or_else(|| explicit_setting(saved.model.as_deref()).map(str::to_owned));
         let auto_title = non_empty_auto_title(&usage);
         let seen_capsule_version = usage["seenCapsuleVersion"].as_i64().unwrap_or(0).max(0);
+        let updated_at = usage.get("updatedAt").and_then(Value::as_i64);
         let model_override = usage["modelOverride"] == true;
         let effort_override = usage["effortOverride"] == true;
         Ok(Self {
             thread: Some(saved.thread),
             last_message_id: saved.last_message_id.max(0),
             seen_capsule_version,
+            updated_at,
             usage,
             session_model,
             observed_session_model: None,
@@ -135,6 +141,13 @@ impl Session {
         }
     }
 
+    pub fn allows_hot_capsule_extract(&self, now_ms: i64) -> bool {
+        self.window().allows_hot_capsule_extract()
+            && self
+                .updated_at
+                .is_none_or(|updated_at| now_ms.saturating_sub(updated_at) <= HOT_CAPSULE_CACHE_TTL_MS)
+    }
+
     pub fn mode(&self) -> AgentSession<'_> {
         match &self.thread {
             Some(thread) => AgentSession::Resume {
@@ -185,6 +198,7 @@ impl Session {
         let mut usage = json!({
             "used": self.usage["used"],
             "size": self.usage["size"],
+            "updatedAt": crate::state::now(),
             "sessionModel": session_model,
             "modelOverride": explicit_model.is_some(),
             "effortOverride": explicit_effort.is_some(),

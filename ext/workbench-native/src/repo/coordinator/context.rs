@@ -468,15 +468,31 @@ fn observation_priority_rank(item: &Value) -> u8 {
     }
 }
 
+fn observation_duplicates_inlined_board_post(
+    item: &Value,
+    inlined_post_ids: &HashSet<i64>,
+) -> bool {
+    if inlined_post_ids.is_empty() || item["sourceType"].as_str() != Some("board_post") {
+        return false;
+    }
+    item["sourceRef"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("post:"))
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|id| inlined_post_ids.contains(&id))
+}
+
 fn project_observations(
     model: &mut Value,
     next: &mut ContextSnapshot,
     budget: &Budget,
     incremental: bool,
+    inlined_post_ids: &HashSet<i64>,
 ) {
     let mut present = HashSet::new();
     let per_item = crate::repo::capsule::MAX_OBSERVATION_CHARS.min((budget.observations / 3).max(160));
     if let Some(Value::Array(items)) = model.get_mut("observations") {
+        items.retain(|item| !observation_duplicates_inlined_board_post(item, inlined_post_ids));
         for item in items.iter_mut() {
             if let Some(id) = item["id"].as_i64() {
                 present.insert(id);
@@ -535,57 +551,71 @@ fn project_history(
     next: &mut ContextSnapshot,
     budget: &Budget,
     watermarks: crate::repo::capsule::CapsuleWatermarks,
+    has_current_message: bool,
 ) {
-    if let Some(Value::Array(messages)) = model.get_mut("messages")
-        && let Some(current) = messages.pop()
-    {
-        if watermarks.message_id > 0 {
+    if let Some(Value::Array(messages)) = model.get_mut("messages") {
+        let current = has_current_message.then(|| messages.pop()).flatten();
+        if !has_current_message || current.is_some() {
+            if watermarks.message_id > 0 {
+                messages.retain(|m| {
+                    m["id"]
+                        .as_i64()
+                        .is_none_or(|id| id > watermarks.message_id)
+                });
+            }
+            // Messages are immutable. Temporary attachment paths can change on every invocation.
+            let content_len = |m: &Value| m["content"].as_str().map_or(0, |s| s.chars().count());
+            let per_item = HISTORY_MESSAGE_MAX_CHARS.min(budget.history / 2);
+            let latest_lead_budget = LATEST_LEAD_MESSAGE_MAX_CHARS
+                .min(budget.history * 3 / 4)
+                .max(per_item);
+            let latest_lead_id = messages
+                .iter()
+                .rev()
+                .find(|m| is_non_user_message(m))
+                .and_then(|m| m["id"].as_i64());
             messages.retain(|m| {
+                let cap = if latest_lead_id.is_some_and(|id| m["id"].as_i64() == Some(id)) {
+                    latest_lead_budget
+                } else {
+                    per_item
+                };
                 m["id"]
                     .as_i64()
-                    .is_none_or(|id| id > watermarks.message_id)
+                    .and_then(|id| next.messages.get(&id))
+                    .is_none_or(|sent| *sent < content_len(m).min(cap))
             });
-        }
-        // Messages are immutable. Temporary attachment paths can change on every invocation.
-        let content_len = |m: &Value| m["content"].as_str().map_or(0, |s| s.chars().count());
-        let per_item = HISTORY_MESSAGE_MAX_CHARS.min(budget.history / 2);
-        let latest_lead_budget = LATEST_LEAD_MESSAGE_MAX_CHARS
-            .min(budget.history * 3 / 4)
-            .max(per_item);
-        let latest_lead_id = messages
-            .iter()
-            .rev()
-            .find(|m| is_non_user_message(m))
-            .and_then(|m| m["id"].as_i64());
-        messages.retain(|m| {
-            let cap = if latest_lead_id.is_some_and(|id| m["id"].as_i64() == Some(id)) {
-                latest_lead_budget
+            let latest_lead = latest_lead_id
+                .and_then(|id| messages.iter().rposition(|m| m["id"].as_i64() == Some(id)));
+            if let Some(current) = current {
+                let index = messages.len();
+                messages.push(current);
+                budget_history(
+                    messages,
+                    Some(index),
+                    latest_lead,
+                    per_item,
+                    latest_lead_budget,
+                    budget.history,
+                );
+                let current = messages.pop().expect("the current message is retained");
+                retain_latest(messages, budget.history);
+                messages.push(current);
             } else {
-                per_item
-            };
-            m["id"]
-                .as_i64()
-                .and_then(|id| next.messages.get(&id))
-                .is_none_or(|sent| *sent < content_len(m).min(cap))
-        });
-        let latest_lead = latest_lead_id
-            .and_then(|id| messages.iter().rposition(|m| m["id"].as_i64() == Some(id)));
-        let index = messages.len();
-        messages.push(current);
-        budget_history(
-            messages,
-            Some(index),
-            latest_lead,
-            per_item,
-            latest_lead_budget,
-            budget.history,
-        );
-        let current = messages.pop().expect("the current message is retained");
-        retain_latest(messages, budget.history);
-        messages.push(current);
-        for message in messages {
-            if let Some(id) = message["id"].as_i64() {
-                next.messages.insert(id, content_len(message));
+                budget_history(
+                    messages,
+                    None,
+                    latest_lead,
+                    per_item,
+                    latest_lead_budget,
+                    budget.history,
+                );
+                retain_latest(messages, budget.history);
+            }
+            for message in messages {
+                if let Some(id) = message["id"].as_i64() {
+                    next.messages.insert(id, content_len(message));
+                }
             }
         }
     }
@@ -947,16 +977,29 @@ fn trim_handoff_section(handoff_section: &str, has_capsule: bool) -> &str {
     summary.trim()
 }
 
+fn strip_board_post_id(board: &mut Value, post_id: i64) {
+    for bucket in ["activeContracts", "blockers", "posts"] {
+        if let Some(Value::Array(items)) = board.get_mut(bucket) {
+            items.retain(|item| item["id"].as_i64() != Some(post_id));
+        }
+    }
+}
+
 pub(crate) fn coordinator_model_context(
     input: &CoordinatorPrompt<'_>,
     confirmed: Option<ContextSnapshot>,
     window: ContextWindow,
 ) -> ModelContext {
     let mut payload = input.context.clone();
-    let current = payload["messages"]
-        .as_array()
-        .and_then(|items| items.last())
-        .map_or(0, chars) as u64;
+    let has_current_message = input.mode != CoordinatorMode::BoardEscalation;
+    let current = if has_current_message {
+        payload["messages"]
+            .as_array()
+            .and_then(|items| items.last())
+            .map_or(0, chars) as u64
+    } else {
+        0
+    };
     // Reserve a quarter for rules, tools and output. Estimate one token per character.
     let size = if window.size == 0 {
         32_000
@@ -980,6 +1023,18 @@ pub(crate) fn coordinator_model_context(
     let mut snapshot = confirmed.unwrap_or_default();
     let watermarks = capsule_watermarks(&payload);
     let escalation_post_id = payload.pointer("/escalation/postId").and_then(Value::as_i64);
+    let inline_escalation_post_id = (!has_current_message)
+        .then(|| payload.pointer("/escalation/post"))
+        .flatten()
+        .filter(|post| {
+            post.get("body")
+                .and_then(Value::as_str)
+                .is_some_and(|body| !body.trim().is_empty())
+        })
+        .and_then(|post| post.get("id").and_then(Value::as_i64).or(escalation_post_id));
+    if let (Some(esc_pid), Some(board)) = (inline_escalation_post_id, payload.get_mut("board")) {
+        strip_board_post_id(board, esc_pid);
+    }
     if let Some(plan) = payload.pointer_mut("/session/plan") {
         budget_plan(
             plan,
@@ -990,22 +1045,45 @@ pub(crate) fn coordinator_model_context(
     }
     project_session(&mut payload, &mut snapshot, &budget);
     project_session_capsule(&mut payload, &mut snapshot, &budget, incremental);
-    project_observations(&mut payload, &mut snapshot, &budget, incremental);
-    project_history(&mut payload, &mut snapshot, &budget, watermarks);
-    project_tasks(
-        &mut payload,
-        &input.context["targetTask"],
-        &mut snapshot,
-        &budget,
-        incremental,
-    );
     project_board(
         &mut payload,
         &mut snapshot,
         &budget,
         incremental,
         watermarks.post_id,
-        escalation_post_id,
+        escalation_post_id.filter(|_| inline_escalation_post_id.is_none()),
+    );
+    let mut inlined_post_ids: HashSet<i64> = snapshot
+        .board
+        .contracts
+        .keys()
+        .chain(snapshot.board.blockers.keys())
+        .chain(snapshot.board.posts.keys())
+        .copied()
+        .collect();
+    if let Some(esc_pid) = inline_escalation_post_id {
+        inlined_post_ids.insert(esc_pid);
+    }
+    project_observations(
+        &mut payload,
+        &mut snapshot,
+        &budget,
+        incremental,
+        &inlined_post_ids,
+    );
+    project_history(
+        &mut payload,
+        &mut snapshot,
+        &budget,
+        watermarks,
+        has_current_message,
+    );
+    project_tasks(
+        &mut payload,
+        &input.context["targetTask"],
+        &mut snapshot,
+        &budget,
+        incremental,
     );
     project_repo_memory(&mut payload, &mut snapshot, &budget, incremental);
     if let Some(post) = payload.pointer_mut("/escalation/post") {

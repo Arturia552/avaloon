@@ -485,7 +485,7 @@ fn load_board_post_by_id(
 fn build_coordinator_board_context(
     db: &Connection,
     s: &str,
-    escalation_post_id: Option<i64>,
+    exclude_post_id: Option<i64>,
 ) -> Result<Option<Value>> {
     const COORDINATOR_RECENT_BOARD_POSTS_LIMIT: usize = 40;
 
@@ -522,6 +522,9 @@ fn build_coordinator_board_context(
     let mut blockers = Vec::new();
     let mut other_posts = Vec::new();
     for post in active.posts {
+        if exclude_post_id == Some(post.id) {
+            continue;
+        }
         match post.kind {
             board::BoardPostKind::Contract => active_contracts.push(compact_board_post(&post)),
             board::BoardPostKind::Blocker => blockers.push(compact_board_post(&post)),
@@ -530,20 +533,7 @@ fn build_coordinator_board_context(
     }
     if other_posts.len() > COORDINATOR_RECENT_BOARD_POSTS_LIMIT {
         let keep_from = other_posts.len() - COORDINATOR_RECENT_BOARD_POSTS_LIMIT;
-        let pinned_escalation = escalation_post_id.and_then(|pid| {
-            other_posts[..keep_from]
-                .iter()
-                .find(|p| p.id == pid)
-                .cloned()
-        });
-        let mut trimmed = Vec::with_capacity(
-            COORDINATOR_RECENT_BOARD_POSTS_LIMIT + usize::from(pinned_escalation.is_some()),
-        );
-        if let Some(post) = pinned_escalation {
-            trimmed.push(post);
-        }
-        trimmed.extend(other_posts.into_iter().skip(keep_from));
-        other_posts = trimmed;
+        other_posts.drain(..keep_from);
     }
     let posts: Vec<Value> = other_posts.iter().map(compact_board_post).collect();
     Ok(Some(json!({
@@ -555,6 +545,42 @@ fn build_coordinator_board_context(
     })))
 }
 
+fn collect_inlined_board_post_ids(
+    board: Option<&Value>,
+    trigger_post: Option<&board::BoardPost>,
+) -> HashSet<i64> {
+    let mut ids = HashSet::new();
+    if let Some(board) = board {
+        for bucket in ["activeContracts", "blockers", "posts"] {
+            for item in board[bucket].as_array().into_iter().flatten() {
+                if let Some(id) = item["id"].as_i64() {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    if let Some(post) = trigger_post
+        && !post.body.trim().is_empty()
+    {
+        ids.insert(post.id);
+    }
+    ids
+}
+
+fn is_inlined_board_observation(
+    obs: &capsule::SessionObservation,
+    inlined_post_ids: &HashSet<i64>,
+) -> bool {
+    if obs.source_type != capsule::ObservationSourceType::BoardPost {
+        return false;
+    }
+    obs.source_ref
+        .as_deref()
+        .and_then(|r| r.strip_prefix("post:"))
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|id| inlined_post_ids.contains(&id))
+}
+
 pub(super) fn build_coordinator_context(
     db: &Connection,
     s: &str,
@@ -562,6 +588,7 @@ pub(super) fn build_coordinator_context(
     source: i64,
     kind: &AnalysisKind,
 ) -> Result<Value> {
+    let is_escalation = kind.is_board_escalation();
     let previous: Option<Value> = match kind {
         AnalysisKind::ReviewFindings(_) | AnalysisKind::BoardEscalation { .. } => None,
         AnalysisKind::Normal => db
@@ -595,41 +622,71 @@ pub(super) fn build_coordinator_context(
     };
     let history_sql_cap = (crate::prompts::HISTORY_MESSAGE_MAX_CHARS + 1) as i64;
     let latest_lead_id: Option<i64> = if message_limit > 1 && source > 0 {
-        db.query_row(
-            "SELECT id FROM messages
-             WHERE requirement=? AND id<? AND id>? AND role!='user'
-               AND (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
-             ORDER BY id DESC LIMIT 1",
-            params![s, source, wm_message_id, source],
-            |row| row.get(0),
-        )
-        .optional()?
+        if is_escalation {
+            db.query_row(
+                "SELECT id FROM messages
+                 WHERE requirement=? AND id<=? AND id>? AND role!='user'
+                   AND target_task_id IS NULL
+                 ORDER BY id DESC LIMIT 1",
+                params![s, source, wm_message_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            db.query_row(
+                "SELECT id FROM messages
+                 WHERE requirement=? AND id<? AND id>? AND role!='user'
+                   AND (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
+                 ORDER BY id DESC LIMIT 1",
+                params![s, source, wm_message_id, source],
+                |row| row.get(0),
+            )
+            .optional()?
+        }
     } else {
         None
     };
     let mut messages = if source > 0 {
-        rows(
-            db,
-            "SELECT id,role,content,attachments AS 'attachments:json',target_task_id AS targetTaskId
-             FROM (SELECT id,role,CASE WHEN id=? OR id=? THEN content ELSE substr(content,1,?) END AS content,attachments,target_task_id
-                   FROM messages WHERE requirement=? AND id<=? AND
-                        (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
-                   ORDER BY id DESC LIMIT ?)
-             ORDER BY id",
-            params![
-                source,
-                latest_lead_id,
-                history_sql_cap,
-                s,
-                source,
-                source,
-                message_limit
-            ],
-        )?
+        if is_escalation {
+            rows(
+                db,
+                "SELECT id,role,content,attachments AS 'attachments:json',target_task_id AS targetTaskId
+                 FROM (SELECT id,role,CASE WHEN id=? THEN content ELSE substr(content,1,?) END AS content,attachments,target_task_id
+                       FROM messages WHERE requirement=? AND id<=? AND target_task_id IS NULL
+                       ORDER BY id DESC LIMIT ?)
+                 ORDER BY id",
+                params![
+                    latest_lead_id,
+                    history_sql_cap,
+                    s,
+                    source,
+                    message_limit
+                ],
+            )?
+        } else {
+            rows(
+                db,
+                "SELECT id,role,content,attachments AS 'attachments:json',target_task_id AS targetTaskId
+                 FROM (SELECT id,role,CASE WHEN id=? OR id=? THEN content ELSE substr(content,1,?) END AS content,attachments,target_task_id
+                       FROM messages WHERE requirement=? AND id<=? AND
+                            (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
+                       ORDER BY id DESC LIMIT ?)
+                 ORDER BY id",
+                params![
+                    source,
+                    latest_lead_id,
+                    history_sql_cap,
+                    s,
+                    source,
+                    source,
+                    message_limit
+                ],
+            )?
+        }
     } else {
         Vec::new()
     };
-    let current_id = (!kind.is_board_escalation() && source > 0).then_some(source);
+    let current_id = (!is_escalation && source > 0).then_some(source);
     crate::prompts::truncate_history_messages(
         &mut messages,
         current_id,
@@ -666,11 +723,11 @@ pub(super) fn build_coordinator_context(
                 t.definition AS 'definition:json'
          FROM tasks t
          LEFT JOIN latest_summary ls ON ls.task=t.id AND ls.rn=1
-         WHERE t.requirement=?1 AND (t.enabled=1 OR t.id=(SELECT target_task_id FROM messages WHERE id=?2))
+         WHERE t.requirement=?1 AND (t.enabled=1 OR (?3=0 AND t.id=(SELECT target_task_id FROM messages WHERE id=?2)))
          ORDER BY t.ordinal,t.rowid",
-        params![s, source],
+        params![s, source, i64::from(is_escalation)],
     )?;
-    let target = if !kind.is_board_escalation()
+    let target = if !is_escalation
         && let Some(id) = messages.last().and_then(|m| m["targetTaskId"].as_str())
     {
         let index = tasks
@@ -691,34 +748,40 @@ pub(super) fn build_coordinator_context(
     if let Some(record) = session_capsule.as_ref() {
         context["sessionCapsule"] = compact_session_capsule(record);
     }
-    if !active_observations.is_empty() {
-        context["observations"] = Value::Array(
-            active_observations
-                .iter()
-                .map(compact_observation)
-                .collect(),
-        );
-    }
-    let escalation_post_id = match kind {
-        AnalysisKind::BoardEscalation { post_id, .. } => *post_id,
+    let trigger_post = match kind {
+        AnalysisKind::BoardEscalation {
+            post_id: Some(pid), ..
+        } => load_board_post_by_id(db, s, *pid)?,
         _ => None,
     };
-    if let Some(board_ctx) = build_coordinator_board_context(db, s, escalation_post_id)? {
+    let excluded_escalation_post_id = trigger_post
+        .as_ref()
+        .filter(|post| !post.body.trim().is_empty())
+        .map(|post| post.id);
+    if let Some(board_ctx) = build_coordinator_board_context(db, s, excluded_escalation_post_id)? {
         context["board"] = board_ctx;
     }
     if let AnalysisKind::BoardEscalation {
         trigger, post_id, ..
     } = kind
     {
-        let trigger_post = match post_id {
-            Some(pid) => load_board_post_by_id(db, s, *pid)?,
-            None => None,
-        };
         context["escalation"] = json!({
             "trigger": trigger,
             "postId": post_id,
             "post": trigger_post.as_ref().map(compact_board_post),
         });
+    }
+    if !active_observations.is_empty() {
+        let inlined_post_ids =
+            collect_inlined_board_post_ids(context.get("board"), trigger_post.as_ref());
+        let observations: Vec<Value> = active_observations
+            .iter()
+            .filter(|obs| !is_inlined_board_observation(obs, &inlined_post_ids))
+            .map(compact_observation)
+            .collect();
+        if !observations.is_empty() {
+            context["observations"] = Value::Array(observations);
+        }
     }
     Ok(context)
 }

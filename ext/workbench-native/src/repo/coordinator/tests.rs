@@ -4596,3 +4596,900 @@ fn coordinator_decision_materializes_fan_out_for_plan_and_execute_and_filters_sk
         Ok(())
     })
 }
+
+#[test]
+fn board_escalation_isolates_history_skips_old_images_and_trims_tail_by_watermark_and_budget()
+-> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    // 1x1 transparent PNG in base64.
+    const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let st = State::open(&tmp.path().join("state"))?;
+    let long_tail_user = labeled("ESC_TAIL_USER_HEAD:", 'u', ":ESC_TAIL_USER_END", 4_500);
+    let missing_disk_img = tmp
+        .path()
+        .join("deleted_historical_image.png")
+        .to_string_lossy()
+        .into_owned();
+
+    let (m1, m2, p_trig) = st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,analyzing,analysis)
+             VALUES('s_esc_iso',?,'升级历史隔离测试','running',1,'main','',1,'tok-esc')",
+            [&root],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content)
+             VALUES('s_esc_iso','user','早期会话级需求')",
+            [],
+        )?;
+        let m1 = db.last_insert_rowid();
+
+        let attachments = json!([
+            {"path": "repo-file:oldimg1", "name": "old.png", "mime": "image/png", "bytes": 68},
+            {"path": missing_disk_img, "name": "gone.png", "mime": "image/png", "bytes": 120}
+        ]);
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,attachments)
+             VALUES('s_esc_iso','user',?1,?2)",
+            params![&long_tail_user, attachments.to_string()],
+        )?;
+        let m2 = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO message_files(id,message,name,mime,content)
+             VALUES('oldimg1',?1,'old.png','image/png',?2)",
+            params![m2, PNG_1X1_B64],
+        )?;
+
+        let active_def = json!({
+            "key": "worker-live",
+            "title": "活跃任务",
+            "delivery": "执行中",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "readonly"
+        });
+        let replaced_def = json!({
+            "key": "worker-old",
+            "title": "已替换旧任务",
+            "delivery": "已废弃",
+            "dependsOn": [],
+            "paths": [],
+            "reusePaths": [],
+            "reuseAttempt": null,
+            "workspace": "readonly"
+        });
+        db.execute(
+            "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+             VALUES('t_live','s_esc_iso',?1,'worker-live',?2,0,'running',1),
+                   ('t_old','s_esc_iso',?1,'worker-old',?3,1,'superseded',0)",
+            params![m1, active_def.to_string(), replaced_def.to_string()],
+        )?;
+
+        let post = board::create_post(
+            db,
+            &board::BoardPostInput {
+                requirement: "s_esc_iso".into(),
+                rev: None,
+                author_kind: board::BoardAuthorKind::Worker,
+                author_task_id: Some("t_live".into()),
+                author_key: "worker-live".into(),
+                author_attempt: None,
+                kind: board::BoardPostKind::Question,
+                body: "请协调员确认边界".into(),
+                mentions: vec!["coordinator".into()],
+                reply_to: None,
+                supersedes: None,
+                pinned: false,
+            },
+            &board::BoardCircuitLimits::default(),
+        )?;
+        let _ = STANDARD.decode(PNG_1X1_B64)?;
+        Ok((m1, m2, post.id))
+    })?;
+
+    let esc_kind = Arc::new(AnalysisKind::BoardEscalation {
+        trigger: "mention".into(),
+        post_id: Some(p_trig),
+        event_id: 1,
+    });
+
+    // 1. When max(messages.id) == m2 has historical images and >4000 chars:
+    //    - images list is empty (neither repo-file image nor deleted disk image is resent/copied);
+    //    - id == source (m2) is NOT exempted from SQL/history truncation.
+    let prepared_m2 = Analysis {
+        st: Arc::clone(&st),
+        session: "s_esc_iso".into(),
+        root: root.clone(),
+        token: "tok-esc".into(),
+        source: m2,
+        kind: Arc::clone(&esc_kind),
+        cancel: Cancellation::default(),
+        provider_session: Session::default(),
+        repair_conflicts: None,
+    }
+    .prepare(None)?;
+    assert!(
+        prepared_m2.images.is_empty(),
+        "escalation must never resend historical message images: {:?}",
+        prepared_m2.images
+    );
+    let PreparedMode::Coordinator(coord_m2) = prepared_m2.mode else {
+        anyhow::bail!("expected coordinator mode");
+    };
+    let raw_m2 = coord_m2.context["messages"]
+        .as_array()
+        .context("raw messages")?
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(m2))
+        .context("missing m2 in raw context")?;
+    let raw_m2_text = raw_m2["content"].as_str().unwrap_or("");
+    assert!(
+        raw_m2_text.chars().count() <= crate::prompts::HISTORY_MESSAGE_MAX_CHARS,
+        "id == source in BoardEscalation must not bypass history truncation"
+    );
+    assert!(!raw_m2_text.contains(":ESC_TAIL_USER_END"));
+
+    let payload_m2: Value =
+        serde_json::from_str(coord_m2.prompt.lines().last().context("missing payload")?)?;
+    let projected_m2 = payload_m2["messages"]
+        .as_array()
+        .context("projected messages")?
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(m2))
+        .context("missing m2 in projected payload")?;
+    assert!(!projected_m2["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains(":ESC_TAIL_USER_END"));
+
+    // 2. When the latest message (m3 == source) targets a subtask (even a replaced/disabled task t_old):
+    //    - subtask messages (target_task_id IS NOT NULL) are excluded from escalation history;
+    //    - replaced task t_old (enabled = 0) is excluded from tasks.
+    let m3 = st.write_silent(|db| {
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,target_task_id)
+             VALUES('s_esc_iso','user','SUBTASK_TARGETED_POLLUTION','t_old')",
+            [],
+        )?;
+        Ok(db.last_insert_rowid())
+    })?;
+    let prepared_m3 = Analysis {
+        st: Arc::clone(&st),
+        session: "s_esc_iso".into(),
+        root: root.clone(),
+        token: "tok-esc".into(),
+        source: m3,
+        kind: Arc::clone(&esc_kind),
+        cancel: Cancellation::default(),
+        provider_session: Session::default(),
+        repair_conflicts: None,
+    }
+    .prepare(None)?;
+    let PreparedMode::Coordinator(coord_m3) = prepared_m3.mode else {
+        anyhow::bail!("expected coordinator mode");
+    };
+    let payload_m3: Value =
+        serde_json::from_str(coord_m3.prompt.lines().last().context("missing payload")?)?;
+    assert!(payload_m3["targetTask"].is_null());
+    let msg_ids: Vec<i64> = payload_m3["messages"]
+        .as_array()
+        .context("messages")?
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert_eq!(msg_ids, vec![m1, m2]);
+    assert!(!coord_m3.prompt.contains("SUBTASK_TARGETED_POLLUTION"));
+    let task_ids: Vec<&str> = payload_m3["tasks"]
+        .as_array()
+        .context("tasks")?
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(task_ids, vec!["t_live"]);
+
+    // 3. Tight history budget in BoardEscalation also trims/drops the final historical message,
+    //    and capsule watermarks.message_id >= m2 trims ALL historical messages including m2.
+    let tight_model = crate::prompts::coordinator_model_context(
+        &crate::prompts::CoordinatorPrompt {
+            mode: crate::prompts::CoordinatorMode::BoardEscalation,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &coord_m3.context,
+        },
+        None,
+        crate::prompts::context::ContextWindow {
+            size: 1_200,
+            used: 0,
+        },
+    );
+    let tight_msgs = tight_model.payload["messages"]
+        .as_array()
+        .context("tight messages")?;
+    let tight_chars: usize = tight_msgs.iter().map(|m| m.to_string().chars().count()).sum();
+    assert!(
+        tight_chars <= 100,
+        "escalation tail history must obey budget.history (got {tight_chars} chars: {tight_msgs:?})"
+    );
+
+    st.write_silent(|db| {
+        capsule::save_capsule(
+            db,
+            "s_esc_iso",
+            capsule::CapsuleSource::PrefixedHandoff,
+            &capsule::SessionCapsule {
+                goal: "已吸收全部历史消息".into(),
+                decisions: vec!["沿用既有边界".into()],
+                watermarks: capsule::CapsuleWatermarks {
+                    message_id: m3,
+                    post_id: 0,
+                    timeline_id: 0,
+                },
+                ..capsule::SessionCapsule::default()
+            },
+        )?;
+        Ok(())
+    })?;
+    let prepared_wm = Analysis {
+        st: Arc::clone(&st),
+        session: "s_esc_iso".into(),
+        root,
+        token: "tok-esc".into(),
+        source: m3,
+        kind: esc_kind,
+        cancel: Cancellation::default(),
+        provider_session: Session::default(),
+        repair_conflicts: None,
+    }
+    .prepare(None)?;
+    let PreparedMode::Coordinator(coord_wm) = prepared_wm.mode else {
+        anyhow::bail!("expected coordinator mode");
+    };
+    let payload_wm: Value =
+        serde_json::from_str(coord_wm.prompt.lines().last().context("missing payload")?)?;
+    assert_eq!(payload_wm["messages"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn board_context_deduplicates_inlined_board_observations_and_escalation_trigger_post() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let st = State::open(&tmp.path().join("state"))?;
+
+    let (source, p_contract, p_slid_handoff, p_blocker, p_recent_handoff, task_obs_id) =
+        st.write(&root, |db| {
+            db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+            db.execute(
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,analyzing,analysis)
+                 VALUES('s_bdedup',?,'公告板去重测试','running',1,'main','',1,'tok-bd')",
+                [&root],
+            )?;
+            db.execute(
+                "INSERT INTO messages(requirement,role,content)
+                 VALUES('s_bdedup','user','检查板面与观察去重')",
+                [],
+            )?;
+            let source = db.last_insert_rowid();
+            let worker_def = json!({
+                "key": "worker-a",
+                "title": "子任务A",
+                "delivery": "实现模块A",
+                "dependsOn": [],
+                "paths": [],
+                "reusePaths": [],
+                "reuseAttempt": null,
+                "workspace": "readonly"
+            });
+            db.execute(
+                "INSERT INTO tasks(id,requirement,source,plan_key,definition,ordinal,state,enabled)
+                 VALUES('t_a','s_bdedup',?1,'worker-a',?2,0,'running',1)",
+                params![source, worker_def.to_string()],
+            )?;
+
+            let limits = board::BoardCircuitLimits {
+                max_posts_per_task: 128,
+                max_posts_per_session: 256,
+                ..board::BoardCircuitLimits::default()
+            };
+            let contract = board::create_post(
+                db,
+                &board::BoardPostInput {
+                    requirement: "s_bdedup".into(),
+                    rev: None,
+                    author_kind: board::BoardAuthorKind::Coordinator,
+                    author_task_id: None,
+                    author_key: "coordinator".into(),
+                    author_attempt: None,
+                    kind: board::BoardPostKind::Contract,
+                    body: "ACTIVE_CONTRACT_BODY_ONCE".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: true,
+                },
+                &limits,
+            )?;
+            let slid_handoff = board::create_post(
+                db,
+                &board::BoardPostInput {
+                    requirement: "s_bdedup".into(),
+                    rev: None,
+                    author_kind: board::BoardAuthorKind::Worker,
+                    author_task_id: Some("t_a".into()),
+                    author_key: "worker-a".into(),
+                    author_attempt: None,
+                    kind: board::BoardPostKind::Handoff,
+                    body: "SLID_OUT_HANDOFF_KEEP_IN_OBS".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &limits,
+            )?;
+            let blocker = board::create_post(
+                db,
+                &board::BoardPostInput {
+                    requirement: "s_bdedup".into(),
+                    rev: None,
+                    author_kind: board::BoardAuthorKind::Worker,
+                    author_task_id: Some("t_a".into()),
+                    author_key: "worker-a".into(),
+                    author_attempt: None,
+                    kind: board::BoardPostKind::Blocker,
+                    body: "ACTIVE_BLOCKER_TRIGGER_BODY".into(),
+                    mentions: vec!["coordinator".into()],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &limits,
+            )?;
+            // Push 40 status posts so `slid_handoff` slides out of the 40-post `board.posts` window.
+            for idx in 0..40 {
+                board::create_post(
+                    db,
+                    &board::BoardPostInput {
+                        requirement: "s_bdedup".into(),
+                        rev: None,
+                        author_kind: board::BoardAuthorKind::Worker,
+                        author_task_id: Some("t_a".into()),
+                        author_key: "worker-a".into(),
+                        author_attempt: None,
+                        kind: board::BoardPostKind::Status,
+                        body: format!("状态进展 #{idx}"),
+                        mentions: vec![],
+                        reply_to: None,
+                        supersedes: None,
+                        pinned: false,
+                    },
+                    &limits,
+                )?;
+            }
+            let recent_handoff = board::create_post(
+                db,
+                &board::BoardPostInput {
+                    requirement: "s_bdedup".into(),
+                    rev: None,
+                    author_kind: board::BoardAuthorKind::Worker,
+                    author_task_id: Some("t_a".into()),
+                    author_key: "worker-a".into(),
+                    author_attempt: None,
+                    kind: board::BoardPostKind::Handoff,
+                    body: "RECENT_WINDOW_HANDOFF_BODY".into(),
+                    mentions: vec!["coordinator".into()],
+                    reply_to: None,
+                    supersedes: None,
+                    pinned: false,
+                },
+                &limits,
+            )?;
+            let task_obs = capsule::record_observation(
+                db,
+                "s_bdedup",
+                &capsule::RecordObservationInput {
+                    kind: capsule::ObservationKind::Progress,
+                    priority: capsule::ObservationPriority::Normal,
+                    source_type: capsule::ObservationSourceType::Task,
+                    source_ref: Some("task:t_a:att1:summary".into()),
+                    content: "NON_BOARD_TASK_OBS_KEEP".into(),
+                },
+            )?;
+            Ok((
+                source,
+                contract.id,
+                slid_handoff.id,
+                blocker.id,
+                recent_handoff.id,
+                task_obs.id,
+            ))
+        })?;
+
+    // 1. Normal turn: observations drop activeContracts, blockers, and recent-40 board.posts entries,
+    //    keeping ONLY the board_post observation that slid out of the 40-post window + non-board observations.
+    let normal = Analysis {
+        st: Arc::clone(&st),
+        session: "s_bdedup".into(),
+        root: root.clone(),
+        token: "tok-bd".into(),
+        source,
+        kind: Arc::new(AnalysisKind::Normal),
+        cancel: Cancellation::default(),
+        provider_session: Session::default(),
+        repair_conflicts: None,
+    }
+    .prepare(None)?;
+    let PreparedMode::Coordinator(coord_norm) = normal.mode else {
+        anyhow::bail!("expected coordinator mode");
+    };
+    let payload_norm: Value =
+        serde_json::from_str(coord_norm.prompt.lines().last().context("missing payload")?)?;
+    assert_eq!(payload_norm["board"]["activeContracts"][0]["id"], p_contract);
+    assert_eq!(payload_norm["board"]["blockers"][0]["id"], p_blocker);
+    let recent_post_ids: Vec<i64> = payload_norm["board"]["posts"]
+        .as_array()
+        .context("board.posts")?
+        .iter()
+        .filter_map(|p| p["id"].as_i64())
+        .collect();
+    assert!(recent_post_ids.contains(&p_recent_handoff));
+    assert!(!recent_post_ids.contains(&p_slid_handoff));
+
+    let norm_obs = payload_norm["observations"]
+        .as_array()
+        .context("observations")?;
+    let norm_refs: Vec<&str> = norm_obs
+        .iter()
+        .filter_map(|o| o["sourceRef"].as_str())
+        .collect();
+    let slid_ref = format!("post:{p_slid_handoff}");
+    assert_eq!(
+        norm_refs,
+        vec![slid_ref.as_str(), "task:t_a:att1:summary"],
+        "only slid-out board observation and non-board observation should remain: {norm_obs:?}"
+    );
+    assert!(norm_obs.iter().any(|o| o["id"].as_i64() == Some(task_obs_id)));
+
+    // Incremental follow-up turn with unchanged board must NOT re-inject inlined board observations.
+    let mut next_ctx = coord_norm.context.clone();
+    next_ctx["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": source + 1, "role": "user", "content": "继续"}));
+    let delta = crate::prompts::coordinator_model_context(
+        &crate::prompts::CoordinatorPrompt {
+            mode: crate::prompts::CoordinatorMode::Normal,
+            grill_active: false,
+            session_task_skills: &[],
+            skills: &[],
+            handoff_section: "",
+            context: &next_ctx,
+        },
+        Some(coord_norm.snapshot),
+        crate::prompts::context::ContextWindow {
+            size: 64_000,
+            used: 4_000,
+        },
+    );
+    assert!(delta.payload.get("board").is_none());
+    assert!(delta.payload.get("observations").is_none());
+
+    // 2. BoardEscalation triggered by Blocker post: `escalation.post` carries full body once;
+    //    `board.blockers` and `observations` both omit `p_blocker` (no double/triple injection).
+    let esc_blocker = Analysis {
+        st: Arc::clone(&st),
+        session: "s_bdedup".into(),
+        root: root.clone(),
+        token: "tok-bd".into(),
+        source,
+        kind: Arc::new(AnalysisKind::BoardEscalation {
+            trigger: "mention".into(),
+            post_id: Some(p_blocker),
+            event_id: 10,
+        }),
+        cancel: Cancellation::default(),
+        provider_session: Session::default(),
+        repair_conflicts: None,
+    }
+    .prepare(None)?;
+    let PreparedMode::Coordinator(coord_eb) = esc_blocker.mode else {
+        anyhow::bail!("expected coordinator mode");
+    };
+    let payload_eb: Value =
+        serde_json::from_str(coord_eb.prompt.lines().last().context("missing payload")?)?;
+    assert_eq!(payload_eb["escalation"]["post"]["id"], p_blocker);
+    assert_eq!(
+        payload_eb["escalation"]["post"]["body"],
+        "ACTIVE_BLOCKER_TRIGGER_BODY"
+    );
+    assert!(
+        payload_eb["board"].get("blockers").is_none(),
+        "trigger blocker post must be removed from board.blockers when escalation.post carries it"
+    );
+    assert_eq!(
+        coord_eb.prompt.matches("ACTIVE_BLOCKER_TRIGGER_BODY").count(),
+        1,
+        "trigger blocker body must appear exactly once across the entire prompt"
+    );
+
+    // 3. BoardEscalation triggered by Handoff post in `posts`: removed from `board.posts` & `observations`.
+    let esc_handoff = Analysis {
+        st: Arc::clone(&st),
+        session: "s_bdedup".into(),
+        root,
+        token: "tok-bd".into(),
+        source,
+        kind: Arc::new(AnalysisKind::BoardEscalation {
+            trigger: "mention".into(),
+            post_id: Some(p_recent_handoff),
+            event_id: 11,
+        }),
+        cancel: Cancellation::default(),
+        provider_session: Session::default(),
+        repair_conflicts: None,
+    }
+    .prepare(None)?;
+    let PreparedMode::Coordinator(coord_eh) = esc_handoff.mode else {
+        anyhow::bail!("expected coordinator mode");
+    };
+    let payload_eh: Value =
+        serde_json::from_str(coord_eh.prompt.lines().last().context("missing payload")?)?;
+    assert_eq!(payload_eh["escalation"]["post"]["id"], p_recent_handoff);
+    assert!(
+        !payload_eh["board"]["posts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|p| p["id"].as_i64() == Some(p_recent_handoff))
+    );
+    assert_eq!(
+        coord_eh.prompt.matches("RECENT_WINDOW_HANDOFF_BODY").count(),
+        1,
+        "trigger handoff body must appear exactly once across the entire prompt"
+    );
+    Ok(())
+}
+
+#[test]
+fn expired_hot_thread_skips_llm_capsule_extract_and_saves_updated_at_in_usage() -> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    enum Step {
+        HotCapsule(String),
+        MainCoord { thread: String },
+        MainNative { thread: String },
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let steps = Arc::new(Mutex::new(VecDeque::<Step>::new()));
+    let coord_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let native_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let steps = Arc::clone(&steps);
+        let coord_payloads = Arc::clone(&coord_payloads);
+        let native_prompts = Arc::clone(&native_prompts);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
+            let step = steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .context("unexpected extra LLM invocation")?;
+            match step {
+                Step::HotCapsule(decision) => {
+                    assert!(
+                        matches!(session, AgentSession::Resume { .. }),
+                        "hot capsule extraction must resume warm thread"
+                    );
+                    Ok(json!({
+                        "goal": "温缓存 LLM 提炼胶囊",
+                        "decisions": [decision],
+                        "constraints": [],
+                        "progress": [],
+                        "pitfalls": [],
+                        "openItems": [],
+                        "watermarks": {"messageId": 0, "postId": 0, "timelineId": 0}
+                    })
+                    .to_string())
+                }
+                Step::MainCoord { thread } => {
+                    assert!(
+                        matches!(session, AgentSession::New),
+                        "rebuilt/fresh coordinator turn must open a new thread"
+                    );
+                    let payload: Value = serde_json::from_str(
+                        invocation.prompt.lines().last().context("missing payload")?,
+                    )?;
+                    coord_payloads.lock().unwrap().push(payload);
+                    emit(json!({"kind": "thread", "thread": thread}));
+                    emit(json!({"kind": "usage", "used": 78_000, "size": 100_000}));
+                    Ok(json!({
+                        "intent": "reply",
+                        "title": "重建完成",
+                        "message": "已完成本轮协调员回复",
+                        "question": null,
+                        "fullTest": false,
+                        "reviewTests": false,
+                        "tasks": [],
+                        "boardPosts": []
+                    })
+                    .to_string())
+                }
+                Step::MainNative { thread } => {
+                    assert!(
+                        matches!(session, AgentSession::New),
+                        "rebuilt/fresh native turn must open a new thread"
+                    );
+                    native_prompts
+                        .lock()
+                        .unwrap()
+                        .push(invocation.prompt.to_owned());
+                    emit(json!({"kind": "thread", "thread": thread}));
+                    emit(json!({"kind": "usage", "used": 78_000, "size": 100_000}));
+                    Ok("已完成本轮原生回复".into())
+                }
+            }
+        }));
+    }
+
+    let agy_cfg = json!({"provider": "antigravity", "model": null, "effort": null}).to_string();
+    let now_ms = crate::state::now();
+    let expired_at = now_ms - session::HOT_CAPSULE_CACHE_TTL_MS - 5_000;
+    let warm_at = now_ms - 10_000;
+
+    let (cold_c_m1, cold_c_m2) = st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+
+        // 1. Expired (> 5min) Coordinator thread at 78% (< 92%).
+        let t_cold_c = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+             VALUES('coord_cold_ttl',?,'冷缓存协调员重建','draft',1,'main','')",
+            [&root],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content)
+             VALUES('coord_cold_ttl','user','COLD_COORD_TAIL_MSG_1')",
+            [],
+        )?;
+        let m1 = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO messages(requirement,role,content)
+             VALUES('coord_cold_ttl','lead','COLD_COORD_TAIL_REPLY_2')",
+            [],
+        )?;
+        let m2 = db.last_insert_rowid();
+        capsule::record_observation(
+            db,
+            "coord_cold_ttl",
+            &capsule::RecordObservationInput {
+                kind: capsule::ObservationKind::Decision,
+                priority: capsule::ObservationPriority::High,
+                source_type: capsule::ObservationSourceType::Message,
+                source_ref: Some(format!("msg:{m1}:discussion")),
+                content: "COLD_COORD_OBSERVED_CONSENSUS".into(),
+            },
+        )?;
+        let snap_cold = json!({
+            "session": {}, "tasks": {}, "target": null,
+            "messages": { m1.to_string(): 21, m2.to_string(): 23 },
+            "verification": {},
+            "board": {"latestPostId": 0, "contracts": {}, "blockers": {}, "posts": {}, "sleeping": {}},
+            "repoMemory": {"items": {}, "totalMatching": 0, "omittedCount": 0},
+            "discussion": "",
+            "handoff": ""
+        });
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('coord_cold_ttl','codex',NULL,?1,?2,?3,?4,1)",
+            params![t_cold_c, PROTOCOL_VERSION, m2, snap_cold.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+             VALUES('coord_cold_ttl','codex',?1,?2)",
+            params![
+                t_cold_c,
+                json!({"used": 78_000, "size": 100_000, "updatedAt": expired_at}).to_string()
+            ],
+        )?;
+
+        // 2. Expired (> 5min) NativeDirect thread at 78% (< 92%).
+        let t_cold_n = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
+             VALUES('nat_cold_ttl',?,'冷缓存原生重建','main','',1,?2,?2)",
+            params![&root, &agy_cfg],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content)
+             VALUES('nat_cold_ttl','user','COLD_NATIVE_HISTORY_Q')",
+            [],
+        )?;
+        let nm1 = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO messages(requirement,role,content)
+             VALUES('nat_cold_ttl','assistant','COLD_NATIVE_HISTORY_A')",
+            [],
+        )?;
+        let nm2 = db.last_insert_rowid();
+        capsule::record_observation(
+            db,
+            "nat_cold_ttl",
+            &capsule::RecordObservationInput {
+                kind: capsule::ObservationKind::Constraint,
+                priority: capsule::ObservationPriority::High,
+                source_type: capsule::ObservationSourceType::Manual,
+                source_ref: Some("manual:nat-cold".into()),
+                content: "COLD_NATIVE_CONSTRAINT".into(),
+            },
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('nat_cold_ttl','antigravity',NULL,?1,?2,?3,'{}',1)",
+            params![t_cold_n, session::NATIVE_DIRECT_PROTOCOL_VERSION, nm2],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+             VALUES('nat_cold_ttl','antigravity',?1,?2)",
+            params![
+                t_cold_n,
+                json!({"used": 78_000, "size": 100_000, "updatedAt": expired_at}).to_string()
+            ],
+        )?;
+        let _ = nm1;
+
+        // 3. Warm (<= 5min) Coordinator thread at 78% still uses LLM PrefixedHandoff extraction.
+        let t_warm_c = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+             VALUES('coord_warm_ttl',?,'温缓存协调员重建','draft',1,'main','')",
+            [&root],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content)
+             VALUES('coord_warm_ttl','user','WARM_COORD_MSG')",
+            [],
+        )?;
+        let wm1 = db.last_insert_rowid();
+        let snap_warm = json!({
+            "session": {}, "tasks": {}, "target": null,
+            "messages": { wm1.to_string(): 14 },
+            "verification": {},
+            "board": {"latestPostId": 0, "contracts": {}, "blockers": {}, "posts": {}, "sleeping": {}},
+            "repoMemory": {"items": {}, "totalMatching": 0, "omittedCount": 0},
+            "discussion": "",
+            "handoff": ""
+        });
+        db.execute(
+            "INSERT INTO coordinator_threads(session_id,provider,model,thread,protocol_version,last_message_id,context_snapshot,valid)
+             VALUES('coord_warm_ttl','codex',NULL,?1,?2,?3,?4,1)",
+            params![t_warm_c, PROTOCOL_VERSION, wm1, snap_warm.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO coordinator_usage(session_id,provider,thread,usage)
+             VALUES('coord_warm_ttl','codex',?1,?2)",
+            params![
+                t_warm_c,
+                json!({"used": 78_000, "size": 100_000, "updatedAt": warm_at}).to_string()
+            ],
+        )?;
+
+        Ok((m1, m2))
+    })?;
+
+    // Case 1: Expired Coordinator thread skips LLM extraction (1 call total), synthesizes Deterministic capsule,
+    //         keeps watermarks at 0 so tail messages survive, and writes fresh updatedAt to coordinator_usage.
+    let rebuilt_cold_c = uuid::Uuid::new_v4().to_string();
+    steps.lock().unwrap().push_back(Step::MainCoord {
+        thread: rebuilt_cold_c.clone(),
+    });
+    let before_commit_ms = crate::state::now();
+    run_scripted_turn(&st, &root, "coord_cold_ttl", "tok-cct", "隔了十分钟继续推进")?;
+    assert!(steps.lock().unwrap().is_empty());
+    {
+        let payloads = coord_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["sessionCapsule"]["source"], "deterministic");
+        let msg_ids: Vec<i64> = payloads[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_i64())
+            .collect();
+        assert!(msg_ids.contains(&cold_c_m1));
+        assert!(msg_ids.contains(&cold_c_m2));
+    }
+    st.read(|db| {
+        let cap = capsule::load_capsule(db, "coord_cold_ttl")?.context("missing cold coord cap")?;
+        assert_eq!(cap.source, capsule::CapsuleSource::Deterministic);
+        assert_eq!(cap.watermarks, capsule::CapsuleWatermarks::default());
+        assert!(
+            cap.capsule
+                .decisions
+                .iter()
+                .any(|d| d.contains("COLD_COORD_OBSERVED_CONSENSUS"))
+        );
+        assert!(capsule::load_active_observations(db, "coord_cold_ttl")?.is_empty());
+        let saved_usage = storage::load_usage(db, "coord_cold_ttl", "codex", &rebuilt_cold_c)?
+            .context("missing saved coord usage")?;
+        let updated_at = saved_usage["updatedAt"]
+            .as_i64()
+            .context("missing updatedAt in coordinator_usage")?;
+        assert!(updated_at >= before_commit_ms);
+        let lead = crate::SessionRef::Repository("coord_cold_ttl").read_agents(db)?.lead;
+        let (loaded, _) = Session::load(db, "coord_cold_ttl", i64::MAX, &lead)?;
+        assert_eq!(loaded.updated_at, Some(updated_at));
+        Ok(())
+    })?;
+
+    // Case 2: Expired NativeDirect thread also skips LLM extraction (1 call total), synthesizes Deterministic capsule,
+    //         retains history messages, and persists fresh updatedAt.
+    let rebuilt_cold_n = uuid::Uuid::new_v4().to_string();
+    steps.lock().unwrap().push_back(Step::MainNative {
+        thread: rebuilt_cold_n.clone(),
+    });
+    run_scripted_turn(&st, &root, "nat_cold_ttl", "tok-nct", "隔了十分钟原生续问")?;
+    assert!(steps.lock().unwrap().is_empty());
+    {
+        let prompts = native_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("COLD_NATIVE_CONSTRAINT"));
+        assert!(prompts[0].contains("COLD_NATIVE_HISTORY_Q"));
+        assert!(prompts[0].contains("COLD_NATIVE_HISTORY_A"));
+    }
+    st.read(|db| {
+        let cap = capsule::load_capsule(db, "nat_cold_ttl")?.context("missing cold nat cap")?;
+        assert_eq!(cap.source, capsule::CapsuleSource::Deterministic);
+        assert_eq!(cap.watermarks, capsule::CapsuleWatermarks::default());
+        let saved_usage =
+            storage::load_usage(db, "nat_cold_ttl", "antigravity", &rebuilt_cold_n)?
+                .context("missing saved nat usage")?;
+        let updated_at = saved_usage["updatedAt"]
+            .as_i64()
+            .context("missing updatedAt in native usage")?;
+        assert!(updated_at >= before_commit_ms);
+        let lead = crate::SessionRef::Repository("nat_cold_ttl").read_agents(db)?.lead;
+        let loaded = Session::load_native(db, "nat_cold_ttl", i64::MAX, &lead)?;
+        assert_eq!(loaded.updated_at, Some(updated_at));
+        Ok(())
+    })?;
+
+    // Case 3: Warm Coordinator thread (updatedAt within 5min TTL) still executes 2-step PrefixedHandoff extraction.
+    let rebuilt_warm_c = uuid::Uuid::new_v4().to_string();
+    steps
+        .lock()
+        .unwrap()
+        .push_back(Step::HotCapsule("WARM_HOT_EXTRACTED_DECISION".into()));
+    steps.lock().unwrap().push_back(Step::MainCoord {
+        thread: rebuilt_warm_c,
+    });
+    run_scripted_turn(&st, &root, "coord_warm_ttl", "tok-cwt", "五分钟内热缓存重建")?;
+    assert!(steps.lock().unwrap().is_empty());
+    st.read(|db| {
+        let cap = capsule::load_capsule(db, "coord_warm_ttl")?.context("missing warm coord cap")?;
+        assert_eq!(cap.source, capsule::CapsuleSource::PrefixedHandoff);
+        assert!(
+            cap.capsule
+                .decisions
+                .iter()
+                .any(|d| d.contains("WARM_HOT_EXTRACTED_DECISION"))
+        );
+        Ok(())
+    })
+}

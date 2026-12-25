@@ -530,7 +530,7 @@ impl Analysis {
             let current_chars = current_prompt.chars().count() as u64;
             let window = session.window();
             if window.should_rebuild(current_chars) {
-                let allow_llm_extract = window.allows_hot_capsule_extract();
+                let allow_llm_extract = session.allows_hot_capsule_extract(crate::state::now());
                 if allow_llm_extract {
                     let gate = st.gate("session", s);
                     let _guard = gate.lock().expect("session lock poisoned");
