@@ -30,6 +30,7 @@ import {createAttachmentPaste} from './pasteImage';
 import {
   canonicalAttachmentPath,createBoardAttachmentController,isBoardFilePath
 } from './boardAttachments';
+import {isHttpUrl,isInlineImageDataUrl,isRelativePathLike,normalizeRepoRootKey,sameNormalizedRepoRoot} from '../markdownLinks';
 import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
 
 export * from './repoTypes';
@@ -39,6 +40,52 @@ export {applyRepoSnapshotResponse} from './repoSnapshot';
 
 export type AddCodeRefResult={status:'added'|'duplicate'|'limit_reached';id:string};
 export const MAX_CODE_REFS=12;
+
+export type MessagePreviewScope={root?:string;requirement?:string};
+
+const SCOPED_RELATIVE_PREVIEW_PREFIX='rel-preview\0';
+
+function isScopedRelativePreviewKey(key:string):boolean{
+  return key.startsWith(SCOPED_RELATIVE_PREVIEW_PREFIX);
+}
+
+function parseScopedRelativePreviewKey(key:string):{normRoot:string;normReq:string;path:string}|null{
+  if(!key.startsWith(SCOPED_RELATIVE_PREVIEW_PREFIX))return null;
+  const rest=key.slice(SCOPED_RELATIVE_PREVIEW_PREFIX.length);
+  const firstSep=rest.indexOf('\0');
+  if(firstSep<0)return null;
+  const secondSep=rest.indexOf('\0',firstSep+1);
+  if(secondSep<0)return null;
+  return {
+    normRoot:rest.slice(0,firstSep),
+    normReq:rest.slice(firstSep+1,secondSep),
+    path:rest.slice(secondSep+1)
+  };
+}
+
+export function resolveMessagePreviewScope(
+  override:MessagePreviewScope|undefined,
+  activeRoot:string,
+  activeRequirement:string
+):MessagePreviewScope{
+  const overrideRoot=override?.root?.trim() || '';
+  const root=overrideRoot || activeRoot.trim();
+  const sameRepo=!overrideRoot || (!!activeRoot && sameNormalizedRepoRoot(root,activeRoot));
+  const rid=override?.requirement!==undefined
+    ? override.requirement.trim()
+    : sameRepo?activeRequirement.trim():'';
+  return {
+    ...(root?{root}:{}),
+    ...(rid?{requirement:rid}:{})
+  };
+}
+
+export function messagePreviewCacheKey(filePath:string,scope?:MessagePreviewScope):string{
+  if(!filePath || !isRelativePathLike(filePath))return filePath;
+  const normRoot=scope?.root?normalizeRepoRootKey(scope.root):'';
+  const normReq=scope?.requirement?.trim() || '';
+  return SCOPED_RELATIVE_PREVIEW_PREFIX+normRoot+'\0'+normReq+'\0'+filePath;
+}
 
 export type CandidateCardUiState={detailsExpanded:boolean;deliveryDetailError:DeliveryError|null};
 export type CandidateReviewUiState={editedFindings:string[];lastSubmittedCount:number};
@@ -217,6 +264,7 @@ export function createRepoStore(options:{
         statusFromDisconnect=false;
         status.set('');
       }
+      if(Object.keys(untracked(messagePreviewErrors)).length)messagePreviewErrors.set({});
     });
   }
   const sessionHandedOff=computed(()=>{
@@ -434,10 +482,30 @@ export function createRepoStore(options:{
   }
   const messagePreviews=signal<Record<string,string>>({});
   const messagePreviewReads=signal<string[]>([]);
+  const messagePreviewErrors=signal<Record<string,string>>({});
   const messagePreviewSeq=new Map<string,number>();
   const messagePathsByRoot=new Map<string,Map<string,number>>();
   const messagePathRootCounts=new Map<string,number>();
   const fullPreviewReleases=new Set<()=>void>();
+  function clearScopedMessagePreviews(){
+    const relEvicted=new Set<string>();
+    for(const key of Object.keys(untracked(messagePreviews)))if(isScopedRelativePreviewKey(key))relEvicted.add(key);
+    for(const key of untracked(messagePreviewReads))if(isScopedRelativePreviewKey(key))relEvicted.add(key);
+    for(const key of Object.keys(untracked(messagePreviewErrors)))if(isScopedRelativePreviewKey(key))relEvicted.add(key);
+    if(relEvicted.size)evictMessagePreviews(relEvicted);
+    if(Object.keys(untracked(messagePreviewErrors)).length)messagePreviewErrors.set({});
+  }
+  function previewScope(override?:MessagePreviewScope,tracked=false):MessagePreviewScope{
+    return resolveMessagePreviewScope(
+      override,
+      tracked?activeRepo():untracked(activeRepo),
+      tracked?requirement():untracked(requirement)
+    );
+  }
+  function resolvePreviewKey(filePath:string,scope?:MessagePreviewScope,tracked=false):string{
+    if(!filePath || !isRelativePathLike(filePath))return filePath;
+    return messagePreviewCacheKey(filePath,previewScope(scope,tracked));
+  }
   function createCandidateUiStateMap<T>(
     empty:T,
     merge:(prev:T,patch:Partial<T>)=>T,
@@ -756,7 +824,10 @@ export function createRepoStore(options:{
       snapshots.set({...snapshots(),[root]:next});
       if(closeHiddenInspector)closeInspector();
       if(remainingAnswers)answeredQuestions.set(remainingAnswers);
-      if(removedReqIds)pruneCandidateUiStates(removedReqIds);
+      if(removedReqIds){
+        pruneCandidateUiStates(removedReqIds);
+        evictScopedMessagePreviewsForRequirements(root,removedReqIds);
+      }
       if(mobile && prev?.messages!==next.messages)updateMessagePreviewPaths(root,prev?.messages,next.messages);
     });
   }
@@ -853,6 +924,7 @@ export function createRepoStore(options:{
       expandedRepos.set({...expandedRepos(),[root]:true});
       activeRepo.set(root);
       requirement.set(targetReq);
+      clearScopedMessagePreviews();
       if(!targetReq)newRequirementSeq.update(n=>n+1);
       diffExpanded.set(false);
       diffFilePickerOpen.set(false);
@@ -982,6 +1054,7 @@ export function createRepoStore(options:{
           if(removedReqIds)pruneCandidateUiStates(removedReqIds);
           if(mobile){
             for(const root of removedRoots)updateMessagePreviewPaths(root);
+            evictScopedMessagePreviewsForRoots(removedRoots);
           }else pruneMessagePreviews();
         }
         if(clearWorkspaces)workspacesRepo.set('');
@@ -989,6 +1062,7 @@ export function createRepoStore(options:{
           activeRepo.set(fallback);
           const fallbackSnap=fallback?currentSnapshots[fallback]:undefined;
           requirement.set(fallbackSnap?.requirements.at(-1)?.id || '');
+          clearScopedMessagePreviews();
           diffExpanded.set(false);
           diffFilePickerOpen.set(false);
           inspectorStack.set([]);
@@ -1042,6 +1116,7 @@ export function createRepoStore(options:{
       activeRepo.set(root);
       expandedRepos.set({...expandedRepos(),[root]:true});
       requirement.set(rid);
+      clearScopedMessagePreviews();
       messageSearch.set(tokens);
       if(!rid)newRequirementSeq.update(n=>n+1);
       diffExpanded.set(false);
@@ -2519,24 +2594,78 @@ export function createRepoStore(options:{
     }
     evictMessagePreviews(evicted);
   }
+  function evictScopedMessagePreviewsForRoots(removedRoots:readonly string[]){
+    const removed=new Set(removedRoots.map(normalizeRepoRootKey).filter(Boolean));
+    if(!removed.size)return;
+    const evicted=new Set<string>();
+    const collect=(key:string)=>{
+      const parsed=parseScopedRelativePreviewKey(key);
+      if(parsed && removed.has(parsed.normRoot))evicted.add(key);
+    };
+    for(const key of Object.keys(untracked(messagePreviews)))collect(key);
+    for(const key of untracked(messagePreviewReads))collect(key);
+    for(const key of Object.keys(untracked(messagePreviewErrors)))collect(key);
+    evictMessagePreviews(evicted);
+  }
+  function evictScopedMessagePreviewsForRequirements(root:string,removedReqIds:readonly string[]){
+    const normRoot=normalizeRepoRootKey(root);
+    if(!normRoot || !removedReqIds.length)return;
+    const removed=new Set(removedReqIds);
+    const evicted=new Set<string>();
+    const collect=(key:string)=>{
+      const parsed=parseScopedRelativePreviewKey(key);
+      if(parsed && parsed.normRoot===normRoot && parsed.normReq && removed.has(parsed.normReq))evicted.add(key);
+    };
+    for(const key of Object.keys(untracked(messagePreviews)))collect(key);
+    for(const key of untracked(messagePreviewReads))collect(key);
+    for(const key of Object.keys(untracked(messagePreviewErrors)))collect(key);
+    evictMessagePreviews(evicted);
+  }
   function pruneMessagePreviews(){
     const current=untracked(messagePreviews);
     const reading=untracked(messagePreviewReads);
+    const errors=untracked(messagePreviewErrors);
     const currentKeys=Object.keys(current);
-    if(!currentKeys.length && !reading.length)return;
+    const errorKeys=Object.keys(errors);
+    if(!currentKeys.length && !reading.length && !errorKeys.length)return;
     const live=new Set<string>();
-    for(const snap of Object.values(untracked(snapshots))){
+    const liveRoots=new Set(untracked(repos).map(normalizeRepoRootKey).filter(Boolean));
+    const liveReqIdsByRoot=new Map<string,Set<string>>();
+    for(const [root,snap] of Object.entries(untracked(snapshots))){
+      const normRoot=normalizeRepoRootKey(root);
+      if(normRoot){
+        liveRoots.add(normRoot);
+        liveReqIdsByRoot.set(normRoot,new Set(snap.requirements.map(r=>r.id)));
+      }
       for(const msg of snap.messages){
         for(const item of messageAttachments(msg))if(item.path)live.add(item.path);
       }
     }
-    evictMessagePreviews(new Set([...currentKeys,...reading].filter(key=>!live.has(key))));
+    const evicted=new Set<string>();
+    for(const key of new Set([...currentKeys,...reading,...errorKeys])){
+      const parsed=parseScopedRelativePreviewKey(key);
+      if(parsed){
+        if(!parsed.normRoot || !liveRoots.has(parsed.normRoot)){
+          evicted.add(key);
+          continue;
+        }
+        if(parsed.normReq){
+          const reqIds=liveReqIdsByRoot.get(parsed.normRoot);
+          if(reqIds && !reqIds.has(parsed.normReq))evicted.add(key);
+        }
+        continue;
+      }
+      if(!live.has(key))evicted.add(key);
+    }
+    evictMessagePreviews(evicted);
   }
   function evictMessagePreviews(evicted:Set<string>){
     if(!evicted.size)return;
     const current=untracked(messagePreviews);
     const reading=untracked(messagePreviewReads);
+    const errors=untracked(messagePreviewErrors);
     let next:Record<string,string>|undefined;
+    let nextErrors:Record<string,string>|undefined;
     for(const key of evicted){
       if(messagePreviewSeq.has(key))messagePreviewSeq.set(key,messagePreviewSeq.get(key)!+1);
       if(current[key]){
@@ -2544,8 +2673,13 @@ export function createRepoStore(options:{
         releasePreviewUrl(current[key]);
         delete next[key];
       }
+      if(errors[key]){
+        nextErrors??={...errors};
+        delete nextErrors[key];
+      }
     }
     if(next)messagePreviews.set(next);
+    if(nextErrors)messagePreviewErrors.set(nextErrors);
     if(reading.some(key=>evicted.has(key)))messagePreviewReads.set(reading.filter(key=>!evicted.has(key)));
   }
   function attachReadyPaths(paths:string[],key:string,refresh:boolean,inlinePreviews?:Record<string,string>){
@@ -2728,6 +2862,12 @@ export function createRepoStore(options:{
     }
   }
   function loadAttachmentPreview(filePath:string,force=false){
+    if(isInlineImageDataUrl(filePath)){
+      if(untracked(imagePreviews)[filePath]!==filePath){
+        imagePreviews.set({...untracked(imagePreviews),[filePath]:filePath});
+      }
+      return;
+    }
     const requestPath=canonicalAttachmentPath(filePath);
     if(mobile && !filePath.startsWith(mobileUploadPrefix) && !isReusableRepoFile(filePath) && !isBoardFilePath(requestPath))return;
     const reading=untracked(previewReads);
@@ -2735,7 +2875,8 @@ export function createRepoStore(options:{
     const seq=(previewSeq.get(filePath)??0)+1;
     previewSeq.set(filePath,seq);
     if(!reading.includes(filePath))previewReads.set([...reading,filePath]);
-    void request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath,maxDimension:240}).then(res=>{
+    const scope=previewScope();
+    void request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath,maxDimension:240,...scope}).then(res=>{
       if(closed || previewSeq.get(filePath)!==seq || !referencedDraftPaths().has(filePath)){
         releasePreviewUrl(res.dataUrl);
         return;
@@ -2776,44 +2917,102 @@ export function createRepoStore(options:{
     }
     return rewritten??items;
   }
-  function loadMessagePreview(filePath:string){
+  function loadMessagePreview(filePath:string,options?:{force?:boolean;root?:string;requirement?:string}){
+    if(!filePath)return;
+    if(isInlineImageDataUrl(filePath)){
+      if(untracked(messagePreviews)[filePath]!==filePath){
+        messagePreviews.set({...untracked(messagePreviews),[filePath]:filePath});
+      }
+      return;
+    }
+    if(isHttpUrl(filePath))return;
     const requestPath=canonicalAttachmentPath(filePath);
-    if(mobile && !requestPath.startsWith(repoFilePrefix) && !isBoardFilePath(requestPath))return;
+    if(!requestPath)return;
+    const scope=previewScope(options,false);
+    const cacheKey=messagePreviewCacheKey(filePath,scope);
     const reading=untracked(messagePreviewReads);
-    if(untracked(messagePreviews)[filePath] || reading.includes(filePath))return;
-    const seq=(messagePreviewSeq.get(filePath)??0)+1;
-    messagePreviewSeq.set(filePath,seq);
-    messagePreviewReads.set([...reading,filePath]);
+    if(reading.includes(cacheKey))return;
+    if(!options?.force && (untracked(messagePreviews)[cacheKey] || untracked(messagePreviewErrors)[cacheKey]))return;
+    const seq=(messagePreviewSeq.get(cacheKey)??0)+1;
+    messagePreviewSeq.set(cacheKey,seq);
+    batch(()=>{
+      if(untracked(messagePreviewErrors)[cacheKey]){
+        const nextErrors={...untracked(messagePreviewErrors)};
+        delete nextErrors[cacheKey];
+        messagePreviewErrors.set(nextErrors);
+      }
+      messagePreviewReads.set([...reading,cacheKey]);
+    });
     void (async()=>{
       let dataUrl='';
+      let errMsg='';
       try{
-        const res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath,maxDimension:360});
+        const res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{
+          path:requestPath,
+          maxDimension:360,
+          ...scope
+        });
         dataUrl=res?.dataUrl??'';
-      }catch{}
-      const current=messagePreviewSeq.get(filePath)===seq;
+        if(!dataUrl)errMsg='图片预览不可用';
+      }catch(err){
+        errMsg=formatAccessError(err,'图片预览不可用');
+      }
+      const current=messagePreviewSeq.get(cacheKey)===seq;
       if(closed || !current || !dataUrl){
         releasePreviewUrl(dataUrl);
-        if(current){
-          messagePreviewReads.update(paths=>paths.filter(path=>path!==filePath));
+        if(!closed && current){
+          batch(()=>{
+            if(errMsg){
+              messagePreviewErrors.set({...untracked(messagePreviewErrors),[cacheKey]:errMsg});
+            }
+            messagePreviewReads.update(paths=>paths.filter(path=>path!==cacheKey));
+          });
         }
         return;
       }
       batch(()=>{
-        messagePreviews.set({...untracked(messagePreviews),[filePath]:dataUrl});
-        messagePreviewReads.update(paths=>paths.filter(path=>path!==filePath));
+        const prev=untracked(messagePreviews);
+        const next={...prev};
+        if(next[cacheKey] && next[cacheKey]!==dataUrl)releasePreviewUrl(next[cacheKey]);
+        delete next[cacheKey];
+        next[cacheKey]=dataUrl;
+        const keys=Object.keys(next);
+        if(keys.length>128){
+          const activeReading=new Set(untracked(messagePreviewReads));
+          for(const oldKey of keys){
+            if(Object.keys(next).length<=128)break;
+            if(oldKey===cacheKey || activeReading.has(oldKey))continue;
+            releasePreviewUrl(next[oldKey]);
+            delete next[oldKey];
+          }
+        }
+        messagePreviews.set(next);
+        if(untracked(messagePreviewErrors)[cacheKey]){
+          const nextErrors={...untracked(messagePreviewErrors)};
+          delete nextErrors[cacheKey];
+          messagePreviewErrors.set(nextErrors);
+        }
+        messagePreviewReads.update(paths=>paths.filter(path=>path!==cacheKey));
       });
     })();
   }
-  async function loadFullImagePreview(filePath:string,signal?:AbortSignal):Promise<string|null>{
-    if(closed || signal?.aborted)return null;
+  async function loadFullImagePreview(
+    filePath:string,
+    signal?:AbortSignal,
+    options?:{root?:string;requirement?:string}
+  ):Promise<string|null>{
+    if(closed || signal?.aborted || !filePath)return null;
+    if(isInlineImageDataUrl(filePath))return filePath;
+    if(isHttpUrl(filePath))return filePath;
     const requestPath=canonicalAttachmentPath(filePath);
-    if(mobile && !requestPath.startsWith(repoFilePrefix) && !isBoardFilePath(requestPath) && !filePath.startsWith(mobileUploadPrefix))return null;
+    if(!requestPath)return null;
     const local=untracked(imagePreviews)[filePath];
     if(pickedOriginals.has(local))return local;
     const reqSignal=signal?AbortSignal.any([signal,optionsLifetime.signal]):optionsLifetime.signal;
+    const scope=previewScope(options);
     let res:{mime:string;dataUrl:string}|undefined;
     try{
-      res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath},{signal:reqSignal});
+      res=await request<{mime:string;dataUrl:string}>('/attachments/preview',{path:requestPath,...scope},{signal:reqSignal});
     }catch(err){
       if(closed || reqSignal.aborted)return null;
       throw err;
@@ -2949,8 +3148,11 @@ export function createRepoStore(options:{
     draftRefs,addCodeRef,removeCodeRef,highlightedCodeRefId,draftTask:()=>sessionReadOnly()?undefined:draftTasks()[draftKey()],selectDraftTask,removeDraftTask,
     skills,skillsLoading,skillsError,skillsStale,loadSkills,
     draftAttachments,attachPaths,removeAttachment,imagePreviews,messagePreviews,messageAttachments,
-    previewLoading:(path:string)=>previewReads().includes(path) || messagePreviewReads().includes(path),
-    messagePreviewLoading:(path:string)=>messagePreviewReads().includes(path),
+    messagePreviewKey:(path:string,scope?:MessagePreviewScope)=>resolvePreviewKey(path,scope,true),
+    messagePreview:(path:string,scope?:MessagePreviewScope)=>messagePreviews()[resolvePreviewKey(path,scope,true)],
+    previewLoading:(path:string,scope?:MessagePreviewScope)=>previewReads().includes(path) || messagePreviewReads().includes(resolvePreviewKey(path,scope,true)),
+    messagePreviewLoading:(path:string,scope?:MessagePreviewScope)=>messagePreviewReads().includes(resolvePreviewKey(path,scope,true)),
+    messagePreviewError:(path:string,scope?:MessagePreviewScope)=>messagePreviewErrors()[resolvePreviewKey(path,scope,true)]??'',
     pasting,picking,composerError,setComposerError,pasteFromEvent,pickFiles,loadAttachmentPreview,loadMessagePreview,loadFullImagePreview,
     dispose
   };

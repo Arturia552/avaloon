@@ -18,6 +18,7 @@ import {
 } from '../../shared/nativeEngines';
 import type {TerminalStreamEvent} from '../../shared/terminal';
 import {
+  canonicalAttachmentPath,
   createRepoStore,
   getSessionBoardAttention,
   repoBasename,
@@ -167,6 +168,9 @@ export function createScopedPeerRequest(peerId:string,baseRequest:RequestFn):Req
 
   const fn:RequestFn=async <T>(route:string,body:object,options?:RequestOptions)=>{
     options?.signal?.throwIfAborted();
+    if(route==='/open-local-path'){
+      throw new RequestRejected('本地路径仅支持在主机桌面端打开');
+    }
     if(route==='/pick' || route==='/reveal' || route==='/projects/remove'){
       throw new RequestRejected('此操作仅限目标 PC 本机执行');
     }
@@ -235,11 +239,21 @@ export function createScopedPeerRequest(peerId:string,baseRequest:RequestFn):Req
       if(pathValue?.startsWith(repoFilePrefix))return {} as T;
       if(pathValue)nextBody={handle:remoteUploadHandle(pathValue)};
     }else if(route==='/attachments/preview'){
-      const {path:pathValue,maxDimension}=body as {path?:string;maxDimension?:number};
+      const {path:pathValue,maxDimension,binary,root,requirement}=body as {
+        path?:string;maxDimension?:number;binary?:boolean;root?:string;requirement?:string;
+      };
+      const scope={
+        ...(maxDimension!==undefined?{maxDimension}:{}),
+        ...(binary!==undefined?{binary}:{}),
+        ...(root?{root}:{}),
+        ...(requirement?{requirement}:{})
+      };
       if(pathValue?.startsWith(mobileUploadPrefix)){
-        nextBody={handle:remoteUploadHandle(pathValue),maxDimension};
+        nextBody={handle:remoteUploadHandle(pathValue),...scope};
       }else if(pathValue?.startsWith(repoFilePrefix)){
-        nextBody={path:canonicalRepoFilePath(pathValue),maxDimension};
+        nextBody={path:canonicalRepoFilePath(pathValue),...scope};
+      }else if(pathValue){
+        nextBody={path:canonicalAttachmentPath(pathValue),...scope};
       }
     }else if(route==='/coordinator'){
       const fields=body as {attachments?:string[]};

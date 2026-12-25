@@ -304,7 +304,8 @@ export function RepoInspector(p:{
       </If>
       <If when={tab()==='tasks'}>
         <RepoInspectorTasks repo={r} docked={p.docked} now={now}
-          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}/>
+          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}
+          onOpenPreview={p.onOpenPreview}/>
       </If>
       <If when={tab()==='board'}>
         <RepoInspectorBoard repo={r} docked={p.docked}

@@ -1,7 +1,7 @@
 import {batch,cleanup,computed,effect,lifecycle,linkedSignal,network,signal,Storage,untracked,View,type JSX} from 'nsh';
 import type {createApkUpdate} from './apkUpdate';
 import {WorkbenchApp,type WorkbenchNavigation} from '../desktop/WorkbenchApp';
-import {createRepoStore,isRequirementActive,isTaskActive,type RepoSnapshot,type Requirement,type TaskRow} from '../desktop/store/repoStore';
+import {canonicalAttachmentPath,createRepoStore,isRequirementActive,isTaskActive,type RepoSnapshot,type Requirement,type TaskRow} from '../desktop/store/repoStore';
 import {confirmAlert,hapticNotify,hapticSelection,pushToast} from '../shared/ui';
 import {codedError,formatAccessError,isAbortError,type RequestFn,type RequestOptions} from '../shared/request';
 import {getNativeTerminalClientEngine} from '../shared/nativeEngines';
@@ -20,7 +20,7 @@ import {
 } from './remoteClient';
 import {TextShareBar,type TextShares} from './TextShares';
 import {attachmentHandle,coordinatorAttachment,pickUploads} from './attachments';
-import {canonicalRepoFilePath,mobileUploadPrefix,releasePreviewUrl,repoFilePrefix} from '../shared/chat';
+import {mobileUploadPrefix,releasePreviewUrl,repoFilePrefix} from '../shared/chat';
 import type {ActiveRoute,Binding,Identity} from './session';
 
 export const DEFAULT_BACKGROUND_GRACE_MS=20_000;
@@ -548,6 +548,7 @@ export function createWorkspaceConnection(options:{
     const isTerminal=route.startsWith('/terminal/');
     const cache=isTerminal?undefined:await ready;
     lifetime.signal.throwIfAborted();reqOptions?.signal?.throwIfAborted();
+    if(route==='/open-local-path')throw Error('本地路径仅支持在主机桌面端打开');
     if(!online() || !client || !connection){
       if(isTerminal)throw Error('PC 未连接，终端连接已断开');
       if(route==='/agent-options' && reqOptions?.forceRefresh)throw Error('PC 未连接');
@@ -604,10 +605,17 @@ export function createWorkspaceConnection(options:{
     if(['/pick','/reveal','/projects/remove','/projects/migrate','/attachments/paste','/attachments/paste-clipboard'].includes(route))
       throw Error('请在 PC 上操作');
     if(route==='/attachments/preview'){
-      const {path,maxDimension}=body as {path:string;maxDimension?:number};
+      const {path,maxDimension,root,requirement}=body as {
+        path:string;maxDimension?:number;root?:string;requirement?:string;
+      };
+      const scope={
+        ...(maxDimension!==undefined?{maxDimension}:{}),
+        ...(root?{root}:{}),
+        ...(requirement?{requirement}:{})
+      };
       body=path.startsWith(mobileUploadPrefix)
-        ? {handle:attachmentHandle(path),maxDimension,binary:true}
-        : {path:canonicalRepoFilePath(path),maxDimension,binary:true};
+        ? {handle:attachmentHandle(path),...scope,binary:true}
+        : {path:canonicalAttachmentPath(path),...scope,binary:true};
     }
     const fields=body as {attachments?:string[];action?:string};
     if(fields.attachments?.length && route==='/coordinator')

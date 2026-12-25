@@ -1,7 +1,8 @@
 import {Animated,cleanup,Clipboard,createAnimatedValue,effect,linkedSignal,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {Button} from 'nsh/base';
 import {formatAccessError} from '../../shared/request';
-import type {DiscussionRound} from '../store/repoStore';
+import type {DiscussionRound,RepoStore} from '../store/repoStore';
+import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {
   APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,Glyph,IconButton,Spinner,StatusDot,
   chatType,createRetainedValue,dialogStyles,discussionBadgeSurface,discussionInsetSurface,focusRingClass,hapticNotify,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,pushToast,spring,tabular,tooltip,typeClass,
@@ -50,7 +51,7 @@ function StatusMedallion(p:{tone:SemanticTone}){
 }
 
 /** Modal (desktop dialog or mobile bottom sheet) showing a discussion round's summary, confirmed items, and question. */
-export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>boolean;onClose:()=>void}){
+export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>boolean;onClose:()=>void;repo?:RepoStore;onPreview?:OpenPreviewFn}){
   const retained=createRetainedValue(p.detail);
   const summaryTab=linkedSignal<'summary'|'confirmed'>(()=>{
     void retained.value();
@@ -293,9 +294,9 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
               </View>
             }>
               <View testID="discussion-summary-body" class={p.compact()?`${layoutSpace.sheetPad} pt-1`:'pt-3 pb-5'} style={p.compact()?undefined:dialogStyles.body}>
-                <If when={p.compact()} else={<ReportBody body={d().round.summary}/>}>
+                <If when={p.compact()} else={<ReportBody body={d().round.summary} repo={p.repo} onPreview={p.onPreview} onAfterNavigate={p.onClose}/>}>
                   <View class={layoutSpace.cardPadMobile} style={mobileMinimalCardSurface()}>
-                    <ReportBody body={d().round.summary}/>
+                    <ReportBody body={d().round.summary} repo={p.repo} onPreview={p.onPreview} onAfterNavigate={p.onClose}/>
                   </View>
                 </If>
               </View>

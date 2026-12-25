@@ -1,14 +1,23 @@
-import {Animated,cleanup,Clipboard,computed,createAnimatedValue,createMotion,effect,linkedSignal,motions,openUrl,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
-import {Button,type TextViewDocument,type TextViewRef} from 'nsh/base';
+import {Animated,cleanup,Clipboard,computed,createAnimatedValue,createMotion,effect,Image,linkedSignal,motions,openUrl,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
+import {Button,type TextViewDocument,type TextViewImage,type TextViewImageContext,type TextViewLinkPressEvent,type TextViewRef} from 'nsh/base';
 import {matchRanges} from './components/matchRanges';
 import {
   AppPopover,Collapsible,CompactIconButton,Glyph,Spinner,StatusHint,TextView,
-  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,
+  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,
   type TextViewStyles
 } from '../shared/ui';
 import {prepareOutgoingSkills,splitLeadingSkills,type ChatSkill} from '../shared/skills';
 import {formatAccessError} from '../shared/request';
 import {InlineSkillBadge,SkillBadgeStrip,SkillDetailCard} from './components/SkillBadge';
+import type {OpenPreviewFn,PreviewImage} from './components/AttachmentPreviewDialog';
+import {
+  canonicalAttachmentPath,messagePreviewCacheKey,resolveMessagePreviewScope,
+  type MessagePreviewScope,type RepoInspectorItem,type RepoStore
+} from './store/repoStore';
+import {
+  collectDocumentImages,isInlineImageDataUrl,isRelativePathLike,resolveMarkdownImage,resolveMarkdownTarget,sameNormalizedRepoRoot,
+  type MarkdownLinkContext,type ResolvedMarkdownTarget
+} from './markdownLinks';
 
 export * from '../shared/ui';
 
@@ -79,13 +88,527 @@ function triggerSelectionHaptic(){
   hapticSelection();
 }
 
-export function ReportBody(p:{body?:string;document?:TextViewDocument;small?:boolean;streaming?:boolean;styles?:TextViewStyles;search?:MessageSearch}){
+function canLoadRemoteImageDirectly():boolean{
+  return !platform.desktop || platform.os==='web';
+}
+
+function resolveScopedRepo(repo?:RepoStore,repoRootOverride?:string):{
+  root:string|undefined;
+  requirement:string|undefined;
+  matchesActiveRepo:boolean;
+}{
+  const activeRoot=repo?(repo.activeRepo() || repo.repo()?.root || ''):'';
+  const overrideRoot=repoRootOverride?.trim() || '';
+  if(!overrideRoot){
+    return {
+      root:activeRoot || undefined,
+      requirement:repo?.requirement() || undefined,
+      matchesActiveRepo:Boolean(repo && activeRoot)
+    };
+  }
+  const matchesActiveRepo=Boolean(repo && activeRoot && sameNormalizedRepoRoot(overrideRoot,activeRoot));
+  return {
+    root:overrideRoot,
+    requirement:matchesActiveRepo?(repo?.requirement() || undefined):undefined,
+    matchesActiveRepo
+  };
+}
+
+function buildMarkdownLinkContext(repo?:RepoStore,repoRootOverride?:string):MarkdownLinkContext{
+  const scoped=resolveScopedRepo(repo,repoRootOverride);
+  if(!repo)return scoped.root?{repoRoot:scoped.root}:{};
+  const worktreeDirs:string[]=[];
+  const seen=new Set<string>();
+  const pushDir=(dir:string|null|undefined)=>{
+    if(!dir || seen.has(dir))return;
+    seen.add(dir);
+    worktreeDirs.push(dir);
+  };
+  if(scoped.matchesActiveRepo){
+    pushDir(repo.selectedRequirement()?.dir);
+    for(const task of repo.sessionTasks())pushDir(task.dir);
+  }
+  const allSnapshots=repo.snapshots();
+  const snap=scoped.root
+    ? (allSnapshots[scoped.root]??Object.entries(allSnapshots).find(([key])=>sameNormalizedRepoRoot(key,scoped.root!))?.[1])
+    : (scoped.matchesActiveRepo?repo.snapshot():null);
+  if(snap){
+    for(const ws of snap.spaces)pushDir(ws.dir);
+  }
+  return {repoRoot:scoped.root,worktreeDirs};
+}
+
+function toPreviewScope(scoped:{root?:string;requirement?:string}):MessagePreviewScope|undefined{
+  if(!scoped.root && scoped.requirement===undefined)return undefined;
+  return {
+    ...(scoped.root?{root:scoped.root}:{}),
+    ...(scoped.requirement!==undefined?{requirement:scoped.requirement}:{})
+  };
+}
+
+export function resolveCachedPreviewThumbnail(
+  repo:RepoStore|undefined,
+  path:string,
+  scope?:MessagePreviewScope
+):string|undefined{
+  if(isInlineImageDataUrl(path))return path;
+  if(!repo)return undefined;
+  if(isRelativePathLike(path)){
+    if(typeof repo.messagePreview==='function'){
+      return repo.messagePreview(path,scope);
+    }
+    return repo.messagePreviews()[messagePreviewCacheKey(
+      path,
+      resolveMessagePreviewScope(scope,repo.activeRepo?.()??'',repo.requirement?.()??'')
+    )];
+  }
+  const canonical=canonicalAttachmentPath(path);
+  return repo.messagePreviews()[path]
+    ?? repo.messagePreviews()[canonical]
+    ?? repo.imagePreviews()[path]
+    ?? repo.imagePreviews()[canonical]
+    ?? repo.boardAttachments.previews()[canonical];
+}
+
+function remoteHostname(url:string):string{
+  try{return new URL(url).hostname;}
+  catch{return '';}
+}
+
+async function copyPathWithToast(
+  text:string,
+  successPrefix:string,
+  fallbackPrefix:string,
+  tone:'default'|'warning'='default'
+){
+  try{
+    await Clipboard.writeText(text);
+    pushToast(successPrefix+text,tone);
+  }catch{
+    pushToast(fallbackPrefix+text,'warning');
+  }
+}
+
+async function openLocalPathTarget(
+  targetPath:string,
+  displayPath:string,
+  repo:RepoStore|undefined,
+  repoRootOverride?:string
+){
+  if(!repo || repo.mobile || repo.isRemotePeer){
+    await copyPathWithToast(displayPath,'仅支持在主机桌面端打开，已复制路径：','仅支持在主机桌面端打开：','warning');
+    return;
+  }
+  const scoped=resolveScopedRepo(repo,repoRootOverride);
+  try{
+    const res=await repo.request<{mode:'opened'|'revealed';path?:string}>('/open-local-path',{
+      path:targetPath,
+      ...(scoped.root?{root:scoped.root}:{}),
+      ...(scoped.requirement?{requirement:scoped.requirement}:{})
+    });
+    if(res?.mode==='revealed'){
+      pushToast('已在文件管理器中定位：'+(res.path || displayPath),'default');
+    }
+  }catch(e){
+    pushToast('无法打开本地路径：'+formatAccessError(e),'danger');
+  }
+}
+
+type MarkdownInteractionOptions={
+  repo?:RepoStore;
+  repoRoot?:string;
+  onPreview?:OpenPreviewFn;
+  onAfterNavigate?:()=>void;
+  collectGallery?:()=>PreviewImage[];
+};
+
+function openMarkdownImageInLightbox(
+  target:Extract<ResolvedMarkdownTarget,{kind:'image'}>,
+  options:MarkdownInteractionOptions
+):boolean{
+  if(!options.onPreview)return false;
+  const gallery=options.collectGallery?.()??[];
+  const idx=gallery.findIndex(item=>item.path===target.path);
+  if(idx>=0){
+    options.onPreview(gallery,idx);
+    return true;
+  }
+  const scoped=resolveScopedRepo(options.repo,options.repoRoot);
+  const scope=toPreviewScope(scoped);
+  options.onPreview([{
+    name:target.name,
+    path:target.path,
+    thumbnail:resolveCachedPreviewThumbnail(options.repo,target.path,scope),
+    ...(scoped.root?{root:scoped.root}:{}),
+    ...(scoped.requirement?{requirement:scoped.requirement}:{})
+  }],0);
+  return true;
+}
+
+export async function dispatchMarkdownLink(
+  rawUrl:string,
+  options:MarkdownInteractionOptions
+){
+  const target=resolveMarkdownTarget(rawUrl,{
+    context:buildMarkdownLinkContext(options.repo,options.repoRoot)
+  });
+  switch(target.kind){
+    case 'external':
+      await openExternalLink(target.url);
+      return;
+    case 'anchor':
+      return;
+    case 'blocked':
+    case 'invalid':
+      pushToast(target.reason,'warning');
+      return;
+    case 'image':{
+      if(target.source==='remote'){
+        await openExternalLink(target.path);
+        return;
+      }
+      if(openMarkdownImageInLightbox(target,options))return;
+      if(target.source==='local' || target.source==='relative'){
+        await openLocalPathTarget(target.path,target.displayPath,options.repo,options.repoRoot);
+        return;
+      }
+      await copyPathWithToast(target.displayPath,'当前视图暂不支持预览，已复制路径：','当前视图暂不支持预览：','warning');
+      return;
+    }
+    case 'repo-file':{
+      const repo=options.repo;
+      if(!repo || !repo.activeRepo()){
+        await copyPathWithToast(target.displayPath,'已复制文件路径：','文件路径：','default');
+        return;
+      }
+      if(repo.mobile){
+        await copyPathWithToast(target.displayPath,'移动端暂不支持源码阅读器，已复制路径：','移动端暂不支持源码阅读器：','default');
+        return;
+      }
+      if(options.repoRoot && !sameNormalizedRepoRoot(options.repoRoot,repo.activeRepo())){
+        await copyPathWithToast(target.displayPath,'该文件不属于当前激活仓库，已复制路径：','该文件不属于当前激活仓库：','default');
+        return;
+      }
+      const item:RepoInspectorItem={
+        kind:'source',
+        file:target.file,
+        ...(target.line!==undefined?{line:target.line}:{})
+      };
+      repo.openInspector(item);
+      options.onAfterNavigate?.();
+      return;
+    }
+    case 'local-path':
+      await openLocalPathTarget(target.path,target.displayPath,options.repo,options.repoRoot);
+      return;
+  }
+}
+
+export async function dispatchMarkdownImage(
+  image:TextViewImage,
+  options:MarkdownInteractionOptions
+){
+  const target=resolveMarkdownImage(image,buildMarkdownLinkContext(options.repo,options.repoRoot));
+  if(target.kind==='blocked' || target.kind==='invalid'){
+    pushToast(target.reason,'warning');
+    return;
+  }
+  if(target.kind!=='image')return;
+  if(target.source==='remote'){
+    if(!canLoadRemoteImageDirectly() || !options.onPreview){
+      await openExternalLink(target.path);
+      return;
+    }
+    openMarkdownImageInLightbox(target,options);
+    return;
+  }
+  if(openMarkdownImageInLightbox(target,options))return;
+  if(target.source==='local' || target.source==='relative'){
+    await openLocalPathTarget(target.path,target.displayPath,options.repo,options.repoRoot);
+    return;
+  }
+  await copyPathWithToast(target.displayPath,'当前视图暂不支持预览，已复制路径：','当前视图暂不支持预览：','warning');
+}
+
+function fitInlineImageSize(
+  image:TextViewImage,
+  natural:{width:number;height:number}|null,
+  small:boolean,
+  outgoing:boolean
+):{width:number;height:number}{
+  const maxW=outgoing?(small?180:240):(small?260:380);
+  const maxH=outgoing?(small?140:180):(small?200:280);
+  const reqW=typeof image.width==='number' && Number.isFinite(image.width) && image.width>0?image.width:undefined;
+  const reqH=typeof image.height==='number' && Number.isFinite(image.height) && image.height>0?image.height:undefined;
+  if(reqW && reqH){
+    const ratio=Math.min(1,maxW/reqW,maxH/reqH);
+    return {
+      width:Math.max(32,Math.round(reqW*ratio)),
+      height:Math.max(32,Math.round(reqH*ratio))
+    };
+  }
+  if(natural && natural.width>0 && natural.height>0){
+    const baseW=reqW??(reqH?natural.width*(reqH/natural.height):natural.width);
+    const baseH=reqH??(reqW?natural.height*(reqW/natural.width):natural.height);
+    const ratio=Math.min(1,maxW/baseW,maxH/baseH);
+    return {
+      width:Math.max(48,Math.round(baseW*ratio)),
+      height:Math.max(36,Math.round(baseH*ratio))
+    };
+  }
+  return {
+    width:reqW?Math.max(48,Math.min(maxW,Math.round(reqW))):(small?200:260),
+    height:reqH?Math.max(36,Math.min(maxH,Math.round(reqH))):(small?124:164)
+  };
+}
+
+function MarkdownInlineImage(p:{
+  image:TextViewImage;
+  context:TextViewImageContext;
+  repo?:RepoStore;
+  repoRoot?:string;
+  small?:boolean;
+  outgoing?:boolean;
+}){
+  const resolved=computed(()=>resolveMarkdownImage(p.image,buildMarkdownLinkContext(p.repo,p.repoRoot)));
+  const previewScopeOpt=computed(()=>toPreviewScope(resolveScopedRepo(p.repo,p.repoRoot)));
+  const imgFailed=linkedSignal(()=>{void p.image.src;void p.repoRoot;return false;});
+  const naturalSize=linkedSignal<{width:number;height:number}|null>(()=>{void p.image.src;void p.repoRoot;return null;});
+  const linked=()=>!!p.context.link?.url;
+
+  effect(()=>{
+    const target=resolved();
+    const repo=p.repo;
+    if(!repo || target.kind!=='image')return;
+    if(target.source==='data' || target.source==='remote')return;
+    if(repo.disconnected())return;
+    const path=target.path;
+    const source=target.source;
+    const scope=previewScopeOpt();
+    let cancelled=false;
+    queueMicrotask(()=>{
+      if(cancelled || untracked(repo.disconnected))return;
+      if(source==='board-file'){
+        if(!untracked(repo.boardAttachments.previews)[path]){
+          repo.boardAttachments.loadPreview(path);
+        }
+      }else if(!untracked(()=>resolveCachedPreviewThumbnail(repo,path,scope))){
+        repo.loadMessagePreview(path,scope);
+      }
+    });
+    return ()=>{cancelled=true;};
+  });
+
+  const previewSrc=computed(()=>{
+    const target=resolved();
+    if(target.kind!=='image' || imgFailed())return undefined;
+    if(target.source==='data')return target.path;
+    if(target.source==='remote')return canLoadRemoteImageDirectly()?target.path:undefined;
+    return resolveCachedPreviewThumbnail(p.repo,target.path,previewScopeOpt());
+  });
+
+  const loading=computed(()=>{
+    const target=resolved();
+    const repo=p.repo;
+    if(!repo || target.kind!=='image')return false;
+    if(target.source==='data' || target.source==='remote')return false;
+    const scope=previewScopeOpt();
+    if(target.source==='board-file'){
+      return repo.boardAttachments.previewLoading(target.path) || repo.messagePreviewLoading(target.path,scope);
+    }
+    return repo.messagePreviewLoading(target.path,scope);
+  });
+
+  const previewError=computed(()=>{
+    const target=resolved();
+    const repo=p.repo;
+    if(!repo || target.kind!=='image')return '';
+    if(target.source==='data' || target.source==='remote' || target.source==='board-file')return '';
+    return repo.messagePreviewError(target.path,previewScopeOpt());
+  });
+
+  const titleText=()=>{
+    const alt=p.image.alt?.trim();
+    if(alt)return alt;
+    const title=p.image.title?.trim();
+    if(title)return title;
+    const target=resolved();
+    if(target.kind==='image')return target.name;
+    return p.image.src || '图片';
+  };
+
+  const fallbackSubtitle=()=>{
+    const target=resolved();
+    if(target.kind==='blocked' || target.kind==='invalid')return target.reason;
+    if(target.kind!=='image')return '图片预览不可用';
+    if(linked())return '图片预览不可用 · 点击打开链接';
+    if(target.source==='remote'){
+      const host=remoteHostname(target.path);
+      const actionHint=canLoadRemoteImageDirectly()?'外部图片 · 点击查看原图或重试':'外部图片 · 点击在浏览器打开';
+      return (host?host+' · ':'')+actionHint;
+    }
+    if(p.repo?.disconnected())return '离线暂不可预览 · 联网后可查看';
+    const err=previewError();
+    if(err)return err+' · 点击查看原图或重试';
+    return p.repo?'图片预览不可用 · 点击查看原图':'图片预览暂不可用';
+  };
+
+  const dims=computed(()=>fitInlineImageSize(p.image,naturalSize(),!!p.small,!!p.outgoing));
+  const surfaceBg=()=>p.outgoing?color.codeBlockSurface:color.source;
+  const borderColor=()=>linked()?color.tintAccentBorder:color.mediaTileBorder;
+  const cardTooltip=()=>{
+    if(linked())return tooltip('打开链接 '+p.context.link!.url);
+    const target=resolved();
+    if(target.kind==='image' && target.source==='remote' && !canLoadRemoteImageDirectly()){
+      return tooltip('在浏览器打开 '+p.image.src);
+    }
+    return tooltip('预览图片 '+titleText());
+  };
+
+  const isExternalHint=()=>{
+    const target=resolved();
+    return linked() || (target.kind==='image' && target.source==='remote' && !canLoadRemoteImageDirectly());
+  };
+
+  return <If when={previewSrc()} else={
+    <If when={loading()} else={
+      <View testID="markdown-image-fallback"
+        accessibilityLabel={titleText()+'，'+fallbackSubtitle()}
+        tooltip={cardTooltip()}
+        class="flex-row items-center gap-2 rounded-[10px] overflow-hidden"
+        style={{
+          minWidth:168,
+          maxWidth:p.small?260:340,
+          paddingHorizontal:space.md,
+          paddingVertical:space.sm,
+          borderWidth:1,
+          borderColor:borderColor(),
+          backgroundColor:surfaceBg()
+        }}>
+        <View class="shrink-0">
+          <Glyph name="image" size={16} tone="muted"/>
+        </View>
+        <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+          <Text class={`${typeClass.caption} font-medium text-foreground`}
+            style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+            {titleText()}
+          </Text>
+          <Text class={`${typeClass.micro} text-muted-foreground`}
+            style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+            {fallbackSubtitle()}
+          </Text>
+        </View>
+        <View class="shrink-0">
+          <Glyph name={isExternalHint()?'chevronRight':'expand'} size={12} tone="muted"/>
+        </View>
+      </View>
+    }>
+      <View testID="markdown-image-loading"
+        accessibilityLabel={'正在加载图片 '+titleText()}
+        class="items-center justify-center gap-2 rounded-[10px] overflow-hidden"
+        style={{
+          width:p.small?200:240,
+          height:p.small?104:124,
+          maxWidth:'100%',
+          paddingHorizontal:space.md,
+          borderWidth:1,
+          borderColor:borderColor(),
+          backgroundColor:surfaceBg()
+        }}>
+        <Spinner size={16} tone="muted"/>
+        <Text class={`${typeClass.caption} text-muted-foreground text-center`}
+          style={{maxWidth:'100%',numberOfLines:1,textOverflow:'ellipsis'}}>
+          {titleText()}
+        </Text>
+      </View>
+    </If>
+  }>
+    {src=><View testID="markdown-image-card"
+      accessibilityLabel={titleText()}
+      tooltip={cardTooltip()}
+      class="rounded-[10px] overflow-hidden"
+      style={{
+        width:dims().width,
+        height:dims().height,
+        maxWidth:'100%',
+        borderWidth:1,
+        borderColor:borderColor(),
+        backgroundColor:surfaceBg(),
+        boxShadow:softShadow()
+      }}>
+      <Image
+        src={src()}
+        onLoad={e=>{
+          if(e.size.width>0 && e.size.height>0){
+            naturalSize.set({width:e.size.width,height:e.size.height});
+          }
+        }}
+        onError={()=>imgFailed.set(true)}
+        style={{width:'100%',height:'100%',objectFit:'contain'}}
+      />
+    </View>}
+  </If>;
+}
+
+function collectMarkdownGallery(
+  body:string|undefined,
+  doc:TextViewDocument|undefined,
+  extensions:ReturnType<typeof prepareOutgoingSkills>|null|undefined,
+  repo:RepoStore|undefined,
+  repoRoot:string|undefined
+):PreviewImage[]{
+  let parsedDoc=doc;
+  if(!parsedDoc && body){
+    try{
+      parsedDoc=TextView.parse(body,markdownOptions,extensions?.extensions);
+    }catch{
+      return [];
+    }
+  }
+  if(!parsedDoc)return [];
+  const extracted=collectDocumentImages(parsedDoc,{
+    context:buildMarkdownLinkContext(repo,repoRoot),
+    includeRemote:canLoadRemoteImageDirectly()
+  });
+  const scoped=resolveScopedRepo(repo,repoRoot);
+  const scope=toPreviewScope(scoped);
+  return extracted.map(img=>({
+    name:img.name,
+    path:img.path,
+    thumbnail:resolveCachedPreviewThumbnail(repo,img.path,scope),
+    ...(scoped.root?{root:scoped.root}:{}),
+    ...(scoped.requirement?{requirement:scoped.requirement}:{})
+  }));
+}
+
+export function ReportBody(p:{
+  body?:string;
+  document?:TextViewDocument;
+  small?:boolean;
+  streaming?:boolean;
+  styles?:TextViewStyles;
+  search?:MessageSearch;
+  repo?:RepoStore;
+  repoRoot?:string;
+  onPreview?:OpenPreviewFn;
+  onAfterNavigate?:()=>void;
+}){
   const markdown=computed(()=>p.body);
+  const interactionOptions=():MarkdownInteractionOptions=>({
+    repo:p.repo,
+    repoRoot:p.repoRoot,
+    onPreview:p.onPreview,
+    onAfterNavigate:p.onAfterNavigate,
+    collectGallery:()=>collectMarkdownGallery(untracked(markdown),p.document,null,p.repo,p.repoRoot)
+  });
   return <TextView selectable markdown={markdown()} document={p.document} options={p.streaming?streamingOptions:markdownOptions}
     ref={p.search?.bind} searchMatches={p.search?.ranges()}
     styles={p.styles??markdownStyles(p.small)}
     codeBlockActions={codeBlockActions} codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}
-    onLinkPress={e=>{void openExternalLink(e.url);}}/>;
+    renderImage={(image:TextViewImage,context:TextViewImageContext)=>
+      <MarkdownInlineImage image={image} context={context} repo={p.repo} repoRoot={p.repoRoot} small={p.small}/>}
+    onLinkPress={(e:TextViewLinkPressEvent)=>{void dispatchMarkdownLink(e.url,interactionOptions());}}
+    onImagePress={e=>{void dispatchMarkdownImage(e.image,interactionOptions());}}/>;
 }
 
 function SendingSpinnerFade(p:{active:boolean;rowKey?:string;onHidden:()=>void}){
@@ -182,7 +705,7 @@ function SendingSpinner(p:{active:boolean;rowKey?:string}){
 
 type MessageSearch={bind:(ref:TextViewRef)=>void;ranges:()=>ReturnType<typeof matchRanges>|undefined};
 
-export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;avatarLabel?:string;badge?:string;body:string;streaming?:boolean;outgoing?:boolean;skills?:ChatSkill[];task?:boolean;wide?:boolean;mobile?:boolean;time?:string;duration?:string;sending?:boolean;meta?:string;attachments?:(onLongPress?:()=>void)=>ReturnType<typeof View>|null;footerEnd?:()=>JSX.Element|null;onReuse?:()=>void;reuseDisabled?:boolean;hoverActions?:boolean;enter?:boolean;onEntered?:()=>void;initialSkill?:string;expandedSkill?:string;onSkillChange?:(name:string)=>void}){
+export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;avatarLabel?:string;badge?:string;body:string;streaming?:boolean;outgoing?:boolean;skills?:ChatSkill[];task?:boolean;wide?:boolean;mobile?:boolean;time?:string;duration?:string;sending?:boolean;meta?:string;attachments?:(onLongPress?:()=>void)=>ReturnType<typeof View>|null;footerEnd?:()=>JSX.Element|null;onReuse?:()=>void;reuseDisabled?:boolean;hoverActions?:boolean;enter?:boolean;onEntered?:()=>void;initialSkill?:string;expandedSkill?:string;onSkillChange?:(name:string)=>void;repo?:RepoStore;repoRoot?:string;onPreview?:OpenPreviewFn;onAfterNavigate?:()=>void}){
   const localExpandedSkill=linkedSignal(()=>{
     void p.rowKey;
     return untracked(()=>p.initialSkill??'');
@@ -425,7 +948,26 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
         <TextView testID={tid('message-outgoing-text')} selectable={!p.mobile} markdown={outgoingSkills()?.markdown??outgoingText()} options={markdownOptions} styles={markdownStyles(false,true)}
           ref={search.bind} searchMatches={search.ranges()}
           codeBlockActions={codeBlockActions} codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}
-          onLinkPress={e=>{void openExternalLink(e.url);}}
+          renderImage={(image:TextViewImage,context:TextViewImageContext)=>
+            <MarkdownInlineImage image={image} context={context} repo={p.repo} repoRoot={p.repoRoot} outgoing/>}
+          onLinkPress={(e:TextViewLinkPressEvent)=>{
+            void dispatchMarkdownLink(e.url,{
+              repo:p.repo,
+              repoRoot:p.repoRoot,
+              onPreview:p.onPreview,
+              onAfterNavigate:p.onAfterNavigate,
+              collectGallery:()=>collectMarkdownGallery(outgoingSkills()?.markdown??outgoingText(),undefined,outgoingSkills(),p.repo,p.repoRoot)
+            });
+          }}
+          onImagePress={e=>{
+            void dispatchMarkdownImage(e.image,{
+              repo:p.repo,
+              repoRoot:p.repoRoot,
+              onPreview:p.onPreview,
+              onAfterNavigate:p.onAfterNavigate,
+              collectGallery:()=>collectMarkdownGallery(outgoingSkills()?.markdown??outgoingText(),undefined,outgoingSkills(),p.repo,p.repoRoot)
+            });
+          }}
           extensions={outgoingSkills()?.extensions}
           renderCustom={node=>{
             const raw=node.text??'';
@@ -472,7 +1014,7 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
           <If when={p.meta}>{meta=><Text class={captionClass} tooltip={tooltip(meta())} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{meta()}</Text>}</If>
         </View>
       </View>
-      <ReportBody body={p.body} streaming={p.streaming} search={search}/>
+      <ReportBody body={p.body} streaming={p.streaming} search={search} repo={p.repo} repoRoot={p.repoRoot} onPreview={p.onPreview} onAfterNavigate={p.onAfterNavigate}/>
       {p.attachments?.()}
       <View testID={tid('message-incoming-footer')} class="self-stretch flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
         {actionBar()}

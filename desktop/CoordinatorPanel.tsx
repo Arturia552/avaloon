@@ -940,7 +940,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       wide={!p.compact()} mobile={r.mobile} hoverActions={!p.compact() && !row().latestAssistant} role="协调员"
       outgoing={outgoing()} sending={sending()} time={messageTime()} duration={hasHistory()?undefined:replyDuration()}
       streaming={row().current && !outgoing() && (m().analysisState==='running' || showLiveStatus())}
-      body={m().content} enter={(void unread(),enteringMessages.has(m()))} onEntered={()=>{enteringMessages.delete(m());}}
+      body={m().content} repo={r} onPreview={p.onPreview}
+      enter={(void unread(),enteringMessages.has(m()))} onEntered={()=>{enteringMessages.delete(m());}}
       meta={m().authorName || undefined}
       expandedSkill={expandedSkills()[key()]??''}
       onSkillChange={name=>{
@@ -1603,6 +1604,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       <View testID="repo-empty-spacer" class="flex-1"/>
     </If>
 
-    <DiscussionModal detail={viewedDiscussion} compact={()=>p.compact() || !!r.mobile} onClose={()=>viewedDiscussion.set(null)}/>
+    <DiscussionModal detail={viewedDiscussion} compact={()=>p.compact() || !!r.mobile} repo={r} onPreview={p.onPreview} onClose={()=>viewedDiscussion.set(null)}/>
   </View>;
 }

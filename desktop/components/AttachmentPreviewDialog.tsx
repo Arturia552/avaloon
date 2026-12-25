@@ -1,13 +1,17 @@
 import {
-  Animated,batch,cleanup,computed,createAnimatedValue,effect,Image,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,
+  Animated,batch,cleanup,computed,createAnimatedValue,effect,Image,keymap,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,
   type CompositeAnimation,type GestureResponderEvent,type PressEvent
 } from 'nsh';
 import {Button,Dialog} from 'nsh/base';
-import type {RepoStore} from '../store/repoStore';
+import {
+  canonicalAttachmentPath,messagePreviewCacheKey,resolveMessagePreviewScope,
+  type MessagePreviewScope,type RepoStore
+} from '../store/repoStore';
+import {isInlineImageDataUrl,isRelativePathLike} from '../markdownLinks';
 import {releasePreviewUrl} from '../../shared/chat';
 import {Action,AppDialog,Glyph,Spinner,StatusHint,captionClass,chatType,color,dialogStyles,focusRingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,space,spring,tabular,typeScale,withAlpha} from '../../shared/ui';
 
-export type PreviewImage={name:string;path:string;thumbnail?:string};
+export type PreviewImage={name:string;path:string;thumbnail?:string;root?:string;requirement?:string};
 export type PreviewRequest={images:PreviewImage[];initialIndex:number};
 export type OpenPreviewFn=(images:PreviewImage[],initialIndex:number)=>void;
 
@@ -20,16 +24,58 @@ const TAP_MAX_MOVE=10;
 const DRAG_SLOP=8;
 const PAGE_GAP=space.lg;
 
-function resolveThumbnail(repo:RepoStore,img:PreviewImage|null|undefined):string|undefined{
+function previewImageScope(img:PreviewImage|null|undefined):MessagePreviewScope|undefined{
   if(!img)return undefined;
-  return repo.messagePreviews()[img.path]??repo.imagePreviews()[img.path]??img.thumbnail;
+  if(!img.root && img.requirement===undefined)return undefined;
+  return {
+    ...(img.root?{root:img.root}:{}),
+    ...(img.requirement!==undefined?{requirement:img.requirement}:{})
+  };
 }
 
-function isSharedPreviewUrl(repo:RepoStore,img:PreviewImage|null|undefined,src:string):boolean{
+export function resolveThumbnail(repo:RepoStore,img:PreviewImage|null|undefined):string|undefined{
+  if(!img)return undefined;
+  if(isInlineImageDataUrl(img.path))return img.path;
+  if(isRelativePathLike(img.path)){
+    const scope=previewImageScope(img);
+    const cached=typeof repo.messagePreview==='function'
+      ? repo.messagePreview(img.path,scope)
+      : repo.messagePreviews()[messagePreviewCacheKey(
+          img.path,
+          resolveMessagePreviewScope(scope,repo.activeRepo?.()??'',repo.requirement?.()??'')
+        )];
+    return cached ?? img.thumbnail;
+  }
+  const canonical=canonicalAttachmentPath(img.path);
+  return repo.messagePreviews()[img.path]
+    ?? repo.messagePreviews()[canonical]
+    ?? repo.imagePreviews()[img.path]
+    ?? repo.imagePreviews()[canonical]
+    ?? repo.boardAttachments.previews()[canonical]
+    ?? img.thumbnail;
+}
+
+export function isSharedPreviewUrl(repo:RepoStore,img:PreviewImage|null|undefined,src:string):boolean{
   if(!img)return false;
-  if(img.thumbnail===src)return true;
-  if(untracked(repo.imagePreviews)[img.path]===src)return true;
-  if(untracked(repo.messagePreviews)[img.path]===src)return true;
+  if(img.thumbnail===src || img.path===src)return true;
+  if(isRelativePathLike(img.path)){
+    const scope=previewImageScope(img);
+    const cached=typeof repo.messagePreview==='function'
+      ? untracked(()=>repo.messagePreview(img.path,scope))
+      : untracked(repo.messagePreviews)[messagePreviewCacheKey(
+          img.path,
+          resolveMessagePreviewScope(
+            scope,
+            repo.activeRepo?untracked(repo.activeRepo):'',
+            repo.requirement?untracked(repo.requirement):''
+          )
+        )];
+    return cached===src;
+  }
+  const canonical=canonicalAttachmentPath(img.path);
+  if(untracked(repo.imagePreviews)[img.path]===src || untracked(repo.imagePreviews)[canonical]===src)return true;
+  if(untracked(repo.messagePreviews)[img.path]===src || untracked(repo.messagePreviews)[canonical]===src)return true;
+  if(untracked(repo.boardAttachments.previews)[canonical]===src)return true;
   return false;
 }
 
@@ -63,15 +109,17 @@ function createFullImageLoader(
     if(!current)return;
     const controller=new AbortController();
     activeController=controller;
-    void r.loadFullImagePreview(current.path,controller.signal).catch(()=>null).then(src=>{
-      const isOwned=Boolean(src?.startsWith('blob:') && !isSharedPreviewUrl(r,current,src));
+    const scope=previewImageScope(current);
+    void r.loadFullImagePreview(current.path,controller.signal,scope).catch(()=>null).then(src=>{
+      const resolved=src || null;
+      const isOwned=Boolean(resolved?.startsWith('blob:') && !isSharedPreviewUrl(r,current,resolved));
       if(disposed || controller.signal.aborted){
-        if(isOwned)releasePreviewUrl(src);
+        if(isOwned)releasePreviewUrl(resolved);
         return;
       }
       releaseOwned();
-      if(isOwned && src)ownedBlobUrl=src;
-      full.set(src);
+      if(isOwned && resolved)ownedBlobUrl=resolved;
+      full.set(resolved);
     });
     return ()=>{
       if(activeController===controller)activeController=null;
@@ -108,14 +156,36 @@ function DesktopAttachmentPreviewDialog(p:{
   repo:RepoStore;
   onClose:()=>void;
 }){
-  const image=computed(()=>{
+  const images=computed(()=>p.request()?.images??[]);
+  const activeIndex=linkedSignal(()=>{
     const req=p.request();
-    if(!req || !req.images.length)return null;
-    const idx=Math.max(0,Math.min(req.images.length-1,req.initialIndex));
-    return req.images[idx]??null;
+    if(!req || !req.images.length)return 0;
+    return Math.max(0,Math.min(req.images.length-1,req.initialIndex));
+  });
+  const image=computed(()=>{
+    const list=images();
+    if(!list.length)return null;
+    const idx=Math.max(0,Math.min(list.length-1,activeIndex()));
+    return list[idx]??null;
   });
   const reloadTick=signal(0);
   const {full,onError:handleFullImageError}=createFullImageLoader(()=>p.repo,image,reloadTick);
+  const hasMultiple=()=>images().length>1;
+  const canPrev=()=>activeIndex()>0;
+  const canNext=()=>activeIndex()+1<images().length;
+  function step(delta:number){
+    const list=untracked(images);
+    if(list.length<=1)return;
+    const next=Math.max(0,Math.min(list.length-1,untracked(activeIndex)+delta));
+    if(next!==untracked(activeIndex))activeIndex.set(next);
+  }
+  effect(()=>{
+    if(!image() || images().length<=1)return;
+    return keymap.bind({
+      left:()=>step(-1),
+      right:()=>step(1)
+    },{when:'always'});
+  });
   const width=()=>Math.min(860,Math.max(1,windowSize().width-80));
   const height=()=>Math.min(560,Math.max(1,windowSize().height*0.8-100));
   return <AppDialog open={!!image()} accessibilityLabel={image()?.name||'图片预览'} padding={space.xl}
@@ -126,18 +196,39 @@ function DesktopAttachmentPreviewDialog(p:{
         const thumb=()=>resolveThumbnail(p.repo,img());
         return <>
           <View style={dialogStyles.header}>
+            <If when={hasMultiple()}>
+              <View testID="desktop-preview-counter" class="shrink-0 px-2 py-0.5 rounded-md bg-muted/80">
+                <Text class="text-muted-foreground" style={{...typeScale.caption,fontWeight:600,...tabular}}>
+                  {(activeIndex()+1)+' / '+images().length}
+                </Text>
+              </View>
+            </If>
             <Text role="header" accessibilityLevel={2} class="flex-1 text-foreground"
               style={{...dialogStyles.title,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{img().name}</Text>
             <If when={full()===undefined}>
               <StatusHint label="原图加载中" description={thumb()?'当前显示缩略图':undefined}
                 trigger={<View class="p-1"><Spinner size={16} intensity="strong"/></View>}/>
             </If>
+            <If when={hasMultiple()}>
+              <View class="shrink-0 flex-row items-center gap-1">
+                <Action variant="ghost" centered touch={false} icon="back" label="上一张"
+                  disabled={!canPrev()} onPress={()=>step(-1)}/>
+                <Action variant="ghost" centered touch={false} icon="chevronRight" label="下一张"
+                  disabled={!canNext()} onPress={()=>step(1)}/>
+              </View>
+            </If>
             <Action variant="ghost" centered touch={false} icon="close" label="关闭预览" onPress={p.onClose}/>
           </View>
           <View class="py-3 items-center justify-center bg-secondary/40" style={{...dialogStyles.body,flexShrink:1}}>
-            <View style={{width:width(),maxWidth:'100%',height:height(),flexShrink:1}}>
+            <View class="items-center justify-center" style={{width:width(),maxWidth:'100%',height:height(),flexShrink:1}}>
               <If when={full()} else={
-                <If when={thumb()}>{src=><Image testID="preview-dialog-image" src={src()} style={{width:'100%',height:'100%',objectFit:'contain'}}/>}</If>
+                <If when={thumb()} else={
+                  <View class="items-center justify-center gap-2">
+                    <If when={full()===undefined} else={<Glyph name="image" size={32} tone="muted"/>}>
+                      <Spinner size={24} intensity="strong" tone="muted"/>
+                    </If>
+                  </View>
+                }>{src=><Image testID="preview-dialog-image" src={src()} style={{width:'100%',height:'100%',objectFit:'contain'}}/>}</If>
               }>
                 {src=><Image testID="preview-dialog-image" src={src()} placeholder={thumb()}
                   onError={()=>handleFullImageError(src())}

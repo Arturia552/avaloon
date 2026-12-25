@@ -3,6 +3,7 @@ import {Button,type TextViewBlock,type TextViewDocument,type TextViewInline,type
 import {formatAccessError} from '../../shared/request';
 import {activityTitle,isAgentOperation,shouldShowWorkspaceBadge,taskWorkspace,type TaskActivity} from '../../shared/tasks';
 import {ReportBody} from '../WorkbenchUI';
+import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {CoordinatorAction,TaskActions} from './CoordinatorAction';
 import {
   InspectorAttentionBanner,InspectorEmptyCard,TaskStatusHint,TaskWorkspaceBadge,fileKindMeta,formatTaskSleepSummary,
@@ -657,7 +658,7 @@ export function parseDeliverySummary(raw:string,narrow=true):StructuredDeliveryS
   return structureDeliveryDocument(doc,narrow);
 }
 
-function TaskDeliverySummary(p:{raw:()=>string;compact:boolean;title:string;streaming:boolean}){
+function TaskDeliverySummary(p:{repo:RepoStore;onPreview?:OpenPreviewFn;raw:()=>string;compact:boolean;title:string;streaming:boolean}){
   const finalText=computed(()=>p.streaming?'':p.raw());
   const structured=computed(()=>parseDeliverySummary(finalText()));
   const hasTopSummary=computed(()=>!!structured().lead || structured().caveats.length>0);
@@ -679,7 +680,7 @@ function TaskDeliverySummary(p:{raw:()=>string;compact:boolean;title:string;stre
     </View>
     <View class="gap-3 border-t border-border/70 pt-3" style={{minWidth:0}}>
       <If when={p.streaming}>
-        <ReportBody body={p.raw()} streaming styles={deliveryMarkdownStyles()}/>
+        <ReportBody body={p.raw()} streaming styles={deliveryMarkdownStyles()} repo={p.repo} onPreview={p.onPreview}/>
       </If>
       <If when={!!structured().lead}>
         <Text testID="task-delivery-lead" class={`${typeClass.label} text-foreground`}
@@ -721,7 +722,7 @@ function TaskDeliverySummary(p:{raw:()=>string;compact:boolean;title:string;stre
                   </View>}</Each>
                 </View>}</Each>
               </View>}</If>
-            }>{doc=><ReportBody document={doc()} styles={deliveryMarkdownStyles()}/>}</If>;
+            }>{doc=><ReportBody document={doc()} styles={deliveryMarkdownStyles()} repo={p.repo} onPreview={p.onPreview}/>}</If>;
           }}</Each>
         </View>
       </If>
@@ -876,7 +877,7 @@ function mobileGlassScrollStyle(p:{mobileGlass?:boolean;topInset?:()=>number;bot
   return p.mobileGlass?{paddingTop:(p.topInset?.()??0)+space.sm,paddingBottom:(p.bottomInset?.()??0)+space.lg}:undefined;
 }
 
-function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()=>number;mixedWorkspace:()=>boolean;mobileGlass?:boolean;topInset?:()=>number;bottomInset?:()=>number}){
+function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()=>number;mixedWorkspace:()=>boolean;mobileGlass?:boolean;topInset?:()=>number;bottomInset?:()=>number;onOpenPreview?:OpenPreviewFn}){
   const r=p.repo,t=p.task,compact=()=>!p.docked;
   const taskId=computed(()=>t().id);
   const showProgress=linkedSignal(()=>{void r.requirement();void taskId();return false;});
@@ -1314,7 +1315,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             </View>
           </If>
         }>
-          <TaskDeliverySummary raw={summary} streaming={isLive()} compact={compact()} title="交付说明"/>
+          <TaskDeliverySummary repo={r} onPreview={p.onOpenPreview} raw={summary} streaming={isLive()} compact={compact()} title="交付说明"/>
         </If>
 
         <If when={changedFiles().length>0}>
@@ -1482,7 +1483,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   </View>;
 }
 
-export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>number;mobileGlass?:boolean;topInset?:()=>number;bottomInset?:()=>number}){
+export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>number;mobileGlass?:boolean;topInset?:()=>number;bottomInset?:()=>number;onOpenPreview?:OpenPreviewFn}){
   const r=p.repo;
   const req=r.selectedRequirement;
   const compact=()=>!p.docked;
@@ -1610,6 +1611,6 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
     </AppScroll>
   }>
     {task=><TaskDetailView repo={r} task={task} docked={p.docked} now={p.now} mixedWorkspace={mixedWorkspace}
-      mobileGlass={p.mobileGlass} topInset={p.topInset} bottomInset={p.bottomInset}/>}
+      mobileGlass={p.mobileGlass} topInset={p.topInset} bottomInset={p.bottomInset} onOpenPreview={p.onOpenPreview}/>}
   </If>;
 }

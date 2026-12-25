@@ -547,7 +547,7 @@ export function RepoInspectorBoard(p:{
       </If>
 
       <View style={{minWidth:0}}>
-        <ReportBody body={post().body} small/>
+        <ReportBody body={post().body} small repo={r} onPreview={p.onOpenPreview}/>
       </View>
 
       <BoardPostAttachmentsView

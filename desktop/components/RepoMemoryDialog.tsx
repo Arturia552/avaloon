@@ -9,6 +9,7 @@ import {
   pressScale,pressTransition,pushToast,space,tabular,textScale,tooltip,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
+import {AttachmentPreviewDialog,type OpenPreviewFn,type PreviewImage,type PreviewRequest} from './AttachmentPreviewDialog';
 import {
   MAX_MEMORY_BODY_CHARS,MAX_MEMORY_TITLE_CHARS,REPO_MEMORY_CATEGORIES,REPO_MEMORY_KINDS,
   REPO_MEMORY_TABS,boardPostKindToMemoryKind,createRepoMemoryStore,deriveMemoryTitleFromBoardPost,
@@ -78,6 +79,7 @@ function RepoMemoryDialogContent(p:{
   liveRequest:()=>RepoMemoryDialogRequest|null;
   repo:()=>RepoStore;
   compact:()=>boolean;
+  onPreview?:OpenPreviewFn;
   onOpenSource?:(target:RepoMemorySourceTarget)=>void;
   onMutated?:(root:string)=>void;
   onClose:()=>void;
@@ -549,7 +551,7 @@ function RepoMemoryDialogContent(p:{
       </Text>
 
       <View style={{minWidth:0}}>
-        <ReportBody body={mem().body} small/>
+        <ReportBody body={mem().body} small repo={p.repo()} repoRoot={displayRoot()} onPreview={p.onPreview} onAfterNavigate={p.onClose}/>
       </View>
 
       <If when={mem().tags.length>0}>
@@ -957,6 +959,7 @@ export function RepoMemoryDialog(p:{
   repo:()=>RepoStore;
   compact:()=>boolean;
   viewportWidth:()=>number;
+  onPreview?:OpenPreviewFn;
   onOpenSource?:(target:RepoMemorySourceTarget)=>void;
   onMutated?:(root:string)=>void;
   onClose:()=>void;
@@ -969,6 +972,20 @@ export function RepoMemoryDialog(p:{
     void p.compact();
     return false;
   });
+  const localPreview=linkedSignal<PreviewRequest|null>(()=>{
+    void p.request();
+    return null;
+  });
+  const openPreview:OpenPreviewFn=(images:PreviewImage[],initialIndex:number)=>{
+    if(p.onPreview){
+      p.onPreview(images,initialIndex);
+      return;
+    }
+    if(!images.length)return;
+    const clamped=Math.max(0,Math.min(images.length-1,Math.trunc(initialIndex || 0)));
+    localPreview.set({images:images.slice(),initialIndex:clamped});
+  };
+  const closeBlocked=()=>savingEditor() || Boolean(localPreview());
   const cardWidth=()=>Math.min(860,Math.max(320,p.viewportWidth()-40));
   const content=()=><If when={retained.value()}>
     {activeReq=><RepoMemoryDialogContent
@@ -976,26 +993,32 @@ export function RepoMemoryDialog(p:{
       liveRequest={p.request}
       repo={p.repo}
       compact={p.compact}
+      onPreview={openPreview}
       onOpenSource={p.onOpenSource}
       onMutated={p.onMutated}
       onClose={p.onClose}
       saving={savingEditor}/>}
   </If>;
 
-  return <If when={p.compact()} else={
-    <AppDialog open={isOpen()} testID="repo-memory-modal" accessibilityLabel="仓库记忆" padding={space.xl}
-      closeOnEscape={!savingEditor()} closeOnBackdropPress={!savingEditor()}
-      onOpenChange={e=>{if(!e.open && !savingEditor())p.onClose();}}
-      onClose={retained.clear}
-      cardStyle={{width:cardWidth(),maxWidth:'100%',height:'84%',maxHeight:740,overflow:'hidden',flexDirection:'column'}}>
-      {content()}
-    </AppDialog>
-  }>
-    <AppSheet side="right" fullScreen surface="canvas" open={isOpen()} accessibilityLabel="仓库记忆"
-      closeOnEscape={!savingEditor()} closeOnBackdropPress={!savingEditor()}
-      onOpenChange={e=>{if(!e.open && !savingEditor())p.onClose();}}
-      onClose={retained.clear}>
-      {content()}
-    </AppSheet>
-  </If>;
+  return <>
+    <If when={p.compact()} else={
+      <AppDialog open={isOpen()} testID="repo-memory-modal" accessibilityLabel="仓库记忆" padding={space.xl}
+        closeOnEscape={!closeBlocked()} closeOnBackdropPress={!closeBlocked()}
+        onOpenChange={e=>{if(!e.open && !closeBlocked())p.onClose();}}
+        onClose={retained.clear}
+        cardStyle={{width:cardWidth(),maxWidth:'100%',height:'84%',maxHeight:740,overflow:'hidden',flexDirection:'column'}}>
+        {content()}
+      </AppDialog>
+    }>
+      <AppSheet side="right" fullScreen surface="canvas" open={isOpen()} accessibilityLabel="仓库记忆"
+        closeOnEscape={!closeBlocked()} closeOnBackdropPress={!closeBlocked()}
+        onOpenChange={e=>{if(!e.open && !closeBlocked())p.onClose();}}
+        onClose={retained.clear}>
+        {content()}
+      </AppSheet>
+    </If>
+    <If when={!p.onPreview}>
+      <AttachmentPreviewDialog repo={p.repo()} request={localPreview} onClose={()=>localPreview.set(null)}/>
+    </If>
+  </>;
 }
