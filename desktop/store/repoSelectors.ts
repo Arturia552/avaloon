@@ -124,6 +124,26 @@ export function canWakeSleepingTask(
   return exec!=='merged' && exec!=='applied';
 }
 
+export function canRollbackDirectTask(
+  task:Pick<TaskRow,'enabled'|'view'>|null|undefined,
+  req:Pick<Requirement,'state'|'executionState'|'readOnly'|'handoffToPc'>|null|undefined
+):boolean{
+  if(!task || !task.enabled || !task.view?.directSafety?.canRollback)return false;
+  if(!req || req.readOnly || isRequirementHandedOff(req))return false;
+  const exec=req.executionState??req.state;
+  return exec!=='merged' && exec!=='applied' && exec!=='building' && exec!=='delivering';
+}
+
+export function canPromoteDirectTask(
+  task:Pick<TaskRow,'enabled'|'view'>|null|undefined,
+  req:Pick<Requirement,'state'|'executionState'|'readOnly'|'handoffToPc'>|null|undefined
+):boolean{
+  if(!task || !task.enabled || !task.view?.directSafety?.canPromote)return false;
+  if(!req || req.readOnly || isRequirementHandedOff(req))return false;
+  const exec=req.executionState??req.state;
+  return exec!=='merged' && exec!=='applied' && exec!=='building' && exec!=='delivering' && exec!=='running';
+}
+
 function allEnabledTasksComplete(req:Requirement,tasks:TaskRow[]){
   const enabled=tasks.filter(t=>t.requirement===req.id && t.enabled);
   return enabled.length>0 && enabled.every(t=>isTaskComplete(t.state));
@@ -143,6 +163,14 @@ export function taskSummary(task:TaskRow,timeline:()=>RepoSnapshot['timeline']|u
 
 export const DELIVERY_CONFLICT_CODE='ERR_DELIVERY_CONFLICT';
 export const DELIVERY_CONFLICT_MARKER='[ERR_DELIVERY_CONFLICT] ';
+export const DIRECT_ROLLBACK_CONFLICT_CODE='ERR_DIRECT_ROLLBACK_CONFLICT';
+export const DIRECT_ROLLBACK_CONFLICT_MARKER='[ERR_DIRECT_ROLLBACK_CONFLICT] ';
+
+export type DirectRollbackConflict={
+  code:string;
+  conflicts:string[];
+  detail:string;
+};
 
 type StructuredDeliveryPayload={
   code?:string;
@@ -233,6 +261,52 @@ export function extractStructuredDeliveryConflict(
         ? {detail:embedded.detail}
         : {})
   };
+}
+
+function parseDirectRollbackConflictJson(text:string):DirectRollbackConflict|null{
+  try{
+    const parsed=JSON.parse(text) as {code?:unknown;conflicts?:unknown;detail?:unknown};
+    if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))return null;
+    if(parsed.code!==DIRECT_ROLLBACK_CONFLICT_CODE && !Array.isArray(parsed.conflicts))return null;
+    return {
+      code:DIRECT_ROLLBACK_CONFLICT_CODE,
+      conflicts:Array.isArray(parsed.conflicts)?dedupeConflictPaths(parsed.conflicts):[],
+      detail:typeof parsed.detail==='string'?parsed.detail.trim():''
+    };
+  }catch{
+    return null;
+  }
+}
+
+export function extractDirectRollbackConflict(
+  error:unknown,
+  raw?:string
+):DirectRollbackConflict|null{
+  const text=raw??(error!==undefined?formatAccessError(error):'');
+  const clean=text.replace(/^Error:\s*/,'').trim();
+  const obj=error && typeof error==='object'?error as {code?:unknown;conflicts?:unknown;detail?:unknown}:null;
+  const code=errorCode(error);
+  if(clean){
+    if(clean.startsWith('{')){
+      const parsed=parseDirectRollbackConflictJson(clean);
+      if(parsed)return parsed;
+    }
+    for(const line of clean.split(/\r?\n/)){
+      const trimmed=line.trim();
+      if(trimmed.startsWith(DIRECT_ROLLBACK_CONFLICT_MARKER)){
+        const parsed=parseDirectRollbackConflictJson(trimmed.slice(DIRECT_ROLLBACK_CONFLICT_MARKER.length).trim());
+        if(parsed)return parsed;
+      }
+    }
+  }
+  if(code===DIRECT_ROLLBACK_CONFLICT_CODE){
+    return {
+      code:DIRECT_ROLLBACK_CONFLICT_CODE,
+      conflicts:obj && Array.isArray(obj.conflicts)?dedupeConflictPaths(obj.conflicts):[],
+      detail:obj && typeof obj.detail==='string'?obj.detail.trim():clean
+    };
+  }
+  return null;
 }
 
 export function createDeliveryError(

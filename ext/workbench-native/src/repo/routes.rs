@@ -23,6 +23,8 @@ const CODE_SESSION_ONLY_ACTIONS: &[&str] = &[
     "resume",
     "set-reviewer-config",
     "wake-task",
+    "rollback-direct-task",
+    "promote-direct",
 ];
 
 fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
@@ -685,6 +687,26 @@ pub(crate) fn request_for(
             "请先核对工作区的交付结果"
         );
         ensure_native_direct_action_allowed(&r, action)?;
+        if action == "rollback-direct-task" {
+            let outcome = direct_ops::rollback_direct_task(st, &root, &s, b, request_id)?;
+            drop(guard);
+            refresh_meta(st, &root)?;
+            let mut next = snapshot_response(st, &root, b, device.is_some())?;
+            next["requirement"] = json!(s);
+            next["task"] = json!(outcome.task_id);
+            next["rolledBackPaths"] = json!(outcome.paths);
+            return Ok(next);
+        }
+        if action == "promote-direct" {
+            let outcome = direct_ops::promote_direct(st, &root, &s, b, request_id)?;
+            candidate(st, &root, &s, CandidateAction::PromoteDirect)?;
+            drop(guard);
+            let mut next = snapshot_response(st, &root, b, device.is_some())?;
+            next["requirement"] = json!(s);
+            next["candidate"] = json!(outcome.candidate);
+            next["promotedTasks"] = json!(outcome.task_ids);
+            return Ok(next);
+        }
         if action == "set-reviewer-config" {
             ensure!(
                 !matches!(r["state"].as_str(), Some("merged" | "applied")),

@@ -690,3 +690,184 @@ fn snapshot_includes_board_post_attachments_and_repo_memory_counts_across_full_a
     assert_eq!(delta_mem_only["boardPosts"], json!([]));
     Ok(())
 }
+
+#[test]
+fn snapshot_exposes_direct_safety_view_and_updates_across_rollback_and_promote() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let st = State::open(dir.path())?;
+    st.repos
+        .lock()
+        .expect("repos lock")
+        .insert("root".into(), json!({"root": "root", "branch": "main", "head": "base1", "changes": []}));
+
+    let direct_def = json!({
+        "key": "d1",
+        "title": "直改任务",
+        "delivery": "主工作区修改",
+        "dependsOn": [],
+        "paths": ["src/a.rs"],
+        "reusePaths": [],
+        "workspace": "direct"
+    });
+    let wt_def = json!({
+        "key": "w1",
+        "title": "隔离任务",
+        "delivery": "worktree 修改",
+        "dependsOn": [],
+        "paths": [],
+        "reusePaths": [],
+        "workspace": "worktree"
+    });
+
+    st.write("root", |db| {
+        db.execute("INSERT INTO projects VALUES('root')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,state,read_only)
+             VALUES('s1','root','直改视图测试','main','base1','completed',0)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,stage,current_attempt)
+             VALUES('t-direct','s1','d1',?1,0,'artifact_ready','已完成','att-d1'),
+                   ('t-wt','s1','w1',?2,1,'artifact_ready','已完成','att-w1')",
+            params![direct_def.to_string(), wt_def.to_string()],
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct"),
+            Some("att-d1"),
+            &json!({
+                "kind": "direct_snapshot",
+                "beforeTree": "tree-before",
+                "afterTree": "tree-after",
+                "paths": ["src/a.rs"]
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct"),
+            Some("att-d1"),
+            &json!({
+                "kind": "files",
+                "files": [{"path": "src/a.rs", "kind": "update"}]
+            }),
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct"),
+            Some("att-d1"),
+            &json!({"kind": "summary", "text": "直改完成"}),
+        )?;
+        Ok(())
+    })?;
+
+    let snap1 = snapshot(&st, "root")?;
+    let find_task = |snap: &Value, tid: &str| {
+        snap["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == tid)
+            .unwrap()
+            .clone()
+    };
+    let wt_task = find_task(&snap1, "t-wt");
+    assert!(wt_task["view"].get("directSafety").is_none());
+
+    let direct1 = find_task(&snap1, "t-direct");
+    assert_eq!(
+        direct1["view"]["directSafety"],
+        json!({
+            "canRollback": true,
+            "canPromote": true,
+            "rolledBack": false,
+            "promoted": false,
+            "changedCount": 1,
+            "paths": ["src/a.rs"]
+        })
+    );
+
+    // Promote event marks promoted=true and canPromote=false while keeping canRollback=true on artifact_ready.
+    let seq1 = snap1["seq"].as_i64().unwrap();
+    let hash1 = snap1["stateHash"].as_str().unwrap().to_owned();
+    st.write("root", |db| {
+        db.execute(
+            "UPDATE sessions SET state='artifact_ready', candidate='cand-1' WHERE id='s1'",
+            [],
+        )?;
+        log(
+            db,
+            "s1",
+            Some("t-direct"),
+            Some("att-d1"),
+            &json!({
+                "kind": "direct_promoted",
+                "candidate": "cand-1",
+                "paths": ["src/a.rs"]
+            }),
+        )?;
+        Ok(())
+    })?;
+    let delta_promoted = snapshot_response(
+        &st,
+        "root",
+        &json!({
+            "sinceSeq": seq1,
+            "stateHash": hash1,
+            "afterTimeline": 0,
+            "afterMessage": 0,
+            "afterBoardPost": 0,
+            "includeTimeline": false
+        }),
+        false,
+    )?;
+    assert_eq!(delta_promoted["delta"], json!(true));
+    assert_ne!(delta_promoted["stateHash"], hash1);
+    let direct2 = find_task(&delta_promoted, "t-direct");
+    assert_eq!(
+        direct2["view"]["directSafety"],
+        json!({
+            "canRollback": true,
+            "canPromote": false,
+            "rolledBack": false,
+            "promoted": true,
+            "changedCount": 1,
+            "paths": ["src/a.rs"]
+        })
+    );
+
+    // Rollback event disables both actions and sets rolledBack=true.
+    st.write("root", |db| {
+        log(
+            db,
+            "s1",
+            Some("t-direct"),
+            Some("att-d1"),
+            &json!({
+                "kind": "direct_rollback",
+                "beforeTree": "tree-before",
+                "afterTree": "tree-after",
+                "force": false,
+                "paths": ["src/a.rs"]
+            }),
+        )?;
+        Ok(())
+    })?;
+    let snap3 = snapshot(&st, "root")?;
+    let direct3 = find_task(&snap3, "t-direct");
+    assert_eq!(
+        direct3["view"]["directSafety"],
+        json!({
+            "canRollback": false,
+            "canPromote": false,
+            "rolledBack": true,
+            "promoted": true,
+            "changedCount": 1,
+            "paths": ["src/a.rs"]
+        })
+    );
+    Ok(())
+}

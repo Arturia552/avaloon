@@ -26,6 +26,7 @@ pub(crate) mod coordinator;
 pub(crate) mod corrections;
 mod delivery;
 pub(crate) mod diff;
+mod direct_ops;
 mod discussion;
 pub mod memory;
 pub(crate) mod memory_routes;

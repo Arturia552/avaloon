@@ -962,6 +962,8 @@ pub fn request_response_with_conn(
                                 | "resolve"
                                 | "diff"
                                 | "wake-task"
+                                | "rollback-direct-task"
+                                | "promote-direct"
                         ),
                         "此操作仅限桌面"
                     );

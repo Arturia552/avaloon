@@ -164,20 +164,58 @@ fn git_bytes(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>
 }
 
 pub fn export_binary_patch(root: &Path, base: &str, sha: &str) -> Result<(Vec<u8>, Vec<String>)> {
-    let patch = git_bytes(
-        root,
-        &["diff", "--binary", "--full-index", base, sha, "--"],
-        None,
-    )?;
-    let changed = git_bytes(
-        root,
-        &["diff", "--no-renames", "--name-only", "-z", base, sha, "--"],
-        None,
-    )?;
+    export_binary_patch_scoped(root, base, sha, None)
+}
+
+pub fn export_binary_patch_scoped(
+    root: &Path,
+    from_tree: &str,
+    to_tree: &str,
+    scope_paths: Option<&[String]>,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    if from_tree == to_tree {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let pathspecs = match resolve_diff_pathspecs(None, scope_paths) {
+        ResolvedDiffPathspecs::All => Vec::new(),
+        ResolvedDiffPathspecs::Empty => return Ok((Vec::new(), Vec::new())),
+        ResolvedDiffPathspecs::Paths(paths) => paths,
+    };
+    let mut patch_args: Vec<&str> = Vec::with_capacity(8 + pathspecs.len());
+    if !pathspecs.is_empty() {
+        patch_args.push("--literal-pathspecs");
+    }
+    patch_args.extend([
+        "diff",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        from_tree,
+        to_tree,
+        "--",
+    ]);
+    patch_args.extend(pathspecs.iter().map(String::as_str));
+    let patch = git_bytes(root, &patch_args, None)?;
+
+    let mut name_args: Vec<&str> = Vec::with_capacity(8 + pathspecs.len());
+    if !pathspecs.is_empty() {
+        name_args.push("--literal-pathspecs");
+    }
+    name_args.extend([
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        from_tree,
+        to_tree,
+        "--",
+    ]);
+    name_args.extend(pathspecs.iter().map(String::as_str));
+    let changed = git_bytes(root, &name_args, None)?;
     let files = changed
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
-        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .map(|p| String::from_utf8_lossy(p).replace('\\', "/"))
         .collect();
     Ok((patch, files))
 }
@@ -431,6 +469,23 @@ pub fn apply(root: &Path, base: &str, sha: &str) -> Result<()> {
     let (patch, files) = export_binary_patch(root, base, sha)?;
     apply_patch(root, &patch, Some(&files))?;
     Ok(())
+}
+
+/// Applies a binary patch onto an isolated worktree's working tree and index using 3-way merge.
+pub fn apply_patch_to_index(dir: &Path, patch: &[u8]) -> Result<()> {
+    if patch.is_empty() {
+        return Ok(());
+    }
+    let index = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?;
+    run_git_apply(
+        dir,
+        &["apply", "--index", "--3way", "-"],
+        patch,
+        Path::new(&index),
+    )
 }
 
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -795,6 +850,107 @@ pub fn diff_trees_name_status(
     Ok(files)
 }
 
+fn validate_worktree_rel_path(raw: &str) -> Result<String> {
+    let norm =
+        normalize_repo_rel_path(raw).with_context(|| format!("非法的仓库相对路径: {raw}"))?;
+    ensure!(
+        !norm.split('/').any(|seg| seg.eq_ignore_ascii_case(".git")),
+        "禁止修改 .git 目录内路径: {raw}"
+    );
+    Ok(norm)
+}
+
+/// Restores `restore_paths` from `tree` and deletes `delete_paths` in the working tree
+/// without modifying the repository's real Git index or any other files.
+pub fn restore_paths_from_tree(
+    root: &Path,
+    tree: &str,
+    restore_paths: &[String],
+    delete_paths: &[String],
+) -> Result<()> {
+    let mut seen_delete = HashSet::new();
+    let mut norm_delete = Vec::with_capacity(delete_paths.len());
+    for raw in delete_paths {
+        let norm = validate_worktree_rel_path(raw)?;
+        if seen_delete.insert(norm.clone()) {
+            norm_delete.push(norm);
+        }
+    }
+    let mut seen_restore = HashSet::new();
+    let mut norm_restore = Vec::with_capacity(restore_paths.len());
+    for raw in restore_paths {
+        let norm = validate_worktree_rel_path(raw)?;
+        if seen_restore.insert(norm.clone()) {
+            norm_restore.push(norm);
+        }
+    }
+
+    for rel in &norm_delete {
+        let full = root.join(rel);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    fs::remove_dir_all(&full)?;
+                } else if let Err(err) = fs::remove_file(&full) {
+                    if fs::remove_dir(&full).is_err() {
+                        return Err(err.into());
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        let mut parent = full.parent();
+        while let Some(dir) = parent {
+            if dir == root {
+                break;
+            }
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+            parent = dir.parent();
+        }
+    }
+
+    if !norm_restore.is_empty() {
+        for rel in &norm_restore {
+            let segments: Vec<&str> = rel.split('/').collect();
+            let mut ancestor = root.to_path_buf();
+            for seg in &segments[..segments.len().saturating_sub(1)] {
+                ancestor.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&ancestor)
+                    && !meta.is_dir()
+                {
+                    fs::remove_file(&ancestor)?;
+                    break;
+                }
+            }
+            let full = root.join(rel);
+            if let Ok(meta) = fs::symlink_metadata(&full)
+                && meta.is_dir()
+            {
+                fs::remove_dir_all(&full)?;
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let tmp_index = temp.path().join("index");
+        git_command(root, &["read-tree", tree], None, Some(&tmp_index))?;
+        let mut input = Vec::new();
+        for rel in &norm_restore {
+            input.extend_from_slice(rel.as_bytes());
+            input.push(0);
+        }
+        git_command(
+            root,
+            &["checkout-index", "--force", "--stdin", "-z"],
+            Some(&input),
+            Some(&tmp_index),
+        )?;
+    }
+
+    Ok(())
+}
+
 pub fn inspect(root: &Path) -> Result<Value> {
     ensure!(root.is_absolute(), "请选择绝对路径");
     let root = git(root, &["rev-parse", "--show-toplevel"])?;
@@ -1088,6 +1244,99 @@ mod tests {
         assert!(full_from_dot.contains("dir_a/a.txt"));
         assert!(full_from_dot.contains("dir_b/b.txt"));
         assert!(full_from_dot.contains("dir_ab/sibling.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_paths_from_tree_preserves_real_index_and_untouched_files() -> Result<()> {
+        let dir = init_repo()?;
+        let root = dir.path();
+        fs::write(root.join("keep.txt"), "base-keep\n")?;
+        fs::write(root.join("staged.txt"), "base-staged\n")?;
+        fs::write(root.join("target.txt"), "base-target\n")?;
+        fs::write(root.join("deleted.txt"), "base-deleted\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "seed"])?;
+
+        // User pre-existing dirty & staged changes.
+        fs::write(root.join("staged.txt"), "user-staged\n")?;
+        git(root, &["add", "staged.txt"])?;
+        fs::write(root.join("staged.txt"), "user-staged-worktree\n")?;
+        fs::write(root.join("keep.txt"), "user-keep\n")?;
+        fs::write(root.join("target.txt"), "user-pre-target\n")?;
+        fs::write(root.join("user_untracked.txt"), "stay\n")?;
+
+        let index_before = git(root, &["write-tree"])?;
+        let before_tree = snapshot_working_tree(root)?;
+
+        // Direct task edits target.txt, deletes deleted.txt, adds nested/added.txt.
+        fs::write(root.join("target.txt"), "task-target\n")?;
+        fs::remove_file(root.join("deleted.txt"))?;
+        fs::create_dir_all(root.join("nested/sub"))?;
+        fs::write(root.join("nested/sub/added.txt"), "added\n")?;
+
+        restore_paths_from_tree(
+            root,
+            &before_tree,
+            &["target.txt".into(), "deleted.txt".into()],
+            &["nested/sub/added.txt".into()],
+        )?;
+
+        assert_eq!(fs::read_to_string(root.join("target.txt"))?, "user-pre-target\n");
+        assert_eq!(fs::read_to_string(root.join("deleted.txt"))?, "base-deleted\n");
+        assert!(!root.join("nested/sub/added.txt").exists());
+        assert!(!root.join("nested").exists());
+        assert_eq!(fs::read_to_string(root.join("keep.txt"))?, "user-keep\n");
+        assert_eq!(
+            fs::read_to_string(root.join("staged.txt"))?,
+            "user-staged-worktree\n"
+        );
+        assert_eq!(fs::read_to_string(root.join("user_untracked.txt"))?, "stay\n");
+        assert_eq!(git(root, &["write-tree"])?, index_before);
+        assert_eq!(git(root, &["show", ":staged.txt"])?, "user-staged");
+        Ok(())
+    }
+
+    #[test]
+    fn export_binary_patch_scoped_and_apply_to_index_respect_scope_and_detect_conflicts()
+    -> Result<()> {
+        let dir = init_repo()?;
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "1\n2\n3\n4\n5\n")?;
+        fs::write(root.join("b.txt"), "b1\n")?;
+        git(root, &["add", "."])?;
+        git(root, &["commit", "-m", "seed"])?;
+        let base = git(root, &["rev-parse", "HEAD"])?;
+
+        let before = snapshot_working_tree(root)?;
+        fs::write(root.join("a.txt"), "1\n2\n3\n4\n5-direct\n")?;
+        fs::write(root.join("b.txt"), "b2-out-of-scope\n")?;
+        fs::write(root.join("added.txt"), "new-file\n")?;
+        let after = snapshot_working_tree(root)?;
+
+        let scope = vec!["a.txt".to_owned(), "added.txt".to_owned()];
+        let (patch, files) = export_binary_patch_scoped(root, &before, &after, Some(&scope))?;
+        assert_eq!(files, vec!["a.txt", "added.txt"]);
+
+        let wt = tempfile::tempdir()?;
+        let wt_path = wt.path().join("cand");
+        git(
+            root,
+            &["worktree", "add", "--detach", wt_path.to_str().unwrap(), &base],
+        )?;
+        apply_patch_to_index(&wt_path, &patch)?;
+        assert_eq!(
+            fs::read_to_string(wt_path.join("a.txt"))?,
+            "1\n2\n3\n4\n5-direct\n"
+        );
+        assert_eq!(fs::read_to_string(wt_path.join("b.txt"))?, "b1\n");
+        assert_eq!(fs::read_to_string(wt_path.join("added.txt"))?, "new-file\n");
+        let staged = git(&wt_path, &["diff", "--cached", "--name-only"])?;
+        assert_eq!(staged.lines().collect::<Vec<_>>(), vec!["a.txt", "added.txt"]);
+        git(
+            root,
+            &["worktree", "remove", "--force", wt_path.to_str().unwrap()],
+        )?;
         Ok(())
     }
 }

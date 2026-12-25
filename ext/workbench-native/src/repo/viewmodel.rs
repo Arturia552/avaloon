@@ -92,6 +92,18 @@ struct TaskSleepView {
     since_post_id: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskDirectSafetyView {
+    can_rollback: bool,
+    can_promote: bool,
+    rolled_back: bool,
+    promoted: bool,
+    changed_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskView<'a> {
@@ -111,6 +123,8 @@ struct TaskView<'a> {
     context_usage: Option<ContextUsage>,
     sleep: Option<TaskSleepView>,
     unread_mentions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_safety: Option<TaskDirectSafetyView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +501,36 @@ struct BuildView {
 }
 
 #[derive(Default)]
+struct DirectSafetyAcc {
+    has_snapshot: bool,
+    before_tree: Option<String>,
+    after_tree: Option<String>,
+    snapshot_paths: Option<Vec<String>>,
+    post_snapshot_files: Option<Vec<String>>,
+    saw_summary_after_snapshot: bool,
+    rolled_back: bool,
+    rolled_back_paths: Option<Vec<String>>,
+    promoted: bool,
+    promoted_paths: Option<Vec<String>>,
+}
+
+fn parse_direct_paths(value: Option<&Value>) -> Option<Vec<String>> {
+    let items = value?.as_array()?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let norm = normalize_repo_path(raw);
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[derive(Default)]
 struct TaskViewAcc {
     has_events: bool,
     duration_sum: i64,
@@ -502,6 +546,7 @@ struct TaskViewAcc {
     command_by_op: HashMap<String, usize>,
     live_change_seq: usize,
     context_usage: Option<ContextUsage>,
+    direct: DirectSafetyAcc,
 }
 
 impl TaskViewAcc {
@@ -553,6 +598,43 @@ impl TaskViewAcc {
                 if let Some(t) = text {
                     self.summary = t.trim().to_owned();
                 }
+                if self.direct.after_tree.is_some() {
+                    self.direct.saw_summary_after_snapshot = true;
+                }
+            }
+            "direct_snapshot" => {
+                self.direct.has_snapshot = true;
+                self.direct.before_tree = ev
+                    .get("beforeTree")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.direct.after_tree = ev
+                    .get("afterTree")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.direct.snapshot_paths = parse_direct_paths(ev.get("paths"));
+                if self.direct.after_tree.is_some() {
+                    self.direct.post_snapshot_files = None;
+                    self.direct.saw_summary_after_snapshot = false;
+                    self.direct.rolled_back = false;
+                    self.direct.rolled_back_paths = None;
+                    self.direct.promoted = false;
+                    self.direct.promoted_paths = None;
+                }
+            }
+            "direct_rollback" => {
+                self.direct.rolled_back = true;
+                if let Some(paths) = parse_direct_paths(ev.get("paths")) {
+                    self.direct.rolled_back_paths = Some(paths);
+                }
+            }
+            "direct_promoted" => {
+                self.direct.promoted = true;
+                if let Some(paths) = parse_direct_paths(ev.get("paths")) {
+                    self.direct.promoted_paths = Some(paths);
+                }
             }
             "reasoning" => {
                 if let Some(t) = text {
@@ -572,6 +654,14 @@ impl TaskViewAcc {
         }
 
         if let Some(files) = ev.get("files").and_then(Value::as_array) {
+            let mut snapshot_file_paths = if kind == "files"
+                && self.direct.after_tree.is_some()
+                && !self.direct.saw_summary_after_snapshot
+            {
+                Some(Vec::with_capacity(files.len()))
+            } else {
+                None
+            };
             for f in files {
                 let Some(path) = f
                     .get("path")
@@ -580,6 +670,10 @@ impl TaskViewAcc {
                 else {
                     continue;
                 };
+                let repo_path = normalize_repo_path(path);
+                if let Some(ref mut collected) = snapshot_file_paths {
+                    collected.push(repo_path.clone());
+                }
                 let file_kind = f.get("kind").and_then(Value::as_str).unwrap_or("");
                 if let Some(&idx) = self.changed_file_idx.get(path) {
                     self.changed_files[idx].kind = file_kind.to_owned();
@@ -588,10 +682,15 @@ impl TaskViewAcc {
                     self.changed_file_idx.insert(path.to_owned(), idx);
                     self.changed_files.push(ChangedFile {
                         path: path.to_owned(),
-                        repo_path: normalize_repo_path(path),
+                        repo_path,
                         kind: file_kind.to_owned(),
                     });
                 }
+            }
+            if let Some(collected) = snapshot_file_paths
+                && !collected.is_empty()
+            {
+                self.direct.post_snapshot_files = Some(collected);
             }
         }
 
@@ -650,7 +749,128 @@ impl TaskViewAcc {
         }
     }
 
-    fn finish(&self, sleep: Option<TaskSleepView>, unread_mentions: usize) -> TaskView<'_> {
+    fn direct_safety(
+        &self,
+        task: &Value,
+        req: Option<&Value>,
+        session_has_active_tasks: bool,
+        session_has_running_direct: bool,
+    ) -> Option<TaskDirectSafetyView> {
+        if task["spec"]["workspace"].as_str() != Some("direct") {
+            return None;
+        }
+        if !self.direct.has_snapshot && !self.direct.rolled_back && !self.direct.promoted {
+            return None;
+        }
+        let has_completed_snapshot =
+            self.direct.before_tree.is_some() && self.direct.after_tree.is_some();
+        let (changed_count, paths) = if let (Some(before), Some(after)) = (
+            self.direct.before_tree.as_deref(),
+            self.direct.after_tree.as_deref(),
+        ) {
+            if before == after {
+                (0, None)
+            } else if let Some(files) = self.direct.post_snapshot_files.as_ref() {
+                (files.len(), (!files.is_empty()).then(|| files.clone()))
+            } else if let Some(files) = self
+                .direct
+                .rolled_back_paths
+                .as_ref()
+                .or(self.direct.promoted_paths.as_ref())
+            {
+                (files.len(), (!files.is_empty()).then(|| files.clone()))
+            } else if self.direct.saw_summary_after_snapshot {
+                (0, None)
+            } else if !self.changed_files.is_empty() {
+                let files: Vec<String> = self
+                    .changed_files
+                    .iter()
+                    .map(|f| f.repo_path.clone())
+                    .collect();
+                (files.len(), Some(files))
+            } else if let Some(scope) = self
+                .direct
+                .snapshot_paths
+                .as_ref()
+                .filter(|p| !p.is_empty())
+            {
+                (scope.len(), Some(scope.clone()))
+            } else {
+                (1, None)
+            }
+        } else {
+            let files: Vec<String> = self
+                .changed_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            let count = files.len();
+            let listed = if !files.is_empty() {
+                Some(files)
+            } else {
+                self.direct
+                    .snapshot_paths
+                    .clone()
+                    .filter(|p| !p.is_empty())
+            };
+            (count, listed)
+        };
+
+        let enabled = task["enabled"].as_i64().unwrap_or(1) != 0;
+        let task_ready = task["state"].as_str() == Some("artifact_ready");
+        let read_only = req.is_none_or(|r| r["readOnly"] == true);
+        let exec_state = req.and_then(execution_state).unwrap_or("");
+        let display_state = req.and_then(|r| r["state"].as_str()).unwrap_or("");
+        let has_base = req
+            .and_then(|r| r["base"].as_str())
+            .is_some_and(|b| !b.trim().is_empty());
+        let blocked_terminal_or_busy = read_only
+            || matches!(
+                exec_state,
+                "building"
+                    | "delivering"
+                    | "delivery_interrupted"
+                    | "deleting"
+                    | "handing_off"
+                    | "handed_off"
+                    | "merged"
+                    | "applied"
+            );
+        let can_rollback = enabled
+            && task_ready
+            && has_completed_snapshot
+            && changed_count > 0
+            && !self.direct.rolled_back
+            && !blocked_terminal_or_busy
+            && !session_has_running_direct;
+        let can_promote = enabled
+            && task_ready
+            && has_completed_snapshot
+            && changed_count > 0
+            && !self.direct.rolled_back
+            && !self.direct.promoted
+            && !blocked_terminal_or_busy
+            && has_base
+            && exec_state != "running"
+            && !matches!(display_state, "planning" | "ready")
+            && !session_has_active_tasks;
+
+        Some(TaskDirectSafetyView {
+            can_rollback,
+            can_promote,
+            rolled_back: self.direct.rolled_back,
+            promoted: self.direct.promoted,
+            changed_count,
+            paths,
+        })
+    }
+
+    fn finish(
+        &self,
+        sleep: Option<TaskSleepView>,
+        unread_mentions: usize,
+        direct_safety: Option<TaskDirectSafetyView>,
+    ) -> TaskView<'_> {
         let failed_command_count = self.commands.iter().filter(|c| c.failed).count();
         TaskView {
             duration_sum: self.duration_sum,
@@ -667,6 +887,7 @@ impl TaskViewAcc {
             context_usage: self.context_usage,
             sleep,
             unread_mentions,
+            direct_safety,
         }
     }
 }
@@ -693,8 +914,13 @@ impl TaskAcc {
         }
     }
 
-    fn finish(&self, sleep: Option<TaskSleepView>, unread_mentions: usize) -> TaskView<'_> {
-        self.current.finish(sleep, unread_mentions)
+    fn finish(
+        &self,
+        sleep: Option<TaskSleepView>,
+        unread_mentions: usize,
+        direct_safety: Option<TaskDirectSafetyView>,
+    ) -> TaskView<'_> {
+        self.current.finish(sleep, unread_mentions, direct_safety)
     }
 }
 
@@ -1314,10 +1540,35 @@ pub(super) fn attach_snapshot_views(
     }
 
     let board_meta = load_task_board_meta(db, root, tasks)?;
+    let mut req_has_active_tasks: HashSet<String> = HashSet::new();
+    let mut req_has_running_direct: HashSet<String> = HashSet::new();
+    for task in tasks.iter() {
+        if task["enabled"].as_i64().unwrap_or(1) == 0 {
+            continue;
+        }
+        let Some(rid) = task["requirement"].as_str() else {
+            continue;
+        };
+        let state = task["state"].as_str().unwrap_or("");
+        if matches!(state, "running" | "waiting" | "sleeping") {
+            req_has_active_tasks.insert(rid.to_owned());
+        }
+        if state == "running" && task["spec"]["workspace"].as_str() == Some("direct") {
+            req_has_running_direct.insert(rid.to_owned());
+        }
+    }
     for ((task, acc), (sleep, unread_mentions)) in
         tasks.iter_mut().zip(&views.tasks).zip(board_meta)
     {
-        task["view"] = serde_json::to_value(acc.finish(sleep, unread_mentions))?;
+        let rid = task["requirement"].as_str().unwrap_or_default();
+        let req = views.req_idx.get(rid).and_then(|&idx| requirements.get(idx));
+        let direct_safety = acc.current.direct_safety(
+            task,
+            req,
+            req_has_active_tasks.contains(rid),
+            req_has_running_direct.contains(rid),
+        );
+        task["view"] = serde_json::to_value(acc.finish(sleep, unread_mentions, direct_safety))?;
     }
     for (req, acc) in requirements.iter_mut().zip(&views.requirements) {
         req["analysisSteps"] = serde_json::to_value(&acc.analysis_acc.steps)?;

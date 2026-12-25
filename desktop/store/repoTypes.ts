@@ -27,6 +27,14 @@ export type Space={
 
 export type TaskContextUsage={used:number;size:number};
 export type TaskSleepView={reason:string;waitFor:string[];sincePostId:number};
+export type TaskDirectSafety={
+  canRollback:boolean;
+  canPromote:boolean;
+  rolledBack:boolean;
+  promoted:boolean;
+  changedCount:number;
+  paths?:string[];
+};
 export type TaskAutoReview={status?:string;escalated?:boolean;trigger?:string;reason?:string};
 export type TaskChangedFile={path:string;repoPath:string;kind:string};
 export type CommandOutcome='success'|'no_match'|'cancelled'|'declined'|'failed';
@@ -41,6 +49,7 @@ export type TaskView={
   contextUsage?:TaskContextUsage;
   sleep?:TaskSleepView|null;
   unreadMentions?:number;
+  directSafety?:TaskDirectSafety|null;
 };
 export type BoardAuthorKind='coordinator'|'worker'|'user'|'system';
 export type BoardPostKind='contract'|'decision'|'question'|'answer'|'request'|'handoff'|'blocker'|'status'|'notice';

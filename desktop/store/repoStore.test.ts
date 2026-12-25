@@ -14,11 +14,12 @@ import {requirementInlineStatus} from '../components/RepoSidebar';
 import {createPeerStore,createScopedPeerRequest} from './peerStore';
 import {boardPostCursor,messageAppendBase,messageCursor,messageDelta} from './repoSnapshot';
 import {
-  applyRepoSnapshotResponse,boardAuthorLabel,boardPostKindLabel,boardPostKindTone,canReviewCandidate,
-  canWakeSleepingTask,createRepoStore,filterBoardPosts,getMessageAttachments,
+  applyRepoSnapshotResponse,boardAuthorLabel,boardPostKindLabel,boardPostKindTone,canPromoteDirectTask,
+  canReviewCandidate,canRollbackDirectTask,canWakeSleepingTask,createRepoStore,DIRECT_ROLLBACK_CONFLICT_CODE,
+  DIRECT_ROLLBACK_CONFLICT_MARKER,extractDirectRollbackConflict,filterBoardPosts,getMessageAttachments,
   getSessionBoardAttention,getTaskSpec,isControlAction,isTaskActive,isTaskSleeping,pinnedActiveBoardPosts,
   reqStateLabels,requirementStateLabel,shouldDemoteCandidateDelivery,supersededBoardPostMap,
-  type BoardPost,type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement,type TaskRow
+  type BoardPost,type RepoMessage,type RepoSnapshot,type RepoSnapshotResponse,type Requirement,type TaskDirectSafety,type TaskRow
 } from './repoStore';
 
 registerNativeEngines({FederationSnapshotStore,SnapshotEngine});
@@ -1572,6 +1573,157 @@ test('repoStore and peerStore.attentionInbox clear readonly @user reminders via 
     expect(await store.sendDiscussion('收到，继续推进',[])).toBe(true);
     expect(store.sessionAttention().hasAttention).toBe(false);
     expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1')).toBe(false);
+  }finally{
+    alive.set(false);
+  }
+});
+
+test('direct safety selectors, conflict extraction, rollback force flow, and promoteDirectTasks work end-to-end',async()=>{
+  const parsed=extractDirectRollbackConflict(
+    new Error(`无法回滚直改任务：2 个文件在任务完成后被再次修改\n${DIRECT_ROLLBACK_CONFLICT_MARKER}${JSON.stringify({
+      code:DIRECT_ROLLBACK_CONFLICT_CODE,
+      conflicts:['src/a.ts','src/b.ts','src/a.ts'],
+      detail:'存在二次修改的文件：src/a.ts, src/b.ts'
+    })}`)
+  );
+  expect(parsed).toEqual({
+    code:DIRECT_ROLLBACK_CONFLICT_CODE,
+    conflicts:['src/a.ts','src/b.ts'],
+    detail:'存在二次修改的文件：src/a.ts, src/b.ts'
+  });
+
+  const root='/repo/direct-safety';
+  let seq=1;
+  const recorded:Array<Record<string,unknown>>=[];
+  const makeDirectTask=(id:string,key:string,title:string,overrides?:Partial<TaskDirectSafety>):TaskRow=>({
+    id,requirement:'r1',plan_key:key,
+    definition:JSON.stringify({key,title,delivery:'直改',dependsOn:[],paths:['src/a.ts'],reusePaths:[],workspace:'direct'}),
+    enabled:1,ordinal:id==='t1'?0:1,state:'artifact_ready',stage:'已完成',current_attempt:'att-'+id,dir:root,error:null,
+    view:{
+      durationSum:10,startedAt:100,endedAt:110,stages:['已完成'],summary:'直改完成',latestReasoning:'',
+      changedFiles:[{path:'src/a.ts',repoPath:'src/a.ts',kind:'update'}],commands:[],failedCommandCount:0,liveChangeSeq:1,
+      sleep:null,unreadMentions:0,
+      directSafety:{
+        canRollback:true,canPromote:true,rolledBack:false,promoted:false,changedCount:1,paths:['src/a.ts'],
+        ...(overrides??{})
+      }
+    }
+  });
+
+  let currentReq:Requirement={
+    id:'r1',rev:2,goal:'直改转正与回滚',state:'completed',executionState:'completed',
+    plan:null,error:null,question:null,base:'base111',branch:'main',candidate:null,dir:null
+  };
+  let currentTasks:TaskRow[]=[
+    makeDirectTask('t1','d1','直改一'),
+    makeDirectTask('t2','d2','直改二')
+  ];
+
+  expect(canRollbackDirectTask(currentTasks[0],currentReq)).toBe(true);
+  expect(canPromoteDirectTask(currentTasks[0],currentReq)).toBe(true);
+  expect(canRollbackDirectTask(currentTasks[0],{...currentReq,readOnly:true})).toBe(false);
+  expect(canPromoteDirectTask(currentTasks[0],{...currentReq,state:'merged',executionState:'merged'})).toBe(false);
+
+  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
+    const body=rawBody as Record<string,unknown>;
+    if(route==='/projects/migrate' || route==='/projects')return [root] as T;
+    if(route==='/open' || route==='/snapshot'){
+      return {
+        seq,stateHash:'ds-'+seq,
+        repo:{root,branch:'main',head:'base111',changes:[' M src/a.ts']},
+        project:{root},spaces:[],requirements:[currentReq],tasks:currentTasks,messages:[],timeline:[],boardPosts:[]
+      } as T;
+    }
+    if(route==='/coordinator'){
+      recorded.push(body);
+      if(body.action==='rollback-direct-task'){
+        if(!body.force){
+          throw new Error(
+            `无法回滚直改任务：1 个文件在任务完成后被再次修改\n${DIRECT_ROLLBACK_CONFLICT_MARKER}${JSON.stringify({
+              code:DIRECT_ROLLBACK_CONFLICT_CODE,
+              conflicts:['src/a.ts'],
+              detail:'存在二次修改的文件：src/a.ts'
+            })}`
+          );
+        }
+        seq++;
+        currentTasks=currentTasks.map(t=>t.id===body.task?{
+          ...t,stage:'已回滚直改',
+          view:{...t.view!,directSafety:{...t.view!.directSafety!,canRollback:false,canPromote:false,rolledBack:true}}
+        }:t);
+        return {
+          delta:true,seq,stateHash:'ds-'+seq,requirement:'r1',task:body.task,rolledBackPaths:['src/a.ts'],
+          tasks:currentTasks
+        } as T;
+      }
+      if(body.action==='promote-direct'){
+        seq++;
+        const targetIds=body.task?[String(body.task)]:currentTasks.filter(t=>t.view?.directSafety?.canPromote).map(t=>t.id);
+        currentReq={...currentReq,state:'building',executionState:'building',candidate:'cand-999'};
+        currentTasks=currentTasks.map(t=>targetIds.includes(t.id)?{
+          ...t,
+          view:{...t.view!,directSafety:{...t.view!.directSafety!,canPromote:false,promoted:true}}
+        }:t);
+        return {
+          delta:true,seq,stateHash:'ds-'+seq,requirement:'r1',candidate:'cand-999',promotedTasks:targetIds,
+          requirements:[currentReq],tasks:currentTasks
+        } as T;
+      }
+    }
+    throw new Error('unexpected route '+route);
+  };
+
+  const confirmAnswers:Array<{action:string}>=[];
+  const confirmCalls:Array<{title:string;description?:string}>=[];
+  const notices:Array<{message:string;tone?:string}>=[];
+  const emptyKv={getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}};
+
+  const alive=signal(true);
+  let store!:ReturnType<typeof createRepoStore>;
+  effect(()=>{
+    if(!alive())return;
+    store=createRepoStore({
+      request,
+      storage:emptyKv,
+      notify:(message,tone)=>notices.push({message,tone}),
+      confirm:async opts=>{
+        confirmCalls.push({title:opts.title,description:opts.description});
+        return confirmAnswers.shift()??{action:'ok'};
+      }
+    });
+  });
+
+  try{
+    await waitForState(()=>!!store.snapshots()[root]);
+    await store.selectRequirement(root,'r1');
+
+    // 1) Initial confirmation canceled -> no backend call made.
+    confirmAnswers.push({action:'cancel'});
+    expect(await store.rollbackDirectTask('t1')).toBe(false);
+    expect(recorded.length).toBe(0);
+
+    // 2) Rollback hits secondary-edit conflict; user declines force -> conflict stays recorded for inline UI.
+    confirmAnswers.push({action:'ok'},{action:'cancel'});
+    expect(await store.rollbackDirectTask('t1')).toBe(false);
+    expect(recorded[0]).toMatchObject({action:'rollback-direct-task',task:'t1',expectedRev:2});
+    expect(recorded[0].force).toBeUndefined();
+    expect(store.directRollbackConflict('t1')?.conflicts).toEqual(['src/a.ts']);
+    expect(confirmCalls.at(-1)?.title).toBe('检测到二次修改冲突');
+
+    // 3) User confirms force rollback -> sends force=true, clears conflict, and updates directSafety.
+    confirmAnswers.push({action:'ok'},{action:'force'});
+    expect(await store.rollbackDirectTask('t1')).toBe(true);
+    expect(recorded.at(-1)).toMatchObject({action:'rollback-direct-task',task:'t1',force:true});
+    expect(store.directRollbackConflict('t1')).toBeNull();
+    expect(store.sessionTasksById().get('t1')?.view?.directSafety?.rolledBack).toBe(true);
+
+    // 4) Promote remaining direct task -> sends action='promote-direct' and updates candidate + directSafety.
+    confirmAnswers.push({action:'ok'});
+    expect(await store.promoteDirectTasks({task:'t2'})).toBe(true);
+    expect(recorded.at(-1)).toMatchObject({action:'promote-direct',task:'t2',expectedRev:2});
+    expect(store.selectedRequirement()?.candidate).toBe('cand-999');
+    expect(store.sessionTasksById().get('t2')?.view?.directSafety?.promoted).toBe(true);
+    expect(notices.some(n=>n.tone==='success' && n.message.includes('已转入候选'))).toBe(true);
   }finally{
     alive.set(false);
   }

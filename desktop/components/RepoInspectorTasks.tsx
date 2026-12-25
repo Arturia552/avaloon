@@ -15,7 +15,8 @@ import {
   type SymbolName,type TextViewStyles
 } from '../../shared/ui';
 import {
-  canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,isTaskActive,isTaskComplete,isTaskSleeping,taskSummary,
+  canPromoteDirectTask,canRollbackDirectTask,canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,
+  isTaskActive,isTaskComplete,isTaskSleeping,taskSummary,
   type RepoStore,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
 } from '../store/repoStore';
 import {
@@ -791,12 +792,16 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
   const r=p.repo,t=p.task;
   const spec=computed(()=>getTaskSpec(t()));
   const view=()=>t().view;
+  const directSafety=()=>view()?.directSafety??null;
   const events=computed(()=>view()!==undefined ? [] as TimelineRow[] : taskEventsFor(r,t()));
   const active=()=>isTaskActive(t().state);
   const sleeping=()=>isTaskSleeping(t().state);
   const sleepSummary=computed(()=>formatTaskSleepSummary(t()));
   const unreadMentions=()=>view()?.unreadMentions??0;
   const canWake=computed(()=>!p.muted && !r.readOnly() && !r.sessionReadOnly() && canWakeSleepingTask(t(),r.selectedRequirement()));
+  const canRollback=computed(()=>!p.muted && !r.readOnly() && !r.sessionReadOnly() && canRollbackDirectTask(t(),r.selectedRequirement()));
+  const canPromote=computed(()=>!p.muted && !r.readOnly() && !r.sessionReadOnly() && canPromoteDirectTask(t(),r.selectedRequirement()));
+  const rollbackConflict=computed(()=>r.directRollbackConflict(t().id));
   const failed=()=>['failed','inspect','resume_failed'].includes(t().state);
   const isLive=()=>t().state==='running';
   const duration=computed(()=>{
@@ -819,57 +824,114 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
     r.selectDraftTask(t());
     if(p.compact)r.closeInspector();
   };
-  return <View class="flex-row items-center gap-1">
-    <TaskStatusHint task={t()} title={spec().title} muted={p.muted}/>
-    <View role="button" focusable testID={'inspector-task-'+t().id}
-      accessibilityLabel={'查看任务 '+spec().title}
-      accessibilityHint={sleepSummary() || taskStage(t())}
-      onPress={openDetail} onLongPress={targetTask}
-      class={'flex-1 flex-row items-center px-3 py-1 rounded-[10px] bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
-      activeStyle={pressScale()}
-      style={{minWidth:0,minHeight:mobileTouchSize()??44,...pressTransition()}}>
-      <View class="flex-1" style={{minWidth:0}}>
-        <Text
-          class={p.muted?'text-muted-foreground':'text-foreground'}
-          style={{...typeScale.label,fontWeight:p.muted?400:(active() || failed())?600:500,minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
-          {spec().title}
-        </Text>
-        <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
-          <TaskWorkspaceBadge workspace={spec().workspace} mixed={p.mixedWorkspace()} testID={'inspector-task-workspace-'+t().id}/>
-          <Text class={`${typeClass.caption} `+(p.muted?'text-muted-foreground font-normal':stageToneClass(t().state))}
-            style={{minWidth:0,flexShrink:1,maxWidth:'100%'}}>
-            {taskStage(t())}
+  return <View class="gap-1">
+    <View class="flex-row items-center gap-1">
+      <TaskStatusHint task={t()} title={spec().title} muted={p.muted}/>
+      <View role="button" focusable testID={'inspector-task-'+t().id}
+        accessibilityLabel={'查看任务 '+spec().title}
+        accessibilityHint={sleepSummary() || taskStage(t())}
+        onPress={openDetail} onLongPress={targetTask}
+        class={'flex-1 flex-row items-center px-3 py-1 rounded-[10px] bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
+        activeStyle={pressScale()}
+        style={{minWidth:0,minHeight:mobileTouchSize()??44,...pressTransition()}}>
+        <View class="flex-1" style={{minWidth:0}}>
+          <Text
+            class={p.muted?'text-muted-foreground':'text-foreground'}
+            style={{...typeScale.label,fontWeight:p.muted?400:(active() || failed())?600:500,minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+            {spec().title}
           </Text>
-          <If when={unreadMentions()>0}>
-            <View testID={'inspector-task-unread-'+t().id} class="shrink-0 px-2 rounded bg-action-soft">
-              <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={tabular}>
-                {'@提及 '+unreadMentions()}
-              </Text>
-            </View>
-          </If>
-          <If when={duration()>0 || isLive()}>
-            <Text class={captionClass} style={tabular}>{formatDuration(duration(),isLive())}</Text>
-          </If>
-          <If when={fileCount()>0}>
-            <Text class={captionClass} style={tabular}>{fileCount()+' 个文件'}</Text>
+          <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+            <TaskWorkspaceBadge workspace={spec().workspace} mixed={p.mixedWorkspace()} testID={'inspector-task-workspace-'+t().id}/>
+            <If when={!!directSafety()?.rolledBack}>
+              <View testID={'inspector-task-direct-rolledback-'+t().id} class="shrink-0 px-2 rounded bg-muted/80">
+                <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>已回滚</Text>
+              </View>
+            </If>
+            <If when={!directSafety()?.rolledBack && !!directSafety()?.promoted}>
+              <View testID={'inspector-task-direct-promoted-'+t().id} class="shrink-0 px-2 rounded bg-success/12">
+                <Text class={`${typeClass.micro} font-medium text-success`}>已转入候选</Text>
+              </View>
+            </If>
+            <Text class={`${typeClass.caption} `+(p.muted?'text-muted-foreground font-normal':stageToneClass(t().state))}
+              style={{minWidth:0,flexShrink:1,maxWidth:'100%'}}>
+              {taskStage(t())}
+            </Text>
+            <If when={unreadMentions()>0}>
+              <View testID={'inspector-task-unread-'+t().id} class="shrink-0 px-2 rounded bg-action-soft">
+                <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`} style={tabular}>
+                  {'@提及 '+unreadMentions()}
+                </Text>
+              </View>
+            </If>
+            <If when={duration()>0 || isLive()}>
+              <Text class={captionClass} style={tabular}>{formatDuration(duration(),isLive())}</Text>
+            </If>
+            <If when={fileCount()>0}>
+              <Text class={captionClass} style={tabular}>{fileCount()+' 个文件'}</Text>
+            </If>
+          </View>
+          <If when={sleeping() && !!sleepSummary()}>
+            <Text testID={'inspector-task-sleep-'+t().id} class={`${typeClass.micro} text-muted-foreground pt-0.5`}
+              style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+              {sleepSummary()}
+            </Text>
           </If>
         </View>
-        <If when={sleeping() && !!sleepSummary()}>
-          <Text testID={'inspector-task-sleep-'+t().id} class={`${typeClass.micro} text-muted-foreground pt-0.5`}
-            style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
-            {sleepSummary()}
-          </Text>
+      </View>
+      <If when={canWake()}>
+        <View testID={'inspector-wake-task-'+t().id} class="shrink-0">
+          <Action variant="tonal" size="sm" compact touch={p.compact} label="唤醒"
+            busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),t().id)}
+            busyLabel="唤醒中"
+            onPress={()=>void r.wakeTask(t().id)}/>
+        </View>
+      </If>
+    </View>
+    <If when={canRollback() || canPromote()}>
+      <View testID={'inspector-direct-actions-'+t().id} class="flex-row flex-wrap items-center gap-2 pl-9 pr-2 pb-1">
+        <If when={canPromote()}>
+          <View testID={'inspector-promote-direct-'+t().id}>
+            <Action variant="tonal" size="sm" compact touch={p.compact} label="转入候选"
+              disabled={r.busy()}
+              busy={r.actionBusy('promote-direct',r.activeRepo(),r.requirement(),t().id)}
+              busyLabel="转正中"
+              onPress={()=>{hapticImpact('light');void r.promoteDirectTasks({task:t().id});}}/>
+          </View>
+        </If>
+        <If when={canRollback()}>
+          <View testID={'inspector-rollback-direct-'+t().id}>
+            <Action variant="danger-chip" size="sm" compact touch={p.compact} label="回滚直改"
+              disabled={r.busy()}
+              busy={r.actionBusy('rollback-direct-task',r.activeRepo(),r.requirement(),t().id)}
+              busyLabel="回滚中"
+              onPress={()=>{hapticImpact('medium');void r.rollbackDirectTask(t().id);}}/>
+          </View>
         </If>
       </View>
-    </View>
-    <If when={canWake()}>
-      <View testID={'inspector-wake-task-'+t().id} class="shrink-0">
-        <Action variant="tonal" size="sm" compact touch={p.compact} label="唤醒"
-          busy={r.actionBusy('wake-task',r.activeRepo(),r.requirement(),t().id)}
-          busyLabel="唤醒中"
-          onPress={()=>void r.wakeTask(t().id)}/>
-      </View>
     </If>
+    <If when={rollbackConflict()}>{conflict=><View testID={'inspector-direct-conflict-'+t().id}
+      class="ml-9 mr-2 mb-1 rounded-[10px] bg-destructive/10 px-3 py-2 gap-1"
+      style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
+      <Text class={`${typeClass.caption} font-semibold text-destructive`}>
+        {'检测到 '+conflict().conflicts.length+' 个文件存在二次修改冲突'}
+      </Text>
+      <If when={conflict().conflicts.length>0}>
+        <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
+          {conflict().conflicts.slice(0,4).join('\n')+(conflict().conflicts.length>4?`\n… 等共 ${conflict().conflicts.length} 个文件`:'')}
+        </Text>
+      </If>
+      <View class="flex-row flex-wrap items-center gap-2 pt-1">
+        <View testID={'inspector-force-rollback-direct-'+t().id}>
+          <Action variant="danger" size="sm" compact touch={p.compact} label="强制回滚"
+            disabled={r.busy()}
+            busy={r.actionBusy('rollback-direct-task',r.activeRepo(),r.requirement(),t().id)}
+            busyLabel="回滚中"
+            onPress={()=>{hapticImpact('medium');void r.rollbackDirectTask(t().id,{force:true,skipConfirm:true});}}/>
+        </View>
+        <Action variant="subtle" size="sm" compact touch={p.compact} label="取消"
+          onPress={()=>r.clearDirectRollbackConflict(t().id)}/>
+      </View>
+    </View>}</If>
   </View>;
 }
 
@@ -1058,6 +1120,15 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
     return parts.join('，');
   };
   const workspaceMode=computed(()=>taskWorkspace(spec().workspace));
+  const directSafety=()=>view()?.directSafety??null;
+  const canRollbackDirect=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canRollbackDirectTask(t(),r.selectedRequirement()));
+  const canPromoteDirect=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canPromoteDirectTask(t(),r.selectedRequirement()));
+  const directConflict=computed(()=>r.directRollbackConflict(t().id));
+  const promoteError=computed(()=>{
+    const err=r.directPromoteError();
+    if(!err)return null;
+    return !err.task || err.task===t().id?err:null;
+  });
   const showWorkspaceBadge=computed(()=>shouldShowWorkspaceBadge(spec().workspace,p.mixedWorkspace()));
   const canViewDiff=()=>isTaskDiffable(t());
   const showStopIcon=()=>!r.sessionReadOnly() && r.mobile && compact() && !!t().enabled && active();
@@ -1174,6 +1245,101 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             </Text>
           </View>
         </If>
+
+        <If when={workspaceMode()==='direct' && directSafety()}>{safety=><View testID="task-direct-safety-card"
+          class={`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
+          style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
+          <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+            <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+              <StatusDot tone={safety().rolledBack?'muted':safety().promoted?'success':'warning'}/>
+              <Text class={`flex-1 ${typeClass.caption} font-semibold text-foreground`} style={{minWidth:0}}>
+                {safety().rolledBack
+                  ? '直改已回滚'
+                  : safety().promoted
+                    ? '直改已转入候选'
+                    : '主工作区直改安全网'}
+              </Text>
+            </View>
+            <If when={safety().changedCount>0}>
+              <Text class={captionClass} style={tabular}>{safety().changedCount+' 个文件'}</Text>
+            </If>
+          </View>
+          <Text class={`${typeClass.caption} text-muted-foreground`} style={{userSelect:'text'}}>
+            {safety().rolledBack
+              ? `已按任务范围恢复 ${safety().changedCount} 个文件至执行前快照，未影响其余未提交改动。`
+              : safety().promoted
+                ? (canRollbackDirect()
+                  ? '直改改动已应用至隔离候选工作区并进入验证/审查。如需清理主工作区以便快速合并，仍可回滚直改。'
+                  : '直改改动已应用至隔离候选工作区并进入验证/审查流程。')
+                : safety().changedCount>0
+                  ? '可按任务路径范围一键回滚至执行前快照（保留其余未提交改动），或转入隔离候选工作区执行验证与 AI 审查。'
+                  : '本次直改任务未产生可回滚或转正的文件改动。'}
+          </Text>
+          <If when={(safety().paths?.length??0)>0}>
+            <Text class={`${typeClass.micro} text-muted-foreground`} style={{...codeFont,userSelect:'text'}}>
+              {safety().paths!.slice(0,4).join('、')+(safety().paths!.length>4?` 等 ${safety().paths!.length} 个路径`:'')}
+            </Text>
+          </If>
+          <If when={canPromoteDirect() || canRollbackDirect()}>
+            <View class="flex-row flex-wrap items-center gap-2 pt-1">
+              <If when={canPromoteDirect()}>
+                <View testID="task-detail-promote-direct">
+                  <Action variant="primary" size="sm" compact touch={compact()} label="转入候选"
+                    disabled={r.busy()}
+                    busy={r.actionBusy('promote-direct',r.activeRepo(),r.requirement(),t().id)}
+                    busyLabel="转正中"
+                    onPress={()=>{hapticImpact('light');void r.promoteDirectTasks({task:t().id});}}/>
+                </View>
+              </If>
+              <If when={canRollbackDirect()}>
+                <View testID="task-detail-rollback-direct">
+                  <Action variant="danger" size="sm" compact touch={compact()} label="回滚直改"
+                    disabled={r.busy()}
+                    busy={r.actionBusy('rollback-direct-task',r.activeRepo(),r.requirement(),t().id)}
+                    busyLabel="回滚中"
+                    onPress={()=>{hapticImpact('medium');void r.rollbackDirectTask(t().id);}}/>
+                </View>
+              </If>
+            </View>
+          </If>
+          <If when={directConflict()}>{conflict=><View testID="task-detail-direct-conflict"
+            class="rounded-lg bg-destructive/10 px-3 py-2 gap-1"
+            style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
+            <Text class={`${typeClass.caption} font-semibold text-destructive`}>
+              {'检测到 '+conflict().conflicts.length+' 个文件在直改后被再次修改'}
+            </Text>
+            <If when={conflict().conflicts.length>0}>
+              <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
+                {conflict().conflicts.join('\n')}
+              </Text>
+            </If>
+            <View class="flex-row flex-wrap items-center gap-2 pt-1">
+              <View testID="task-detail-force-rollback-direct">
+                <Action variant="danger" size="sm" compact touch={compact()} label="强制回滚"
+                  disabled={r.busy()}
+                  busy={r.actionBusy('rollback-direct-task',r.activeRepo(),r.requirement(),t().id)}
+                  busyLabel="回滚中"
+                  onPress={()=>{hapticImpact('medium');void r.rollbackDirectTask(t().id,{force:true,skipConfirm:true});}}/>
+              </View>
+              <Action variant="subtle" size="sm" compact touch={compact()} label="保留本地改动"
+                onPress={()=>r.clearDirectRollbackConflict(t().id)}/>
+            </View>
+          </View>}</If>
+          <If when={promoteError()}>{err=><View testID="task-detail-direct-promote-error"
+            class="rounded-lg bg-destructive/10 px-3 py-2 gap-1"
+            style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
+            <Text class={`${typeClass.caption} font-semibold text-destructive`}>{err().title}</Text>
+            <If when={err().conflicts.length>0}>
+              <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
+                {err().conflicts.join('\n')}
+              </Text>
+            </If>
+            <View class="flex-row items-center pt-1">
+              <Action variant="subtle" size="sm" compact touch={compact()} label="关闭提示"
+                onPress={()=>r.clearDirectPromoteError()}/>
+            </View>
+          </View>}</If>
+        </View>}</If>
 
         <If when={r.sessionReadOnly()}>
           <View testID="inspector-tasks-readonly-hint"
@@ -1526,6 +1692,12 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
 
   const readyCount=computed(()=>activeTasks().filter(t=>isTaskComplete(t.state)).length);
   const sleepingCount=computed(()=>activeTasks().filter(t=>isTaskSleeping(t.state)).length);
+  const promotableDirectTasks=computed(()=>
+    !r.readOnly() && !r.sessionReadOnly()
+      ? activeTasks().filter(t=>canPromoteDirectTask(t,req()))
+      : []
+  );
+  const promoteSessionError=computed(()=>r.directPromoteError());
 
   return <If when={selectedTask()} else={
     <AppScroll class="flex-1">
@@ -1545,10 +1717,36 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
           <View class="gap-1">
             <View class="flex-row items-center justify-between gap-2 px-3 pb-1">
               <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>执行任务</Text>
-              <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
-                {sleepingCount()>0?`${readyCount()}/${activeTasks().length} · ${sleepingCount()} 休眠`:`${readyCount()}/${activeTasks().length}`}
-              </Text>
+              <View class="flex-row items-center gap-2">
+                <If when={promotableDirectTasks().length>=2}>
+                  <View testID="inspector-promote-all-direct">
+                    <Action variant="tonal" size="sm" compact touch={compact()}
+                      label={'全部直改转入候选 ('+promotableDirectTasks().length+')'}
+                      disabled={r.busy()}
+                      busy={r.actionBusy('promote-direct',r.activeRepo(),r.requirement())}
+                      busyLabel="转正中"
+                      onPress={()=>{hapticImpact('light');void r.promoteDirectTasks();}}/>
+                  </View>
+                </If>
+                <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
+                  {sleepingCount()>0?`${readyCount()}/${activeTasks().length} · ${sleepingCount()} 休眠`:`${readyCount()}/${activeTasks().length}`}
+                </Text>
+              </View>
             </View>
+            <If when={promoteSessionError()}>{err=><View testID="inspector-direct-promote-error"
+              class="mx-2 mb-1 rounded-[10px] bg-destructive/10 px-3 py-2 gap-1"
+              style={{borderWidth:1,borderColor:color.tintDangerBorder,minWidth:0}}>
+              <Text class={`${typeClass.caption} font-semibold text-destructive`}>{err().title}</Text>
+              <If when={err().conflicts.length>0}>
+                <Text class={`${typeClass.micro} text-foreground/90`} style={{...codeFont,userSelect:'text'}}>
+                  {err().conflicts.join('\n')}
+                </Text>
+              </If>
+              <View class="flex-row items-center pt-1">
+                <Action variant="subtle" size="sm" compact touch={compact()} label="关闭"
+                  onPress={()=>r.clearDirectPromoteError()}/>
+              </View>
+            </View>}</If>
             <Each of={activeTasks()} key={t=>t.id}>
               {t=><TaskListRow repo={r} task={t} now={p.now} compact={compact()} mixedWorkspace={mixedWorkspace}/>}
             </Each>

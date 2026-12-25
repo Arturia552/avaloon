@@ -7,11 +7,12 @@ pub(super) enum CandidateAction {
     Rebase { head: String },
     Verify,
     Resume,
+    PromoteDirect,
 }
 
 impl CandidateAction {
     fn replays_verification(&self) -> bool {
-        matches!(self, Self::Verify | Self::Resume)
+        matches!(self, Self::Verify | Self::Resume | Self::PromoteDirect)
     }
 }
 
@@ -1313,15 +1314,19 @@ pub(super) fn candidate(
                 PathBuf::from(field(&r, "dir")?)
             };
             let scope = build_attempt.clone();
-            let event = db.query_row(
-                "SELECT event FROM timeline WHERE requirement=? AND json_extract(event,'$.kind') IN ('verification','stage') AND json_extract(event,'$.command') IS NOT NULL AND json_extract(event,'$.candidate')=? AND json_extract(event,'$.rev')=? ORDER BY id DESC LIMIT 1",
-                params![s, sha, rev], |row| row.get::<_, Value>(0),
-            ).optional()?;
-            let tests = event.as_ref().map(CandidateTests::replay).transpose()?;
-            let (reason, stage) = if matches!(action, CandidateAction::Resume) {
-                ("恢复候选", "恢复候选处理")
+            let tests = if matches!(action, CandidateAction::PromoteDirect) {
+                None
             } else {
-                ("手动重验", "重新验证候选")
+                let event = db.query_row(
+                    "SELECT event FROM timeline WHERE requirement=? AND json_extract(event,'$.kind') IN ('verification','stage') AND json_extract(event,'$.command') IS NOT NULL AND json_extract(event,'$.candidate')=? AND json_extract(event,'$.rev')=? ORDER BY id DESC LIMIT 1",
+                    params![s, sha, rev], |row| row.get::<_, Value>(0),
+                ).optional()?;
+                event.as_ref().map(CandidateTests::replay).transpose()?
+            };
+            let (reason, stage) = match action {
+                CandidateAction::Resume => ("恢复候选", "恢复候选处理"),
+                CandidateAction::PromoteDirect => ("直改转正", "验证转正候选"),
+                _ => ("手动重验", "重新验证候选"),
             };
             log(db,s,None,Some(&build_attempt),&json!({"kind":"delivery_reason","text":reason}))?;
             if missing_dir {
@@ -1652,6 +1657,7 @@ pub(super) fn candidate(
                         | CandidateAction::Resolve
                         | CandidateAction::Verify
                         | CandidateAction::Resume
+                        | CandidateAction::PromoteDirect
                 ) {
                 review::claim(db, &s, &build_attempt)?
             } else {
