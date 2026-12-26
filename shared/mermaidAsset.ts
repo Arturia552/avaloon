@@ -1,4 +1,4 @@
-import mermaidAssetUrl from '../assets/canvas/mermaid.min.js?url';
+import mermaidAssetUrl from '../mobile/assets/canvas/mermaid.min.js?url';
 
 export const MERMAID_ASSET_URL=mermaidAssetUrl;
 
