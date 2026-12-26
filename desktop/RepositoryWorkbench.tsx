@@ -599,12 +599,12 @@ export function RepositoryWorkbench(p:{
         if(!alive || dockDisposed)return;
         anim=Animated.sequence([
           Animated.parallel([
-            Animated.timing(inspectorNudgeX,{toValue:target.dx,duration:70,easing:'easeOut'}),
-            Animated.timing(inspectorNudgeY,{toValue:target.dy,duration:70,easing:'easeOut'})
+            Animated.timing(inspectorNudgeX,{toValue:target.dx,duration:50,easing:'easeOut'}),
+            Animated.timing(inspectorNudgeY,{toValue:target.dy,duration:50,easing:'easeOut'})
           ]),
           Animated.parallel([
-            Animated.spring(inspectorNudgeX,{toValue:0,...spring.snappy}),
-            Animated.spring(inspectorNudgeY,{toValue:0,...spring.snappy})
+            Animated.spring(inspectorNudgeX,{toValue:0,stiffness:620,damping:34,mass:0.75}),
+            Animated.spring(inspectorNudgeY,{toValue:0,stiffness:620,damping:34,mass:0.75})
           ])
         ]);
         void anim.start();
@@ -1280,6 +1280,7 @@ export function RepositoryWorkbench(p:{
                     dockedInspectorOpen={showDock}
                     mobileAgentSheetOpen={mobileAgentSheetOpen}
                     mobileOptionsSheetOpen={mobileOptionsSheetOpen}
+                    pet={p.pet}
                     onPreview={openPreview}
                     autoFocusBlocked={()=>!!previewRequest() || !!p.autoFocusBlocked?.()}/>
                 </MotionScope>
@@ -1419,8 +1420,10 @@ export function RepositoryWorkbench(p:{
             if(e.open)return;
             r.closeInspector();
           }} accessibilityLabel="检查器">
-          <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
-            pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
+          <View class="flex-1" style={{minHeight:0,...(reduceMotion() || !p.pet?{}:{transform:[{translateX:inspectorNudgeX},{translateY:inspectorNudgeY}]})}}>
+            <RepoInspector repo={r} docked={false} defaultTab={lastInspectorTab} canRetro={canRetro} onOpenRetro={p.onOpenRetro} onOpenPreview={openPreview}
+              pendingMemoryCount={pendingMemoryCount} onOpenRepoMemory={openRepoMemoryAuto} onPromoteToMemory={p.onPromoteToMemory}/>
+          </View>
         </AppSheet>
       }>
         <MobileEdgeDrawer side="right"

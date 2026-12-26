@@ -49,6 +49,7 @@ import {
   PetTrailCanvas
 } from '../../shared/ui/PetCanvas';
 import type {PetStore} from '../store/petStore';
+import {feedPetFromClipboard} from './PetInteractionSheet';
 
 export type PetStageOverlayProps={
   store:PetStore;
@@ -213,6 +214,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
       {label:'打开耳语与猫灵手账',onSelect:()=>p.store.openInteraction('whisper')},
       {label:'查看叼回的纸条',onSelect:()=>p.store.openInteraction('gifts')},
       {label:'派猫灵去仓库溜达',disabled:untracked(p.store.foraging) || !untracked(p.store.activeRepo),onSelect:()=>void p.store.forage(true)},
+      {label:'投喂剪贴板内容',disabled:untracked(p.store.thinking),onSelect:()=>void feedPetFromClipboard(p.store)},
       {type:'separator'},
       modeItem('active'),
       modeItem('edge'),
@@ -312,7 +314,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
         }}>
         <PetSprite
           frame={p.store.frame}
-          accessories={()=>p.store.profile().accessories}
+          accessories={p.store.equippedAccessories}
           feedHover={feedHover}
           paused={()=>!active() || lifecycle()!=='active'}/>
       </View>

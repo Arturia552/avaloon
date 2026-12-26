@@ -16,6 +16,7 @@ pub(super) const MAX_GIFTS_LIMIT: i64 = 20;
 pub(super) const MAX_DIARY_LIMIT: i64 = 30;
 pub(super) const MAX_WHISPER_CHARS: usize = 500;
 pub(super) const MAX_FEED_CHARS: usize = 3_000;
+pub(super) const MAX_PET_NAME_CHARS: usize = 24;
 
 /// Normalizes any model or legacy mood string onto the authoritative 9-mood wire vocabulary.
 pub(super) fn normalize_mood(raw: &str) -> &'static str {
@@ -122,7 +123,7 @@ fn clamp_trait(value: f64, default: f64) -> f64 {
 /// Normalized personality trait dimensions (`0.0..=1.0`) evolved across sessions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub(super) struct PetTraits {
+pub(crate) struct PetTraits {
     pub curiosity: f64,
     pub playfulness: f64,
     pub diligence: f64,
@@ -176,6 +177,8 @@ pub(super) struct PetProfile {
     pub quirks: Vec<String>,
     pub accessories: Vec<String>,
     pub active_accessory: Option<String>,
+    #[serde(default)]
+    pub equipped_accessories: Vec<String>,
     pub last_ai_at: i64,
     pub quota: PetQuotaStatus,
     pub updated_at: i64,
@@ -289,6 +292,11 @@ pub(super) enum PetInteractKind {
     Drag,
     Mode,
     GiftAck,
+    Rename,
+    Equip,
+    GiftDelete,
+    GiftsClearAcked,
+    DiaryDelete,
 }
 
 impl PetInteractKind {
@@ -299,9 +307,86 @@ impl PetInteractKind {
             "drag" => Some(Self::Drag),
             "mode" => Some(Self::Mode),
             "gift_ack" => Some(Self::GiftAck),
+            "rename" => Some(Self::Rename),
+            "equip" => Some(Self::Equip),
+            "gift_delete" => Some(Self::GiftDelete),
+            "gifts_clear_acked" => Some(Self::GiftsClearAcked),
+            "diary_delete" => Some(Self::DiaryDelete),
             _ => None,
         }
     }
+}
+
+/// Portable pet profile fields included in cross-PC handoff packages.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ExportedPetProfile {
+    pub name: String,
+    pub mood: String,
+    pub bond: i64,
+    pub stage: i64,
+    pub traits: PetTraits,
+    pub quirks: Vec<String>,
+    pub accessories: Vec<String>,
+    pub active_accessory: Option<String>,
+    pub equipped_accessories: Vec<String>,
+    pub updated_at: i64,
+}
+
+/// Portable repository impression fields included in cross-PC handoff packages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ExportedPetImpression {
+    pub summary: String,
+    pub familiarity: i64,
+    pub language_hint: String,
+    pub forage_cursor: i64,
+    pub last_seen_at: i64,
+    pub last_forage_at: i64,
+    pub updated_at: i64,
+}
+
+/// Portable gift record included in cross-PC handoff packages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExportedPetGift {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub note: String,
+    pub file_path: Option<String>,
+    pub line: Option<i64>,
+    pub quote_text: Option<String>,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub acked: bool,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+/// Portable diary entry included in cross-PC handoff packages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExportedPetDiaryEntry {
+    pub id: String,
+    #[serde(default)]
+    pub repo_scoped: bool,
+    pub mood: String,
+    pub text: String,
+    pub source: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+/// Cross-PC handoff snapshot carrying pet evolution, repo impression, gifts, and diary.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ExportedPetSnapshot {
+    pub profile: Option<ExportedPetProfile>,
+    pub impression: Option<ExportedPetImpression>,
+    pub gifts: Vec<ExportedPetGift>,
+    pub diary: Vec<ExportedPetDiaryEntry>,
 }
 
 /// Event trigger accepted by `POST /pet/think`.

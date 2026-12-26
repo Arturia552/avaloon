@@ -9,7 +9,8 @@ import {
   untracked,
   type Bounds,
   type ContextMenuEvent,
-  type PressEvent
+  type PressEvent,
+  type Signal
 } from 'nsh';
 import {
   Menu as DesktopMenu,
@@ -20,7 +21,12 @@ import {
   type MenuItem,
   type WindowRef
 } from 'nsh/desktop';
-import {petFocusModeLabel,type PetFocusMode,type PetLandmark} from '../../shared/pet';
+import {
+  petFocusModeLabel,
+  type PetDesktopWindowRect,
+  type PetFocusMode,
+  type PetLandmark
+} from '../../shared/pet';
 import {Action,IconButton,StatusDot,popupSurface,radius,space,typeClass} from '../../shared/ui';
 import {
   PET_SPRITE_ANCHOR_X,
@@ -44,6 +50,7 @@ export type PetFloatingWindowProps={
   store:PetStore;
   mainWindowBounds:()=>Bounds|null;
   mainWindowVisible:()=>boolean;
+  activeDisplayId?:Signal<string|null>;
   attention?:()=>PetFloatingAttention|null;
   onDismissAttention?:()=>void;
   onRecallMain:(target?:{root?:string;requirement?:string})=>void;
@@ -56,6 +63,12 @@ const HITBOX_H=70;
 const CARD_MAX_W=284;
 const SENSOR_POLL_MS=140;
 const IDLE_FORAGE_THRESHOLD_MS=300_000;
+const DRAG_CROSS_MARGIN=12;
+const DRAG_CROSS_COOLDOWN_MS=240;
+const AUTO_CROSS_COOLDOWN_MS=2_200;
+const EDGE_WALK_HOLD_MS=320;
+const FOLLOW_DISPLAY_HOLD_MS=1_600;
+const STANDALONE_CANVAS_TITLE_MARKER='Avalonz 画布';
 
 function clamp(v:number,min:number,max:number):number{
   if(!Number.isFinite(v))return min;
@@ -69,25 +82,92 @@ function boundsIntersect(a:Bounds,b:Bounds):boolean{
     && a.origin.y+a.size.height>b.origin.y;
 }
 
-/** Selects the active display workArea (excluding taskbar) matching the main window or primary screen. */
-export function resolveTargetDisplayWorkArea(all:readonly Display[],mainBounds:Bounds|null):Bounds{
-  if(!all.length)return FALLBACK_WORK_AREA;
+function pointInBounds(x:number,y:number,b:Bounds):boolean{
+  return x>=b.origin.x && x<b.origin.x+b.size.width
+    && y>=b.origin.y && y<b.origin.y+b.size.height;
+}
+
+/** Identifies Avalonz standalone canvas windows so the floating pet can perch on their top edge. */
+export function isStandaloneCanvasWindowTitle(title?:string|null):boolean{
+  return typeof title==='string' && title.includes(STANDALONE_CANVAS_TITLE_MARKER);
+}
+
+/** Checks whether a Win32 foreground window is eligible for floating pet top-edge perching. */
+export function isPerchableForegroundWindow(
+  fg:PetDesktopWindowRect|null|undefined
+):fg is PetDesktopWindowRect{
+  if(!fg || fg.minimized || fg.width<160 || fg.height<48)return false;
+  return !fg.isOwnProcess || isStandaloneCanvasWindowTitle(fg.title);
+}
+
+/** Finds the display containing screen point `(x, y)` (preferring visibleBounds over full bounds). */
+export function resolveDisplayAtPoint(all:readonly Display[],x:number,y:number):Display|null{
+  if(!all.length || !Number.isFinite(x) || !Number.isFinite(y))return null;
+  return all.find(d=>pointInBounds(x,y,d.visibleBounds))
+    ?? all.find(d=>pointInBounds(x,y,d.bounds))
+    ?? null;
+}
+
+/** Resolves the active display matching preferredDisplayId, main window center, or primary screen. */
+export function resolveTargetDisplay(
+  all:readonly Display[],
+  mainBounds:Bounds|null,
+  preferredDisplayId?:string|null
+):Display|null{
+  if(!all.length)return null;
+  if(preferredDisplayId){
+    const preferred=all.find(d=>d.id===preferredDisplayId);
+    if(preferred)return preferred;
+  }
   if(mainBounds && mainBounds.size.width>0 && mainBounds.size.height>0){
     const cx=mainBounds.origin.x+mainBounds.size.width*0.5;
     const cy=mainBounds.origin.y+mainBounds.size.height*0.5;
-    const hit=all.find(d=>
-      cx>=d.bounds.origin.x && cx<d.bounds.origin.x+d.bounds.size.width
-      && cy>=d.bounds.origin.y && cy<d.bounds.origin.y+d.bounds.size.height
-    );
-    if(hit)return hit.visibleBounds;
+    const hit=resolveDisplayAtPoint(all,cx,cy);
+    if(hit)return hit;
   }
-  const primary=all.find(d=>d.primary)??all[0];
-  return primary?.visibleBounds??FALLBACK_WORK_AREA;
+  return all.find(d=>d.primary)??all[0]??null;
+}
+
+/** Selects the active display workArea (excluding taskbar) matching preferred display, main window, or primary screen. */
+export function resolveTargetDisplayWorkArea(
+  all:readonly Display[],
+  mainBounds:Bounds|null,
+  preferredDisplayId?:string|null
+):Bounds{
+  return resolveTargetDisplay(all,mainBounds,preferredDisplayId)?.visibleBounds??FALLBACK_WORK_AREA;
+}
+
+function clipWindowToLocalLandmark(id:string,rect:Bounds,area:Bounds):PetLandmark|null{
+  if(!boundsIntersect(rect,area))return null;
+  const ox=area.origin.x;
+  const oy=area.origin.y;
+  const left=Math.max(rect.origin.x,ox);
+  const right=Math.min(rect.origin.x+rect.size.width,ox+area.size.width);
+  const width=right-left;
+  if(width<120)return null;
+  if(rect.origin.y<oy+44 || rect.origin.y>oy+area.size.height-48)return null;
+  const localY=clamp(rect.origin.y-oy,52,Math.max(52,area.size.height-48));
+  const localH=Math.max(48,Math.min(rect.size.height,area.size.height-localY));
+  return {
+    id,
+    kind:'external-window',
+    x:left-ox,
+    y:localY,
+    width,
+    height:localH
+  };
 }
 
 /** Seamlessly transitions the pet from main window coordinates out to the desktop overlay window. */
-export function escapePetToDesktop(store:PetStore,mainBounds:Bounds|null){
-  const area=resolveTargetDisplayWorkArea(untracked(displays),mainBounds);
+export function escapePetToDesktop(
+  store:PetStore,
+  mainBounds:Bounds|null,
+  activeDisplayId?:Signal<string|null>
+){
+  const all=untracked(displays);
+  const targetDisplay=resolveTargetDisplay(all,mainBounds);
+  const area=targetDisplay?.visibleBounds??FALLBACK_WORK_AREA;
+  activeDisplayId?.set(targetDisplay?.id??null);
   const frame=untracked(store.frame);
   const screenX=mainBounds && mainBounds.size.width>0
     ? mainBounds.origin.x+frame.x
@@ -115,11 +195,17 @@ export function escapePetToDesktop(store:PetStore,mainBounds:Bounds|null){
 }
 
 /** Seamlessly transitions the pet from desktop overlay coordinates back into the Avalonz main window. */
-export function returnPetToMainWindow(store:PetStore,mainBounds:Bounds|null){
-  const area=resolveTargetDisplayWorkArea(untracked(displays),mainBounds);
+export function returnPetToMainWindow(
+  store:PetStore,
+  mainBounds:Bounds|null,
+  activeDisplayId?:Signal<string|null>
+){
+  const preferredId=activeDisplayId?untracked(activeDisplayId):null;
+  const area=resolveTargetDisplayWorkArea(untracked(displays),mainBounds,preferredId);
   const frame=untracked(store.frame);
   store.setEscaped(false);
   store.setLandmarks([]);
+  activeDisplayId?.set(null);
   if(mainBounds && mainBounds.size.width>120 && mainBounds.size.height>120){
     const targetX=clamp(area.origin.x+frame.x-mainBounds.origin.x,48,mainBounds.size.width-48);
     const targetY=clamp(area.origin.y+frame.y-mainBounds.origin.y,72,mainBounds.size.height-12);
@@ -141,15 +227,66 @@ export function returnPetToMainWindow(store:PetStore,mainBounds:Bounds|null){
 /** Windows system-level transparent click-through floating overlay window hosting the escaped pet. */
 export function PetFloatingWindow(p:PetFloatingWindowProps){
   let overlayWin:WindowRef|undefined;
+  const localDisplayId=signal<string|null>(null);
+  const activeDisplayId=p.activeDisplayId??localDisplayId;
   const dragging=signal(false);
   let dragStartX=0;
   let dragStartY=0;
+  let dragSensorOffsetX=0;
+  let dragSensorOffsetY=0;
+  let dragUsingSensor=false;
+  let lastDisplaySwitchAt=0;
+  let pendingEdgeDir:-1|0|1=0;
+  let pendingEdgeSince=0;
+  let pendingFollowDisplayId:string|null=null;
+  let pendingFollowSince=0;
   let disposed=false;
   cleanup(()=>{disposed=true;overlayWin=undefined;});
 
-  const workArea=computed(()=>resolveTargetDisplayWorkArea(displays(),p.mainWindowBounds()));
+  const activeDisplay=computed(()=>resolveTargetDisplay(displays(),p.mainWindowBounds(),activeDisplayId()));
+  const workArea=computed(()=>activeDisplay()?.visibleBounds??FALLBACK_WORK_AREA);
   const sensorActive=computed(()=>desktopAvailable && p.store.escaped() && p.store.enabled() && p.store.focusMode()!=='hidden');
   const windowOpen=computed(()=>sensorActive() && !p.store.fullscreenDuck());
+
+  function switchOverlayDisplay(
+    nextDisplay:Display,
+    nextLocalX:number,
+    nextLocalY:number,
+    opts?:{pose?:'dragged'|'hop'|'peek';tossVx?:number;tossVy?:number}
+  ){
+    const nextArea=nextDisplay.visibleBounds;
+    const clampedX=clamp(nextLocalX,48,Math.max(64,nextArea.size.width-48));
+    const clampedY=clamp(nextLocalY,72,Math.max(88,nextArea.size.height-6));
+    lastDisplaySwitchAt=Date.now();
+    pendingEdgeDir=0;
+    pendingEdgeSince=0;
+    pendingFollowDisplayId=null;
+    pendingFollowSince=0;
+    activeDisplayId.set(nextDisplay.id);
+    overlayWin?.setBounds({origin:nextArea.origin,size:nextArea.size});
+    p.store.setLandmarks([]);
+    p.store.configureViewport({
+      viewportWidth:nextArea.size.width,
+      viewportHeight:nextArea.size.height,
+      safeTop:0,
+      safeBottom:0,
+      keyboardHeight:0,
+      isMobile:false
+    });
+    const pose=opts?.pose??'hop';
+    p.store.signalEngine({
+      kind:'jump_to',
+      targetX:clampedX,
+      targetY:clampedY,
+      pose
+    });
+    if(pose==='dragged'){
+      // Re-engage physics drag state without emitting a duplicate /pet/interact RPC.
+      p.store.signalEngine({kind:'drag_start',targetX:clampedX,targetY:clampedY});
+    }else if(!untracked(p.store.reduceMotion) && (opts?.tossVx || opts?.tossVy)){
+      p.store.toss(opts.tossVx??0,opts.tossVy??0);
+    }
+  }
 
   // Keep polling Win32 desktop sensor while escaped even if fullscreen temporarily hides the window.
   effect(()=>{
@@ -159,29 +296,107 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
 
     const pollOnce=()=>{
       if(disposed)return;
+      const now=Date.now();
       const snap=p.store.pollDesktopSensor();
-      const area=untracked(workArea);
+      const all=untracked(displays);
+      let curDisplay=untracked(activeDisplay);
+      let area=curDisplay?.visibleBounds??FALLBACK_WORK_AREA;
+
+      if(all.length>1 && curDisplay && !untracked(dragging) && now-lastDisplaySwitchAt>=AUTO_CROSS_COOLDOWN_MS){
+        let switched=false;
+
+        // 1. Autonomous edge-walk crossing onto an adjacent monitor.
+        if(untracked(p.store.focusMode)==='active'){
+          const frame=untracked(p.store.frame);
+          const nearRight=frame.x>=area.size.width-58 && frame.facing>0 && (frame.pose==='walk' || frame.pose==='run' || frame.pose==='hop' || frame.vx>15);
+          const nearLeft=frame.x<=58 && frame.facing<0 && (frame.pose==='walk' || frame.pose==='run' || frame.pose==='hop' || frame.vx<-15);
+          const dir:-1|0|1=nearRight?1:nearLeft?-1:0;
+          if(dir!==0){
+            const probeX=dir>0?area.origin.x+area.size.width+24:area.origin.x-24;
+            const probeY=area.origin.y+clamp(frame.y,48,Math.max(48,area.size.height-48));
+            const neighbor=resolveDisplayAtPoint(all,probeX,probeY);
+            if(neighbor && neighbor.id!==curDisplay.id){
+              if(pendingEdgeDir!==dir){
+                pendingEdgeDir=dir;
+                pendingEdgeSince=now;
+              }else if(now-pendingEdgeSince>=EDGE_WALK_HOLD_MS){
+                const nextArea=neighbor.visibleBounds;
+                const nextX=dir>0?64:Math.max(64,nextArea.size.width-64);
+                const nextY=clamp(area.origin.y+frame.y-nextArea.origin.y,72,Math.max(88,nextArea.size.height-10));
+                switchOverlayDisplay(neighbor,nextX,nextY,{pose:'hop',tossVx:dir*110,tossVy:-135});
+                curDisplay=neighbor;
+                area=nextArea;
+                lastLandmarkSig='';
+                switched=true;
+              }
+            }else{
+              pendingEdgeDir=0;
+              pendingEdgeSince=0;
+            }
+          }else{
+            pendingEdgeDir=0;
+            pendingEdgeSince=0;
+          }
+        }
+
+        // 2. Smart follow onto another monitor hosting both the cursor and an active external/canvas window.
+        if(
+          !switched
+          && snap?.available
+          && snap.idleMs<15_000
+          && !untracked(()=>p.attention?.())
+          && isPerchableForegroundWindow(snap.foregroundWindow)
+        ){
+          const fg=snap.foregroundWindow;
+          const fgDisplay=resolveDisplayAtPoint(all,fg.x+fg.width*0.5,fg.y+fg.height*0.5);
+          const cursorDisplay=resolveDisplayAtPoint(all,snap.cursorX,snap.cursorY);
+          if(fgDisplay && cursorDisplay && fgDisplay.id===cursorDisplay.id && fgDisplay.id!==curDisplay.id){
+            if(pendingFollowDisplayId!==fgDisplay.id){
+              pendingFollowDisplayId=fgDisplay.id;
+              pendingFollowSince=now;
+            }else if(now-pendingFollowSince>=FOLLOW_DISPLAY_HOLD_MS){
+              const nextArea=fgDisplay.visibleBounds;
+              const movingRight=nextArea.origin.x>=area.origin.x;
+              const fgLocalLeft=clamp(fg.x-nextArea.origin.x+48,64,Math.max(64,nextArea.size.width-64));
+              const fgLocalRight=clamp(fg.x+fg.width-nextArea.origin.x-48,64,Math.max(64,nextArea.size.width-64));
+              const nextX=movingRight?fgLocalLeft:fgLocalRight;
+              const nextY=fg.y>=nextArea.origin.y+24 && fg.y<=nextArea.origin.y+nextArea.size.height-64
+                ? fg.y-nextArea.origin.y
+                : Math.max(88,nextArea.size.height-24);
+              switchOverlayDisplay(fgDisplay,nextX,nextY,{
+                pose:'hop',
+                tossVx:(movingRight?1:-1)*85,
+                tossVy:-145
+              });
+              curDisplay=fgDisplay;
+              area=nextArea;
+              lastLandmarkSig='';
+            }
+          }else{
+            pendingFollowDisplayId=null;
+            pendingFollowSince=0;
+          }
+        }else if(!switched){
+          pendingFollowDisplayId=null;
+          pendingFollowSince=0;
+        }
+      }
+
       const ox=area.origin.x;
       const oy=area.origin.y;
       const landmarks:PetLandmark[]=[];
 
+      // Unified local coordinate conversion across ALL displays (primary and secondary).
       if(snap && snap.available){
-        if(ox!==0 || oy!==0){
-          p.store.setPointer(snap.cursorX-ox,snap.cursorY-oy,true);
-          const fg=snap.foregroundWindow;
-          if(fg && !fg.isOwnProcess && !fg.minimized && fg.width>=160){
-            const fgBounds:Bounds={origin:{x:fg.x,y:fg.y},size:{width:fg.width,height:fg.height}};
-            if(boundsIntersect(fgBounds,area)){
-              landmarks.push({
-                id:'external-window-local',
-                kind:'external-window',
-                x:fg.x-ox,
-                y:fg.y-oy,
-                width:fg.width,
-                height:fg.height
-              });
-            }
-          }
+        p.store.setPointer(snap.cursorX-ox,snap.cursorY-oy,true);
+        const fg=snap.foregroundWindow;
+        if(isPerchableForegroundWindow(fg)){
+          const fgBounds:Bounds={origin:{x:fg.x,y:fg.y},size:{width:fg.width,height:fg.height}};
+          const landmarkId=isStandaloneCanvasWindowTitle(fg.title)
+            ? 'avalonz-canvas-window'
+            : 'external-window-local';
+          const localLandmark=clipWindowToLocalLandmark(landmarkId,fgBounds,area);
+          if(localLandmark)landmarks.push(localLandmark);
         }
         if(snap.idleMs>=IDLE_FORAGE_THRESHOLD_MS){
           if(!idleForageSent && !untracked(p.store.offline) && untracked(p.store.focusMode)==='active'){
@@ -194,15 +409,9 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
       }
 
       const mb=untracked(p.mainWindowBounds);
-      if(untracked(p.mainWindowVisible) && mb && mb.size.width>=200 && boundsIntersect(mb,area)){
-        landmarks.push({
-          id:'avalonz-main',
-          kind:'external-window',
-          x:mb.origin.x-ox,
-          y:mb.origin.y-oy,
-          width:mb.size.width,
-          height:mb.size.height
-        });
+      if(untracked(p.mainWindowVisible) && mb && mb.size.width>=200){
+        const mainLandmark=clipWindowToLocalLandmark('avalonz-main',mb,area);
+        if(mainLandmark)landmarks.push(mainLandmark);
       }
 
       const sig=landmarks.map(l=>`${l.id}:${Math.round(l.x)},${Math.round(l.y)},${Math.round(l.width)}`).join('|');
@@ -216,6 +425,10 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     const timer=setInterval(pollOnce,SENSOR_POLL_MS);
     return ()=>{
       clearInterval(timer);
+      pendingEdgeDir=0;
+      pendingEdgeSince=0;
+      pendingFollowDisplayId=null;
+      pendingFollowSince=0;
     };
   });
 
@@ -233,6 +446,15 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
         keyboardHeight:0,
         isMobile:false
       });
+    });
+  });
+
+  // Sync live screen-capture exclusion whenever hideInCapture toggles while escaped.
+  effect(()=>{
+    const allowCapture=!p.store.hideInCapture();
+    if(!windowOpen())return;
+    untracked(()=>{
+      overlayWin?.set({capture:allowCapture});
     });
   });
 
@@ -288,17 +510,72 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
       const cur=untracked(p.store.frame);
       dragStartX=cur.x;
       dragStartY=cur.y;
+      const area=untracked(workArea);
+      const snap=p.store.pollDesktopSensor();
+      if(snap && snap.available){
+        dragUsingSensor=true;
+        dragSensorOffsetX=cur.x-(snap.cursorX-area.origin.x);
+        dragSensorOffsetY=cur.y-(snap.cursorY-area.origin.y);
+      }else{
+        dragUsingSensor=false;
+      }
       p.store.startDrag(dragStartX,dragStartY);
     },
     onPanResponderMove:(_e,g)=>{
-      p.store.moveDrag(dragStartX+g.dx,dragStartY+g.dy);
+      const all=untracked(displays);
+      const curDisplay=untracked(activeDisplay);
+      const area=curDisplay?.visibleBounds??FALLBACK_WORK_AREA;
+      if(dragUsingSensor){
+        const snap=p.store.pollDesktopSensor();
+        if(snap && snap.available){
+          const globalX=snap.cursorX+dragSensorOffsetX;
+          const globalY=snap.cursorY+dragSensorOffsetY;
+          if(all.length>1 && curDisplay && Date.now()-lastDisplaySwitchAt>=DRAG_CROSS_COOLDOWN_MS){
+            const cursorDisplay=resolveDisplayAtPoint(all,snap.cursorX,snap.cursorY);
+            if(cursorDisplay && cursorDisplay.id!==curDisplay.id){
+              const nextArea=cursorDisplay.visibleBounds;
+              const nextX=clamp(globalX-nextArea.origin.x,36,Math.max(48,nextArea.size.width-36));
+              const nextY=clamp(globalY-nextArea.origin.y,64,Math.max(76,nextArea.size.height-6));
+              switchOverlayDisplay(cursorDisplay,nextX,nextY,{pose:'dragged'});
+              return;
+            }
+          }
+          p.store.moveDrag(globalX-area.origin.x,globalY-area.origin.y);
+          return;
+        }
+      }
+      const rawLocalX=dragStartX+g.dx;
+      const rawLocalY=dragStartY+g.dy;
+      if(all.length>1 && curDisplay && Date.now()-lastDisplaySwitchAt>=DRAG_CROSS_COOLDOWN_MS){
+        const outsideEdge=rawLocalX<-DRAG_CROSS_MARGIN
+          || rawLocalX>area.size.width+DRAG_CROSS_MARGIN
+          || rawLocalY<-DRAG_CROSS_MARGIN
+          || rawLocalY>area.size.height+DRAG_CROSS_MARGIN;
+        if(outsideEdge){
+          const globalX=area.origin.x+rawLocalX;
+          const globalY=area.origin.y+rawLocalY;
+          const nextDisplay=resolveDisplayAtPoint(all,globalX,globalY);
+          if(nextDisplay && nextDisplay.id!==curDisplay.id){
+            const nextArea=nextDisplay.visibleBounds;
+            const nextX=clamp(globalX-nextArea.origin.x,36,Math.max(48,nextArea.size.width-36));
+            const nextY=clamp(globalY-nextArea.origin.y,64,Math.max(76,nextArea.size.height-6));
+            dragStartX=nextX-g.dx;
+            dragStartY=nextY-g.dy;
+            switchOverlayDisplay(nextDisplay,nextX,nextY,{pose:'dragged'});
+            return;
+          }
+        }
+      }
+      p.store.moveDrag(rawLocalX,rawLocalY);
     },
     onPanResponderRelease:(_e,g)=>{
       dragging.set(false);
+      dragUsingSensor=false;
       p.store.toss(g.vx,g.vy);
     },
     onPanResponderTerminate:()=>{
       dragging.set(false);
+      dragUsingSensor=false;
       p.store.toss(0,0);
     }
   });
@@ -317,6 +594,12 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
   function handleContextMenu(e:ContextMenuEvent){
     if(!desktopAvailable)return;
     const mode=untracked(p.store.focusMode);
+    const hideCapture=untracked(p.store.hideInCapture);
+    const allDisplays=untracked(displays);
+    const curDisp=untracked(activeDisplay);
+    const nextDisplay=allDisplays.length>1
+      ? allDisplays[(Math.max(0,allDisplays.findIndex(d=>d.id===curDisp?.id))+1)%allDisplays.length]
+      : null;
     const modeItem=(target:PetFocusMode):MenuItem=>({
       label:petFocusModeLabel(target),
       checked:mode===target,
@@ -326,9 +609,20 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     const items:(MenuItem|false)[]=[
       !mainVisible && {label:'唤回 Avalonz 主窗口',onSelect:()=>{p.onDismissAttention?.();p.onRecallMain();}},
       {label:'跳回 Avalonz 窗内',onSelect:()=>p.onReturnToWindow()},
+      !!nextDisplay && {
+        label:`跳到下一块屏幕${nextDisplay.name?` (${nextDisplay.name})`:''}`,
+        onSelect:()=>{
+          const nextArea=nextDisplay.visibleBounds;
+          switchOverlayDisplay(nextDisplay,nextArea.size.width*0.5,Math.max(96,nextArea.size.height-28),{
+            pose:'hop',
+            tossVy:-140
+          });
+        }
+      },
       {type:'separator'},
       {label:'打开耳语与猫灵手账',onSelect:()=>{p.onDismissAttention?.();p.onRecallMain();p.store.openInteraction('whisper');}},
       {label:'派猫灵去仓库溜达',disabled:untracked(p.store.foraging) || !untracked(p.store.activeRepo),onSelect:()=>void p.store.forage(true)},
+      {label:'录屏/共享屏幕自动隐身',checked:hideCapture,onSelect:()=>p.store.setHideInCapture(!hideCapture)},
       {type:'separator'},
       modeItem('active'),
       modeItem('edge'),
@@ -348,11 +642,14 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
   return <If when={desktopAvailable}>
     <Window
     id="pet-overlay"
+    kind="overlay"
     open={windowOpen()}
+    capture={!p.store.hideInCapture()}
     ref={w=>{
       overlayWin=w;
       const area=untracked(workArea);
       w.setBounds({origin:area.origin,size:area.size});
+      w.set({capture:!untracked(p.store.hideInCapture)});
     }}
     title="Avalonz 共生猫灵"
     frame="none"
@@ -397,7 +694,7 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
         }}>
         <PetSprite
           frame={p.store.frame}
-          accessories={()=>p.store.profile().accessories}
+          accessories={p.store.equippedAccessories}
           paused={()=>!windowOpen()}/>
       </View>
 

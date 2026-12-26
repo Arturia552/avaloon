@@ -19,6 +19,7 @@
     "application": true,
     "fs": {"read": ["${homeDir}/Documents/Inbox", "${homeDir}/tmp/dev.workbench.mobile-Inbox", "${homeDir}/tmp/dev.workbench.mobile-inbox"]},
     "notifications": true,
+    "audio": true,
     "clipboard": true,
     "picker": true,
     "openUrl": {"schemes": ["http", "https"]},

@@ -6,7 +6,7 @@ import {confirmAlert,hapticNotify,hapticSelection,pushToast} from '../shared/ui'
 import {codedError,formatAccessError,isAbortError,type RequestFn,type RequestOptions} from '../shared/request';
 import {getNativeTerminalClientEngine} from '../shared/nativeEngines';
 import {TERMINAL_ROUTES,type TerminalAttachResponse,type TerminalInputRequest,type TerminalInputResponse,type TerminalStreamEvent} from '../shared/terminal';
-import {PET_TOPIC} from '../shared/pet';
+import {PET_ROUTES,PET_TOPIC} from '../shared/pet';
 import {isAgentOptions} from '../shared/agents';
 import type {NotificationLink,RemoteNotice} from '../shared/remote-protocol';
 import type {NotificationController} from './notifications';
@@ -551,13 +551,14 @@ export function createWorkspaceConnection(options:{
 
   const request:RequestFn=async <T,>(route:string,body:object,reqOptions?:RequestOptions)=>{
     const isTerminal=route.startsWith('/terminal/');
-    const isPet=route.startsWith('/pet/');
-    const cache=isTerminal || isPet?undefined:await ready;
+    const isPetState=route===PET_ROUTES.state;
+    const isPetMutation=route.startsWith('/pet/') && !isPetState;
+    const cache=isTerminal || isPetMutation?undefined:await ready;
     lifetime.signal.throwIfAborted();reqOptions?.signal?.throwIfAborted();
     if(route==='/open-local-path')throw Error('本地路径仅支持在主机桌面端打开');
     if(!online() || !client || !connection){
       if(isTerminal)throw Error('PC 未连接，终端连接已断开');
-      if(isPet)throw codedError('离线只读','ERR_OFFLINE_UNCACHED');
+      if(isPetMutation)throw codedError('离线只读','ERR_OFFLINE_UNCACHED');
       if(route==='/agent-options' && reqOptions?.forceRefresh)throw Error('PC 未连接');
       const value=await cache!.readAsync(route,body);
       lifetime.signal.throwIfAborted();reqOptions?.signal?.throwIfAborted();
@@ -655,6 +656,9 @@ export function createWorkspaceConnection(options:{
         const dataUrl=trackPreviewUrl(URL.createObjectURL(preview.blob),reqOptions?.signal);
         return {mime:preview.mime,dataUrl} as T;
       }
+    }
+    if(isPetState && cache && (options.remoteClient || !cache.nativeInstance)){
+      void cache.remember(route,body,value,{deferPersist:true}).catch(()=>{});
     }
     if(route==='/coordinator' && fields.action!=='diff')hapticNotify('success');
     return value;

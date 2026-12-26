@@ -39,7 +39,9 @@ const CACHE_ROOT_DIR: &str = "offline-cache";
 /// Index filename within each PC cache directory.
 const INDEX_FILE: &str = "index.json";
 /// Subdirectory names holding hashed entry files.
-const ENTRY_SUBDIRS: [&str; 3] = ["repo", "diff", "agent-options"];
+const ENTRY_SUBDIRS: [&str; 4] = ["repo", "diff", "agent-options", "pet"];
+/// Global key storing the most recent `/pet/state` snapshot for fallback reads.
+const PET_GLOBAL_KEY: &str = "pet";
 /// Upper bound on directory nesting copied during cross-filesystem cache migration.
 const MAX_MIGRATION_COPY_DEPTH: usize = 8;
 
@@ -111,6 +113,7 @@ impl From<SearchHit> for CacheSearchHit {
 enum EntryKind {
     Projects,
     Quota,
+    Pet,
     Repo,
     Diff,
     AgentOptions,
@@ -739,6 +742,9 @@ impl CacheInner {
                 .map(|(val, _)| val)
                 .ok_or_else(|| anyhow!("离线只读"));
         }
+        if route == "/pet/state" {
+            return self.read_pet_state_locked(&state, params);
+        }
         let Some(addr) = route_address(route, params) else {
             return Err(anyhow!("离线只读"));
         };
@@ -759,6 +765,50 @@ impl CacheInner {
             return Err(anyhow!("此改动未缓存，联网后可查看"));
         }
         Err(anyhow!("此内容未缓存，联网后可查看"))
+    }
+
+    fn read_pet_state_locked(&mut self, state: &DirState, params: &Value) -> Result<Value> {
+        let root = str_field(params, "root")
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
+        if let Some(root) = root {
+            let allowed = self.projects.is_none() || self.listed(root);
+            if allowed
+                && let Some((val, _)) = self.read_indexed_value_locked(state, &pet_root_key(root))?
+            {
+                return Ok(val);
+            }
+            if let Some(fallback) = self.read_latest_pet_fallback_locked(state)? {
+                return Ok(sanitize_pet_fallback_for_root(fallback, root));
+            }
+            return Err(anyhow!("此内容未缓存，联网后可查看"));
+        }
+        if let Some((val, _)) = self.read_indexed_value_locked(state, PET_GLOBAL_KEY)? {
+            return Ok(val);
+        }
+        if let Some(fallback) = self.read_latest_pet_fallback_locked(state)? {
+            return Ok(fallback);
+        }
+        Err(anyhow!("此内容未缓存，联网后可查看"))
+    }
+
+    fn read_latest_pet_fallback_locked(&mut self, state: &DirState) -> Result<Option<Value>> {
+        if let Some((val, _)) = self.read_indexed_value_locked(state, PET_GLOBAL_KEY)? {
+            return Ok(Some(val));
+        }
+        let latest_key = self
+            .index
+            .entries
+            .iter()
+            .rev()
+            .find(|row| row.kind == EntryKind::Pet)
+            .map(|row| row.key.clone());
+        let Some(key) = latest_key else {
+            return Ok(None);
+        };
+        Ok(self
+            .read_indexed_value_locked(state, &key)?
+            .map(|(val, _)| val))
     }
 
     fn read_indexed_value_locked(
@@ -1297,6 +1347,36 @@ fn apply_remember_op(
             false,
         );
     }
+    if route == "/pet/state" {
+        if !is_pet_state_response(&value) {
+            return Ok(());
+        }
+        let root = str_field(params, "root")
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
+        if let Some(root) = root {
+            if batch.entry_index("projects").is_none() || batch.listed(root) {
+                batch.put_value(
+                    EntryKind::Pet,
+                    pet_root_key(root),
+                    Some(root.to_owned()),
+                    Some(repo_key(root)),
+                    value.clone(),
+                    at,
+                    false,
+                )?;
+            }
+        }
+        return batch.put_value(
+            EntryKind::Pet,
+            PET_GLOBAL_KEY.to_owned(),
+            None,
+            None,
+            value,
+            at,
+            false,
+        );
+    }
     if route == "/projects" {
         return apply_projects_op(batch, value, at);
     }
@@ -1486,6 +1566,10 @@ fn repo_key(root: &str) -> String {
     serde_json::to_string(&json!(["repo", root])).expect("serializing repo key")
 }
 
+fn pet_root_key(root: &str) -> String {
+    serde_json::to_string(&json!(["pet", root])).expect("serializing pet key")
+}
+
 fn agent_options_key(root: &str, params: &Value) -> String {
     if params["provider"] == "codex" {
         json!(["agent-options", root, "codex", null]).to_string()
@@ -1522,6 +1606,7 @@ fn relative_entry_path(kind: EntryKind, key: &str, file_id: u64) -> String {
     match kind {
         EntryKind::Projects => format!("projects-{file_id:x}.json"),
         EntryKind::Quota => format!("quota-{file_id:x}.json"),
+        EntryKind::Pet => format!("pet/{}-{file_id:x}.json", key_hash(key)),
         EntryKind::Repo => format!("repo/{}-{file_id:x}.json", key_hash(key)),
         EntryKind::Diff => format!("diff/{}-{file_id:x}.json", key_hash(key)),
         EntryKind::AgentOptions => format!("agent-options/{}-{file_id:x}.json", key_hash(key)),
@@ -1559,6 +1644,7 @@ pub(crate) fn is_cacheable_op(route: &str, params: &Value, value: &Value) -> boo
     let unchanged = value.get("unchanged").and_then(Value::as_bool) == Some(true);
     match route {
         "/quota" => true,
+        "/pet/state" => is_pet_state_response(value),
         "/projects" => extract_string_list(value).is_some(),
         "/agent-options" => {
             str_field(params, "root").is_some_and(|r| !r.is_empty()) && is_agent_options(value)
@@ -1572,6 +1658,31 @@ pub(crate) fn is_cacheable_op(route: &str, params: &Value, value: &Value) -> boo
         }
         _ => false,
     }
+}
+
+fn is_pet_state_response(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        obj.get("config").is_some_and(Value::is_object)
+            && obj.get("profile").is_some_and(Value::is_object)
+    })
+}
+
+fn sanitize_pet_fallback_for_root(mut value: Value, requested_root: &str) -> Value {
+    let Some(obj) = value.as_object_mut() else {
+        return value;
+    };
+    let same_impression = obj
+        .get("impression")
+        .and_then(|v| v.get("root"))
+        .and_then(Value::as_str)
+        == Some(requested_root);
+    if !same_impression {
+        obj.insert("impression".to_owned(), Value::Null);
+    }
+    if let Some(gifts) = obj.get_mut("gifts").and_then(Value::as_array_mut) {
+        gifts.retain(|gift| gift.get("root").and_then(Value::as_str) == Some(requested_root));
+    }
+    value
 }
 
 fn is_repo_snapshot_response(value: &Value) -> bool {

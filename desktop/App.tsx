@@ -127,6 +127,7 @@ function App(){
   const windowFocused=signal(true);
   const petStore=signal<PetStore|null>(null);
   const mainBounds=signal<Bounds|null>(null);
+  const floatingDisplayId=signal<string|null>(null);
   const floatingAttention=signal<PetFloatingAttention|null>(null);
   let window:WindowRef|undefined;
   let disposed=false;
@@ -148,7 +149,7 @@ function App(){
     if(!pet || !untracked(pet.enabled) || untracked(pet.focusMode)==='hidden')return;
     if(!untracked(trayCtrl.visible) && untracked(pet.config).autoEscapeOnTray && !untracked(pet.escaped)){
       autoEscapedByTray=true;
-      escapePetToDesktop(pet,readMainBounds());
+      escapePetToDesktop(pet,readMainBounds(),floatingDisplayId);
     }
     if(untracked(pet.escaped)){
       floatingAttention.set({...att,id:`pet-att-${++attentionSeq}`});
@@ -162,10 +163,10 @@ function App(){
       autoEscapedByTray=false;
       floatingAttention.set(null);
       if(!untracked(trayCtrl.visible))trayCtrl.reopen();
-      returnPetToMainWindow(pet,readMainBounds());
+      returnPetToMainWindow(pet,readMainBounds(),floatingDisplayId);
     }else{
       autoEscapedByTray=false;
-      escapePetToDesktop(pet,readMainBounds());
+      escapePetToDesktop(pet,readMainBounds(),floatingDisplayId);
     }
   }
 
@@ -179,7 +180,7 @@ function App(){
     const pet=untracked(petStore);
     if(pet && autoEscapedByTray && untracked(pet.escaped)){
       autoEscapedByTray=false;
-      returnPetToMainWindow(pet,readMainBounds());
+      returnPetToMainWindow(pet,readMainBounds(),floatingDisplayId);
     }
     if(target?.root && target.requirement){
       void navigation?.open({kind:'repo',pc:'',root:target.root,req:target.requirement},()=>!disposed);
@@ -247,7 +248,7 @@ function App(){
       const pet=untracked(petStore);
       if(pet && desktopAvailable && untracked(pet.enabled) && untracked(pet.config).autoEscapeOnTray && untracked(pet.focusMode)!=='hidden' && !untracked(pet.escaped)){
         autoEscapedByTray=true;
-        escapePetToDesktop(pet,lastBounds);
+        escapePetToDesktop(pet,lastBounds,floatingDisplayId);
       }
       void ensureNotificationPermission(true).catch(()=>{});
     },
@@ -257,7 +258,7 @@ function App(){
       const pet=untracked(petStore);
       if(pet && autoEscapedByTray && untracked(pet.escaped)){
         autoEscapedByTray=false;
-        returnPetToMainWindow(pet,readMainBounds());
+        returnPetToMainWindow(pet,readMainBounds(),floatingDisplayId);
       }
       if(missedTrayNotice && !guidedDeniedNotice){
         guidedDeniedNotice=true;
@@ -364,12 +365,12 @@ function App(){
         if(e.minimized){
           if(untracked(pet.enabled) && untracked(pet.config).autoEscapeOnTray && untracked(pet.focusMode)!=='hidden' && !untracked(pet.escaped)){
             autoEscapedByTray=true;
-            escapePetToDesktop(pet,readMainBounds());
+            escapePetToDesktop(pet,readMainBounds(),floatingDisplayId);
           }
         }else if(autoEscapedByTray && untracked(pet.escaped)){
           autoEscapedByTray=false;
           floatingAttention.set(null);
-          returnPetToMainWindow(pet,readMainBounds());
+          returnPetToMainWindow(pet,readMainBounds(),floatingDisplayId);
         }
       }}
       onFocusChange={e=>{
@@ -422,6 +423,7 @@ function App(){
         store={pet()}
         mainWindowBounds={mainBounds}
         mainWindowVisible={trayCtrl.visible}
+        activeDisplayId={floatingDisplayId}
         attention={floatingAttention}
         onDismissAttention={()=>floatingAttention.set(null)}
         onRecallMain={recallMainWindow}

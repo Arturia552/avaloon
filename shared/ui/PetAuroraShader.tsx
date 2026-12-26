@@ -88,11 +88,15 @@ fn shade(uv: vec2f) -> vec4f {
     rgb = mix(storm_ink, amber, clamp(spark * 1.4, 0.0, 1.0));
     a = clamp((cloud * 0.52 + spark * 0.6) * base_alpha, 0.0, 0.78);
   } else if (uniforms.kind_id >= 3.5 && uniforms.kind_id < 4.5) {
-    let breath = 0.72 + 0.28 * sin(t * 0.85);
-    let halo_u = (d - 0.25) * 9.0;
-    let halo = exp(-(halo_u * halo_u)) * 0.45 + core_glow * 0.28;
-    rgb = mix(teal, mint, 0.35);
-    a = clamp(halo * breath * base_alpha * 0.75, 0.0, 0.55);
+    let breath = 0.70 + 0.30 * sin(t * 0.65);
+    let halo_u = (d - (0.24 + 0.018 * sin(t * 0.65))) * 8.5;
+    let halo = exp(-(halo_u * halo_u)) * 0.44 + core_glow * 0.24;
+    let crescent = smoothstep(-0.1, 0.75, cos(ang + 1.15 - t * 0.18));
+    let moon_veil = mix(vec3f(0.145, 0.275, 0.365), teal, 0.55);
+    let star_wave = max(0.0, sin(ang * 5.0 + t * 0.45) * cos(d * 22.0 - t * 0.6));
+    let star_glint = star_wave * star_wave * star_wave * smoothstep(0.42, 0.18, d) * 0.32;
+    rgb = mix(moon_veil, mint, clamp(crescent * 0.34 + star_glint, 0.0, 0.65));
+    a = clamp((halo * (0.72 + 0.28 * crescent) + star_glint) * breath * base_alpha * 0.76, 0.0, 0.52);
   } else if (uniforms.kind_id >= 4.5) {
     let pulse = 0.55 + 0.45 * sin(t * 5.6);
     let alert_u = (d - (0.23 + 0.05 * pulse)) * 13.0;
@@ -120,7 +124,7 @@ function fallbackAuraColor(kind:PetAuraKind):string{
     case 'alert':return color.error;
     case 'storm':return color.waiting;
     case 'celebrate':return color.brandMint;
-    case 'night':return color.accent;
+    case 'night':return color.brandMintSecondary;
     case 'focus':return color.brandMintSecondary;
     default:return color.brandMint;
   }
@@ -165,12 +169,12 @@ export function PetAuroraShader(p:PetAuroraShaderProps){
         cx.save();
         cx.beginPath();
         cx.arc(cxMid,cyMid,radiusOuter,0,Math.PI*2);
-        cx.fillStyle=withAlpha(baseColor,alpha*0.16);
+        cx.fillStyle=withAlpha(baseColor,alpha*(kind==='night'?0.13:0.16));
         cx.fill();
         cx.beginPath();
         cx.arc(cxMid,cyMid,radiusOuter*0.68,0,Math.PI*2);
-        cx.strokeStyle=withAlpha(baseColor,alpha*0.42);
-        cx.lineWidth=1.5;
+        cx.strokeStyle=withAlpha(kind==='night'?color.brandMint:baseColor,alpha*(kind==='night'?0.34:0.42));
+        cx.lineWidth=kind==='night'?1.25:1.5;
         cx.stroke();
         cx.restore();
       }}/>

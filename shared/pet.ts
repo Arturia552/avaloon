@@ -85,6 +85,18 @@ export type PetQuotaUsage={
   degraded:boolean;
 };
 
+export const PET_NAME_MAX_CHARS=24;
+
+export const PET_ACCESSORY_IDS=[
+  'aurora-collar',
+  'star-pin',
+  'code-glasses',
+  'night-cap',
+  'constellation-halo'
+] as const;
+
+export type PetAccessoryId=(typeof PET_ACCESSORY_IDS)[number];
+
 export type PetProfile={
   name:string;
   mood:PetMood;
@@ -92,6 +104,8 @@ export type PetProfile={
   stage:number;
   traits:PetTraits;
   accessories:string[];
+  activeAccessory:string|null;
+  equippedAccessories:string[];
   quirks:string[];
   quota:PetQuotaUsage;
   updatedAt:number;
@@ -104,6 +118,8 @@ export const DEFAULT_PET_PROFILE:PetProfile={
   stage:1,
   traits:{curiosity:0.55,playfulness:0.5,diligence:0.5,affection:0.5},
   accessories:[],
+  activeAccessory:null,
+  equippedAccessories:[],
   quirks:[],
   quota:{
     hourlyUsed:0,
@@ -120,6 +136,7 @@ export type PetRepoImpression={
   root:string;
   summary:string;
   familiarity:number;
+  languageHint:string;
   lastSeenAt:number;
   lastForageAt:number;
 };
@@ -168,13 +185,26 @@ export type PetStateResponse={
   diary:PetDiaryEntry[];
 };
 
-export type PetInteractKind='pet'|'poke'|'drag'|'mode'|'gift_ack';
+export type PetInteractKind=
+  |'pet'
+  |'poke'
+  |'drag'
+  |'mode'
+  |'gift_ack'
+  |'rename'
+  |'equip'
+  |'gift_delete'
+  |'gifts_clear_acked'
+  |'diary_delete';
 
 export type PetInteractRequest={
   kind:PetInteractKind;
   root?:string;
   giftId?:string;
+  diaryId?:string;
   focusMode?:PetFocusMode;
+  name?:string;
+  accessories?:string[];
 };
 
 export type PetInteractResponse={
@@ -193,6 +223,11 @@ export type PetThinkContext={
   sleepingTasks?:number;
   failedChecks?:number;
   summary?:string;
+  winStreak?:number;
+  failStreak?:number;
+  canvasCount?:number;
+  isLateNight?:boolean;
+  languageHint?:string;
 };
 
 export type PetThinkRequest={
@@ -375,6 +410,7 @@ export type PetDesktopWindowRect={
   height:number;
   isOwnProcess:boolean;
   minimized:boolean;
+  title?:string|null;
 };
 
 export type PetDesktopSensorSnapshot={
@@ -496,12 +532,53 @@ export function samePetConfig(a:PetConfig,b:PetConfig):boolean{
     && (a.model?.effort??null)===(b.model?.effort??null);
 }
 
+function parseEquippedAccessories(
+  rawEquipped:unknown,
+  rawActive:unknown,
+  unlocked:readonly string[]
+):string[]{
+  const unlockedSet=new Set(unlocked);
+  const filterUnlocked=(items:string[])=>unlockedSet.size>0
+    ? items.filter(item=>unlockedSet.has(item))
+    : items;
+
+  if(Array.isArray(rawEquipped)){
+    return filterUnlocked(cleanStringList(rawEquipped,24));
+  }
+  if(typeof rawActive==='string'){
+    const trimmed=rawActive.trim();
+    if(!trimmed)return [];
+    if(trimmed.startsWith('[')){
+      try{
+        const parsed=JSON.parse(trimmed);
+        if(Array.isArray(parsed))return filterUnlocked(cleanStringList(parsed,24));
+      }catch{
+        // Fall through to legacy single-string accessory ID.
+      }
+    }
+    return filterUnlocked([trimmed]);
+  }
+  if(Array.isArray(rawActive)){
+    return filterUnlocked(cleanStringList(rawActive,24));
+  }
+  if(rawEquipped===undefined && rawActive===undefined){
+    return unlockedSet.has('aurora-collar')?['aurora-collar']:[];
+  }
+  return [];
+}
+
 export function normalizePetProfile(raw:unknown,config?:PetConfig):PetProfile{
   if(!isRecord(raw))return {...DEFAULT_PET_PROFILE};
   const rawTraits=isRecord(raw.traits)?raw.traits:{};
   const rawQuota=isRecord(raw.quota)?raw.quota:{};
   const hourlyLimit=clampInt(rawQuota.hourlyLimit,config?.hourlyLimit??DEFAULT_PET_CONFIG.hourlyLimit,0,120);
   const dailyLimit=clampInt(rawQuota.dailyLimit,config?.dailyLimit??DEFAULT_PET_CONFIG.dailyLimit,0,600);
+  const accessories=cleanStringList(raw.accessories,24);
+  const equippedAccessories=parseEquippedAccessories(
+    raw.equippedAccessories,
+    raw.activeAccessory,
+    accessories
+  );
   return {
     name:typeof raw.name==='string' && raw.name.trim()?raw.name.trim():DEFAULT_PET_PROFILE.name,
     mood:normalizePetMood(raw.mood,'calm'),
@@ -513,7 +590,9 @@ export function normalizePetProfile(raw:unknown,config?:PetConfig):PetProfile{
       diligence:clampUnit(rawTraits.diligence,0.5),
       affection:clampUnit(rawTraits.affection,0.5)
     },
-    accessories:cleanStringList(raw.accessories,24),
+    accessories,
+    activeAccessory:equippedAccessories[0]??null,
+    equippedAccessories,
     quirks:cleanStringList(raw.quirks,24),
     quota:{
       hourlyUsed:clampInt(rawQuota.hourlyUsed,0,0,1000),
@@ -588,6 +667,7 @@ export function normalizePetState(raw:unknown):PetStateResponse|null{
       root:rawImp.root.trim(),
       summary:typeof rawImp.summary==='string'?rawImp.summary.trim():'',
       familiarity:clampInt(rawImp.familiarity,0,0,100),
+      languageHint:typeof rawImp.languageHint==='string'?rawImp.languageHint.trim():'',
       lastSeenAt:typeof rawImp.lastSeenAt==='number' && Number.isFinite(rawImp.lastSeenAt)?rawImp.lastSeenAt:0,
       lastForageAt:typeof rawImp.lastForageAt==='number' && Number.isFinite(rawImp.lastForageAt)?rawImp.lastForageAt:0
     }

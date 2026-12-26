@@ -21,6 +21,7 @@ const MAX_SCAN_FILES: usize = 200;
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const HOTSPOT_MIN_LINES: usize = 500;
+const CHURN_MIN_COMMITS: usize = 2;
 const MAX_LINE_EXCERPT_CHARS: usize = 140;
 
 const IGNORED_DIRS: &[&str] = &[
@@ -357,6 +358,125 @@ fn scan_board_and_memories(
     Ok(out)
 }
 
+fn scan_active_canvases(
+    db: &Connection,
+    root: &str,
+    language_hint: &str,
+) -> Result<Vec<ForageCandidate>> {
+    let mut out = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT id, slug, title, kind, current_version
+         FROM session_canvases
+         WHERE root=?1
+           AND archived=0
+           AND slug NOT IN ('pet-repo-digest', 'pet-activity-chart')
+         ORDER BY pinned DESC, updated_at DESC LIMIT 4",
+    )?;
+    for row in stmt.query_map([root], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })? {
+        let (canvas_id, slug, title, kind, version) = row?;
+        let short_title = truncate_chars(&title, 18);
+        let fp = short_fingerprint(&format!("canvas:{canvas_id}:v{version}"));
+        out.push(ForageCandidate {
+            kind: PetGiftKind::Insight,
+            fallback_title: format!("巡逻到一份活跃画布：{short_title}"),
+            fallback_note: format!(
+                "画布 [{kind}] {} 已更新至 v{version}，要不要打开画布看看最新进展？",
+                truncate_chars(&title, 32)
+            ),
+            file_path: None,
+            line: None,
+            quote_text: Some(format!("[{kind}] {title} (v{version}, slug={slug})")),
+            raw_context: format!("session_canvas[{kind}] slug={slug} v{version}: {title}"),
+            fingerprint: fp,
+            language_hint: language_hint.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+fn scan_recent_churn_hotspots(root: &Path, language_hint: &str) -> Vec<ForageCandidate> {
+    let Ok(output) = git(
+        root,
+        &[
+            "log",
+            "-n",
+            "80",
+            "--since=7 days ago",
+            "--name-only",
+            "--pretty=format:",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for raw_line in output.lines() {
+        let rel = raw_line.trim().replace('\\', "/");
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            continue;
+        }
+        if rel
+            .split('/')
+            .any(|seg| IGNORED_DIRS.contains(&seg))
+        {
+            continue;
+        }
+        let ext = Path::new(&rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if !SOURCE_EXTENSIONS
+            .iter()
+            .any(|(candidate, _)| candidate.eq_ignore_ascii_case(ext))
+        {
+            continue;
+        }
+        let abs = root.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        *counts.entry(rel).or_default() += 1;
+    }
+
+    let mut ranked: Vec<(usize, String)> = counts
+        .into_iter()
+        .filter(|(_, count)| *count >= CHURN_MIN_COMMITS)
+        .map(|(path, count)| (count, path))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    ranked
+        .into_iter()
+        .take(4)
+        .map(|(count, rel_path)| {
+            let fp = short_fingerprint(&format!("churn7d:{rel_path}:{count}"));
+            ForageCandidate {
+                kind: PetGiftKind::Hotspot,
+                fallback_title: format!("近 7 天高频改动 {rel_path}"),
+                fallback_note: format!(
+                    "最近一周这个文件在 {count} 次提交里被频繁打磨，是当前仓库最热闹的领地。"
+                ),
+                file_path: Some(rel_path.clone()),
+                line: Some(1),
+                quote_text: Some(format!("{rel_path} (近 7 天改动 {count} 次)")),
+                raw_context: format!("近 7 天高频改动文件 {rel_path}（{count} 次提交涉及）"),
+                fingerprint: fp,
+                language_hint: language_hint.to_owned(),
+            }
+        })
+        .collect()
+}
+
 /// Strictly read-only foraging scan selecting one fresh discovery from `root`.
 pub(super) fn scan_repository(
     db: &Connection,
@@ -369,8 +489,10 @@ pub(super) fn scan_repository(
 
     let mut pool = Vec::new();
     pool.extend(scan_todos_and_hotspots(&files, &lang_hint));
+    pool.extend(scan_recent_churn_hotspots(&canon, &lang_hint));
     pool.extend(scan_git_commits(&canon, &lang_hint));
     pool.extend(scan_board_and_memories(db, root, &lang_hint)?);
+    pool.extend(scan_active_canvases(db, root, &lang_hint)?);
 
     if pool.is_empty() {
         return Ok(None);

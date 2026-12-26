@@ -10,8 +10,11 @@ mod types;
 
 use crate::{process, state::State};
 use anyhow::{Context, Result, bail};
+use rusqlite::Connection;
 use serde_json::Value;
 use std::sync::Arc;
+
+pub(crate) use types::ExportedPetSnapshot;
 
 /// Change broadcast topic emitted whenever pet state, profile, gifts, or diary update.
 pub(crate) const TOPIC: &str = "pet";
@@ -20,7 +23,7 @@ pub(crate) const TOPIC: &str = "pet";
 pub(crate) const STATE_ROUTE: &str = "/pet/state";
 /// Route updating pet settings and AI quota guardrails.
 pub(crate) const CONFIGURE_ROUTE: &str = "/pet/configure";
-/// Route recording zero-token local interactions (pet, poke, drag, focus mode, gift ack).
+/// Route recording zero-token local interactions (pet, poke, drag, focus mode, gift/diary management, rename, equip).
 pub(crate) const INTERACT_ROUTE: &str = "/pet/interact";
 /// Route requesting a lightweight structured AI behavior decision.
 pub(crate) const THINK_ROUTE: &str = "/pet/think";
@@ -93,4 +96,18 @@ pub(crate) fn request(st: &Arc<State>, route: &str, body: &Value) -> Result<Valu
         }
         _ => bail!("不支持的猫灵路由 {route}"),
     }
+}
+
+/// Exports companion pet profile, repo impression, gifts, and diary for cross-PC handoff.
+pub(crate) fn export_pet_snapshot(db: &Connection, root: &str) -> Result<ExportedPetSnapshot> {
+    store::export_pet_snapshot_in(db, root)
+}
+
+/// Losslessly and deterministically merges an inbound cross-PC `petSnapshot`.
+pub(crate) fn merge_pet_snapshot(
+    db: &Connection,
+    target_root: &str,
+    snapshot: &ExportedPetSnapshot,
+) -> Result<()> {
+    store::merge_pet_snapshot_in(db, target_root, snapshot)
 }

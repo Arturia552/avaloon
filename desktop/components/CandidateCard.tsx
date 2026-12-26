@@ -1,4 +1,4 @@
-import {colorScheme,computed,reduceMotion,Text,View,type AnimatedValue,type ViewStyle} from 'nsh';
+import {Animated,cleanup,colorScheme,computed,createAnimatedValue,effect,reduceMotion,Text,View,type AnimatedValue,type CompositeAnimation,type ViewStyle} from 'nsh';
 import {Button} from 'nsh/base';
 import {activityTitle,isAgentOperation} from '../../shared/tasks';
 import {
@@ -15,6 +15,9 @@ import {CandidateActions,cardActionRow,CoordinatorAction} from './CoordinatorAct
 import {createCandidateReviewCard} from './CandidateReview';
 import {CandidateVisualEvidence} from './CandidateVisualEvidence';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
+import type {PetNudgeTarget} from '../store/petStore';
+
+const PET_NUDGE_SPRING={stiffness:620,damping:34,mass:0.75} as const;
 
 const autoResolvedSourceLabels:Record<AutoResolvedConflicts['source'],string>={
   synthesis:'候选整合时',
@@ -66,6 +69,7 @@ export type CandidateCardProps={
   onPreview?:OpenPreviewFn;
   milestoneScan?:string;
   deliveredCheckScale?:AnimatedValue;
+  petNudge?:()=>PetNudgeTarget|null;
 };
 
 type CollapsedNotice={
@@ -310,7 +314,39 @@ export function CandidateCard(p:CandidateCardProps){
     ? mobileMinimalCardSurface({tone:'danger',radius:14,shadow:false})
     : {borderWidth:1,borderColor:color.tintDangerBorder};
 
-  return <View testID="repo-delivery-card" style={{minWidth:0}}>
+  const nudgeX=createAnimatedValue(0);
+  const nudgeY=createAnimatedValue(0);
+  let cardDisposed=false;
+  cleanup(()=>{cardDisposed=true;});
+  if(p.petNudge){
+    const readNudge=p.petNudge;
+    let lastNudgeSeq=0;
+    effect(()=>{
+      const target=readNudge();
+      if(!target || target.id!=='candidate-card' || target.seq===lastNudgeSeq || reduceMotion())return;
+      lastNudgeSeq=target.seq;
+      let alive=true;
+      let anim:CompositeAnimation|null=null;
+      queueMicrotask(()=>{
+        if(!alive || cardDisposed)return;
+        anim=Animated.sequence([
+          Animated.parallel([
+            Animated.timing(nudgeX,{toValue:target.dx,duration:50,easing:'easeOut'}),
+            Animated.timing(nudgeY,{toValue:target.dy,duration:50,easing:'easeOut'})
+          ]),
+          Animated.parallel([
+            Animated.spring(nudgeX,{toValue:0,...PET_NUDGE_SPRING}),
+            Animated.spring(nudgeY,{toValue:0,...PET_NUDGE_SPRING})
+          ])
+        ]);
+        void anim.start();
+      });
+      return ()=>{alive=false;anim?.stop();};
+    });
+  }
+
+  return <View testID="repo-delivery-card"
+    style={{minWidth:0,...(reduceMotion() || !p.petNudge?{}:{transform:[{translateX:nudgeX},{translateY:nudgeY}]})}}>
     <If when={isDelivered()} else={
       <If when={isProcessing()} else={
         <View class={`${r.mobile?layoutSpace.cardPadMobile:layoutSpace.cardPadDesktop} ${expanded()?layoutSpace.cardGap:layoutSpace.inlineGap}${cardSurfaceClass()}`}

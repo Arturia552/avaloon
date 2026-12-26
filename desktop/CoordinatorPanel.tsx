@@ -20,6 +20,7 @@ import {isMessageImageAttachment,MEDIA_GRID_MAX_VISIBLE,MessageAttachments} from
 import {DiscussionSummary,discussionLabels,QuestionOptions} from './components/QuestionOptions';
 import {RepoComposer} from './components/RepoComposer';
 import type {OpenPreviewFn} from './components/AttachmentPreviewDialog';
+import type {PetStore} from './store/petStore';
 import {fileUriToPath} from './store/pasteImage';
 import {sameAnalysisSteps,sameTaskDelivery} from './store/repoSnapshot';
 import {createThreadListSource,type ThreadListSource} from './store/threadListSource';
@@ -347,6 +348,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   autoFocusBlocked?:()=>boolean;scrollValue?:AnimatedValue;
   mobileAgentSheetOpen?:Signal<boolean>;
   mobileOptionsSheetOpen?:Signal<boolean>;
+  pet?:PetStore;
   onPreview:OpenPreviewFn}){
   const r=p.repo;
   const drop=createComposerDrop(r);
@@ -1174,7 +1176,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         openDiff={openCandidateDiff}
         onPreview={p.onPreview}
         milestoneScan={scan()}
-        deliveredCheckScale={deliveredCheckScale}/>
+        deliveredCheckScale={deliveredCheckScale}
+        petNudge={p.pet?.nudgeTarget}/>
     </If>;
   }
 

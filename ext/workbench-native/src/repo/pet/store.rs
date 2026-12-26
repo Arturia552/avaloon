@@ -3,11 +3,12 @@
 use super::{
     TOPIC,
     types::{
-        DEFAULT_COOLDOWN_SEC, DEFAULT_DAILY_LIMIT, DEFAULT_HOURLY_LIMIT, LOW_QUOTA_THRESHOLD_PERCENT,
-        MAX_COOLDOWN_SEC, MAX_DAILY_LIMIT, MAX_DIARY_LIMIT, MAX_GIFTS_LIMIT, MAX_HOURLY_LIMIT,
-        MIN_COOLDOWN_SEC, PetConfig, PetDiaryEntry, PetFocusMode, PetGift, PetGiftKind,
-        PetInteractKind, PetProfile, PetQuotaStatus, PetRepoImpression, PetStateResponse, PetTraits,
-        normalize_mood,
+        DEFAULT_COOLDOWN_SEC, DEFAULT_DAILY_LIMIT, DEFAULT_HOURLY_LIMIT, ExportedPetDiaryEntry,
+        ExportedPetGift, ExportedPetImpression, ExportedPetProfile, ExportedPetSnapshot,
+        LOW_QUOTA_THRESHOLD_PERCENT, MAX_COOLDOWN_SEC, MAX_DAILY_LIMIT, MAX_DIARY_LIMIT,
+        MAX_GIFTS_LIMIT, MAX_HOURLY_LIMIT, MAX_PET_NAME_CHARS, MIN_COOLDOWN_SEC, PetConfig,
+        PetDiaryEntry, PetFocusMode, PetGift, PetGiftKind, PetInteractKind, PetProfile,
+        PetQuotaStatus, PetRepoImpression, PetStateResponse, PetTraits, normalize_mood,
     },
 };
 use crate::{
@@ -17,11 +18,73 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 const MAX_QUIRKS: usize = 8;
 const MAX_ACCESSORIES: usize = 12;
+const HANDOFF_GIFTS_LIMIT: i64 = 40;
+const HANDOFF_DIARY_LIMIT: i64 = 50;
+
+fn parse_equipped_accessories(raw: Option<&str>, unlocked: &[String]) -> Vec<String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let candidates: Vec<String> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default()
+    } else {
+        vec![trimmed.to_owned()]
+    };
+    let mut out = Vec::new();
+    for item in candidates {
+        let id = item.trim();
+        if id.is_empty() || out.iter().any(|existing| existing == id) {
+            continue;
+        }
+        if unlocked.iter().any(|allowed| allowed == id) {
+            out.push(id.to_owned());
+            if out.len() >= MAX_ACCESSORIES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn serialize_equipped_accessories(equipped: &[String]) -> Result<String> {
+    serde_json::to_string(equipped).context("序列化已穿戴配饰失败")
+}
+
+fn validate_pet_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let len = trimmed.chars().count();
+    ensure!(
+        (1..=MAX_PET_NAME_CHARS).contains(&len) && !trimmed.chars().any(char::is_control),
+        "猫灵名字需为 1-{MAX_PET_NAME_CHARS} 个有效字符且不能包含控制字符"
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn parse_accessories_array(body: &Value) -> Result<Vec<String>> {
+    let arr = body
+        .get("accessories")
+        .and_then(Value::as_array)
+        .context("切换配饰时缺少字段 accessories")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let raw = item.as_str().context("配饰列表中存在无效项")?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || out.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_owned());
+        if out.len() >= MAX_ACCESSORIES {
+            break;
+        }
+    }
+    Ok(out)
+}
 
 /// Outcome of checking whether an AI brain call is permitted under guardrails.
 #[derive(Debug, Clone)]
@@ -237,6 +300,7 @@ pub(super) fn read_profile_in(
             quirks: Vec::new(),
             accessories: vec!["aurora-collar".to_owned()],
             active_accessory: Some("aurora-collar".to_owned()),
+            equipped_accessories: vec!["aurora-collar".to_owned()],
             last_ai_at: 0,
             quota: compute_quota_status(config, 0, 0, 0, 0, 0, now_ms, low_quota),
             updated_at: 0,
@@ -249,6 +313,8 @@ pub(super) fn read_profile_in(
     let quirks: Vec<String> = serde_json::from_str(&quirks_raw).unwrap_or_default();
     let accessories: Vec<String> = serde_json::from_str(&accessories_raw)
         .unwrap_or_else(|_| vec!["aurora-collar".to_owned()]);
+    let equipped_accessories = parse_equipped_accessories(active_accessory.as_deref(), &accessories);
+    let active_accessory = equipped_accessories.first().cloned();
     let quota = compute_quota_status(
         config,
         last_ai_at,
@@ -268,6 +334,7 @@ pub(super) fn read_profile_in(
         quirks,
         accessories,
         active_accessory,
+        equipped_accessories,
         last_ai_at,
         quota,
         updated_at,
@@ -552,6 +619,21 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
     let kind = PetInteractKind::parse(raw_kind).context("无效的互动类型 kind")?;
     let root = optional_non_empty_string(body, "root")?;
     let gift_id = optional_non_empty_string(body, "giftId")?;
+    let diary_id = optional_non_empty_string(body, "diaryId")?;
+    let next_name = match kind {
+        PetInteractKind::Rename => {
+            let raw = body
+                .get("name")
+                .and_then(Value::as_str)
+                .context("改名时缺少字段 name")?;
+            Some(validate_pet_name(raw)?)
+        }
+        _ => None,
+    };
+    let next_equipped = match kind {
+        PetInteractKind::Equip => Some(parse_accessories_array(body)?),
+        _ => None,
+    };
     let focus_mode = match body.get("focusMode") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => Some(PetFocusMode::parse(raw).context("专注姿态无效")?),
@@ -564,6 +646,8 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
     let result = st.write(TOPIC, |db| {
         let mut config = read_config_in(db)?;
         let mut profile = read_profile_in(db, &config, now_ms, low_quota)?;
+        let mut profile_dirty = false;
+        let mut touch_repo_familiarity = false;
 
         match kind {
             PetInteractKind::Pet => {
@@ -571,16 +655,22 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
                 profile.mood = "affectionate".to_owned();
                 profile.traits.affection = (profile.traits.affection + 0.02).min(1.0);
                 profile.traits.playfulness = (profile.traits.playfulness + 0.01).min(1.0);
+                profile_dirty = true;
+                touch_repo_familiarity = true;
             }
             PetInteractKind::Poke => {
                 profile.bond = profile.bond.saturating_add(1);
                 profile.mood = "playful".to_owned();
                 profile.traits.curiosity = (profile.traits.curiosity + 0.01).min(1.0);
                 profile.traits.playfulness = (profile.traits.playfulness + 0.02).min(1.0);
+                profile_dirty = true;
+                touch_repo_familiarity = true;
             }
             PetInteractKind::Drag => {
                 profile.bond = profile.bond.saturating_add(1);
                 profile.mood = "alert".to_owned();
+                profile_dirty = true;
+                touch_repo_familiarity = true;
             }
             PetInteractKind::Mode => {
                 let next_mode = focus_mode.context("切换模式时缺少字段 focusMode")?;
@@ -600,42 +690,86 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
                     profile.mood = "proud".to_owned();
                     profile.traits.diligence = (profile.traits.diligence + 0.02).min(1.0);
                     profile.traits.curiosity = (profile.traits.curiosity + 0.01).min(1.0);
+                    profile_dirty = true;
+                    touch_repo_familiarity = true;
                 }
             }
+            PetInteractKind::Rename => {
+                let name = next_name.expect("validated rename payload");
+                profile.name = name;
+                profile_dirty = true;
+            }
+            PetInteractKind::Equip => {
+                let requested = next_equipped.expect("validated equip payload");
+                for item in &requested {
+                    ensure!(
+                        profile.accessories.iter().any(|unlocked| unlocked == item),
+                        "配饰 {item} 尚未解锁"
+                    );
+                }
+                profile.equipped_accessories = requested;
+                profile.active_accessory = profile.equipped_accessories.first().cloned();
+                profile_dirty = true;
+            }
+            PetInteractKind::GiftDelete => {
+                let gid = gift_id.as_deref().context("删除纸条时缺少字段 giftId")?;
+                db.execute("DELETE FROM pet_gifts WHERE id=?1", [gid])?;
+            }
+            PetInteractKind::GiftsClearAcked => {
+                if let Some(r) = root.as_deref() {
+                    db.execute("DELETE FROM pet_gifts WHERE root=?1 AND acked=1", [r])?;
+                } else {
+                    db.execute("DELETE FROM pet_gifts WHERE acked=1", [])?;
+                }
+            }
+            PetInteractKind::DiaryDelete => {
+                let did = diary_id.as_deref().context("删除手账时缺少字段 diaryId")?;
+                db.execute("DELETE FROM pet_diary WHERE id=?1", [did])?;
+            }
         }
-        profile.traits = profile.traits.normalized();
 
-        let prev_stage = profile.stage;
-        profile.stage = stage_for_bond(profile.bond);
-        unlock_accessories(&mut profile.accessories, profile.stage);
-        profile.updated_at = now_ms;
+        if profile_dirty {
+            profile.traits = profile.traits.normalized();
+            let prev_stage = profile.stage;
+            profile.stage = stage_for_bond(profile.bond);
+            unlock_accessories(&mut profile.accessories, profile.stage);
+            profile
+                .equipped_accessories
+                .retain(|item| profile.accessories.iter().any(|allowed| allowed == item));
+            profile.active_accessory = profile.equipped_accessories.first().cloned();
+            profile.updated_at = now_ms;
 
-        db.execute(
-            "UPDATE pet_profile
-             SET mood=?1, bond=?2, stage=?3, traits=?4, accessories=?5, updated_at=?6
-             WHERE id=1",
-            params![
-                profile.mood,
-                profile.bond,
-                profile.stage,
-                serde_json::to_string(&profile.traits)?,
-                serde_json::to_string(&profile.accessories)?,
-                now_ms,
-            ],
-        )?;
-
-        if profile.stage > prev_stage {
-            insert_diary_in(
-                db,
-                root.as_deref(),
-                "proud",
-                &format!("羁绊提升到了第 {} 阶，解锁了新的极光小配饰。", profile.stage),
-                "interaction",
-                now_ms,
+            db.execute(
+                "UPDATE pet_profile
+                 SET name=?1, mood=?2, bond=?3, stage=?4, traits=?5, accessories=?6,
+                     active_accessory=?7, updated_at=?8
+                 WHERE id=1",
+                params![
+                    profile.name,
+                    profile.mood,
+                    profile.bond,
+                    profile.stage,
+                    serde_json::to_string(&profile.traits)?,
+                    serde_json::to_string(&profile.accessories)?,
+                    serialize_equipped_accessories(&profile.equipped_accessories)?,
+                    now_ms,
+                ],
             )?;
+
+            if profile.stage > prev_stage {
+                insert_diary_in(
+                    db,
+                    root.as_deref(),
+                    "proud",
+                    &format!("羁绊提升到了第 {} 阶，解锁了新的极光小配饰。", profile.stage),
+                    "interaction",
+                    now_ms,
+                )?;
+            }
         }
 
-        if let Some(root_ref) = root.as_deref()
+        if touch_repo_familiarity
+            && let Some(root_ref) = root.as_deref()
             && project_exists(db, root_ref)?
         {
             touch_impression_in(db, root_ref, None, None, 1, false, now_ms)?;
@@ -930,4 +1064,427 @@ pub(super) fn persist_forage_gift(
             created_at: now_ms,
         })
     })
+}
+
+fn normalize_diary_source(raw: &str) -> &'static str {
+    match raw.trim() {
+        "ai" => "ai",
+        "interaction" => "interaction",
+        _ => "system",
+    }
+}
+
+fn merge_string_union(base: &[String], incoming: &[String], limit: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(base.len().saturating_add(incoming.len()).min(limit));
+    let mut seen = HashSet::new();
+    for item in base.iter().chain(incoming.iter()) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+            continue;
+        }
+        out.push(trimmed.to_owned());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn merge_traits(
+    local: &PetTraits,
+    local_active: bool,
+    incoming: &PetTraits,
+    incoming_active: bool,
+) -> PetTraits {
+    match (local_active, incoming_active) {
+        (false, true) => incoming.clone().normalized(),
+        (true, false) => local.clone().normalized(),
+        _ => PetTraits {
+            curiosity: (local.curiosity + incoming.curiosity) * 0.5,
+            playfulness: (local.playfulness + incoming.playfulness) * 0.5,
+            diligence: (local.diligence + incoming.diligence) * 0.5,
+            affection: (local.affection + incoming.affection) * 0.5,
+        }
+        .normalized(),
+    }
+}
+
+/// Exports the companion pet profile, repo impression, gifts, and diary for cross-PC handoff.
+pub(super) fn export_pet_snapshot_in(db: &Connection, root: &str) -> Result<ExportedPetSnapshot> {
+    let config = read_config_in(db)?;
+    let profile = read_profile_in(db, &config, now(), false)?;
+    let exported_profile = ExportedPetProfile {
+        name: profile.name,
+        mood: profile.mood,
+        bond: profile.bond,
+        stage: profile.stage,
+        traits: profile.traits,
+        quirks: profile.quirks,
+        accessories: profile.accessories,
+        active_accessory: profile.active_accessory,
+        equipped_accessories: profile.equipped_accessories,
+        updated_at: profile.updated_at,
+    };
+
+    let impression = read_impression_in(db, root)?.map(|imp| ExportedPetImpression {
+        summary: imp.summary,
+        familiarity: imp.familiarity,
+        language_hint: imp.language_hint,
+        forage_cursor: imp.forage_cursor,
+        last_seen_at: imp.last_seen_at,
+        last_forage_at: imp.last_forage_at,
+        updated_at: imp.updated_at,
+    });
+
+    let mut gifts = Vec::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT id, kind, title, note, file_path, line, quote_text, fingerprint, acked, created_at
+             FROM pet_gifts WHERE root=?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        for row in stmt.query_map(params![root, HANDOFF_GIFTS_LIMIT], |r| {
+            let acked: i64 = r.get(8)?;
+            Ok(ExportedPetGift {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                note: r.get(3)?,
+                file_path: r.get(4)?,
+                line: r.get(5)?,
+                quote_text: r.get(6)?,
+                fingerprint: r.get(7)?,
+                acked: acked != 0,
+                created_at: r.get(9)?,
+            })
+        })? {
+            gifts.push(row?);
+        }
+    }
+
+    let mut diary = Vec::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT id, root, mood, entry, source, created_at
+             FROM pet_diary
+             WHERE root IS NULL OR root=?1
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        for row in stmt.query_map(params![root, HANDOFF_DIARY_LIMIT], |r| {
+            let entry_root: Option<String> = r.get(1)?;
+            Ok(ExportedPetDiaryEntry {
+                id: r.get(0)?,
+                repo_scoped: entry_root.as_deref() == Some(root),
+                mood: normalize_mood(&r.get::<_, String>(2)?).to_owned(),
+                text: r.get(3)?,
+                source: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })? {
+            diary.push(row?);
+        }
+    }
+
+    Ok(ExportedPetSnapshot {
+        profile: Some(exported_profile),
+        impression,
+        gifts,
+        diary,
+    })
+}
+
+/// Deterministically and losslessly merges an inbound cross-PC `petSnapshot` into local SQLite.
+pub(super) fn merge_pet_snapshot_in(
+    db: &Connection,
+    target_root: &str,
+    snapshot: &ExportedPetSnapshot,
+) -> Result<()> {
+    if let Some(inc) = &snapshot.profile {
+        let config = read_config_in(db)?;
+        let local = read_profile_in(db, &config, now(), false)?;
+        let inc_bond = inc.bond.max(0);
+        let merged_bond = local.bond.max(inc_bond);
+        let merged_stage = local
+            .stage
+            .max(inc.stage.max(1))
+            .max(stage_for_bond(merged_bond));
+
+        let incoming_newer = inc.updated_at > local.updated_at;
+        let mut merged_accessories =
+            merge_string_union(&local.accessories, &inc.accessories, MAX_ACCESSORIES);
+        unlock_accessories(&mut merged_accessories, merged_stage);
+        let merged_quirks = if incoming_newer {
+            merge_string_union(&inc.quirks, &local.quirks, MAX_QUIRKS)
+        } else {
+            merge_string_union(&local.quirks, &inc.quirks, MAX_QUIRKS)
+        };
+
+        let local_active = local.updated_at > 0 || local.bond > 0;
+        let inc_active = inc.updated_at > 0 || inc_bond > 0;
+        let merged_traits = merge_traits(&local.traits, local_active, &inc.traits, inc_active);
+
+        let inc_equipped = if !inc.equipped_accessories.is_empty() {
+            let mut out = Vec::new();
+            for item in &inc.equipped_accessories {
+                let id = item.trim();
+                if !id.is_empty()
+                    && merged_accessories.iter().any(|allowed| allowed == id)
+                    && !out.iter().any(|existing| existing == id)
+                {
+                    out.push(id.to_owned());
+                    if out.len() >= MAX_ACCESSORIES {
+                        break;
+                    }
+                }
+            }
+            out
+        } else {
+            parse_equipped_accessories(inc.active_accessory.as_deref(), &merged_accessories)
+        };
+
+        let merged_name = if incoming_newer {
+            validate_pet_name(&inc.name).unwrap_or(local.name)
+        } else {
+            local.name
+        };
+        let merged_mood = if incoming_newer && !inc.mood.trim().is_empty() {
+            normalize_mood(&inc.mood).to_owned()
+        } else {
+            local.mood
+        };
+        let mut merged_equipped = if incoming_newer {
+            inc_equipped
+        } else {
+            local.equipped_accessories
+        };
+        merged_equipped.retain(|item| merged_accessories.iter().any(|allowed| allowed == item));
+        let merged_updated_at = local.updated_at.max(inc.updated_at.max(0));
+
+        db.execute(
+            "INSERT INTO pet_profile(
+                id, name, mood, bond, stage, traits, quirks, accessories, active_accessory, updated_at
+             ) VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                mood = excluded.mood,
+                bond = excluded.bond,
+                stage = excluded.stage,
+                traits = excluded.traits,
+                quirks = excluded.quirks,
+                accessories = excluded.accessories,
+                active_accessory = excluded.active_accessory,
+                updated_at = excluded.updated_at",
+            params![
+                merged_name,
+                merged_mood,
+                merged_bond,
+                merged_stage,
+                serde_json::to_string(&merged_traits)?,
+                serde_json::to_string(&merged_quirks)?,
+                serde_json::to_string(&merged_accessories)?,
+                serialize_equipped_accessories(&merged_equipped)?,
+                merged_updated_at,
+            ],
+        )?;
+    }
+
+    if let Some(inc) = &snapshot.impression
+        && project_exists(db, target_root)?
+    {
+        let local = read_impression_in(db, target_root)?;
+        let incoming_newer = local
+            .as_ref()
+            .is_none_or(|cur| inc.updated_at > cur.updated_at);
+        let pick_text = |local_val: Option<&str>, inc_val: &str| -> String {
+            let local_trimmed = local_val.map(str::trim).unwrap_or("");
+            let inc_trimmed = inc_val.trim();
+            if incoming_newer && !inc_trimmed.is_empty() {
+                inc_trimmed.to_owned()
+            } else if !local_trimmed.is_empty() {
+                local_trimmed.to_owned()
+            } else {
+                inc_trimmed.to_owned()
+            }
+        };
+        let merged_summary = pick_text(local.as_ref().map(|i| i.summary.as_str()), &inc.summary);
+        let merged_lang = pick_text(
+            local.as_ref().map(|i| i.language_hint.as_str()),
+            &inc.language_hint,
+        );
+        let merged_fam = local
+            .as_ref()
+            .map_or(0, |i| i.familiarity)
+            .max(inc.familiarity.max(0));
+        let merged_cursor = local
+            .as_ref()
+            .map_or(0, |i| i.forage_cursor)
+            .max(inc.forage_cursor.max(0));
+        let merged_seen = local
+            .as_ref()
+            .map_or(0, |i| i.last_seen_at)
+            .max(inc.last_seen_at.max(0));
+        let merged_foraged = local
+            .as_ref()
+            .map_or(0, |i| i.last_forage_at)
+            .max(inc.last_forage_at.max(0));
+        let merged_updated = local
+            .as_ref()
+            .map_or(0, |i| i.updated_at)
+            .max(inc.updated_at.max(0));
+
+        db.execute(
+            "INSERT INTO pet_repo_impressions(
+                root, summary, familiarity, language_hint, forage_cursor,
+                last_seen_at, last_foraged_at, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(root) DO UPDATE SET
+                summary = excluded.summary,
+                familiarity = excluded.familiarity,
+                language_hint = excluded.language_hint,
+                forage_cursor = excluded.forage_cursor,
+                last_seen_at = excluded.last_seen_at,
+                last_foraged_at = excluded.last_foraged_at,
+                updated_at = excluded.updated_at",
+            params![
+                target_root,
+                merged_summary,
+                merged_fam,
+                merged_lang,
+                merged_cursor,
+                merged_seen,
+                merged_foraged,
+                merged_updated,
+            ],
+        )?;
+    }
+
+    if !snapshot.gifts.is_empty() && project_exists(db, target_root)? {
+        let mut existing_by_fp: HashMap<String, (String, bool)> = HashMap::new();
+        let mut existing_by_id: HashMap<String, bool> = HashMap::new();
+        {
+            let mut stmt =
+                db.prepare("SELECT id, fingerprint, acked FROM pet_gifts WHERE root=?1")?;
+            for row in stmt.query_map([target_root], |r| {
+                let acked: i64 = r.get(2)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    acked != 0,
+                ))
+            })? {
+                let (gid, fp, acked) = row?;
+                if !fp.is_empty() {
+                    existing_by_fp.insert(fp, (gid.clone(), acked));
+                }
+                existing_by_id.insert(gid, acked);
+            }
+        }
+
+        let mut insert_stmt = db.prepare_cached(
+            "INSERT INTO pet_gifts(
+                id, root, kind, title, note, file_path, line, quote_text,
+                fingerprint, acked, created_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        let mut ack_stmt =
+            db.prepare_cached("UPDATE pet_gifts SET acked=1 WHERE id=?1 AND acked=0")?;
+
+        for gift in &snapshot.gifts {
+            let title = gift.title.trim();
+            let note = gift.note.trim();
+            if title.is_empty() || note.is_empty() {
+                continue;
+            }
+            let fp = gift.fingerprint.trim();
+            if !fp.is_empty()
+                && let Some((existing_id, existing_acked)) = existing_by_fp.get_mut(fp)
+            {
+                if gift.acked && !*existing_acked {
+                    ack_stmt.execute([existing_id.as_str()])?;
+                    *existing_acked = true;
+                }
+                continue;
+            }
+            let incoming_id = gift.id.trim();
+            if !incoming_id.is_empty()
+                && let Some(existing_acked) = existing_by_id.get_mut(incoming_id)
+            {
+                if gift.acked && !*existing_acked {
+                    ack_stmt.execute([incoming_id])?;
+                    *existing_acked = true;
+                }
+                continue;
+            }
+
+            let mut target_id = if incoming_id.is_empty() {
+                id()
+            } else {
+                incoming_id.to_owned()
+            };
+            let id_taken: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pet_gifts WHERE id=?1)",
+                [target_id.as_str()],
+                |r| r.get(0),
+            )?;
+            if id_taken {
+                target_id = id();
+            }
+
+            let kind = PetGiftKind::parse(&gift.kind);
+            let line = gift.line.filter(|&l| l >= 1);
+            let file_path = gift
+                .file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let quote_text = gift
+                .quote_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            insert_stmt.execute(params![
+                target_id,
+                target_root,
+                kind.as_str(),
+                title,
+                note,
+                file_path,
+                line,
+                quote_text,
+                fp,
+                i64::from(gift.acked),
+                gift.created_at.max(0),
+            ])?;
+            if !fp.is_empty() {
+                existing_by_fp.insert(fp.to_owned(), (target_id.clone(), gift.acked));
+            }
+            existing_by_id.insert(target_id, gift.acked);
+        }
+    }
+
+    if !snapshot.diary.is_empty() {
+        let target_exists = project_exists(db, target_root)?;
+        let mut insert_stmt = db.prepare_cached(
+            "INSERT OR IGNORE INTO pet_diary(id, root, mood, entry, source, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for entry in &snapshot.diary {
+            let entry_id = entry.id.trim();
+            let text = entry.text.trim();
+            if entry_id.is_empty() || text.is_empty() {
+                continue;
+            }
+            let entry_root = (entry.repo_scoped && target_exists).then_some(target_root);
+            insert_stmt.execute(params![
+                entry_id,
+                entry_root,
+                normalize_mood(&entry.mood),
+                text,
+                normalize_diary_source(&entry.source),
+                entry.created_at.max(0),
+            ])?;
+        }
+    }
+
+    Ok(())
 }

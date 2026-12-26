@@ -23,6 +23,7 @@ use crate::{
     state::{State, field, id},
 };
 use anyhow::{Context, Result, ensure};
+use jiff::{Timestamp, tz::TimeZone};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
@@ -46,7 +47,148 @@ static FEED_SCHEMA: LazyLock<String> = LazyLock::new(|| {
     crate::repo::schema::<PetFeedAiOutput>().expect("pet feed JSON Schema is valid")
 });
 
-const PET_SYSTEM_PROMPT: &str = "你是 Avalonz 研发工作台的共生黑猫/极光星核伴灵，名字叫墨灵。你性格灵动、略带好奇与温和吐槽感，深度理解代码与多代理开发。你只能只读观察，绝不改文件或替用户派工。情绪字段必须严格取自 calm/curious/playful/focused/sleepy/proud/alert/grumpy/affectionate，动作字段必须严格取自 idle/walk/run/hop/perch/nap/stretch/bristle/celebrate/peek/orb。请严格按 JSON Schema 返回简短自然的中文 JSON，不加代码围栏或额外说明。";
+fn build_pet_system_prompt(pet_name: &str) -> String {
+    let trimmed = pet_name.trim();
+    let name = if trimmed.is_empty() { "墨灵" } else { trimmed };
+    format!(
+        "你是 Avalonz 研发工作台的共生黑猫/极光星核伴灵，名字叫{name}。你性格灵动、略带好奇与温和吐槽感，深度理解代码与多代理开发。你只能只读观察，绝不改文件或替用户派工。情绪字段必须严格取自 calm/curious/playful/focused/sleepy/proud/alert/grumpy/affectionate，动作字段必须严格取自 idle/walk/run/hop/perch/nap/stretch/bristle/celebrate/peek/orb。请严格按 JSON Schema 返回简短自然的中文 JSON，不加代码围栏或额外说明。"
+    )
+}
+
+#[derive(Clone, Debug, Default)]
+struct SceneContext {
+    language_hint: String,
+    canvas_count: u64,
+    win_streak: u64,
+    fail_streak: u64,
+    is_late_night: bool,
+    local_hour: i8,
+}
+
+fn current_local_hour() -> i8 {
+    let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
+    Timestamp::now().to_zoned_datetime(tz).hour()
+}
+
+fn is_late_night_hour(hour: i8) -> bool {
+    !(5..23).contains(&hour)
+}
+
+fn load_scene_context_sync(
+    st: &State,
+    root: Option<&str>,
+    requirement: Option<&str>,
+    context_obj: Option<&Value>,
+) -> SceneContext {
+    let local_hour = current_local_hour();
+    let ctx_lang = context_obj
+        .and_then(|v| v.get("languageHint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ctx_canvases = context_obj
+        .and_then(|v| v.get("canvasCount"))
+        .and_then(Value::as_u64);
+    let win_streak = context_obj
+        .and_then(|v| v.get("winStreak"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let fail_streak = context_obj
+        .and_then(|v| v.get("failStreak"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let is_late_night = context_obj
+        .and_then(|v| v.get("isLateNight"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| is_late_night_hour(local_hour));
+
+    let (db_lang, db_canvases) = st
+        .read_snapshot(|db| {
+            let lang = match root {
+                Some(r) => read_impression_in(db, r)?
+                    .map(|imp| imp.language_hint)
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            let canvases: i64 = if let Some(rid) = requirement {
+                db.query_row(
+                    "SELECT COUNT(*) FROM session_canvases WHERE requirement=?1 AND archived=0",
+                    [rid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            } else if let Some(r) = root {
+                db.query_row(
+                    "SELECT COUNT(*) FROM session_canvases WHERE root=?1 AND archived=0",
+                    [r],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            Ok((lang, u64::try_from(canvases.max(0)).unwrap_or(0)))
+        })
+        .unwrap_or_default();
+
+    SceneContext {
+        language_hint: ctx_lang.unwrap_or(db_lang),
+        canvas_count: ctx_canvases.unwrap_or(db_canvases),
+        win_streak,
+        fail_streak,
+        is_late_night,
+        local_hour,
+    }
+}
+
+async fn load_scene_context(
+    st: &Arc<State>,
+    root: Option<&str>,
+    requirement: Option<&str>,
+    context_obj: Option<Value>,
+) -> SceneContext {
+    let st = Arc::clone(st);
+    let root = root.map(str::to_owned);
+    let requirement = requirement.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        load_scene_context_sync(&st, root.as_deref(), requirement.as_deref(), context_obj.as_ref())
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let local_hour = current_local_hour();
+        SceneContext {
+            is_late_night: is_late_night_hour(local_hour),
+            local_hour,
+            ..SceneContext::default()
+        }
+    })
+}
+
+fn scene_context_line(scene: &SceneContext) -> String {
+    let mut parts = Vec::new();
+    if !scene.language_hint.is_empty() {
+        parts.push(format!("仓库主语言={}", scene.language_hint));
+    }
+    if scene.canvas_count > 0 {
+        parts.push(format!("活跃画布={}", scene.canvas_count));
+    }
+    if scene.win_streak >= 2 {
+        parts.push(format!("连续交付/通过连胜={}（语气可带得意与轻快鼓劲）", scene.win_streak));
+    }
+    if scene.fail_streak >= 2 {
+        parts.push(format!("连续验证受挫={}（语气克制共情、聚焦排查）", scene.fail_streak));
+    }
+    if scene.is_late_night {
+        parts.push(format!(
+            "当前时段=深夜({:02}:xx，语气放轻柔和，可温柔提醒护眼休息)",
+            scene.local_hour.clamp(0, 23)
+        ));
+    } else {
+        parts.push(format!("当前时段={:02}:xx", scene.local_hour.clamp(0, 23)));
+    }
+    parts.join(", ")
+}
 
 fn strip_code_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
@@ -129,6 +271,7 @@ async fn invoke_pet_ai<T: DeserializeOwned>(
     root: Option<&str>,
     requirement: Option<&str>,
     config: &PetConfig,
+    pet_name: &str,
     prompt: String,
     schema: &'static str,
 ) -> std::result::Result<T, &'static str> {
@@ -137,6 +280,7 @@ async fn invoke_pet_ai<T: DeserializeOwned>(
     let (effective_config, resolve_lowest_effort) =
         resolve_effective_agent_config(st, config, root, requirement);
     let pet_attempt = format!("pet:{}", id());
+    let system_prompt = build_pet_system_prompt(pet_name);
 
     let deadline = tokio::time::Instant::now() + PET_AI_TIMEOUT;
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -159,7 +303,7 @@ async fn invoke_pet_ai<T: DeserializeOwned>(
                 &options_dir,
                 effective_config,
                 resolve_lowest_effort,
-                Some(PET_SYSTEM_PROMPT),
+                Some(&system_prompt),
                 &prompt,
                 schema,
                 PET_AI_TIMEOUT,
@@ -246,8 +390,13 @@ fn fallback_think(trigger: PetThinkTrigger, reason: &str) -> PetThinkResponse {
 
 fn profile_context_line(profile: &PetProfile) -> String {
     format!(
-        "名字={}, 心情={}, 羁绊={}, 阶段={}, 怪癖={:?}",
-        profile.name, profile.mood, profile.bond, profile.stage, profile.quirks
+        "名字={}, 心情={}, 羁绊={}, 阶段={}, 已穿戴配饰={:?}, 怪癖={:?}",
+        profile.name,
+        profile.mood,
+        profile.bond,
+        profile.stage,
+        profile.equipped_accessories,
+        profile.quirks
     )
 }
 
@@ -260,8 +409,9 @@ pub(super) async fn think_async(st: &Arc<State>, body: &Value) -> Result<Value> 
     let trigger = PetThinkTrigger::parse(raw_trigger).context("无效的思考触发类型 trigger")?;
     let root = optional_non_empty_string(body, "root")?;
     let requirement = optional_non_empty_string(body, "requirement")?;
-    let context_summary = body
-        .get("context")
+    let context_val = body.get("context").cloned();
+    let context_summary = context_val
+        .as_ref()
         .map(|v| truncate_text(&v.to_string(), 600))
         .unwrap_or_else(|| "{}".to_owned());
 
@@ -278,10 +428,12 @@ pub(super) async fn think_async(st: &Arc<State>, body: &Value) -> Result<Value> 
         return Ok(serde_json::to_value(fallback_think(trigger, reason))?);
     };
 
+    let scene = load_scene_context(st, root.as_deref(), requirement.as_deref(), context_val).await;
     let prompt = format!(
-        "当前触发事件: {}\n猫灵状态: {}\n工作台摘要: {}\n请决定下一步动作、情绪、星核变形度(0~1)及可选简短独白。",
+        "当前触发事件: {}\n猫灵状态: {}\n环境语境: {}\n工作台摘要: {}\n请结合主语言、连胜连败、画布与深夜语境，决定下一步动作、情绪、星核变形度(0~1)及可选简短独白或怪癖提示。",
         trigger.as_str(),
         profile_context_line(&profile),
+        scene_context_line(&scene),
         context_summary
     );
 
@@ -291,6 +443,7 @@ pub(super) async fn think_async(st: &Arc<State>, body: &Value) -> Result<Value> 
         root.as_deref(),
         requirement.as_deref(),
         &config,
+        &profile.name,
         prompt,
         THINK_SCHEMA.as_str(),
     )
@@ -372,9 +525,14 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
 
     let (title, note, diary_entry, degraded, reason) = match budget {
         BudgetDecision::Allowed { config, profile } => {
+            let mut scene = load_scene_context(st, Some(&root), requirement.as_deref(), None).await;
+            if scene.language_hint.is_empty() && !candidate.language_hint.is_empty() {
+                scene.language_hint = candidate.language_hint.clone();
+            }
             let prompt = format!(
-                "猫灵状态: {}\n刚在仓库里只读发现了如下线索:\n{}\n请用猫灵口吻把它包装成一张简短有趣的发现纸条。",
+                "猫灵状态: {}\n环境语境: {}\n刚在仓库里只读发现了如下线索:\n{}\n请用你的性格和当前仓库语境把它包装成一张简短有趣的发现纸条。",
                 profile_context_line(&profile),
+                scene_context_line(&scene),
                 candidate.raw_context
             );
             match invoke_pet_ai::<PetForageAiOutput>(
@@ -383,6 +541,7 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
                 Some(&root),
                 requirement.as_deref(),
                 &config,
+                &profile.name,
                 prompt,
                 FORAGE_SCHEMA.as_str(),
             )
@@ -480,9 +639,17 @@ pub(super) async fn whisper_async(st: &Arc<State>, body: &Value) -> Result<Value
         })?);
     };
 
+    let scene = load_scene_context(
+        st,
+        root.as_deref(),
+        requirement.as_deref(),
+        body.get("context").cloned(),
+    )
+    .await;
     let prompt = format!(
-        "猫灵状态: {}\n开发者对你轻声说: {}\n请用 1-2 句温暖又机灵的中文回应；若对方想向主协调员提需求，可在 draftSuggestion 给一句草稿供人工确认，否则填 null。",
+        "猫灵状态: {}\n环境语境: {}\n开发者对你轻声说: {}\n请结合主语言、画布与时段语境，用 1-2 句温暖又机灵的中文回应；若对方想向主协调员提需求，可在 draftSuggestion 给一句草稿供人工确认，否则填 null。",
         profile_context_line(&profile),
+        scene_context_line(&scene),
         text
     );
 
@@ -492,6 +659,7 @@ pub(super) async fn whisper_async(st: &Arc<State>, body: &Value) -> Result<Value
         root.as_deref(),
         requirement.as_deref(),
         &config,
+        &profile.name,
         prompt,
         WHISPER_SCHEMA.as_str(),
     )
@@ -588,9 +756,11 @@ pub(super) async fn feed_async(st: &Arc<State>, body: &Value) -> Result<Value> {
         })?);
     };
 
+    let scene = load_scene_context(st, root.as_deref(), requirement.as_deref(), None).await;
     let prompt = format!(
-        "猫灵状态: {}\n开发者投喂了一份 [{}] 片段（文件={:?}, 行={:?}..{:?}）:\n{}\n请给出权威动作反应、权威情绪、1-2 句极短创意吐槽或排查灵感；如适合转交给协调员跟进，在 draftSuggestion 提供一句待确认草稿，否则填 null。",
+        "猫灵状态: {}\n环境语境: {}\n开发者投喂了一份 [{}] 片段（文件={:?}, 行={:?}..{:?}）:\n{}\n请给出权威动作反应、权威情绪、1-2 句极短创意吐槽或排查灵感；如适合转交给协调员跟进，在 draftSuggestion 提供一句待确认草稿，否则填 null。",
         profile_context_line(&profile),
+        scene_context_line(&scene),
         kind.as_str(),
         file_path,
         line_start,
@@ -604,6 +774,7 @@ pub(super) async fn feed_async(st: &Arc<State>, body: &Value) -> Result<Value> {
         root.as_deref(),
         requirement.as_deref(),
         &config,
+        &profile.name,
         prompt,
         FEED_SCHEMA.as_str(),
     )

@@ -34,8 +34,16 @@ function isUnchangedSnapshot(value:unknown):boolean{
   return !!value && typeof value==='object' && (value as {unchanged?:unknown}).unchanged===true;
 }
 
+function isPetStatePayload(value:unknown):boolean{
+  if(!value || typeof value!=='object' || Array.isArray(value))return false;
+  const rec=value as {config?:unknown;profile?:unknown};
+  return !!rec.config && typeof rec.config==='object' && !Array.isArray(rec.config)
+    && !!rec.profile && typeof rec.profile==='object' && !Array.isArray(rec.profile);
+}
+
 function isCacheableNativeOp(route:string,p:Params,value:unknown):boolean{
   if(route==='/quota')return true;
+  if(route==='/pet/state')return isPetStatePayload(value);
   if(route==='/projects')return Array.isArray(value) && value.every(item=>typeof item==='string');
   if(route==='/agent-options')return !!p.root && isAgentOptions(value,p.provider);
   if(route==='/open')return !!p.path && !isUnchangedSnapshot(value);

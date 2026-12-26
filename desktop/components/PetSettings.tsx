@@ -1,4 +1,4 @@
-import {cleanup,computed,effect,platform,signal,Text,untracked,View} from 'nsh';
+import {cleanup,computed,effect,keymap,platform,signal,Text,untracked,View} from 'nsh';
 import {
   Action,
   AppNumberInput,
@@ -8,6 +8,7 @@ import {
   Spinner,
   StatusDot,
   captionClass,
+  codeFont,
   color,
   dialogStyles,
   focusRingClass,
@@ -18,6 +19,7 @@ import {
   mobileTouchSize,
   pressScale,
   pressTransition,
+  pushToast,
   typeClass,
   typeScale
 } from '../../shared/ui';
@@ -126,6 +128,21 @@ export function PetSettings(p:PetSettingsProps){
   cleanup(()=>{closed=true;});
 
   const lastCustomByMachine=new Map<string,AgentConfig>();
+  const previewingSound=signal(false);
+
+  async function handlePreviewSound(){
+    if(untracked(previewingSound))return;
+    hapticSelection();
+    previewingSound.set(true);
+    try{
+      const ok=await p.pet.previewSound('gift');
+      if(!ok && !closed){
+        pushToast('当前设备暂不支持播放提示音','default');
+      }
+    }finally{
+      if(!closed)previewingSound.set(false);
+    }
+  }
 
   const isOpen=()=>p.open!==false;
   const minimalCard=()=>Boolean(p.inSheet || p.remote || isMobilePlatform());
@@ -368,17 +385,34 @@ export function PetSettings(p:PetSettingsProps){
                   accessibilityLabel="托盘自动破壁悬浮"
                   onChange={e=>{void p.pet.configure({autoEscapeOnTray:e.checked});}}/>
               </View>
+              <View class="flex-row items-center justify-between gap-3">
+                <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+                  <Text class={`${typeClass.label} font-medium text-foreground`}>录屏与共享屏幕自动隐身</Text>
+                  <Text class={captionClass}>仅保存在本机，Windows 破壁叠加窗在录屏与会议共享时自动隐身</Text>
+                </View>
+                <AppSwitch
+                  checked={p.pet.hideInCapture()}
+                  accessibilityLabel="录屏与共享屏幕自动隐身"
+                  onChange={e=>{hapticSelection();p.pet.setHideInCapture(e.checked);}}/>
+              </View>
             </If>
             <View class="flex-row items-center justify-between gap-3">
               <View class="flex-1 gap-0.5" style={{minWidth:0}}>
                 <Text class={`${typeClass.label} font-medium text-foreground`}>轻柔音效反馈</Text>
                 <Text class={captionClass}>默认关闭，开启后在抚摸、投喂与交付欢庆时播放轻柔呼噜或极光音</Text>
               </View>
-              <AppSwitch
-                checked={config().soundEnabled}
-                disabled={controlsDisabled()}
-                accessibilityLabel="轻柔音效反馈"
-                onChange={e=>{void p.pet.configure({soundEnabled:e.checked});}}/>
+              <View class="flex-row items-center gap-2 shrink-0">
+                <Action size="sm" variant="secondary" compact touch={touch()}
+                  leadingIcon="play"
+                  busy={previewingSound()} busyLabel="试听中"
+                  label="试听"
+                  onPress={()=>void handlePreviewSound()}/>
+                <AppSwitch
+                  checked={config().soundEnabled}
+                  disabled={controlsDisabled()}
+                  accessibilityLabel="轻柔音效反馈"
+                  onChange={e=>{void p.pet.configure({soundEnabled:e.checked});}}/>
+              </View>
             </View>
           </View>
 
@@ -474,6 +508,32 @@ export function PetSettings(p:PetSettingsProps){
                 onCommit={v=>{void p.pet.configure({dailyLimit:v});}}/>
             </View>
           </View>
+
+          <If when={platform.desktop}>
+            <View testID="pet-shortcuts-card" class="gap-2 pt-2 border-t border-border/50">
+              <Text class={subLabelClass()}>快捷键</Text>
+              <View class="rounded-lg bg-sidebar/50 border border-border/60 px-3 py-2 gap-1.5">
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class={captionClass}>一键隐匿 / 恢复猫灵（全局）</Text>
+                  <View class="px-1.5 py-0.5 rounded bg-muted">
+                    <Text class={`${typeClass.micro} text-foreground`} style={codeFont}>{keymap.label('alt+shift+p')}</Text>
+                  </View>
+                </View>
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class={captionClass}>打开 / 收起耳语速聊面板</Text>
+                  <View class="px-1.5 py-0.5 rounded bg-muted">
+                    <Text class={`${typeClass.micro} text-foreground`} style={codeFont}>{keymap.label('alt+shift+w')}</Text>
+                  </View>
+                </View>
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class={captionClass}>显式读取剪贴板并投喂猫灵</Text>
+                  <View class="px-1.5 py-0.5 rounded bg-muted">
+                    <Text class={`${typeClass.micro} text-foreground`} style={codeFont}>{keymap.label('alt+shift+f')}</Text>
+                  </View>
+                </View>
+              </View>
+            </View>
+          </If>
         </View>
       </If>
     </View>

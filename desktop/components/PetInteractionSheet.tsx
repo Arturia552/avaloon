@@ -1,6 +1,7 @@
-import {platform,signal,Text,View} from 'nsh';
+import {Clipboard,platform,signal,Text,untracked,View} from 'nsh';
 import {Button} from 'nsh/base';
 import {
+  PET_NAME_MAX_CHARS,
   petFocusModeLabel,
   type PetFeedKind,
   type PetFocusMode,
@@ -18,6 +19,7 @@ import {
   AppTab,
   AppTabs,
   Glyph,
+  IconButton,
   Spinner,
   StatusDot,
   captionClass,
@@ -29,13 +31,47 @@ import {
   mobileMinimalCardSurface,
   pressScale,
   pressTransition,
+  pushToast,
   space,
   typeClass,
   typeScale,
   withAlpha
 } from '../../shared/ui';
 import {PetMiniAvatar} from '../../shared/ui/PetCanvas';
-import type {PetInteractionTab,PetStore} from '../store/petStore';
+import type {PetDigestCanvasKind,PetInteractionTab,PetStore} from '../store/petStore';
+
+const CLIPBOARD_ERROR_RE=/\b(error|exception|panic|traceback|failed|stack trace|errno|syntaxerror|typeerror|referenceerror)\b|报错|异常|崩溃/i;
+const CLIPBOARD_CODE_RE=/\b(function|const|let|var|class|import|export|fn |pub |struct |impl |def |return |async )\b|[{}();]=>/;
+
+function detectClipboardFeedKind(text:string):PetFeedKind{
+  if(text.startsWith('diff --git') || text.includes('\n@@ ') || (text.includes('\n+++ ') && text.includes('\n--- '))){
+    return 'diff';
+  }
+  if(CLIPBOARD_ERROR_RE.test(text))return 'error';
+  if(text.includes('\n') && CLIPBOARD_CODE_RE.test(text))return 'code';
+  if(CLIPBOARD_CODE_RE.test(text))return 'code';
+  return 'text';
+}
+
+/** Explicitly reads clipboard text on user action and feeds it to the pet. */
+export async function feedPetFromClipboard(store:PetStore):Promise<boolean>{
+  if(!untracked(store.enabled) || untracked(store.thinking))return false;
+  let raw='';
+  try{
+    raw=await Clipboard.readText();
+  }catch{
+    pushToast('无法读取系统剪贴板内容','warning');
+    return false;
+  }
+  const content=raw.trim();
+  if(!content){
+    pushToast('剪贴板暂无可投喂的文本内容','default');
+    return false;
+  }
+  hapticImpact('light');
+  await store.feed({kind:detectClipboardFeedKind(content),content});
+  return true;
+}
 
 export type PetInteractionSheetProps={
   store:PetStore;
@@ -92,7 +128,32 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
   const whisperText=signal('');
   const feedText=signal('');
   const feedKind=signal<PetFeedKind>('code');
+  const renaming=signal(false);
+  const renameDraft=signal('');
+  const renamingBusy=signal(false);
   const isMobile=!platform.desktop;
+
+  function beginRename(){
+    if(p.store.offline())return;
+    hapticSelection();
+    renameDraft.set(untracked(p.store.profile).name);
+    renaming.set(true);
+  }
+
+  function cancelRename(){
+    renaming.set(false);
+  }
+
+  async function submitRename(){
+    if(untracked(renamingBusy))return;
+    renamingBusy.set(true);
+    try{
+      const ok=await p.store.renamePet(untracked(renameDraft));
+      if(ok)renaming.set(false);
+    }finally{
+      renamingBusy.set(false);
+    }
+  }
 
   async function submitWhisper(){
     const text=whisperText().trim();
@@ -108,6 +169,12 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
     hapticImpact('light');
     feedText.set('');
     await p.store.feed({kind:feedKind(),content:text});
+  }
+
+  async function exportCanvas(kind:PetDigestCanvasKind){
+    hapticSelection();
+    const detail=await p.store.exportDigestToCanvas(kind);
+    if(detail)p.store.closeInteraction();
   }
 
   const cardSurfaceClass=()=>isMobile
@@ -160,21 +227,27 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
         </View>
       </If>
 
-      <View class="flex-row items-center justify-end gap-2 pt-1">
-        <If when={Boolean(gift().filePath)}>
-          <Action size="sm" variant="secondary" touch={isMobile} label="跳转源码"
+      <View class="flex-row items-center justify-between gap-2 pt-1">
+        <IconButton icon="trash" size="sm" compact iconSize={13}
+          label="删除纸条"
+          disabled={p.store.offline()}
+          onPress={()=>{hapticSelection();void p.store.deleteGift(gift().id);}}/>
+        <View class="flex-row items-center gap-2">
+          <If when={Boolean(gift().filePath)}>
+            <Action size="sm" variant="secondary" touch={isMobile} label="跳转源码"
+              onPress={()=>{
+                hapticSelection();
+                p.store.jumpToGift(gift());
+                p.store.closeInteraction();
+              }}/>
+          </If>
+          <Action size="sm" variant="primary" touch={isMobile} label="引用到对话"
             onPress={()=>{
               hapticSelection();
-              p.store.jumpToGift(gift());
+              p.store.quoteGiftToComposer(gift());
               p.store.closeInteraction();
             }}/>
-        </If>
-        <Action size="sm" variant="primary" touch={isMobile} label="引用到对话"
-          onPress={()=>{
-            hapticSelection();
-            p.store.quoteGiftToComposer(gift());
-            p.store.closeInteraction();
-          }}/>
+        </View>
       </View>
     </View>;
   }
@@ -188,14 +261,43 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
             <PetMiniAvatar size={26} active={p.store.visible()} alert={p.store.frame().mood==='alert'}/>
           </View>
           <View class="flex-1 gap-0.5" style={{minWidth:0}}>
-            <View class="flex-row items-center gap-2">
-              <Text class={`${typeClass.heading} text-foreground`}>{p.store.profile().name}</Text>
-              <View class="px-1.5 py-0.5 rounded bg-muted">
-                <Text class={`${typeClass.micro} text-muted-foreground`}>
-                  {`阶段 ${p.store.profile().stage} · ${MOOD_LABELS[p.store.frame().mood]??'宁静'}`}
+            <If when={renaming()} else={
+              <View class="flex-row items-center gap-1.5" style={{minWidth:0}}>
+                <Text class={`${typeClass.heading} text-foreground`}
+                  style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {p.store.profile().name}
                 </Text>
+                <IconButton icon="edit" size="sm" compact iconSize={12}
+                  label="重命名猫灵"
+                  disabled={p.store.offline()}
+                  onPress={beginRename}/>
+                <View class="px-1.5 py-0.5 rounded bg-muted shrink-0">
+                  <Text class={`${typeClass.micro} text-muted-foreground`}>
+                    {`阶段 ${p.store.profile().stage} · ${MOOD_LABELS[p.store.frame().mood]??'宁静'}`}
+                  </Text>
+                </View>
               </View>
-            </View>
+            }>
+              <View class="flex-row items-center gap-1.5" style={{minWidth:0}}>
+                <AppInput testID="pet-rename-input" class="flex-1"
+                  accessibilityLabel="猫灵名字"
+                  placeholder={`1-${PET_NAME_MAX_CHARS} 个字符`}
+                  submitBehavior="submit"
+                  value={renameDraft()}
+                  readonly={renamingBusy()}
+                  onChange={e=>renameDraft.set(e.value)}
+                  onSubmit={()=>void submitRename()}/>
+                <Action size="sm" compact variant="primary"
+                  busy={renamingBusy()} busyLabel="保存"
+                  disabled={!renameDraft().trim()}
+                  label="保存"
+                  onPress={()=>void submitRename()}/>
+                <Action size="sm" compact variant="ghost"
+                  disabled={renamingBusy()}
+                  label="取消"
+                  onPress={cancelRename}/>
+              </View>
+            </If>
             <Text class={captionClass}>
               {p.store.offline()
                 ? '离线本地静歇模式 · 联网后自动同步 PC 猫灵'
@@ -336,7 +438,12 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
                 readonly={p.store.thinking()}
                 onChange={e=>feedText.set(e.value)}
                 style={{minHeight:78,maxHeight:150}}/>
-              <View class="flex-row justify-end">
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <Action size="sm" variant="secondary" touch={isMobile}
+                  leadingIcon="copy"
+                  disabled={p.store.thinking()}
+                  label="投喂剪贴板"
+                  onPress={()=>void feedPetFromClipboard(p.store)}/>
                 <Action size="sm" variant="primary" touch={isMobile}
                   busy={p.store.thinking()} busyLabel="品尝中"
                   disabled={!feedText().trim()}
@@ -349,13 +456,21 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
 
         <If when={p.store.interactionTab()==='gifts'}>
           <View class="gap-2.5">
-            <View class="flex-row items-center justify-between gap-2 px-0.5">
+            <View class="flex-row flex-wrap items-center justify-between gap-2 px-0.5">
               <Text class={captionClass}>猫灵严格只读扫描仓库后叼回的趣味纸条</Text>
-              <Action size="sm" variant="tonal" touch={isMobile}
-                busy={p.store.foraging()} busyLabel="巡逻中"
-                disabled={!p.store.activeRepo() || p.store.offline()}
-                label="立即寻宝"
-                onPress={()=>{hapticSelection();void p.store.forage(true);}}/>
+              <View class="flex-row items-center gap-1.5">
+                <If when={p.store.gifts().some(g=>g.acked)}>
+                  <Action size="sm" variant="ghost" touch={isMobile}
+                    disabled={p.store.offline()}
+                    label="清理已读"
+                    onPress={()=>{hapticSelection();void p.store.clearAckedGifts();}}/>
+                </If>
+                <Action size="sm" variant="tonal" touch={isMobile}
+                  busy={p.store.foraging()} busyLabel="巡逻中"
+                  disabled={!p.store.activeRepo() || p.store.offline()}
+                  label="立即寻宝"
+                  onPress={()=>{hapticSelection();void p.store.forage(true);}}/>
+              </View>
             </View>
             <If when={p.store.gifts().length>0} else={
               <View class={`${cardSurfaceClass()} items-center py-6`} style={cardSurfaceStyle()}>
@@ -384,15 +499,38 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
               </View>
               <If when={p.store.profile().accessories.length>0}>
                 <View class="gap-1.5 pt-2 border-t border-border/60">
-                  <Text class={captionClass}>已解锁矢量配饰</Text>
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class={captionClass}>配饰衣橱（点击穿戴或摘下）</Text>
+                    <Text class={`${typeClass.micro} text-muted-foreground`}>
+                      {`已穿戴 ${p.store.equippedAccessories().length}/${p.store.profile().accessories.length}`}
+                    </Text>
+                  </View>
                   <View class="flex-row flex-wrap gap-1.5">
-                    <Each of={p.store.profile().accessories} key={a=>a}>{acc=>
-                      <View class="px-2 py-0.5 rounded-full bg-action-soft">
-                        <Text class={`${typeClass.micro} font-medium text-action-soft-foreground`}>
-                          {ACCESSORY_LABELS[acc()]??acc()}
+                    <Each of={p.store.profile().accessories} key={a=>a}>{acc=>{
+                      const equipped=()=>p.store.equippedAccessories().includes(acc());
+                      const label=()=>ACCESSORY_LABELS[acc()]??acc();
+                      return <Button
+                        testID={'pet-accessory-'+acc()}
+                        accessibilityLabel={`${label()}，${equipped()?'已穿戴，点击摘下':'未穿戴，点击穿戴'}`}
+                        disabled={p.store.offline()}
+                        activeStyle={pressScale(true)}
+                        onPress={()=>{hapticSelection();void p.store.toggleAccessory(acc());}}
+                        class={'flex-row items-center gap-1 px-2.5 py-1 rounded-full border disabled:opacity-50 '+focusRingClass}
+                        classList={{
+                          'bg-action-soft border-primary/50':equipped(),
+                          'bg-background border-border/70 hover:bg-muted/70':!equipped()
+                        }}
+                        style={{...pressTransition(true)}}>
+                        <If when={equipped()}>
+                          <Glyph name="check" size={11} tone="lead"/>
+                        </If>
+                        <Text class={equipped()
+                          ? `${typeClass.micro} font-semibold text-action-soft-foreground`
+                          : `${typeClass.micro} text-muted-foreground`}>
+                          {label()}
                         </Text>
-                      </View>
-                    }</Each>
+                      </Button>;
+                    }}</Each>
                   </View>
                 </View>
               </If>
@@ -413,7 +551,14 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
             <If when={p.store.impression()}>
               {imp=><View class={cardSurfaceClass()} style={cardSurfaceStyle()}>
                 <View class="flex-row items-center justify-between gap-2">
-                  <Text class={`${typeClass.label} font-semibold text-foreground`}>当前领地印象</Text>
+                  <View class="flex-row items-center gap-1.5">
+                    <Text class={`${typeClass.label} font-semibold text-foreground`}>当前领地印象</Text>
+                    <If when={Boolean(imp().languageHint)}>
+                      <View class="px-1.5 py-0.5 rounded bg-muted">
+                        <Text class={`${typeClass.micro} text-muted-foreground`}>{imp().languageHint}</Text>
+                      </View>
+                    </If>
+                  </View>
                   <Text class={`${typeClass.micro} text-muted-foreground`}>{`熟悉度 ${imp().familiarity}%`}</Text>
                 </View>
                 <Text class={captionClass}>
@@ -421,6 +566,29 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
                 </Text>
               </View>}
             </If>
+
+            <View class={cardSurfaceClass()} style={cardSurfaceStyle()}>
+              <Text class={`${typeClass.label} font-semibold text-foreground`}>导出体检画布</Text>
+              <Text class={captionClass}>
+                {p.store.activeRepo() && p.store.activeRequirement()
+                  ? '显式将猫灵档案、领地印象与活跃脉冲写入当前会话 Canvas 并自动打开检查器。'
+                  : '请先打开一个仓库会话后再导出体检画布。'}
+              </Text>
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Action size="sm" variant="tonal" touch={isMobile}
+                  leadingIcon="panelRight"
+                  busy={p.store.exportingCanvas()} busyLabel="导出中"
+                  disabled={!p.store.activeRepo() || !p.store.activeRequirement() || p.store.offline() || p.store.exportingCanvas()}
+                  label="体检周报 (Markdown)"
+                  onPress={()=>void exportCanvas('markdown')}/>
+                <Action size="sm" variant="secondary" touch={isMobile}
+                  leadingIcon="retro"
+                  busy={p.store.exportingCanvas()} busyLabel="导出中"
+                  disabled={!p.store.activeRepo() || !p.store.activeRequirement() || p.store.offline() || p.store.exportingCanvas()}
+                  label="活跃脉冲 (Chart)"
+                  onPress={()=>void exportCanvas('chart')}/>
+              </View>
+            </View>
 
             <View class="gap-2">
               <View class="flex-row items-center justify-between px-0.5">
@@ -447,7 +615,13 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
                           <Text class={`${typeClass.micro} text-muted-foreground`}>{entry().source}</Text>
                         </If>
                       </View>
-                      <Text class={`${typeClass.micro} text-muted-foreground`}>{formatTime(entry().createdAt)}</Text>
+                      <View class="flex-row items-center gap-1.5">
+                        <Text class={`${typeClass.micro} text-muted-foreground`}>{formatTime(entry().createdAt)}</Text>
+                        <IconButton icon="trash" size="sm" compact iconSize={12}
+                          label="删除手账"
+                          disabled={p.store.offline()}
+                          onPress={()=>{hapticSelection();void p.store.deleteDiaryEntry(entry().id);}}/>
+                      </View>
                     </View>
                     <Text class={`${typeClass.caption} text-foreground`} style={typeScale.caption}>
                       {entry().text}
@@ -469,7 +643,7 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
     detents={isMobile?APP_SHEET_DETENTS.tall:undefined}
     popupStyle={isMobile?undefined:{width:416,maxWidth:416}}
     accessibilityLabel="共生猫灵互动面板"
-    onOpenChange={e=>{if(!e.open)p.store.closeInteraction();}}>
+    onOpenChange={e=>{if(!e.open){renaming.set(false);p.store.closeInteraction();}}}>
     <View testID="pet-interaction-sheet" class="flex-1" style={{minHeight:0,width:'100%',padding:space.lg,gap:space.md}}>
       <AppSheetHeader
         title={`${p.store.profile().name} · 共生猫灵`}

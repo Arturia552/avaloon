@@ -227,10 +227,11 @@ export function PetSprite(p:PetSpriteProps){
           cx.restore();
         }
 
+        const nightRim=frame.auraKind==='night';
         const palette:CatPalette={
           ink:dark?'#141926':ink,
           farInk:dark?'#283246':'#2c3342',
-          rimHighlight:withAlpha(color.paper,0.12),
+          rimHighlight:nightRim?withAlpha(mint,0.28):withAlpha(color.paper,0.12),
           innerEar:withAlpha(mintSec,dark?0.36:0.25),
           mint,
           mintSec,
@@ -240,6 +241,12 @@ export function PetSprite(p:PetSpriteProps){
           dark
         };
 
+        const rawEquipped=p.accessories?.()??[];
+        const equipped:string[]=[];
+        for(const item of rawEquipped){
+          if(item && !equipped.includes(item))equipped.push(item);
+        }
+
         drawArticulatedCat(cx,{
           frame,
           anim,
@@ -247,7 +254,7 @@ export function PetSprite(p:PetSpriteProps){
           anchorY:ay,
           scale:1.18,
           palette,
-          accessories:p.accessories?.()??[],
+          accessories:equipped,
           reducedMotion:reduced,
           catAlpha
         });

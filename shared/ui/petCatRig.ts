@@ -20,12 +20,12 @@ export type CatPalette={
 
 /** Subset of Canvas2D supported identically by NSH Canvas and HTML5 Canvas. */
 export interface CatCanvas2D{
-  fillStyle:string;
-  strokeStyle:string;
-  lineWidth:number;
+  fillStyle:string|object;
+  strokeStyle:string|object;
+  lineWidth:number|object;
   lineCap:'butt'|'round'|'square';
   lineJoin:'miter'|'round'|'bevel';
-  globalAlpha:number;
+  globalAlpha:number|object;
   save():void;
   restore():void;
   translate(x:number,y:number):void;
@@ -1068,26 +1068,55 @@ function traceAlmondEye(
   cx.restore();
 }
 
-function drawNeckCollar(cx:CatCanvas2D,rig:CatRigPose,palette:CatPalette){
+function drawNeckCollar(
+  cx:CatCanvas2D,
+  rig:CatRigPose,
+  palette:CatPalette,
+  timeSec:number,
+  reducedMotion:boolean
+){
   const cxNeck=lerp(rig.shX+1.4,rig.headX-0.4,0.46);
   const cyNeck=lerp(rig.shY-1.4,rig.headY+6.6,0.52);
+  const shimmer=reducedMotion?0.7:0.55+0.45*Math.sin(timeSec*2.4);
+  const bellSwing=reducedMotion?0:Math.sin(timeSec*3.1)*0.32;
   cx.save();
   cx.translate(cxNeck,cyNeck);
   cx.rotate(rig.headRot*0.45);
-  cx.strokeStyle=palette.mint;
-  cx.lineWidth=2.3;
+  // Subtle aurora halo beneath collar band.
+  cx.strokeStyle=withAlpha(palette.mint,0.28*shimmer);
+  cx.lineWidth=3.6;
   cx.lineCap='round';
   cx.beginPath();
   cx.moveTo(-5.8,-0.7);
   cx.quadraticCurveTo(1.2,2.8,7.0,-0.2);
   cx.stroke();
+  // Main collar band + secondary teal edge sheen.
+  cx.strokeStyle=palette.mint;
+  cx.lineWidth=2.15;
+  cx.beginPath();
+  cx.moveTo(-5.8,-0.7);
+  cx.quadraticCurveTo(1.2,2.8,7.0,-0.2);
+  cx.stroke();
+  cx.strokeStyle=withAlpha(palette.paper,0.42*shimmer);
+  cx.lineWidth=0.75;
+  cx.beginPath();
+  cx.moveTo(-3.4,0.1);
+  cx.quadraticCurveTo(1.0,2.0,4.8,0.4);
+  cx.stroke();
+  // Bell pendant with subtle swing & glint.
   cx.fillStyle=palette.accent;
   cx.beginPath();
-  cx.arc(3.8,2.5,1.8,0,TAU);
+  cx.arc(3.8+bellSwing,2.55,1.85,0,TAU);
   cx.fill();
-  cx.fillStyle=palette.mint;
+  cx.strokeStyle=withAlpha(palette.ink,0.45);
+  cx.lineWidth=0.55;
   cx.beginPath();
-  cx.arc(3.4,2.1,0.55,0,TAU);
+  cx.moveTo(2.4+bellSwing,3.1);
+  cx.quadraticCurveTo(3.8+bellSwing,3.5,5.2+bellSwing,3.0);
+  cx.stroke();
+  cx.fillStyle=withAlpha(palette.paper,0.85*shimmer);
+  cx.beginPath();
+  cx.arc(3.3+bellSwing,1.95,0.6,0,TAU);
   cx.fill();
   cx.restore();
 }
@@ -1099,75 +1128,119 @@ function drawHeadAccessories(
   timeSec:number,
   reducedMotion:boolean
 ){
-  for(const acc of accessories){
-    if(acc==='star-pin'){
-      cx.save();
-      cx.translate(-5.8,-5.0);
-      const r=2.7;
-      cx.fillStyle=palette.mint;
+  const hasGlasses=accessories.includes('code-glasses');
+  const hasNightCap=accessories.includes('night-cap');
+  const hasStarPin=accessories.includes('star-pin');
+  const hasHalo=accessories.includes('constellation-halo');
+
+  // Layered order prevents overlap clashes when wearing multiple equipped accessories.
+  if(hasGlasses){
+    cx.save();
+    cx.fillStyle=withAlpha(palette.mint,palette.dark?0.15:0.1);
+    cx.beginPath();
+    cx.ellipse(0.0,-0.2,3.35,2.45,0.08,0,TAU);
+    cx.fill();
+    cx.beginPath();
+    cx.ellipse(7.2,0.1,2.65,2.25,-0.04,0,TAU);
+    cx.fill();
+    cx.strokeStyle=palette.mint;
+    cx.lineWidth=1.1;
+    cx.lineCap='round';
+    cx.beginPath();
+    cx.ellipse(0.0,-0.2,3.4,2.5,0.08,0,TAU);
+    cx.stroke();
+    cx.beginPath();
+    cx.ellipse(7.2,0.1,2.7,2.3,-0.04,0,TAU);
+    cx.stroke();
+    cx.beginPath();
+    cx.moveTo(3.4,-0.1);
+    cx.lineTo(4.5,0.0);
+    cx.moveTo(-3.4,-0.4);
+    cx.lineTo(-6.6,-1.1);
+    cx.stroke();
+    cx.restore();
+  }
+
+  if(hasNightCap){
+    const bob=reducedMotion?0:Math.sin(timeSec*2.1)*0.85;
+    const sway=reducedMotion?0:Math.cos(timeSec*1.7)*0.45;
+    cx.save();
+    cx.beginPath();
+    cx.moveTo(-5.8,-6.2);
+    cx.quadraticCurveTo(-3.2+sway,-17.2,4.8,-7.0);
+    cx.quadraticCurveTo(-0.6,-5.4,-5.8,-6.2);
+    cx.closePath();
+    cx.fillStyle=withAlpha(palette.accent,0.92);
+    cx.fill();
+    cx.strokeStyle=palette.mint;
+    cx.lineWidth=1.4;
+    cx.lineCap='round';
+    cx.beginPath();
+    cx.moveTo(-5.6,-6.1);
+    cx.quadraticCurveTo(-0.4,-5.2,4.6,-6.8);
+    cx.stroke();
+    cx.beginPath();
+    cx.arc(-3.0+sway,-14.3+bob,2.0,0,TAU);
+    cx.fillStyle=palette.mint;
+    cx.fill();
+    cx.beginPath();
+    cx.arc(-3.5+sway,-14.8+bob,0.6,0,TAU);
+    cx.fillStyle=withAlpha(palette.paper,0.75);
+    cx.fill();
+    cx.restore();
+  }
+
+  if(hasStarPin){
+    const pulse=reducedMotion?1:0.92+0.12*Math.sin(timeSec*3.2);
+    const pinX=hasNightCap?-6.6:-5.8;
+    const pinY=hasNightCap?-5.6:-5.0;
+    const r=2.65*pulse;
+    cx.save();
+    cx.translate(pinX,pinY);
+    cx.fillStyle=palette.mint;
+    cx.beginPath();
+    cx.moveTo(0,-r);
+    cx.quadraticCurveTo(0.42,-0.42,r,0);
+    cx.quadraticCurveTo(0.42,0.42,0,r);
+    cx.quadraticCurveTo(-0.42,0.42,-r,0);
+    cx.quadraticCurveTo(-0.42,-0.42,0,-r);
+    cx.closePath();
+    cx.fill();
+    cx.fillStyle=withAlpha(palette.paper,0.85);
+    cx.beginPath();
+    cx.arc(0,0,0.62,0,TAU);
+    cx.fill();
+    cx.restore();
+  }
+
+  if(hasHalo){
+    const hover=reducedMotion?0:Math.sin(timeSec*2.2)*0.75;
+    const baseY=hasNightCap?-18.2:-14.8;
+    const orbitPhase=reducedMotion?0.4:timeSec*0.95;
+    cx.save();
+    cx.translate(0.2,baseY+hover);
+    cx.rotate(-0.08);
+    cx.strokeStyle=withAlpha(palette.mint,0.34);
+    cx.lineWidth=2.2;
+    cx.beginPath();
+    cx.ellipse(0,0,9.8,2.35,0,0,TAU);
+    cx.stroke();
+    cx.strokeStyle=withAlpha(palette.mint,0.92);
+    cx.lineWidth=1.05;
+    cx.beginPath();
+    cx.ellipse(0,0,9.8,2.35,0,0,TAU);
+    cx.stroke();
+    for(let i=0;i<3;i++){
+      const ang=orbitPhase+(i*TAU)/3;
+      const sx=Math.cos(ang)*9.8;
+      const sy=Math.sin(ang)*2.35;
+      const depth=0.72+0.28*Math.sin(ang);
+      cx.fillStyle=i===0?palette.mint:palette.accent;
       cx.beginPath();
-      cx.moveTo(0,-r);
-      cx.quadraticCurveTo(0.4,-0.4,r,0);
-      cx.quadraticCurveTo(0.4,0.4,0,r);
-      cx.quadraticCurveTo(-0.4,0.4,-r,0);
-      cx.quadraticCurveTo(-0.4,-0.4,0,-r);
-      cx.closePath();
+      cx.arc(sx,sy,1.25*depth,0,TAU);
       cx.fill();
-      cx.restore();
-    }else if(acc==='code-glasses'){
-      cx.save();
-      cx.strokeStyle=palette.mint;
-      cx.lineWidth=1.1;
-      cx.beginPath();
-      cx.ellipse(0.0,-0.2,3.4,2.5,0.08,0,TAU);
-      cx.stroke();
-      cx.beginPath();
-      cx.ellipse(7.2,0.1,2.7,2.3,-0.04,0,TAU);
-      cx.stroke();
-      cx.beginPath();
-      cx.moveTo(3.4,-0.1);
-      cx.lineTo(4.5,0.0);
-      cx.stroke();
-      cx.restore();
-    }else if(acc==='night-cap'){
-      const bob=reducedMotion?0:Math.sin(timeSec*2.2)*0.9;
-      cx.save();
-      cx.beginPath();
-      cx.moveTo(-5.8,-6.2);
-      cx.quadraticCurveTo(-3.2,-17.5,4.8,-7.0);
-      cx.quadraticCurveTo(-0.6,-5.4,-5.8,-6.2);
-      cx.closePath();
-      cx.fillStyle=withAlpha(palette.accent,0.92);
-      cx.fill();
-      cx.strokeStyle=palette.mint;
-      cx.lineWidth=1.4;
-      cx.lineCap='round';
-      cx.beginPath();
-      cx.moveTo(-5.6,-6.1);
-      cx.quadraticCurveTo(-0.4,-5.2,4.6,-6.8);
-      cx.stroke();
-      cx.beginPath();
-      cx.arc(-3.0,-14.4+bob,2.0,0,TAU);
-      cx.fillStyle=palette.mint;
-      cx.fill();
-      cx.restore();
-    }else if(acc==='constellation-halo'){
-      const hover=reducedMotion?0:Math.sin(timeSec*2.5)*0.8;
-      cx.save();
-      cx.translate(0,-14.8+hover);
-      cx.strokeStyle=withAlpha(palette.mint,0.9);
-      cx.lineWidth=1.1;
-      cx.beginPath();
-      cx.ellipse(0.2,0,9.8,2.3,-0.08,0,TAU);
-      cx.stroke();
-      cx.fillStyle=palette.accent;
-      cx.beginPath();
-      cx.arc(-8.2,0.6,1.25,0,TAU);
-      cx.arc(8.6,-0.6,1.25,0,TAU);
-      cx.arc(0.2,-2.3,1.35,0,TAU);
-      cx.fill();
-      cx.restore();
     }
+    cx.restore();
   }
 }
 
@@ -1477,7 +1550,7 @@ export function drawArticulatedCat(cx:CatCanvas2D,opts:DrawArticulatedCatOptions
 
   // 5. Collar wraps around neck between torso and head.
   if(accessories.includes('aurora-collar')){
-    drawNeckCollar(cx,rig,palette);
+    drawNeckCollar(cx,rig,palette,anim.timeSec,reducedMotion);
   }
 
   // 6. Articulated head, independent ears, expressive eyes, nose, whiskers, and head accessories.

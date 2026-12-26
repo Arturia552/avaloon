@@ -13,7 +13,7 @@ import {WindowsUpdateSettings,type UpdateStatusDot,type WindowsUpdate} from './w
 import {RepositoryWorkbench,TERMINAL_HEIGHT_STORAGE_KEY,parseStoredTerminalHeight,type MobileSessionActions} from './RepositoryWorkbench';
 import {AuthLoginModal} from './components/AuthLoginModal';
 import {ComposerPredictSettings} from './components/ComposerPredictSettings';
-import {PetInteractionSheet} from './components/PetInteractionSheet';
+import {PetInteractionSheet,feedPetFromClipboard} from './components/PetInteractionSheet';
 import {PetSettings} from './components/PetSettings';
 import {PetStageOverlay} from './components/PetStageOverlay';
 import {RepoSidebar} from './components/RepoSidebar';
@@ -1222,6 +1222,33 @@ export function WorkbenchApp(p:{
   });
   cleanup(()=>{if(desktopAvailable)DesktopMenu.setApplicationMenu(null);});
 
+  const PET_WHISPER_SHORTCUT='alt+shift+w';
+  const PET_FEED_CLIPBOARD_SHORTCUT='alt+shift+f';
+
+  function togglePetWhisper(){
+    if(!untracked(pet.enabled))return;
+    if(untracked(pet.interactionOpen) && untracked(pet.interactionTab)==='whisper'){
+      pet.closeInteraction();
+      return;
+    }
+    if(untracked(pet.interactionOpen) || !otherModalOpen()){
+      pet.openInteraction('whisper');
+    }
+  }
+
+  function feedPetClipboard(){
+    if(!untracked(pet.enabled))return;
+    void feedPetFromClipboard(pet);
+  }
+
+  effect(()=>{
+    if(mobile || activeStore().composerComposing() || !pet.enabled())return;
+    return keymap.bind({
+      [PET_WHISPER_SHORTCUT]:togglePetWhisper,
+      [PET_FEED_CLIPBOARD_SHORTCUT]:feedPetClipboard
+    },{when:'always',overFocused:true});
+  });
+
   effect(()=>{
     if(desktopAvailable || activeStore().composerComposing())return;
     const stopApp=keymap.bind({
@@ -1511,9 +1538,21 @@ export function WorkbenchApp(p:{
       label:'打开共生猫灵',
       description:'耳语速聊、投喂、叼回纸条与猫灵手账',
       icon:'skill',
+      shortcut:PET_WHISPER_SHORTCUT,
       keywords:['pet','cat','whisper','gift','diary','猫灵','宠物','耳语','纸条','手账'],
       run:()=>{pet.openInteraction('whisper');}
     });
+    if(pet.enabled()){
+      list.push({
+        id:'pet-feed-clipboard',
+        label:'投喂剪贴板给猫灵',
+        description:'显式读取当前剪贴板文本喂给猫灵，触发灵感吐槽或排查草稿',
+        icon:'copy',
+        shortcut:PET_FEED_CLIPBOARD_SHORTCUT,
+        keywords:['pet','feed','clipboard','paste','猫灵','投喂','剪贴板','粘贴'],
+        run:feedPetClipboard
+      });
+    }
     if(root && !pet.offline() && pet.enabled()){
       list.push({
         id:'pet-forage',

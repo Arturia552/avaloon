@@ -463,6 +463,7 @@ pub(super) fn export_session_package(
         let session_capsule = repo::capsule::load_capsule(db, requirement)?;
         let session_observations = repo::capsule::load_active_observations(db, requirement)?;
         let canvases = repo::canvas::export_session_canvases(db, requirement)?;
+        let pet_snapshot = repo::pet::export_pet_snapshot(db, root)?;
 
         // Map task.source old message ID to messageIndex so foreign keys remap cleanly.
         let mapped_tasks: Vec<Value> = tasks
@@ -504,6 +505,7 @@ pub(super) fn export_session_package(
             "sessionCapsule": session_capsule,
             "sessionObservations": session_observations,
             "canvases": canvases,
+            "petSnapshot": pet_snapshot,
         });
         Ok((pkg, wants, prev_state))
     })
@@ -1291,6 +1293,13 @@ pub(crate) fn receive_session(
                 &canvases,
                 &message_ids,
             )?;
+        }
+
+        if let Some(raw_pet) = pkg.get("petSnapshot").filter(|v| !v.is_null()) {
+            let pet_snapshot: repo::pet::ExportedPetSnapshot =
+                serde_json::from_value(raw_pet.clone())
+                    .context("迁移会话中的 petSnapshot 格式无效")?;
+            repo::pet::merge_pet_snapshot(db, target_root, &pet_snapshot)?;
         }
 
         if let Some(raw_memories) = pkg.get("repoMemories").filter(|v| !v.is_null()) {
