@@ -395,13 +395,13 @@ impl Manager {
         F: FnMut(NativeTurnOutcome) -> Fut + Send,
         Fut: Future<Output = anyhow::Result<NativeNextTurn>> + Send,
     {
-        self.execute_native_loop_with_watchdog(
+        self.execute_turn_loop(
             config,
+            CodexPolicy::NativeDirect,
             dir,
             initial,
             session,
             board_mcp,
-            TurnWatchdog::for_session(SessionPurpose::Standard(CodexPolicy::NativeDirect)),
             control,
             cancel,
             emit,
@@ -412,11 +412,87 @@ impl Manager {
 
     #[expect(
         clippy::too_many_arguments,
+        reason = "turn hot loop takes server config, policy, workspace dir, initial request, session mode, optional board MCP endpoint, native control, cancellation, event sink, and continuation callback"
+    )]
+    pub(in crate::process) async fn execute_turn_loop<F, Fut>(
+        &self,
+        config: Config,
+        policy: CodexPolicy,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        control: NativeTurnControl,
+        cancel: &Cancellation,
+        emit: impl FnMut(Value) + Send,
+        on_turn_done: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = anyhow::Result<NativeNextTurn>> + Send,
+    {
+        self.execute_turn_loop_with_watchdog(
+            config,
+            policy,
+            dir,
+            initial,
+            session,
+            board_mcp,
+            TurnWatchdog::for_session(SessionPurpose::Standard(policy)),
+            control,
+            cancel,
+            emit,
+            on_turn_done,
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    #[expect(
+        clippy::too_many_arguments,
         reason = "internal native hot loop entry point injects watchdog thresholds for tests"
     )]
     pub(super) async fn execute_native_loop_with_watchdog<F, Fut>(
         &self,
         config: Config,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        watchdog: TurnWatchdog,
+        control: NativeTurnControl,
+        cancel: &Cancellation,
+        emit: impl FnMut(Value) + Send,
+        on_turn_done: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = anyhow::Result<NativeNextTurn>> + Send,
+    {
+        self.execute_turn_loop_with_watchdog(
+            config,
+            CodexPolicy::NativeDirect,
+            dir,
+            initial,
+            session,
+            board_mcp,
+            watchdog,
+            control,
+            cancel,
+            emit,
+            on_turn_done,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal turn hot loop entry point injects policy and watchdog thresholds"
+    )]
+    pub(super) async fn execute_turn_loop_with_watchdog<F, Fut>(
+        &self,
+        config: Config,
+        policy: CodexPolicy,
         dir: &Path,
         initial: NativeTurnRequest,
         session: AgentSession<'_>,
@@ -432,24 +508,35 @@ impl Manager {
         Fut: Future<Output = anyhow::Result<NativeNextTurn>> + Send,
     {
         ensure!(!cancel.is_cancelled(), "已停止");
-        let policy = CodexPolicy::NativeDirect;
         let initial_role = RoleConfig::try_from(initial.config)?;
         ensure!(
             initial_role.cli == Cli::Codex,
             "Codex 原生循环仅支持 codex 代理引擎"
         );
+        let mut structured = initial.schema.is_some();
         let initial_inv = Invocation {
             dir,
             system_prompt: initial.system_prompt.as_deref(),
             prompt: &initial.prompt,
-            schema: None,
+            schema: initial.schema.as_deref(),
             images: &initial.images,
         };
-        let request = policy.request(&initial_role, &initial_inv, session, None, board_mcp)?;
+        let mut request = policy.request(&initial_role, &initial_inv, session, None, board_mcp)?;
         let (client, lease) = tokio::select! {
             _ = cancel.cancelled() => bail!("已停止"),
             result = self.connect_session(config, Some(policy)) => result?,
         };
+        if policy.restricts_mcp() {
+            let config = tokio::select! {
+                _ = cancel.cancelled() => bail!("已停止"),
+                result = client.request(
+                    "config/read",
+                    json!({"cwd":request.thread["cwd"]}),
+                    IO_TIMEOUT,
+                ) => result?,
+            };
+            request.disable_inherited_mcp(&config)?;
+        }
         ensure!(!cancel.is_cancelled(), "已停止");
         let expected = request.thread["threadId"]
             .as_str()
@@ -511,7 +598,7 @@ impl Manager {
             let mut turn_params = request.turn;
             loop {
                 ensure!(!cancel.is_cancelled(), "已停止");
-                let outcome = client
+                let mut outcome = client
                     .run_native_turn(
                         thread,
                         turn_params,
@@ -522,6 +609,11 @@ impl Manager {
                         &mut emit,
                     )
                     .await?;
+                if structured
+                    && let NativeTurnOutcome::Interrupted { partial_reply, .. } = &mut outcome
+                {
+                    partial_reply.clear();
+                }
                 control.clear_pending();
                 let confirmed = !matches!(
                     outcome,
@@ -537,11 +629,12 @@ impl Manager {
                         ensure!(!cancel.is_cancelled(), "已停止");
                         let next_role = RoleConfig::try_from(next_req.config)?;
                         ensure!(next_role.cli == Cli::Codex, "已有会话不能切换代理引擎");
+                        structured = next_req.schema.is_some();
                         let next_inv = Invocation {
                             dir,
                             system_prompt: next_req.system_prompt.as_deref(),
                             prompt: &next_req.prompt,
-                            schema: None,
+                            schema: next_req.schema.as_deref(),
                             images: &next_req.images,
                         };
                         let next_request = policy.request(

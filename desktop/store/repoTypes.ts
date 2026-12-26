@@ -99,12 +99,14 @@ export type QueuedNativeMessage={
   content:string;
   attachments:string;
   parsedAttachments?:RepoMessageAttachment[];
+  targetTaskId?:string|null;
   createdAt:number;
 };
 export type RecalledNativeMessage={
   id:number;
   content:string;
   attachments?:RepoMessageAttachment[];
+  targetTaskId?:string|null;
 };
 
 export type Requirement={

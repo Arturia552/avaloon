@@ -327,7 +327,7 @@ pub(super) fn export_session_package(
         }
         let mut native_queued_messages = rows(
             db,
-            "SELECT id,content,attachments,author_device,author_name,created_at
+            "SELECT id,content,attachments,author_device,author_name,target_task_id,created_at
              FROM native_queued_messages WHERE requirement=? ORDER BY id ASC",
             [requirement],
         )?;
@@ -1100,8 +1100,8 @@ pub(crate) fn receive_session(
         let mut inserted_queue_ids = Vec::new();
         {
             let mut stmt = db.prepare_cached(
-                "INSERT INTO native_queued_messages(requirement,content,attachments,author_device,author_name,created_at)
-                 VALUES(?,?,?,?,?,?)",
+                "INSERT INTO native_queued_messages(requirement,content,attachments,author_device,author_name,target_task_id,created_at)
+                 VALUES(?,?,?,?,?,?,?)",
             )?;
             for q in pkg
                 .get("nativeQueuedMessages")
@@ -1119,6 +1119,10 @@ pub(crate) fn receive_session(
                     q.get("author_name")
                         .or_else(|| q.get("authorName"))
                         .and_then(Value::as_str),
+                    q.get("target_task_id")
+                        .or_else(|| q.get("targetTaskId"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
                     q.get("created_at")
                         .or_else(|| q.get("createdAt"))
                         .and_then(Value::as_i64)

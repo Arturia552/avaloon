@@ -200,6 +200,7 @@ pub(crate) struct NativeTurnRequest {
     pub(crate) config: crate::AgentConfig,
     pub(crate) prompt: String,
     pub(crate) system_prompt: Option<String>,
+    pub(crate) schema: Option<String>,
     pub(crate) images: Vec<String>,
 }
 

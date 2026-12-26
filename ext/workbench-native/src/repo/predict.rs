@@ -273,7 +273,8 @@ fn load_predict_snapshot(
     ensure!(session["root"] == root, "会话不属于此仓库");
 
     let has_pending_analysis: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL)",
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE requirement=?1 AND analysis_state IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM native_queued_messages WHERE requirement=?1)",
         [requirement],
         |r| r.get(0),
     )?;

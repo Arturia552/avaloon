@@ -5,6 +5,7 @@
 
 mod escalation;
 mod native;
+mod orchestration;
 mod protocol;
 mod provider;
 mod session;
@@ -43,11 +44,17 @@ pub(crate) use escalation::{
 use protocol::DecisionProtocol;
 pub(crate) use protocol::PROTOCOL_VERSION;
 pub(crate) use provider::is_context_overflow_error;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use session::Session;
 pub(crate) use session::cleanup;
 use std::{path::Path, sync::Arc, time::Instant};
+
+#[derive(Default)]
+pub(super) struct RunOutcome {
+    pub(super) pure_stopped: bool,
+    pub(super) usage_recorded: bool,
+}
 
 struct Analysis {
     st: Arc<State>,
@@ -205,25 +212,7 @@ pub(super) fn analyze(
     source: i64,
     kind: AnalysisKind,
 ) {
-    let is_native_direct = matches!(kind, AnalysisKind::Normal)
-        && st
-            .read(|db| {
-                Ok(db
-                    .query_row(
-                        "SELECT read_only FROM sessions WHERE id = ?",
-                        [&session],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()?
-                    == Some(1))
-            })
-            .unwrap_or(false);
-    let (job, native_control) = if is_native_direct {
-        let (job, control) = st.register_native_analysis(&session, &token);
-        (job, Some(control))
-    } else {
-        (st.register_job(&session, "analysis"), None)
-    };
+    let (job, native_control) = st.register_native_analysis(&session, &token);
     job.start_async(runtime, move |st, cancel| async move {
         let mut analysis = Analysis {
             st,
@@ -237,7 +226,10 @@ pub(super) fn analyze(
             repair_conflicts: None,
         };
         let started = Instant::now();
-        let result = analysis.run_with_native_control(native_control).await;
+        let mut run_outcome = RunOutcome::default();
+        let result = analysis
+            .run_with_native_control(Some(native_control), &mut run_outcome)
+            .await;
         let _ = tokio::task::spawn_blocking(move || {
             let displaced_direct = match analysis
                 .st
@@ -246,16 +238,18 @@ pub(super) fn analyze(
                 Some(crate::state::NativeInterruptTarget::Direct(input)) => Some(input),
                 _ => None,
             };
-            if let Err(e) = analysis.st.write_silent(|db| {
-                usage::record_analysis(
-                    db,
-                    &analysis.session,
-                    &analysis.token,
-                    analysis.source,
-                    started.elapsed().as_millis(),
-                    usage::outcome(&result, &analysis.cancel),
-                )
-            }) {
+            if !run_outcome.usage_recorded
+                && let Err(e) = analysis.st.write_silent(|db| {
+                    usage::record_analysis(
+                        db,
+                        &analysis.session,
+                        &analysis.token,
+                        analysis.source,
+                        started.elapsed().as_millis(),
+                        usage::outcome(&result, &analysis.cancel),
+                    )
+                })
+            {
                 log::warn!("无法记录协调员分析用量: {e}");
             }
             if let Err(error) = result {
@@ -267,10 +261,13 @@ pub(super) fn analyze(
                     push_front_native_queue(db, &input, None)?;
                     Ok(())
                 }) {
-                    log::error!("回压未启动的原生直发消息到队首失败: {e}");
+                    log::error!("回压未启动的直发消息到队首失败: {e}");
                 }
             }
-            if let Err(e) = next_pending_analysis(&analysis.st, &analysis.session, &analysis.root) {
+            if !run_outcome.pure_stopped
+                && let Err(e) =
+                    next_pending_analysis(&analysis.st, &analysis.session, &analysis.root)
+            {
                 log::error!("无法处理排队的协调员消息: {e}");
             }
         })
@@ -296,6 +293,7 @@ impl Analysis {
     async fn run_with_native_control(
         &mut self,
         native_control: Option<NativeTurnControl>,
+        run_outcome: &mut RunOutcome,
     ) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "已停止");
         let blocking = self.clone_for_blocking();
@@ -309,72 +307,8 @@ impl Analysis {
         if is_native_direct {
             return self.run_native_direct(native_control).await;
         }
-        let mut recovery = None;
-        let mut capsule_rebuilt = false;
-        loop {
-            ensure!(!self.cancel.is_cancelled(), "已停止");
-            let mut blocking = self.clone_for_blocking();
-            blocking.provider_session = std::mem::take(&mut self.provider_session);
-            let (step, provider_session) = tokio::task::spawn_blocking(move || {
-                let step = blocking.prepare_step(recovery, capsule_rebuilt)?;
-                Ok::<_, anyhow::Error>((step, blocking.provider_session))
-            })
+        self.run_orchestration_loop(native_control, run_outcome)
             .await
-            .context("准备协调员上下文任务异常退出")??;
-            self.provider_session = provider_session;
-            let prepared = match step {
-                PrepareStep::Ready(prepared) => prepared,
-                PrepareStep::RebuildCapsule(plan) => {
-                    self.extract_and_save_capsule(*plan).await?;
-                    capsule_rebuilt = true;
-                    continue;
-                }
-            };
-            let outcome = match &prepared.mode {
-                PreparedMode::Coordinator(coord) => {
-                    self.ask(
-                        AskSession::Main(&prepared),
-                        CodexPolicy::Coordinator,
-                        coord.system_prompt.as_deref(),
-                        &coord.prompt,
-                        Some(&coord.protocol.schema),
-                    )
-                    .await
-                }
-                PreparedMode::NativeDirect { .. } => {
-                    unreachable!("native direct runs via run_native_direct")
-                }
-            };
-            let outcome = match outcome {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
-                    return Err(error);
-                }
-            };
-            if recovery.is_none() && outcome.recovery.is_some() {
-                recovery = outcome.recovery;
-                let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
-                if recovery == Some(provider::Recovery::Compact) {
-                    let previous_thread = self.provider_session.thread.take();
-                    self.synthesize_compact_capsule(false, previous_thread)
-                        .await?;
-                }
-                continue;
-            }
-            return match outcome.reply {
-                Ok(reply) => match prepared.mode {
-                    PreparedMode::NativeDirect { .. } => {
-                        unreachable!("native direct runs via run_native_direct")
-                    }
-                    PreparedMode::Coordinator(_) => self.decide(prepared, &reply).await,
-                },
-                Err(error) => {
-                    let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
-                    Err(error)
-                }
-            };
-        }
     }
 
     async fn extract_and_save_capsule(&mut self, plan: HotCapsulePlan) -> Result<()> {
@@ -618,42 +552,6 @@ impl Analysis {
         .await
         .context("合成紧凑会话胶囊任务异常退出")??;
         Ok(())
-    }
-
-    async fn decide(&mut self, prepared: Prepared, reply: &str) -> Result<()> {
-        let parsed = {
-            let PreparedMode::Coordinator(coord) = &prepared.mode else {
-                unreachable!("coordinator decision requires coordinator mode");
-            };
-            coord.protocol.parse(reply)
-        };
-        let parsed = match parsed {
-            Ok(decision) => decision,
-            Err(error) => {
-                let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
-                return Err(error);
-            }
-        };
-        let decision = match self.process_decision(&prepared, parsed).await {
-            Ok(decision) => decision,
-            Err(error) => {
-                let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
-                return Err(error);
-            }
-        };
-        let mut blocking = self.clone_for_blocking();
-        blocking.provider_session = std::mem::take(&mut self.provider_session);
-        let (provider_session, repair_conflicts, result) =
-            tokio::task::spawn_blocking(move || {
-                let result = blocking.commit(&prepared, decision);
-                drop(prepared);
-                (blocking.provider_session, blocking.repair_conflicts, result)
-            })
-            .await
-            .context("提交协调员决策任务异常退出")?;
-        self.provider_session = provider_session;
-        self.repair_conflicts = repair_conflicts;
-        result
     }
 
     fn current(&self, db: &Connection) -> Result<Value> {
@@ -1056,29 +954,6 @@ impl Analysis {
         Ok(outcome)
     }
 
-    async fn process_decision(&mut self, prepared: &Prepared, mut d: Decision) -> Result<Decision> {
-        let PreparedMode::Coordinator(coord) = &prepared.mode else {
-            unreachable!("process_decision requires coordinator mode");
-        };
-        let context = &coord.context;
-        if context["targetTask"]["id"].as_str().is_none() {
-            d.prepare(
-                &self.kind,
-                &context["previousDiscussion"],
-                coord.grill_active,
-            )?;
-            d.materialize_fan_out()?;
-            if !d.cancel_tasks.is_empty() && matches!(d.intent, Intent::Execute | Intent::Plan) {
-                d = self.repair_schedule(prepared, d).await?;
-            }
-        }
-        for task in &mut d.tasks {
-            task.skills
-                .retain(|name| coord.session_task_skills.contains(name));
-        }
-        Ok(d)
-    }
-
     async fn repair_schedule(&mut self, prepared: &Prepared, d: Decision) -> Result<Decision> {
         let blocking = self.clone_for_blocking();
         let (mut d, conflict) = tokio::task::spawn_blocking(move || {
@@ -1122,100 +997,6 @@ impl Analysis {
         let repair: ReviewRepair = serde_json::from_str(&reply)?;
         repair.apply(&mut d, &dependencies)?;
         Ok(d)
-    }
-
-    fn commit(&mut self, prepared: &Prepared, mut d: Decision) -> Result<()> {
-        let PreparedMode::Coordinator(coord) = &prepared.mode else {
-            unreachable!("commit requires coordinator mode");
-        };
-        let context = &coord.context;
-        let st = &self.st;
-        let root = &self.root;
-        let s = &self.session;
-        let target = context["targetTask"]["id"]
-            .as_str()
-            .or(d.target_task_id.as_deref())
-            .map(str::to_owned);
-        let gate = st.gate("session", s);
-        let guard = gate.lock().expect("session lock poisoned");
-        let (stopped, pending, verify, created_posts, intervention_msg_id) =
-            st.write(root, |db| {
-                let r = self.current(db)?;
-                ensure!(!self.cancel.is_cancelled(), "已停止");
-                if !self.kind.is_board_escalation() {
-                    self.provider_session
-                        .commit(db, self, &prepared.lead, &coord.snapshot)?;
-                    self.clear_running_message(db)?;
-                }
-                let result = if let Some(target) = target.as_deref() {
-                    let (stopped, msg_id) = if self.kind.is_board_escalation() {
-                        route_escalation_task_message(db, s, target, &d)?
-                    } else {
-                        (route_task_message(db, s, self.source, target, &d)?, self.source)
-                    };
-                    let created_posts =
-                        publish_decision_board_posts(db, s, None, &d.board_posts)?;
-                    (stopped, None, false, created_posts, Some(msg_id))
-                } else {
-                    let raw_input = context["messages"]
-                        .as_array()
-                        .and_then(|m| m.last())
-                        .and_then(|m| m["content"].as_str());
-                    let input = if self.kind.is_board_escalation() {
-                        raw_input.unwrap_or("")
-                    } else {
-                        raw_input.context("缺少用户消息")?
-                    };
-                    let (stopped, pending, created_posts) =
-                        self.apply(db, &r, context, input, &mut d)?;
-                    let verify = !self.kind.is_board_escalation()
-                        && matches!(d.intent, Intent::Execute)
-                        && d.verify_existing(&r);
-                    (stopped, pending, verify, created_posts, None)
-                };
-                if let Some(event_id) = self.kind.escalation_event_id() {
-                    db.execute(
-                        "UPDATE timeline SET event = json_set(event, '$.status', 'completed') WHERE id = ?",
-                        [event_id],
-                    )?;
-                }
-                Ok(result)
-            })?;
-        self.repair_conflicts = None;
-        if d.intent == Intent::Intervene
-            && let (Some(task), Some(msg_id)) = (&target, intervention_msg_id)
-        {
-            st.notify(&format!("intervention:{task}:{msg_id}"));
-        }
-        if matches!(d.intent, Intent::Clarify | Intent::ClarifyTarget) {
-            st.notify("attention");
-            crate::gateway::repo_notice(root, s, "仓库会话有待答问题", None);
-        } else if matches!(d.intent, Intent::Plan) {
-            crate::gateway::repo_notice(root, s, "仓库计划待确认", None);
-        } else if matches!(d.intent, Intent::Reply) {
-            crate::gateway::repo_notice(root, s, "协调员已回复", reply_excerpt(&d.message));
-        }
-        for k in stopped {
-            st.cancel(s, Some(&k))
-        }
-        if let Some(delivery) = pending {
-            delivery.start();
-        }
-        let verify_res = verify.then(|| candidate(st, root, s, CandidateAction::Verify));
-        drop(guard);
-        for post in created_posts {
-            st.emit_board_event(board::BoardEvent::PostCreated {
-                root: root.clone(),
-                post,
-            });
-        }
-        if let Some(res) = verify_res {
-            return res;
-        }
-        if target.is_some() && matches!(d.intent, Intent::Reply | Intent::Clarify) {
-            return Ok(());
-        }
-        schedule(st, root, s)
     }
 
     fn apply(

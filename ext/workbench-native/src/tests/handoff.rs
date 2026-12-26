@@ -1352,6 +1352,7 @@ async fn handoff_transfers_native_session_interrupted_messages_and_queued_files_
                 ],
                 author_device: Some("dev-phone".into()),
                 author_name: Some("Phone".into()),
+                target_task_id: None,
             },
         )?;
         repo::native_queue::enqueue(
@@ -1362,6 +1363,7 @@ async fn handoff_transfers_native_session_interrupted_messages_and_queued_files_
                 attachments: vec![],
                 author_device: None,
                 author_name: None,
+                target_task_id: None,
             },
         )?;
         let fid = q1.parsed_attachments[0]

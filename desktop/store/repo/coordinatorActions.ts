@@ -246,10 +246,10 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
       const useExpectedRev=!!rid && snapReq?.rev!==undefined && !['stop','stop-analysis','stop-task','stop-review','pause'].includes(actionName);
       const newDiscussion=isDiscuss && !rid;
       const readOnlyMode=isDiscuss && sessionReadOnly();
-      const discussMode:NativeDiscussMode|undefined=isDiscuss && readOnlyMode?mode:undefined;
-      const nativeLive=isDiscuss && readOnlyMode && !!rid && (snapReq?.state==='planning' || !!snapReq?.interrupting);
-      const optimisticQueue=nativeLive && discussMode!=='interrupt';
-      const optimisticInterrupt=nativeLive && discussMode==='interrupt';
+      const discussMode:NativeDiscussMode|undefined=isDiscuss?mode:undefined;
+      const liveAnalysis=isDiscuss && !!rid && (snapReq?.state==='planning' || !!snapReq?.interrupting);
+      const optimisticQueue=liveAnalysis && discussMode!=='interrupt';
+      const optimisticInterrupt=liveAnalysis && discussMode==='interrupt';
       const wireAttachments=attachments?.length
         ? attachments.map(p=>isReusableRepoFile(p)?canonicalRepoFilePath(p):p)
         : undefined;
@@ -318,6 +318,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
             content:text,
             attachments:JSON.stringify(parsedAttachments),
             parsedAttachments,
+            ...(sentTask?{targetTaskId:sentTask.id}:{}),
             createdAt:Date.now()
           };
           optimisticQueuedId=retry.id;
@@ -430,7 +431,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     });
   }
 
-  function applyRecalledDraft(key:string,recalled:RecalledNativeMessage){
+  function applyRecalledDraft(key:string,recalled:RecalledNativeMessage,targetTaskTitle?:string){
     if(isClosed())return;
     const crossDevice=mobile || isRemotePeer;
     const items:RepoMessageAttachment[]=[];
@@ -477,6 +478,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     const nextFiles=recalledFiles.length
       ? [...new Set([...recalledFiles,...prevFiles])].slice(0,16)
       : prevFiles;
+    const recalledTaskId=recalled.targetTaskId?.trim() || '';
     const seedPreviews:Record<string,string>={};
     const previewToLoad:string[]=[];
     const msgPrevs=untracked(messagePreviews);
@@ -501,6 +503,9 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         else delete nextDraftFiles[key];
         draftFiles.set(nextDraftFiles);
       }
+      if(recalledTaskId && targetTaskTitle){
+        draftTasks.set({...untracked(draftTasks),[key]:{id:recalledTaskId,title:targetTaskTitle}});
+      }
       setComposerError('',key);
       if(Object.keys(seedPreviews).length){
         imagePreviews.set({...untracked(imagePreviews),...seedPreviews});
@@ -519,7 +524,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
 
   function promoteQueuedMessage(queueId:number):Promise<boolean>{
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
-    if(!root || !rid || !selected || !sessionReadOnly() || readOnly() || isDisconnected())return Promise.resolve(false);
+    if(!root || !rid || !selected || readOnly() || isDisconnected())return Promise.resolve(false);
     if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
     const key=draftKey(),visit=getNavigation();
     let markedInterrupt=false;
@@ -560,7 +565,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
 
   function recallQueuedMessage(queueId:number):Promise<boolean>{
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
-    if(!root || !rid || !selected || !sessionReadOnly() || readOnly() || isDisconnected())return Promise.resolve(false);
+    if(!root || !rid || !selected || readOnly() || isDisconnected())return Promise.resolve(false);
     if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
     const key=draftKey(),visit=getNavigation();
     const fallbackItem=(selected.queuedMessages??[]).find(item=>item.id===queueId);
@@ -573,13 +578,26 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
           prev
         );
         const recalled=response.recalled??(fallbackItem
-          ? {id:fallbackItem.id,content:fallbackItem.content,attachments:getMessageAttachments(fallbackItem)}
+          ? {
+            id:fallbackItem.id,
+            content:fallbackItem.content,
+            attachments:getMessageAttachments(fallbackItem),
+            ...(fallbackItem.targetTaskId?{targetTaskId:fallbackItem.targetTaskId}:{})
+          }
           : undefined);
+        const nextReq=next.requirements.find(r=>r.id===rid)??selected;
+        const recalledTaskId=!nextReq.readOnly?(recalled?.targetTaskId?.trim() || ''):'';
+        const recalledTask=recalledTaskId
+          ? next.tasks.find(t=>t.id===recalledTaskId && t.requirement===rid)
+          : undefined;
+        const recalledTaskTitle=recalledTaskId
+          ? ((recalledTask && getTaskSpec(recalledTask).title) || recalledTaskId)
+          : undefined;
         batch(()=>{
           storeSnapshot(root,next);
           if(visit===getNavigation() && activeRepo()===root && requirement()===rid)setStatus('');
         });
-        if(recalled)applyRecalledDraft(key,recalled);
+        if(recalled)applyRecalledDraft(key,recalled,recalledTaskTitle);
       }catch(e){
         void refresh(root);
         throw e;
@@ -592,7 +610,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
 
   function deleteQueuedMessage(queueId:number):Promise<boolean>{
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
-    if(!root || !rid || !selected || !sessionReadOnly() || readOnly() || isDisconnected())return Promise.resolve(false);
+    if(!root || !rid || !selected || readOnly() || isDisconnected())return Promise.resolve(false);
     if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
     const key=draftKey(),visit=getNavigation();
     return runAction({action:'delete-queued',root,id:rid,task:String(queueId)},async()=>{

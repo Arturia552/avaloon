@@ -866,6 +866,7 @@ pub(crate) fn resolve_author(
     Ok((author_device, author_name))
 }
 
+#[cfg(test)]
 fn save_message_file(
     db: &Connection,
     message: i64,

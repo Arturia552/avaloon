@@ -1301,10 +1301,11 @@ impl Agent {
     #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "test mock dispatcher forwards native loop parameters, control channel, event sink, and continuation callback"
+        reason = "test mock dispatcher forwards policy, native loop parameters, control channel, event sink, and continuation callback"
     )]
     async fn run_mock_native_loop<F, Fut>(
         &self,
+        policy: CodexPolicy,
         dir: &Path,
         mut current: NativeTurnRequest,
         initial_session: AgentSession<'_>,
@@ -1371,12 +1372,16 @@ impl Agent {
                 dir,
                 system_prompt: current.system_prompt.as_deref(),
                 prompt: &current.prompt,
-                schema: None,
+                schema: current.schema.as_deref(),
                 images: &current.images,
             };
             let mut next_thread = None;
             let mut next_session_model = None;
-            let outcome = {
+            let prefer_session_mock =
+                policy != CodexPolicy::NativeDirect && self.mock_session.is_some();
+            let outcome = if !prefer_session_mock
+                && let Some(mock) = &self.mock_native_loop
+            {
                 let mut observe = |ev: Value| {
                     if ev["kind"] == "thread"
                         && let Some(thread) = ev["thread"].as_str()
@@ -1392,49 +1397,102 @@ impl Agent {
                     }
                     event(ev);
                 };
-                if let Some(mock) = &self.mock_native_loop {
-                    run_mock_blocking(|| {
-                        mock(
-                            &role,
-                            &inv,
-                            turn_session,
-                            board_mcp,
-                            turn_index,
-                            &mut control,
-                            cancel,
-                            &mut observe,
-                        )
-                    })?
-                } else if control.take_pending().is_some() {
+                run_mock_blocking(|| {
+                    mock(
+                        &role,
+                        &inv,
+                        turn_session,
+                        board_mcp,
+                        turn_index,
+                        &mut control,
+                        cancel,
+                        &mut observe,
+                    )
+                })?
+            } else if control.take_pending().is_some() {
+                NativeTurnOutcome::Interrupted {
+                    partial_reply: String::new(),
+                    confirmed: true,
+                }
+            } else if self.mock_session.is_some() || self.mock.is_some() {
+                let turn_cancel = Cancellation::default();
+                let interrupted_by_control =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+                let watcher = tokio::spawn({
+                    let parent_cancel = cancel.clone();
+                    let turn_cancel = turn_cancel.clone();
+                    let interrupted_by_control = std::sync::Arc::clone(&interrupted_by_control);
+                    async move {
+                        tokio::select! {
+                            _ = &mut done_rx => {}
+                            _ = parent_cancel.cancelled() => {
+                                turn_cancel.cancel();
+                            }
+                            cmd = control.recv() => {
+                                if cmd.is_some() {
+                                    interrupted_by_control.store(true, Ordering::SeqCst);
+                                    turn_cancel.cancel();
+                                }
+                            }
+                        }
+                        control
+                    }
+                });
+                let reply_result = {
+                    let mut observe = |ev: Value| {
+                        if ev["kind"] == "thread"
+                            && let Some(thread) = ev["thread"].as_str()
+                        {
+                            next_thread = Some(thread.to_owned());
+                        } else if ev["kind"] == "session_config" {
+                            next_session_model = Some(
+                                ev["model"]
+                                    .as_str()
+                                    .filter(|m| !m.is_empty() && *m != "default")
+                                    .map(str::to_owned),
+                            );
+                        }
+                        event(ev);
+                    };
+                    if let Some(mock) = &self.mock_session {
+                        run_mock_blocking(|| {
+                            mock(
+                                &role,
+                                &inv,
+                                turn_session,
+                                board_mcp,
+                                None,
+                                &turn_cancel,
+                                &mut observe,
+                            )
+                        })
+                    } else if let Some(mock) = &self.mock {
+                        run_mock_blocking(|| mock(&role, &inv, &turn_cancel))
+                    } else {
+                        unreachable!("caller checked mock_session or mock presence")
+                    }
+                };
+                let _ = done_tx.send(());
+                control = watcher
+                    .await
+                    .context("等待 mock 轮次中断监听任务退出失败")?;
+                if !cancel.is_cancelled()
+                    && interrupted_by_control.load(Ordering::SeqCst)
+                    && reply_result.is_err()
+                {
                     NativeTurnOutcome::Interrupted {
                         partial_reply: String::new(),
                         confirmed: true,
                     }
-                } else if let Some(mock) = &self.mock_session {
-                    let reply = run_mock_blocking(|| {
-                        mock(
-                            &role,
-                            &inv,
-                            turn_session,
-                            board_mcp,
-                            None,
-                            cancel,
-                            &mut observe,
-                        )
-                    })?;
-                    NativeTurnOutcome::Completed {
-                        reply,
-                        message_id: None,
-                    }
-                } else if let Some(mock) = &self.mock {
-                    let reply = run_mock_blocking(|| mock(&role, &inv, cancel))?;
-                    NativeTurnOutcome::Completed {
-                        reply,
-                        message_id: None,
-                    }
                 } else {
-                    unreachable!("caller checks mock presence before run_mock_native_loop");
+                    NativeTurnOutcome::Completed {
+                        reply: reply_result?,
+                        message_id: None,
+                    }
                 }
+            } else {
+                unreachable!("caller checks mock presence before run_mock_native_loop");
             };
             if let Some(thread) = next_thread {
                 active_thread = Some(thread);
@@ -1477,6 +1535,40 @@ impl Agent {
         control: NativeTurnControl,
         cancel: &Cancellation,
         event: impl FnMut(Value) + Send,
+        on_turn_done: F,
+    ) -> Result<()>
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = Result<NativeNextTurn>> + Send,
+    {
+        self.run_turn_loop_async(
+            CodexPolicy::NativeDirect,
+            dir,
+            initial,
+            session,
+            board_mcp,
+            control,
+            cancel,
+            event,
+            on_turn_done,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "turn hot loop takes policy, workspace dir, initial request, session mode, optional board MCP endpoint, native turn control, cancellation, event sink, and continuation callback"
+    )]
+    pub(crate) async fn run_turn_loop_async<F, Fut>(
+        &self,
+        policy: CodexPolicy,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        control: NativeTurnControl,
+        cancel: &Cancellation,
+        event: impl FnMut(Value) + Send,
         mut on_turn_done: F,
     ) -> Result<()>
     where
@@ -1488,6 +1580,7 @@ impl Agent {
         if self.mock_native_loop.is_some() || self.mock_session.is_some() || self.mock.is_some() {
             return self
                 .run_mock_native_loop(
+                    policy,
                     dir,
                     initial,
                     session,
@@ -1514,8 +1607,9 @@ impl Agent {
             Cli::Codex => {
                 let server = codex::Config::from_command(&self.server_dir, cmd);
                 self.servers
-                    .execute_native_loop(
+                    .execute_turn_loop(
                         server,
+                        policy,
                         dir,
                         initial,
                         session,
@@ -1545,8 +1639,9 @@ impl Agent {
                 let (server, guard_lease) = self.acp_config(cmd, None)?;
                 let (result, ephemeral) = self
                     .acp_servers
-                    .execute_native_loop(
+                    .execute_turn_loop(
                         server,
+                        policy,
                         dir,
                         initial,
                         session,

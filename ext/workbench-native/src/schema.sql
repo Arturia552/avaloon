@@ -39,7 +39,8 @@ CREATE TABLE native_queued_messages(
     attachments TEXT NOT NULL DEFAULT '[]',
     author_device TEXT,
     author_name TEXT,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    target_task_id TEXT
 ) STRICT;
 CREATE INDEX native_queued_messages_session ON native_queued_messages(requirement,id);
 

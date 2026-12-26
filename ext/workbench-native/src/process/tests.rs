@@ -879,6 +879,7 @@ mod native_loop_tests {
                         },
                         prompt: "turn-0".into(),
                         system_prompt: None,
+                        schema: None,
                         images: Vec::new(),
                     },
                     AgentSession::New,
@@ -902,6 +903,7 @@ mod native_loop_tests {
                                     },
                                     prompt: "turn-1".into(),
                                     system_prompt: None,
+                                    schema: None,
                                     images: Vec::new(),
                                 }))
                             } else {
@@ -964,6 +966,7 @@ mod native_loop_tests {
                     config: crate::AgentConfig::default(),
                     prompt: "hello".into(),
                     system_prompt: None,
+                    schema: None,
                     images: Vec::new(),
                 },
                 AgentSession::New,

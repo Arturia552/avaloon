@@ -431,7 +431,7 @@ export function createRepoStore(options:{
   const savedMessages=computed(()=>selectedMessages().rows);
   const messages=computed(()=>pending()[currentDraftKey()]??savedMessages());
   const queuedMessages=computed<QueuedNativeMessage[]>(()=>{
-    if(!requirement() || !sessionReadOnly())return EMPTY_QUEUED_MESSAGES;
+    if(!requirement())return EMPTY_QUEUED_MESSAGES;
     const server=selectedRequirement()?.queuedMessages??EMPTY_QUEUED_MESSAGES;
     const optimistic=pendingQueued()[currentDraftKey()];
     if(!optimistic?.length)return server;
@@ -497,7 +497,7 @@ export function createRepoStore(options:{
     if(req.state==='planning' || exec==='planning' || req.interrupting || messages().some(m=>!!m.analysisState)){
       return '正在分析回复中，请等待完成后再切换';
     }
-    if(req.readOnly && (queuedMessages().length>0 || (req.queuedMessages?.length??0)>0)){
+    if(queuedMessages().length>0 || (req.queuedMessages?.length??0)>0){
       return '当前有待发送队列消息，请先处理后再切换';
     }
     if(req.plan!=null || req.state==='ready' || exec==='ready'){

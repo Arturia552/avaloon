@@ -1272,7 +1272,8 @@ impl State {
             attachments TEXT NOT NULL DEFAULT '[]',
             author_device TEXT,
             author_name TEXT,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            target_task_id TEXT
           ) STRICT;
           CREATE INDEX IF NOT EXISTS native_queued_messages_session ON native_queued_messages(requirement,id);
           CREATE TABLE IF NOT EXISTS native_queued_files(
@@ -1327,6 +1328,11 @@ impl State {
           UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL,state=CASE WHEN state='handed_off' THEN 'handed_off' WHEN state='running' AND id IN (SELECT requirement FROM recovering_sessions) THEN 'running' WHEN state IN ('running','building') THEN 'stopped' ELSE state END;
           DROP TABLE recovering_sessions;")
             .context("数据库结构不兼容或启动恢复失败")?;
+        if !tx.column_exists(None, "native_queued_messages", "target_task_id")? {
+            tx.execute_batch(
+                "ALTER TABLE native_queued_messages ADD COLUMN target_task_id TEXT",
+            )?;
+        }
         tx.commit()?;
         if disable_fk_for_migration {
             db.pragma_update(None, "foreign_keys", true)?;

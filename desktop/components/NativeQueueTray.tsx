@@ -5,7 +5,7 @@ import {
   captionClass,color,focusRingClass,hapticImpact,hapticSelection,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,radius,softShadow,space,springLayout,tabular,tooltip,typeClass
 } from '../../shared/ui';
-import {getMessageAttachments,type QueuedNativeMessage,type RepoStore} from '../store/repoStore';
+import {getMessageAttachments,getTaskSpec,type QueuedNativeMessage,type RepoStore} from '../store/repoStore';
 
 export function queuedAttachmentCount(item:Pick<QueuedNativeMessage,'attachments'|'parsedAttachments'>):number{
   return getMessageAttachments(item).length;
@@ -33,8 +33,8 @@ export function NativeQueueTray(p:{
 }){
   const r=p.repo;
   const req=()=>r.selectedRequirement();
-  const items=computed(()=>r.sessionReadOnly()?r.queuedMessages():[]);
-  const visible=computed(()=>!p.hidden?.() && r.sessionReadOnly() && items().length>0);
+  const items=computed(()=>r.queuedMessages());
+  const visible=computed(()=>!p.hidden?.() && items().length>0);
   const isRunning=computed(()=>req()?.state==='planning' || r.interrupting());
   const isInterrupting=computed(()=>r.interrupting());
   const isCompact=()=>r.mobile || p.compact();
@@ -91,6 +91,13 @@ export function NativeQueueTray(p:{
     const isPending=()=>item().id<=0 || !!item().clientId;
     const summary=()=>summarizeQueuedMessage(item());
     const attCount=()=>queuedAttachmentCount(item());
+    const targetTaskTitle=()=>{
+      if(r.sessionReadOnly())return '';
+      const taskId=item().targetTaskId?.trim();
+      if(!taskId)return '';
+      const task=r.sessionTasksById().get(taskId);
+      return (task && getTaskSpec(task).title) || taskId;
+    };
     const promoting=()=>!isPending() && r.actionBusy('promote-queued',r.activeRepo(),r.requirement(),String(item().id));
     const recalling=()=>!isPending() && r.actionBusy('recall-queued',r.activeRepo(),r.requirement(),String(item().id));
     const deleting=()=>!isPending() && r.actionBusy('delete-queued',r.activeRepo(),r.requirement(),String(item().id));
@@ -112,6 +119,20 @@ export function NativeQueueTray(p:{
         </Text>
       </View>
       <View class="flex-1 flex-row items-center gap-1.5" style={{minWidth:0}}>
+        <If when={!!targetTaskTitle()}>
+          <View testID={'native-queue-task-'+item().id}
+            accessibilityLabel={'目标任务 '+targetTaskTitle()}
+            class="shrink-0 flex-row items-center gap-1 rounded-md bg-task-avatar/85 px-1.5"
+            style={{minHeight:18,maxWidth:isCompact()?96:140,minWidth:0}}>
+            <View accessible={false} style={{flexShrink:0}}>
+              <Glyph name="tree" size={11} tone="muted" animate={false}/>
+            </View>
+            <Text class={`${typeClass.micro} font-medium text-task-ink`}
+              style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {targetTaskTitle()}
+            </Text>
+          </View>
+        </If>
         <Text class={`${isCompact()?typeClass.caption:typeClass.label} text-foreground`}
           style={{flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
           {summary()}

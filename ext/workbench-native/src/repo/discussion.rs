@@ -580,6 +580,7 @@ pub(super) fn build_coordinator_context(
         AnalysisKind::Normal => db
             .query_row(
                 "SELECT discussion FROM messages WHERE requirement=? AND id<? AND target_task_id IS NULL
+                 AND interrupted=0
                  AND (role!='user' OR discussion IS NOT NULL) ORDER BY id DESC LIMIT 1",
                 params![s, source],
                 |row| row.get(0),
@@ -612,6 +613,7 @@ pub(super) fn build_coordinator_context(
             db.query_row(
                 "SELECT id FROM messages
                  WHERE requirement=? AND id<=? AND id>? AND role!='user'
+                   AND interrupted=0
                    AND target_task_id IS NULL
                  ORDER BY id DESC LIMIT 1",
                 params![s, source, wm_message_id],
@@ -622,6 +624,7 @@ pub(super) fn build_coordinator_context(
             db.query_row(
                 "SELECT id FROM messages
                  WHERE requirement=? AND id<? AND id>? AND role!='user'
+                   AND interrupted=0
                    AND (target_task_id IS NULL OR target_task_id=(SELECT target_task_id FROM messages WHERE id=?))
                  ORDER BY id DESC LIMIT 1",
                 params![s, source, wm_message_id, source],
@@ -850,12 +853,13 @@ pub(super) fn push_front_native_queue(
         attachments: String,
         author_device: Option<String>,
         author_name: Option<String>,
+        target_task_id: Option<String>,
         created_at: i64,
     }
 
     let existing: Vec<ExistingQueuedRow> = {
         let mut stmt = db.prepare_cached(
-            "SELECT id, content, attachments, author_device, author_name, created_at
+            "SELECT id, content, attachments, author_device, author_name, target_task_id, created_at
              FROM native_queued_messages
              WHERE requirement = ?1
              ORDER BY id ASC",
@@ -867,7 +871,8 @@ pub(super) fn push_front_native_queue(
                 attachments: row.get(2)?,
                 author_device: row.get(3)?,
                 author_name: row.get(4)?,
-                created_at: row.get(5)?,
+                target_task_id: row.get(5)?,
+                created_at: row.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -876,14 +881,15 @@ pub(super) fn push_front_native_queue(
     let mut remapped = remap_queue_id;
     for row in existing {
         db.execute(
-            "INSERT INTO native_queued_messages(requirement, content, attachments, author_device, author_name, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO native_queued_messages(requirement, content, attachments, author_device, author_name, target_task_id, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 input.requirement,
                 row.content,
                 row.attachments,
                 row.author_device,
                 row.author_name,
+                row.target_task_id,
                 row.created_at
             ],
         )?;

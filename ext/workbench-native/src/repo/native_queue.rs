@@ -1,14 +1,14 @@
-//! SQLite-backed pending queue storage and attachment migration for native direct conversations.
+//! SQLite-backed pending queue storage and attachment migration for native direct and orchestration conversations.
 
 use crate::{
-    repo::viewmodel,
+    repo::{timeline::log, viewmodel},
     state::{State, id, now},
     uploads::{self, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_TOTAL_BYTES, REPO_FILE_PREFIX, Upload},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -60,7 +60,7 @@ pub(crate) enum QueuedAttachmentInput {
     },
 }
 
-/// Payload for appending a pending user message to a native direct session queue.
+/// Payload for appending a pending user message to a session queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) struct EnqueueInput {
@@ -69,6 +69,7 @@ pub(crate) struct EnqueueInput {
     pub attachments: Vec<QueuedAttachmentInput>,
     pub author_device: Option<String>,
     pub author_name: Option<String>,
+    pub target_task_id: Option<String>,
 }
 
 /// Attachment metadata matching frontend `RepoMessageAttachment`.
@@ -83,7 +84,7 @@ pub(crate) struct QueuedAttachmentMeta {
     pub bytes: Option<i64>,
 }
 
-/// Snapshot view of a pending queued native-direct user message.
+/// Snapshot view of a pending queued user message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct QueuedNativeMessage {
@@ -91,6 +92,8 @@ pub(crate) struct QueuedNativeMessage {
     pub content: String,
     pub attachments: String,
     pub parsed_attachments: Vec<QueuedAttachmentMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_task_id: Option<String>,
     pub created_at: i64,
 }
 
@@ -120,6 +123,7 @@ pub(crate) struct PromotedNativeMessage {
     pub message_id: i64,
     pub content: String,
     pub attachments: String,
+    pub target_task_id: Option<String>,
     pub created_at: i64,
 }
 
@@ -131,6 +135,8 @@ pub(crate) struct RecalledNativeMessage {
     pub id: i64,
     pub content: String,
     pub attachments: Vec<QueuedAttachmentMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_task_id: Option<String>,
 }
 
 struct QueuedRow {
@@ -139,6 +145,7 @@ struct QueuedRow {
     attachments: String,
     author_device: Option<String>,
     author_name: Option<String>,
+    target_task_id: Option<String>,
     created_at: i64,
 }
 
@@ -208,6 +215,7 @@ fn build_queued_message(
     id: i64,
     content: String,
     attachments: String,
+    target_task_id: Option<String>,
     created_at: i64,
 ) -> QueuedNativeMessage {
     let parsed_attachments = parse_queued_attachments(&attachments);
@@ -216,6 +224,7 @@ fn build_queued_message(
         content,
         attachments,
         parsed_attachments,
+        target_task_id,
         created_at,
     }
 }
@@ -231,7 +240,15 @@ pub(crate) fn enqueue(db: &Connection, input: &EnqueueInput) -> Result<QueuedNat
         )
         .optional()?;
     let read_only = read_only.context("会话不存在")?;
-    ensure!(read_only == 1, "仅原生对话会话支持待发送队列");
+    if read_only == 1 {
+        ensure!(input.target_task_id.is_none(), "原生对话会话不支持指定任务");
+    } else if let Some(target_task_id) = input.target_task_id.as_deref() {
+        ensure!(
+            db.prepare_cached("SELECT 1 FROM tasks WHERE id = ?1 AND requirement = ?2")?
+                .exists(params![target_task_id, input.requirement])?,
+            "目标任务不属于当前会话"
+        );
+    }
     ensure!(
         input.attachments.len() <= MAX_ATTACHMENTS,
         "最多 16 个附件"
@@ -283,13 +300,14 @@ pub(crate) fn enqueue(db: &Connection, input: &EnqueueInput) -> Result<QueuedNat
 
     let created_at = now();
     db.execute(
-        "INSERT INTO native_queued_messages(requirement, content, attachments, author_device, author_name, created_at)
-         VALUES(?1, ?2, '[]', ?3, ?4, ?5)",
+        "INSERT INTO native_queued_messages(requirement, content, attachments, author_device, author_name, target_task_id, created_at)
+         VALUES(?1, ?2, '[]', ?3, ?4, ?5, ?6)",
         params![
             input.requirement,
             input.content,
             input.author_device,
             input.author_name,
+            input.target_task_id,
             created_at
         ],
     )?;
@@ -364,6 +382,7 @@ pub(crate) fn enqueue(db: &Connection, input: &EnqueueInput) -> Result<QueuedNat
         content: input.content.clone(),
         attachments: attachments_json,
         parsed_attachments: metas,
+        target_task_id: input.target_task_id.clone(),
         created_at,
     })
 }
@@ -375,7 +394,7 @@ pub(crate) fn list_for_session(
     requirement: &str,
 ) -> Result<Vec<QueuedNativeMessage>> {
     let mut stmt = db.prepare_cached(
-        "SELECT id, content, attachments, created_at
+        "SELECT id, content, attachments, target_task_id, created_at
          FROM native_queued_messages
          WHERE requirement = ?1
          ORDER BY id ASC",
@@ -388,6 +407,7 @@ pub(crate) fn list_for_session(
             row.get(1)?,
             row.get(2)?,
             row.get(3)?,
+            row.get(4)?,
         ));
     }
     Ok(out)
@@ -399,7 +419,7 @@ pub(crate) fn list_for_root(
     root: &str,
 ) -> Result<HashMap<String, Vec<QueuedNativeMessage>>> {
     let mut stmt = db.prepare_cached(
-        "SELECT q.requirement, q.id, q.content, q.attachments, q.created_at
+        "SELECT q.requirement, q.id, q.content, q.attachments, q.target_task_id, q.created_at
          FROM native_queued_messages q
          JOIN sessions s ON s.id = q.requirement
          WHERE s.root = ?1
@@ -409,7 +429,13 @@ pub(crate) fn list_for_root(
     let mut grouped: HashMap<String, Vec<QueuedNativeMessage>> = HashMap::new();
     while let Some(row) = rows.next()? {
         let requirement: String = row.get(0)?;
-        let item = build_queued_message(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        let item = build_queued_message(
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+        );
         grouped.entry(requirement).or_default().push(item);
     }
     Ok(grouped)
@@ -423,14 +449,17 @@ fn move_queued_row_to_message(
     analysis_state: PromotedAnalysisState,
 ) -> Result<PromotedNativeMessage> {
     let created_at = now().max(row.created_at);
+    let delivery_status = row.target_task_id.as_deref().map(|_| "coordinatorReceived");
     db.execute(
         "INSERT INTO messages(
              requirement, role, content, attachments,
-             author_device, author_name, delivery_seq, analysis_state, created_at
+             author_device, author_name, target_task_id, delivery_status,
+             delivery_seq, analysis_state, created_at
          )
          VALUES(
              ?1, 'user', ?2, ?3,
-             ?4, ?5, (SELECT n + 1 FROM sequence), ?6, ?7
+             ?4, ?5, ?6, ?7,
+             (SELECT n + 1 FROM sequence), ?8, ?9
          )",
         params![
             requirement,
@@ -438,11 +467,38 @@ fn move_queued_row_to_message(
             row.attachments,
             row.author_device,
             row.author_name,
+            row.target_task_id,
+            delivery_status,
             analysis_state.as_str(),
             created_at
         ],
     )?;
     let message_id = db.last_insert_rowid();
+
+    if let Some(target) = row.target_task_id.as_deref() {
+        let question_raw: Option<String> = db
+            .prepare_cached("SELECT question FROM sessions WHERE id = ?1")?
+            .query_row([requirement], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if let Some(raw) = question_raw
+            && let Ok(question) = serde_json::from_str::<Value>(&raw)
+            && question["targetTaskId"] == target
+            && question["sourceMessages"].is_array()
+        {
+            log(
+                db,
+                requirement,
+                Some(target),
+                None,
+                &json!({
+                    "kind": "clarification_answer",
+                    "answerMessage": message_id,
+                    "sourceMessages": question["sourceMessages"],
+                }),
+            )?;
+        }
+    }
 
     let migrated_ids: HashSet<String> = {
         let mut stmt = db.prepare_cached(
@@ -510,6 +566,7 @@ fn move_queued_row_to_message(
         message_id,
         content: row.content,
         attachments,
+        target_task_id: row.target_task_id,
         created_at,
     })
 }
@@ -523,7 +580,7 @@ pub(crate) fn pop_head_to_message(
 ) -> Result<Option<PromotedNativeMessage>> {
     let row = db
         .prepare_cached(
-            "SELECT id, content, attachments, author_device, author_name, created_at
+            "SELECT id, content, attachments, author_device, author_name, target_task_id, created_at
              FROM native_queued_messages
              WHERE requirement = ?1
              ORDER BY id ASC
@@ -536,7 +593,8 @@ pub(crate) fn pop_head_to_message(
                 attachments: r.get(2)?,
                 author_device: r.get(3)?,
                 author_name: r.get(4)?,
-                created_at: r.get(5)?,
+                target_task_id: r.get(5)?,
+                created_at: r.get(6)?,
             })
         })
         .optional()?;
@@ -561,7 +619,7 @@ pub(crate) fn promote_to_message(
 ) -> Result<Option<PromotedNativeMessage>> {
     let row = db
         .prepare_cached(
-            "SELECT id, content, attachments, author_device, author_name, created_at
+            "SELECT id, content, attachments, author_device, author_name, target_task_id, created_at
              FROM native_queued_messages
              WHERE id = ?1 AND requirement = ?2",
         )?
@@ -572,7 +630,8 @@ pub(crate) fn promote_to_message(
                 attachments: r.get(2)?,
                 author_device: r.get(3)?,
                 author_name: r.get(4)?,
-                created_at: r.get(5)?,
+                target_task_id: r.get(5)?,
+                created_at: r.get(6)?,
             })
         })
         .optional()?;
@@ -600,14 +659,14 @@ pub(crate) fn recall(
     queue_id: i64,
     device: Option<&str>,
 ) -> Result<RecalledNativeMessage> {
-    let (content, attachments_raw): (String, String) = db
+    let (content, attachments_raw, target_task_id): (String, String, Option<String>) = db
         .prepare_cached(
-            "SELECT content, attachments
+            "SELECT content, attachments, target_task_id
              FROM native_queued_messages
              WHERE id = ?1 AND requirement = ?2",
         )?
         .query_row(params![queue_id, requirement], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?
         .context("待发送消息不存在或已处理")?;
@@ -694,6 +753,7 @@ pub(crate) fn recall(
         id: queue_id,
         content,
         attachments: recalled_attachments,
+        target_task_id,
     })
 }
 
@@ -753,12 +813,27 @@ mod tests {
                     attachments: vec![],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )
             .expect_err("missing session must fail");
             assert!(err.to_string().contains("会话不存在"));
 
-            // Non-native (read_only = 0) session rejected.
+            // Native session rejects non-null target_task_id; orchestration session validates target task ownership.
+            let err = enqueue(
+                db,
+                &EnqueueInput {
+                    requirement: "s-native".into(),
+                    content: "hi".into(),
+                    attachments: vec![],
+                    author_device: None,
+                    author_name: None,
+                    target_task_id: Some("t1".into()),
+                },
+            )
+            .expect_err("native session target_task_id must fail");
+            assert!(err.to_string().contains("原生对话会话不支持指定任务"));
+
             let err = enqueue(
                 db,
                 &EnqueueInput {
@@ -767,10 +842,11 @@ mod tests {
                     attachments: vec![],
                     author_device: None,
                     author_name: None,
+                    target_task_id: Some("missing-task".into()),
                 },
             )
-            .expect_err("non-native session must fail");
-            assert!(err.to_string().contains("仅原生对话会话支持待发送队列"));
+            .expect_err("unknown target_task_id must fail");
+            assert!(err.to_string().contains("目标任务不属于当前会话"));
 
             // Empty content without attachments rejected.
             let err = enqueue(
@@ -781,6 +857,7 @@ mod tests {
                     attachments: vec![],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )
             .expect_err("empty message must fail");
@@ -803,6 +880,7 @@ mod tests {
                     attachments: too_many,
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )
             .expect_err(">16 attachments must fail");
@@ -822,6 +900,7 @@ mod tests {
                     })],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )
             .expect_err(">8MiB file must fail");
@@ -844,6 +923,7 @@ mod tests {
                     attachments: five_big,
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )
             .expect_err(">32MiB total must fail");
@@ -884,6 +964,7 @@ mod tests {
                     })],
                     author_device: Some("dev-phone".into()),
                     author_name: Some("Phone".into()),
+                    target_task_id: None,
                 },
             )?;
             let q2 = enqueue(
@@ -907,6 +988,7 @@ mod tests {
                     ],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?;
             let q3 = enqueue(
@@ -922,6 +1004,7 @@ mod tests {
                     })],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?;
             let q_other_root = enqueue(
@@ -932,6 +1015,7 @@ mod tests {
                     attachments: vec![],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?;
 
@@ -1056,6 +1140,7 @@ mod tests {
                     attachments: vec![],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?;
             assert!(q4.id > q3.id, "AUTOINCREMENT queue id must not be reused");
@@ -1102,6 +1187,7 @@ mod tests {
                     ],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?;
             let recalled = recall(db, &st, "s-native", queued.id, None)?;
@@ -1176,6 +1262,7 @@ mod tests {
                     ],
                     author_device: Some("dev-phone".into()),
                     author_name: Some("Phone".into()),
+                    target_task_id: None,
                 },
             )?;
             let recalled = recall(db, &st, "s-native", queued.id, Some("dev-phone"))?;
@@ -1244,6 +1331,7 @@ mod tests {
                     })],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?
             .id)
@@ -1314,6 +1402,7 @@ mod tests {
                     }],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )
             .expect_err("cross-session reused repo-file must fail");
@@ -1342,6 +1431,7 @@ mod tests {
                     ],
                     author_device: Some("dev-phone".into()),
                     author_name: Some("Phone".into()),
+                    target_task_id: None,
                 },
             )?;
             let recalled_mobile = recall(db, &st, "s-native", q_mobile.id, Some("dev-phone"))?;
@@ -1374,6 +1464,7 @@ mod tests {
                     }],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?;
             let recalled_desktop = recall(db, &st, "s-native", q_desktop.id, None)?;
@@ -1406,6 +1497,7 @@ mod tests {
                     ],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?;
             let promoted = promote_to_message(

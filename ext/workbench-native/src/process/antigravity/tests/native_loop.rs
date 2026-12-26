@@ -12,6 +12,7 @@ fn agy_req(prompt: &str, model: Option<&str>, effort: Option<&str>) -> NativeTur
         },
         prompt: prompt.into(),
         system_prompt: None,
+        schema: None,
         images: Vec::new(),
     }
 }

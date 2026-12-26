@@ -1035,40 +1035,7 @@ fn native_queue_routes_reject_non_native_and_mobile_recall_preserves_attachments
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_string_lossy().into_owned();
     let st = State::open(&tmp.path().join("state"))?;
-    seed_native_repo(&st, &root, "s-code", "codex", false)?;
     seed_native_repo(&st, &root, "s-native", "codex", true)?;
-
-    // Orchestration mode rejects native queue actions and discuss mode.
-    assert!(
-        request(
-            &st,
-            "/coordinator",
-            &json!({
-                "root": root,
-                "requirement": "s-code",
-                "action": "discuss",
-                "text": "hello",
-                "mode": "interrupt"
-            })
-        )
-        .is_err()
-    );
-    for action in ["promote-queued", "recall-queued", "delete-queued"] {
-        assert!(
-            request(
-                &st,
-                "/coordinator",
-                &json!({
-                    "root": root,
-                    "requirement": "s-code",
-                    "action": action,
-                    "queueId": 1
-                })
-            )
-            .is_err(),
-            "{action} must reject non-native session"
-        );
-    }
 
     // Seed a mobile device, an existing message_files entry, and analyzing=1 on s-native.
     let reused_fid = crate::state::id();
@@ -1479,6 +1446,7 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
                     attachments: vec![],
                     author_device: None,
                     author_name: None,
+                    target_task_id: None,
                 },
             )?;
             Ok((user1_id, q1.id))

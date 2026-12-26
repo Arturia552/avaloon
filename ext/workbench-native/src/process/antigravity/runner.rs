@@ -1395,7 +1395,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             "status": if confirmed { "interrupted" } else { "unknown" },
         }));
         Ok(NativeTurnOutcome::Interrupted {
-            partial_reply: events.partial_reply(),
+            partial_reply: if events.structured {
+                String::new()
+            } else {
+                events.partial_reply()
+            },
             confirmed,
         })
     }
@@ -1404,9 +1408,9 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         &mut self,
         prompt: Vec<Value>,
         cwd: &Path,
-        ephemeral: bool,
+        structured: bool,
         control: &mut NativeTurnControl,
-    ) -> Result<NativeTurnOutcome> {
+    ) -> Result<(NativeTurnOutcome, bool)> {
         ensure!(!self.cancel.is_cancelled(), "已停止");
         if control.take_pending().is_some() {
             (self.emit)(json!({
@@ -1414,10 +1418,13 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 "thread": self.id,
                 "status": "interrupted",
             }));
-            return Ok(NativeTurnOutcome::Interrupted {
-                partial_reply: String::new(),
-                confirmed: true,
-            });
+            return Ok((
+                NativeTurnOutcome::Interrupted {
+                    partial_reply: String::new(),
+                    confirmed: true,
+                },
+                false,
+            ));
         }
         let mut params = json!({"sessionId": self.id});
         params["prompt"] = Value::Array(prompt);
@@ -1427,7 +1434,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             .map_err(|err| map_request_error("session/prompt", err))?;
         let mut events = PromptEventState {
             cwd,
-            structured: false,
+            structured,
             auto_review_supported: self.client().capabilities().antigravity.auto_review,
             reply: String::new(),
             commentary: Vec::new(),
@@ -1477,14 +1484,19 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                         "thread": self.id,
                         "status": "interrupted",
                     }));
-                    return Ok(NativeTurnOutcome::Interrupted {
-                        partial_reply: String::new(),
-                        confirmed: true,
-                    });
+                    return Ok((
+                        NativeTurnOutcome::Interrupted {
+                            partial_reply: String::new(),
+                            confirmed: true,
+                        },
+                        false,
+                    ));
                 }
-                return self
-                    .native_interrupt_prompt(&mut prompt_pending, &mut events)
-                    .await;
+                return Ok((
+                    self.native_interrupt_prompt(&mut prompt_pending, &mut events)
+                        .await?,
+                    true,
+                ));
             }
         }
         let cancel = self.cancel;
@@ -1577,9 +1589,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 },
                 cmd = control.recv(), if control_open => match cmd {
                     Some(NativeTurnCommand::Interrupt) => {
-                        return self
-                            .native_interrupt_prompt(&mut prompt_pending, &mut events)
-                            .await;
+                        return Ok((
+                            self.native_interrupt_prompt(&mut prompt_pending, &mut events)
+                                .await?,
+                            true,
+                        ));
                     }
                     None => control_open = false,
                 },
@@ -1631,25 +1645,20 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         result?;
         ensure!(!self.cancel.is_cancelled(), "已停止");
         ensure!(!events.reply.trim().is_empty(), "Antigravity 没有返回答复");
-        (self.emit)(json!({
-            "kind": "final_answer",
-            "op": format!("acp-final-{}", uuid::Uuid::new_v4()),
-            "text": &events.reply,
-        }));
-        if !ephemeral
-            && let Some(ref message_id) = events.message_id
-        {
+        if !structured {
             (self.emit)(json!({
-                "kind": "turn_status",
-                "thread": self.id,
-                "messageId": message_id,
-                "status": "completed",
+                "kind": "final_answer",
+                "op": format!("acp-final-{}", uuid::Uuid::new_v4()),
+                "text": &events.reply,
             }));
         }
-        Ok(NativeTurnOutcome::Completed {
-            reply: events.reply,
-            message_id: events.message_id,
-        })
+        Ok((
+            NativeTurnOutcome::Completed {
+                reply: events.reply,
+                message_id: events.message_id,
+            },
+            true,
+        ))
     }
 }
 
@@ -1965,8 +1974,9 @@ impl Manager {
         F: FnMut(NativeTurnOutcome) -> Fut + Send,
         Fut: Future<Output = Result<NativeNextTurn>> + Send,
     {
-        self.execute_native_loop_with_watchdog(
+        self.execute_turn_loop(
             server,
+            CodexPolicy::NativeDirect,
             dir,
             initial,
             session,
@@ -1975,7 +1985,6 @@ impl Manager {
             cancel,
             quota,
             on_ephemeral,
-            PromptWatchdog::for_session(SessionPurpose::Standard(CodexPolicy::NativeDirect)),
             event,
             on_turn_done,
         )
@@ -1984,11 +1993,95 @@ impl Manager {
 
     #[expect(
         clippy::too_many_arguments,
+        reason = "turn hot loop mirrors execute parameters with policy, native turn control, and continuation callback"
+    )]
+    pub(crate) async fn execute_turn_loop<F, Fut>(
+        &self,
+        server: Config,
+        policy: CodexPolicy,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        control: NativeTurnControl,
+        cancel: &Cancellation,
+        quota: Option<&crate::quota::AntigravityCache>,
+        on_ephemeral: Option<EphemeralCleanup>,
+        event: impl FnMut(Value) + Send,
+        on_turn_done: F,
+    ) -> (Result<()>, Vec<String>)
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = Result<NativeNextTurn>> + Send,
+    {
+        self.execute_turn_loop_with_watchdog(
+            server,
+            policy,
+            dir,
+            initial,
+            session,
+            board_mcp,
+            control,
+            cancel,
+            quota,
+            on_ephemeral,
+            PromptWatchdog::for_session(SessionPurpose::Standard(policy)),
+            event,
+            on_turn_done,
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    #[expect(
+        clippy::too_many_arguments,
         reason = "internal native hot loop entry point injects watchdog thresholds for tests"
     )]
     pub(super) async fn execute_native_loop_with_watchdog<F, Fut>(
         &self,
         server: Config,
+        dir: &Path,
+        initial: NativeTurnRequest,
+        session: AgentSession<'_>,
+        board_mcp: Option<&BoardMcpEndpoint>,
+        control: NativeTurnControl,
+        cancel: &Cancellation,
+        quota: Option<&crate::quota::AntigravityCache>,
+        on_ephemeral: Option<EphemeralCleanup>,
+        watchdog: PromptWatchdog,
+        event: impl FnMut(Value) + Send,
+        on_turn_done: F,
+    ) -> (Result<()>, Vec<String>)
+    where
+        F: FnMut(NativeTurnOutcome) -> Fut + Send,
+        Fut: Future<Output = Result<NativeNextTurn>> + Send,
+    {
+        self.execute_turn_loop_with_watchdog(
+            server,
+            CodexPolicy::NativeDirect,
+            dir,
+            initial,
+            session,
+            board_mcp,
+            control,
+            cancel,
+            quota,
+            on_ephemeral,
+            watchdog,
+            event,
+            on_turn_done,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal turn hot loop entry point injects policy and watchdog thresholds"
+    )]
+    pub(super) async fn execute_turn_loop_with_watchdog<F, Fut>(
+        &self,
+        server: Config,
+        policy: CodexPolicy,
         dir: &Path,
         initial: NativeTurnRequest,
         session: AgentSession<'_>,
@@ -2005,6 +2098,7 @@ impl Manager {
         F: FnMut(NativeTurnOutcome) -> Fut + Send,
         Fut: Future<Output = Result<NativeNextTurn>> + Send,
     {
+        let effective_board_mcp = (!policy.restricts_mcp()).then_some(board_mcp).flatten();
         let mut ephemeral = Vec::new();
         let result = async {
             ensure!(!cancel.is_cancelled(), "已停止");
@@ -2016,9 +2110,20 @@ impl Manager {
             let prepare_dir = dir.to_owned();
             let initial_system_prompt = initial.system_prompt;
             let initial_prompt_text = initial.prompt;
+            let initial_schema = initial.schema;
             let initial_images = initial.images;
             let initial_has_images = !initial_images.is_empty();
-            let prompt = tokio::select! {
+            let initial_schema_mode = if matches!(session, AgentSession::Resume { .. })
+                && policy == CodexPolicy::Coordinator
+                && initial_system_prompt
+                    .as_deref()
+                    .is_some_and(prompts::is_coordinator_slim_resume_system_prompt)
+            {
+                SchemaInstructionMode::OmitOnUnchangedResume
+            } else {
+                SchemaInstructionMode::Inline
+            };
+            let mut prompt = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => bail!("已停止"),
                 prepared = tokio::task::spawn_blocking(move || {
@@ -2027,13 +2132,17 @@ impl Manager {
                             dir: &prepare_dir,
                             system_prompt: initial_system_prompt.as_deref(),
                             prompt: &initial_prompt_text,
-                            schema: None,
+                            schema: initial_schema.as_deref(),
                             images: &initial_images,
                         },
-                        SchemaInstructionMode::Inline,
+                        initial_schema_mode,
                     )
                 }) => prepared.context("准备 Antigravity 提示词任务异常退出")??,
             };
+            if matches!(session, AgentSession::New) && policy == CodexPolicy::Coordinator {
+                // The scene and schema can change on the next turn.
+                prompt.session_prefix = Some(prompts::COORDINATOR_STATIC_PREFIX);
+            }
             let cwd = std::path::absolute(dir)?;
             let options_cache_key = DefaultOptionsKey::new(&server, &cwd);
             let needs_options_cache = match session {
@@ -2068,7 +2177,7 @@ impl Manager {
                 &lease,
                 &cwd,
                 session,
-                board_mcp,
+                effective_board_mcp,
                 None,
                 initial_has_images,
                 &prompt,
@@ -2088,8 +2197,13 @@ impl Manager {
                 }
                 bail!("已停止");
             }
-            let (mut runner, mut options, early, system_prompt_injected) =
-                opened.into_runner(&lease, board_mcp.cloned(), cancel, None, event);
+            let (mut runner, mut options, early, system_prompt_injected) = opened.into_runner(
+                &lease,
+                effective_board_mcp.cloned(),
+                cancel,
+                None,
+                event,
+            );
             runner.watchdog = watchdog;
             let loop_result: Result<bool> = async {
                 if !is_ephemeral {
@@ -2119,13 +2233,136 @@ impl Manager {
                 }
                 let mut prev_model = initial_role.model().map(str::to_owned);
                 let mut prev_effort = initial_role.effort().map(str::to_owned);
-                let (mut prompt_blocks, _) = prompt.into_parts(system_prompt_injected);
+                let mut schema_bytes = prompt
+                    .validator
+                    .is_some()
+                    .then(|| prompt.schema_instruction.as_ref().map_or(0, String::len));
+                let mut schema_sent = matches!(session, AgentSession::Resume { .. });
+                let (mut prompt_blocks, mut validator) = prompt.into_parts(system_prompt_injected);
                 let session_id = runner.id.clone();
                 loop {
                     ensure!(!cancel.is_cancelled(), "已停止");
-                    let outcome = runner
-                        .prompt_native(prompt_blocks, &cwd, is_ephemeral, &mut control)
+                    if let Some(bytes) = schema_bytes {
+                        (runner.emit)(json!({
+                            "kind": "usage_request",
+                            "model": options.current_model,
+                            "schemaBytes": bytes,
+                        }));
+                    }
+                    let structured = validator.is_some();
+                    let (raw_outcome, transmitted) = runner
+                        .prompt_native(prompt_blocks, &cwd, structured, &mut control)
                         .await?;
+                    if transmitted && structured {
+                        schema_sent = true;
+                    }
+                    let outcome = match (raw_outcome, validator) {
+                        (
+                            NativeTurnOutcome::Completed { reply, message_id },
+                            Some(validator),
+                        ) => match parse_structured_reply(&reply, &validator) {
+                            Ok(object) => {
+                                if !is_ephemeral
+                                    && let Some(ref mid) = message_id
+                                {
+                                    (runner.emit)(json!({
+                                        "kind": "turn_status",
+                                        "thread": runner.id,
+                                        "messageId": mid,
+                                        "status": "completed",
+                                    }));
+                                }
+                                NativeTurnOutcome::Completed {
+                                    reply: object.to_string(),
+                                    message_id,
+                                }
+                            }
+                            Err(error) if runner.close_attempted() => {
+                                return Err(error.into_error());
+                            }
+                            Err(error) => {
+                                if control.take_pending().is_some() {
+                                    (runner.emit)(json!({
+                                        "kind": "turn_status",
+                                        "thread": runner.id,
+                                        "status": "interrupted",
+                                    }));
+                                    NativeTurnOutcome::Interrupted {
+                                        partial_reply: String::new(),
+                                        confirmed: true,
+                                    }
+                                } else {
+                                    let correction = prompts::acp_correction_prompt(
+                                        &error.correction_detail(),
+                                        policy,
+                                    );
+                                    (runner.emit)(json!({
+                                        "kind": "usage_request",
+                                        "correctionBytes": correction.len(),
+                                    }));
+                                    runner.meta.last_usage = None;
+                                    let (fixed_outcome, _) = runner
+                                        .prompt_native(
+                                            vec![json!({"type": "text", "text": correction})],
+                                            &cwd,
+                                            true,
+                                            &mut control,
+                                        )
+                                        .await?;
+                                    match fixed_outcome {
+                                        NativeTurnOutcome::Interrupted {
+                                            partial_reply,
+                                            confirmed,
+                                        } => NativeTurnOutcome::Interrupted {
+                                            partial_reply,
+                                            confirmed,
+                                        },
+                                        NativeTurnOutcome::Completed {
+                                            reply: fixed,
+                                            message_id: fixed_message_id,
+                                        } => {
+                                            let object =
+                                                parse_structured_reply(&fixed, &validator)
+                                                    .map_err(StructuredReplyError::into_error)?;
+                                            let final_message_id =
+                                                fixed_message_id.or(message_id);
+                                            if !is_ephemeral
+                                                && let Some(ref mid) = final_message_id
+                                            {
+                                                (runner.emit)(json!({
+                                                    "kind": "turn_status",
+                                                    "thread": runner.id,
+                                                    "messageId": mid,
+                                                    "status": "completed",
+                                                }));
+                                            }
+                                            NativeTurnOutcome::Completed {
+                                                reply: object.to_string(),
+                                                message_id: final_message_id,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        (
+                            NativeTurnOutcome::Completed { reply, message_id },
+                            None,
+                        ) => {
+                            if !is_ephemeral
+                                && let Some(ref mid) = message_id
+                            {
+                                (runner.emit)(json!({
+                                    "kind": "turn_status",
+                                    "thread": runner.id,
+                                    "messageId": mid,
+                                    "status": "completed",
+                                }));
+                            }
+                            NativeTurnOutcome::Completed { reply, message_id }
+                        }
+                        (interrupted @ NativeTurnOutcome::Interrupted { .. }, _) => interrupted,
+                    };
                     control.clear_pending();
                     let confirmed = !matches!(
                         outcome,
@@ -2193,7 +2430,18 @@ impl Manager {
                             let prepare_dir = dir.to_owned();
                             let next_system_prompt = next_req.system_prompt;
                             let next_prompt_text = next_req.prompt;
+                            let next_schema = next_req.schema;
                             let next_images = next_req.images;
+                            let next_schema_mode = if schema_sent
+                                && policy == CodexPolicy::Coordinator
+                                && next_system_prompt
+                                    .as_deref()
+                                    .is_some_and(prompts::is_coordinator_slim_resume_system_prompt)
+                            {
+                                SchemaInstructionMode::OmitOnUnchangedResume
+                            } else {
+                                SchemaInstructionMode::Inline
+                            };
                             let next_prompt = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => bail!("已停止"),
@@ -2203,15 +2451,18 @@ impl Manager {
                                             dir: &prepare_dir,
                                             system_prompt: next_system_prompt.as_deref(),
                                             prompt: &next_prompt_text,
-                                            schema: None,
+                                            schema: next_schema.as_deref(),
                                             images: &next_images,
                                         },
-                                        SchemaInstructionMode::Inline,
+                                        next_schema_mode,
                                     )
                                 }) => prepared.context("准备 Antigravity 提示词任务异常退出")??,
                             };
                             runner.meta.last_usage = None;
-                            (prompt_blocks, _) = next_prompt.into_parts(false);
+                            schema_bytes = next_prompt.validator.is_some().then(|| {
+                                next_prompt.schema_instruction.as_ref().map_or(0, String::len)
+                            });
+                            (prompt_blocks, validator) = next_prompt.into_parts(false);
                         }
                     }
                 }

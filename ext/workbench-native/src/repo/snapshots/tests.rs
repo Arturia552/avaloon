@@ -920,6 +920,7 @@ fn snapshot_serializes_native_queue_interrupted_flag_and_monotonic_delta_cursors
                 )],
                 author_device: None,
                 author_name: None,
+                target_task_id: None,
             },
         )?;
         let q2 = native_queue::enqueue(
@@ -937,6 +938,7 @@ fn snapshot_serializes_native_queue_interrupted_flag_and_monotonic_delta_cursors
                 )],
                 author_device: None,
                 author_name: None,
+                target_task_id: None,
             },
         )?;
         // Other root queue must not leak into "root" snapshot.
@@ -948,6 +950,7 @@ fn snapshot_serializes_native_queue_interrupted_flag_and_monotonic_delta_cursors
                 attachments: vec![],
                 author_device: None,
                 author_name: None,
+                target_task_id: None,
             },
         )?;
         Ok((m1_id, q1.id, q2.id))

@@ -188,8 +188,44 @@ where
     F: FnMut(NativeTurnOutcome) -> Fut + Send,
     Fut: Future<Output = Result<NativeNextTurn>> + Send,
 {
+    invoke_turn_loop(
+        agent,
+        dir,
+        initial,
+        session,
+        CodexPolicy::NativeDirect,
+        board_mcp,
+        control,
+        cancel,
+        on_event,
+        on_turn_done,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards turn loop workspace dir, initial request, session mode, policy, optional board MCP endpoint, native control, cancellation, event sink, and continuation callback"
+)]
+pub(super) async fn invoke_turn_loop<F, Fut>(
+    agent: &Agent,
+    dir: &Path,
+    initial: NativeTurnRequest,
+    session: AgentSession<'_>,
+    policy: CodexPolicy,
+    board_mcp: Option<&BoardMcpEndpoint>,
+    control: NativeTurnControl,
+    cancel: &Cancellation,
+    on_event: impl FnMut(Value) + Send,
+    on_turn_done: F,
+) -> Result<()>
+where
+    F: FnMut(NativeTurnOutcome) -> Fut + Send,
+    Fut: Future<Output = Result<NativeNextTurn>> + Send,
+{
     agent
-        .run_native_loop_async(
+        .run_turn_loop_async(
+            policy,
             dir,
             initial,
             session,

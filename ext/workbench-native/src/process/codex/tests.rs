@@ -1118,6 +1118,7 @@ fn codex_native_req(prompt: &str, model: Option<&str>, effort: Option<&str>) -> 
         },
         prompt: prompt.into(),
         system_prompt: None,
+        schema: None,
         images: Vec::new(),
     }
 }

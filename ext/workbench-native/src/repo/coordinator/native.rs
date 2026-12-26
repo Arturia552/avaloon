@@ -1028,6 +1028,7 @@ impl Analysis {
                                     config: next_lead,
                                     prompt: next_prepared.prompt,
                                     system_prompt: None,
+                                    schema: None,
                                     images: next_prepared.images,
                                 }))
                             }
@@ -1045,6 +1046,7 @@ impl Analysis {
                     config: initial_lead,
                     prompt: initial_prompt,
                     system_prompt: None,
+                    schema: None,
                     images: initial_images,
                 },
                 initial_session,

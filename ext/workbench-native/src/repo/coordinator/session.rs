@@ -1,4 +1,4 @@
-use super::{Analysis, PROTOCOL_VERSION, storage};
+use super::{PROTOCOL_VERSION, storage};
 use crate::{
     AgentConfig, State,
     process::AgentSession,
@@ -242,22 +242,30 @@ impl Session {
         }))
     }
 
-    pub fn commit(
-        &self,
+    pub fn commit_coordinator_turn(
+        &mut self,
         db: &Connection,
-        analysis: &Analysis,
+        session_id: &str,
+        token: &str,
+        last_message_id: i64,
         lead: &AgentConfig,
         snapshot: &ContextSnapshot,
     ) -> Result<()> {
-        let _ = self.commit_state_fields(
+        if let Some(meta) = self.commit_state_fields(
             db,
-            &analysis.session,
-            &analysis.token,
-            analysis.source,
+            session_id,
+            token,
+            last_message_id,
             lead,
             PROTOCOL_VERSION,
             serde_json::to_value(snapshot)?,
-        )?;
+        )? {
+            self.last_message_id = last_message_id;
+            self.updated_at = Some(meta.updated_at);
+            self.session_model = meta.session_model;
+            self.model_override = meta.model_override;
+            self.effort_override = meta.effort_override;
+        }
         Ok(())
     }
 

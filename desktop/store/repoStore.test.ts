@@ -1784,10 +1784,11 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
           throw new Error('队列写入失败');
         }
         seq++;
-        if(rid==='r-native' && nativeReq.state==='planning'){
+        if((rid==='r-native' && nativeReq.state==='planning') || (rid==='r-orch' && orchReq.state==='planning')){
           if(body.mode==='interrupt'){
-            nativeReq={...nativeReq,interrupting:true};
-            return {...makeSnap(),requirement:'r-native'} as T;
+            if(rid==='r-native')nativeReq={...nativeReq,interrupting:true};
+            else orchReq={...orchReq,interrupting:true};
+            return {...makeSnap(),requirement:rid} as T;
           }
           const rawAtts=Array.isArray(body.attachments)?body.attachments as string[]:[];
           const parsedAtts=rawAtts.map((p,i)=>({
@@ -1801,10 +1802,12 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
             content:String(body.text??''),
             attachments:JSON.stringify(parsedAtts),
             parsedAttachments:parsedAtts,
+            ...(typeof body.targetTaskId==='string'?{targetTaskId:body.targetTaskId}:{}),
             createdAt:2000+seq
           };
-          nativeReq={...nativeReq,queuedMessages:[...(nativeReq.queuedMessages??[]),qItem]};
-          return {...makeSnap(),requirement:'r-native'} as T;
+          if(rid==='r-native')nativeReq={...nativeReq,queuedMessages:[...(nativeReq.queuedMessages??[]),qItem]};
+          else orchReq={...orchReq,queuedMessages:[...(orchReq.queuedMessages??[]),qItem]};
+          return {...makeSnap(),requirement:rid} as T;
         }
         const msg:RepoMessage={
           id:nextMsgId++,requirement:rid,role:'user',content:String(body.text??''),attachments:'[]',createdAt:3000+seq
@@ -2003,25 +2006,21 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
     expect(store.selectedRequirement()?.state).toBe('planning');
     expect(store.queuedMessages()).toEqual([]);
 
-    // 8) Orchestration mode ignores native queue actions and keeps optimistic user bubble without mode field.
+    // 8) Orchestration mode shares queue & interrupt wire contract while planning.
     await store.selectRequirement(root,'r-orch');
     expect(store.sessionReadOnly()).toBe(false);
     expect(store.queuedMessages()).toEqual([]);
-    const recordedBeforeOrch=recorded.length;
-    expect(await store.promoteQueuedMessage(104)).toBe(false);
-    expect(await store.recallQueuedMessage(104)).toBe(false);
-    expect(await store.deleteQueuedMessage(104)).toBe(false);
-    expect(recorded.length).toBe(recordedBeforeOrch);
 
     deferNextDiscuss=true;
     const orchPromise=store.sendDiscussion('编排追问',[],undefined,'interrupt');
     await waitForState(()=>releaseDiscuss!==null);
-    expect(store.discussing()).toBe(true);
-    expect(store.messages().at(-1)?.content).toBe('编排追问');
+    expect(store.discussing()).toBe(false);
+    expect(store.interrupting()).toBe(true);
     releaseDiscuss!();
     releaseDiscuss=null;
     expect(await orchPromise).toBe(true);
-    expect('mode' in recorded.at(-1)!).toBe(false);
+    expect(recorded.at(-1)).toMatchObject({action:'discuss',readOnly:false,mode:'interrupt',text:'编排追问'});
+    expect(store.interrupting()).toBe(true);
 
     // 9) insertComposerNewline delegates to onModEnter handler when bound and falls back to newline otherwise.
     const inserted:string[]=[];

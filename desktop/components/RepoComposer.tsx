@@ -236,7 +236,7 @@ export function RepoComposer(p:{
   };
   const draftTask=()=>r.sessionReadOnly()?undefined:r.draftTask();
   const hasDraft=computed(()=>!!r.draftValue().trim() || attachments().length>0 || codeRefs().length>0 || optionLabels().length>0);
-  const nativeLive=computed(()=>r.sessionReadOnly() && !!r.requirement() && (req()?.state==='planning' || r.interrupting()));
+  const nativeLive=computed(()=>!!r.requirement() && (req()?.state==='planning' || r.interrupting()));
   const nativeQueueMode=computed(()=>nativeLive() && hasDraft());
   const sendingMode=signal<'send'|NativeDiscussMode|null>(null);
   const nativeDualSend=computed(()=>nativeQueueMode() || (nativeLive() && r.actionBusy('discuss')));
