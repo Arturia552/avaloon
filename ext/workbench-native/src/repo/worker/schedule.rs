@@ -175,7 +175,7 @@ pub(crate) fn recover_task_sessions(st: &Arc<State>) -> Result<()> {
         rows(
             db,
             "SELECT DISTINCT s.root,s.id FROM sessions s JOIN tasks t ON t.requirement=s.id
-              WHERE s.state='running' AND s.read_only=0 AND t.enabled=1
+              WHERE s.state='running' AND t.enabled=1
               AND ((t.state='running' AND t.stage='自动核验执行者停止')
                 OR (t.state='resume_failed' AND t.stage='停止核验暂停')
                 OR (t.state='waiting' AND t.current_attempt IS NOT NULL AND t.stage IN ('等待修正续跑','等待公告板新帖续跑'))
@@ -481,7 +481,6 @@ fn plan_schedule(
     rechecks: &mut Vec<RecheckTarget>,
 ) -> Result<SchedulePlan> {
     let r = session(db, s)?;
-    ensure!(!session_read_only(&r), "原生对话会话不支持任务调度");
     if r["state"] != "running" {
         st.remove_waiting_session(root, s);
         return Ok(SchedulePlan {

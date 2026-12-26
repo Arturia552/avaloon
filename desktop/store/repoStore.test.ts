@@ -653,7 +653,6 @@ test('canReviewCandidate and isControlAction validate candidate review precondit
   expect(canReviewCandidate({...baseReq,candidateReview:{...baseReview,submission:{sourceMessage:1,findingIds:['f1'],status:'submitted'}}})).toBe(true);
   expect(canReviewCandidate({...baseReq,candidateReview:{...baseReview,submission:{sourceMessage:1,findingIds:['f1'],status:'failed'}}})).toBe(true);
 
-  expect(canReviewCandidate({...baseReq,readOnly:true})).toBe(false);
   expect(canReviewCandidate({...baseReq,candidate:null})).toBe(false);
   expect(canReviewCandidate({...baseReq,candidate:''})).toBe(false);
   expect(canReviewCandidate({...baseReq,state:'running',executionState:'running'})).toBe(false);
@@ -666,7 +665,7 @@ test('canReviewCandidate and isControlAction validate candidate review precondit
   expect(isControlAction('review')).toBe(false);
 });
 
-test('sendCoordinator review and stop-review forward expected payloads and respect read-only sessions',async()=>{
+test('sendCoordinator review and stop-review forward expected payloads',async()=>{
   const root='/repo/review-controls';
   const makeSnap=(seq:number,review:Requirement['candidateReview']):RepoSnapshot=>({
     seq,stateHash:'h'+seq,
@@ -677,14 +676,6 @@ test('sendCoordinator review and stop-review forward expected payloads and respe
         id:'r-edit',rev:4,goal:'手动审查测试',state:'artifact_ready',executionState:'artifact_ready',
         plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:'cand-42',dir:root,
         candidateReview:review
-      },
-      {
-        id:'r-ro',rev:2,readOnly:true,goal:'只读会话测试',state:'artifact_ready',executionState:'artifact_ready',
-        plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:'cand-ro',dir:root,
-        candidateReview:{
-          version:'rv-ro',rev:2,base:'aaa',candidate:'cand-ro',status:'running',
-          error:null,summary:null,findings:[]
-        }
       }
     ]
   });
@@ -744,12 +735,6 @@ test('sendCoordinator review and stop-review forward expected payloads and respe
     expect('expectedRev' in coordinatorBodies[1]).toBe(false);
     expect('candidate' in coordinatorBodies[1]).toBe(false);
     expect(store.selectedRequirement()?.candidateReview).toBe(null);
-
-    await store.selectRequirement(root,'r-ro');
-    expect(store.sessionReadOnly()).toBe(true);
-    expect(await store.sendCoordinator('review','')).toBe(false);
-    expect(await store.sendCoordinator('stop-review','')).toBe(false);
-    expect(coordinatorBodies.length).toBe(2);
   }finally{
     alive.set(false);
   }
@@ -870,150 +855,6 @@ test('diffableTasksFor excludes readonly tasks and retains direct and worktree t
   };
   const diffable=diffableTasksFor({snapshot:()=>snap,requirement:()=>'r1'});
   expect(diffable.map(t=>t.id)).toEqual(['t-wt','t-direct']);
-});
-
-test('sessionModeError enforces bidirectional idle rules and keeps historical task inspector open in native dialog',async()=>{
-  const root='/repo/mode-switch';
-  const makeReq=(id:string,overrides:Partial<Requirement>):Requirement=>({
-    id,rev:1,goal:id,state:'draft',executionState:'draft',
-    plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null,
-    ...overrides
-  });
-  const makeTask=(id:string,requirement:string,overrides:Partial<TaskRow>={}):TaskRow=>({
-    id,requirement,plan_key:id,definition:'{"title":"'+id+'","workspace":"direct"}',enabled:1,ordinal:0,
-    state:'artifact_ready',stage:'已完成',current_attempt:'a1',dir:root,artifact:null,error:null,
-    ...overrides
-  });
-
-  let currentSnap:RepoSnapshot={
-    seq:1,stateHash:'hm1',
-    repo:{root,branch:'main',head:'aaa',changes:[]},
-    project:{root},spaces:[],timeline:[],
-    requirements:[
-      makeReq('r-completed',{state:'completed',executionState:'completed',candidate:null}),
-      makeReq('r-merged',{state:'merged',executionState:'merged',candidate:'cand-merged'}),
-      makeReq('r-applied',{state:'applied',executionState:'applied',candidate:'cand-applied'}),
-      makeReq('r-artifact',{state:'artifact_ready',executionState:'artifact_ready',candidate:'cand-open'}),
-      makeReq('r-failed-cand',{state:'failed',executionState:'failed',candidate:'cand-fail'}),
-      makeReq('r-failed-idle',{state:'failed',executionState:'failed',candidate:null}),
-      makeReq('r-planning',{state:'planning',executionState:'draft',candidate:null}),
-      makeReq('r-queued-analysis',{state:'draft',executionState:'draft',candidate:null}),
-      makeReq('r-plan',{state:'ready',executionState:'draft',plan:'{"tasks":[]}',candidate:null}),
-      makeReq('r-running-task',{state:'paused',executionState:'paused',candidate:null}),
-      makeReq('r-disabled-running',{state:'stopped',executionState:'stopped',candidate:null}),
-      makeReq('r-building',{state:'building',executionState:'building',candidateRun:'run-1'}),
-      makeReq('r-no-tasks',{state:'draft',executionState:'draft',candidate:null})
-    ],
-    tasks:[
-      makeTask('t-completed-ro','r-completed',{ordinal:0,definition:'{"title":"只读","workspace":"readonly"}'}),
-      makeTask('t-completed-direct','r-completed',{ordinal:1,definition:'{"title":"直改","workspace":"direct"}'}),
-      makeTask('t-merged','r-merged',{definition:'{"title":"已合并"}'}),
-      makeTask('t-failed','r-failed-idle',{state:'failed'}),
-      makeTask('t-waiting','r-running-task',{state:'waiting',enabled:1}),
-      makeTask('t-disabled-run','r-disabled-running',{state:'running',enabled:0})
-    ],
-    messages:[
-      {id:1,requirement:'r-queued-analysis',role:'user',content:'排队分析中',attachments:'[]',analysisState:'queued'}
-    ]
-  };
-
-  const modePayloads:Record<string,unknown>[]=[];
-  const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
-    const body=rawBody as Record<string,unknown>;
-    if(route==='/projects' || route==='/projects/migrate')return [root] as T;
-    if(route==='/open')return currentSnap as T;
-    if(route==='/snapshot'){
-      return {seq:currentSnap.seq,unchanged:true,stateHash:currentSnap.stateHash} as T;
-    }
-    if(route==='/coordinator' && body.action==='set-read-only'){
-      modePayloads.push(body);
-      const rid=String(body.requirement);
-      const nextReadOnly=Boolean(body.readOnly);
-      const nextSeq=currentSnap.seq+1;
-      currentSnap={
-        ...currentSnap,
-        seq:nextSeq,
-        stateHash:'hm'+nextSeq,
-        requirements:currentSnap.requirements.map(r=>r.id===rid?{...r,rev:r.rev+1,readOnly:nextReadOnly}:r)
-      };
-      return {...currentSnap,requirement:rid} as T;
-    }
-    throw new Error('unexpected '+route);
-  };
-  const emptyKv={getItem:async()=>null,setItem:async()=>{},removeItem:async()=>{}};
-
-  const alive=signal(true);
-  let store!:ReturnType<typeof createRepoStore>;
-  effect(()=>{
-    if(alive())store=createRepoStore({request,storage:emptyKv});
-  });
-
-  try{
-    await waitForState(()=>!!store.snapshots()[root]);
-
-    // Idle completed session with historical tasks allows bidirectional switch and keeps inspector open.
-    await store.selectRequirement(root,'r-completed');
-    expect(store.sessionModeError(true)).toBe('');
-    expect(store.sessionModeError(false)).toBe('');
-    store.openInspector({kind:'tasks'});
-    expect(store.activeInspector()).toEqual({kind:'tasks'});
-    expect(await store.setSessionReadOnly(true)).toBe(true);
-    expect(store.sessionReadOnly()).toBe(true);
-    expect(store.hasSessionTasks()).toBe(true);
-    expect(store.canInspectTasks()).toBe(true);
-    expect(store.activeInspector()).toEqual({kind:'tasks'});
-    store.openInspector({kind:'diff'});
-    expect(store.activeInspector()).toEqual({kind:'diff'});
-    expect(await store.setSessionReadOnly(false)).toBe(true);
-    expect(store.sessionReadOnly()).toBe(false);
-
-    // Delivered merged and applied sessions allow switching to native dialog even with candidate SHA.
-    for(const rid of ['r-merged','r-applied']){
-      await store.selectRequirement(root,rid);
-      expect(store.sessionModeError(true)).toBe('');
-      expect(store.sessionModeError(false)).toBe('');
-    }
-    await store.selectRequirement(root,'r-merged');
-    expect(await store.setSessionReadOnly(true)).toBe(true);
-    expect(store.sessionReadOnly()).toBe(true);
-    expect(modePayloads.at(-1)).toMatchObject({requirement:'r-merged',action:'set-read-only',readOnly:true});
-
-    // Undelivered candidate blocks switching into native dialog (true) but allows switching back (false).
-    for(const rid of ['r-artifact','r-failed-cand']){
-      await store.selectRequirement(root,rid);
-      expect(store.sessionModeError(true)).toContain('未交付候选');
-      expect(store.sessionModeError(false)).toBe('');
-    }
-
-    // Idle failed session without candidate and session with only disabled running tasks allow switching.
-    for(const rid of ['r-failed-idle','r-disabled-running']){
-      await store.selectRequirement(root,rid);
-      expect(store.sessionModeError(true)).toBe('');
-      expect(store.sessionModeError(false)).toBe('');
-    }
-
-    // Analyzing, pending plan, running/waiting enabled task, and building block both directions.
-    for(const rid of ['r-planning','r-queued-analysis','r-plan','r-running-task','r-building']){
-      await store.selectRequirement(root,rid);
-      expect(store.sessionModeError(true).length).toBeGreaterThan(0);
-      expect(store.sessionModeError(false).length).toBeGreaterThan(0);
-    }
-
-    // Session without historical tasks still closes task inspector when entering native dialog.
-    await store.selectRequirement(root,'r-no-tasks');
-    store.openInspector({kind:'tasks'});
-    expect(store.activeInspector()).toEqual({kind:'tasks'});
-    expect(await store.setSessionReadOnly(true)).toBe(true);
-    expect(store.hasSessionTasks()).toBe(false);
-    expect(store.canInspectTasks()).toBe(false);
-    expect(store.activeInspector()).toBe(null);
-    store.openInspector({kind:'tasks'});
-    expect(store.activeInspector()).toBe(null);
-    store.openInspector({kind:'source'});
-    expect(store.activeInspector()).toEqual({kind:'source'});
-  }finally{
-    alive.set(false);
-  }
 });
 
 test('diffTaskId ignores readonly and non-diffable explicit tasks and falls back to diffable task or candidate',()=>{
@@ -1159,7 +1000,6 @@ test('board selectors filter kinds, resolve superseded pinned contracts, and com
   expect(canWakeSleepingTask(tasks[1],runningReq)).toBe(true);
   expect(canWakeSleepingTask(tasks[1],{...runningReq,state:'paused',executionState:'paused'})).toBe(true);
   expect(canWakeSleepingTask(tasks[0],runningReq)).toBe(false);
-  expect(canWakeSleepingTask(tasks[1],{...runningReq,readOnly:true})).toBe(false);
   expect(canWakeSleepingTask(tasks[1],{...runningReq,state:'merged',executionState:'merged'})).toBe(false);
   expect(canWakeSleepingTask(tasks[1],{...runningReq,handoffToPc:'pc-2'})).toBe(false);
 
@@ -1297,13 +1137,12 @@ test('board selectors filter kinds, resolve superseded pinned contracts, and com
   expect(coexistAttention.latestUserMention?.id).toBe(5);
   expect(coexistAttention.sleepingForUser.map(t=>t.id)).toEqual(['t-ui']);
 
-  // Terminal / read-only / handed-off sessions suppress attention
-  expect(getSessionBoardAttention({...pausedReq,readOnly:true},tasks,[...posts,watchdogPost]).hasAttention).toBe(false);
+  // Terminal / handed-off sessions suppress attention
   expect(getSessionBoardAttention({...pausedReq,handoffToPc:'pc-2'},tasks,[...posts,watchdogPost]).hasAttention).toBe(false);
   expect(getSessionBoardAttention({...runningReq,state:'merged'},tasks,posts.slice(0,6)).hasAttention).toBe(false);
 });
 
-test('repoStore supports boardPosts incremental deltas, sleeping mode lock, wakeTask, and peerStore attention inbox',async()=>{
+test('repoStore supports boardPosts incremental deltas, wakeTask, and peerStore attention inbox',async()=>{
   const root='/repo/board-e2e';
   const makePost=(id:number,overrides:Partial<BoardPost>={}):BoardPost=>({
     id,requirement:'r1',rev:1,authorKind:'coordinator',authorTaskId:null,authorKey:'coordinator',
@@ -1330,10 +1169,6 @@ test('repoStore supports boardPosts incremental deltas, sleeping mode lock, wake
         id:'r1',rev:1,goal:'公告板联动会话',state:'paused',executionState:'paused',
         plan:null,error:'Watchdog L3 已暂停会话：全员休眠死锁',question:null,
         base:'aaa',branch:'main',candidate:null,dir:null
-      },
-      {
-        id:'r-ro',rev:1,readOnly:true,goal:'只读会话',state:'draft',executionState:'draft',
-        plan:null,error:null,question:null,base:'aaa',branch:'main',candidate:null,dir:null
       }
     ],
     tasks:[baseTask],
@@ -1416,8 +1251,7 @@ test('repoStore supports boardPosts incremental deltas, sleeping mode lock, wake
     await waitForState(()=>!!store.snapshots()[root]);
     await store.selectRequirement(root,'r1');
 
-    // Sleeping task blocks switching to native dialog, and Watchdog pause appears in both sessionAttention & peerStore attentionInbox.
-    expect(store.sessionModeError(true)).toContain('休眠');
+    // Watchdog pause appears in both sessionAttention & peerStore attentionInbox.
     expect(store.sessionAttention().watchdogPaused).toBe(true);
     expect(store.sessionAttention().userMentions.map(p=>p.id)).toEqual([2]);
     expect(peerStore.attentionInbox().some(item=>item.requirementId==='r1' && item.badge==='Watchdog 暂停')).toBe(true);
@@ -1435,10 +1269,6 @@ test('repoStore supports boardPosts incremental deltas, sleeping mode lock, wake
     expect(store.snapshot()?.tasks.find(t=>t.id==='t-sleep')?.state).toBe('waiting');
     expect(store.boardPosts().map(p=>p.id)).toEqual([1,2,3]);
     expect(store.sessionAttention().hasAttention).toBe(false);
-
-    // Read-only session rejects wakeTask.
-    await store.selectRequirement(root,'r-ro');
-    expect(await store.wakeTask('t-sleep')).toBe(false);
   }finally{
     alive.set(false);
   }
@@ -1622,7 +1452,6 @@ test('direct safety selectors, conflict extraction, rollback force flow, and pro
 
   expect(canRollbackDirectTask(currentTasks[0],currentReq)).toBe(true);
   expect(canPromoteDirectTask(currentTasks[0],currentReq)).toBe(true);
-  expect(canRollbackDirectTask(currentTasks[0],{...currentReq,readOnly:true})).toBe(false);
   expect(canPromoteDirectTask(currentTasks[0],{...currentReq,state:'merged',executionState:'merged'})).toBe(false);
 
   const request:RequestFn=async <T,>(route:string,rawBody:object)=>{
@@ -1738,13 +1567,13 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
   const recorded:Array<Record<string,unknown>>=[];
 
   let nativeReq:Requirement={
-    id:'r-native',rev:1,readOnly:true,goal:'原生硬打断测试',state:'planning',executionState:'draft',
+    id:'r-native',rev:1,nativeLive:true,goal:'原生硬打断测试',state:'planning',executionState:'draft',
     analysis:'att-1',analysisStartedAt:1000,plan:null,error:null,question:null,
     base:'aaa',branch:'main',candidate:null,dir:null,
     queuedMessages:[],interrupting:false
   };
   let orchReq:Requirement={
-    id:'r-orch',rev:1,readOnly:false,goal:'编排模式对照',state:'planning',executionState:'draft',
+    id:'r-orch',rev:1,nativeLive:false,goal:'编排模式对照',state:'planning',executionState:'draft',
     analysis:'att-o1',analysisStartedAt:1000,plan:null,error:null,question:null,
     base:'aaa',branch:'main',candidate:null,dir:null
   };
@@ -1784,7 +1613,8 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
           throw new Error('队列写入失败');
         }
         seq++;
-        if((rid==='r-native' && nativeReq.state==='planning') || (rid==='r-orch' && orchReq.state==='planning')){
+        const targetReq=rid==='r-native'?nativeReq:rid==='r-orch'?orchReq:undefined;
+        if(targetReq && (targetReq.nativeLive!==undefined ? (targetReq.nativeLive && typeof body.targetTaskId!=='string') : targetReq.state==='planning')){
           if(body.mode==='interrupt'){
             if(rid==='r-native')nativeReq={...nativeReq,interrupting:true};
             else orchReq={...orchReq,interrupting:true};
@@ -1842,14 +1672,15 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
         const target=(nativeReq.queuedMessages??[]).find(item=>item.id===qid);
         if(!target)throw new Error('排队消息不存在');
         seq++;
-        const wasPlanning=nativeReq.state==='planning';
+        const wasNativeLive=!!nativeReq.nativeLive;
         nativeReq={
           ...nativeReq,
           state:'planning',
-          interrupting:wasPlanning,
+          nativeLive:true,
+          interrupting:wasNativeLive,
           queuedMessages:(nativeReq.queuedMessages??[]).filter(item=>item.id!==qid)
         };
-        if(!wasPlanning){
+        if(!wasNativeLive){
           currentMessages=[...currentMessages,{
             id:nextMsgId++,requirement:'r-native',role:'user',content:target.content,attachments:target.attachments,createdAt:4000+seq
           }];
@@ -1882,7 +1713,7 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
   try{
     await waitForState(()=>!!store.snapshots()[root]);
     await store.selectRequirement(root,'r-native');
-    expect(store.sessionReadOnly()).toBe(true);
+    expect(store.selectedRequirement()?.nativeLive).toBe(true);
 
     // 1) Default queue send while generating shows optimistic entry in queuedMessages without jumping main messages.
     deferNextDiscuss=true;
@@ -1901,7 +1732,8 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
     releaseDiscuss!();
     releaseDiscuss=null;
     expect(await queuePromise).toBe(true);
-    expect(recorded.at(-1)).toMatchObject({action:'discuss',readOnly:true,text:'排队消息一'});
+    expect(recorded.at(-1)).toMatchObject({action:'discuss',text:'排队消息一'});
+    expect('readOnly' in recorded.at(-1)!).toBe(false);
     expect('mode' in recorded.at(-1)!).toBe(false);
     expect(store.messages().length).toBe(1);
     expect(store.queuedMessages().map(q=>q.id)).toEqual([101]);
@@ -1909,7 +1741,7 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
     // 2) Failed explicit mode='queue' send rolls back optimistic queue entry and reports composerError.
     failNextDiscuss=true;
     expect(await store.sendDiscussion('失败排队',[],undefined,'queue')).toBe(false);
-    expect(recorded.at(-1)).toMatchObject({action:'discuss',readOnly:true,mode:'queue',text:'失败排队'});
+    expect(recorded.at(-1)).toMatchObject({action:'discuss',mode:'queue',text:'失败排队'});
     expect(store.queuedMessages().map(q=>q.id)).toEqual([101]);
     expect(store.composerError()).toContain('队列写入失败');
 
@@ -1945,7 +1777,7 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
     releaseDiscuss!();
     releaseDiscuss=null;
     expect(await interruptPromise).toBe(true);
-    expect(recorded.at(-1)).toMatchObject({action:'discuss',readOnly:true,mode:'interrupt',text:'紧急修正'});
+    expect(recorded.at(-1)).toMatchObject({action:'discuss',mode:'interrupt',text:'紧急修正'});
     expect(store.interrupting()).toBe(true);
     expect(store.queuedMessages().map(q=>q.id)).toEqual([101]);
 
@@ -1975,18 +1807,17 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
     expect(recorded.at(-1)).toMatchObject({action:'promote-queued',queueId:101});
     expect(store.queuedMessages()).toEqual([]);
 
-    // 7) Paused-after-stop queue blocks mode switch, supports delete and immediate promote without interrupting.
+    // 7) Paused-after-stop queue supports delete and immediate promote without interrupting.
     seq++;
     nativeReq={
       ...nativeReq,
-      state:'stopped',executionState:'stopped',interrupting:false,
+      state:'stopped',executionState:'stopped',nativeLive:false,interrupting:false,
       queuedMessages:[
         {id:104,content:'  暂停后\n  第一条  ',attachments:'[]',createdAt:5001},
         {id:105,content:'',attachments:'[{"name":"a.png","path":"repo-file:a"}]',createdAt:5002}
       ]
     };
     await store.refresh(root);
-    expect(store.sessionModeError(false)).toContain('待发送队列');
     expect(summarizeQueuedMessage(store.queuedMessages()[0])).toBe('暂停后 第一条');
     expect(summarizeQueuedMessage(store.queuedMessages()[1])).toBe('仅附件消息');
     expect(queuedAttachmentCount(store.queuedMessages()[1])).toBe(1);
@@ -2006,20 +1837,42 @@ test('native conversation queue, interrupt, promote, recall draft refill, and de
     expect(store.selectedRequirement()?.state).toBe('planning');
     expect(store.queuedMessages()).toEqual([]);
 
-    // 8) Orchestration mode shares queue & interrupt wire contract while planning.
+    // 8) Non-nativeLive analysis ignores stale queue actions and keeps optimistic user bubble without mode field,
+    //    while planning sessions without nativeLive=false share queue & interrupt wire contract.
     await store.selectRequirement(root,'r-orch');
-    expect(store.sessionReadOnly()).toBe(false);
+    expect(store.selectedRequirement()?.nativeLive).toBe(false);
     expect(store.queuedMessages()).toEqual([]);
+    const recordedBeforeOrch=recorded.length;
+    expect(await store.promoteQueuedMessage(104)).toBe(false);
+    expect(await store.recallQueuedMessage(104)).toBe(false);
+    expect(await store.deleteQueuedMessage(104)).toBe(false);
+    expect(recorded.length).toBe(recordedBeforeOrch);
 
     deferNextDiscuss=true;
-    const orchPromise=store.sendDiscussion('编排追问',[],undefined,'interrupt');
+    const nonLiveOrchPromise=store.sendDiscussion('编排追问',[],undefined,'interrupt');
+    await waitForState(()=>releaseDiscuss!==null);
+    expect(store.discussing()).toBe(true);
+    expect(store.messages().at(-1)?.content).toBe('编排追问');
+    releaseDiscuss!();
+    releaseDiscuss=null;
+    expect(await nonLiveOrchPromise).toBe(true);
+    expect('mode' in recorded.at(-1)!).toBe(false);
+    expect('readOnly' in recorded.at(-1)!).toBe(false);
+
+    seq++;
+    orchReq={...orchReq};
+    delete orchReq.nativeLive;
+    await store.refresh(root);
+    deferNextDiscuss=true;
+    const orchPromise=store.sendDiscussion('编排热打断',[],undefined,'interrupt');
     await waitForState(()=>releaseDiscuss!==null);
     expect(store.discussing()).toBe(false);
     expect(store.interrupting()).toBe(true);
     releaseDiscuss!();
     releaseDiscuss=null;
     expect(await orchPromise).toBe(true);
-    expect(recorded.at(-1)).toMatchObject({action:'discuss',readOnly:false,mode:'interrupt',text:'编排追问'});
+    expect(recorded.at(-1)).toMatchObject({action:'discuss',mode:'interrupt',text:'编排热打断'});
+    expect('readOnly' in recorded.at(-1)!).toBe(false);
     expect(store.interrupting()).toBe(true);
 
     // 9) insertComposerNewline delegates to onModEnter handler when bound and falls back to newline otherwise.

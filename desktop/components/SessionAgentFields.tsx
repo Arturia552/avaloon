@@ -86,7 +86,6 @@ export function SessionAgentFields(p:OptionSource & {
   onReviewerChange?:(config:AgentConfig|null)=>void;
   reviewerBusy?:boolean;
   reviewerDisabled?:boolean;
-  sessionReadOnly:boolean;
   disabled:boolean;
   compact?:boolean;
   quietBar?:boolean;
@@ -165,13 +164,11 @@ export function SessionAgentFields(p:OptionSource & {
     return undefined;
   };
 
-  const showWorker=()=>!p.sessionReadOnly;
-  const showReviewer=()=>!p.sessionReadOnly && !!p.onReviewerChange;
+  const showReviewer=()=>!!p.onReviewerChange;
   const activeTab=()=>{
     const current=tab();
-    if(current==='worker')return showWorker()?'worker':'lead';
     if(current==='reviewer')return showReviewer()?'reviewer':'lead';
-    return 'lead';
+    return current;
   };
   const reviewerDisabled=()=>p.disabled || !!p.reviewerDisabled || !!p.reviewerBusy;
   const inheritDisabled=()=>!!p.value.worker && !!p.existing && p.value.worker.provider!==p.value.lead.provider;
@@ -216,7 +213,7 @@ export function SessionAgentFields(p:OptionSource & {
           {summary()}
         </Text>
       </If>
-      <If when={showWorker() && !!p.value.worker && !compactPill() && !quietBar()}>
+      <If when={!!p.value.worker && !compactPill() && !quietBar()}>
         <View class={(stackedTopBar()?'px-1 rounded bg-secondary':'px-2 rounded bg-secondary')+' shrink-0'}>
           <Text class={(stackedTopBar()?typeClass.micro:typeClass.caption)+' font-medium text-muted-foreground'}
             style={{numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -244,7 +241,7 @@ export function SessionAgentFields(p:OptionSource & {
 
   function editorBody(inSheet=false){
     return <View class={inSheet?`${layoutSpace.sheetPad} pt-1 ${layoutSpace.cardGap}`:touch?`${layoutSpace.cardPadMobile} ${layoutSpace.sectionGapMobile}`:`${layoutSpace.cardPadDesktop} ${layoutSpace.cardGap} bg-popover`}>
-      <If when={!inSheet && showWorker()}>{roleTabs()}</If>
+      <If when={!inSheet}>{roleTabs()}</If>
 
       <If when={activeTab()==='lead'}>
         <RoleEditor config={p.value.lead} disabled={p.disabled} existing={p.existing} open={open()} retained={inSheet?sheetRetained.visible():open()} inSheet={inSheet} root={p.root} agentCatalog={p.agentCatalog}
@@ -361,11 +358,9 @@ export function SessionAgentFields(p:OptionSource & {
         <If when={sheetRetained.visible()}>
           <View class="flex-1 flex-col" style={{minHeight:0}}>
             <AppSheetHeader title="模型与代理设置" closeLabel="关闭模型与代理设置" onClose={()=>setOpen(false)}/>
-            <If when={showWorker()}>
-              <View class="px-4 pb-2 shrink-0">
-                {roleTabs(true)}
-              </View>
-            </If>
+            <View class="px-4 pb-2 shrink-0">
+              {roleTabs(true)}
+            </View>
             <AppScroll class="flex-1" style={{minHeight:0}}>
               {editorBody(true)}
             </AppScroll>

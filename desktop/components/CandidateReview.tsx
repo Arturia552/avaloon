@@ -103,7 +103,7 @@ function CandidateReview(p:ReviewCardProps & {
   const status=()=>p.review.status;
   const detail=()=>status()==='failed'?p.review.error:p.review.summary;
   const isBuilding=()=>(r.selectedRequirement()?.executionState??r.selectedRequirement()?.state)==='building';
-  const canSelect=()=>r.selectedRequirement()?.state==='artifact_ready' && !r.sessionReadOnly() && findings().length>0;
+  const canSelect=()=>r.selectedRequirement()?.state==='artifact_ready' && findings().length>0;
   const unavailable=()=>r.busy() || !canSelect() || !!r.selectedRequirement()?.plan;
   const totalSelected=computed(()=>selectedFindings().length);
   const lastSubmittedCount=computed(()=>r.candidateReviewState(reviewKey()).lastSubmittedCount);
@@ -275,7 +275,7 @@ function CandidateReview(p:ReviewCardProps & {
             <Text class={captionClass} style={{...tabular,flexShrink:0}}>{cleanDuration(p.review)}</Text>
           </If>
           <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={p.compact}
-            disabled={r.sessionReadOnly()} label="停止"/>
+            label="停止"/>
         </View>
       </View>
     </If>

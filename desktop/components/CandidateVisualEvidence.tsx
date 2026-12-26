@@ -117,7 +117,6 @@ export function CandidateVisualEvidence(p:CandidateVisualEvidenceProps){
   const canRework=computed(()=>
     (p.allowRework??true)
     && !r.readOnly()
-    && !r.sessionReadOnly()
     && !r.disconnected()
     && !!latestPost()
   );

@@ -460,7 +460,6 @@ export type NativeRequirementSummary={
   goal:string;
   state:string;
   executionState?:string|null;
-  readOnly:boolean;
   handedOff:boolean;
   hasQuestion:boolean;
   candidate?:string|null;

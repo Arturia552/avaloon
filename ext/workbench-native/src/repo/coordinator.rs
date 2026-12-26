@@ -8,6 +8,7 @@ mod native;
 mod orchestration;
 mod protocol;
 mod provider;
+mod router;
 mod session;
 pub(crate) mod storage;
 pub(crate) mod usage;
@@ -15,22 +16,24 @@ pub(crate) mod usage;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use super::next_pending_analysis;
 use super::{
     AnalysisKind, CandidateAction, Decision, DiscussionStatus, Intent, ReviewRepair,
     ScheduleDependencyConflicts, analysis_session, awaiting_merge_command, board,
     board_escalation_eligible, build_coordinator_context, candidate, canvas, capsule,
     coordinator_skill_references, delivery, insert_analysis_reply, insert_interrupted_reply,
     insert_native_input_to_message, install_with_posts, log, log_agent_event, memory, native_queue,
-    next_pending_analysis, pending_plan, prepare_attachments, publish_decision_board_posts,
-    push_front_native_queue, record_confirmed_discussion_observation, record_plan_observation,
-    repair_dependencies, reply_excerpt, route_escalation_task_message, route_task_message,
-    schedule, session_read_only, validate_decision_board_posts_in_db, validate_merge_request,
-    validate_schedule,
+    next_pending_analysis_with_native_queue, pending_plan, prepare_attachments,
+    publish_decision_board_posts, push_front_native_queue,
+    record_confirmed_discussion_observation, record_plan_observation, repair_dependencies,
+    reply_excerpt, route_escalation_task_message, route_task_message, schedule,
+    validate_decision_board_posts_in_db, validate_merge_request, validate_schedule,
 };
 use crate::{
     AgentConfig, State,
     board_mcp::BoardTokenSpec,
-    process::{AgentSession, Cancellation, CodexPolicy, Invocation, NativeTurnControl},
+    process::{AgentSession, Cancellation, CodexPolicy, Invocation},
     prompts::{
         CoordinatorPrompt,
         context::{ContextSnapshot, ContextWindow},
@@ -54,6 +57,10 @@ use std::{path::Path, sync::Arc, time::Instant};
 pub(super) struct RunOutcome {
     pub(super) pure_stopped: bool,
     pub(super) usage_recorded: bool,
+}
+
+fn session_read_only(_: &Value) -> bool {
+    false
 }
 
 struct Analysis {
@@ -212,7 +219,7 @@ pub(super) fn analyze(
     source: i64,
     kind: AnalysisKind,
 ) {
-    let (job, native_control) = st.register_native_analysis(&session, &token);
+    let job = st.register_job(&session, "analysis");
     job.start_async(runtime, move |st, cancel| async move {
         let mut analysis = Analysis {
             st,
@@ -225,11 +232,10 @@ pub(super) fn analyze(
             provider_session: Session::default(),
             repair_conflicts: None,
         };
-        let started = Instant::now();
+        let mut started = Instant::now();
         let mut run_outcome = RunOutcome::default();
-        let result = analysis
-            .run_with_native_control(Some(native_control), &mut run_outcome)
-            .await;
+        let result = analysis.run(&mut started, &mut run_outcome).await;
+        let drain_native_queue = result.is_ok() && !run_outcome.pure_stopped;
         let _ = tokio::task::spawn_blocking(move || {
             let displaced_direct = match analysis
                 .st
@@ -265,8 +271,12 @@ pub(super) fn analyze(
                 }
             }
             if !run_outcome.pure_stopped
-                && let Err(e) =
-                    next_pending_analysis(&analysis.st, &analysis.session, &analysis.root)
+                && let Err(e) = next_pending_analysis_with_native_queue(
+                    &analysis.st,
+                    &analysis.session,
+                    &analysis.root,
+                    drain_native_queue,
+                )
             {
                 log::error!("无法处理排队的协调员消息: {e}");
             }
@@ -290,25 +300,43 @@ impl Analysis {
         }
     }
 
-    async fn run_with_native_control(
-        &mut self,
-        native_control: Option<NativeTurnControl>,
-        run_outcome: &mut RunOutcome,
-    ) -> Result<()> {
+    async fn run(&mut self, started: &mut Instant, run_outcome: &mut RunOutcome) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "已停止");
-        let blocking = self.clone_for_blocking();
-        let is_native_direct = tokio::task::spawn_blocking(move || {
-            blocking
-                .st
-                .read(|db| Ok(session_read_only(&blocking.current(db)?)))
-        })
-        .await
-        .context("读取会话模式任务异常退出")??;
-        if is_native_direct {
-            return self.run_native_direct(native_control).await;
+        let route = router::route_message(
+            &self.st,
+            &self.root,
+            &self.session,
+            &self.token,
+            self.source,
+            &self.kind,
+            &self.cancel,
+        )
+        .await?;
+        if route == router::RouteTarget::Native {
+            let native_control = self.st.activate_native_analysis(
+                &self.session,
+                &self.cancel,
+                &self.token,
+            );
+            ensure!(native_control.is_some(), "已停止");
+            self.st.notify(&self.root);
+            match self.run_native_direct(native_control).await? {
+                native::NativeRunOutcome::Done { pure_stopped } => {
+                    run_outcome.pure_stopped = pure_stopped;
+                    return Ok(());
+                }
+                native::NativeRunOutcome::SwitchToCoordinator {
+                    next_source,
+                    next_token,
+                } => {
+                    self.source = next_source;
+                    self.token = next_token;
+                    self.provider_session = Session::default();
+                    *started = Instant::now();
+                }
+            }
         }
-        self.run_orchestration_loop(native_control, run_outcome)
-            .await
+        self.run_orchestration_loop(None, run_outcome).await
     }
 
     async fn extract_and_save_capsule(&mut self, plan: HotCapsulePlan) -> Result<()> {
@@ -577,10 +605,6 @@ impl Analysis {
         let s = &self.session;
         let source = self.source;
         ensure!(!self.cancel.is_cancelled(), "已停止");
-        let is_native_direct = st.read(|db| Ok(session_read_only(&self.current(db)?)))?;
-        if is_native_direct {
-            return self.prepare_native_direct_step(recovery, capsule_rebuilt);
-        }
         let (mut context, user_texts, has_handoff_from) = st.read(|db| {
             let r = self.current(db)?;
             let has_handoff_from = r["handoff_from_pc"]

@@ -87,7 +87,7 @@ pub(super) fn claim_auto(db: &Connection, session: &str) -> Result<Option<Adviso
     let inserted = db.execute(
         "INSERT INTO candidate_reviews(version,requirement,rev,base,candidate,status,step,started_at)
          SELECT ?,id,rev,base,candidate,'running','正在启动审查员',? FROM sessions
-         WHERE id=? AND reviewer_enabled=1 AND read_only=0 AND state='artifact_ready'
+         WHERE id=? AND reviewer_enabled=1 AND state='artifact_ready'
            AND candidate IS NOT NULL AND trim(candidate)<>''
            AND NOT EXISTS(
                SELECT 1 FROM candidate_reviews
@@ -111,7 +111,6 @@ pub(super) fn claim_auto(db: &Connection, session: &str) -> Result<Option<Adviso
 }
 
 pub(super) fn claim_manual(db: &Connection, r: &Value) -> Result<AdvisoryRun> {
-    ensure!(!session_read_only(r), "原生对话会话不支持候选审查");
     ensure!(
         !matches!(
             r["state"].as_str(),
@@ -162,7 +161,6 @@ pub(super) fn stop_running(
     r: &Value,
     expected_version: Option<&str>,
 ) -> Result<()> {
-    ensure!(!session_read_only(r), "原生对话会话不支持候选审查");
     let current_review = current(db, r)?;
     ensure!(
         current_review["status"] == "running",

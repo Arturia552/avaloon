@@ -902,9 +902,9 @@ function TaskListRow(p:{repo:RepoStore;task:()=>TaskRow;now:()=>number;compact:b
   const sleeping=()=>isTaskSleeping(t().state);
   const sleepSummary=computed(()=>formatTaskSleepSummary(t()));
   const unreadMentions=()=>view()?.unreadMentions??0;
-  const canWake=computed(()=>!p.muted && !r.readOnly() && !r.sessionReadOnly() && canWakeSleepingTask(t(),r.selectedRequirement()));
-  const canRollback=computed(()=>!p.muted && !r.readOnly() && !r.sessionReadOnly() && canRollbackDirectTask(t(),r.selectedRequirement()));
-  const canPromote=computed(()=>!p.muted && !r.readOnly() && !r.sessionReadOnly() && canPromoteDirectTask(t(),r.selectedRequirement()));
+  const canWake=computed(()=>!p.muted && !r.readOnly() && canWakeSleepingTask(t(),r.selectedRequirement()));
+  const canRollback=computed(()=>!p.muted && !r.readOnly() && canRollbackDirectTask(t(),r.selectedRequirement()));
+  const canPromote=computed(()=>!p.muted && !r.readOnly() && canPromoteDirectTask(t(),r.selectedRequirement()));
   const rollbackConflict=computed(()=>r.directRollbackConflict(t().id));
   const failed=()=>['failed','inspect','resume_failed'].includes(t().state);
   const isLive=()=>t().state==='running';
@@ -1084,7 +1084,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   const sleepInfo=computed(()=>sleeping()?(view()?.sleep??null):null);
   const waitingOnUser=computed(()=>(sleepInfo()?.waitFor??[]).some(key=>key.toLowerCase()==='user'));
   const unreadMentions=()=>view()?.unreadMentions??0;
-  const canWake=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canWakeSleepingTask(t(),r.selectedRequirement()));
+  const canWake=computed(()=>!r.readOnly() && canWakeSleepingTask(t(),r.selectedRequirement()));
   const isLive=()=>t().state==='running';
   const duration=computed(()=>{
     const v=view();
@@ -1208,8 +1208,8 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   };
   const workspaceMode=computed(()=>taskWorkspace(spec().workspace));
   const directSafety=()=>view()?.directSafety??null;
-  const canRollbackDirect=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canRollbackDirectTask(t(),r.selectedRequirement()));
-  const canPromoteDirect=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canPromoteDirectTask(t(),r.selectedRequirement()));
+  const canRollbackDirect=computed(()=>!r.readOnly() && canRollbackDirectTask(t(),r.selectedRequirement()));
+  const canPromoteDirect=computed(()=>!r.readOnly() && canPromoteDirectTask(t(),r.selectedRequirement()));
   const directConflict=computed(()=>r.directRollbackConflict(t().id));
   const promoteError=computed(()=>{
     const err=r.directPromoteError();
@@ -1218,7 +1218,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   });
   const showWorkspaceBadge=computed(()=>shouldShowWorkspaceBadge(spec().workspace,p.mixedWorkspace()));
   const canViewDiff=()=>isTaskDiffable(t());
-  const showStopIcon=()=>!r.sessionReadOnly() && r.mobile && compact() && !!t().enabled && active();
+  const showStopIcon=()=>r.mobile && compact() && !!t().enabled && active();
   const replacedBadge=()=>!t().enabled && taskStage(t())!=='已替换';
 
   return <View class="flex-1" style={{minHeight:0,...(reduceMotion()?{}:{opacity:detailOpacity,transform:[{translateX:detailShift}]})}}>
@@ -1400,17 +1400,6 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
             testID="task-detail-direct-promote-error" class="rounded-lg" dismissLabel="关闭提示"/>}</If>
         </View>}</If>
 
-        <If when={r.sessionReadOnly()}>
-          <View testID="inspector-tasks-readonly-hint"
-            class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
-            style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
-            <View class="shrink-0"><StatusDot tone="lead"/></View>
-            <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
-              原生对话模式下历史任务记录仅只读查看
-            </Text>
-          </View>
-        </If>
-
         <If when={sleeping()}>
           <View testID="task-sleep-card"
             class={`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass
@@ -1500,7 +1489,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
           <Text class={`${typeClass.caption} text-destructive`} style={{userSelect:'text'}}>{e()}</Text>
         </View>}</If>
 
-        <If when={!r.sessionReadOnly() && !showStopIcon()}>
+        <If when={!showStopIcon()}>
           <TaskActions repo={r} task={t()} touch={compact()} detail/>
         </If>
 
@@ -1752,7 +1741,7 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
   const readyCount=computed(()=>activeTasks().filter(t=>isTaskComplete(t.state)).length);
   const sleepingCount=computed(()=>activeTasks().filter(t=>isTaskSleeping(t.state)).length);
   const promotableDirectTasks=computed(()=>
-    !r.readOnly() && !r.sessionReadOnly()
+    !r.readOnly()
       ? activeTasks().filter(t=>canPromoteDirectTask(t,req()))
       : []
   );
@@ -1763,16 +1752,6 @@ export function RepoInspectorTasks(p:{repo:RepoStore;docked:boolean;now:()=>numb
       <View class={`${layoutSpace.cardPad} ${layoutSpace.cardGap}`} style={mobileGlassScrollStyle(p)}>
         <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass}/>
         <RestartSleepingRecoveryBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass}/>
-        <If when={r.sessionReadOnly() && tasks().length>0}>
-          <View testID="inspector-tasks-readonly-hint"
-            class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
-            style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
-            <View class="shrink-0"><StatusDot tone="lead"/></View>
-            <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
-              原生对话模式下历史任务记录仅只读查看
-            </Text>
-          </View>
-        </If>
         <If when={activeTasks().length>0}>
           <View class="gap-1">
             <View class="flex-row items-center justify-between gap-2 px-3 pb-1">

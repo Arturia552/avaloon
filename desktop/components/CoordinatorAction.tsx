@@ -41,7 +41,7 @@ export const cardActionRow=`flex-row flex-wrap items-center ${layoutSpace.inline
 
 export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?:boolean;inlineCompact?:boolean}){
   const stop=()=>isTaskActive(p.task.state);
-  const wake=()=>!p.detail && !p.repo.readOnly() && !p.repo.sessionReadOnly() && canWakeSleepingTask(p.task,p.repo.selectedRequirement());
+  const wake=()=>!p.detail && !p.repo.readOnly() && canWakeSleepingTask(p.task,p.repo.selectedRequirement());
   const retry=()=>['failed','stopped'].includes(p.task.state);
   const recover=()=>p.task.state==='resume_failed';
   const wakeBusy=()=>p.repo.actionBusy('wake-task',p.repo.activeRepo(),p.repo.requirement(),p.task.id);
@@ -126,7 +126,7 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'apply'|'merge'|null
   });
   const layout=computed(():CandidateLayout=>{
     const current=req();
-    if(!current || current.readOnly)return {lead:null,leadItem:null,secondary:[],items:[]};
+    if(!current)return {lead:null,leadItem:null,secondary:[],items:[]};
     const exec=current.executionState??current.state;
     const active=running();
     const mergeLabel=skipFullVerificationOf(current)?'跳过验证并合并':'合并到分支';
@@ -248,9 +248,9 @@ const EMPTY_RESTART_SLEEPING_RECOVERY:RestartSleepingRecoveryState={
 export function getRestartSleepingRecoveryState(
   req:Requirement|undefined,
   tasks:readonly TaskRow[],
-  options?:{readOnly?:boolean;sessionReadOnly?:boolean}
+  options?:{readOnly?:boolean}
 ):RestartSleepingRecoveryState{
-  if(!req || req.readOnly || options?.sessionReadOnly || isRequirementHandedOff(req)){
+  if(!req || isRequirementHandedOff(req)){
     return EMPTY_RESTART_SLEEPING_RECOVERY;
   }
   const exec=req.executionState??req.state;
@@ -305,7 +305,7 @@ export function RestartSleepingRecoveryBanner(p:{repo:RepoStore;compact?:boolean
   const recovery=computed(()=>getRestartSleepingRecoveryState(
     r.selectedRequirement(),
     r.enabledSessionTasks(),
-    {readOnly:r.readOnly(),sessionReadOnly:r.sessionReadOnly()}
+    {readOnly:r.readOnly()}
   ));
   const cardClass=()=>`${layoutSpace.rowPad} gap-2 `+(p.mobileGlass
     ? 'rounded-xl'

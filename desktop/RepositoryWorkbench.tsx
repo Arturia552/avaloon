@@ -106,7 +106,6 @@ export type WorkbenchTopbarRepo={
   snapshot:()=>RepoSnapshot|null|undefined;
   peerRole:()=>PeerRole;
   activeInspector:()=>RepoInspectorItem|null;
-  canInspectTasks:()=>boolean;
   hasSessionCanvases?:()=>boolean;
   sessionAttention:()=>SessionBoardAttention;
 };
@@ -137,13 +136,11 @@ export function createWorkbenchTopbarState(options:{
   const visibleInspector=computed(()=>{
     const item=r.activeInspector();
     if(!item)return null;
-    if(!r.canInspectTasks()){
-      if(item.kind==='canvas' && !!rid())return item;
+    if(!rid()){
       return !r.mobile && item.kind==='source'?item:null;
     }
     return item;
   });
-  const canInspectCanvas=computed(()=>!!rid() && (!!r.hasSessionCanvases?.() || r.activeInspector()?.kind==='canvas'));
   const pendingMemoryCount=computed(()=>Math.max(0,Math.trunc(r.snapshot()?.pendingMemoryCount??0)));
   const pendingMemoryBadge=computed(()=>{
     const count=pendingMemoryCount();
@@ -156,10 +153,10 @@ export function createWorkbenchTopbarState(options:{
   const showDesktopMoreTerminal=computed(()=>!r.mobile && options.compact() && canTerminal());
   const showDesktopRetro=computed(()=>!r.mobile && canRetro() && !!options.hasOpenRetro?.());
   const showDesktopMore=computed(()=>showDesktopSource() || showDesktopMoreTerminal() || showDesktopRetro());
-  const showDesktopInspector=computed(()=>!r.mobile && !!repo() && !!rid() && (r.canInspectTasks() || canInspectCanvas()));
+  const showDesktopInspector=computed(()=>!r.mobile && !!repo() && !!rid());
   const desktopMoreSelected=computed(()=>(showDesktopMoreTerminal() && options.terminalOpen()) || r.activeInspector()?.kind==='source');
 
-  const showMobileInspector=computed(()=>!!repo() && !!rid() && (r.canInspectTasks() || canInspectCanvas()) && !options.terminalOpen());
+  const showMobileInspector=computed(()=>!!repo() && !!rid() && !options.terminalOpen());
   const showMobileRepoMemory=computed(()=>!options.terminalOpen() && !!repo() && !!options.hasOpenRepoMemory?.());
   const showMobileTerminal=computed(()=>!options.terminalOpen() && canTerminal());
   const showHandoff=computed(()=>!options.terminalOpen() && !!options.mobileSessionActions?.canHandoff());
@@ -310,11 +307,11 @@ export function RepositoryWorkbench(p:{
   const mobileAgentSheetOpen=r.mobile?p.mobileAgentSheetOpen:undefined;
   const mobileOptionsSheetOpen=r.mobile?p.mobileOptionsSheetOpen:undefined;
   let prevHasInspector=untracked(()=>!!visibleInspector());
-  let prevDiffExpanded=untracked(()=>r.canInspectTasks() && r.diffExpanded());
+  let prevDiffExpanded=untracked(()=>r.diffExpanded());
   const inspectorOpenSeq=computed<number>((prev:number|undefined)=>{
     const current=prev??0;
     const hasInspector=!!visibleInspector();
-    const diffExpanded=r.canInspectTasks() && r.diffExpanded();
+    const diffExpanded=r.diffExpanded();
     const opened=(!prevHasInspector && hasInspector) || (!prevDiffExpanded && diffExpanded);
     prevHasInspector=hasInspector;
     prevDiffExpanded=diffExpanded;
@@ -484,8 +481,7 @@ export function RepositoryWorkbench(p:{
       r.closeInspector();
       return;
     }
-    if(r.canInspectTasks())r.toggleTasksInspector();
-    else if(r.hasSessionCanvases())r.openCanvasInspector();
+    r.toggleTasksInspector();
   }
 
   const rightEdgePan=r.mobile && stageDepth?createMobileEdgeOpenResponder({
@@ -496,7 +492,6 @@ export function RepositoryWorkbench(p:{
       && !p.mobileDrawerOpen?.()
       && !previewRequest()
       && !visibleInspector()
-      && (r.canInspectTasks() || r.hasSessionCanvases())
       && !!repo()
       && !!rid()
       && !terminalOpen()
@@ -1064,11 +1059,11 @@ export function RepositoryWorkbench(p:{
                   <View testID="mobile-header-actions-island" class="flex-row items-center rounded-full overflow-hidden"
                     style={{minHeight:mobileIslandSize(),minWidth:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
                     <If when={topbar.showMobileInspector()}>
-                      <Action variant="ghost" centered touch icon="panelRight" label={r.canInspectTasks()?'检查器':'画布'}
+                      <Action variant="ghost" centered touch icon="panelRight" label="检查器"
                         selected={!!visibleInspector()}
                         dot={inspectorAttentionDot()}
                         dotTestID="mobile-header-inspector-dot"
-                        hint={visibleInspector()?'收起检查器':!r.canInspectTasks()?'打开画布':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'打开检查器（任务、公告板、改动与画布）'}
+                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'打开检查器（任务、公告板、改动与画布）'}
                         onPress={()=>{
                           if(!visibleInspector() && keyboardFrame().height>0)r.blurComposer();
                           batch(()=>{moreOpen.set(false);toggleInspector();});
@@ -1185,9 +1180,9 @@ export function RepositoryWorkbench(p:{
                     <DesktopMoreMenu/>
                   </If>
                   <If when={topbar.showDesktopInspector()}>
-                    <IconButton size="md" icon="panelRight" label={r.canInspectTasks()?'检查器':'画布'}
+                    <IconButton size="md" icon="panelRight" label="检查器"
                       dot={inspectorAttentionDot()}
-                      hint={visibleInspector()?'收起检查器':!r.canInspectTasks()?'查看画布':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动与画布'}
+                      hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动与画布'}
                       selected={!!visibleInspector()} onPress={toggleInspector}/>
                   </If>
                 </>}>
@@ -1209,9 +1204,9 @@ export function RepositoryWorkbench(p:{
                       <DesktopMoreMenu touch/>
                     </If>
                     <If when={topbar.showDesktopInspector()}>
-                      <IconButton size="md" touch icon="panelRight" label={r.canInspectTasks()?'检查器':'画布'}
+                      <IconButton size="md" touch icon="panelRight" label="检查器"
                         dot={inspectorAttentionDot()}
-                        hint={visibleInspector()?'收起检查器':!r.canInspectTasks()?'查看画布':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动与画布'}
+                        hint={visibleInspector()?'收起检查器':r.sessionAttention().hasAttention?r.sessionAttention().badge+' · 查看任务与公告板':'查看任务、公告板、改动与画布'}
                         selected={!!visibleInspector()} onPress={toggleInspector}/>
                     </If>
                   </>
@@ -1432,8 +1427,7 @@ export function RepositoryWorkbench(p:{
           onOpenChange={e=>{
             if(e.open){
               if(!!repo() && !!rid() && !terminalOpen()){
-                if(r.canInspectTasks())r.openInspector({kind:lastInspectorTab()});
-                else if(r.hasSessionCanvases())r.openCanvasInspector();
+                r.openInspector({kind:lastInspectorTab()});
               }
               return;
             }

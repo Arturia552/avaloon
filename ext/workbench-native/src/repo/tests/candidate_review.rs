@@ -693,14 +693,9 @@ fn auto_review_triggers_on_resume_shortcut_skip_verification_and_enable_switch()
              VALUES('s_planned',?,'','main',?,'artifact_ready',1,?,?,0,'{}')",
             params![root, base, candidate_sha, wt_path],
         )?;
-        db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,dir,reviewer_enabled,read_only)
-             VALUES('s_readonly',?,'','main',?,'artifact_ready',1,?,?,0,1)",
-            params![root, base, candidate_sha, wt_path],
-        )?;
         Ok(())
     })?;
-    for sid in ["s_analyzing", "s_planned", "s_readonly"] {
+    for sid in ["s_analyzing", "s_planned"] {
         request(
             &st,
             "/coordinator",
@@ -738,11 +733,6 @@ fn manual_review_runs_when_disabled_replaces_terminal_versions_and_rejects_pendi
              VALUES('s_manual',?,'','main',?,'artifact_ready',2,?,0)",
             params![root, base, candidate_sha],
         )?;
-        db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,state,rev,candidate,reviewer_enabled,read_only)
-             VALUES('s_ro',?,'','main',?,'artifact_ready',1,?,0,1)",
-            params![root, base, candidate_sha],
-        )?;
         Ok(())
     })?;
     let wt_dir = insert_candidate_worktree(
@@ -759,15 +749,6 @@ fn manual_review_runs_when_disabled_replaces_terminal_versions_and_rejects_pendi
         db.execute("UPDATE sessions SET dir=? WHERE id='s_manual'", [&wt_str])?;
         Ok(())
     })?;
-
-    // Read-only session is rejected.
-    let ro_err = request(
-        &st,
-        "/coordinator",
-        &json!({"root":root,"requirement":"s_ro","action":"review"}),
-    )
-    .unwrap_err();
-    assert!(ro_err.to_string().contains("原生对话会话不支持操作 review"));
 
     // Non-ready, analyzing, and pending-plan states are rejected.
     for (sql, label) in [

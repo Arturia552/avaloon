@@ -328,7 +328,7 @@ function webAttentionRank(req:Requirement):{rank:number;badge:string;tone:string
   if(isRequirementHandedOff(req))return null;
   if(req.question && !req.question.mergeCandidate)return {rank:1,badge:'待回答',tone:'warning'};
   if(req.state==='ready')return {rank:2,badge:'待确认计划',tone:'warning'};
-  if(!req.readOnly && req.state==='artifact_ready')return {rank:3,badge:'待审查合并',tone:'success'};
+  if(req.state==='artifact_ready')return {rank:3,badge:'待审查合并',tone:'success'};
   if(['failed','inspect','integration_conflict','delivery_interrupted'].includes(req.state))return {rank:0,badge:'需处理',tone:'danger'};
   return null;
 }
@@ -595,7 +595,6 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
         goal:req.goal,
         state:req.state,
         executionState:req.executionState??null,
-        readOnly:Boolean(req.readOnly),
         handedOff:isRequirementHandedOff(req),
         hasQuestion:Boolean(req.question && !req.question.mergeCandidate),
         candidate:req.candidate??null,
@@ -1197,7 +1196,6 @@ function buildPreviewPrediction(snap:RepoSnapshot,req:Requirement):string{
     return '先检查本次候选改动是否还有遗漏的边界情况';
   }
   if(req.state==='ready')return '按当前计划开始拆解并推进执行';
-  if(req.readOnly)return '结合当前代码结构继续展开说明关键实现';
   const reqMessages=snap.messages.filter(m=>m.requirement===req.id);
   const lastUser=[...reqMessages].reverse().find(m=>m.role==='user')?.content??'';
   if(/测试|检查|验证/.test(lastUser))return '继续补充边界场景并核对检查结果';
@@ -1263,7 +1261,6 @@ type PreviewRequestBody={
   module?:boolean;
   full?:boolean;
   enabled?:boolean;
-  readOnly?:boolean;
   reviewerEnabled?:boolean;
   reviewerConfig?:AgentConfig|null;
   worktree?:string;
@@ -1632,7 +1629,7 @@ const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestO
         snap.requirements.push({
           agents:effectiveAgents(body.agents),
           reviewerEnabled:!!body.reviewerEnabled,
-          reviewerConfig:body.readOnly?null:normalizeAgentConfig(body.reviewerConfig),
+          reviewerConfig:normalizeAgentConfig(body.reviewerConfig),
           id:rid,rev:1,goal:(body.text||'新会话').slice(0,28),state:'draft',
           plan:null,error:null,question:null,
           base:snap.repo.head,branch:snap.repo.branch,candidate:null,dir:null

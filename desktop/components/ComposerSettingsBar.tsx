@@ -1,11 +1,7 @@
-import {cleanup,computed,effect,linkedSignal,platform,Text,untracked,View,type Signal} from 'nsh';
-import {Button} from 'nsh/base';
-import {
-  Glyph,Spinner,StatusDot,
-  focusRingClass,hapticSelection,pressScale,pressTransition,radius,space,typeClass
-} from '../../shared/ui';
+import {cleanup,computed,effect,linkedSignal,untracked,View,type Signal} from 'nsh';
+import {space} from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
-import {quietBarTouchHitSlop,SessionAgentFields} from './SessionAgentFields';
+import {SessionAgentFields} from './SessionAgentFields';
 import {
   createSessionSettingsControls,ExecutionOptionsTrigger,resolveExecutionOptionsSummary,
   type ExecutionOptionsSummary,type SessionSettingsControls
@@ -18,19 +14,12 @@ export interface ComposerSettingsBarState{
   controls:SessionSettingsControls;
   hasRepo:()=>boolean;
   showAgent:()=>boolean;
-  showNativeMode:()=>boolean;
   showExecutionOptions:()=>boolean;
   showBar:()=>boolean;
   agentDisabled:()=>boolean;
   agentReviewerBusy:()=>boolean;
   agentReviewerDisabled:()=>boolean;
-  nativeModeActive:()=>boolean;
-  nativeModeBusy:()=>boolean;
-  nativeModeDisabled:()=>boolean;
-  nativeModeDisabledReason:()=>string;
-  nativeModeHint:()=>string;
   executionOptionsSummary:()=>ExecutionOptionsSummary;
-  toggleNativeMode:()=>boolean;
   toggleReviewer:()=>boolean;
   toggleSkipModule:()=>boolean;
   toggleSkipFull:()=>boolean;
@@ -40,27 +29,12 @@ export function createComposerSettingsBarState(r:RepoStore):ComposerSettingsBarS
   const controls=createSessionSettingsControls(r);
   const hasRepo=computed(()=>!!r.repo());
   const showAgent=computed(()=>hasRepo() && r.editAgentOptions());
-  const showNativeMode=computed(()=>hasRepo());
-  const showExecutionOptions=computed(()=>hasRepo() && !r.sessionReadOnly() && !controls.isDelivered());
-  const showBar=computed(()=>showAgent() || showNativeMode() || showExecutionOptions());
+  const showExecutionOptions=computed(()=>hasRepo() && !controls.isDelivered());
+  const showBar=computed(()=>showAgent() || showExecutionOptions());
 
   const agentDisabled=computed(()=>r.busy() || r.disconnected());
   const agentReviewerBusy=computed(()=>r.actionBusy('set-reviewer-config',r.activeRepo(),r.requirement()));
   const agentReviewerDisabled=computed(()=>controls.isDelivered() || r.readOnly() || r.disconnected() || agentReviewerBusy());
-
-  const nativeModeActive=computed(()=>r.sessionReadOnly());
-  const nativeModeBusy=computed(()=>controls.readOnlyBusy());
-  const nativeModeDisabled=computed(()=>controls.modeDisabled());
-  const nativeModeDisabledReason=computed(()=>{
-    if(!nativeModeDisabled())return '';
-    const err=controls.modeError();
-    if(err)return err;
-    if(r.disconnected())return '当前未连接，暂不可切换模式';
-    if(r.readOnly())return '当前会话只读，暂不可切换模式';
-    if(controls.readOnlyBusy())return '正在切换对话模式';
-    return '当前操作进行中，请稍后再切换';
-  });
-  const nativeModeHint=computed(()=>nativeModeDisabledReason() || controls.readOnlyDescription());
 
   const executionOptionsSummary=computed(()=>resolveExecutionOptionsSummary({
     hasRequirement:controls.hasRequirement(),
@@ -69,41 +43,34 @@ export function createComposerSettingsBarState(r:RepoStore):ComposerSettingsBarS
     reviewerEnabled:controls.reviewerEnabled()
   }));
 
-  function toggleNativeMode(){
-    if(nativeModeDisabled())return false;
-    controls.setReadOnly(!r.sessionReadOnly());
-    return true;
-  }
-
   function toggleReviewer(){
-    if(r.sessionReadOnly() || controls.reviewerDisabled())return false;
+    if(controls.reviewerDisabled())return false;
     controls.setReviewer(!controls.reviewerEnabled());
     return true;
   }
 
   function toggleSkipModule(){
-    if(!controls.hasRequirement() || r.sessionReadOnly() || controls.skipModuleDisabled())return false;
+    if(!controls.hasRequirement() || controls.skipModuleDisabled())return false;
     controls.setSkipModuleVerification(!controls.skipModuleVerification());
     return true;
   }
 
   function toggleSkipFull(){
-    if(!controls.hasRequirement() || r.sessionReadOnly() || controls.skipFullDisabled())return false;
+    if(!controls.hasRequirement() || controls.skipFullDisabled())return false;
     controls.setSkipFullVerification(!controls.skipFullVerification());
     return true;
   }
 
   return {
     controls,
-    hasRepo,showAgent,showNativeMode,showExecutionOptions,showBar,
+    hasRepo,showAgent,showExecutionOptions,showBar,
     agentDisabled,agentReviewerBusy,agentReviewerDisabled,
-    nativeModeActive,nativeModeBusy,nativeModeDisabled,nativeModeDisabledReason,nativeModeHint,
     executionOptionsSummary,
-    toggleNativeMode,toggleReviewer,toggleSkipModule,toggleSkipFull
+    toggleReviewer,toggleSkipModule,toggleSkipFull
   };
 }
 
-/** Borderless 3-item quiet settings bar rendered directly below the composer card on the warm paper canvas. */
+/** Borderless quiet settings bar rendered directly below the composer card on the warm paper canvas. */
 export function ComposerSettingsBar(p:{
   repo:RepoStore;
   hidden?:()=>boolean;
@@ -113,8 +80,6 @@ export function ComposerSettingsBar(p:{
 }){
   const r=p.repo;
   const state=createComposerSettingsBarState(r);
-  const touch=!platform.desktop;
-  const visualHeight=()=>touch?28:26;
 
   const localAgentOpen=linkedSignal(()=>{
     void r.draftKey();
@@ -204,7 +169,6 @@ export function ComposerSettingsBar(p:{
           <SessionAgentFields
             quietBar
             existing={!!r.requirement()}
-            sessionReadOnly={r.sessionReadOnly()}
             root={r.activeRepo()}
             agentCatalog={r.agentCatalog}
             value={r.agents()}
@@ -218,58 +182,13 @@ export function ComposerSettingsBar(p:{
             disabled={state.agentDisabled()}/>
         </View>
       </If>
-      <If when={state.showNativeMode() || state.showExecutionOptions()}>
+      <If when={state.showExecutionOptions()}>
         <View class="flex-row items-center shrink-0" style={{gap:r.mobile?space.xs:space.sm,flexShrink:0}}>
-          <If when={state.showNativeMode()}>
-            <Button
-              testID="composer-native-mode-toggle"
-              selected={state.nativeModeActive()}
-              disabled={state.nativeModeDisabled()}
-              busy={state.nativeModeBusy()}
-              accessibilityLabel={state.nativeModeActive()?'原生对话，已开启':'原生对话'}
-              accessibilityHint={state.nativeModeHint()}
-              hitSlop={touch?quietBarTouchHitSlop(visualHeight()):undefined}
-              onPress={()=>{
-                if(state.nativeModeDisabled())return;
-                hapticSelection();
-                state.toggleNativeMode();
-              }}
-              class={`group flex-row items-center gap-1 px-2 rounded-lg shrink-0 disabled:opacity-45 ${focusRingClass}`}
-              classList={{
-                'bg-action-soft/80 hover:bg-action-soft active:bg-action-soft-hover':state.nativeModeActive(),
-                'bg-transparent hover:bg-muted/70 active:bg-accent/75':!state.nativeModeActive()
-              }}
-              activeStyle={state.nativeModeDisabled()?undefined:pressScale()}
-              style={{minHeight:visualHeight(),borderRadius:radius.md,flexShrink:0,...pressTransition()}}>
-              <View accessible={false} class="shrink-0">
-                <If when={state.nativeModeBusy()} else={
-                  <If when={state.nativeModeActive()} else={
-                    <Glyph name="chat" size={touch?14:13} tone="muted" animate={false}/>
-                  }>
-                    <StatusDot tone="lead"/>
-                  </If>
-                }>
-                  <Spinner size={12} tone={state.nativeModeActive()?'lead':'muted'}/>
-                </If>
-              </View>
-              <Text
-                class={typeClass.caption+' font-medium'}
-                classList={{
-                  'text-lead-ink':state.nativeModeActive(),
-                  'text-muted-foreground group-hover:text-foreground':!state.nativeModeActive()
-                }}
-                style={{numberOfLines:1}}>
-                原生对话
-              </Text>
-            </Button>
-          </If>
-          <If when={state.showExecutionOptions()}>
-            <ExecutionOptionsTrigger
-              repo={r}
-              controls={state.controls}
-              open={optionsOpen()}
-              onOpenChange={setOptionsOpen}/>
-          </If>
+          <ExecutionOptionsTrigger
+            repo={r}
+            controls={state.controls}
+            open={optionsOpen()}
+            onOpenChange={setOptionsOpen}/>
         </View>
       </If>
     </View>

@@ -35,7 +35,7 @@ export function NativeQueueTray(p:{
   const req=()=>r.selectedRequirement();
   const items=computed(()=>r.queuedMessages());
   const visible=computed(()=>!p.hidden?.() && items().length>0);
-  const isRunning=computed(()=>req()?.state==='planning' || r.interrupting());
+  const isRunning=computed(()=>(req()?.nativeLive ?? req()?.state==='planning') || r.interrupting());
   const isInterrupting=computed(()=>r.interrupting());
   const isCompact=()=>r.mobile || p.compact();
   const mobileKeyboardOpen=computed(()=>r.mobile && keyboardFrame().height>0);
@@ -72,6 +72,9 @@ export function NativeQueueTray(p:{
       if(isInterrupting())return isCompact()?'正在打断':'正在打断上一轮，其余保持排队';
       return isCompact()?'完成后续发':'回复完成后自动续发';
     }
+    if(req()?.state==='planning'){
+      return isCompact()?'分析后续发':'当前分析完成后自动续发';
+    }
     return isCompact()?'已暂停':'已暂停 · 不会自动发送';
   };
   const firstPreview=()=>items().length?summarizeQueuedMessage(items()[0]):'';
@@ -92,7 +95,6 @@ export function NativeQueueTray(p:{
     const summary=()=>summarizeQueuedMessage(item());
     const attCount=()=>queuedAttachmentCount(item());
     const targetTaskTitle=()=>{
-      if(r.sessionReadOnly())return '';
       const taskId=item().targetTaskId?.trim();
       if(!taskId)return '';
       const task=r.sessionTasksById().get(taskId);

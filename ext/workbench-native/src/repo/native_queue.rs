@@ -232,17 +232,11 @@ fn build_queued_message(
 /// Appends a pending user message and its inline files to `native_queued_messages`.
 #[allow(dead_code)]
 pub(crate) fn enqueue(db: &Connection, input: &EnqueueInput) -> Result<QueuedNativeMessage> {
-    let read_only: Option<i64> = db
-        .query_row(
-            "SELECT read_only FROM sessions WHERE id = ?1",
-            [&input.requirement],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let read_only = read_only.context("会话不存在")?;
-    if read_only == 1 {
-        ensure!(input.target_task_id.is_none(), "原生对话会话不支持指定任务");
-    } else if let Some(target_task_id) = input.target_task_id.as_deref() {
+    let exists: bool = db
+        .prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")?
+        .exists([&input.requirement])?;
+    ensure!(exists, "会话不存在");
+    if let Some(target_task_id) = input.target_task_id.as_deref() {
         ensure!(
             db.prepare_cached("SELECT 1 FROM tasks WHERE id = ?1 AND requirement = ?2")?
                 .exists(params![target_task_id, input.requirement])?,
@@ -785,11 +779,11 @@ mod tests {
         st.write_silent(|db| {
             db.execute_batch(
                 "INSERT INTO projects(root) VALUES('root-a'), ('root-b');
-                 INSERT INTO sessions(id, root, goal, state, rev, branch, base, read_only) VALUES
-                   ('s-native', 'root-a', '原生会话', 'draft', 0, 'main', 'base1', 1),
-                   ('s-other', 'root-a', '同仓另一原生会话', 'draft', 0, 'main', 'base1', 1),
-                   ('s-code', 'root-a', '编排会话', 'draft', 0, 'main', 'base1', 0),
-                   ('s-root-b', 'root-b', '他仓原生会话', 'draft', 0, 'main', 'base1', 1);
+                 INSERT INTO sessions(id, root, goal, state, rev, branch, base) VALUES
+                   ('s-native', 'root-a', '原生会话', 'draft', 0, 'main', 'base1'),
+                   ('s-other', 'root-a', '同仓另一原生会话', 'draft', 0, 'main', 'base1'),
+                   ('s-code', 'root-a', '编排会话', 'draft', 0, 'main', 'base1'),
+                   ('s-root-b', 'root-b', '他仓原生会话', 'draft', 0, 'main', 'base1');
                  INSERT INTO remote_devices(id, name, public_key, created_at, last_seen_at, kind)
                    VALUES('dev-phone', 'Phone', 'pk-phone', 1, 1, 'mobile');",
             )?;
@@ -819,21 +813,7 @@ mod tests {
             .expect_err("missing session must fail");
             assert!(err.to_string().contains("会话不存在"));
 
-            // Native session rejects non-null target_task_id; orchestration session validates target task ownership.
-            let err = enqueue(
-                db,
-                &EnqueueInput {
-                    requirement: "s-native".into(),
-                    content: "hi".into(),
-                    attachments: vec![],
-                    author_device: None,
-                    author_name: None,
-                    target_task_id: Some("t1".into()),
-                },
-            )
-            .expect_err("native session target_task_id must fail");
-            assert!(err.to_string().contains("原生对话会话不支持指定任务"));
-
+            // Unknown target_task_id rejected.
             let err = enqueue(
                 db,
                 &EnqueueInput {

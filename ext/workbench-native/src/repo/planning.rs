@@ -272,7 +272,6 @@ pub(super) fn install_with_posts(
 ) -> Result<(Vec<String>, Vec<board::BoardPost>)> {
     const NEED_COMMIT: &str = "请先在目标分支创建提交，再开始执行";
     let session = session(db, s)?;
-    ensure!(!session_read_only(&session), "原生对话会话不支持创建任务");
     let expanded = d.expanded_tasks()?;
     let has_worktree = expanded
         .iter()

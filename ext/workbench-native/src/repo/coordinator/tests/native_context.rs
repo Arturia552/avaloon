@@ -73,8 +73,8 @@ fn prepare_native_direct_exempts_latest_non_user_from_sql_truncation() -> Result
     let source = st.write("root", |db| {
         db.execute("INSERT INTO projects VALUES('root')", [])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,analyzing,analysis)
-             VALUES('native','root','','main','base',1,1,'tok')",
+            "INSERT INTO sessions(id,root,goal,branch,base,analyzing,analysis)
+             VALUES('native','root','','main','base',1,'tok')",
             [],
         )?;
         db.execute(
@@ -149,8 +149,8 @@ fn prepare_native_direct_includes_recent_completed_task_summaries_and_skips_when
     let source = st.write("root", |db| {
         db.execute("INSERT INTO projects VALUES('root')", [])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,analyzing,analysis)
-             VALUES('native_tasks','root','','main','base',1,1,'tok')",
+            "INSERT INTO sessions(id,root,goal,branch,base,analyzing,analysis)
+             VALUES('native_tasks','root','','main','base',1,'tok')",
             [],
         )?;
         db.execute(
@@ -302,9 +302,9 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
         db.execute("INSERT INTO projects VALUES('root')", [])?;
         db.execute("INSERT INTO projects VALUES('other-root')", [])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,analyzing,analysis)
-             VALUES('native_start','root','','main','base',1,1,'tok1'),
-                   ('native_fb','root','','main','base',1,1,'tok2')",
+            "INSERT INTO sessions(id,root,goal,branch,base,analyzing,analysis)
+             VALUES('native_start','root','','main','base',1,'tok1'),
+                   ('native_fb','root','','main','base',1,'tok2')",
             [],
         )?;
         db.execute(
@@ -759,10 +759,22 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
         let captured_endpoints = Arc::clone(&captured_endpoints);
         let observed_tools = Arc::clone(&observed_tools);
         let observed_recalls = Arc::clone(&observed_recalls);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(move |_, invocation, _, board_mcp, _, _, emit| {
+            .agent;
+        agent.router_mock = Some(Box::new(|_, inv, _| {
+            let payload: Value = serde_json::from_str(inv.prompt)?;
+            let route = if payload["currentMessage"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("请核对原生历史原文"))
+            {
+                "native"
+            } else {
+                "orchestrate"
+            };
+            Ok(json!({ "route": route }).to_string())
+        }));
+        agent.mock_session = Some(Box::new(move |_, invocation, _, board_mcp, _, _, emit| {
             let ep = board_mcp.context("expected BoardMcpEndpoint injected into turn")?;
             captured_endpoints.lock().unwrap().push(ep.clone());
 
@@ -883,9 +895,9 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
     st.write(&root, |db| {
         db.execute("INSERT INTO projects VALUES(?)", [&root])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
-             VALUES('coord_mcp',?,'协调员 MCP 测试','draft',4,'main','',0),
-                   ('native_mcp',?,'原生 MCP 测试','draft',2,'main','',1)",
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+             VALUES('coord_mcp',?,'协调员 MCP 测试','draft',4,'main',''),
+                   ('native_mcp',?,'原生 MCP 测试','draft',2,'main','')",
             [&root],
         )?;
         db.execute(

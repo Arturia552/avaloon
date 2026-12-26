@@ -298,7 +298,6 @@ pub(super) fn rollback_direct_task(
 
     let record = st.read(|db| -> Result<DirectTaskRecord> {
         let r = session(db, s)?;
-        ensure!(!session_read_only(&r), "原生对话会话不支持操作 rollback-direct-task");
         ensure!(
             !r["state"].as_str().is_some_and(is_direct_op_blocked_state),
             "当前会话状态不允许回滚直改任务"
@@ -472,10 +471,6 @@ fn parse_promote_task_refs(b: &Value) -> Result<Vec<String>> {
 }
 
 fn ensure_session_promotable(st: &State, db: &Connection, s: &str, r: &Value) -> Result<()> {
-    ensure!(
-        !session_read_only(r),
-        "原生对话会话不支持操作 promote-direct"
-    );
     ensure!(
         r["analyzing"] == 0 && r["plan"].is_null(),
         "当前有进行中的分析或待确认计划，请先处理后再转入候选"
@@ -1071,24 +1066,6 @@ mod tests {
             )?)
         })?;
         assert_eq!(promoted_count, 2);
-
-        // Native read-only session rejects both actions.
-        st.write(&root, |db| {
-            db.execute(
-                "INSERT INTO sessions(id,root,goal,branch,base,state,read_only) VALUES('s_ro',?,'只读','main',?,'draft',1)",
-                params![root, base],
-            )?;
-            Ok(())
-        })?;
-        for action in ["rollback-direct-task", "promote-direct"] {
-            let err = request(
-                &st,
-                "/coordinator",
-                &json!({"root": root, "requirement": "s_ro", "action": action, "task": "t_p1"}),
-            )
-            .unwrap_err();
-            assert!(err.to_string().contains("原生对话会话不支持操作"));
-        }
         Ok(())
     }
 

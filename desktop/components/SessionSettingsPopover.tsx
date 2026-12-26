@@ -9,8 +9,6 @@ import {effectiveReviewer} from '../../shared/agents';
 import {canResumeRequirement,skipFullVerificationOf,skipModuleVerificationOf,type RepoStore} from '../store/repoStore';
 import {formatAgentModelShort,quietBarTouchHitSlop} from './SessionAgentFields';
 
-const nativeDialogEnableDescription='直连原生 Agent 对话，不触发任务编排；空闲时可随时与编排模式互切';
-const nativeDialogActiveDescription='当前为原生对话；关闭即可切回编排模式，继续规划与多代理任务';
 function reviewerDescription(r:RepoStore){
   const custom=r.reviewerConfig();
   if(!custom)return '候选整合后自动审查，提交问题后自动关闭 · 沿用主代理';
@@ -37,8 +35,8 @@ export function createSessionSettingsState(r:RepoStore){
   const hasRequirement=computed(()=>!!r.requirement());
   const execution=computed(()=>req()?.executionState??req()?.state);
   const isDelivered=computed(()=>execution()==='merged' || execution()==='applied');
-  const skipModuleVerification=computed(()=>hasRequirement() && !r.sessionReadOnly() && skipModuleVerificationOf(req()));
-  const skipFullVerification=computed(()=>hasRequirement() && !r.sessionReadOnly() && skipFullVerificationOf(req()));
+  const skipModuleVerification=computed(()=>hasRequirement() && skipModuleVerificationOf(req()));
+  const skipFullVerification=computed(()=>hasRequirement() && skipFullVerificationOf(req()));
   const skipAnyVerification=computed(()=>skipModuleVerification() || skipFullVerification());
   const skipVerification=skipAnyVerification;
   const skipAllBusy=computed(()=>r.actionBusy('set-skip-verification',r.activeRepo(),r.requirement()));
@@ -60,37 +58,29 @@ export function createSessionSettingsState(r:RepoStore){
 
 export function createSessionSettingsControls(r:RepoStore){
   const base=createSessionSettingsState(r);
-  const canPause=computed(()=>!base.isDelivered() && !r.mobile && !r.sessionReadOnly() && base.execution()==='running');
-  const canResume=computed(()=>!base.isDelivered() && !r.mobile && !r.sessionReadOnly() && canResumeRequirement(r.selectedRequirement(),r.enabledSessionTasks()));
+  const canPause=computed(()=>!base.isDelivered() && !r.mobile && base.execution()==='running');
+  const canResume=computed(()=>!base.isDelivered() && !r.mobile && canResumeRequirement(r.selectedRequirement(),r.enabledSessionTasks()));
   const executionDisabled=()=>r.readOnly() || r.disconnected() || r.discussing() ||
     !!r.selectedRequirement()?.stopping || r.actionBusy('stop') || r.actionBusy('stop-analysis');
-  const modeError=()=>r.sessionModeError(!r.sessionReadOnly());
-  const readOnlyBusy=()=>r.actionBusy('set-read-only',r.activeRepo(),r.requirement());
-  const modeDisabled=()=>r.busy() || r.disconnected() || readOnlyBusy() || !!modeError();
-  const readOnlyDescription=()=>modeError() || (r.sessionReadOnly()?nativeDialogActiveDescription:nativeDialogEnableDescription);
   const reviewerEnabled=computed(()=>r.reviewerEnabled());
   const reviewerBusy=computed(()=>r.actionBusy('set-reviewer-enabled',r.activeRepo(),r.requirement()));
   const reviewerDisabled=computed(()=>base.isDelivered() || (!base.hasRequirement() && r.busy()) || r.readOnly() ||
     (base.hasRequirement() && r.disconnected()) || reviewerBusy() || (r.mobile && lifecycle()!=='active'));
 
-  function setReadOnly(next:boolean){
-    if(modeDisabled())return;
-    void r.setSessionReadOnly(next);
-  }
   function setReviewer(next:boolean){
     if(reviewerDisabled())return;
     void r.setReviewerEnabled(next);
   }
   function setSkipModuleVerification(next:boolean){
-    if(base.skipModuleDisabled() || !base.hasRequirement() || r.sessionReadOnly())return;
+    if(base.skipModuleDisabled() || !base.hasRequirement())return;
     void r.setSkipVerification({module:next});
   }
   function setSkipFullVerification(next:boolean){
-    if(base.skipFullDisabled() || !base.hasRequirement() || r.sessionReadOnly())return;
+    if(base.skipFullDisabled() || !base.hasRequirement())return;
     void r.setSkipVerification({full:next});
   }
   function setSkipVerification(next:boolean|{module?:boolean;full?:boolean}){
-    if(!base.hasRequirement() || r.sessionReadOnly())return;
+    if(!base.hasRequirement())return;
     if(typeof next==='object'){
       const onlyModule=typeof next.module==='boolean' && next.full===undefined;
       const onlyFull=typeof next.full==='boolean' && next.module===undefined;
@@ -111,9 +101,9 @@ export function createSessionSettingsControls(r:RepoStore){
 
   return {
     ...base,
-    canPause,canResume,executionDisabled,modeError,readOnlyBusy,modeDisabled,readOnlyDescription,
+    canPause,canResume,executionDisabled,
     reviewerEnabled,reviewerBusy,reviewerDisabled,
-    setReadOnly,setReviewer,setSkipModuleVerification,setSkipFullVerification,setSkipVerification
+    setReviewer,setSkipModuleVerification,setSkipFullVerification,setSkipVerification
   };
 }
 
@@ -302,7 +292,6 @@ export function ExecutionOptionsTrigger(p:{
   const localOpen=linkedSignal(()=>{
     void r.draftKey();
     void s.isDelivered();
-    void r.sessionReadOnly();
     return false;
   });
   const open=()=>p.open!==undefined?!!p.open:localOpen();

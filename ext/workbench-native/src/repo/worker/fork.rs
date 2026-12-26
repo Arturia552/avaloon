@@ -112,6 +112,16 @@ pub(super) fn resolve_cross_task_fork(
                 "当前会话协调员线程已失效或标识为空，已降级为新开会话".to_owned(),
             );
         }
+        if saved.protocol_version != coordinator::PROTOCOL_VERSION {
+            return make_fallback(
+                "coordinator",
+                "coordinator_thread_protocol_mismatch",
+                Some(saved.provider),
+                None,
+                None,
+                "当前会话最新线程为原生对话线程而非协调员协议线程，已降级为新开会话".to_owned(),
+            );
+        }
         if saved.provider != worker.provider {
             let detail = format!(
                 "协调员引擎（{}）与当前子代理引擎（{}）不一致，已降级为新开会话",

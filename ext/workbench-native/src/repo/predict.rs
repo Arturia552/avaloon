@@ -237,7 +237,6 @@ fn compute_session_fingerprint(
         "question": session["question"],
         "error": session["error"],
         "candidate": session["candidate"],
-        "readOnly": session["read_only"],
         "hasPendingAnalysis": has_pending_analysis,
         "messageCount": messages.len(),
         "latestMessage": latest_message,
@@ -264,7 +263,7 @@ fn load_predict_snapshot(
         db,
         "SELECT id, root, goal, state, rev, analyzing, plan, error,
                 question AS 'question:json', candidate, branch, base,
-                read_only, lead_config,
+                lead_config,
                 skip_module_verification, skip_full_verification, reviewer_enabled
          FROM sessions WHERE id=?",
         [requirement],
@@ -376,7 +375,6 @@ fn load_predict_snapshot(
     let session_for_prompt = json!({
         "goal": session["goal"],
         "state": session["state"],
-        "readOnly": session["read_only"] == 1,
         "plan": session["plan"],
         "question": session["question"],
         "error": session["error"],
@@ -863,8 +861,8 @@ mod tests {
         st.write_silent(|db| {
             db.execute("INSERT INTO projects(root) VALUES(?1)", [&root])?;
             db.execute(
-                "INSERT INTO sessions(id, root, goal, state, branch, base, read_only)
-                 VALUES('s_done', ?1, '测试完成态', 'completed', 'main', 'base', 0)",
+                "INSERT INTO sessions(id, root, goal, state, branch, base)
+                 VALUES('s_done', ?1, '测试完成态', 'completed', 'main', 'base')",
                 [&root],
             )?;
             db.execute(
@@ -909,17 +907,6 @@ mod tests {
             assert!(prompts[0].contains("\"state\":\"completed\""));
             assert!(prompts[0].contains("已原地更新 app.txt"));
         }
-
-        st.write_silent(|db| {
-            db.execute("UPDATE sessions SET read_only=1 WHERE id='s_done'", [])?;
-            Ok(())
-        })?;
-        let native_snap = st.read_snapshot(|db| load_predict_snapshot(db, &root, "s_done"))?;
-        assert!(native_snap.eligible);
-        assert_ne!(
-            completed_snap.server_fingerprint,
-            native_snap.server_fingerprint
-        );
 
         for terminal in ["merged", "applied"] {
             st.write_silent(|db| {

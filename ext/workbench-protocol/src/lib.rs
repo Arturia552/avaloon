@@ -2393,8 +2393,6 @@ macro_rules! define_nsh_snapshot_engine {
             /// Optional background execution state string.
             #[prop(skip_none)]
             pub execution_state: Option<String>,
-            /// Whether this session is read-only.
-            pub read_only: bool,
             /// Whether this session is handed off or handing off.
             pub handed_off: bool,
             /// Whether an active non-merge question awaits an answer.
@@ -2414,7 +2412,6 @@ macro_rules! define_nsh_snapshot_engine {
                     goal: summary.goal,
                     state: summary.state,
                     execution_state: summary.execution_state,
-                    read_only: summary.read_only,
                     handed_off: summary.handed_off,
                     has_question: summary.has_question,
                     candidate: summary.candidate,

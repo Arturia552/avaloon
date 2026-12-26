@@ -126,27 +126,6 @@ pub(crate) fn delete(
     Ok(removed)
 }
 
-pub(crate) fn reset_idle(
-    db: &Connection,
-    session: &str,
-) -> Result<Option<(String, String)>> {
-    let removed = db
-        .query_row(
-            "DELETE FROM coordinator_threads WHERE session_id=?1
-             AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND analyzing=0)
-             RETURNING provider,thread",
-            [session],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    db.execute(
-        "DELETE FROM coordinator_usage WHERE session_id=?1
-         AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND analyzing=0)",
-        [session],
-    )?;
-    Ok(removed)
-}
-
 pub(crate) fn reset_for_handoff(
     db: &Connection,
     session: &str,

@@ -5,7 +5,7 @@
 //! for timed-out sleeps and unresolved worker blockers, escalating progressively through
 //! L1 (board nudge) -> L2 (controlled `@lead` coordinator escalation) -> L3 (pause + attention).
 
-use super::{board, log, session_read_only};
+use super::{board, log};
 use crate::{
     process::Cancellation,
     state::{State, now},
@@ -655,7 +655,6 @@ pub(crate) fn find_sessions_needing_scan(db: &Connection) -> Result<Vec<(String,
         "SELECT s.root, s.id
          FROM sessions s
          WHERE s.state = 'running'
-           AND s.read_only = 0
            AND s.plan IS NULL
            AND s.candidate IS NULL
            AND (
@@ -779,7 +778,7 @@ fn observe_session(
 ) -> Result<Option<SessionObservation>> {
     let Some(r) = crate::state::rows(
         db,
-        "SELECT id, root, state, rev, analyzing, plan, candidate, question, read_only
+        "SELECT id, root, state, rev, analyzing, plan, candidate, question
          FROM sessions WHERE id = ?1",
         [session_id],
     )?
@@ -787,7 +786,6 @@ fn observe_session(
         return Ok(None);
     };
     if r["root"].as_str() != Some(root)
-        || session_read_only(&r)
         || r["state"].as_str() != Some("running")
         || r["plan"].is_string()
         || r["candidate"].is_string()

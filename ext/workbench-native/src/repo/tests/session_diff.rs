@@ -518,6 +518,19 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
         }]));
         let state_slot = Arc::new(std::sync::OnceLock::<std::sync::Weak<State>>::new());
         let state_for_mock = Arc::clone(&state_slot);
+        runner.router_mock = Some(Box::new(|_, inv, _| {
+            let payload: Value = serde_json::from_str(inv.prompt)?;
+            let current = payload["currentMessage"]["content"].as_str().unwrap_or("");
+            let route = if current.contains("先聊聊模块划分")
+                || current.contains("再确认下边界")
+                || current.contains("总结下刚才子代理做的改动")
+            {
+                "native"
+            } else {
+                "orchestrate"
+            };
+            Ok(json!({ "route": route }).to_string())
+        }));
         runner.mock = Some(Box::new(move |_, invocation, _| {
             if let Some(schema) = invocation.schema {
                 if schema.contains("\"suggestion\"") {
@@ -725,7 +738,7 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
     let first = request(
         &st,
         "/coordinator",
-        &json!({"root": root, "action": "discuss", "readOnly": true, "text": "先聊聊模块划分"}),
+        &json!({"root": root, "action": "discuss", "text": "先聊聊模块划分"}),
     )?;
     let sid = field(&first, "requirement")?.to_owned();
     st.drain(&sid);
@@ -733,24 +746,22 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
     request(
         &st,
         "/coordinator",
-        &json!({"root": root, "requirement": sid, "action": "discuss", "readOnly": true, "text": "再确认下边界"}),
+        &json!({"root": root, "requirement": sid, "action": "discuss", "text": "再确认下边界"}),
     )?;
     st.drain(&sid);
 
     st.read(|db| {
         let sess = session(db, &sid)?;
-        assert_eq!(sess["read_only"], 1);
         assert_eq!(sess["state"], "draft");
         assert_eq!(sess["branch"], "main");
         assert_eq!(sess["base"], "");
         Ok(())
     })?;
 
-    // Create an initial commit and seed a native provider thread to verify branch/base refresh and thread cleanup.
+    // Create an initial commit and seed a native provider thread to verify auto-switch thread cleanup.
     fs::write(repo.join("app.txt"), "v1\n")?;
     git(&repo, &["add", "app.txt"])?;
     git(&repo, &["commit", "-m", "initial commit"])?;
-    let head = git(&repo, &["rev-parse", "HEAD"])?;
     st.write(&root, |db| {
         let thread = uuid::Uuid::new_v4().to_string();
         db.execute(
@@ -766,16 +777,14 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
         Ok(())
     })?;
 
-    // 2. Switch from native direct to orchestration mode.
-    let switched_to_orch = request(
+    // 2. Auto-route to orchestration and execute readonly + direct tasks -> cleans up native thread and converges to completed.
+    request(
         &st,
         "/coordinator",
-        &json!({"root": root, "requirement": sid, "action": "set-read-only", "readOnly": false}),
+        &json!({"root": root, "requirement": sid, "action": "discuss", "text": "执行只读调研并原地修改 app.txt"}),
     )?;
-    let orch_req = find_requirement(&switched_to_orch, &sid)?;
-    assert_eq!(orch_req["readOnly"], false);
-    assert_eq!(orch_req["branch"], "main");
-    assert_eq!(orch_req["base"], head);
+    st.drain(&sid);
+
     st.read(|db| {
         assert!(coordinator::storage::load(db, &sid)?.is_none());
         let usage_rows: i64 = db.query_row(
@@ -786,14 +795,6 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
         assert_eq!(usage_rows, 0);
         Ok(())
     })?;
-
-    // 3. Execute readonly + direct tasks in orchestration mode -> converges to completed.
-    request(
-        &st,
-        "/coordinator",
-        &json!({"root": root, "requirement": sid, "action": "discuss", "readOnly": false, "text": "执行只读调研并原地修改 app.txt"}),
-    )?;
-    st.drain(&sid);
 
     assert_eq!(fs::read_to_string(repo.join("app.txt"))?, "v1\npatched\n");
     {
@@ -854,11 +855,11 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
     )?;
     assert_eq!(predicted["suggestion"], "切回原生对话总结改动");
 
-    // 4. Continue asking follow-up questions and dispatching a new task from completed state.
+    // 3. Continue asking follow-up questions and dispatching a new task from completed state.
     request(
         &st,
         "/coordinator",
-        &json!({"root": root, "requirement": sid, "action": "discuss", "readOnly": false, "text": "刚才改了什么"}),
+        &json!({"root": root, "requirement": sid, "action": "discuss", "text": "刚才改了什么"}),
     )?;
     st.drain(&sid);
     st.read(|db| {
@@ -869,7 +870,7 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
     request(
         &st,
         "/coordinator",
-        &json!({"root": root, "requirement": sid, "action": "discuss", "readOnly": false, "text": "再做一次只读复核"}),
+        &json!({"root": root, "requirement": sid, "action": "discuss", "text": "再做一次只读复核"}),
     )?;
     st.drain(&sid);
     st.read(|db| {
@@ -884,7 +885,7 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
         Ok(())
     })?;
 
-    // Seed a coordinator thread and switch back to native direct mode despite historical completed tasks.
+    // Seed a coordinator thread and auto-route back to native direct despite historical completed tasks.
     st.write(&root, |db| {
         let thread = uuid::Uuid::new_v4().to_string();
         db.execute(
@@ -900,15 +901,17 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
         Ok(())
     })?;
 
-    let switched_back = request(
+    // 4. Continue chatting via auto-routed native direct; coordinator thread is cleaned up, state stays completed,
+    //    and fallback prompt includes conversation history and completed task summaries.
+    request(
         &st,
         "/coordinator",
-        &json!({"root": root, "requirement": sid, "action": "set-read-only", "readOnly": true}),
+        &json!({"root": root, "requirement": sid, "action": "discuss", "text": "总结下刚才子代理做的改动"}),
     )?;
-    let native_req = find_requirement(&switched_back, &sid)?;
-    assert_eq!(native_req["readOnly"], true);
-    assert_eq!(native_req["state"], "draft");
+    st.drain(&sid);
+
     st.read(|db| {
+        assert_eq!(session(db, &sid)?["state"], "completed");
         assert!(coordinator::storage::load(db, &sid)?.is_none());
         let usage_rows: i64 = db.query_row(
             "SELECT count(*) FROM coordinator_usage WHERE session_id=?",
@@ -918,14 +921,6 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
         assert_eq!(usage_rows, 0);
         Ok(())
     })?;
-
-    // 5. Continue chatting in native direct mode; fallback prompt includes conversation history and completed task summaries.
-    request(
-        &st,
-        "/coordinator",
-        &json!({"root": root, "requirement": sid, "action": "discuss", "readOnly": true, "text": "总结下刚才子代理做的改动"}),
-    )?;
-    st.drain(&sid);
 
     {
         let native_prompts = captured_native
@@ -947,243 +942,6 @@ fn session_mode_bridge_round_trip_and_context_continuity() -> Result<()> {
             |r| r.get(0),
         )?;
         assert_eq!(last_reply, "原生总结：已知悉调研、原地修改与复核结果");
-        Ok(())
-    })?;
-    Ok(())
-}
-
-#[test]
-fn set_read_only_enforces_idle_and_candidate_guards() -> Result<()> {
-    let (_tmp, repo, root, base, candidate_sha, st) = init_candidate_test_repo()?;
-    let task_def = json!({
-        "key": "t1",
-        "title": "任务1",
-        "delivery": "交付1",
-        "dependsOn": [],
-        "paths": [],
-        "reusePaths": [],
-        "reuseAttempt": null,
-        "workspace": "readonly"
-    })
-    .to_string();
-
-    let reset_session = |read_only: i64, state: &str, candidate: Option<&str>| -> Result<()> {
-        st.write(&root, |db| {
-            db.execute("DELETE FROM tasks WHERE requirement='s_guard'", [])?;
-            db.execute("DELETE FROM messages WHERE requirement='s_guard'", [])?;
-            db.execute("DELETE FROM sessions WHERE id='s_guard'", [])?;
-            db.execute(
-                "INSERT INTO sessions(id,root,goal,branch,base,state,candidate,read_only)
-                 VALUES('s_guard',?1,'测试边界','main',?2,?3,?4,?5)",
-                params![root, base, state, candidate, read_only],
-            )?;
-            Ok(())
-        })
-    };
-
-    let switch = |target_read_only: bool| {
-        request(
-            &st,
-            "/coordinator",
-            &json!({
-                "root": root,
-                "requirement": "s_guard",
-                "action": "set-read-only",
-                "readOnly": target_read_only
-            }),
-        )
-    };
-
-    // Busy / non-idle conditions must reject switching in both directions.
-    reset_session(0, "draft", None)?;
-    st.write(&root, |db| {
-        db.execute("UPDATE sessions SET analyzing=1,analysis='a1' WHERE id='s_guard'", [])?;
-        Ok(())
-    })?;
-    assert!(switch(true).is_err(), "analyzing=1 must block switching");
-
-    reset_session(0, "draft", None)?;
-    st.write(&root, |db| {
-        db.execute("UPDATE sessions SET plan='{\"intent\":\"plan\"}' WHERE id='s_guard'", [])?;
-        Ok(())
-    })?;
-    assert!(switch(true).is_err(), "pending plan must block switching");
-
-    reset_session(0, "draft", None)?;
-    let active_candidate = st.register_candidate(&root, "s_guard", "run-1");
-    assert!(
-        switch(true).is_err(),
-        "active candidate job must block switching"
-    );
-    drop(active_candidate);
-
-    reset_session(0, "draft", None)?;
-    st.write(&root, |db| {
-        db.execute("UPDATE sessions SET candidate_run='run-1' WHERE id='s_guard'", [])?;
-        Ok(())
-    })?;
-    assert!(
-        switch(true).is_ok(),
-        "stale candidate_run on idle session must not block switching"
-    );
-
-    for analysis_state in ["queued", "running"] {
-        reset_session(1, "draft", None)?;
-        st.write(&root, |db| {
-            db.execute(
-                "INSERT INTO messages(requirement,role,content,analysis_state) VALUES('s_guard','user','hi',?)",
-                [analysis_state],
-            )?;
-            Ok(())
-        })?;
-        assert!(
-            switch(false).is_err(),
-            "message analysis_state={analysis_state} must block switching"
-        );
-    }
-
-    for blocked_state in [
-        "running",
-        "building",
-        "delivering",
-        "delivery_interrupted",
-        "deleting",
-        "handing_off",
-        "handed_off",
-    ] {
-        reset_session(0, blocked_state, None)?;
-        assert!(
-            switch(true).is_err(),
-            "state={blocked_state} must block switching"
-        );
-    }
-
-    for active_task_state in ["running", "waiting"] {
-        reset_session(0, "draft", None)?;
-        st.write(&root, |db| {
-            db.execute(
-                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
-                 VALUES('t_active','s_guard','t1',?1,0,?2,1)",
-                params![task_def, active_task_state],
-            )?;
-            Ok(())
-        })?;
-        assert!(
-            switch(true).is_err(),
-            "enabled task state={active_task_state} must block switching"
-        );
-    }
-
-    // Disabled running/waiting task must NOT block switching.
-    reset_session(0, "draft", None)?;
-    st.write(&root, |db| {
-        db.execute(
-            "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
-             VALUES('t_disabled','s_guard','t1',?1,0,'running',0)",
-            [&task_def],
-        )?;
-        Ok(())
-    })?;
-    assert!(switch(true).is_ok(), "disabled task must not block switching");
-
-    // Undelivered candidates must block switching to read_only=true.
-    for undelivered_state in [
-        "artifact_ready",
-        "failed",
-        "stopped",
-        "paused",
-        "integration_conflict",
-    ] {
-        reset_session(0, undelivered_state, Some(&candidate_sha))?;
-        assert!(
-            switch(true).is_err(),
-            "undelivered candidate in state={undelivered_state} must block read_only=true"
-        );
-    }
-
-    // Delivered sessions (merged/applied) can switch bidirectionally even with residual candidate_run.
-    for delivered_state in ["merged", "applied"] {
-        reset_session(0, delivered_state, Some(&candidate_sha))?;
-        st.write(&root, |db| {
-            db.execute(
-                "UPDATE sessions SET candidate_run='stale-run' WHERE id='s_guard'",
-                [],
-            )?;
-            Ok(())
-        })?;
-        switch(true)?;
-        st.read(|db| {
-            let sess = session(db, "s_guard")?;
-            assert_eq!(sess["read_only"], 1);
-            assert_eq!(sess["state"], delivered_state);
-            assert_eq!(sess["candidate"], candidate_sha);
-            Ok(())
-        })?;
-        switch(false)?;
-        switch(true)?;
-        st.read(|db| {
-            let sess = session(db, "s_guard")?;
-            assert_eq!(sess["read_only"], 1);
-            assert_eq!(sess["state"], delivered_state);
-            Ok(())
-        })?;
-    }
-
-    // Idle sessions with historical tasks, residual candidate_run, and no candidate can switch to read_only=true.
-    for idle_state in ["completed", "failed", "stopped", "paused"] {
-        reset_session(0, idle_state, None)?;
-        let q = json!({"mode":"single","prompt":"继续?","options":["是","否"],"recommendedIndex":null,"recommendation":null});
-        st.write(&root, |db| {
-            db.execute(
-                "UPDATE sessions SET question=?,candidate_run='stale-run' WHERE id='s_guard'",
-                [q],
-            )?;
-            db.execute(
-                "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled)
-                 VALUES('t_hist','s_guard','t1',?1,0,'artifact_ready',1)",
-                [&task_def],
-            )?;
-            Ok(())
-        })?;
-        switch(true)?;
-        st.read(|db| {
-            let sess = session(db, "s_guard")?;
-            assert_eq!(sess["read_only"], 1);
-            assert_eq!(sess["state"], "draft");
-            assert!(sess["question"].is_null());
-            Ok(())
-        })?;
-    }
-
-    // Switching to read_only=false refreshes empty branch/base when candidate is absent,
-    // and preserves non-empty branch/base when already populated.
-    fs::write(repo.join("next.txt"), "next\n")?;
-    git(&repo, &["add", "next.txt"])?;
-    git(&repo, &["commit", "-m", "advance main"])?;
-    let latest_head = git(&repo, &["rev-parse", "HEAD"])?;
-    assert_ne!(latest_head, base);
-
-    reset_session(1, "draft", None)?;
-    st.write(&root, |db| {
-        db.execute("UPDATE sessions SET branch='', base='' WHERE id='s_guard'", [])?;
-        Ok(())
-    })?;
-    switch(false)?;
-    st.read(|db| {
-        let sess = session(db, "s_guard")?;
-        assert_eq!(sess["read_only"], 0);
-        assert_eq!(sess["branch"], "main");
-        assert_eq!(sess["base"], latest_head);
-        Ok(())
-    })?;
-
-    reset_session(1, "draft", None)?;
-    switch(false)?;
-    st.read(|db| {
-        let sess = session(db, "s_guard")?;
-        assert_eq!(sess["read_only"], 0);
-        assert_eq!(sess["branch"], "main");
-        assert_eq!(sess["base"], base);
         Ok(())
     })?;
     Ok(())

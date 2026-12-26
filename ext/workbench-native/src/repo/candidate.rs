@@ -1113,7 +1113,7 @@ pub(super) fn awaiting_merge_command(r: &Value) -> bool {
 }
 
 pub(super) fn task_analysis_paused(r: &Value) -> bool {
-    !session_read_only(r) && r["state"] == "paused" && !awaiting_merge_command(r)
+    r["state"] == "paused" && !awaiting_merge_command(r)
 }
 
 fn merge_target(st: &State, root: &str, s: &str, r: &Value) -> Result<DeliveredCommit> {
@@ -1547,7 +1547,6 @@ pub(super) fn candidate(
     let build_attempt = format!("build:{wid}");
     let (job, dir, base, rev, full, source, saved_tests, scope, retained) = st.write(root, |db| {
         let r = session(db, s)?;
-        ensure!(!session_read_only(&r), "原生对话会话不生成或验证候选");
         let base = field(&r, "base")?.to_owned();
         let rev = r["rev"].as_i64().context("缺少会话版本")?;
         let full = full_test_requested(db, s, rev)?;

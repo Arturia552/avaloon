@@ -656,7 +656,7 @@ export function InspectorAttentionBanner(p:{
   const attention=r.sessionAttention;
   const req=r.selectedRequirement;
   const tasks=r.sessionTasks;
-  const canResume=computed(()=>!r.readOnly() && !r.sessionReadOnly() && canResumeRequirement(req(),r.enabledSessionTasks()));
+  const canResume=computed(()=>!r.readOnly() && canResumeRequirement(req(),r.enabledSessionTasks()));
   const singleSleepingForUser=computed(()=>
     attention().sleepingForUser.length===1 && !r.readOnly() && canWakeSleepingTask(attention().sleepingForUser[0],req())
       ? attention().sleepingForUser[0]

@@ -48,7 +48,6 @@ export type DraftsDeps={
   networkOffline:()=>boolean;
   isDisconnected:()=>boolean;
   readOnly:()=>boolean;
-  sessionReadOnly:()=>boolean;
   busy:()=>boolean;
   repo:()=>{root:string}|null;
   selectedRequirement:()=>Requirement|undefined;
@@ -68,7 +67,7 @@ export type DraftsDeps={
 export function createDraftsController(deps:DraftsDeps){
   const {
     request,storage,mobile,isRemotePeer,isClosed,notify,repos,activeRepo,requirement,
-    currentDraftKey,projectsReady,networkOffline,isDisconnected,readOnly,sessionReadOnly,
+    currentDraftKey,projectsReady,networkOffline,isDisconnected,readOnly,
     busy,repo,selectedRequirement,drafts,draftFiles,draftCodeRefs,draftTasks,
     discussionRetries,setComposerError
   }=deps;
@@ -205,7 +204,7 @@ export function createDraftsController(deps:DraftsDeps){
     persistDrafts();
   }
   function selectDraftTask(task:TaskRow){
-    if(readOnly() || sessionReadOnly() || task.requirement!==requirement() || !task.enabled)return;
+    if(readOnly() || task.requirement!==requirement() || !task.enabled)return;
     setDraftTask(task.id,getTaskSpec(task).title);
   }
   function removeDraftTask(key=draftKey()){
@@ -428,7 +427,7 @@ export function createDraftsController(deps:DraftsDeps){
     return id;
   }
   function codeRefDrop(value:unknown){
-    if(mobile || readOnly() || sessionReadOnly() || typeof value!=='string')return;
+    if(mobile || readOnly() || typeof value!=='string')return;
     return codeRefDrags.get(value);
   }
   function addCodeRef(ref:CodeReference):AddCodeRefResult{

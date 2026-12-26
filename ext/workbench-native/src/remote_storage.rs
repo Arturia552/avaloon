@@ -959,7 +959,6 @@ pub fn request_response_with_conn(
                                 | "test-and-merge"
                                 | "skip-test-and-merge"
                                 | "set-skip-verification"
-                                | "set-read-only"
                                 | "set-reviewer-enabled"
                                 | "set-reviewer-config"
                                 | "apply"

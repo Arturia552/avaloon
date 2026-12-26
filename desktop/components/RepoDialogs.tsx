@@ -9,10 +9,7 @@ export function RepoDialogs(p:{repo:RepoStore;peerStore?:PeerStore;width:()=>num
   const local=!r.mobile && !r.isRemotePeer;
   const ps=p.peerStore;
   const handoff=()=>ps?.handoffDialog()??null;
-  const canVerify=()=>{
-    const dlg=handoff();
-    return dlg?.mode==='transfer' && !ps?.getStore(dlg.sourcePcId).snapshots()[dlg.root]?.requirements.find(req=>req.id===dlg.requirement)?.readOnly;
-  };
+  const canVerify=()=>handoff()?.mode==='transfer';
   const handoffTargets=()=>ps && handoff()?ps.handoffTargetsFor(handoff()!.sourcePcId):[];
   const targetPc=linkedSignal(()=>{
     const dlg=handoff();

@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 133;
+pub const SCHEMA: i64 = 134;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -703,18 +703,13 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=132)
+                    matches!(version, 120..=133)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
                 );
                 if !tx.column_exists(None, "messages", "analysis_steps")? {
                     tx.execute_batch("ALTER TABLE messages ADD COLUMN analysis_steps TEXT")?;
-                }
-                if !tx.column_exists(None, "sessions", "read_only")? {
-                    tx.execute_batch(
-                        "ALTER TABLE sessions ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
-                    )?;
                 }
                 if !tx.column_exists(None, "messages", "correction")? {
                     tx.execute_batch("ALTER TABLE messages ADD COLUMN correction TEXT")?;
@@ -1223,6 +1218,9 @@ impl State {
                     tx.execute_batch(PET_SCHEMA_133_SQL)?;
                     tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
                 }
+                if version < 134 && tx.column_exists(None, "sessions", "read_only")? {
+                    tx.execute_batch("ALTER TABLE sessions DROP COLUMN read_only;")?;
+                }
                 ensure!(
                     !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
                     "数据库迁移外键完整性校验失败"
@@ -1287,12 +1285,7 @@ impl State {
           CREATE INDEX IF NOT EXISTS native_queued_files_queue ON native_queued_files(queue_id);
           DELETE FROM integration_results WHERE worktree IS NULL;
           UPDATE coordinator_threads SET valid=0 WHERE session_id IN (SELECT id FROM sessions WHERE analyzing=1);
-          UPDATE messages SET analysis_state='queued'
-            WHERE analysis_state='running'
-              AND requirement IN (SELECT id FROM sessions WHERE read_only=0);
-          UPDATE messages SET analysis_state=NULL
-            WHERE analysis_state IS NOT NULL
-              AND requirement IN (SELECT id FROM sessions WHERE read_only=1);
+          UPDATE messages SET analysis_state='queued' WHERE analysis_state='running';
           UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed') WHERE json_extract(submission,'$.status')='pending';
           UPDATE candidate_reviews SET status='failed',finished_at=unixepoch('subsec')*1000,error='应用退出，候选审查中断' WHERE status='running';
           UPDATE tasks SET stage='自动核验执行者停止' WHERE enabled=1 AND state='running'
@@ -1308,7 +1301,7 @@ impl State {
             AND requirement IN (SELECT id FROM sessions WHERE state='running')
             UNION
             SELECT s.id AS requirement FROM sessions s
-            WHERE s.state='running' AND s.read_only=0 AND s.plan IS NULL AND s.candidate IS NULL
+            WHERE s.state='running' AND s.plan IS NULL AND s.candidate IS NULL
               AND EXISTS(SELECT 1 FROM tasks t WHERE t.requirement=s.id AND t.enabled=1 AND t.state='sleeping')
               AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.requirement=s.id AND t.enabled=1 AND t.state NOT IN ('sleeping','artifact_ready'));
           UPDATE tasks SET state='stopped',stage='已停止' WHERE
@@ -1874,12 +1867,21 @@ impl State {
     pub(crate) fn register_job(self: &Arc<Self>, owner: &str, key: &str) -> RegisteredJob {
         self.register(Job::new(owner, key))
     }
-    pub(crate) fn register_native_analysis(
-        self: &Arc<Self>,
+    pub(crate) fn activate_native_analysis(
+        &self,
         owner: &str,
+        cancel: &Cancellation,
         token: &str,
-    ) -> (RegisteredJob, NativeTurnControl) {
-        let mut job = Job::new(owner, "analysis");
+    ) -> Option<NativeTurnControl> {
+        let mut jobs = self.jobs.lock().expect("job lock poisoned");
+        let job = jobs.iter_mut().rev().find(|job| {
+            job.owner == owner
+                && job.key == "analysis"
+                && job.cancel.same_channel(cancel)
+        })?;
+        if job.cancel.is_cancelled() {
+            return None;
+        }
         let (sender, control) = NativeTurnControl::channel();
         job.native_analysis = Some(NativeAnalysisHandle {
             state: Arc::new(Mutex::new(NativeAnalysisState {
@@ -1890,7 +1892,17 @@ impl State {
                 closed: false,
             })),
         });
-        (self.register(job), control)
+        Some(control)
+    }
+    pub(crate) fn is_native_analysis_live(&self, owner: &str, token: Option<&str>) -> bool {
+        let Some(handle) = self.find_latest_native_analysis(owner) else {
+            return false;
+        };
+        let state = handle
+            .state
+            .lock()
+            .expect("native analysis handle lock poisoned");
+        !state.closed && token.is_none_or(|expected| state.token == expected)
     }
     fn find_latest_native_analysis(&self, owner: &str) -> Option<NativeAnalysisHandle> {
         let jobs = self.jobs.lock().expect("job lock poisoned");
@@ -2379,7 +2391,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 133);
+                assert_eq!(SCHEMA, 134);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -2600,7 +2612,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 133);
+            assert_eq!(SCHEMA, 134);
             assert_fk_clean(db)?;
 
             for table in [
@@ -3366,7 +3378,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 133);
+            assert_eq!(SCHEMA, 134);
             assert_fk_clean(db)?;
 
             fresh_st.read(|fresh_db| {
@@ -3571,8 +3583,8 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
              DROP TABLE native_queued_messages;
              ALTER TABLE messages DROP COLUMN interrupted;
              INSERT INTO projects(root) VALUES('/repo-nq');
-             INSERT INTO sessions(id, root, goal, state, rev, branch, base, read_only)
-               VALUES('s-nq', '/repo-nq', 'native session', 'draft', 0, 'main', 'base1', 1);
+             INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+               VALUES('s-nq', '/repo-nq', 'native session', 'draft', 0, 'main', 'base1');
              INSERT INTO messages(requirement, role, content)
                VALUES('s-nq', 'user', 'legacy message');",
         )?;

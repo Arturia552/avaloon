@@ -9,11 +9,11 @@ import {
   recordBoardPostCursor,recordMessageCursor
 } from '../repoSnapshot';
 import type {
-  DeliveryError,FederationBindings,RepoInspectorItem,RepoMessage,RepoSnapshot,
+  DeliveryError,FederationBindings,RepoMessage,RepoSnapshot,
   RepoSnapshotResponse,Requirement,StoreConfirmFn
 } from '../repoTypes';
 
-export const optimisticConflictPattern=/会话状态已由其他设备更新|会话(?:只读|原生对话)模式已变化|角色配置已由其他设备更新|会话版本已更新|expectedRev|乐观锁/i;
+export const optimisticConflictPattern=/会话状态已由其他设备更新|角色配置已由其他设备更新|会话版本已更新|expectedRev|乐观锁/i;
 
 const disconnectErrorCodes=new Set(['ERR_SESSION_CLOSED','ERR_OFFLINE_UNCACHED']);
 const disconnectErrorPattern=/连接已断开|连接已切换|离线只读|网络已断开|连接已结束|未缓存，联网后可查看/;
@@ -84,8 +84,6 @@ export type SnapshotSyncDeps={
   answeredQuestions:Signal<Record<string,string>>;
   runAction:(item:WorkItem,fn:()=>Promise<void>,onError?:(message:string)=>void)=>Promise<boolean>;
   pruneCandidateUiStates:(removedRequirementIds:Iterable<string>)=>void;
-  activeInspector:()=>RepoInspectorItem|null;
-  closeInspector:()=>void;
   resetInspectorForRepoSwitch:()=>void;
   getNavigation:()=>number;
   bumpNavigation:()=>number;
@@ -371,20 +369,9 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
         }
       }
     }
-    const activeRid=requirement();
-    const activeNextReq=root===activeRepo() && activeRid
-      ? next.requirements.find(r=>r.id===activeRid)
-      : undefined;
-    const closeHiddenInspector=!!activeNextReq?.readOnly
-      && !next.tasks.some(t=>t.requirement===activeRid)
-      && !(next.boardPosts??[]).some(p=>p.requirement===activeRid)
-      && !!deps.activeInspector()
-      && deps.activeInspector()?.kind!=='source'
-      && deps.activeInspector()?.kind!=='canvas';
     batch(()=>{
       snapshots.set({...snapshots(),[root]:next});
       clearRepoError(root);
-      if(closeHiddenInspector)deps.closeInspector();
       if(remainingAnswers)answeredQuestions.set(remainingAnswers);
       if(removedReqIds){
         deps.pruneCandidateUiStates(removedReqIds);

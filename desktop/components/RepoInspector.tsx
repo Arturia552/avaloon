@@ -39,18 +39,15 @@ export function RepoInspector(p:{
   const pendingMemoryCount=()=>p.pendingMemoryCount
     ? p.pendingMemoryCount()
     : Math.max(0,Math.trunc(r.snapshot()?.pendingMemoryCount??0));
-  const showHistoryTabs=()=>r.canInspectTasks();
+  const showHistoryTabs=()=>!!r.requirement();
   const showCanvasTab=()=>!!r.requirement();
   const showSourceTab=()=>!r.mobile;
   const tab=():RepoInspectorTab|null=>{
     const cur=r.activeInspector()?.kind ?? p.defaultTab();
     if(!showHistoryTabs()){
-      if(cur==='canvas' && showCanvasTab())return 'canvas';
-      if(cur==='source' && showSourceTab())return 'source';
-      if(showCanvasTab() && (r.hasSessionCanvases() || !showSourceTab()))return 'canvas';
       return showSourceTab()?'source':null;
     }
-    if(cur==='canvas')return showCanvasTab()?'canvas':'tasks';
+    if(cur==='canvas')return 'canvas';
     if(cur==='source')return showSourceTab()?'source':'tasks';
     if(cur==='diff')return 'diff';
     if(cur==='board')return 'board';

@@ -372,7 +372,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const snap=()=>r.snapshot();
   const rid=()=>r.requirement();
   const req=()=>r.selectedRequirement();
-  const emptyTitle=()=>r.sessionReadOnly()?'直接开始对话':'有什么可以帮你';
+  const emptyTitle=()=>'有什么可以帮你';
   const boardTitle='执行任务';
   const messages=r.messages;
   const canvasesByMessage=computed<ReadonlyMap<number,CanvasSummary[]>>(()=>resolveMessageCanvases(messages(),r.canvases()));
@@ -451,7 +451,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     }
     const prevExec=lastDeliveryExec,prevCand=lastDeliveryCand;
     lastDeliveryExec=ex;lastDeliveryCand=cand;
-    if(!id || r.sessionReadOnly())return current;
+    if(!id)return current;
     const becameDelivered=prevExec!=='merged' && prevExec!=='applied' && (ex==='merged' || ex==='applied');
     const becameReady=!prevCand && !!cand && !untracked(()=>hasCandidateConflict(req()));
     if(!becameDelivered && !becameReady)return current;
@@ -843,7 +843,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   let pendingOptimistic:{root:string;requirement:string;index:number;clientId:string;content:string;targetTaskId:string|null}|null=null;
   const messageRows=computed(()=>{
     const list=messages(),result=new Map<string,ThreadRow>();
-    const readOnly=r.sessionReadOnly();
     const root=r.activeRepo(),currentReq=rid();
     if(pendingOptimistic){
       const stillPending=list.some(msg=>msg.id==null && msg.clientId===pendingOptimistic!.clientId);
@@ -888,7 +887,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       const latestAssistant=index===lastAssistant;
       const key='message:'+id;
       result.set(key,{kind:'message',key,message,current,latestAssistant});
-      if(readOnly)continue;
       const round=message.discussion;
       if(!round)continue;
       if(
@@ -905,10 +903,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const result:ThreadRow[]=[];
     if(isEmpty())result.push({kind:'empty',key:'empty'});
     if(showLiveStatus())result.push({kind:'live',key:'live'});
-    if(r.sessionReadOnly()){
-      if(req()?.error)result.push({kind:'error',key:'error'});
-      return new Map(result.map(row=>[row.key,row]));
-    }
     if(activeQuestion())result.push({kind:'question',key:'question'});
     if(req()?.plan && (!discussionPlan() || currentDiscussion())){
       result.push({kind:'plan',key:'plan'});

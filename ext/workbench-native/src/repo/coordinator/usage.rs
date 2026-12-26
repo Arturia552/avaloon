@@ -26,6 +26,7 @@ pub(super) enum CallMeta {
     Capsule {
         native: bool,
     },
+    Router,
 }
 
 pub(super) fn outcome<T>(result: &Result<T>, cancel: &Cancellation) -> &'static str {
@@ -225,6 +226,11 @@ pub(super) fn record_call(
             } else {
                 call["purpose"] = json!("capsule");
             }
+        }
+        CallMeta::Router => {
+            call["protocolVersion"] = json!("router-v1");
+            call["syncMode"] = json!("ephemeral");
+            call["purpose"] = json!("router");
         }
     }
     if call["provider"] == "codex" {

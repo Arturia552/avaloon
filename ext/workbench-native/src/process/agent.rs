@@ -522,6 +522,8 @@ pub struct Agent {
     #[cfg(test)]
     pub(crate) mock_native_loop: Option<MockNativeLoopAgent>,
     #[cfg(test)]
+    pub(crate) router_mock: Option<MockAgent>,
+    #[cfg(test)]
     pub review_mock: Option<MockReview>,
 }
 
@@ -552,6 +554,8 @@ impl Agent {
             #[cfg(test)]
             mock_native_loop: None,
             #[cfg(test)]
+            router_mock: None,
+            #[cfg(test)]
             review_mock: None,
         }
     }
@@ -561,7 +565,33 @@ impl Agent {
         self.mock.is_some()
             || self.mock_session.is_some()
             || self.mock_native_loop.is_some()
+            || self.router_mock.is_some()
             || self.skip_agy_cleanup_override.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_run_router_mock(
+        &self,
+        dir: &Path,
+        stored: &crate::AgentConfig,
+        system_prompt: Option<&str>,
+        prompt: &str,
+        schema: &str,
+        cancel: &Cancellation,
+    ) -> Option<Result<String>> {
+        let mock = self.router_mock.as_ref()?;
+        let config = match RoleConfig::try_from(stored.clone()) {
+            Ok(config) => config,
+            Err(err) => return Some(Err(err)),
+        };
+        let args = Invocation {
+            dir,
+            system_prompt,
+            prompt,
+            schema: Some(schema),
+            images: &[],
+        };
+        Some(run_mock_blocking(|| mock(&config, &args, cancel)))
     }
 
     #[cfg(not(test))]

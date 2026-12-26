@@ -1248,9 +1248,9 @@ async fn handoff_transfers_native_session_interrupted_messages_and_queued_files_
         db.execute("INSERT INTO projects(root) VALUES(?)", [&root_b])?;
         db.execute("INSERT INTO listed_projects(root) VALUES(?)", [&root_b])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only) VALUES
-               ('noise-native',?1,'占位原生','draft',0,'main',?2,1),
-               (?3,?1,'旧原生会话','handed_off',0,'main',?2,1)",
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base) VALUES
+               ('noise-native',?1,'占位原生','draft',0,'main',?2),
+               (?3,?1,'旧原生会话','handed_off',0,'main',?2)",
             rusqlite::params![&root_b, &base, rid],
         )?;
         for idx in 1..=3 {
@@ -1283,8 +1283,8 @@ async fn handoff_transfers_native_session_interrupted_messages_and_queued_files_
     let q1_stored_fid: String = st_a.write(&root_a, |db| {
         db.execute("INSERT INTO projects(root) VALUES(?)", [&root_a])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
-             VALUES(?1,?2,'原生跨机迁移测试','draft',0,'main',?3,1)",
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+             VALUES(?1,?2,'原生跨机迁移测试','draft',0,'main',?3)",
             rusqlite::params![rid, &root_a, &base],
         )?;
         db.execute(
@@ -1422,14 +1422,13 @@ async fn handoff_transfers_native_session_interrupted_messages_and_queued_files_
         .context("source requirement missing")?;
     assert_eq!(src_req["queuedMessages"], json!([]));
 
-    // Target PC must preserve read_only, interrupted flags (partial + empty-body), and portable queued items.
+    // Target PC must preserve interrupted flags (partial + empty-body) and portable queued items.
     let imported_q1_id = st_b.read(|db| {
-        let (read_only, from_pc): (i64, Option<String>) = db.query_row(
-            "SELECT read_only, handoff_from_pc FROM sessions WHERE id=?1",
+        let from_pc: Option<String> = db.query_row(
+            "SELECT handoff_from_pc FROM sessions WHERE id=?1",
             [rid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
-        assert_eq!(read_only, 1);
         assert_eq!(from_pc.as_deref(), Some(pc_a_id.as_str()));
 
         let msg_rows: Vec<(String, String, i64)> = db
@@ -1604,8 +1603,8 @@ fn handoff_legacy_package_defaults_interrupted_and_native_queue_and_accepts_bool
         db.execute("INSERT INTO projects(root) VALUES(?)", [&root_b])?;
         db.execute("INSERT INTO listed_projects(root) VALUES(?)", [&root_b])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
-             VALUES(?1,?2,'旧目标会话','handed_off',0,'main',?3,1)",
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+             VALUES(?1,?2,'旧目标会话','handed_off',0,'main',?3)",
             rusqlite::params![rid, &root_b, &base],
         )?;
         db.execute(
@@ -1635,7 +1634,6 @@ fn handoff_legacy_package_defaults_interrupted_and_native_queue_and_accepts_bool
                 "rev": 0,
                 "branch": "main",
                 "base": base,
-                "read_only": 1,
             },
             "messages": [
                 {"id": 1, "role": "user", "content": "无 interrupted 字段", "attachments": "[]"},

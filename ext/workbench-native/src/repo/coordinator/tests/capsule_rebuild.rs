@@ -623,10 +623,11 @@ fn native_direct_75_percent_rebuild_compact_recovery_and_fallback_capsule_inject
     {
         let scripts = Arc::clone(&scripts);
         let captured_prompts = Arc::clone(&captured_prompts);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(
+            .agent;
+        agent.router_mock = Some(Box::new(|_, _, _| Ok(r#"{"route":"native"}"#.to_owned())));
+        agent.mock_session = Some(Box::new(
             move |_, invocation, session, board_mcp, _, _, emit| {
                 let step = scripts
                     .lock()
@@ -684,8 +685,8 @@ fn native_direct_75_percent_rebuild_compact_recovery_and_fallback_capsule_inject
             ("nat_compact", "紧凑回退原生会话", &hot_compact, 10_000u64),
         ] {
             db.execute(
-                "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-                 VALUES(?1,?2,?3,'main','',1,?4,?4)",
+                "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+                 VALUES(?1,?2,?3,'main','',?4,?4)",
                 params![sid, &root, goal, &agy_cfg],
             )?;
             db.execute(
@@ -852,10 +853,22 @@ fn deterministic_fallback_preserves_conversation_history_and_watermarks_for_coor
         let steps = Arc::clone(&steps);
         let native_prompts = Arc::clone(&native_prompts);
         let coord_payloads = Arc::clone(&coord_payloads);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
+            .agent;
+        agent.router_mock = Some(Box::new(|_, inv, _| {
+            let payload: Value = serde_json::from_str(inv.prompt)?;
+            let route = if payload["currentMessage"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("请接着上条助手回复展开"))
+            {
+                "native"
+            } else {
+                "orchestrate"
+            };
+            Ok(json!({ "route": route }).to_string())
+        }));
+        agent.mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
             let step = steps
                 .lock()
                 .unwrap()
@@ -917,8 +930,8 @@ fn deterministic_fallback_preserves_conversation_history_and_watermarks_for_coor
         // 1. NativeDirect >= 92% pure chat without prior capsule.
         let hot_nat = uuid::Uuid::new_v4().to_string();
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-             VALUES('nat_det_92',?,'原生纯对话目标','main','',1,?2,?2)",
+            "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+             VALUES('nat_det_92',?,'原生纯对话目标','main','',?2,?2)",
             params![&root, &agy_cfg],
         )?;
         db.execute(
@@ -1208,10 +1221,21 @@ fn recovery_compact_preserves_persisted_prefixed_handoff_and_renders_compact_in_
         let steps = Arc::clone(&steps);
         let coord_payloads = Arc::clone(&coord_payloads);
         let native_prompts = Arc::clone(&native_prompts);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(move |_, invocation, _, _, _, _, emit| {
+            .agent;
+        agent.router_mock = Some(Box::new(|_, inv, _| {
+            let payload: Value = serde_json::from_str(inv.prompt)?;
+            let current = payload["currentMessage"]["content"].as_str().unwrap_or("");
+            let route = if current.contains("原生触发紧凑恢复") || current.contains("首次紧凑恢复")
+            {
+                "native"
+            } else {
+                "orchestrate"
+            };
+            Ok(json!({ "route": route }).to_string())
+        }));
+        agent.mock_session = Some(Box::new(move |_, invocation, _, _, _, _, emit| {
             let step = steps
                 .lock()
                 .unwrap()
@@ -1294,8 +1318,8 @@ fn recovery_compact_preserves_persisted_prefixed_handoff_and_renders_compact_in_
         )?;
 
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-             VALUES('nat_compact_keep',?,'原生紧凑恢复保护','main','',1,?2,?2)",
+            "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+             VALUES('nat_compact_keep',?,'原生紧凑恢复保护','main','',?2,?2)",
             params![&root, &agy_cfg],
         )?;
         db.execute(
@@ -1315,8 +1339,8 @@ fn recovery_compact_preserves_persisted_prefixed_handoff_and_renders_compact_in_
         )?;
 
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-             VALUES('nat_compact_empty',?,'无胶囊紧凑恢复','main','',1,?2,?2)",
+            "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+             VALUES('nat_compact_empty',?,'无胶囊紧凑恢复','main','',?2,?2)",
             params![&root, &agy_cfg],
         )?;
         db.execute(
@@ -1462,10 +1486,22 @@ fn prefixed_handoff_merges_post_confirm_and_async_reflector_capsules_without_los
         let weak_st = Arc::clone(&weak_st);
         let coord_payloads = Arc::clone(&coord_payloads);
         let native_prompts = Arc::clone(&native_prompts);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
+            .agent;
+        agent.router_mock = Some(Box::new(|_, inv, _| {
+            let payload: Value = serde_json::from_str(inv.prompt)?;
+            let route = if payload["currentMessage"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("触发原生并发重建"))
+            {
+                "native"
+            } else {
+                "orchestrate"
+            };
+            Ok(json!({ "route": route }).to_string())
+        }));
+        agent.mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
             let step = steps
                 .lock()
                 .unwrap()
@@ -1662,8 +1698,8 @@ fn prefixed_handoff_merges_post_confirm_and_async_reflector_capsules_without_los
         // NativeDirect session with seenCapsuleVersion = 1 in usage.
         let hot_nat = uuid::Uuid::new_v4().to_string();
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-             VALUES('nat_async_ref',?,'原生并发 Reflector 保护','main','',1,?2,?2)",
+            "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+             VALUES('nat_async_ref',?,'原生并发 Reflector 保护','main','',?2,?2)",
             params![&root, &agy_cfg],
         )?;
         db.execute(
@@ -1833,10 +1869,22 @@ fn hot_extract_watermark_clamps_to_seen_messages_and_preserves_unseen_escalation
         let steps = Arc::clone(&steps);
         let coord_payload = Arc::clone(&coord_payload);
         let native_prompt = Arc::clone(&native_prompt);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
+            .agent;
+        agent.router_mock = Some(Box::new(|_, inv, _| {
+            let payload: Value = serde_json::from_str(inv.prompt)?;
+            let route = if payload["currentMessage"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("按返修通知处理"))
+            {
+                "native"
+            } else {
+                "orchestrate"
+            };
+            Ok(json!({ "route": route }).to_string())
+        }));
+        agent.mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
             let step = steps
                 .lock()
                 .unwrap()
@@ -1948,8 +1996,8 @@ fn hot_extract_watermark_clamps_to_seen_messages_and_preserves_unseen_escalation
         // 2. NativeDirect session with unseen out-of-band message inserted after last_message_id.
         let hot_n = uuid::Uuid::new_v4().to_string();
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-             VALUES('nat_unseen_msgs',?,'原生水印收敛测试','main','',1,?2,?2)",
+            "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+             VALUES('nat_unseen_msgs',?,'原生水印收敛测试','main','',?2,?2)",
             params![&root, &agy_cfg],
         )?;
         db.execute(
@@ -2225,10 +2273,22 @@ fn expired_hot_thread_skips_llm_capsule_extract_and_saves_updated_at_in_usage() 
         let steps = Arc::clone(&steps);
         let coord_payloads = Arc::clone(&coord_payloads);
         let native_prompts = Arc::clone(&native_prompts);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
+            .agent;
+        agent.router_mock = Some(Box::new(|_, inv, _| {
+            let payload: Value = serde_json::from_str(inv.prompt)?;
+            let route = if payload["currentMessage"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("隔了十分钟原生续问"))
+            {
+                "native"
+            } else {
+                "orchestrate"
+            };
+            Ok(json!({ "route": route }).to_string())
+        }));
+        agent.mock_session = Some(Box::new(move |_, invocation, session, _, _, _, emit| {
             let step = steps
                 .lock()
                 .unwrap()
@@ -2359,8 +2419,8 @@ fn expired_hot_thread_skips_llm_capsule_extract_and_saves_updated_at_in_usage() 
         // 2. Expired (> 5min) NativeDirect thread at 78% (< 92%).
         let t_cold_n = uuid::Uuid::new_v4().to_string();
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-             VALUES('nat_cold_ttl',?,'冷缓存原生重建','main','',1,?2,?2)",
+            "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+             VALUES('nat_cold_ttl',?,'冷缓存原生重建','main','',?2,?2)",
             params![&root, &agy_cfg],
         )?;
         db.execute(

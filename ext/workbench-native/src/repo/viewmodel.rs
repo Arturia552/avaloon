@@ -816,14 +816,13 @@ impl TaskViewAcc {
 
         let enabled = task["enabled"].as_i64().unwrap_or(1) != 0;
         let task_ready = task["state"].as_str() == Some("artifact_ready");
-        let read_only = req.is_none_or(|r| r["readOnly"] == true);
         let exec_state = req.and_then(execution_state).unwrap_or("");
         let display_state = req.and_then(|r| r["state"].as_str()).unwrap_or("");
         let has_base = req
             .and_then(|r| r["base"].as_str())
             .is_some_and(|b| !b.trim().is_empty());
         let blocked_terminal_or_busy =
-            read_only || super::direct_ops::is_direct_op_blocked_state(exec_state);
+            req.is_none() || super::direct_ops::is_direct_op_blocked_state(exec_state);
         let can_operate = enabled
             && task_ready
             && has_completed_snapshot

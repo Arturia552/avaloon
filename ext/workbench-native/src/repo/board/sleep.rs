@@ -770,14 +770,13 @@ fn route_post_created(st: &Arc<State>, root: &str, post: &BoardPost) -> Result<(
     let plan = st.write(root, |db| -> Result<Option<RoutePlan>> {
         let Some(r) = crate::state::rows(
             db,
-            "SELECT id, root, state, rev, candidate, read_only FROM sessions WHERE id = ?1",
+            "SELECT id, root, state, rev, candidate FROM sessions WHERE id = ?1",
             [requirement],
         )?
         .pop() else {
             return Ok(None);
         };
         if r["root"].as_str() != Some(root)
-            || r["read_only"] == 1
             || matches!(
                 r["state"].as_str(),
                 Some("deleting" | "handed_off" | "handing_off")
@@ -1049,14 +1048,13 @@ fn handle_circuit_breaker_tripped(
     let recorded = st.write(root, |db| -> Result<Option<(i64, String)>> {
         let Some(r) = crate::state::rows(
             db,
-            "SELECT root, rev, state, read_only FROM sessions WHERE id = ?1",
+            "SELECT root, rev, state FROM sessions WHERE id = ?1",
             [requirement],
         )?
         .pop() else {
             return Ok(None);
         };
         if r["root"].as_str() != Some(root)
-            || r["read_only"] == 1
             || matches!(
                 r["state"].as_str(),
                 Some("deleting" | "handed_off" | "handing_off" | "merged" | "applied")

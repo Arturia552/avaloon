@@ -124,7 +124,6 @@ pub(super) fn reserve(
     r: &Value,
     checks: Checks,
 ) -> Result<Pending> {
-    ensure!(!session_read_only(r), "原生对话会话不能交付代码");
     let token = id();
     let resolving = matches!(checks, Checks::Resolve);
     if !resolving {
@@ -250,7 +249,6 @@ pub(super) fn reserve_simplification(
     s: &str,
     r: &Value,
 ) -> Result<PendingSimplification> {
-    ensure!(!session_read_only(r), "原生对话会话不能简化候选");
     ensure!(
         r["state"] == "artifact_ready"
             && r["plan"].is_null()

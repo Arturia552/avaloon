@@ -1020,7 +1020,6 @@ pub(super) fn route_escalation_task_message(
         "目标任务不匹配"
     );
     let r = session(db, s)?;
-    ensure!(!session_read_only(&r), "原生对话会话不支持指定任务");
     let task = one(
         db,
         "SELECT state,enabled FROM tasks WHERE requirement=? AND id=?",
@@ -1077,7 +1076,6 @@ pub(super) fn route_task_message(
     decision.validate_payload()?;
     let mut stop = Vec::new();
     let r = session(db, s)?;
-    ensure!(!session_read_only(&r), "原生对话会话不支持指定任务");
     let question = &r["question"];
     let from_main = decision.target_task_id.is_some();
     let prior: Option<Value> = if from_main {
@@ -1170,11 +1168,20 @@ pub(super) fn route_task_message(
 }
 
 pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Result<()> {
+    next_pending_analysis_with_native_queue(st, s, root, false)
+}
+
+pub(super) fn next_pending_analysis_with_native_queue(
+    st: &Arc<State>,
+    s: &str,
+    root: &str,
+    drain_native_queue: bool,
+) -> Result<()> {
     let gate = st.gate("session", s);
     let _guard = gate.lock().expect("session lock poisoned");
     let pending_message = st.read(|db| {
         let pending = db.query_row("SELECT m.id FROM messages m JOIN sessions s ON s.id=m.requirement
-            WHERE m.requirement=? AND s.read_only=0 AND m.analysis_state='queued' AND s.analyzing=0
+            WHERE m.requirement=? AND m.analysis_state='queued' AND s.analyzing=0
             AND s.state NOT IN ('deleting','handed_off','handing_off','delivering') ORDER BY m.id LIMIT 1",
             [s], |r| r.get::<_, i64>(0)).optional()?;
         if let Some(source) = pending {
@@ -1200,6 +1207,70 @@ pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Res
             AnalysisKind::Normal,
         );
         return Ok(());
+    }
+
+    if drain_native_queue {
+        let has_native_queued = st.read(|db| {
+            let Some(r) = rows(
+                db,
+                "SELECT *, question AS 'question:json' FROM sessions
+                 WHERE id=? AND analyzing=0
+                   AND state NOT IN ('deleting','handed_off','handing_off','delivering')",
+                [s],
+            )?
+            .pop() else {
+                return Ok(false);
+            };
+            if task_analysis_paused(&r) {
+                return Ok(false);
+            }
+            Ok(db
+                .prepare_cached(
+                    "SELECT 1 FROM native_queued_messages WHERE requirement=?1 LIMIT 1",
+                )?
+                .exists([s])?)
+        })?;
+        if has_native_queued {
+            let runtime = process::runtime()?;
+            let token = id();
+            let promoted_source = st.write(root, |db| {
+                let r = session(db, s)?;
+                if r["analyzing"] != 0
+                    || matches!(
+                        r["state"].as_str(),
+                        Some("deleting" | "handed_off" | "handing_off" | "delivering")
+                    )
+                    || task_analysis_paused(&r)
+                {
+                    return Ok(None);
+                }
+                let Some(promoted) = native_queue::pop_head_to_message(
+                    db,
+                    s,
+                    native_queue::PromotedAnalysisState::Running,
+                )?
+                else {
+                    return Ok(None);
+                };
+                db.execute(
+                    "UPDATE sessions SET analyzing=1,analysis=?,analysis_started_at=?,error=NULL WHERE id=?",
+                    params![token, now(), s],
+                )?;
+                Ok(Some(promoted.message_id))
+            })?;
+            if let Some(source) = promoted_source {
+                coordinator::analyze(
+                    st,
+                    &runtime,
+                    s.to_owned(),
+                    root.to_owned(),
+                    token,
+                    source,
+                    AnalysisKind::Normal,
+                );
+                return Ok(());
+            }
+        }
     }
 
     let pending_escalation = st.read(|db| {

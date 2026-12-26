@@ -39,7 +39,7 @@ fn export_and_receive_session_preserve_message_timing_fields_and_nulls() -> Resu
     st_a.write(&root_a, |db| {
         db.execute("INSERT INTO projects VALUES(?)", [&root_a])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,state,branch,base,read_only) VALUES('s-timing',?,'计时迁移','draft','main',?,1)",
+            "INSERT INTO sessions(id,root,goal,state,branch,base) VALUES('s-timing',?,'计时迁移','draft','main',?)",
             params![&root_a, &base],
         )?;
         db.execute(
@@ -107,7 +107,6 @@ fn export_and_receive_session_preserve_message_timing_fields_and_nulls() -> Resu
     )?;
 
     st_b.read(|db| {
-        assert!(repo::session_read_only(&repo::session(db, "s-timing")?));
         assert!(repo::coordinator::storage::load(db, "s-timing")?.is_none());
         assert!(repo::coordinator::storage::load_usage(db, "s-timing", "codex", "old-thread")?.is_none());
         let calls = repo::coordinator::usage::calls(db, "s-timing", "analysis")?;

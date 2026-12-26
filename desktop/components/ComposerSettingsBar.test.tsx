@@ -53,8 +53,6 @@ function createMockRepo(options:{mobile?:boolean}={}){
   const requirement=signal('');
   const selectedRequirement=signal<Requirement|undefined>(undefined);
   const enabledSessionTasks=signal<TaskRow[]>([]);
-  const sessionReadOnly=signal(false);
-  const sessionModeErrorText=signal('');
   const reviewerEnabled=signal(false);
   const reviewerConfig=signal<AgentConfig|null>(null);
   const agents=signal<AgentSelection>(defaultAgents);
@@ -66,10 +64,9 @@ function createMockRepo(options:{mobile?:boolean}={}){
   const busyActions=signal<Set<string>>(new Set());
 
   const calls:{
-    readOnly:boolean[];
     reviewer:boolean[];
     skip:Array<boolean|{module?:boolean;full?:boolean}>;
-  }={readOnly:[],reviewer:[],skip:[]};
+  }={reviewer:[],skip:[]};
 
   const store={
     mobile:!!options.mobile,
@@ -78,8 +75,6 @@ function createMockRepo(options:{mobile?:boolean}={}){
     requirement,
     selectedRequirement,
     enabledSessionTasks,
-    sessionReadOnly,
-    sessionModeError:(_target?:boolean)=>sessionModeErrorText(),
     reviewerEnabled,
     reviewerConfig,
     agents,
@@ -89,11 +84,6 @@ function createMockRepo(options:{mobile?:boolean}={}){
     busy,
     discussing,
     actionBusy:(action:string)=>busyActions().has(action),
-    setSessionReadOnly:(next:boolean)=>{
-      calls.readOnly.push(next);
-      sessionReadOnly.set(next);
-      return Promise.resolve(true);
-    },
     setReviewerEnabled:(next:boolean)=>{
       calls.reviewer.push(next);
       reviewerEnabled.set(next);
@@ -122,8 +112,6 @@ function createMockRepo(options:{mobile?:boolean}={}){
     requirement,
     selectedRequirement,
     enabledSessionTasks,
-    sessionReadOnly,
-    sessionModeErrorText,
     reviewerEnabled,
     reviewerConfig,
     agents,
@@ -136,54 +124,35 @@ function createMockRepo(options:{mobile?:boolean}={}){
   };
 }
 
-test('item visibility adapts across empty repo, new/existing orchestration, native dialog, and delivered sessions',()=>{
+test('item visibility adapts across empty repo, new/existing, and delivered sessions',()=>{
   const mock=createMockRepo();
   const state=createComposerSettingsBarState(mock.store);
 
-  // New session in orchestration mode: all 3 items visible.
+  // New session: agent and execution options are visible.
   expect(state.showBar()).toBe(true);
   expect(state.showAgent()).toBe(true);
-  expect(state.showNativeMode()).toBe(true);
   expect(state.showExecutionOptions()).toBe(true);
   expect(state.controls.hasRequirement()).toBe(false);
 
-  // Switching new session to native dialog hides execution options only.
-  mock.sessionReadOnly.set(true);
-  expect(state.showBar()).toBe(true);
-  expect(state.showAgent()).toBe(true);
-  expect(state.showNativeMode()).toBe(true);
-  expect(state.showExecutionOptions()).toBe(false);
-
-  // Existing orchestration session shows all 3 items with hasRequirement=true.
-  mock.sessionReadOnly.set(false);
+  // Existing session shows both items with hasRequirement=true.
   mock.requirement.set('req-1');
   mock.selectedRequirement.set(makeRequirement({state:'draft',executionState:'draft'}));
   expect(state.showBar()).toBe(true);
   expect(state.showAgent()).toBe(true);
-  expect(state.showNativeMode()).toBe(true);
   expect(state.showExecutionOptions()).toBe(true);
   expect(state.controls.hasRequirement()).toBe(true);
 
   // Legacy existing session without agent config hides only item 1.
   mock.editAgentOptions.set(false);
   expect(state.showAgent()).toBe(false);
-  expect(state.showNativeMode()).toBe(true);
   expect(state.showExecutionOptions()).toBe(true);
   mock.editAgentOptions.set(true);
 
-  // Existing session in native dialog hides execution options.
-  mock.sessionReadOnly.set(true);
-  expect(state.showExecutionOptions()).toBe(false);
-  expect(state.showAgent()).toBe(true);
-  expect(state.showNativeMode()).toBe(true);
-
-  // Delivered sessions (merged / applied) automatically hide execution options while keeping agent and native mode.
-  mock.sessionReadOnly.set(false);
+  // Delivered sessions (merged / applied) automatically hide execution options while keeping agent.
   mock.selectedRequirement.set(makeRequirement({state:'merged',executionState:'merged'}));
   expect(state.controls.isDelivered()).toBe(true);
   expect(state.showExecutionOptions()).toBe(false);
   expect(state.showAgent()).toBe(true);
-  expect(state.showNativeMode()).toBe(true);
 
   mock.selectedRequirement.set(makeRequirement({state:'applied',executionState:'applied'}));
   expect(state.controls.isDelivered()).toBe(true);
@@ -193,7 +162,6 @@ test('item visibility adapts across empty repo, new/existing orchestration, nati
   mock.repo.set(undefined);
   expect(state.showBar()).toBe(false);
   expect(state.showAgent()).toBe(false);
-  expect(state.showNativeMode()).toBe(false);
   expect(state.showExecutionOptions()).toBe(false);
 });
 
@@ -283,52 +251,6 @@ test('execution options summary copy and tone reflect default, AI review, and sk
   expect(state.executionOptionsSummary().tone).toBe('lead');
 });
 
-test('native mode exposes exact sessionModeError and blocks toggle while disabled',()=>{
-  const mock=createMockRepo();
-  const state=createComposerSettingsBarState(mock.store);
-
-  expect(state.nativeModeDisabled()).toBe(false);
-  expect(state.nativeModeDisabledReason()).toBe('');
-
-  // Blocked by sessionModeError (e.g. undelivered candidate or active tasks).
-  mock.sessionModeErrorText.set('当前存在未交付候选，请先合并或应用后再切回原生对话');
-  expect(state.nativeModeDisabled()).toBe(true);
-  expect(state.nativeModeDisabledReason()).toBe('当前存在未交付候选，请先合并或应用后再切回原生对话');
-  expect(state.nativeModeHint()).toBe('当前存在未交付候选，请先合并或应用后再切回原生对话');
-  expect(state.toggleNativeMode()).toBe(false);
-  expect(mock.calls.readOnly).toEqual([]);
-
-  // Clear mode error, then test disconnected / readOnly / busy fallbacks.
-  mock.sessionModeErrorText.set('');
-  mock.disconnected.set(true);
-  expect(state.nativeModeDisabled()).toBe(true);
-  expect(state.nativeModeDisabledReason()).toBe('当前未连接，暂不可切换模式');
-  expect(state.toggleNativeMode()).toBe(false);
-
-  mock.disconnected.set(false);
-  mock.readOnly.set(true);
-  mock.busy.set(true);
-  expect(state.nativeModeDisabled()).toBe(true);
-  expect(state.nativeModeDisabledReason()).toBe('当前会话只读，暂不可切换模式');
-  expect(state.toggleNativeMode()).toBe(false);
-
-  mock.readOnly.set(false);
-  mock.busy.set(false);
-  mock.busyActions.set(new Set(['set-read-only']));
-  expect(state.nativeModeDisabled()).toBe(true);
-  expect(state.nativeModeDisabledReason()).toBe('正在切换对话模式');
-  expect(state.toggleNativeMode()).toBe(false);
-
-  // Re-enabled -> direct one-click roundtrip.
-  mock.busyActions.set(new Set());
-  expect(state.nativeModeDisabled()).toBe(false);
-  expect(state.toggleNativeMode()).toBe(true);
-  expect(state.nativeModeActive()).toBe(true);
-  expect(state.toggleNativeMode()).toBe(true);
-  expect(state.nativeModeActive()).toBe(false);
-  expect(mock.calls.readOnly).toEqual([true,false]);
-});
-
 test('one-click direct toggles work uniformly on desktop and mobile without restore confirmation',()=>{
   for(const mobile of [false,true]){
     const mock=createMockRepo({mobile});
@@ -397,13 +319,7 @@ test('desktop pause/resume availability, quiet-bar agent summary, and mobile tou
   expect(dState.controls.canPause()).toBe(true);
   expect(dState.controls.canResume()).toBe(false);
 
-  // Native dialog suppresses pause/resume.
-  desktop.sessionReadOnly.set(true);
-  expect(dState.controls.canPause()).toBe(false);
-  expect(dState.controls.canResume()).toBe(false);
-
   // Paused resumable session enables resume on desktop.
-  desktop.sessionReadOnly.set(false);
   desktop.selectedRequirement.set(makeRequirement({state:'paused',executionState:'paused'}));
   desktop.enabledSessionTasks.set([makeTask({state:'paused'})]);
   expect(dState.controls.canPause()).toBe(false);

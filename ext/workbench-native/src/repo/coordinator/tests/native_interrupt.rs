@@ -26,13 +26,7 @@ struct RecordedTurn {
     prompt: String,
 }
 
-fn seed_native_repo(
-    st: &Arc<State>,
-    root: &str,
-    sid: &str,
-    provider: &str,
-    read_only: bool,
-) -> Result<()> {
+fn seed_native_repo(st: &Arc<State>, root: &str, sid: &str, provider: &str) -> Result<()> {
     st.repos.lock().expect("repos lock").insert(
         root.to_owned(),
         json!({"root": root, "branch": "main", "head": "base-sha", "changes": []}),
@@ -41,9 +35,9 @@ fn seed_native_repo(
     st.write(root, |db| {
         db.execute("INSERT OR IGNORE INTO projects(root) VALUES(?)", [root])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only,lead_config,worker_config)
-             VALUES(?1,?2,'新仓库会话','draft',1,'main','base-sha',?3,?4,?4)",
-            params![sid, root, i64::from(read_only), lead_cfg],
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,lead_config,worker_config)
+             VALUES(?1,?2,'新仓库会话','draft',1,'main','base-sha',?3,?3)",
+            params![sid, root, lead_cfg],
         )?;
         Ok(())
     })
@@ -136,7 +130,7 @@ fn native_hot_interrupt_both_engines_preserves_order_and_in_place_thread() -> Re
                 },
             ));
         }
-        seed_native_repo(&st, &root, &sid, provider, true)?;
+        seed_native_repo(&st, &root, &sid, provider)?;
 
         let _ = request(
             &st,
@@ -288,7 +282,7 @@ fn native_empty_interrupt_skips_bubble_and_steps_only_interrupt_persists_collaps
                     })
                 }));
         }
-        seed_native_repo(&st, &root, sid, "antigravity", true)?;
+        seed_native_repo(&st, &root, sid, "antigravity")?;
 
         request(
             &st,
@@ -353,7 +347,7 @@ fn native_empty_interrupt_skips_bubble_and_steps_only_interrupt_persists_collaps
                     })
                 }));
         }
-        seed_native_repo(&st, &root, sid, "codex", true)?;
+        seed_native_repo(&st, &root, sid, "codex")?;
 
         request(
             &st,
@@ -440,7 +434,7 @@ fn native_pure_stop_preserves_hot_thread_does_not_drain_queue_and_allows_idle_pr
             },
         ));
     }
-    seed_native_repo(&st, &root, sid, "codex", true)?;
+    seed_native_repo(&st, &root, sid, "codex")?;
 
     request(
         &st,
@@ -483,22 +477,13 @@ fn native_pure_stop_preserves_hot_thread_does_not_drain_queue_and_allows_idle_pr
     assert_eq!(queued[1]["content"], "Q2");
     let q2_id = queued[1]["id"].as_i64().unwrap();
 
-    // Preserved hot thread valid=1 and set-read-only blocked while queue non-empty.
+    // Preserved hot thread stays valid=1 while queue remains paused.
     st.read(|db| {
         let saved = storage::load(db, sid)?.context("preserved thread")?;
         assert!(saved.valid);
         assert_eq!(saved.thread, thread_id);
         Ok(())
     })?;
-    assert!(
-        request(
-            &st,
-            "/coordinator",
-            &json!({"root": root, "requirement": sid, "action": "set-read-only", "readOnly": false})
-        )
-        .is_err(),
-        "set-read-only must reject switching when native_queued_messages is non-empty"
-    );
 
     // Idle promote-queued on Q2 resumes the preserved hot thread and then FIFO-drains Q1 in-place.
     request(
@@ -520,13 +505,6 @@ fn native_pure_stop_preserves_hot_thread_does_not_drain_queue_and_allows_idle_pr
     assert!(turns[2].is_resume);
     assert_eq!(turns[2].thread.as_deref(), Some(thread_id.as_str()));
     assert_eq!(turns[2].prompt, "Q1");
-
-    // Now queue is empty -> set-read-only to orchestration mode succeeds.
-    request(
-        &st,
-        "/coordinator",
-        &json!({"root": root, "requirement": sid, "action": "set-read-only", "readOnly": false}),
-    )?;
     Ok(())
 }
 
@@ -578,7 +556,7 @@ fn native_normal_completion_auto_consumes_queue_fifo_with_delete_and_recall() ->
             },
         ));
     }
-    seed_native_repo(&st, &root, sid, "antigravity", true)?;
+    seed_native_repo(&st, &root, sid, "antigravity")?;
 
     request(
         &st,
@@ -720,7 +698,7 @@ fn native_rapid_fire_interrupt_overwrites_safely_pushing_displaced_direct_to_que
             },
         ));
     }
-    seed_native_repo(&st, &root, sid, "codex", true)?;
+    seed_native_repo(&st, &root, sid, "codex")?;
 
     request(
         &st,
@@ -873,7 +851,7 @@ fn native_unconfirmed_timeout_and_engine_switch_degrade_and_continue_next_input(
                 },
             ));
         }
-        seed_native_repo(&st, &root, sid, "antigravity", true)?;
+        seed_native_repo(&st, &root, sid, "antigravity")?;
 
         request(
             &st,
@@ -981,7 +959,7 @@ fn native_unconfirmed_timeout_and_engine_switch_degrade_and_continue_next_input(
                 },
             ));
         }
-        seed_native_repo(&st, &root, sid, "codex", true)?;
+        seed_native_repo(&st, &root, sid, "codex")?;
 
         request(
             &st,
@@ -1035,9 +1013,57 @@ fn native_queue_routes_reject_non_native_and_mobile_recall_preserves_attachments
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_string_lossy().into_owned();
     let st = State::open(&tmp.path().join("state"))?;
-    seed_native_repo(&st, &root, "s-native", "codex", true)?;
+    seed_native_repo(&st, &root, "s-code", "codex")?;
+    seed_native_repo(&st, &root, "s-native", "codex")?;
 
-    // Seed a mobile device, an existing message_files entry, and analyzing=1 on s-native.
+    // Non-native-live analyzing session ignores stale discuss mode and falls back to normal message queue.
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET analyzing=1,analysis='orch-tok' WHERE id='s-code'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let non_live = request(
+        &st,
+        "/coordinator",
+        &json!({
+            "root": root,
+            "requirement": "s-code",
+            "action": "discuss",
+            "text": "hello",
+            "mode": "interrupt"
+        }),
+    )?;
+    assert_eq!(find_req(&non_live, "s-code")["nativeLive"], json!(false));
+    assert_eq!(find_req(&non_live, "s-code")["queuedMessages"], json!([]));
+    st.read(|db| {
+        let state: Option<String> = db.query_row(
+            "SELECT analysis_state FROM messages WHERE requirement='s-code' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(state.as_deref(), Some("queued"));
+        Ok(())
+    })?;
+    for action in ["promote-queued", "recall-queued", "delete-queued"] {
+        assert!(
+            request(
+                &st,
+                "/coordinator",
+                &json!({
+                    "root": root,
+                    "requirement": "s-code",
+                    "action": action,
+                    "queueId": 1
+                })
+            )
+            .is_err(),
+            "{action} must reject nonexistent queue item"
+        );
+    }
+
+    // Seed a mobile device, an existing message_files entry, and a live native handle on s-native.
     let reused_fid = crate::state::id();
     st.write(&root, |db| {
         db.execute(
@@ -1061,6 +1087,11 @@ fn native_queue_routes_reject_non_native_and_mobile_recall_preserves_attachments
         )?;
         Ok(())
     })?;
+    let _native_job = st.register_job("s-native", "analysis");
+    let native_cancel = _native_job.cancellation();
+    let _native_ctrl = st
+        .activate_native_analysis("s-native", &native_cancel, "active-tok")
+        .context("expected live native handle")?;
     let uploaded = crate::uploads::upload_bytes(
         &st,
         "dev-phone",
@@ -1129,9 +1160,9 @@ fn native_restart_clears_running_state_prevents_replay_preserves_hot_thread_and_
 
     let (user1_id, legacy_msg_id, code_msg_id) = {
         let st = State::open(&state_dir)?;
-        seed_native_repo(&st, &root, "s-native", "codex", true)?;
-        seed_native_repo(&st, &root, "s-native-legacy", "codex", true)?;
-        seed_native_repo(&st, &root, "s-code", "codex", false)?;
+        seed_native_repo(&st, &root, "s-native", "codex")?;
+        seed_native_repo(&st, &root, "s-native-legacy", "codex")?;
+        seed_native_repo(&st, &root, "s-code", "codex")?;
 
         st.write(&root, |db| {
             db.execute(
@@ -1224,8 +1255,9 @@ fn native_restart_clears_running_state_prevents_replay_preserves_hot_thread_and_
             |r| r.get(0),
         )?;
         assert_eq!(
-            native_state, None,
-            "native session running message must be cleared to NULL on restart"
+            native_state.as_deref(),
+            Some("queued"),
+            "unified session running message must recover to queued on restart"
         );
         let legacy_state: Option<String> = db.query_row(
             "SELECT analysis_state FROM messages WHERE id=?1",
@@ -1233,8 +1265,9 @@ fn native_restart_clears_running_state_prevents_replay_preserves_hot_thread_and_
             |r| r.get(0),
         )?;
         assert_eq!(
-            legacy_state, None,
-            "native session legacy queued message must be cleared to NULL on restart"
+            legacy_state.as_deref(),
+            Some("queued"),
+            "unified session queued message must remain queued on restart"
         );
         let code_state: Option<String> = db.query_row(
             "SELECT analysis_state FROM messages WHERE id=?1",
@@ -1244,14 +1277,14 @@ fn native_restart_clears_running_state_prevents_replay_preserves_hot_thread_and_
         assert_eq!(
             code_state.as_deref(),
             Some("queued"),
-            "orchestration session running message must still recover to queued"
+            "unified session running message must recover to queued on restart"
         );
         let saved = storage::load(db, "s-native")?.context("invalidated thread row")?;
         assert!(!saved.valid);
         Ok(())
     })?;
 
-    // Sending idle User2 after restart must run only User2 without replaying User1.
+    // Sending idle User2 after restart drains recovered User1 first and then User2 in FIFO order.
     request(
         &st,
         "/coordinator",
@@ -1267,17 +1300,19 @@ fn native_restart_clears_running_state_prevents_replay_preserves_hot_thread_and_
     let turns = recorded.lock().unwrap();
     assert_eq!(
         turns.len(),
-        1,
-        "User1 must not be replayed after User2 completes"
+        2,
+        "recovered User1 and follow-up User2 should both complete"
     );
-    assert!(turns[0].prompt.contains("User2"));
+    assert!(turns[0].prompt.contains("User1"));
+    assert!(turns[1].prompt.contains("User2"));
 
     let snap = snapshot(&st, &root)?;
     let msgs = session_messages(&snap, "s-native");
-    assert_eq!(msgs.len(), 3, "expected User1 -> User2 -> Lead2");
+    assert_eq!(msgs.len(), 4, "expected User1, User2, and both replies");
     assert_eq!(msgs[0]["content"], "User1");
     assert_eq!(msgs[1]["content"], "User2");
     assert_eq!(msgs[2]["role"], "lead");
+    assert_eq!(msgs[3]["role"], "lead");
     let user2_id = msgs[1]["id"].as_i64().unwrap();
 
     st.read(|db| {
@@ -1294,24 +1329,13 @@ fn native_restart_clears_running_state_prevents_replay_preserves_hot_thread_and_
         assert_eq!(saved.last_message_id, user2_id);
         Ok(())
     })?;
-
-    request(
-        &st,
-        "/coordinator",
-        &json!({
-            "root": root,
-            "requirement": "s-native",
-            "action": "set-read-only",
-            "readOnly": false
-        }),
-    )?;
     Ok(())
 }
 
 #[test]
 fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_recovers_code_sessions()
 -> Result<()> {
-    // Case A: idle discuss with legacy messages.analysis_state='queued' on read_only=1.
+    // Case A: next_pending_analysis and idle discuss drain queued messages uniformly.
     {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().to_string_lossy().into_owned();
@@ -1347,7 +1371,7 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
                 },
             ));
         }
-        seed_native_repo(&st, &root, sid, "antigravity", true)?;
+        seed_native_repo(&st, &root, sid, "antigravity")?;
         let user1_id = st.write(&root, |db| {
             db.execute(
                 "INSERT INTO messages(requirement,role,content,analysis_state,created_at)
@@ -1357,10 +1381,10 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
             Ok(db.last_insert_rowid())
         })?;
 
-        // next_pending_analysis must skip read_only=1 even if legacy queued row exists.
+        // next_pending_analysis drains queued messages uniformly for unified sessions.
         next_pending_analysis(&st, sid, &root)?;
         assert!(st.drain_timeout(sid, WAIT));
-        assert!(recorded.lock().unwrap().is_empty());
+        assert_eq!(recorded.lock().unwrap().len(), 1);
 
         request(
             &st,
@@ -1369,11 +1393,11 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
         )?;
         assert!(st.drain_timeout(sid, WAIT));
 
-        assert_eq!(recorded.lock().unwrap().len(), 1);
+        assert_eq!(recorded.lock().unwrap().len(), 2);
         let snap = snapshot(&st, &root)?;
         let msgs = session_messages(&snap, sid);
-        assert_eq!(msgs.len(), 3);
-        let user2_id = msgs[1]["id"].as_i64().unwrap();
+        assert_eq!(msgs.len(), 4);
+        let user2_id = msgs[2]["id"].as_i64().unwrap();
         st.read(|db| {
             let u1_state: Option<String> = db.query_row(
                 "SELECT analysis_state FROM messages WHERE id=?1",
@@ -1387,14 +1411,9 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
             assert_eq!(saved.last_message_id, user2_id);
             Ok(())
         })?;
-        request(
-            &st,
-            "/coordinator",
-            &json!({"root": root, "requirement": sid, "action": "set-read-only", "readOnly": false}),
-        )?;
     }
 
-    // Case B: idle promote-queued with legacy messages.analysis_state='queued' on read_only=1.
+    // Case B: idle promote-queued runs Q1 first, then drains queued User1.
     {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().to_string_lossy().into_owned();
@@ -1424,13 +1443,13 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
                     });
                     emit(json!({"kind": "thread", "thread": thread_id}));
                     Ok(NativeTurnOutcome::Completed {
-                        reply: "Q1 已完成".into(),
+                        reply: format!("{} 已完成", inv.prompt),
                         message_id: None,
                     })
                 },
             ));
         }
-        seed_native_repo(&st, &root, sid, "codex", true)?;
+        seed_native_repo(&st, &root, sid, "codex")?;
         let (user1_id, q1_id) = st.write(&root, |db| {
             db.execute(
                 "INSERT INTO messages(requirement,role,content,analysis_state,created_at)
@@ -1459,33 +1478,31 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
         )?;
         assert!(st.drain_timeout(sid, WAIT));
 
-        assert_eq!(recorded.lock().unwrap().len(), 1);
+        {
+            let turns = recorded.lock().unwrap();
+            assert_eq!(turns.len(), 2);
+            assert!(turns[0].prompt.contains("Q1"));
+            assert!(turns[1].prompt.contains("User1"));
+        }
         let snap = snapshot(&st, &root)?;
         let msgs = session_messages(&snap, sid);
-        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[1]["content"], "Q1");
-        let q1_msg_id = msgs[1]["id"].as_i64().unwrap();
         st.read(|db| {
-            let u1_state: Option<String> = db.query_row(
-                "SELECT analysis_state FROM messages WHERE id=?1",
-                [user1_id],
-                |r| r.get(0),
-            )?;
-            assert_eq!(u1_state, None);
+            let states: Vec<Option<String>> = db
+                .prepare("SELECT analysis_state FROM messages WHERE requirement=?1 ORDER BY id")?
+                .query_map([sid], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(states.iter().all(Option::is_none));
             let saved = storage::load(db, sid)?.context("valid thread")?;
             assert!(saved.valid);
             assert_eq!(saved.thread, thread_id);
-            assert_eq!(saved.last_message_id, q1_msg_id);
+            assert_eq!(saved.last_message_id, user1_id);
             Ok(())
         })?;
-        request(
-            &st,
-            "/coordinator",
-            &json!({"root": root, "requirement": sid, "action": "set-read-only", "readOnly": false}),
-        )?;
     }
 
-    // Case C: /open recovery picks up queued messages for read_only=0 only, skipping read_only=1.
+    // Case C: /open recovery drains queued messages across unified sessions and routes each by intent.
     {
         let tmp = tempfile::tempdir()?;
         let repo_dir = tmp.path().join("repo");
@@ -1513,10 +1530,22 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
             let native_calls = Arc::clone(&native_calls);
             let code_calls = Arc::clone(&code_calls);
             let agent = &mut Arc::get_mut(&mut st).expect("fresh state").agent;
+            agent.router_mock = Some(Box::new(|_, inv, _| {
+                let payload: Value = serde_json::from_str(inv.prompt)?;
+                let route = if payload["currentMessage"]["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("NativeQueued"))
+                {
+                    "native"
+                } else {
+                    "orchestrate"
+                };
+                Ok(json!({ "route": route }).to_string())
+            }));
             agent.mock_native_loop = Some(Box::new(move |_, _, _, _, _, _, _, _| {
                 native_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(NativeTurnOutcome::Completed {
-                    reply: "should not run".into(),
+                    reply: "已恢复原生排队消息".into(),
                     message_id: None,
                 })
             }));
@@ -1544,9 +1573,9 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
         let base = crate::state::field(&opened["repo"], "head")?.to_owned();
         st.write(&root, |db| {
             db.execute(
-                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
-                 VALUES('s-open-native',?1,'原生','draft',1,'main',?2,1),
-                       ('s-open-code',?1,'编排','draft',1,'main',?2,0)",
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base)
+                 VALUES('s-open-native',?1,'原生','draft',1,'main',?2),
+                       ('s-open-code',?1,'编排','draft',1,'main',?2)",
                 params![root, base],
             )?;
             db.execute(
@@ -1564,21 +1593,23 @@ fn native_idle_discuss_and_promote_queued_clean_legacy_queued_and_open_only_reco
 
         assert_eq!(
             native_calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "/open must not trigger queued messages on read_only=1 sessions"
+            1,
+            "/open must recover queued native-routed messages on unified sessions"
         );
         assert_eq!(
             code_calls.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "/open must still recover queued messages on read_only=0 sessions"
+            "/open must recover queued orchestration-routed messages on unified sessions"
         );
         st.read(|db| {
-            let code_state: Option<String> = db.query_row(
-                "SELECT analysis_state FROM messages WHERE requirement='s-open-code' AND role='user'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(code_state, None);
+            for sid in ["s-open-native", "s-open-code"] {
+                let state: Option<String> = db.query_row(
+                    "SELECT analysis_state FROM messages WHERE requirement=?1 AND role='user'",
+                    [sid],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(state, None);
+            }
             Ok(())
         })?;
     }

@@ -61,11 +61,6 @@ fn enqueue_board_escalation_enforces_cooldown_cap_dedup_queueing_and_ephemeral_t
             [&root],
         )?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only)
-             VALUES('s_ro',?,'原生','draft',0,'main','',1)",
-            [&root],
-        )?;
-        db.execute(
             "INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state)
              VALUES('t_a','s_esc','worker-a',?1,0,'running')",
             [json!({
@@ -112,12 +107,9 @@ fn enqueue_board_escalation_enforces_cooldown_cap_dedup_queueing_and_ephemeral_t
         Ok((ids[0], ids[1], ids[2], ids[3], ids[4], thread))
     })?;
 
-    // Invalid inputs fail with Err; read-only session returns Ok(false).
+    // Invalid inputs fail with Err.
     assert!(enqueue_board_escalation(&st, &root, "s_esc", "   ", None).is_err());
     assert!(enqueue_board_escalation(&st, &root, "s_esc", "mention", Some(999_999)).is_err());
-    assert!(!enqueue_board_escalation(
-        &st, &root, "s_ro", "mention", None
-    )?);
 
     // 1st escalation starts immediately, emits BoardEvent::PostCreated, and preserves coordinator_threads.
     assert!(enqueue_board_escalation(
@@ -543,10 +535,22 @@ fn native_direct_acp_auto_title_applies_upgrades_protects_rename_and_skips_coord
     let mut st = State::open(&tmp.path().join("state"))?;
     {
         let scripts = Arc::clone(&scripts);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(move |_, _, _, _, _, _, emit| {
+            .agent;
+        agent.router_mock = Some(Box::new(|_, inv, _| {
+            let payload: Value = serde_json::from_str(inv.prompt)?;
+            let current = payload["currentMessage"]["content"].as_str().unwrap_or("");
+            let route = if current.contains("规划这个模块的重构")
+                || current.contains("补充一下约束")
+            {
+                "orchestrate"
+            } else {
+                "native"
+            };
+            Ok(json!({ "route": route }).to_string())
+        }));
+        agent.mock_session = Some(Box::new(move |_, _, _, _, _, _, emit| {
             let turn = scripts
                 .lock()
                 .unwrap()
@@ -563,17 +567,17 @@ fn native_direct_acp_auto_title_applies_upgrades_protects_rename_and_skips_coord
     let agy_config = json!({"provider": "antigravity", "model": null, "effort": null}).to_string();
     st.write(&root, |db| {
         db.execute("INSERT INTO projects VALUES(?)", [&root])?;
-        for (id, goal, read_only) in [
-            ("native_direct", "", 1),
-            ("native_upgrade", "新仓库会话", 1),
-            ("native_rename", "", 1),
-            ("native_legacy", "已有历史标题", 1),
-            ("coord_mode", "", 0),
+        for (id, goal) in [
+            ("native_direct", ""),
+            ("native_upgrade", "新仓库会话"),
+            ("native_rename", ""),
+            ("native_legacy", "已有历史标题"),
+            ("coord_mode", ""),
         ] {
             db.execute(
-                "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-                 VALUES(?1,?2,?3,'main','',?4,?5,?5)",
-                params![id, &root, goal, read_only, &agy_config],
+                "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+                 VALUES(?1,?2,?3,'main','',?4,?4)",
+                params![id, &root, goal, &agy_config],
             )?;
         }
         Ok(())
@@ -826,10 +830,11 @@ fn native_direct_compact_recovery_preserves_auto_title_after_fallback_delete() -
     let mut st = State::open(&tmp.path().join("state"))?;
     {
         let scripts = Arc::clone(&scripts);
-        Arc::get_mut(&mut st)
+        let agent = &mut Arc::get_mut(&mut st)
             .expect("fresh state is unique")
-            .agent
-            .mock_session = Some(Box::new(move |_, _, session, _, _, _, emit| {
+            .agent;
+        agent.router_mock = Some(Box::new(|_, _, _| Ok(r#"{"route":"native"}"#.to_owned())));
+        agent.mock_session = Some(Box::new(move |_, _, session, _, _, _, emit| {
             let turn = scripts
                 .lock()
                 .unwrap()
@@ -863,8 +868,8 @@ fn native_direct_compact_recovery_preserves_auto_title_after_fallback_delete() -
             ("compact_renamed", "用户手动标题"),
         ] {
             db.execute(
-                "INSERT INTO sessions(id,root,goal,branch,base,read_only,lead_config,worker_config)
-                 VALUES(?1,?2,?3,'main','',1,?4,?4)",
+                "INSERT INTO sessions(id,root,goal,branch,base,lead_config,worker_config)
+                 VALUES(?1,?2,?3,'main','',?4,?4)",
                 params![id, &root, goal, &agy_config],
             )?;
         }

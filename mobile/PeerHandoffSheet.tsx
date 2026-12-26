@@ -97,7 +97,6 @@ export function PeerHandoffSheet(p:{
 }){
   const r=()=>p.repo;
   const req=()=>r().selectedRequirement();
-  const isDirectSession=()=>!!req()?.readOnly;
   let wasOpen=false;
   const openSeq=computed<number>((prev:number|undefined)=>{
     const current=prev??0;
@@ -123,7 +122,7 @@ export function PeerHandoffSheet(p:{
   const lifetime=new AbortController();
   cleanup(()=>{closed=true;lifetime.abort();});
 
-  const activeMode=computed<HandoffSheetMode>(()=>isDirectSession()?'handoff':(submittingMode()??p.mode()));
+  const activeMode=computed<HandoffSheetMode>(()=>submittingMode()??p.mode());
   const availablePeers=computed(()=>p.peers().filter(peer=>peer.online));
   type SelectionState={pcId:string;wentOffline:boolean};
   let sawAvailablePeers=false;
@@ -197,7 +196,7 @@ export function PeerHandoffSheet(p:{
     const root=r().activeRepo();
     const requirement=r().requirement();
     if(!canSubmit() || !target || !root || !requirement)return;
-    const mode=isDirectSession()?'handoff':p.mode();
+    const mode=p.mode();
     batch(()=>{
       submitting.set(true);
       setSubmittingMode(mode);
@@ -209,7 +208,7 @@ export function PeerHandoffSheet(p:{
           root,
           requirement,
           targetPcId:target.pcId,
-          runVerify:!isDirectSession() && runVerify()
+          runVerify:runVerify()
         },{signal:lifetime.signal});
         if(closed)return;
         const paired=isPaired(target.pcId);
@@ -274,16 +273,14 @@ export function PeerHandoffSheet(p:{
     <View testID="peer-handoff-sheet" style={{flex:1,flexDirection:'column',minHeight:0}}>
       <AppSheetHeader title="跨机迁移 / 投递" closeLabel="关闭跨机面板" onClose={p.onClose}/>
 
-      <If when={!isDirectSession()}>
-        <View class="px-4 pb-3">
-          <AppTabs variant="segmented" equal glass orientation="horizontal" accessibilityLabel="跨机操作模式">
-            <AppTab label="迁移会话" selected={activeMode()==='handoff'} disabled={submitting()} class="disabled:opacity-50"
-              onPress={()=>{if(!submitting())p.onModeChange('handoff');}}/>
-            <AppTab label="仅发补丁" selected={activeMode()==='patch'} disabled={submitting()} class="disabled:opacity-50"
-              onPress={()=>{if(!submitting())p.onModeChange('patch');}}/>
-          </AppTabs>
-        </View>
-      </If>
+      <View class="px-4 pb-3">
+        <AppTabs variant="segmented" equal glass orientation="horizontal" accessibilityLabel="跨机操作模式">
+          <AppTab label="迁移会话" selected={activeMode()==='handoff'} disabled={submitting()} class="disabled:opacity-50"
+            onPress={()=>{if(!submitting())p.onModeChange('handoff');}}/>
+          <AppTab label="仅发补丁" selected={activeMode()==='patch'} disabled={submitting()} class="disabled:opacity-50"
+            onPress={()=>{if(!submitting())p.onModeChange('patch');}}/>
+        </AppTabs>
+      </View>
 
       <AppScroll style={{flex:1,minHeight:0}}>
         <View class={`${layoutSpace.sheetPad} pt-1 ${layoutSpace.sectionGapMobile}`}>
@@ -392,20 +389,18 @@ export function PeerHandoffSheet(p:{
             </If>
           </View>
 
-          <If when={selectedPeer() && activeMode()==='handoff' && (!isDirectSession() || selectedPaired())}>
+          <If when={selectedPeer() && activeMode()==='handoff'}>
             <View class="px-4 py-1" style={mobileMinimalCardSurface()}>
-              <If when={!isDirectSession()}>
-                <View class="py-3">
-                  <AppSwitch
-                    accessibilityLabel="迁入后立即启动验证"
-                    label="目标 PC 导入候选后立即验证"
-                    checked={runVerify()}
-                    disabled={submitting()}
-                    onChange={e=>runVerify.set(e.checked)}/>
-                </View>
-              </If>
+              <View class="py-3">
+                <AppSwitch
+                  accessibilityLabel="迁入后立即启动验证"
+                  label="目标 PC 导入候选后立即验证"
+                  checked={runVerify()}
+                  disabled={submitting()}
+                  onChange={e=>runVerify.set(e.checked)}/>
+              </View>
               <If when={selectedPaired()}>
-                <View class={isDirectSession()?'py-3':'border-t border-border/50 py-3'}>
+                <View class="border-t border-border/50 py-3">
                   <AppSwitch
                     accessibilityLabel="迁移后自动切换至目标 PC"
                     label="迁移后自动切换到目标 PC 并打开会话"

@@ -332,7 +332,7 @@ export function RepoInspectorBoard(p:{
   });
   const highlightedPostId=computed(()=>r.activeInspector()?.kind==='board'?r.activeInspector()?.postId:undefined);
 
-  const canWake=computed(()=>!r.readOnly() && !r.sessionReadOnly() && !r.disconnected() && !!r.requirement());
+  const canWake=computed(()=>!r.readOnly() && !r.disconnected() && !!r.requirement());
   const canQuote=computed(()=>!r.readOnly() && !r.disconnected() && !!r.requirement());
   const canPromote=computed(()=>!!p.onPromoteToMemory && !r.readOnly() && !r.disconnected());
   const mediaAvailableWidth=computed(()=>{
@@ -608,17 +608,6 @@ export function RepoInspectorBoard(p:{
 
   const renderListHeader=()=><View class={`${layoutSpace.cardGap} pb-3`} style={{minWidth:0}}>
     <InspectorAttentionBanner repo={r} compact={compact()} mobileGlass={p.mobileGlass} inBoard onQuotePost={quotePost}/>
-
-    <If when={r.sessionReadOnly() && posts().length>0}>
-      <View testID="inspector-board-readonly-hint"
-        class={`${layoutSpace.rowPad} flex-row items-center gap-2 `+(p.mobileGlass?'rounded-xl':'rounded-[10px] bg-sidebar/55 border border-border/70')}
-        style={p.mobileGlass?mobileGlassCardSurface({tone:'muted',variant:'clear'}):undefined}>
-        <View class="shrink-0"><StatusDot tone="lead"/></View>
-        <Text class={`flex-1 ${typeClass.caption} text-muted-foreground`} style={{minWidth:0}}>
-          原生对话模式下历史公告板仅只读查看
-        </Text>
-      </View>
-    </If>
 
     <If when={pinnedActive().length>0}>
       <View testID="board-pinned-section" class="gap-2" style={{minWidth:0}}>

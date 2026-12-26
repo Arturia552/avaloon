@@ -338,16 +338,16 @@ fn load_code_session(
     root: &str,
     requirement: &str,
 ) -> Result<Option<(String, String)>> {
-    let row: Option<(i64, String, String)> = db
+    let row: Option<(String, String)> = db
         .query_row(
-            "SELECT coalesce(read_only, 0), coalesce(goal, ''), coalesce(state, '')
+            "SELECT coalesce(goal, ''), coalesce(state, '')
              FROM sessions
              WHERE id = ?1 AND root = ?2",
             params![requirement, root],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(row.and_then(|(read_only, goal, state)| (read_only == 0).then_some((goal, state))))
+    Ok(row)
 }
 
 fn resolve_recovery_window_bounds(

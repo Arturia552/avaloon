@@ -7,7 +7,7 @@ import {createCanvasStore,type CanvasStore} from './canvasStore';
 import {createComposerPredictConfigStore} from './composerPredictStore';
 import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
 import {
-  getSessionBoardAttention,isControlAction,isRequirementHandedOff,isTaskActive
+  getSessionBoardAttention,isControlAction,isRequirementHandedOff
 } from './repoSelectors';
 import {messageDelta} from './repoSnapshot';
 import type {
@@ -233,7 +233,6 @@ export function createRepoStore(options:{
   const agentDrafts=signal<Record<string,{selection:AgentSelection;expectedAgents?:SessionAgents}>>({});
   const draftReviewers=signal<Record<string,boolean>>({});
   const draftReviewerConfigs=signal<Record<string,AgentConfig|null>>({});
-  const draftReadOnly=signal<Record<string,boolean>>({});
   const drafts=signal<Record<string,string>>({});
   const draftFiles=signal<Record<string,string[]>>({});
   const draftCodeRefs=signal<Record<string,CodeReference[]>>({});
@@ -377,7 +376,6 @@ export function createRepoStore(options:{
     agentDrafts.set({...agentDrafts(),[key]:{selection,expectedAgents}});
   };
   const editAgentOptions=()=>!requirement() || !!selectedRequirement()?.agents;
-  const sessionReadOnly=computed(()=>requirement()?!!selectedRequirement()?.readOnly:!!draftReadOnly()[activeRepo()]);
   const agents=computed(()=>{
     const draft=agentDrafts()[currentDraftKey()];
     if(draft)return draft.selection;
@@ -485,45 +483,7 @@ export function createRepoStore(options:{
   });
   const hasSessionTasks=computed(()=>sessionTasks().length>0);
   const hasSessionBoardPosts=computed(()=>sessionBoardPosts().length>0);
-  const canInspectTasks=computed(()=>!sessionReadOnly() || hasSessionTasks() || hasSessionBoardPosts());
   const sessionAttention=computed(()=>getSessionBoardAttention(selectedRequirement(),sessionTasks(),sessionBoardPosts(),messages()));
-  const modeIdleStates=new Set(['draft','paused','stopped','completed','merged','applied','artifact_ready','failed','inspect']);
-  const deliveredExecStates=new Set(['merged','applied','completed']);
-  const modeBlockReason=computed(()=>{
-    if(!requirement())return '';
-    const req=selectedRequirement();
-    if(!req)return '会话状态加载中，暂不可切换';
-    const exec=req.executionState??req.state;
-    if(req.state==='planning' || exec==='planning' || req.interrupting || messages().some(m=>!!m.analysisState)){
-      return '正在分析回复中，请等待完成后再切换';
-    }
-    if(queuedMessages().length>0 || (req.queuedMessages?.length??0)>0){
-      return '当前有待发送队列消息，请先处理后再切换';
-    }
-    if(req.plan!=null || req.state==='ready' || exec==='ready'){
-      return '当前有待确认计划，请先处理后再切换';
-    }
-    if(enabledSessionTasks().some(t=>isTaskActive(t.state))){
-      return '仍有任务在运行、等待或休眠中，请等待完成或停止后再切换';
-    }
-    if(req.candidateRun || !modeIdleStates.has(req.state) || !modeIdleStates.has(exec)){
-      return '仅会话空闲时可切换模式';
-    }
-    return '';
-  });
-  const modeLocked=computed(()=>!!modeBlockReason());
-  function sessionModeError(enabled?:boolean){
-    if(modeLocked())return modeBlockReason();
-    const req=selectedRequirement();
-    const target=enabled??!sessionReadOnly();
-    if(target && req){
-      const exec=req.executionState??req.state;
-      if(!!req.candidate && !deliveredExecStates.has(exec)){
-        return '当前存在未交付候选，请先合并或应用后再切回原生对话';
-      }
-    }
-    return '';
-  }
   const questionKey=computed(()=>{
     const q=selectedRequirement()?.question;
     if(!q)return '';
@@ -535,7 +495,6 @@ export function createRepoStore(options:{
   });
   const activeQuestion=computed(()=>{
     const q=selectedRequirement()?.question??null;
-    if(q?.mergeCandidate && sessionReadOnly())return null;
     if(!q || q.mergeCandidate)return q;
     return discussing() || answeredQuestions()[currentDraftKey()]===questionKey()?null:q;
   });
@@ -559,7 +518,6 @@ export function createRepoStore(options:{
     networkOffline,
     getConnectionGen:()=>connectionGen,
     isStaleMobileDisconnect,
-    canInspectTasks,
     getRestoreRepos:()=>snapshotSync.restoreRepos,
     getRefreshing:()=>snapshotSync.refreshing,
     getMobileSynced:()=>snapshotSync.getMobileSynced(),
@@ -587,7 +545,6 @@ export function createRepoStore(options:{
     networkOffline,
     isDisconnected,
     readOnly,
-    sessionReadOnly,
     busy,
     repo,
     selectedRequirement,
@@ -663,8 +620,6 @@ export function createRepoStore(options:{
     answeredQuestions,
     runAction,
     pruneCandidateUiStates,
-    activeInspector:nav.activeInspector,
-    closeInspector:nav.closeInspector,
     resetInspectorForRepoSwitch:nav.resetInspectorForRepoSwitch,
     getNavigation:nav.getNavigation,
     bumpNavigation:nav.bumpNavigation,
@@ -689,7 +644,6 @@ export function createRepoStore(options:{
     enabledSessionTasks,
     sessionTasksById,
     readOnly,
-    sessionReadOnly,
     isDisconnected,
     draftKey:draftsController.draftKey,
     getNavigation:nav.getNavigation,
@@ -721,8 +675,6 @@ export function createRepoStore(options:{
     selectedRequirement,
     savedMessages,
     sessionTasksById,
-    sessionReadOnly,
-    sessionModeError,
     activeQuestion,
     questionKey,
     reviewerEnabled,
@@ -746,7 +698,6 @@ export function createRepoStore(options:{
     storeSnapshot:snapshotSync.storeSnapshot,
     patchStoredSnapshot:snapshotSync.patchStoredSnapshot,
     refresh:snapshotSync.refresh,
-    closeNonSourceInspector:nav.closeNonSourceInspector,
     selectRequirement:nav.selectRequirement,
     draftKey:draftsController.draftKey,
     drafts,
@@ -762,7 +713,6 @@ export function createRepoStore(options:{
     agentDrafts,
     draftReviewers,
     draftReviewerConfigs,
-    draftReadOnly,
     imagePreviews:attachments.imagePreviews,
     messagePreviews:attachments.messagePreviews,
     pruneDraftPreviews:attachments.pruneDraftPreviews,
@@ -823,7 +773,7 @@ export function createRepoStore(options:{
     sessionTasks,enabledSessionTasks,sessionTasksById,
     candidateCardState,setCandidateCardState,candidateReviewState,setCandidateReviewState,
     sessionHandedOff,reclaimSession:coordinatorActions.reclaimSession,
-    sessionReadOnly,setSessionReadOnly:coordinatorActions.setSessionReadOnly,sessionModeError,hasSessionTasks,hasSessionBoardPosts,hasSessionCanvases,canInspectTasks,
+    hasSessionTasks,hasSessionBoardPosts,hasSessionCanvases,
     boardPosts:sessionBoardPosts,boardAttachments:attachments.boardAttachments,canvases:sessionCanvases,canvas,sessionAttention,
     status,setStatus,
     deliveryError,clearDeliveryError:()=>deliveryError.set(null),
@@ -844,7 +794,7 @@ export function createRepoStore(options:{
     draftKey:draftsController.draftKey,draftValue:draftsController.draftValue,setDraftValue:draftsController.setDraftValue,fillDraft:draftsController.fillDraft,focusComposer:draftsController.focusComposer,blurComposer:draftsController.blurComposer,insertComposerNewline:draftsController.insertComposerNewline,bindComposer:draftsController.bindComposer,unbindComposer:draftsController.unbindComposer,
     composerEditing:draftsController.composerEditing,composerComposing:draftsController.composerComposing,newRequirementSeq:draftsController.newRequirementSeq,clearDraftFor:draftsController.clearDraftFor,restoreDraftFor:draftsController.restoreDraftFor,
     registerCodeRefDrag:draftsController.registerCodeRefDrag,codeRefDrop:draftsController.codeRefDrop,
-    draftRefs:draftsController.draftRefs,addCodeRef:draftsController.addCodeRef,removeCodeRef:draftsController.removeCodeRef,highlightedCodeRefId:draftsController.highlightedCodeRefId,draftTask:()=>sessionReadOnly()?undefined:draftTasks()[draftsController.draftKey()],selectDraftTask:draftsController.selectDraftTask,removeDraftTask:draftsController.removeDraftTask,
+    draftRefs:draftsController.draftRefs,addCodeRef:draftsController.addCodeRef,removeCodeRef:draftsController.removeCodeRef,highlightedCodeRefId:draftsController.highlightedCodeRefId,draftTask:()=>draftTasks()[draftsController.draftKey()],selectDraftTask:draftsController.selectDraftTask,removeDraftTask:draftsController.removeDraftTask,
     skills,skillsLoading,skillsError,skillsStale,loadSkills,
     draftAttachments:draftsController.draftAttachments,attachPaths:attachments.attachPaths,removeAttachment:attachments.removeAttachment,imagePreviews:attachments.imagePreviews,messagePreviews:attachments.messagePreviews,messageAttachments:attachments.messageAttachments,
     messagePreviewKey:attachments.messagePreviewKey,messagePreview:attachments.messagePreview,previewLoading:attachments.previewLoading,messagePreviewLoading:attachments.messagePreviewLoading,messagePreviewError:attachments.messagePreviewError,

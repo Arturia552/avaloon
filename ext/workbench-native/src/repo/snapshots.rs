@@ -205,7 +205,7 @@ pub(crate) fn snapshot_response(
         let mut requirements = rows(
             db,
             "SELECT id,goal,rev,state AS executionState,CASE WHEN state IN ('handed_off','handing_off') THEN state WHEN analyzing THEN 'planning' WHEN plan IS NOT NULL THEN 'ready' ELSE state END state,analysis,CASE WHEN analyzing THEN analysis_started_at END AS analysisStartedAt,plan,error,question AS 'question:json',candidate,CASE WHEN state='building' THEN candidate_run END AS candidateRun,dir,branch,base,skip_module_verification AS skipModuleVerification,skip_full_verification AS skipFullVerification,reviewer_enabled AS reviewerEnabled,reviewer_config AS 'reviewerConfig:json',handoff_to_pc AS handoffToPc,handoff_from_pc AS handoffFromPc,
-             read_only AS readOnly,json_object('lead',json(lead_config),'worker',json(worker_config)) AS 'agents:json' FROM sessions WHERE root=? ORDER BY rowid",
+             json_object('lead',json(lead_config),'worker',json(worker_config)) AS 'agents:json' FROM sessions WHERE root=? ORDER BY rowid",
             [root],
         )?;
         let mut auto_resolved_map = auto_resolved_conflicts_by_root(db, root)?;
@@ -216,7 +216,6 @@ pub(crate) fn snapshot_response(
             r["reviewAllowsMerge"] = json!(review::allows_delivery(&r["executionState"], &review));
             r["candidateReview"] = review;
             r["autoResolvedConflicts"] = auto_resolved_map.remove(&rid).unwrap_or(Value::Null);
-            r["readOnly"] = json!(r["readOnly"] == 1);
             r["reviewerEnabled"] = json!(r["reviewerEnabled"] == 1);
             let skip_module = r["skipModuleVerification"] == 1;
             let skip_full = r["skipFullVerification"] == 1;
@@ -225,6 +224,10 @@ pub(crate) fn snapshot_response(
             r["skipVerification"] = json!(skip_module && skip_full);
             let queued = queued_by_session.remove(&rid).unwrap_or_default();
             r["queuedMessages"] = serde_json::to_value(queued)?;
+            let native_live = r["analysis"]
+                .as_str()
+                .is_some_and(|token| st.is_native_analysis_live(&rid, Some(token)));
+            r["nativeLive"] = json!(native_live);
             r["interrupting"] = json!(is_analysis_interrupting(st, &rid));
             if let Some(token) = r["candidateRun"].as_str() {
                 r["stopping"] = json!(st.candidate_stopping(&rid, token));
@@ -250,8 +253,7 @@ pub(crate) fn snapshot_response(
         for r in &mut requirements {
             let rid = r["id"].as_str().unwrap_or_default();
             let sleeping_count = sleeping_counts.get(rid).copied().unwrap_or(0);
-            let restart_sleeping_recovery = !r["readOnly"].as_bool().unwrap_or(false)
-                && r["executionState"].as_str() == Some("stopped")
+            let restart_sleeping_recovery = r["executionState"].as_str() == Some("stopped")
                 && r["state"].as_str() == Some("stopped")
                 && sleeping_count > 0;
             r["sleepingCount"] = json!(sleeping_count);
@@ -851,19 +853,17 @@ mod restart_sleeping_snapshot_tests {
         st.write_silent(|db| {
             db.execute_batch(
                 "INSERT INTO projects VALUES('root');
-                 INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only,analyzing) VALUES
-                   ('s_stopped_sleep','root','重启后休眠','stopped',1,'main','base',0,0),
-                   ('s_running_sleep','root','运行中休眠','running',1,'main','base',0,0),
-                   ('s_stopped_clean','root','普通停止','stopped',1,'main','base',0,0),
-                   ('s_readonly_sleep','root','只读停止','stopped',1,'main','base',1,0),
-                   ('s_stopped_planning','root','分析中停止','stopped',1,'main','base',0,1);
+                 INSERT INTO sessions(id,root,goal,state,rev,branch,base,analyzing) VALUES
+                   ('s_stopped_sleep','root','重启后休眠','stopped',1,'main','base',0),
+                   ('s_running_sleep','root','运行中休眠','running',1,'main','base',0),
+                   ('s_stopped_clean','root','普通停止','stopped',1,'main','base',0),
+                   ('s_stopped_planning','root','分析中停止','stopped',1,'main','base',1);
                  INSERT INTO tasks(id,requirement,plan_key,definition,ordinal,state,enabled) VALUES
                    ('t1','s_stopped_sleep','k1','{}',0,'sleeping',1),
                    ('t2','s_stopped_sleep','k2','{}',1,'stopped',1),
                    ('t3','s_stopped_sleep','k3','{}',2,'sleeping',0),
                    ('t4','s_running_sleep','k4','{}',0,'sleeping',1),
                    ('t5','s_stopped_clean','k5','{}',0,'stopped',1),
-                   ('t6','s_readonly_sleep','k6','{}',0,'sleeping',1),
                    ('t7','s_stopped_planning','k7','{}',0,'sleeping',1);",
             )?;
             Ok(())
@@ -891,10 +891,6 @@ mod restart_sleeping_snapshot_tests {
         let stopped_clean = find("s_stopped_clean");
         assert_eq!(stopped_clean["sleepingCount"], 0);
         assert_eq!(stopped_clean["restartSleepingRecovery"], false);
-
-        let readonly_sleep = find("s_readonly_sleep");
-        assert_eq!(readonly_sleep["sleepingCount"], 1);
-        assert_eq!(readonly_sleep["restartSleepingRecovery"], false);
 
         let stopped_planning = find("s_stopped_planning");
         assert_eq!(stopped_planning["state"], "planning");

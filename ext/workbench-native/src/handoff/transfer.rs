@@ -937,8 +937,8 @@ pub(crate) fn receive_session(
             "INSERT INTO sessions(
                id,root,goal,state,rev,analyzing,analysis,plan,question,error,branch,base,candidate,dir,
                skip_module_verification,skip_full_verification,reviewer_enabled,lead_config,worker_config,reviewer_config,
-               handoff_to_pc,handoff_from_pc,read_only
-             ) VALUES(?,?,?,?,?,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)
+               handoff_to_pc,handoff_from_pc
+             ) VALUES(?,?,?,?,?,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?)
              ON CONFLICT(id) DO UPDATE SET
                root=excluded.root,
                goal=excluded.goal,
@@ -961,8 +961,7 @@ pub(crate) fn receive_session(
                worker_config=excluded.worker_config,
                reviewer_config=excluded.reviewer_config,
                handoff_to_pc=NULL,
-               handoff_from_pc=excluded.handoff_from_pc,
-               read_only=excluded.read_only",
+               handoff_from_pc=excluded.handoff_from_pc",
             params![
                 requirement,
                 target_root,
@@ -983,7 +982,6 @@ pub(crate) fn receive_session(
                 worker_config,
                 reviewer_config,
                 source_pc_id,
-                repo::session_read_only(sess),
             ],
         )?;
 

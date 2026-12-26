@@ -277,7 +277,6 @@ export type MobileComposerSheetsRepo={
   newRequirementSeq:()=>number;
   selectedRequirement:()=>Requirement|null|undefined;
   editAgentOptions:()=>boolean;
-  sessionReadOnly:()=>boolean;
 };
 
 export function createMobileComposerSheetsState(options:{
@@ -300,7 +299,7 @@ export function createMobileComposerSheetsState(options:{
     const cur=options.activeStore();
     const req=cur.selectedRequirement();
     const execution=req?.executionState??req?.state;
-    return !options.terminalOpen() && !!cur.repo() && !cur.sessionReadOnly() && execution!=='merged' && execution!=='applied';
+    return !options.terminalOpen() && !!cur.repo() && execution!=='merged' && execution!=='applied';
   });
   const optionsSheetOpen=linkedSignal(()=>{
     if(!options.mobile)return false;
@@ -671,8 +670,7 @@ export function WorkbenchApp(p:{
     const cur=activeStore();
     const item=cur.activeInspector();
     if(!item)return null;
-    if(!cur.canInspectTasks()){
-      if(item.kind==='canvas' && !!cur.requirement())return item;
+    if(!cur.requirement()){
       return !mobile && item.kind==='source'?item:null;
     }
     return item;
@@ -1540,7 +1538,7 @@ export function WorkbenchApp(p:{
         run:()=>{if(inCanvas)cur.closeInspector();else cur.openCanvasInspector();}
       });
     }
-    if(rid && cur.canInspectTasks()){
+    if(rid){
       const inBoard=cur.activeInspector()?.kind==='board';
       list.push({
         id:'toggle-inspector',

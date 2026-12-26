@@ -731,8 +731,7 @@ impl Decision {
     }
 
     fn verify_existing(&self, session: &Value) -> bool {
-        !session_read_only(session)
-            && self.full_test == Some(true)
+        self.full_test == Some(true)
             && !self.changes_tasks()
             && session["candidate"].is_string()
             && session["dir"].is_string()
@@ -795,10 +794,6 @@ pub(crate) fn session(db: &Connection, s: &str) -> Result<Value> {
     )
 }
 
-pub(crate) fn session_read_only(r: &Value) -> bool {
-    r["read_only"] == 1
-}
-
 fn session_closed_for_tasks(r: &Value) -> bool {
     matches!(
         r["state"].as_str(),
@@ -815,10 +810,7 @@ fn session_closed_for_tasks(r: &Value) -> bool {
 }
 
 fn board_escalation_eligible(r: &Value) -> bool {
-    !session_read_only(r)
-        && r["plan"].is_null()
-        && !task_analysis_paused(r)
-        && !session_closed_for_tasks(r)
+    r["plan"].is_null() && !task_analysis_paused(r) && !session_closed_for_tasks(r)
 }
 
 pub(crate) fn refresh_meta(st: &State, path: &str) -> Result<Value> {
@@ -984,9 +976,6 @@ fn analysis_session(
 ) -> Result<Value> {
     let r = session(db, s)?;
     ensure!(r["analysis"] == analysis, "分析已被替换");
-    if session_read_only(&r) {
-        ensure!(matches!(kind, AnalysisKind::Normal), "原生对话会话不支持该分析模式");
-    }
     if let AnalysisKind::ReviewFindings(version) = kind {
         ensure!(
             db.prepare(CURRENT_REVIEW)?.exists(params![s, version])?,

@@ -21,7 +21,6 @@ export type NavigationDeps={
   networkOffline:()=>boolean;
   getConnectionGen:()=>number;
   isStaleMobileDisconnect:(gen:number,error:unknown,message:string)=>boolean;
-  canInspectTasks:()=>boolean;
   getRestoreRepos:()=>Promise<void>;
   getRefreshing:()=>Map<string,Promise<void>>;
   getMobileSynced:()=>Set<string>;
@@ -37,7 +36,7 @@ export function createNavigationController(deps:NavigationDeps){
   const {
     request,mobile,isRemotePeer,isClosed,repos,expandedRepos,activeRepo,snapshots,
     requirement,workspacesRepo,setStatus,deliveryError,disconnected,networkOffline,
-    getConnectionGen,isStaleMobileDisconnect,canInspectTasks
+    getConnectionGen,isStaleMobileDisconnect
   }=deps;
 
   let navigation=0;
@@ -145,7 +144,7 @@ export function createNavigationController(deps:NavigationDeps){
   }
 
   function openInspector(item:RepoInspectorItem,options?:{push?:boolean;replace?:boolean}){
-    if(!canInspectTasks() && item.kind!=='source' && !(item.kind==='canvas' && !!requirement()))return;
+    if(!requirement() && item.kind!=='source')return;
     batch(()=>{
       diffFilePickerOpen.set(false);
       inspectorAnimatedSeq.update(n=>n+1);
@@ -189,13 +188,8 @@ export function createNavigationController(deps:NavigationDeps){
     });
   }
 
-  function closeNonSourceInspector(){
-    const current=activeInspector();
-    if(current && current.kind!=='source' && !(current.kind==='canvas' && !!requirement()))closeInspector();
-  }
-
   function openWideDiff(file?:string,task?:string,location?:{line?:number;side?:DiffSide}){
-    if(!canInspectTasks())return;
+    if(!requirement())return;
     diffExpanded.set(true);
     openInspector({
       kind:'diff',
@@ -241,13 +235,12 @@ export function createNavigationController(deps:NavigationDeps){
   }
 
   function toggleTasksInspector(){
-    if(!canInspectTasks())return;
     if(activeInspector())closeInspector();
-    else openInspector({kind:'tasks'});
+    else if(requirement())openInspector({kind:'tasks'});
   }
 
   function openBoardInspector(postId?:number){
-    if(!canInspectTasks())return;
+    if(!requirement())return;
     openInspector(postId!==undefined?{kind:'board',postId}:{kind:'board'});
   }
 
@@ -287,7 +280,6 @@ export function createNavigationController(deps:NavigationDeps){
     startNewRequirement,
     openInspector,
     closeInspector,
-    closeNonSourceInspector,
     openWideDiff,
     closeWideDiff,
     stepBackInspector,

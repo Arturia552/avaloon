@@ -1,32 +1,5 @@
 use super::*;
 
-const CODE_SESSION_ONLY_ACTIONS: &[&str] = &[
-    "merge",
-    "apply",
-    "test-and-merge",
-    "skip-test-and-merge",
-    "rebase",
-    "resolve",
-    "verify",
-    "review",
-    "stop-review",
-    "submit-findings",
-    "simplify",
-    "start",
-    "confirm-discussion",
-    "plan-discussion",
-    "stop-task",
-    "retry",
-    "new-task-session",
-    "pause",
-    "stop",
-    "resume",
-    "set-reviewer-config",
-    "wake-task",
-    "rollback-direct-task",
-    "promote-direct",
-];
-
 pub(super) fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
     let raw: Vec<String> = value?
         .as_array()?
@@ -35,22 +8,6 @@ pub(super) fn parse_scope_paths(value: Option<&Value>) -> Option<Vec<String>> {
         .map(str::to_owned)
         .collect();
     project::normalize_scope_paths(&raw)
-}
-
-fn ensure_native_direct_action_allowed(r: &Value, action: &str) -> Result<()> {
-    if session_read_only(r) && CODE_SESSION_ONLY_ACTIONS.contains(&action) {
-        bail!("原生对话会话不支持操作 {action}");
-    }
-    Ok(())
-}
-
-fn clear_stale_native_analysis_state(db: &Connection, session: &str) -> Result<()> {
-    db.execute(
-        "UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
-         WHERE requirement=? AND analysis_state IN ('queued','running')",
-        [session],
-    )?;
-    Ok(())
 }
 
 fn clear_stale_running_analysis_state(db: &Connection, session: &str) -> Result<()> {
@@ -174,7 +131,7 @@ pub(crate) fn request_for(
             rows(
                 db,
                 "SELECT DISTINCT s.id FROM sessions s JOIN messages m ON m.requirement=s.id
-            WHERE s.root=? AND s.read_only=0 AND s.analyzing=0 AND m.analysis_state='queued'",
+            WHERE s.root=? AND s.analyzing=0 AND m.analysis_state='queued'",
                 [&root],
             )
         })?;
@@ -216,13 +173,6 @@ pub(crate) fn request_for(
     } else {
         None
     };
-    let read_only = match action {
-        "discuss" => b.get("readOnly"),
-        "set-read-only" => b.get("readOnly").or_else(|| b.get("enabled")),
-        _ => None,
-    }
-    .map(|v| v.as_bool().context("只读模式必须为布尔值"))
-    .transpose()?;
     let request_gate = (!request_id.is_empty()).then(|| st.gate("request", request_id));
     let _request_guard = request_gate
         .as_ref()
@@ -380,7 +330,6 @@ pub(crate) fn request_for(
     let mut pending_delivery = None;
     let mut pending_simplification = None;
     let mut pending_review = None;
-    let mut existing_read_only = false;
     let mut board_events: Vec<board::BoardEvent> = Vec::new();
     let mut response_board_post: Option<board::BoardPost> = None;
     let mut response_woken_task: Option<String> = None;
@@ -391,12 +340,6 @@ pub(crate) fn request_for(
     {
         let expected = expected_val.as_i64().context("expectedRev 格式无效")?;
         ensure!(expected == 0, "会话状态已由其他设备更新，请刷新后重试");
-    }
-    if rid.is_empty() && action == "discuss" && read_only == Some(true) {
-        ensure!(
-            b.get("targetTaskId").is_none_or(Value::is_null),
-            "原生对话会话不支持指定任务"
-        );
     }
     if !rid.is_empty() {
         let r = if action == "delete" {
@@ -775,7 +718,6 @@ pub(crate) fn request_for(
             return snapshot_response(st, &root, b, device.is_some());
         }
         ensure!(r["state"] != "deleting", "正在清理工作区");
-        existing_read_only = session_read_only(&r);
         ensure!(
             r["state"] != "delivering"
                 && (r["state"] != "delivery_interrupted"
@@ -790,7 +732,6 @@ pub(crate) fn request_for(
                     )),
             "请先核对工作区的交付结果"
         );
-        ensure_native_direct_action_allowed(&r, action)?;
         if action == "rollback-direct-task" {
             let outcome = direct_ops::rollback_direct_task(st, &root, &s, b, request_id)?;
             drop(guard);
@@ -816,18 +757,6 @@ pub(crate) fn request_for(
                 !matches!(r["state"].as_str(), Some("merged" | "applied")),
                 "候选已交付"
             );
-        }
-        if action == "discuss" {
-            ensure!(
-                read_only.is_none_or(|mode| mode == existing_read_only),
-                "会话只读模式已变化，请刷新后重试"
-            );
-            if existing_read_only {
-                ensure!(
-                    b.get("targetTaskId").is_none_or(Value::is_null),
-                    "原生对话会话不支持指定任务"
-                );
-            }
         }
         if matches!(action, "apply" | "merge") {
             ensure!(
@@ -875,7 +804,7 @@ pub(crate) fn request_for(
                 Some(crate::AgentConfig::deserialize(raw).context("审查员配置格式无效")?)
             }
         }
-        "discuss" if rid.is_empty() && read_only != Some(true) => b
+        "discuss" if rid.is_empty() => b
             .get("reviewerConfig")
             .filter(|v| !v.is_null())
             .map(crate::AgentConfig::deserialize)
@@ -891,43 +820,21 @@ pub(crate) fn request_for(
             let expected = crate::SessionAgents::deserialize(&b["expectedAgents"])
                 .context("缺少有效的角色配置编辑基线")?;
             check_agent_baseline(&stored, &expected)?;
-            if existing_read_only {
-                ensure!(
-                    selection.lead.provider == stored.lead.provider,
-                    "已有会话不能切换代理引擎"
-                );
-            } else {
-                selection.check_providers(&stored)?;
-            }
+            selection.check_providers(&stored)?;
             edit_baseline = Some(expected);
         }
-        if existing_read_only {
-            let lead = agents
-                .as_ref()
-                .map_or(&stored.lead, |selection| &selection.lead);
-            st.agent
-                .validate_roles(Path::new(&root), std::iter::once(lead))?;
-        } else {
-            let saved = process::AgentSelection {
-                lead: stored.lead,
-                worker: Some(stored.worker),
-            };
-            let roles = agents.as_ref().unwrap_or(&saved).roles();
-            st.agent.validate_roles(Path::new(&root), roles)?;
-        }
+        let saved = process::AgentSelection {
+            lead: stored.lead,
+            worker: Some(stored.worker),
+        };
+        let roles = agents.as_ref().unwrap_or(&saved).roles();
+        st.agent.validate_roles(Path::new(&root), roles)?;
     } else if action == "discuss" {
-        if read_only == Some(true) {
-            if let Some(selection) = &agents {
-                st.agent
-                    .validate_roles(Path::new(&root), std::iter::once(&selection.lead))?;
-            }
-        } else {
-            let roles = agents
-                .iter()
-                .flat_map(process::AgentSelection::roles)
-                .chain(reviewer_config.as_ref());
-            st.agent.validate_roles(Path::new(&root), roles)?;
-        }
+        let roles = agents
+            .iter()
+            .flat_map(process::AgentSelection::roles)
+            .chain(reviewer_config.as_ref());
+        st.agent.validate_roles(Path::new(&root), roles)?;
     } else if let Some(reviewer) = &reviewer_config {
         st.agent
             .validate_roles(Path::new(&root), std::iter::once(reviewer))?;
@@ -935,8 +842,8 @@ pub(crate) fn request_for(
     st.write(&root, |db| {
         if rid.is_empty() {
             db.execute(
-                "INSERT INTO sessions(id,root,goal,base,branch,reviewer_enabled,read_only)
-                 VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO sessions(id,root,goal,base,branch,reviewer_enabled)
+                 VALUES(?,?,?,?,?,?)",
                 params![
                     s,
                     root,
@@ -944,7 +851,6 @@ pub(crate) fn request_for(
                     meta["head"].as_str(),
                     meta["branch"].as_str(),
                     b["reviewerEnabled"] == true,
-                    read_only.unwrap_or(false),
                 ],
             )?;
             if let Some(reviewer) = &reviewer_config {
@@ -968,52 +874,43 @@ pub(crate) fn request_for(
                 "会话状态已由其他设备更新，请刷新后重试"
             );
         }
-        ensure_native_direct_action_allowed(&r, action)?;
-        if matches!(action, "stop" | "pause")
+        let is_native_live = r["analyzing"] == 1
+            && st.is_native_analysis_live(&s, r["analysis"].as_str());
+        if matches!(action, "stop-analysis" | "stop" | "pause")
+            && !(action == "stop-analysis" && is_native_live)
             && let Some(token) = r["analysis"].as_str()
         {
             discarded_thread = coordinator::storage::discard_unconfirmed(db, &s, token)?;
         }
         match action {
             "discuss" => {
-                let is_native_direct = session_read_only(&r);
-                ensure!(
-                    read_only.is_none_or(|mode| mode == is_native_direct),
-                    "会话只读模式已变化，请刷新后重试"
-                );
                 let text = b["text"].as_str().unwrap_or("");
                 let explicit_target = b
                     .get("targetTaskId")
                     .filter(|v| !v.is_null())
                     .map(|v| v.as_str().context("目标任务 ID 无效"))
                     .transpose()?;
-                let target = if is_native_direct {
-                    ensure!(explicit_target.is_none(), "原生对话会话不支持指定任务");
-                    None
-                } else {
-                    let question = &r["question"];
-                    let choices = text.split("\n\n").next().unwrap_or("").trim();
-                    let target = explicit_target
-                        .or_else(|| {
-                            let id = question["targetTaskId"].as_str()?;
-                            let options = question["options"].as_array()?;
-                            (!choices.is_empty()
-                                && choices.lines().all(|line| {
-                                    let choice = line.trim().trim_start_matches("- ");
-                                    options.iter().any(|v| v == choice)
-                                }))
-                            .then_some(id)
-                        })
-                        .map(str::to_owned);
-                    if let Some(target) = target.as_deref() {
-                        ensure!(
-                            db.prepare("SELECT 1 FROM tasks WHERE id=? AND requirement=?")?
-                                .exists(params![target, s])?,
-                            "目标任务不属于当前会话"
-                        );
-                    }
-                    target
-                };
+                let question = &r["question"];
+                let choices = text.split("\n\n").next().unwrap_or("").trim();
+                let target = explicit_target
+                    .or_else(|| {
+                        let id = question["targetTaskId"].as_str()?;
+                        let options = question["options"].as_array()?;
+                        (!choices.is_empty()
+                            && choices.lines().all(|line| {
+                                let choice = line.trim().trim_start_matches("- ");
+                                options.iter().any(|v| v == choice)
+                            }))
+                        .then_some(id)
+                    })
+                    .map(str::to_owned);
+                if let Some(target) = target.as_deref() {
+                    ensure!(
+                        db.prepare("SELECT 1 FROM tasks WHERE id=? AND requirement=?")?
+                            .exists(params![target, s])?,
+                        "目标任务不属于当前会话"
+                    );
+                }
                 let (author_device, author_name) = resolve_author(db, b, device)?;
                 let mut queued_attachments = Vec::new();
                 if let Some(device) = device {
@@ -1137,7 +1034,7 @@ pub(crate) fn request_for(
                     author_name,
                     target_task_id: target.clone(),
                 };
-                if r["analyzing"] == 1 {
+                if is_native_live && target.is_none() {
                     match discuss_mode.unwrap_or(NativeDiscussMode::Queue) {
                         NativeDiscussMode::Queue => {
                             native_queue::enqueue(db, &enqueue_input)?;
@@ -1157,23 +1054,11 @@ pub(crate) fn request_for(
                                 crate::state::NativeInterruptOutcome::NotActive(
                                     crate::state::NativeInterruptTarget::Direct(input),
                                 ) => {
-                                    if let Some(token) = r["analysis"].as_str() {
-                                        discarded_thread =
-                                            coordinator::storage::discard_unconfirmed(
-                                                db, &s, token,
-                                            )?;
-                                    }
-                                    if is_native_direct {
-                                        clear_stale_native_analysis_state(db, &s)?;
-                                    } else {
-                                        clear_stale_running_analysis_state(db, &s)?;
-                                    }
-                                    let source = insert_native_input_to_message(
+                                    insert_native_input_to_message(
                                         db,
                                         &input,
-                                        native_queue::PromotedAnalysisState::Running,
+                                        native_queue::PromotedAnalysisState::Queued,
                                     )?;
-                                    analysis = Some((id(), source, process::runtime()?));
                                 }
                                 crate::state::NativeInterruptOutcome::NotActive(_) => {
                                     unreachable!("direct interrupt target returned non-direct variant")
@@ -1181,22 +1066,18 @@ pub(crate) fn request_for(
                             }
                         }
                     }
-                } else if is_native_direct {
-                    clear_stale_native_analysis_state(db, &s)?;
-                    let source = insert_native_input_to_message(
-                        db,
-                        &enqueue_input,
-                        native_queue::PromotedAnalysisState::Running,
-                    )?;
-                    analysis = Some((id(), source, process::runtime()?));
                 } else {
-                    let paused = orchestration_message_paused(db, &r, &s, target.as_deref())?;
+                    let paused = if r["analyzing"] == 0 {
+                        orchestration_message_paused(db, &r, &s, target.as_deref())?
+                    } else {
+                        false
+                    };
                     insert_native_input_to_message(
                         db,
                         &enqueue_input,
                         native_queue::PromotedAnalysisState::Queued,
                     )?;
-                    if !paused {
+                    if r["analyzing"] == 0 && !paused {
                         let source = db.query_row(
                             "UPDATE messages SET analysis_state='running',delivery_seq=(SELECT n+1 FROM sequence)
                              WHERE id=(SELECT min(id) FROM messages WHERE requirement=? AND analysis_state='queued')
@@ -1210,71 +1091,50 @@ pub(crate) fn request_for(
             }
             "promote-queued" => {
                 let queue_id = b["queueId"].as_i64().context("缺少队列消息标识")?;
-                let queued_target: Option<String> = db
-                    .prepare_cached(
-                        "SELECT target_task_id FROM native_queued_messages WHERE id=?1 AND requirement=?2",
+                ensure!(
+                    db.prepare_cached(
+                        "SELECT 1 FROM native_queued_messages WHERE id=?1 AND requirement=?2",
                     )?
-                    .query_row(params![queue_id, s], |row| row.get(0))
-                    .optional()?
-                    .context("待发送消息不存在或已处理")?;
-                let is_native_direct = session_read_only(&r);
+                    .exists(params![queue_id, s])?,
+                    "待发送消息不存在或已处理"
+                );
                 if r["analyzing"] == 1 {
-                    match st.notify_native_interrupt(
-                        &s,
-                        crate::state::NativeInterruptTarget::Queued(queue_id),
-                    ) {
-                        crate::state::NativeInterruptOutcome::Accepted { displaced_direct } => {
-                            if let Some(displaced) = displaced_direct {
-                                let (_, remapped) =
-                                    push_front_native_queue(db, &displaced, Some(queue_id))?;
-                                if let Some(new_id) = remapped
-                                    && new_id != queue_id
-                                {
-                                    st.remap_native_interrupt_queued_id(&s, queue_id, new_id);
+                    if is_native_live {
+                        match st.notify_native_interrupt(
+                            &s,
+                            crate::state::NativeInterruptTarget::Queued(queue_id),
+                        ) {
+                            crate::state::NativeInterruptOutcome::Accepted { displaced_direct } => {
+                                if let Some(displaced) = displaced_direct {
+                                    let (_, remapped) =
+                                        push_front_native_queue(db, &displaced, Some(queue_id))?;
+                                    if let Some(new_id) = remapped
+                                        && new_id != queue_id
+                                    {
+                                        st.remap_native_interrupt_queued_id(&s, queue_id, new_id);
+                                    }
                                 }
                             }
-                        }
-                        crate::state::NativeInterruptOutcome::NotActive(_) => {
-                            if !is_native_direct
-                                && orchestration_message_paused(
+                            crate::state::NativeInterruptOutcome::NotActive(_) => {
+                                native_queue::promote_to_message(
                                     db,
-                                    &r,
                                     &s,
-                                    queued_target.as_deref(),
+                                    queue_id,
+                                    native_queue::PromotedAnalysisState::Queued,
                                 )?
-                            {
-                                bail!("会话已暂停，请先恢复后再发送排队消息");
+                                .context("待发送消息不存在或已处理")?;
                             }
-                            if let Some(token) = r["analysis"].as_str() {
-                                discarded_thread =
-                                    coordinator::storage::discard_unconfirmed(db, &s, token)?;
-                            }
-                            if is_native_direct {
-                                clear_stale_native_analysis_state(db, &s)?;
-                            } else {
-                                clear_stale_running_analysis_state(db, &s)?;
-                            }
-                            let promoted = native_queue::promote_to_message(
-                                db,
-                                &s,
-                                queue_id,
-                                native_queue::PromotedAnalysisState::Running,
-                            )?
-                            .context("待发送消息不存在或已处理")?;
-                            analysis = Some((id(), promoted.message_id, process::runtime()?));
                         }
+                    } else {
+                        native_queue::promote_to_message(
+                            db,
+                            &s,
+                            queue_id,
+                            native_queue::PromotedAnalysisState::Queued,
+                        )?
+                        .context("待发送消息不存在或已处理")?;
                     }
                 } else {
-                    if !is_native_direct
-                        && orchestration_message_paused(db, &r, &s, queued_target.as_deref())?
-                    {
-                        bail!("会话已暂停，请先恢复后再发送排队消息");
-                    }
-                    if is_native_direct {
-                        clear_stale_native_analysis_state(db, &s)?;
-                    } else {
-                        clear_stale_running_analysis_state(db, &s)?;
-                    }
                     let promoted = native_queue::promote_to_message(
                         db,
                         &s,
@@ -1332,101 +1192,12 @@ pub(crate) fn request_for(
                 ensure!(!title.is_empty(), "标题不能为空");
                 db.execute("UPDATE sessions SET goal=? WHERE id=?", params![title, s])?;
             }
-            "set-read-only" => {
-                let mode = read_only.context("缺少只读模式设置")?;
-                if mode != session_read_only(&r) {
-                    let state = r["state"].as_str().unwrap_or("");
-                    let has_pending_analysis = db
-                        .prepare(
-                            "SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL",
-                        )?
-                        .exists([&s])?;
-                    let has_native_queued = db
-                        .prepare("SELECT 1 FROM native_queued_messages WHERE requirement=?")?
-                        .exists([&s])?;
-                    let has_active_tasks = db
-                        .prepare(
-                            "SELECT 1 FROM tasks WHERE requirement=? AND enabled=1 AND state IN ('running','waiting','sleeping')",
-                        )?
-                        .exists([&s])?;
-                    ensure!(
-                        r["analyzing"] == 0
-                            && r["plan"].is_null()
-                            && !st.is_busy(&s, "candidate")
-                            && !has_pending_analysis
-                            && !has_native_queued
-                            && !matches!(
-                                state,
-                                "running"
-                                    | "building"
-                                    | "delivering"
-                                    | "delivery_interrupted"
-                                    | "deleting"
-                                    | "handing_off"
-                                    | "handed_off"
-                            )
-                            && !has_active_tasks,
-                        "仅空闲且没有进行中的分析、计划或任务时可切换会话模式，请等待当前操作结束"
-                    );
-                    let has_candidate = r["candidate"]
-                        .as_str()
-                        .is_some_and(|candidate| !candidate.trim().is_empty());
-                    if mode {
-                        ensure!(
-                            !has_candidate || matches!(state, "merged" | "applied" | "completed"),
-                            "存在未交付的候选提交，请先合并或应用后再切回原生对话"
-                        );
-                    }
-                    let (next_branch, next_base) = if !mode
-                        && !has_candidate
-                        && (r["branch"].as_str().is_none_or(str::is_empty)
-                            || r["base"].as_str().is_none_or(str::is_empty))
-                    {
-                        match refresh_meta(st, &root) {
-                            Ok(meta) => (
-                                meta["branch"].as_str().unwrap_or_default().to_owned(),
-                                meta["head"].as_str().unwrap_or_default().to_owned(),
-                            ),
-                            Err(err) => {
-                                log::warn!("切入编排模式时刷新仓库分支基线失败: {err}");
-                                (
-                                    r["branch"].as_str().unwrap_or_default().to_owned(),
-                                    r["base"].as_str().unwrap_or_default().to_owned(),
-                                )
-                            }
-                        }
-                    } else {
-                        (
-                            r["branch"].as_str().unwrap_or_default().to_owned(),
-                            r["base"].as_str().unwrap_or_default().to_owned(),
-                        )
-                    };
-                    let next_state =
-                        if mode && !has_candidate && !matches!(state, "merged" | "applied") {
-                            "draft"
-                        } else {
-                            state
-                        };
-                    discarded_thread = coordinator::storage::reset_idle(db, &s)?;
-                    db.execute(
-                        "UPDATE sessions
-                         SET read_only=?1,
-                             state=?2,
-                             question=CASE WHEN ?1 THEN NULL ELSE question END,
-                             branch=?3,
-                             base=?4
-                         WHERE id=?5",
-                        params![mode, next_state, next_branch, next_base, s],
-                    )?;
-                }
-            }
             "set-reviewer-enabled" => {
                 let enabled = b["enabled"].as_bool().context("缺少审查员设置")?;
                 ensure!(!matches!(r["state"].as_str(), Some("merged" | "applied")), "候选已交付");
                 db.execute("UPDATE sessions SET reviewer_enabled=? WHERE id=?", params![enabled, s])?;
                 if enabled
                     && r["state"] == "artifact_ready"
-                    && !session_read_only(&r)
                     && r["plan"].is_null()
                     && r["analyzing"] == 0
                 {
@@ -1544,42 +1315,44 @@ pub(crate) fn request_for(
                 {
                     ensure!(expected == &r["analysis"], "当前分析已更新");
                 }
-                match st.pure_stop(&s) {
-                    crate::state::NativeInterruptOutcome::Accepted { displaced_direct } => {
-                        if let Some(displaced) = displaced_direct {
-                            push_front_native_queue(db, &displaced, None)?;
+                let mut stopped_via_pure_stop = false;
+                if is_native_live {
+                    match st.pure_stop(&s) {
+                        crate::state::NativeInterruptOutcome::Accepted { displaced_direct } => {
+                            if let Some(displaced) = displaced_direct {
+                                push_front_native_queue(db, &displaced, None)?;
+                            }
+                            stopped_via_pure_stop = true;
                         }
-                    }
-                    crate::state::NativeInterruptOutcome::NotActive(_) => {
-                        if let Some(token) = r["analysis"].as_str() {
-                            discarded_thread =
-                                coordinator::storage::discard_unconfirmed(db, &s, token)?;
-                        }
-                        db.execute(
-                            "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
-                            [&s],
-                        )?;
-                        if session_read_only(&r) {
-                            clear_stale_native_analysis_state(db, &s)?;
-                        } else {
-                            clear_stale_running_analysis_state(db, &s)?;
-                            db.execute(
-                                "UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed')
-                                 WHERE requirement=? AND rev=? AND candidate=? AND json_extract(submission,'$.status')='pending'",
-                                params![s, r["rev"], r["candidate"]],
-                            )?;
+                        crate::state::NativeInterruptOutcome::NotActive(_) => {
                             if let Some(token) = r["analysis"].as_str() {
-                                db.execute(
-                                    "UPDATE timeline SET event=json_set(event,'$.status','cancelled')
-                                     WHERE requirement=?1 AND task IS NULL AND attempt=?2
-                                       AND json_extract(event,'$.kind')='board_escalation'
-                                       AND json_extract(event,'$.status')='running'",
-                                    params![s, token],
-                                )?;
+                                discarded_thread =
+                                    coordinator::storage::discard_unconfirmed(db, &s, token)?;
                             }
                         }
-                        stop.push("analysis".to_owned());
                     }
+                }
+                if !stopped_via_pure_stop {
+                    db.execute(
+                        "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL WHERE id=?",
+                        [&s],
+                    )?;
+                    clear_stale_running_analysis_state(db, &s)?;
+                    db.execute(
+                        "UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed')
+                         WHERE requirement=? AND rev=? AND candidate=? AND json_extract(submission,'$.status')='pending'",
+                        params![s, r["rev"], r["candidate"]],
+                    )?;
+                    if let Some(token) = r["analysis"].as_str() {
+                        db.execute(
+                            "UPDATE timeline SET event=json_set(event,'$.status','cancelled')
+                             WHERE requirement=?1 AND task IS NULL AND attempt=?2
+                               AND json_extract(event,'$.kind')='board_escalation'
+                               AND json_extract(event,'$.status')='running'",
+                            params![s, token],
+                        )?;
+                    }
+                    stop.push("analysis".to_owned());
                 }
             }
             "stop-task" | "retry" | "new-task-session" => {
@@ -1922,9 +1695,9 @@ mod board_readonly_route_tests {
         let seeded = st.write_silent(|db| {
             db.execute("INSERT INTO projects(root) VALUES(?)", [&root])?;
             db.execute(
-                "INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only) VALUES
-                 ('s1',?,'主会话','running',1,'main','base',0),
-                 ('s_ro',?,'原生对话','draft',1,'main','base',1)",
+                "INSERT INTO sessions(id,root,goal,state,rev,branch,base) VALUES
+                 ('s1',?,'主会话','running',1,'main','base'),
+                 ('s_ro',?,'原生对话','draft',1,'main','base')",
                 [&root, &root],
             )?;
             board::create_post(

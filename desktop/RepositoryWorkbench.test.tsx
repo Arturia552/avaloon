@@ -108,7 +108,6 @@ function createMockTopbarEnv(options:{mobile?:boolean}={}){
   }));
   const peerRole=signal<PeerRole>('owner');
   const activeInspector=signal<RepoInspectorItem|null>(null);
-  const canInspectTasks=signal(true);
   const sessionAttention=signal<SessionBoardAttention>(makeAttention());
 
   const compact=signal(false);
@@ -135,7 +134,6 @@ function createMockTopbarEnv(options:{mobile?:boolean}={}){
     snapshot,
     peerRole,
     activeInspector,
-    canInspectTasks,
     sessionAttention
   };
 
@@ -159,7 +157,6 @@ function createMockTopbarEnv(options:{mobile?:boolean}={}){
     snapshot,
     peerRole,
     activeInspector,
-    canInspectTasks,
     sessionAttention,
     compact,
     terminalOpen,
@@ -209,13 +206,11 @@ test('desktop wide and narrow topbar grouping folds source and retro into more m
   expect(env.state.showDesktopMore()).toBe(true);
   expect(env.state.desktopTopbarItems()).toEqual(['repoMemory','terminal','remoteStatus','more']);
   expect(env.state.desktopMoreItems()).toEqual(['source']);
-  env.canInspectTasks.set(false);
   env.activeInspector.set({kind:'source'});
   expect(env.state.visibleInspector()).toEqual({kind:'source'});
   env.activeInspector.set({kind:'tasks'});
   expect(env.state.visibleInspector()).toBeNull();
   env.activeInspector.set(null);
-  env.canInspectTasks.set(true);
 
   // Narrow (compact) desktop keeps consistent structure: remoteStatus, repoMemory, more (source/terminal/retro), inspector.
   env.requirement.set('req-1');
@@ -264,16 +259,12 @@ test('mobile topbar promotes inspector into actions island and restricts MobileM
   expect(env.state.mobileActionsIslandItems()).toEqual(['inspector','more']);
   expect(env.state.mobileMoreItems()).toEqual(['repoMemory','terminal','handoff']);
 
-  // New empty session (no requirement) or read-only native dialog hides inspector and keeps only more.
+  // New empty session (no requirement) hides inspector and keeps only more.
   env.requirement.set('');
   expect(env.state.showMobileInspector()).toBe(false);
   expect(env.state.mobileActionsIslandItems()).toEqual(['more']);
 
   env.requirement.set('req-1');
-  env.canInspectTasks.set(false);
-  expect(env.state.showMobileInspector()).toBe(false);
-  expect(env.state.mobileActionsIslandItems()).toEqual(['more']);
-  env.canInspectTasks.set(true);
 
   // When memory/terminal/handoff are all unavailable, showMobileMore converges to false while inspector stays visible.
   env.hasOpenRepoMemory.set(false);
@@ -356,7 +347,6 @@ test('mobile composer sheets state integrates with back, notification reset, mod
   const newRequirementSeq=signal(0);
   const selectedRequirement=signal<Requirement|undefined>(makeRequirement({state:'running',executionState:'running'}));
   const editAgentOptions=signal(true);
-  const sessionReadOnly=signal(false);
   const terminalOpen=signal(false);
 
   const store={
@@ -365,8 +355,7 @@ test('mobile composer sheets state integrates with back, notification reset, mod
     requirement,
     newRequirementSeq,
     selectedRequirement,
-    editAgentOptions,
-    sessionReadOnly
+    editAgentOptions
   };
 
   const sheets=createMobileComposerSheetsState({
@@ -396,11 +385,7 @@ test('mobile composer sheets state integrates with back, notification reset, mod
   selectedRequirement.set(makeRequirement({rev:2,state:'running',executionState:'running'}));
   expect(sheets.optionsSheetOpen()).toBe(true);
 
-  // Switching to native dialog or delivered state automatically closes options sheet.
-  sessionReadOnly.set(true);
-  expect(sheets.optionsSheetOpen()).toBe(false);
-  sessionReadOnly.set(false);
-
+  // Switching to delivered state automatically closes options sheet.
   sheets.optionsSheetOpen.set(true);
   selectedRequirement.set(makeRequirement({state:'merged',executionState:'merged'}));
   expect(sheets.optionsSheetOpen()).toBe(false);

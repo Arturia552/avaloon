@@ -98,7 +98,7 @@ export function collapsedRepoTone(reqs:readonly Pick<Requirement,'state'>[]):Sem
   return best;
 }
 
-export function requirementInlineStatus(item:Pick<Requirement,'state'|'executionState'|'candidateReview'|'readOnly'>):string{
+export function requirementInlineStatus(item:Pick<Requirement,'state'|'executionState'|'candidateReview'>):string{
   switch(item.state){
     case 'merged':
     case 'applied':
@@ -417,7 +417,7 @@ function isMobileRunningRequirement(req:Requirement):boolean{
 type DraftPendingDecision='awaitingAnswer'|'awaitingConfirmation';
 
 function draftPendingDecisionStatus(req:Requirement,messages:readonly RepoMessage[]|undefined):DraftPendingDecision|null{
-  if(req.state!=='draft' || req.readOnly)return null;
+  if(req.state!=='draft')return null;
   if(req.question)return 'awaitingAnswer';
   if(!messages?.length)return null;
   for(let i=messages.length-1;i>=0;i--){
@@ -573,7 +573,6 @@ function sameSidebarRequirement(a:Requirement,b:Requirement):boolean{
     && a.candidateReview?.step===b.candidateReview?.step
     && (a.candidateReview?.findings?.length??0)===(b.candidateReview?.findings?.length??0)
     && a.candidateReview?.submission?.status===b.candidateReview?.submission?.status
-    && Boolean(a.readOnly)===Boolean(b.readOnly)
     && a.handoffToPc===b.handoffToPc
     && Boolean(a.question)===Boolean(b.question)
     && a.buildView?.stage===b.buildView?.stage
@@ -1944,13 +1943,11 @@ export function RepoSidebar(p:{
                                               const cur=item();
                                               peerStore.openHandoffDialog({mode:'transfer',sourcePcId:machineId,root,requirement:cur.id,candidate:cur.candidate});
                                             }}/>
-                                          <If when={!item().readOnly}>
-                                            <AppMenuItem size="sm" icon="branch" disabled={!canPatch()} label="仅投递补丁"
-                                              onSelect={()=>{
-                                                const cur=item();
-                                                peerStore.openHandoffDialog({mode:'patch',sourcePcId:machineId,root,requirement:cur.id,candidate:cur.candidate});
-                                              }}/>
-                                          </If>
+                                          <AppMenuItem size="sm" icon="branch" disabled={!canPatch()} label="仅投递补丁"
+                                            onSelect={()=>{
+                                              const cur=item();
+                                              peerStore.openHandoffDialog({mode:'patch',sourcePcId:machineId,root,requirement:cur.id,candidate:cur.candidate});
+                                            }}/>
                                         </>
                                       </If>
                                       <If when={handedOff() && machine().online}>

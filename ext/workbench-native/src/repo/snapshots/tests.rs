@@ -722,8 +722,8 @@ fn snapshot_exposes_direct_safety_view_and_updates_across_rollback_and_promote()
     st.write("root", |db| {
         db.execute("INSERT INTO projects VALUES('root')", [])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,state,read_only)
-             VALUES('s1','root','直改视图测试','main','base1','completed',0)",
+            "INSERT INTO sessions(id,root,goal,branch,base,state)
+             VALUES('s1','root','直改视图测试','main','base1','completed')",
             [],
         )?;
         db.execute(
@@ -894,9 +894,9 @@ fn snapshot_serializes_native_queue_interrupted_flag_and_monotonic_delta_cursors
     let (m1_id, q1_id, q2_id) = st.write("root", |db| {
         db.execute_batch(
             "INSERT INTO projects VALUES('root'),('other');
-             INSERT INTO sessions(id,root,goal,state,rev,branch,base,read_only,analyzing,analysis) VALUES
-               ('s-native','root','原生热接续测试','draft',0,'main','base',1,1,'att-1'),
-               ('s-other','other','他仓原生','draft',0,'main','base',1,0,NULL);",
+             INSERT INTO sessions(id,root,goal,state,rev,branch,base,analyzing,analysis) VALUES
+               ('s-native','root','原生热接续测试','draft',0,'main','base',1,'att-1'),
+               ('s-other','other','他仓原生','draft',0,'main','base',0,NULL);",
         )?;
         db.execute(
             "INSERT INTO messages(requirement,role,content,analysis_state,created_at)
@@ -1176,8 +1176,8 @@ fn snapshot_files_replace_rebuilds_and_clears_changed_files_while_keeping_legacy
     st.write("root", |db| {
         db.execute("INSERT INTO projects VALUES('root')", [])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,state,read_only)
-             VALUES('s1','root','文件替换测试','main','base1','running',0)",
+            "INSERT INTO sessions(id,root,goal,branch,base,state)
+             VALUES('s1','root','文件替换测试','main','base1','running')",
             [],
         )?;
         db.execute(
@@ -1360,8 +1360,8 @@ fn snapshot_files_replace_preserves_direct_safety_semantics() -> Result<()> {
     st.write("root", |db| {
         db.execute("INSERT INTO projects VALUES('root')", [])?;
         db.execute(
-            "INSERT INTO sessions(id,root,goal,branch,base,state,read_only)
-             VALUES('s1','root','直改替换视图测试','main','base1','completed',0)",
+            "INSERT INTO sessions(id,root,goal,branch,base,state)
+             VALUES('s1','root','直改替换视图测试','main','base1','completed')",
             [],
         )?;
         db.execute(

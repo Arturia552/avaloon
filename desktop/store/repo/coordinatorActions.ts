@@ -22,10 +22,6 @@ import {
 
 const isDeliveryAction=(name:string)=>['merge','apply','rebase','resolve','simplify','test-and-merge','skip-test-and-merge'].includes(name);
 
-const readOnlyBlockedActions=new Set([
-  'verify','continue-verification','new-task-session','retry','start','resume','pause','stop','stop-task','review','stop-review','confirm-discussion','plan-discussion','rollback-direct-task','promote-direct'
-]);
-
 function sameBoardPostAttachments(a:BoardPost['attachments'],b:BoardPost['attachments']):boolean{
   if(a===b)return true;
   const la=a?.length??0,lb=b?.length??0;
@@ -69,8 +65,6 @@ export type CoordinatorActionsDeps={
   selectedRequirement:()=>Requirement|undefined;
   savedMessages:()=>RepoMessage[];
   sessionTasksById:()=>ReadonlyMap<string,TaskRow>;
-  sessionReadOnly:()=>boolean;
-  sessionModeError:(enabled?:boolean)=>string;
   activeQuestion:()=>Requirement['question'];
   questionKey:()=>string;
   reviewerEnabled:()=>boolean;
@@ -96,7 +90,6 @@ export type CoordinatorActionsDeps={
   storeSnapshot:(root:string,next:RepoSnapshot,syncNative?:boolean)=>void;
   patchStoredSnapshot:(root:string,patch:(snap:RepoSnapshot)=>RepoSnapshot)=>void;
   refresh:(topic?:string)=>Promise<void>;
-  closeNonSourceInspector:()=>void;
   selectRequirement:(root:string,rid:string,tokens?:string[])=>Promise<void>;
   draftKey:()=>string;
   drafts:Signal<Record<string,string>>;
@@ -112,7 +105,6 @@ export type CoordinatorActionsDeps={
   agentDrafts:Signal<Record<string,{selection:AgentSelection;expectedAgents?:SessionAgents}>>;
   draftReviewers:Signal<Record<string,boolean>>;
   draftReviewerConfigs:Signal<Record<string,AgentConfig|null>>;
-  draftReadOnly:Signal<Record<string,boolean>>;
   imagePreviews:Signal<Record<string,string>>;
   messagePreviews:Signal<Record<string,string>>;
   pruneDraftPreviews:()=>void;
@@ -123,15 +115,15 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
   const {
     request,mobile,isRemotePeer,isClosed,notify,activeRepo,requirement,snapshots,
     workspacesRepo,workspacesError,diffFilePickerOpen,deliveryError,setStatus,snapshot,repo,
-    selectedRequirement,savedMessages,sessionTasksById,sessionReadOnly,sessionModeError,
+    selectedRequirement,savedMessages,sessionTasksById,
     activeQuestion,questionKey,reviewerEnabled,readOnly,busy,isDisconnected,getNavigation,
     getFederation,acceptedStops,answeredQuestions,pending,pendingQueued,clearPending,
     clearPendingQueued,setInterruptingPending,runAction,runUnrestrictedAction,snapshotCursor,
     requestCoordinatorSnapshot,ingestRepoSnapshot,storeSnapshot,patchStoredSnapshot,refresh,
-    closeNonSourceInspector,selectRequirement,draftKey,drafts,draftFiles,draftTasks,
+    selectRequirement,draftKey,drafts,draftFiles,draftTasks,
     discussionRetries,setDraftTask,removeDraftTask,setComposerError,persistDrafts,
     bumpFillDraftSeq,focusComposerAtPos,agentDrafts,draftReviewers,draftReviewerConfigs,
-    draftReadOnly,imagePreviews,messagePreviews,pruneDraftPreviews,loadAttachmentPreview
+    imagePreviews,messagePreviews,pruneDraftPreviews,loadAttachmentPreview
   }=deps;
 
   const retries=new Map<string,CoordinatorRetry>();
@@ -139,7 +131,6 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
   let nextOptimisticQueueId=-1;
 
   function submitFindings(target:CandidateReviewTarget,findingIds:readonly string[]){
-    if(sessionReadOnly())return Promise.resolve(false);
     const sortedIds=[...findingIds].sort();
     if(!sortedIds.length)return Promise.resolve(false);
     const key=draftKey();
@@ -199,7 +190,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     return coordinatorAction(actionName,text,{task,attachments,candidate});
   }
   function sendDiscussion(text:string,attachments:string[],questionTaskId?:string|null,mode?:NativeDiscussMode){
-    if(!sessionReadOnly() && questionTaskId && draftTasks()[draftKey()]?.id!==questionTaskId){
+    if(questionTaskId && draftTasks()[draftKey()]?.id!==questionTaskId){
       const task=sessionTasksById().get(questionTaskId);
       setDraftTask(questionTaskId,task?getTaskSpec(task).title:questionTaskId);
     }
@@ -216,10 +207,9 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     task?:string;attachments?:string[];candidate?:string;discussionMessage?:number;mode?:NativeDiscussMode
   }){
     const isDelivery=isDeliveryAction(actionName);
-    if(sessionReadOnly() && (isDelivery || readOnlyBlockedActions.has(actionName)))return Promise.resolve(false);
     const isDiscuss=actionName==='discuss';
     const key=draftKey();
-    const sentTask=isDiscuss && !sessionReadOnly()?draftTasks()[key]:undefined;
+    const sentTask=isDiscuss?draftTasks()[key]:undefined;
     let optimisticQueuedId='';
     let optimisticInterruptKey='';
     return runAction({action:actionName,root:activeRepo(),id:requirement(),task},async()=>{
@@ -245,9 +235,10 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
       }
       const useExpectedRev=!!rid && snapReq?.rev!==undefined && !['stop','stop-analysis','stop-task','stop-review','pause'].includes(actionName);
       const newDiscussion=isDiscuss && !rid;
-      const readOnlyMode=isDiscuss && sessionReadOnly();
-      const discussMode:NativeDiscussMode|undefined=isDiscuss?mode:undefined;
-      const liveAnalysis=isDiscuss && !!rid && (snapReq?.state==='planning' || !!snapReq?.interrupting);
+      const liveAnalysis=isDiscuss && !!rid && (snapReq?.nativeLive!==undefined
+        ? (snapReq.nativeLive && !sentTask)
+        : (snapReq?.state==='planning' || !!snapReq?.interrupting));
+      const discussMode:NativeDiscussMode|undefined=liveAnalysis?mode:undefined;
       const optimisticQueue=liveAnalysis && discussMode!=='interrupt';
       const optimisticInterrupt=liveAnalysis && discussMode==='interrupt';
       const wireAttachments=attachments?.length
@@ -255,9 +246,9 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         : undefined;
       const agentDraft=isDiscuss?agentDrafts()[key]:undefined;
       const wireAgents=newDiscussion
-        ? (readOnlyMode?{lead:(agentDraft?.selection??defaultAgents).lead,worker:null}:(agentDraft?.selection??defaultAgents))
+        ? (agentDraft?.selection??defaultAgents)
         : agentDraft?.selection;
-      const draftReviewerConfig=newDiscussion && !readOnlyMode
+      const draftReviewerConfig=newDiscussion
         ? normalizeAgentConfig(draftReviewerConfigs()[current.root])
         : null;
       const body={
@@ -275,10 +266,9 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         ...(['stop-task','retry','new-task-session'].includes(actionName)?{attempt:(task?(sessionTasksById().get(task)??snap?.tasks.find(row=>row.id===task)):undefined)?.current_attempt}:{}),
         ...(wireAgents?{agents:wireAgents}:{}),
         ...(rid && agentDraft?{expectedAgents:agentDraft.expectedAgents}:{}),
-        ...(isDiscuss && (readOnlyMode || snapReq?.readOnly!==undefined)?{readOnly:readOnlyMode}:{}),
         ...(discussMode?{mode:discussMode}:{}),
         ...(newDiscussion?{
-          ...(!readOnlyMode && reviewerEnabled()?{reviewerEnabled:true}:{}),
+          ...(reviewerEnabled()?{reviewerEnabled:true}:{}),
           ...(draftReviewerConfig?{reviewerConfig:draftReviewerConfig}:{})
         }:{}),
         action:actionName,
@@ -379,11 +369,6 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
           }
         }
         if(sentTask && draftTasks()[key]===sentTask)removeDraftTask(key);
-        if(newDiscussion && draftReadOnly()[current.root]!==undefined){
-          const remaining={...draftReadOnly()};
-          delete remaining[current.root];
-          draftReadOnly.set(remaining);
-        }
         if(newDiscussion && draftReviewers()[current.root]){
           const remaining={...draftReviewers()};
           delete remaining[current.root];
@@ -403,9 +388,6 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         if(visit!==getNavigation() || activeRepo()!==current.root || requirement()!==rid)return;
         if(nextReq!==rid)diffFilePickerOpen.set(false);
         requirement.set(nextReq);
-        if(next.requirements.find(r=>r.id===nextReq)?.readOnly
-          && !next.tasks.some(t=>t.requirement===nextReq)
-          && !(next.boardPosts??[]).some(p=>p.requirement===nextReq))closeNonSourceInspector();
         setStatus('');
         deliveryError.set(null);
       });
@@ -526,12 +508,13 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
     if(!root || !rid || !selected || readOnly() || isDisconnected())return Promise.resolve(false);
     if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
+    if(!(selected.queuedMessages??[]).some(item=>item.id===queueId))return Promise.resolve(false);
     const key=draftKey(),visit=getNavigation();
     let markedInterrupt=false;
     return runAction({action:'promote-queued',root,id:rid,task:String(queueId)},async()=>{
       const prev=snapshots()[root];
       const latestReq=prev?.requirements.find(r=>r.id===rid)??selected;
-      if(latestReq.state==='planning' || !!latestReq.interrupting){
+      if((latestReq.nativeLive ?? latestReq.state==='planning') || !!latestReq.interrupting){
         markedInterrupt=true;
         setInterruptingPending(key,1);
       }
@@ -567,8 +550,9 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
     if(!root || !rid || !selected || readOnly() || isDisconnected())return Promise.resolve(false);
     if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
-    const key=draftKey(),visit=getNavigation();
     const fallbackItem=(selected.queuedMessages??[]).find(item=>item.id===queueId);
+    if(!fallbackItem)return Promise.resolve(false);
+    const key=draftKey(),visit=getNavigation();
     return runAction({action:'recall-queued',root,id:rid,task:String(queueId)},async()=>{
       const prev=snapshots()[root];
       try{
@@ -585,8 +569,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
             ...(fallbackItem.targetTaskId?{targetTaskId:fallbackItem.targetTaskId}:{})
           }
           : undefined);
-        const nextReq=next.requirements.find(r=>r.id===rid)??selected;
-        const recalledTaskId=!nextReq.readOnly?(recalled?.targetTaskId?.trim() || ''):'';
+        const recalledTaskId=recalled?.targetTaskId?.trim() || '';
         const recalledTask=recalledTaskId
           ? next.tasks.find(t=>t.id===recalledTaskId && t.requirement===rid)
           : undefined;
@@ -612,6 +595,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
     if(!root || !rid || !selected || readOnly() || isDisconnected())return Promise.resolve(false);
     if(!Number.isSafeInteger(queueId) || queueId<=0)return Promise.resolve(false);
+    if(!(selected.queuedMessages??[]).some(item=>item.id===queueId))return Promise.resolve(false);
     const key=draftKey(),visit=getNavigation();
     return runAction({action:'delete-queued',root,id:rid,task:String(queueId)},async()=>{
       const prev=snapshots()[root];
@@ -644,7 +628,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     }
   ):Promise<boolean>{
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
-    if(!root || !rid || !selected || readOnly() || sessionReadOnly() || isDisconnected())return Promise.resolve(false);
+    if(!root || !rid || !selected || readOnly() || isDisconnected())return Promise.resolve(false);
     const exec=selected.executionState??selected.state;
     if(exec==='merged' || exec==='applied')return Promise.resolve(false);
     const key=draftKey(),visit=getNavigation();
@@ -686,19 +670,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     );
   }
 
-  function setSessionReadOnly(enabled:boolean){
-    if(!activeRepo() || busy() || isDisconnected() || sessionModeError(enabled))return Promise.resolve(false);
-    if(!requirement()){
-      batch(()=>{
-        draftReadOnly.set({...draftReadOnly(),[activeRepo()]:enabled});
-        if(enabled)closeNonSourceInspector();
-      });
-      return Promise.resolve(true);
-    }
-    return setSessionOption('set-read-only',{readOnly:enabled});
-  }
   function setReviewerEnabled(enabled:boolean){
-    if(sessionReadOnly())return Promise.resolve(false);
     if(!requirement()){
       draftReviewers.set({...draftReviewers(),[activeRepo()]:enabled});
       return;
@@ -706,7 +678,6 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     return setSessionOption('set-reviewer-enabled',{enabled});
   }
   function setReviewerConfig(config:AgentConfig|null){
-    if(sessionReadOnly())return Promise.resolve(false);
     const normalized=normalizeAgentConfig(config);
     if(!requirement()){
       const root=activeRepo();
@@ -720,7 +691,6 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     return setSessionOption('set-reviewer-config',{reviewerConfig:normalized});
   }
   function setSkipVerification(skip:boolean|{module?:boolean;full?:boolean}){
-    if(sessionReadOnly())return Promise.resolve(false);
     const setting:{module?:boolean;full?:boolean}=typeof skip==='boolean'
       ? {module:skip,full:skip}
       : {
@@ -736,17 +706,17 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     return setSessionOption('set-skip-verification',setting,scope);
   }
   function setSessionOption(
-    action:'set-read-only'|'set-skip-verification'|'set-reviewer-enabled'|'set-reviewer-config',
-    setting:{readOnly:boolean}|{module?:boolean;full?:boolean}|{enabled:boolean}|{reviewerConfig:AgentConfig|null},
+    action:'set-skip-verification'|'set-reviewer-enabled'|'set-reviewer-config',
+    setting:{module?:boolean;full?:boolean}|{enabled:boolean}|{reviewerConfig:AgentConfig|null},
     task?:string
   ){
     const root=activeRepo(),rid=requirement();
     const selected=selectedRequirement();
     if(!root || !rid || !selected)return Promise.resolve(false);
     const exec=selected.executionState??selected.state;
-    if(action!=='set-read-only' && (exec==='merged' || exec==='applied'))return Promise.resolve(false);
+    if(exec==='merged' || exec==='applied')return Promise.resolve(false);
     const key=draftKey(),visit=getNavigation();
-    const sendExpectedRev=action==='set-read-only' || !!getFederation()?.optimisticLock?.();
+    const sendExpectedRev=!!getFederation()?.optimisticLock?.();
     return runAction({action,root,id:rid,...(task?{task}:{})},async()=>{
       const prev=snapshots()[root];
       try{
@@ -885,7 +855,6 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     recallQueuedMessage,
     deleteQueuedMessage,
     wakeTask,
-    setSessionReadOnly,
     setReviewerEnabled,
     setReviewerConfig,
     setSkipVerification,

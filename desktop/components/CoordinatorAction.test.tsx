@@ -93,17 +93,8 @@ test('restart sleeping recovery banner hides on non-stopped, read-only, or hande
     [makeTask({id:'t-stopped',state:'stopped'})]
   ).visible).toBe(false);
   expect(getRestartSleepingRecoveryState(
-    makeRequirement({readOnly:true,sleepingCount:1,restartSleepingRecovery:true}),
-    tasks
-  ).visible).toBe(false);
-  expect(getRestartSleepingRecoveryState(
     makeRequirement({handoffToPc:'pc-2',sleepingCount:1,restartSleepingRecovery:true}),
     tasks
-  ).visible).toBe(false);
-  expect(getRestartSleepingRecoveryState(
-    makeRequirement({sleepingCount:1,restartSleepingRecovery:true}),
-    tasks,
-    {sessionReadOnly:true}
   ).visible).toBe(false);
 
   // Viewer read-only mode keeps banner informational without resume button.

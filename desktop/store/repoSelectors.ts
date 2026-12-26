@@ -116,30 +116,30 @@ export function isTaskActive(state:string|undefined):boolean{
 
 export function canWakeSleepingTask(
   task:Pick<TaskRow,'enabled'|'state'>|null|undefined,
-  req:Pick<Requirement,'state'|'executionState'|'readOnly'|'handoffToPc'>|null|undefined
+  req:Pick<Requirement,'state'|'executionState'|'handoffToPc'>|null|undefined
 ):boolean{
   if(!task || !task.enabled || task.state!=='sleeping')return false;
-  if(!req || req.readOnly || isRequirementHandedOff(req))return false;
+  if(!req || isRequirementHandedOff(req))return false;
   const exec=req.executionState??req.state;
   return exec!=='merged' && exec!=='applied';
 }
 
 export function canRollbackDirectTask(
   task:Pick<TaskRow,'enabled'|'view'>|null|undefined,
-  req:Pick<Requirement,'state'|'executionState'|'readOnly'|'handoffToPc'>|null|undefined
+  req:Pick<Requirement,'state'|'executionState'|'handoffToPc'>|null|undefined
 ):boolean{
   if(!task || !task.enabled || !task.view?.directSafety?.canRollback)return false;
-  if(!req || req.readOnly || isRequirementHandedOff(req))return false;
+  if(!req || isRequirementHandedOff(req))return false;
   const exec=req.executionState??req.state;
   return exec!=='merged' && exec!=='applied' && exec!=='building' && exec!=='delivering';
 }
 
 export function canPromoteDirectTask(
   task:Pick<TaskRow,'enabled'|'view'>|null|undefined,
-  req:Pick<Requirement,'state'|'executionState'|'readOnly'|'handoffToPc'>|null|undefined
+  req:Pick<Requirement,'state'|'executionState'|'handoffToPc'>|null|undefined
 ):boolean{
   if(!task || !task.enabled || !task.view?.directSafety?.canPromote)return false;
-  if(!req || req.readOnly || isRequirementHandedOff(req))return false;
+  if(!req || isRequirementHandedOff(req))return false;
   const exec=req.executionState??req.state;
   return exec!=='merged' && exec!=='applied' && exec!=='building' && exec!=='delivering' && exec!=='running';
 }
@@ -150,7 +150,7 @@ function allEnabledTasksComplete(req:Requirement,tasks:TaskRow[]){
 }
 
 export function canResumeRequirement(req:Requirement|undefined,tasks:TaskRow[]){
-  if(!req || req.readOnly || req.question?.mergeCandidate || req.canResume===false)return false;
+  if(!req || req.question?.mergeCandidate || req.canResume===false)return false;
   if(req.state!=='paused' && req.state!=='stopped')return false;
   return req.canResume??!tasks.some(t=>t.requirement===req.id && t.enabled && t.state==='resume_failed');
 }
@@ -382,12 +382,11 @@ export function isRequirementHandedOff(req:Pick<Requirement,'state'|'handoffToPc
 }
 
 export function canSimplifyCandidate(req:Requirement|undefined){
-  return !req?.readOnly && !!req?.candidate && req.state==='artifact_ready' && !req.question;
+  return !!req?.candidate && req.state==='artifact_ready' && !req.question;
 }
 
 export function canReviewCandidate(req:Requirement|undefined){
-  return !req?.readOnly
-    && !!req?.candidate
+  return !!req?.candidate
     && req.state==='artifact_ready'
     && (req.executionState??req.state)==='artifact_ready'
     && !req.plan
@@ -421,7 +420,7 @@ export function skipFullVerificationOf(
 }
 
 export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{primary:'merge'|'apply'|null;reason:string}{
-  if(req?.readOnly || !req?.candidate || req.state!=='artifact_ready' || !repo)return {primary:null,reason:''};
+  if(!req?.candidate || req.state!=='artifact_ready' || !repo)return {primary:null,reason:''};
   if(!req.branch)return {primary:null,reason:'未关联目标分支，无法合并或应用到工作区'};
   if(repo.branch!==req.branch)return {primary:null,reason:'请切换到目标分支 '+req.branch};
   if(repo.changes.length)return {primary:'apply',reason:'有 '+repo.changes.length+' 项未提交改动，可将候选应用到工作区'};
@@ -441,7 +440,6 @@ export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{
 const candidateConflictError=/^(?:候选合并(?:失败|冲突)|解决合并冲突失败|已达冲突解决上限|冲突(?:文件|解决)|请显式暂存已解决的冲突文件)|CONFLICT/i;
 
 export function hasCandidateConflict(req:Requirement|undefined,tasks?:TaskRow[]):boolean{
-  if(req?.readOnly)return false;
   if(req?.state==='integration_conflict')return true;
   if(req?.state!=='failed' || req.candidate)return false;
   if(req.error)return candidateConflictError.test(req.error);
@@ -449,12 +447,12 @@ export function hasCandidateConflict(req:Requirement|undefined,tasks?:TaskRow[])
 }
 
 export function canResumeCandidate(req:Requirement|undefined,tasks:TaskRow[]){
-  return req?.state==='stopped' && !req.readOnly && canResumeRequirement(req,tasks)
+  return req?.state==='stopped' && canResumeRequirement(req,tasks)
     && (!!req.candidate || allEnabledTasksComplete(req,tasks));
 }
 
 export function shouldShowCandidate(req:Requirement|undefined,tasks:TaskRow[]){
-  return !!req && !req.readOnly && ((req.executionState??req.state)==='building' || !!req.candidate
+  return !!req && ((req.executionState??req.state)==='building' || !!req.candidate
     || hasCandidateConflict(req,tasks) || canResumeCandidate(req,tasks));
 }
 
@@ -649,10 +647,10 @@ export function isWatchdogPausePost(post:Pick<BoardPost,'authorKind'|'body'>):bo
 }
 
 export function isWatchdogPausedRequirement(
-  req:Pick<Requirement,'state'|'error'|'readOnly'|'handoffToPc'>|null|undefined,
+  req:Pick<Requirement,'state'|'error'|'handoffToPc'>|null|undefined,
   boardPosts?:readonly BoardPost[]
 ):boolean{
-  if(!req || req.readOnly || isRequirementHandedOff(req))return false;
+  if(!req || isRequirementHandedOff(req))return false;
   if(req.state!=='paused')return false;
   if(req.error && WATCHDOG_PAUSE_PATTERN.test(req.error))return true;
   if(!boardPosts?.length)return false;
@@ -693,12 +691,12 @@ const EMPTY_BOARD_ATTENTION:SessionBoardAttention={
 };
 
 export function getSessionBoardAttention(
-  req:Pick<Requirement,'id'|'state'|'error'|'readOnly'|'handoffToPc'>|null|undefined,
+  req:Pick<Requirement,'id'|'state'|'error'|'handoffToPc'>|null|undefined,
   tasks:readonly TaskRow[]=[],
   boardPosts:readonly BoardPost[]=[],
   messages:readonly Pick<RepoMessage,'requirement'|'role'|'content'|'createdAt'>[]=[]
 ):SessionBoardAttention{
-  if(!req || req.readOnly || isRequirementHandedOff(req) || TERMINAL_ATTENTION_STATES.has(req.state)){
+  if(!req || isRequirementHandedOff(req) || TERMINAL_ATTENTION_STATES.has(req.state)){
     return EMPTY_BOARD_ATTENTION;
   }
   const reqPosts=boardPosts.filter(post=>post.requirement===req.id);

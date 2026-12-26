@@ -12,7 +12,6 @@ CREATE TABLE sessions(
     candidate_run TEXT, reviewer_enabled INTEGER NOT NULL DEFAULT 0,
     handoff_to_pc TEXT, handoff_from_pc TEXT,
     analysis_started_at INTEGER,
-    read_only INTEGER NOT NULL DEFAULT 0,
     reviewer_config TEXT,
     skip_module_verification INTEGER NOT NULL DEFAULT 0,
     skip_full_verification INTEGER NOT NULL DEFAULT 0

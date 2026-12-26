@@ -67,7 +67,6 @@ export type ComposerPredictRequirementSummary={
   rev?:number;
   state:string;
   executionState?:string;
-  readOnly?:boolean;
   stopping?:boolean;
   plan?:string|null;
   error?:string|null;
@@ -268,7 +267,6 @@ export function buildPredictionFingerprint(input:PredictionFingerprintInput):str
     req?.rev??null,
     req?.state??'',
     req?.executionState??'',
-    Boolean(req?.readOnly),
     req?.candidate??'',
     req?.plan?hashText(req.plan):'',
     req?.error?hashText(req.error):'',

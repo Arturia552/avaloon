@@ -29,7 +29,6 @@ export type DirectOpsDeps={
   enabledSessionTasks:()=>TaskRow[];
   sessionTasksById:()=>ReadonlyMap<string,TaskRow>;
   readOnly:()=>boolean;
-  sessionReadOnly:()=>boolean;
   isDisconnected:()=>boolean;
   draftKey:()=>string;
   getNavigation:()=>number;
@@ -46,7 +45,7 @@ export type DirectOpsDeps={
 export function createDirectOpsController(deps:DirectOpsDeps){
   const {
     isClosed,notify,activeRepo,requirement,snapshots,selectedRequirement,
-    enabledSessionTasks,sessionTasksById,readOnly,sessionReadOnly,isDisconnected,
+    enabledSessionTasks,sessionTasksById,readOnly,isDisconnected,
     draftKey,getNavigation,setStatus,runAction,snapshotCursor,requestCoordinatorSnapshot,
     storeSnapshot,refresh
   }=deps;
@@ -87,7 +86,7 @@ export function createDirectOpsController(deps:DirectOpsDeps){
   ):Promise<boolean>{
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
     const taskRef=taskId.trim();
-    if(!root || !rid || !selected || !taskRef || readOnly() || sessionReadOnly() || isDisconnected())return false;
+    if(!root || !rid || !selected || !taskRef || readOnly() || isDisconnected())return false;
     const taskRow=sessionTasksById().get(taskRef);
     const safety=taskRow?.view?.directSafety;
     const force=Boolean(opts?.force);
@@ -203,7 +202,7 @@ export function createDirectOpsController(deps:DirectOpsDeps){
     skipConfirm?:boolean;
   }):Promise<boolean>{
     const root=activeRepo(),rid=requirement(),selected=selectedRequirement();
-    if(!root || !rid || !selected || readOnly() || sessionReadOnly() || isDisconnected())return false;
+    if(!root || !rid || !selected || readOnly() || isDisconnected())return false;
     const singleTask=opts?.task?.trim() || undefined;
     const taskList=opts?.tasks?.map(item=>item.trim()).filter(Boolean);
     if(!opts?.skipConfirm && deps.confirm){

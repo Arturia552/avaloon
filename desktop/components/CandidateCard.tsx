@@ -152,7 +152,7 @@ export function CandidateCard(p:CandidateCardProps){
   });
   const hasSecondaryActions=computed(()=>{
     const current=req();
-    if(!current || current.readOnly || hasConflict())return false;
+    if(!current || hasConflict())return false;
     const exec=execution();
     if(current.state==='delivery_interrupted' || exec==='delivery_interrupted')return true;
     return current.state==='artifact_ready' && exec==='artifact_ready' && !!current.candidate;
@@ -416,7 +416,7 @@ export function CandidateCard(p:CandidateCardProps){
               }>
                 <View style={{flexShrink:0}}>
                   <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={touch()}
-                    disabled={r.sessionReadOnly()} label="停止"/>
+                    label="停止"/>
                 </View>
               </If>
             </View>

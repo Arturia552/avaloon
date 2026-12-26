@@ -192,8 +192,6 @@ pub struct RequirementSummary {
     pub state: String,
     /// Optional background execution state string.
     pub execution_state: Option<String>,
-    /// Whether this session is in read-only analysis mode.
-    pub read_only: bool,
     /// Whether this session is handing off or handed off to another PC.
     pub handed_off: bool,
     /// Whether an active non-merge question is waiting for an answer.
@@ -1373,7 +1371,7 @@ fn classify_attention(req: &Value) -> Option<(u8, &'static str, &'static str)> {
     if state == "ready" {
         return Some((2, "待确认计划", "warning"));
     }
-    if !is_js_truthy(req.get("readOnly")) && state == "artifact_ready" {
+    if state == "artifact_ready" {
         return Some((3, "待审查合并", "success"));
     }
     if matches!(
@@ -1433,7 +1431,6 @@ fn build_repo_summary(pc_id: &str, root: &str, snap: &Value) -> RepoSnapshotSumm
         {
             running_count += 1;
         }
-        let read_only = is_js_truthy(req.get("readOnly"));
         let handed_off = is_requirement_handed_off(req);
         let has_question = req
             .get("question")
@@ -1452,7 +1449,6 @@ fn build_repo_summary(pc_id: &str, root: &str, snap: &Value) -> RepoSnapshotSumm
             goal,
             state,
             execution_state,
-            read_only,
             handed_off,
             has_question,
             candidate,

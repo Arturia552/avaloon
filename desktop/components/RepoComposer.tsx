@@ -189,7 +189,7 @@ export function RepoComposer(p:{
 
   const req=()=>r.selectedRequirement();
   const execution=()=>req()?.executionState??req()?.state;
-  const canSelectTask=computed(()=>!r.readOnly() && !r.sessionReadOnly() && r.enabledSessionTasks().length>0);
+  const canSelectTask=computed(()=>!r.readOnly() && r.enabledSessionTasks().length>0);
   const canAddContent=computed(()=>!r.picking() && !r.busy() && !r.disconnected());
   const canOpenAddMenu=computed(()=>(!r.mobile || lifecycle()==='active') &&
     !r.picking() && (canAddContent() || canSelectTask()));
@@ -234,9 +234,15 @@ export function RepoComposer(p:{
     if(!touch)return isCompactChip()?{top:3,bottom:3,left:2,right:0}:undefined;
     return {top:4,bottom:4,left:2,right:0};
   };
-  const draftTask=()=>r.sessionReadOnly()?undefined:r.draftTask();
+  const draftTask=()=>r.draftTask();
   const hasDraft=computed(()=>!!r.draftValue().trim() || attachments().length>0 || codeRefs().length>0 || optionLabels().length>0);
-  const nativeLive=computed(()=>!!r.requirement() && (req()?.state==='planning' || r.interrupting()));
+  const nativeLive=computed(()=>{
+    if(!r.requirement())return false;
+    const current=req();
+    return current?.nativeLive!==undefined
+      ? (current.nativeLive && !draftTask())
+      : (current?.state==='planning' || r.interrupting());
+  });
   const nativeQueueMode=computed(()=>nativeLive() && hasDraft());
   const sendingMode=signal<'send'|NativeDiscussMode|null>(null);
   const nativeDualSend=computed(()=>nativeQueueMode() || (nativeLive() && r.actionBusy('discuss')));
@@ -331,10 +337,10 @@ export function RepoComposer(p:{
     if(r.mobile && r.actionBusy('stop-analysis'))return 'stop-analysis';
     if(hasDraft() || r.discussing() || (nativeLive() && r.actionBusy('discuss')))return null;
     if(req()?.state==='planning' || r.interrupting() || r.actionBusy('stop-analysis'))return 'stop-analysis';
-    if(!r.mobile && !r.sessionReadOnly() && (execution()==='running' || execution()==='pausing'))return 'stop';
+    if(!r.mobile && (execution()==='running' || execution()==='pausing'))return 'stop';
     return null;
   });
-  const stopping=computed(()=>r.actionBusy('stop-analysis') || (!r.mobile && !r.sessionReadOnly() && (r.actionBusy('stop') || !!req()?.stopping)));
+  const stopping=computed(()=>r.actionBusy('stop-analysis') || (!r.mobile && (r.actionBusy('stop') || !!req()?.stopping)));
   const controlsBusy=computed(()=>r.busy() || r.discussing() || r.disconnected() || r.pasting() || r.picking() || stopping());
   const sendDisabled=computed(()=>controlsBusy() || composing() || !hasDraft());
   const isCentered=()=>!!p.centered?.();
@@ -594,7 +600,7 @@ export function RepoComposer(p:{
         scheduleAutoFocus(untracked(()=>p.autoFocusRequest?.()??0),el);
       }}
       accessibilityLabel="输入消息或补充说明"
-      placeholder={nativeLive()?(r.mobile?'输入下一条消息（默认排队）':'输入消息：Enter 排队，'+interruptShortcutLabel()+' 打断并发送'):inactive() || r.sessionReadOnly()?'输入消息或问题':r.mobile?'继续补充或调整':'继续补充或调整后，会重新评估相关任务'}
+      placeholder={nativeLive()?(r.mobile?'输入下一条消息（默认排队）':'输入消息：Enter 排队，'+interruptShortcutLabel()+' 打断并发送'):inactive()?'输入消息或问题':r.mobile?'继续补充或调整':'继续补充或调整后，会重新评估相关任务'}
       prediction={desktopPrediction}
       predictionActive={()=>!r.mobile && editing() && !pickerOpen()}
       onAcceptPrediction={acceptPrediction}
