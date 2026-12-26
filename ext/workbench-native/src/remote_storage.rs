@@ -1119,6 +1119,14 @@ pub fn request_response_with_conn(
                     authorize_session(db, &canonical, rid)?;
                 }
             }
+            route if crate::repo::canvas::is_route(route) => {
+                let canonical = authorized_root(db, field(&body, "root")?)?;
+                body["root"] = json!(canonical);
+                let rid = field(&body, "requirement")?.trim().to_owned();
+                ensure!(!rid.is_empty(), "缺少字段 requirement");
+                authorize_session(db, &canonical, &rid)?;
+                body["requirement"] = json!(rid);
+            }
             "/apk/start" | "/apk/status" | "/apk/chunk" | "/apk/received" => {}
             "/attachments/upload" | "/attachments/cancel" => {}
             "/attachments/preview" => {

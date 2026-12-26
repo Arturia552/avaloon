@@ -528,17 +528,21 @@ export function AppSelect(p:AppSelectProps){
     if(custom!=null){
       return slop
         ? <View hitSlop={slop} class={'flex-row items-center self-stretch'+(clipTrigger()?' overflow-hidden':'')}
-            style={{minWidth:0,flexShrink:1}}>
+            style={{minWidth:0,flexShrink:1,flexGrow:1}}>
             {custom}
           </View>
         : custom;
     }
-    return <View hitSlop={slop} class={`flex-row items-center ${local.compact?layoutSpace.tightGap:layoutSpace.inlineGap}${slop?' self-stretch':''}`}
-      style={slop?{minWidth:0,flexShrink:1}:undefined}>
-      <Text class={`${typeClass.label} text-foreground line-clamp-1`}>
+    return <View hitSlop={slop}
+      class={`flex-row items-center justify-between ${local.compact?layoutSpace.tightGap:layoutSpace.inlineGap}${slop?' self-stretch':''}${clipTrigger()?' overflow-hidden':''}`}
+      style={{minWidth:0,flexShrink:1,flexGrow:1}}>
+      <Text class={`${typeClass.label} text-foreground`}
+        style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
         {rest.items?.find(i=>i.value===rest.value)?.title ?? rest.placeholder ?? '请选择'}
       </Text>
-      <Glyph name="chevronDown" size={14} tone="muted"/>
+      <View class="shrink-0">
+        <Glyph name="chevronDown" size={14} tone="muted"/>
+      </View>
     </View>;
   };
   const popupStyle=():ViewStyle=>{

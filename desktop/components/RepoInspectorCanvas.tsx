@@ -13,7 +13,8 @@ import {sourceCodeReference} from '../store/diffReference';
 import type {RepoStore} from '../store/repoStore';
 import {
   Action,AppSelect,AppSwitch,AppTab,AppTabs,Glyph,IconButton,Spinner,
-  captionClass,codeFont,hapticImpact,hapticSelection,pushToast,tabular,typeClass
+  captionClass,codeFont,hapticImpact,hapticSelection,mobileGlassCardSurface,mobileTouchSize,
+  pushToast,space,tabular,typeClass
 } from '../../shared/ui';
 import {CanvasStandaloneWindow,canOpenStandaloneCanvasWindow} from './canvas/CanvasStandaloneWindow';
 import {ChartCanvasView} from './canvas/ChartCanvasView';
@@ -90,6 +91,12 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     void r.requirement();
     return false;
   });
+
+  const isCompact=()=>!!p.compact || r.mobile;
+  const isPhone=()=>r.mobile;
+  const effectiveViewport=computed<CanvasViewportMode>(()=>isPhone()?'desktop':viewport());
+  const touch=mobileTouchSize();
+  const controlHeight=touch?34:28;
 
   const theme=computed<CanvasTheme>(()=>colorScheme()==='dark'?'dark':'light');
   const canvases=computed<CanvasSummary[]>(()=>r.canvas.canvasesForSession(includeArchived()));
@@ -362,7 +369,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       content:d.content,
       renderedSvg:d.renderedSvg??null,
       theme:theme(),
-      viewport:viewport(),
+      viewport:effectiveViewport(),
       reloadKey:reloadKey(),
       onRuntimeError:handleSandboxRuntimeError,
       onLinkClick:handleSandboxLinkClick,
@@ -407,117 +414,247 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     canOpenStandaloneCanvasWindow() && !p.onOpenStandaloneWindow ? (detail()??null) : null
   );
 
-  const topPad=()=>p.topInset?p.topInset():0;
+  const topPad=()=>p.mobileGlass?(p.topInset?.()??0)+space.sm:(p.topInset?p.topInset():0);
   const bottomPad=()=>p.bottomInset?p.bottomInset():0;
 
+  const selectClass=(extra?:string)=>(extra?extra+' ':'')+'overflow-hidden hover:bg-muted'
+    +(p.mobileGlass?'':' border-transparent bg-secondary/75');
+  const selectSurfaceStyle=()=>p.mobileGlass
+    ? {...mobileGlassCardSurface({tone:'muted',variant:'clear'}),borderRadius:10,paddingVertical:0}
+    : {borderWidth:0};
+
+  function handleCanvasChange(e:{value?:unknown}){
+    const id=String(e.value??'');
+    if(!id)return;
+    hapticSelection();
+    selectedId.set(id);
+    const next=canvases().find(item=>item.id===id);
+    if(next)selectedVersion.set(next.currentVersion);
+    runtimeError.set('');
+  }
+
+  function handleVersionChange(e:{value?:unknown}){
+    const ver=Number(e.value);
+    if(Number.isFinite(ver) && ver>=1){
+      hapticSelection();
+      selectedVersion.set(Math.trunc(ver));
+      runtimeError.set('');
+    }
+  }
+
+  function refreshActiveCanvas(){
+    void r.canvas.list(includeArchived());
+    const s=selectedSummary();
+    if(s){
+      void r.canvas.loadDetail(s.id,{version:selectedVersion() || s.currentVersion,theme:activeThemeArg(),force:true});
+      if(s.kind==='html' || s.kind==='mermaid'){
+        runtimeError.set('');
+        reloadKey.set(reloadKey()+1);
+      }
+    }
+  }
+
+  const compactCanvasTrigger=()=><View class="flex-1 flex-row items-center gap-1.5 overflow-hidden"
+    style={{minWidth:0,height:controlHeight}}>
+    <If when={selectedSummary()?.pinned}>
+      <View class="shrink-0 px-1 rounded bg-accent/80">
+        <Text class={`${typeClass.micro} font-medium text-foreground`}>顶</Text>
+      </View>
+    </If>
+    <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
+      style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+      {selectedSummary()?.title??'选择画布'}
+    </Text>
+    <If when={selectedSummary()}>
+      {s=><Text class={`shrink-0 ${typeClass.micro} text-muted-foreground`}>{canvasKindLabel(s().kind)}</Text>}
+    </If>
+    <View class="shrink-0">
+      <Glyph name="chevronDown" size={13} tone="muted"/>
+    </View>
+  </View>;
+
+  const compactVersionTrigger=()=><View class="flex-row items-center gap-1"
+    style={{minWidth:0,height:controlHeight}}>
+    <Text class={`${typeClass.caption} font-medium text-foreground`}
+      style={{...tabular,numberOfLines:1}}>
+      {`v${selectedVersion()}`}
+    </Text>
+    <View class="shrink-0">
+      <Glyph name="chevronDown" size={13} tone="muted"/>
+    </View>
+  </View>;
+
+  function renderCanvasActions(summary:()=>CanvasSummary){
+    return <View class="flex-row flex-wrap items-center gap-1.5" style={{minWidth:0}}>
+      <If when={!!detail() && detail()!.version!==summary().currentVersion && !r.readOnly()}>
+        <Action size="sm" compact variant="tonal" leadingIcon="reuse" label={`恢复 v${detail()!.version}`}
+          busy={r.canvas.acting()} onPress={()=>void restoreViewingVersion()}/>
+      </If>
+      <IconButton size="sm" compact touch={isCompact()} icon="copy" label="复制内容" disabled={!detail()} onPress={()=>void copyContent()}/>
+      <Action size="sm" compact variant="ghost" label="导出" disabled={!detail()} onPress={()=>void exportContent()}/>
+      <If when={!r.readOnly()}>
+        <Action size="sm" compact variant={summary().pinned?'tonal':'ghost'}
+          label={summary().pinned?'已置顶':'置顶'}
+          disabled={r.canvas.acting()}
+          onPress={()=>void togglePin()}/>
+        <Action size="sm" compact variant="ghost"
+          label={summary().archived?'恢复':'归档'}
+          disabled={r.canvas.acting()}
+          onPress={()=>void toggleArchive()}/>
+        <Action size="sm" compact variant="secondary" leadingIcon="quote" label="引用到对话"
+          disabled={!detail()}
+          onPress={quoteCanvasToChat}/>
+      </If>
+      <If when={canOpenStandalone() && !!detail()}>
+        <IconButton size="sm" compact touch={isCompact()} icon="expand" label="独立窗口预览"
+          onPress={()=>{
+            const cur=detail();
+            if(!cur)return;
+            if(p.onOpenStandaloneWindow)p.onOpenStandaloneWindow(cur);
+            else standaloneOpen.set(true);
+          }}/>
+      </If>
+    </View>;
+  }
+
   return <View testID="repo-inspector-canvas" class="flex-1" style={{minWidth:0,minHeight:0,paddingTop:topPad()}}>
-    <View class="border-b border-border/70 bg-card/85 px-3 py-2 gap-2" style={{minWidth:0}}>
-      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-        <View class="flex-1 flex-row items-center gap-2" style={{minWidth:140}}>
+    <View
+      class={p.mobileGlass
+        ? 'px-3 pb-2 gap-2 border-b border-border/50'
+        : 'border-b border-border/70 bg-card/85 px-3 py-2 gap-2'}
+      style={{minWidth:0}}>
+      <If when={isCompact()} else={
+        <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+          <View class="flex-1 flex-row items-center gap-2" style={{minWidth:140}}>
+            <If when={canvasSelectItems().length>0} else={
+              <Text class={captionClass}>暂无画布产物</Text>
+            }>
+              <AppSelect compact accessibilityLabel="选择画布产物"
+                items={canvasSelectItems()}
+                value={selectedSummary()?.id??''}
+                minWidth={180} maxWidth={320}
+                class={selectClass('flex-1')}
+                style={{minWidth:0,maxWidth:280,...selectSurfaceStyle()}}
+                onChange={handleCanvasChange}/>
+            </If>
+
+            <If when={versionSelectItems().length>0}>
+              <AppSelect compact accessibilityLabel="选择画布版本"
+                items={versionSelectItems()}
+                value={String(selectedVersion())}
+                minWidth={112} maxWidth={240}
+                class={selectClass('shrink-0')}
+                style={{maxWidth:148,...selectSurfaceStyle()}}
+                onChange={handleVersionChange}/>
+            </If>
+          </View>
+
+          <View class="shrink-0 flex-row items-center gap-2">
+            <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
+              disabled={r.canvas.listLoading()}
+              onChange={e=>includeArchived.set(e.checked)}>
+              <Text class={captionClass}>含归档</Text>
+            </AppSwitch>
+            <IconButton size="sm" compact icon="refresh" label="刷新画布"
+              busy={r.canvas.listLoading() || detailLoading()}
+              onPress={refreshActiveCanvas}/>
+          </View>
+        </View>
+      }>
+        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
           <If when={canvasSelectItems().length>0} else={
-            <Text class={captionClass}>暂无画布产物</Text>
+            <View class="flex-1 flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+              <Text class={captionClass}>暂无画布产物</Text>
+              <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
+                disabled={r.canvas.listLoading()}
+                onChange={e=>includeArchived.set(e.checked)}>
+                <Text class={captionClass}>含归档</Text>
+              </AppSwitch>
+            </View>
           }>
             <AppSelect compact accessibilityLabel="选择画布产物"
               items={canvasSelectItems()}
               value={selectedSummary()?.id??''}
-              minWidth={180} maxWidth={320}
-              class="flex-1 overflow-hidden border-transparent bg-secondary/75 hover:bg-muted"
-              style={{minWidth:0,maxWidth:280}}
-              onChange={e=>{
-                const id=String(e.value??'');
-                if(!id)return;
-                hapticSelection();
-                selectedId.set(id);
-                const next=canvases().find(item=>item.id===id);
-                if(next)selectedVersion.set(next.currentVersion);
-                runtimeError.set('');
-              }}/>
+              minWidth={200} maxWidth={320}
+              class={selectClass('flex-1')}
+              style={{minWidth:0,paddingVertical:0,...selectSurfaceStyle()}}
+              trigger={compactCanvasTrigger()}
+              onChange={handleCanvasChange}/>
           </If>
 
           <If when={versionSelectItems().length>0}>
             <AppSelect compact accessibilityLabel="选择画布版本"
               items={versionSelectItems()}
               value={String(selectedVersion())}
-              minWidth={112} maxWidth={240}
-              class="shrink-0 overflow-hidden border-transparent bg-secondary/75 hover:bg-muted"
-              style={{maxWidth:148}}
-              onChange={e=>{
-                const ver=Number(e.value);
-                if(Number.isFinite(ver) && ver>=1){
-                  hapticSelection();
-                  selectedVersion.set(Math.trunc(ver));
-                  runtimeError.set('');
-                }
-              }}/>
+              minWidth={140} maxWidth={260}
+              class={selectClass('shrink-0')}
+              style={{minWidth:0,paddingVertical:0,...selectSurfaceStyle()}}
+              trigger={compactVersionTrigger()}
+              onChange={handleVersionChange}/>
           </If>
-        </View>
 
-        <View class="shrink-0 flex-row items-center gap-2">
-          <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
-            disabled={r.canvas.listLoading()}
-            onChange={e=>includeArchived.set(e.checked)}>
-            <Text class={captionClass}>含归档</Text>
-          </AppSwitch>
-          <IconButton size="sm" compact icon="refresh" label="刷新画布"
-            busy={r.canvas.listLoading() || detailLoading()}
-            onPress={()=>{
-              void r.canvas.list(includeArchived());
-              const s=selectedSummary();
-              if(s)void r.canvas.loadDetail(s.id,{version:selectedVersion() || s.currentVersion,theme:activeThemeArg(),force:true});
-            }}/>
+          <View class="shrink-0">
+            <IconButton size="sm" compact touch icon="refresh" label="刷新画布"
+              busy={r.canvas.listLoading() || detailLoading()}
+              onPress={refreshActiveCanvas}/>
+          </View>
         </View>
-      </View>
+      </If>
 
       <If when={selectedSummary()}>
-        {summary=><View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-          <View class="flex-row items-center gap-2">
-            <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
-              <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
-              <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
-              <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
-            </AppTabs>
-
-            <If when={mode()==='preview' && summary().kind==='html'}>
-              <AppTabs variant="segmented" compact accessibilityLabel="HTML 预览视口">
-                <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
-                <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
+        {summary=><If when={isCompact()} else={
+          <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+            <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+              <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
+                <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
+                <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
+                <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
               </AppTabs>
-              <IconButton size="sm" compact icon="refresh" label="重载沙箱"
-                onPress={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}/>
-            </If>
-          </View>
 
-          <View class="flex-row flex-wrap items-center gap-1">
-            <If when={!!detail() && detail()!.version!==summary().currentVersion && !r.readOnly()}>
-              <Action size="sm" compact variant="tonal" leadingIcon="reuse" label={`恢复 v${detail()!.version}`}
-                busy={r.canvas.acting()} onPress={()=>void restoreViewingVersion()}/>
-            </If>
-            <IconButton size="sm" compact icon="copy" label="复制内容" disabled={!detail()} onPress={()=>void copyContent()}/>
-            <Action size="sm" compact variant="ghost" label="导出" disabled={!detail()} onPress={()=>void exportContent()}/>
-            <If when={!r.readOnly()}>
-              <Action size="sm" compact variant={summary().pinned?'tonal':'ghost'}
-                label={summary().pinned?'已置顶':'置顶'}
-                disabled={r.canvas.acting()}
-                onPress={()=>void togglePin()}/>
-              <Action size="sm" compact variant="ghost"
-                label={summary().archived?'恢复':'归档'}
-                disabled={r.canvas.acting()}
-                onPress={()=>void toggleArchive()}/>
-              <Action size="sm" compact variant="secondary" leadingIcon="quote" label="引用到对话"
-                disabled={!detail()}
-                onPress={quoteCanvasToChat}/>
-            </If>
-            <If when={canOpenStandalone() && !!detail()}>
-              <IconButton size="sm" compact icon="expand" label="独立窗口预览"
-                onPress={()=>{
-                  const cur=detail();
-                  if(!cur)return;
-                  if(p.onOpenStandaloneWindow)p.onOpenStandaloneWindow(cur);
-                  else standaloneOpen.set(true);
-                }}/>
-            </If>
+              <If when={!isPhone() && mode()==='preview' && summary().kind==='html'}>
+                <AppTabs variant="segmented" compact accessibilityLabel="HTML 预览视口">
+                  <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
+                  <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
+                </AppTabs>
+                <IconButton size="sm" compact icon="refresh" label="重载沙箱"
+                  onPress={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}/>
+              </If>
+            </View>
+
+            {renderCanvasActions(summary)}
           </View>
-        </View>}
+        }>
+          <View class="gap-2" style={{minWidth:0}}>
+            <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+              <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+                <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
+                  <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
+                  <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
+                  <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
+                </AppTabs>
+
+                <If when={!isPhone() && mode()==='preview' && summary().kind==='html'}>
+                  <AppTabs variant="segmented" compact accessibilityLabel="HTML 预览视口">
+                    <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
+                    <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
+                  </AppTabs>
+                  <IconButton size="sm" compact icon="refresh" label="重载沙箱"
+                    onPress={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}/>
+                </If>
+              </View>
+
+              <View class="shrink-0">
+                <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
+                  disabled={r.canvas.listLoading()}
+                  onChange={e=>includeArchived.set(e.checked)}>
+                  <Text class={captionClass}>含归档</Text>
+                </AppSwitch>
+              </View>
+            </View>
+
+            {renderCanvasActions(summary)}
+          </View>
+        </If>}
       </If>
     </View>
 
@@ -538,9 +675,10 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     </If>
 
     <If when={selectedSummary()} else={
-      <View testID="canvas-empty-state" class="flex-1 items-center justify-center p-6 gap-2">
+      <View testID="canvas-empty-state" class="flex-1 items-center justify-center p-6 gap-2"
+        style={{paddingBottom:space.xl+bottomPad()}}>
         <Glyph name="panelRight" size={24} tone="muted"/>
-        <Text class={`${typeClass.heading} text-foreground`}>当前会话尚无画布产物</Text>
+        <Text class={`${typeClass.heading} text-foreground text-center`}>当前会话尚无画布产物</Text>
         <Text class={`${captionClass} text-center`} style={{maxWidth:340}}>
           原生对话、协调员与子任务通过画布工具生成的文档、代码、SVG、图表、Mermaid 与 HTML 原型会集中显示在此处，支持版本切换与对比。
         </Text>
@@ -548,16 +686,18 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     }>
       {summary=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
         <If when={detailLoading() && !detail()}>
-          <View class="flex-1 items-center justify-center p-6 gap-2">
+          <View class="flex-1 items-center justify-center p-6 gap-2"
+            style={{paddingBottom:space.xl+bottomPad()}}>
             <Spinner size={18}/>
-            <Text class={captionClass}>正在加载画布内容...</Text>
+            <Text class={`${captionClass} text-center`}>正在加载画布内容...</Text>
           </View>
         </If>
 
         <If when={!detailLoading() && !detail() && !!detailLoadError()}>
-          <View class="flex-1 items-center justify-center p-6 gap-3">
-            <Text class={`${typeClass.caption} text-destructive text-center`}>{detailLoadError()}</Text>
-            <Action size="sm" variant="secondary" label="重试"
+          <View class="flex-1 items-center justify-center p-6 gap-3"
+            style={{paddingBottom:space.xl+bottomPad()}}>
+            <Text class={`${typeClass.caption} text-destructive text-center`} style={{maxWidth:360}}>{detailLoadError()}</Text>
+            <Action size="sm" centered touch={isCompact()} variant="secondary" label="重试"
               onPress={()=>void r.canvas.loadDetail(summary().id,{version:selectedVersion() || summary().currentVersion,theme:activeThemeArg(),force:true})}/>
           </View>
         </If>
@@ -576,6 +716,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                   editable={canEditCurrent()}
                   saving={r.canvas.saving()}
                   canQuote={!r.readOnly()}
+                  bottomInset={bottomPad()}
                   onSave={saveEditedContent}
                   onQuoteSelection={quoteCodeSelection}/>
               </If>
@@ -607,8 +748,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                     content={loaded().content}
                     renderedSvg={loaded().renderedSvg??null}
                     theme={theme()}
-                    viewport={viewport()}
+                    viewport={effectiveViewport()}
                     reloadKey={reloadKey()}
+                    bottomInset={bottomPad()}
                     hideToolbar={loaded().kind==='html'}
                     onViewportChange={v=>viewport.set(v)}
                     onReload={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}
@@ -635,6 +777,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                 editable={canEditCurrent()}
                 saving={r.canvas.saving()}
                 canQuote={!r.readOnly()}
+                bottomInset={bottomPad()}
                 onSave={saveEditedContent}
                 onQuoteSelection={quoteCodeSelection}/>
             </If>
@@ -642,25 +785,27 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             <If when={mode()==='diff'}>
               <View class="flex-1" style={{minWidth:0,minHeight:0}}>
                 <If when={compareSelectItems().length>0} else={
-                  <View class="flex-1 items-center justify-center p-6 gap-2">
-                    <Text class={`${typeClass.heading} text-foreground`}>暂无历史版本可对比</Text>
-                    <Text class={captionClass}>画布产生多个版本后可在此查看任意版本间的行级差异。</Text>
+                  <View class="flex-1 items-center justify-center p-6 gap-2"
+                    style={{paddingBottom:space.xl+bottomPad()}}>
+                    <Text class={`${typeClass.heading} text-foreground text-center`}>暂无历史版本可对比</Text>
+                    <Text class={`${captionClass} text-center`} style={{maxWidth:340}}>画布产生多个版本后可在此查看任意版本间的行级差异。</Text>
                   </View>
                 }>
-                  <View class="flex-row items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
-                    <View class="flex-row items-center gap-2">
+                  <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32,minWidth:0}}>
+                    <View class="flex-row items-center gap-2" style={{minWidth:0}}>
                       <AppSelect compact accessibilityLabel="选择对比基准版本"
                         items={compareSelectItems()}
                         value={String(compareBaseVersion())}
                         minWidth={112} maxWidth={180}
-                        class="border-transparent bg-secondary/75"
+                        class={selectClass('shrink-0')}
+                        style={selectSurfaceStyle()}
                         onChange={e=>{
                           const ver=Number(e.value);
                           if(Number.isFinite(ver) && ver>=1)compareBaseVersion.set(Math.trunc(ver));
                         }}/>
-                      <Text class={captionClass} style={tabular}>{`-> v${loaded().version}`}</Text>
+                      <Text class={`shrink-0 ${captionClass}`} style={tabular}>{`-> v${loaded().version}`}</Text>
                     </View>
-                    <Text class={captionClass} style={codeFont}>{loaded().slug}</Text>
+                    <Text class={captionClass} style={{...codeFont,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{loaded().slug}</Text>
                   </View>
 
                   <If when={compareLoading() && !compareDetail()} else={
@@ -674,9 +819,10 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                       lineHeight={r.mobile?24:22}
                       contentInset={{bottom:bottomPad()}}/>
                   }>
-                    <View class="flex-1 items-center justify-center p-6 gap-2">
+                    <View class="flex-1 items-center justify-center p-6 gap-2"
+                      style={{paddingBottom:space.xl+bottomPad()}}>
                       <Spinner size={16}/>
-                      <Text class={captionClass}>正在加载对比版本...</Text>
+                      <Text class={`${captionClass} text-center`}>正在加载对比版本...</Text>
                     </View>
                   </If>
                 </If>

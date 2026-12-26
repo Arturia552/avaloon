@@ -1,5 +1,5 @@
 import {
-  cleanup,Clipboard,computed,effect,Image,linkedSignal,signal,Text,untracked,View,WebView,
+  cleanup,Clipboard,computed,effect,Image,linkedSignal,platform,signal,Text,untracked,View,WebView,
   type JSX,type WebViewRef
 } from 'nsh';
 import {
@@ -14,6 +14,7 @@ import {
 } from '../../../shared/ui';
 
 export type SandboxWebCanvasViewProps=SandboxCanvasProps & {
+  bottomInset?:number;
   onExportSvg?:(svg:string)=>void;
   onViewportChange?:(viewport:CanvasViewportMode)=>void;
   onReload?:()=>void;
@@ -80,8 +81,15 @@ function formatWebViewErrorMessage(e:{message?:string;code?:string}):string{
     return 'WebView 渲染进程已意外终止，请点击重新加载恢复，或切换至源码视图。';
   }
   const detail=e.message?.trim();
-  if(detail)return `WebView 沙箱启动失败（请确认本机已安装 WebView2 运行时）：${detail}`;
-  return 'WebView 沙箱不可用（Windows 请确认已安装 WebView2 运行时），可切换至源码视图查看。';
+  const isWindows=platform.os==='windows';
+  if(detail){
+    return isWindows
+      ? `WebView 沙箱启动失败（请确认本机已安装 WebView2 运行时）：${detail}`
+      : `WebView 沙箱加载失败：${detail}`;
+  }
+  return isWindows
+    ? 'WebView 沙箱不可用（Windows 请确认已安装 WebView2 运行时），可切换至源码视图查看。'
+    : 'WebView 沙箱当前不可用，可点击重新加载或切换至源码视图查看。';
 }
 
 export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
@@ -302,7 +310,8 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   }
 
   function FallbackCard(opt:{title:string;detail:string;canReload?:boolean}){
-    return <View testID="canvas-sandbox-fallback" class="flex-1 items-center justify-center p-6 bg-background" style={{minHeight:180}}>
+    return <View testID="canvas-sandbox-fallback" class="flex-1 items-center justify-center p-6 bg-background"
+      style={{minHeight:180,paddingBottom:space.xl+(p.bottomInset??0)}}>
       <View class="w-full bg-card border border-border rounded-[12px] p-5 gap-3" style={{maxWidth:460}}>
         <Text class={`${headingClass} text-foreground`}>{opt.title}</Text>
         <Text class={`${captionClass} text-muted-foreground`}>{opt.detail}</Text>
@@ -331,8 +340,8 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   return <View testID="canvas-sandbox-root" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0,minWidth:0}}>
     <If when={!p.hideToolbar}>
-      <View class="flex-row items-center justify-between gap-2 px-3 py-1.5 border-b border-border/70 bg-card" style={{minHeight:38}}>
-        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-border/70 bg-card" style={{minHeight:38,minWidth:0}}>
+        <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,flexShrink:1}}>
           <If when={p.kind==='html'}>
             <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="沙箱视口切换">
               <AppTab label="桌面" icon="expand" selected={viewport()==='desktop'} onPress={()=>setViewport('desktop')}/>
@@ -390,7 +399,8 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         <If when={webViewError()} else={
           <If when={p.kind==='mermaid' ? mermaidScriptError() : null} else={
             <If when={!remounting() && !!sandboxDocument()} else={
-              <View class="flex-1 items-center justify-center gap-2 bg-background p-6">
+              <View class="flex-1 items-center justify-center gap-2 bg-background p-6"
+                style={{paddingBottom:space.xl+(p.bottomInset??0)}}>
                 <Spinner size={20} tone="primary"/>
                 <Text class={`${captionClass} text-muted-foreground`}>
                   {p.kind==='mermaid'?'正在加载离线 Mermaid 运行时...':'正在准备安全沙箱...'}
@@ -398,7 +408,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
               </View>
             }>
               <View class={'flex-1 '+(p.kind==='html' && viewport()==='mobile'?'items-center bg-background p-4':'bg-card')}
-                style={{minHeight:0,minWidth:0,flexDirection:'column'}}>
+                style={{minHeight:0,minWidth:0,flexDirection:'column',paddingBottom:(p.kind==='html' && viewport()==='mobile'?space.lg:0)+(p.bottomInset??0)}}>
                 <View
                   class={p.kind==='html' && viewport()==='mobile'?'flex-1 bg-card border border-border overflow-hidden':'flex-1'}
                   style={p.kind==='html' && viewport()==='mobile'
@@ -439,9 +449,10 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         <FallbackCard title="当前环境不支持 WebView 沙箱" detail="当前平台或构建配置未启用 WebView 能力，无法运行交互式 HTML 或离线 Mermaid 渲染，请切换至源码视图查看。" canReload={false}/>
       </If>
     }>
-      <AppScroll testID="canvas-mermaid-svg-scroll" class="flex-1 bg-card" contentStyle={{flexGrow:1,alignItems:'center',justifyContent:'center',padding:space.lg}}>
+      <AppScroll testID="canvas-mermaid-svg-scroll" class="flex-1 bg-card"
+        contentStyle={{flexGrow:1,alignItems:'center',justifyContent:'center',padding:space.lg,paddingBottom:space.lg+(p.bottomInset??0)}}>
         <View class="items-center justify-center rounded-[10px] border border-border/60 p-3"
-          style={{backgroundColor:p.theme==='dark'?'#1f2221':color.paper}}>
+          style={{backgroundColor:p.theme==='dark'?'#1f2221':color.paper,maxWidth:zoom()<=1?'100%':undefined}}>
           <Image
             testID="canvas-mermaid-svg-image"
             src={cachedSvgDataUrl()!}

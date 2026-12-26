@@ -2,7 +2,7 @@ import {batch,cleanup,computed,effect,keymap,linkedSignal,platform,signal,Text,V
 import type {EditorRange,EditorRef,EditorSelection} from 'nsh/base';
 import {
   Action,AppCodeEditor,StatusDot,
-  codeFont,hapticImpact,typeClass,typeScale
+  codeFont,hapticImpact,space,typeClass,typeScale
 } from '../../../shared/ui';
 
 export type CodeCanvasViewProps={
@@ -12,6 +12,7 @@ export type CodeCanvasViewProps={
   editable?:boolean;
   saving?:boolean;
   canQuote?:boolean;
+  bottomInset?:number;
   onSave?:(nextContent:string)=>Promise<boolean>|boolean;
   onQuoteSelection?:(startLine:number,endLine:number,excerpt:string)=>void;
 };
@@ -150,7 +151,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
       </View>
     </View>
 
-    <View class="flex-1 p-2" style={{minWidth:0,minHeight:0}}>
+    <View class="flex-1 p-2" style={{minWidth:0,minHeight:0,paddingBottom:space.sm+(p.bottomInset??0)}}>
       <AppCodeEditor
         class="flex-1"
         style={{minWidth:0,minHeight:0}}

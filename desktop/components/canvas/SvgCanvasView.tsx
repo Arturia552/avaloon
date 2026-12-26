@@ -113,6 +113,7 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
         <View class="relative overflow-hidden border border-border"
           style={{
             width:frameWidth()+space.lg*2,
+            maxWidth:zoom()<=100?'100%':undefined,
             height:frameHeight()+space.lg*2,
             borderRadius:radius.sheet,
             backgroundColor:stageBg(),
@@ -127,7 +128,7 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
             testID="canvas-svg-image"
             src={dataUrl()}
             accessibilityLabel={p.title || 'SVG 画布预览'}
-            style={{width:frameWidth(),height:frameHeight(),objectFit:'contain'}}
+            style={{width:frameWidth(),height:frameHeight(),maxWidth:zoom()<=100?'100%':undefined,objectFit:'contain'}}
             onError={e=>{
               const msg=e.message || 'SVG 图形解码失败';
               loadError.set(msg);
@@ -139,7 +140,8 @@ export function SvgCanvasView(p:SvgCanvasViewProps){
         </Text>
       </AppScroll>
     }>
-      <View class="flex-1 items-center justify-center p-6 gap-3">
+      <View class="flex-1 items-center justify-center p-6 gap-3"
+        style={{paddingBottom:space.xl+(p.bottomInset??0)}}>
         <Glyph name="image" size={24} tone="muted"/>
         <Text class={`${typeClass.heading} text-foreground`}>无法渲染 SVG</Text>
         <Text class={`${captionClass} text-center`} style={{maxWidth:360}}>
