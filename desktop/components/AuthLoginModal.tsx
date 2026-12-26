@@ -18,7 +18,7 @@ import {formatAccessError} from '../../shared/request';
 import {
   APP_SHEET_DETENTS,Action,AppDialog,AppInput,AppScroll,AppSheet,AppSheetHeader,Glyph,IconButton,MotionScope,ProviderGlyph,Spinner,StatusDot,
   captionClass,codeFont,color,createRetainedValue,dialogStyles,hapticImpact,hapticNotify,hapticSelection,headingClass,layoutSpace,
-  mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,spring,tabular,tooltip,typeClass
+  mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,spring,tabular,typeClass
 } from '../../shared/ui';
 import type {AuthStore} from '../store/authStore';
 import {openExternalLink} from '../WorkbenchUI';
@@ -890,7 +890,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
 
   function renderUrlPreview(url:()=>string){
     return <View class={mutedSubCardClass()} style={mutedSubCardStyle()}>
-      <Text class={captionClass} tooltip={tooltip(url())}
+      <Text class={captionClass}
         style={{...codeFont,numberOfLines:1,textOverflow:'ellipsis'}}>
         {url()}
       </Text>
@@ -992,7 +992,7 @@ export function AuthLoginModal(p:AuthLoginModalProps){
           </If>
         </View>
         <If when={linkUrl()}>
-          {url=><Text class={captionClass} tooltip={tooltip(url())}
+          {url=><Text class={captionClass}
             style={{...codeFont,numberOfLines:1,textOverflow:'ellipsis'}}>
             {url()}
           </Text>}

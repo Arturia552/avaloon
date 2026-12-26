@@ -1,6 +1,6 @@
 import {Animated,batch,Canvas,cleanup,colorScheme,computed,createAnimatedValue,effect,Image,lifecycle,Path2D,platform,reduceMotion,Text,untracked,View,type CompositeAnimation} from 'nsh';
 import {hasNonWorktreeWorkspace,shouldShowWorkspaceBadge,taskWorkspace,taskWorkspaceLabel,type TaskWorkspace} from '../../shared/tasks';
-import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,tooltip,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
+import {Action,Glyph,StatusDot,StatusHint,captionClass,chatType,codeFont,color,easeOutCurve,isMotionActive,layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,motion,spring,statusToneColor,tabular,typeClass,withAlpha,type SemanticTone,type StatusDotProps} from '../../shared/ui';
 import {auroraMotion} from '../../shared/ui/auroraMotion';
 import {CoordinatorAction} from './CoordinatorAction';
 import {
@@ -133,7 +133,7 @@ export function TaskWorkspaceBadge(p:{workspace?:TaskWorkspace|null;mixed?:boole
   const show=()=>shouldShowWorkspaceBadge(p.workspace??undefined,!!p.mixed);
   const meta=()=>workspaceBadgeMeta(p.workspace);
   return <If when={show()}>
-    <View testID={p.testID} tooltip={tooltip(meta().hint)}
+    <View testID={p.testID}
       class={`px-2 rounded ${meta().bg}`} style={{flexShrink:0}}>
       <Text class={`${typeClass.micro} font-medium ${meta().text}`} style={{numberOfLines:1}}>
         {meta().label}

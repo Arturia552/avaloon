@@ -2,7 +2,7 @@ import {computed,lifecycle,linkedSignal,platform,Text,View,windowSize} from 'nsh
 import {Button} from 'nsh/base';
 import {
   APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,Glyph,Spinner,StatusDot,
-  chatType,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
+  chatType,color,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
   pressScale,pressTransition,radius,space,tooltip,typeClass,typeScale,type SymbolName
 } from '../../shared/ui';
 import {effectiveReviewer} from '../../shared/agents';
@@ -20,7 +20,7 @@ function reviewerDescription(r:RepoStore){
 const skipModuleDescription='候选整合与简化时跳过模块检查';
 const skipFullDescription='合并候选到分支时跳过全量测试';
 
-const DESKTOP_OPTIONS_POPOVER_WIDTH=304;
+const DESKTOP_OPTIONS_POPOVER_WIDTH=312;
 
 export type SkipVerificationTarget='module'|'full';
 export type ExecutionOptionsTone='muted'|'lead'|'warning';
@@ -41,13 +41,20 @@ export function createSessionSettingsState(r:RepoStore){
   const skipFullVerification=computed(()=>hasRequirement() && !r.sessionReadOnly() && skipFullVerificationOf(req()));
   const skipAnyVerification=computed(()=>skipModuleVerification() || skipFullVerification());
   const skipVerification=skipAnyVerification;
-  const skipBusy=computed(()=>r.actionBusy('set-skip-verification',r.activeRepo(),r.requirement()));
-  const skipDisabled=computed(()=>isDelivered() || r.readOnly() || skipBusy() ||
+  const skipAllBusy=computed(()=>r.actionBusy('set-skip-verification',r.activeRepo(),r.requirement()));
+  const skipModuleBusy=computed(()=>skipAllBusy() || r.actionBusy('set-skip-verification',r.activeRepo(),r.requirement(),'module'));
+  const skipFullBusy=computed(()=>skipAllBusy() || r.actionBusy('set-skip-verification',r.activeRepo(),r.requirement(),'full'));
+  const skipBusy=computed(()=>skipModuleBusy() || skipFullBusy());
+  const skipBaseDisabled=computed(()=>isDelivered() || r.readOnly() ||
     (r.mobile && (lifecycle()!=='active' || r.disconnected())));
+  const skipModuleDisabled=computed(()=>skipBaseDisabled() || skipModuleBusy());
+  const skipFullDisabled=computed(()=>skipBaseDisabled() || skipFullBusy());
+  const skipDisabled=computed(()=>skipBaseDisabled() || skipBusy());
   return {
     hasRequirement,execution,isDelivered,
     skipModuleVerification,skipFullVerification,skipAnyVerification,skipVerification,
-    skipBusy,skipDisabled
+    skipModuleBusy,skipFullBusy,skipBusy,
+    skipModuleDisabled,skipFullDisabled,skipDisabled
   };
 }
 
@@ -75,15 +82,30 @@ export function createSessionSettingsControls(r:RepoStore){
     void r.setReviewerEnabled(next);
   }
   function setSkipModuleVerification(next:boolean){
-    if(base.skipDisabled() || !base.hasRequirement() || r.sessionReadOnly())return;
+    if(base.skipModuleDisabled() || !base.hasRequirement() || r.sessionReadOnly())return;
     void r.setSkipVerification({module:next});
   }
   function setSkipFullVerification(next:boolean){
-    if(base.skipDisabled() || !base.hasRequirement() || r.sessionReadOnly())return;
+    if(base.skipFullDisabled() || !base.hasRequirement() || r.sessionReadOnly())return;
     void r.setSkipVerification({full:next});
   }
   function setSkipVerification(next:boolean|{module?:boolean;full?:boolean}){
-    if(base.skipDisabled() || !base.hasRequirement() || r.sessionReadOnly())return;
+    if(!base.hasRequirement() || r.sessionReadOnly())return;
+    if(typeof next==='object'){
+      const onlyModule=typeof next.module==='boolean' && next.full===undefined;
+      const onlyFull=typeof next.full==='boolean' && next.module===undefined;
+      if(onlyModule){
+        if(base.skipModuleDisabled())return;
+        void r.setSkipVerification({module:next.module});
+        return;
+      }
+      if(onlyFull){
+        if(base.skipFullDisabled())return;
+        void r.setSkipVerification({full:next.full});
+        return;
+      }
+    }
+    if(base.skipDisabled())return;
     void r.setSkipVerification(next);
   }
 
@@ -165,6 +187,7 @@ function PopoverActionRow(p:{
 }
 
 function OptionSettingSwitch(p:{
+  testID?:string;
   label:string;
   description:string;
   checked:boolean;
@@ -175,35 +198,93 @@ function OptionSettingSwitch(p:{
   onChange:(checked:boolean)=>void;
 }){
   const inSheet=!!p.inSheet;
-  return <View
-    class={`flex-row items-center gap-2 ${inSheet?layoutSpace.cardPadMobile:layoutSpace.rowPad} ${inSheet?'':'rounded-lg'}`}
-    classList={p.warningTone
-      ? {
-          'bg-warning/10':p.checked,
-          'hover:bg-warning/15':p.checked && !inSheet,
-          'hover:bg-muted':!p.checked && !inSheet
-        }
-      : {
-          'bg-accent/70':p.checked && !inSheet,
-          'hover:bg-accent':p.checked && !inSheet,
-          'hover:bg-muted':!p.checked && !inSheet
-        }}
-    style={{minHeight:mobileTouchSize()??44,...(inSheet?{}:{borderRadius:radius.md}),...pressTransition()}}>
-    <View class="flex-1" style={{minWidth:0}}>
+  const activeWarning=()=>!!p.warningTone && p.checked;
+  const activeLead=()=>!p.warningTone && p.checked;
+  const rowContent=()=><>
+    <View class="flex-1 gap-1" style={{minWidth:0}}>
+      <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+        <Text
+          class="text-foreground"
+          style={{...(inSheet?typeScale.heading:chatType.role),minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+          {p.label}
+        </Text>
+        <If when={p.busy} else={
+          <If when={p.checked}>
+            <View class="shrink-0 flex-row items-center gap-1">
+              <StatusDot tone={p.warningTone?'warning':'lead'}/>
+              <Text
+                class={`${typeClass.micro} font-medium`}
+                classList={{
+                  'text-warning':!!p.warningTone,
+                  'text-lead-ink':!p.warningTone
+                }}>
+                {p.warningTone?'已跳过':'已开启'}
+              </Text>
+            </View>
+          </If>
+        }>
+          <View accessibilityLiveRegion="polite" class="shrink-0 flex-row items-center gap-1">
+            <Spinner size={12} tone={p.warningTone?'warning':'lead'}/>
+            <Text class={`${typeClass.micro} text-muted-foreground`}>保存中</Text>
+          </View>
+        </If>
+      </View>
+      <Text class="text-muted-foreground" style={typeScale.caption}>{p.description}</Text>
+    </View>
+    <View class="shrink-0">
       <AppSwitch
         checked={p.checked}
         disabled={p.disabled}
         accessibilityLabel={p.label}
-        onChange={e=>p.onChange(e.checked)}>
-        <View class="flex-1 gap-1" style={{minWidth:0}}>
-          <Text class="text-foreground" style={inSheet?typeScale.heading:chatType.role}>{p.label}</Text>
-          <Text class="text-muted-foreground" style={typeScale.caption}>{p.busy?'正在保存，'+p.description:p.description}</Text>
-        </View>
-      </AppSwitch>
+        onChange={e=>p.onChange(e.checked)}/>
     </View>
-    <If when={p.busy}>
-      <View style={{flexShrink:0}}><Spinner size={12} tone={p.checked && p.warningTone?'warning':p.checked?'lead':'muted'}/></View>
-    </If>
+  </>;
+
+  if(inSheet){
+    const sheetCardStyle=()=>{
+      const surface=mobileMinimalCardSurface();
+      return {
+        ...surface,
+        borderWidth:1,
+        borderColor:activeWarning()
+          ? color.tintWarningBorder
+          : (surface.borderColor??'transparent'),
+        ...pressTransition()
+      };
+    };
+    return <View
+      testID={p.testID}
+      class="overflow-hidden"
+      style={sheetCardStyle()}>
+      <View
+        class={`flex-row items-center justify-between gap-3 ${layoutSpace.cardPadMobile}`}
+        classList={{'bg-warning/10':activeWarning()}}
+        style={{minHeight:mobileTouchSize()??44}}>
+        {rowContent()}
+      </View>
+    </View>;
+  }
+
+  return <View
+    testID={p.testID}
+    class={`flex-row items-center justify-between gap-3 ${layoutSpace.rowPad}`}
+    classList={{
+      'bg-warning/10':activeWarning(),
+      'bg-accent/55':activeLead(),
+      'bg-sidebar/45':!activeWarning() && !activeLead()
+    }}
+    style={{
+      minHeight:48,
+      borderRadius:radius.sheet,
+      borderWidth:1,
+      borderColor:activeWarning()
+        ? color.tintWarningBorder
+        : activeLead()
+          ? color.tintAccentBorder
+          : color.line,
+      ...pressTransition()
+    }}>
+    {rowContent()}
   </View>;
 }
 
@@ -242,10 +323,13 @@ export function ExecutionOptionsTrigger(p:{
   const visualHeight=()=>touch?28:26;
   const popoverWidth=()=>Math.min(DESKTOP_OPTIONS_POPOVER_WIDTH,Math.max(0,windowSize().width-space.md*2));
 
+  const bothSkipped=computed(()=>s.skipModuleVerification() && s.skipFullVerification());
+  const triggerLabel=computed(()=>bothSkipped()?'跳过模块 · 全量':summary().label);
+  const triggerA11yLabel=computed(()=>bothSkipped()?'执行选项，跳过模块与全量':summary().accessibilityLabel);
   const isWarning=()=>summary().tone==='warning';
   const isLead=()=>summary().tone==='lead';
   const isMuted=()=>summary().tone==='muted';
-  const hasLabel=()=>summary().label.length>0;
+  const hasLabel=()=>triggerLabel().length>0;
   const triggerHitSlop=()=>{
     if(!touch)return undefined;
     const base=quietBarTouchHitSlop(visualHeight());
@@ -260,9 +344,9 @@ export function ExecutionOptionsTrigger(p:{
       testID="composer-options-trigger"
       expanded={open()}
       hasPopup
-      accessibilityLabel={summary().accessibilityLabel}
+      accessibilityLabel={triggerA11yLabel()}
       accessibilityHint={summary().hint}
-      tooltip={open()?undefined:tooltip(summary().hint)}
+      tooltip={!open() && !hasLabel()?tooltip(summary().hint):undefined}
       hitSlop={triggerHitSlop()}
       onPress={onPress}
       class={`group flex-row items-center rounded-lg shrink-0 ${focusRingClass}`}
@@ -303,29 +387,30 @@ export function ExecutionOptionsTrigger(p:{
             'text-muted-foreground group-hover:text-foreground':isMuted() && !open()
           }}
           style={{numberOfLines:1}}>
-          {summary().label}
+          {triggerLabel()}
         </Text>
       </If>
     </Button>;
   }
 
   function desktopBody(){
-    return <View class={layoutSpace.tightGap}>
+    return <View class={layoutSpace.inlineGap}>
       <If when={s.canPause()}>
         <>
           <PopoverActionRow icon="pause" label="暂停执行" disabled={s.executionDisabled() || r.actionBusy('pause')}
             onPress={()=>{setOpen(false);void r.sendCoordinator('pause','');}}/>
-          <View accessible={false} class="my-1 border-t border-border/60"/>
+          <View accessible={false} class="border-t border-border/60"/>
         </>
       </If>
       <If when={s.canResume()}>
         <>
           <PopoverActionRow icon="play" label="继续执行" disabled={s.executionDisabled() || r.busy()}
             onPress={()=>{setOpen(false);void r.sendCoordinator('resume','');}}/>
-          <View accessible={false} class="my-1 border-t border-border/60"/>
+          <View accessible={false} class="border-t border-border/60"/>
         </>
       </If>
       <OptionSettingSwitch
+        testID="execution-option-reviewer"
         label="启用 AI 代码审查"
         description={reviewerDescription(r)}
         checked={s.reviewerEnabled()}
@@ -333,60 +418,63 @@ export function ExecutionOptionsTrigger(p:{
         disabled={s.reviewerDisabled()}
         onChange={checked=>s.setReviewer(checked)}/>
       <If when={s.hasRequirement()}>
-        <>
-          <View accessible={false} class="my-1 border-t border-border/60"/>
+        <View class={layoutSpace.inlineGap}>
+          <Text class={`${typeClass.micro} font-medium text-muted-foreground px-1 pt-1`}>验证控制</Text>
           <OptionSettingSwitch
+            testID="execution-option-skip-module"
             label="跳过模块检查"
             description={skipModuleDescription}
             checked={s.skipModuleVerification()}
-            busy={s.skipBusy()}
-            disabled={s.skipDisabled()}
+            busy={s.skipModuleBusy()}
+            disabled={s.skipModuleDisabled()}
             warningTone
             onChange={checked=>s.setSkipModuleVerification(checked)}/>
           <OptionSettingSwitch
+            testID="execution-option-skip-full"
             label="跳过全量测试"
             description={skipFullDescription}
             checked={s.skipFullVerification()}
-            busy={s.skipBusy()}
-            disabled={s.skipDisabled()}
+            busy={s.skipFullBusy()}
+            disabled={s.skipFullDisabled()}
             warningTone
             onChange={checked=>s.setSkipFullVerification(checked)}/>
-        </>
+        </View>
       </If>
     </View>;
   }
 
   function sheetBody(){
     return <View class={`${layoutSpace.sheetPad} pt-1 ${layoutSpace.cardGap}`}>
-      <View class="overflow-hidden" style={mobileMinimalCardSurface()}>
-        <OptionSettingSwitch
-          inSheet
-          label="启用 AI 代码审查"
-          description={reviewerDescription(r)}
-          checked={s.reviewerEnabled()}
-          busy={s.reviewerBusy()}
-          disabled={s.reviewerDisabled()}
-          onChange={checked=>s.setReviewer(checked)}/>
-      </View>
+      <OptionSettingSwitch
+        testID="execution-option-reviewer"
+        inSheet
+        label="启用 AI 代码审查"
+        description={reviewerDescription(r)}
+        checked={s.reviewerEnabled()}
+        busy={s.reviewerBusy()}
+        disabled={s.reviewerDisabled()}
+        onChange={checked=>s.setReviewer(checked)}/>
       <If when={s.hasRequirement()}>
-        <View class="overflow-hidden" style={mobileMinimalCardSurface()}>
+        <View class={layoutSpace.cardGap}>
+          <Text class={`${typeClass.caption} font-medium text-muted-foreground px-1 pt-1`}>验证控制</Text>
           <OptionSettingSwitch
+            testID="execution-option-skip-module"
             inSheet
             label="跳过模块检查"
             description={skipModuleDescription}
             checked={s.skipModuleVerification()}
-            busy={s.skipBusy()}
-            disabled={s.skipDisabled()}
+            busy={s.skipModuleBusy()}
+            disabled={s.skipModuleDisabled()}
             warningTone
             onChange={checked=>s.setSkipModuleVerification(checked)}/>
-          <View accessible={false} class="mx-4 border-t border-border/60"/>
           <OptionSettingSwitch
+            testID="execution-option-skip-full"
             inSheet
             label="跳过全量测试"
             description={skipFullDescription}
             checked={s.skipFullVerification()}
-            busy={s.skipBusy()}
-            disabled={s.skipDisabled()}
+            busy={s.skipFullBusy()}
+            disabled={s.skipFullDisabled()}
             warningTone
             onChange={checked=>s.setSkipFullVerification(checked)}/>
         </View>

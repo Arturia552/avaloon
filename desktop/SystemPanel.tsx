@@ -15,7 +15,7 @@ import {formatRelativeAge,type QuotaProviderId} from '../shared/quota';
 import {
   Action,AppMenu,AppMenuItem,AppMenuSeparator,AppProgress,AppScroll,AppSelect,AppTab,AppTabs,IconButton,
   StatusDot,StatusHint,captionClass,codeFont,color,confirmAlert,dialogStyles,hapticNotify,hapticSelection,
-  layoutSpace,mobileMinimalCardSurface,pushToast,radius,tabular,tooltip,typeClass,typeScale
+  layoutSpace,mobileMinimalCardSurface,pushToast,radius,tabular,typeClass,typeScale
 } from '../shared/ui';
 import {QuotaDetailBody,QuotaProviderDetail} from './components/QuotaPanel';
 import type {AuthActionKind,AuthStore} from './store/authStore';
@@ -134,7 +134,6 @@ function EngineRow(p:{label:string;status:string;tone:BadgeTone;remote?:boolean}
     <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
       <View style={{flexShrink:0}}><StatusDot tone={p.tone}/></View>
       <Text class={`${p.remote?typeClass.heading:`${typeClass.label} font-semibold`} text-foreground`}
-        tooltip={tooltip(p.label)}
         style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
         {p.label}
       </Text>
@@ -200,7 +199,6 @@ function CliEngineRow(p:{
       <View testID={'runtime-auth-row-'+p.id} class={p.remote?'':'pl-4'}>
         <View class="flex-row items-center justify-between gap-2" style={{minHeight:p.remote?28:24}}>
           <View class="flex-1 flex-row items-center gap-2"
-            tooltip={tooltip(accountInfo().tooltip || undefined)}
             style={{minWidth:0}}>
             <Text class={`${typeClass.caption} ${accountInfo().primary?'text-foreground':'text-muted-foreground'}`}
               style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
@@ -285,7 +283,6 @@ function CliEngineRow(p:{
           : `flex-row flex-wrap items-center justify-between gap-2 rounded-lg bg-sidebar/55 border border-border/70 ${layoutSpace.rowPad}`}
           style={p.remote?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
           <View class="flex-1 flex-row items-center gap-2"
-            tooltip={tooltip(session().message || formatWaitingLabel(session()))}
             style={{minWidth:120}}>
             <View style={{flexShrink:0}}><StatusDot tone="warning" activity="waiting"/></View>
             <Text class={`${typeClass.caption} text-foreground`}
@@ -315,7 +312,7 @@ function CliEngineRow(p:{
         <View class={p.remote?'pt-1':'pl-4'}>
           <View class={`flex-row items-center justify-between gap-2 ${p.remote?'':'rounded-md bg-muted/50 border border-border/60'} ${layoutSpace.rowPad}`}
             style={p.remote?mobileMinimalCardSurface({tone:'muted',radius:14}):{borderRadius:radius.sm}}>
-            <Text class="flex-1 text-foreground" tooltip={tooltip(p.loginCmd)}
+            <Text class="flex-1 text-foreground"
               style={{...codeFont,...(p.remote?{...typeScale.label,fontWeight:400}:typeScale.caption),minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
               {p.loginCmd}
             </Text>
@@ -785,7 +782,7 @@ function SystemDetails(p:SystemProps){
           </If>
           <View class="flex-row items-center justify-between gap-3 pt-3 border-t border-border/50">
             <Text class={captionClass} style={{...description,flexShrink:0}}>Git</Text>
-            <Text class="text-foreground" tooltip={tooltip(data().git)}
+            <Text class="text-foreground"
               style={{...codeFont,...tabular,...(p.remote?valueStyle:typeScale.caption),flexShrink:1,minWidth:0,textAlign:'right',numberOfLines:1,textOverflow:'ellipsis'}}>
               {data().git}
             </Text>

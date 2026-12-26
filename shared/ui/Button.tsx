@@ -246,7 +246,7 @@ export function Action(p:ActionProps){
 
   return <If when={isText()} else={
     <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} ref={bind} accessibilityLabel={label()} accessibilityHint={p.hint} accessibilityLiveRegion={cardBusy()?'polite':undefined}
-      tooltip={tooltip(p.hint||(p.icon?p.label:undefined))} disabled={disabled()} busy={p.busy}
+      tooltip={p.icon?tooltip(p.hint||p.label):undefined} disabled={disabled()} busy={p.busy}
       selected={p.selected} expanded={p.expanded} hitSlop={hitSlop()} onPress={invoke}
       class={focusRingClass}
       classList={{
@@ -327,7 +327,7 @@ export function Action(p:ActionProps){
         'aria-expanded:bg-card':useExpandedSurface() && (!isSubtle() || isDanger())
       }}
       disabled={disabled()} busy={p.busy} accessibilityLabel={label()} accessibilityHint={p.hint}
-      tooltip={tooltip(p.hint||(p.icon?p.label:undefined))} selected={p.selected} expanded={p.expanded}
+      tooltip={p.icon?tooltip(p.hint||p.label):undefined} selected={p.selected} expanded={p.expanded}
       hitSlop={hitSlop()} onPress={invoke}
       activeStyle={disabled()?undefined:pressScale(!!p.icon)}
       style={{
@@ -494,7 +494,7 @@ export function CompactIconButton(p:CompactIconButtonProps){
     const y=Math.min(6,Math.max(4,Math.ceil((touch-dim)/2)));
     return {top:y,bottom:y,left:1,right:1};
   };
-  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} disabled={p.busy} busy={p.busy} accessibilityLabel={p.label} tooltip={tooltip(p.hint ?? p.label)} hitSlop={hitSlop()}
+  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} disabled={p.busy} busy={p.busy} accessibilityLabel={p.label} tooltip={!p.text?tooltip(p.hint ?? p.label):undefined} hitSlop={hitSlop()}
     onPress={()=>(p.onPress??p.run)?.()}
     class={`flex-row items-center justify-center ${layoutSpace.tightGap} ${p.text?'px-2 py-1':'p-1'} rounded-md hover:bg-muted active:bg-accent `+focusRingClass}
     activeStyle={pressScale(true)}
@@ -533,7 +533,7 @@ export interface NavItemProps{
 export function NavItem(p:NavItemProps){
   const hasIconProp=hasGetter(p,'icon') || !!p.icon || hasGetter(p,'highlight') || !!p.highlight;
   const hover=hasIconProp?glyphHover(()=>!!p.icon || !!p.highlight):noopGlyphHover;
-  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} accessibilityLabel={p.label} tooltip={tooltip(p.description)} accessibilityHint={p.description||p.meta}
+  return <Button onMouseEnter={hover.onMouseEnter()} onMouseLeave={hover.onMouseLeave()} accessibilityLabel={p.label} accessibilityHint={p.description||p.meta}
     selected={p.current} onPress={()=>(p.onPress??p.run)?.()}
     class={p.borderless
       ? (`flex-row items-center ${layoutSpace.inlineGap} px-2 py-1 rounded-lg bg-transparent hover:bg-muted/80 active:bg-accent `+focusRingClass)
@@ -602,7 +602,7 @@ export function InlineAction(p:InlineActionProps){
       : {backgroundColor:color.leadAvatar};
 
   return <Button class="group focus-visible:outline-1 focus-visible:outline-ring"
-    accessibilityLabel={p.accessibilityLabel??p.label} tooltip={tooltip(p.hint)} accessibilityHint={p.hint} expanded={p.expanded}
+    accessibilityLabel={p.accessibilityLabel??p.label} accessibilityHint={p.hint} expanded={p.expanded}
     ref={origin.bind} selected={p.selected}
     style={chipStyle()}
     hoverStyle={chipHover()}

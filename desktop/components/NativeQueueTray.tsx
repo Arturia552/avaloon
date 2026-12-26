@@ -90,10 +90,6 @@ export function NativeQueueTray(p:{
   function renderItem(item:()=>QueuedNativeMessage,index:()=>number){
     const isPending=()=>item().id<=0 || !!item().clientId;
     const summary=()=>summarizeQueuedMessage(item());
-    const fullTooltip=()=>{
-      const raw=item().content.trim();
-      return raw?tooltip(raw):undefined;
-    };
     const attCount=()=>queuedAttachmentCount(item());
     const promoting=()=>!isPending() && r.actionBusy('promote-queued',r.activeRepo(),r.requirement(),String(item().id));
     const recalling=()=>!isPending() && r.actionBusy('recall-queued',r.activeRepo(),r.requirement(),String(item().id));
@@ -116,14 +112,13 @@ export function NativeQueueTray(p:{
         </Text>
       </View>
       <View class="flex-1 flex-row items-center gap-1.5" style={{minWidth:0}}>
-        <Text tooltip={fullTooltip()} class={`${isCompact()?typeClass.caption:typeClass.label} text-foreground`}
+        <Text class={`${isCompact()?typeClass.caption:typeClass.label} text-foreground`}
           style={{flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
           {summary()}
         </Text>
         <If when={attCount()>0}>
           <View testID={'native-queue-attachments-'+item().id}
             accessibilityLabel={attCount()+' 个附件'}
-            tooltip={tooltip(attCount()+' 个附件')}
             class="shrink-0 flex-row items-center gap-0.5 rounded-md bg-secondary/85 px-1.5"
             style={{minHeight:18}}>
             <Glyph name="attach" size={11} tone="muted" animate={false}/>
@@ -140,7 +135,6 @@ export function NativeQueueTray(p:{
             busy={promoting()}
             accessibilityLabel={promoteLabel()}
             accessibilityHint={promoteHint()}
-            tooltip={tooltip(promoteHint())}
             hitSlop={queueTouchHitSlop(actionHeight(),2)}
             onPress={()=>{
               if(actionsDisabled())return;

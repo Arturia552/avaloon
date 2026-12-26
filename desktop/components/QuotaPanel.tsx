@@ -91,7 +91,7 @@ export function QuotaProviderDetail(p:{provider:ProviderQuota;nowMs:number;compa
         </Each>
       </If>
       <If when={note()}>
-        {text=><Text class={`${typeClass.micro} text-muted-foreground`} tooltip={tooltip(item().message)} style={tabular}>
+        {text=><Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
           {text()}
         </Text>}
       </If>
@@ -142,7 +142,7 @@ export function QuotaProviderDetail(p:{provider:ProviderQuota;nowMs:number;compa
       </Each>
     </If>
     <If when={note()}>
-      {text=><Text class={`${typeClass.micro} text-muted-foreground`} tooltip={tooltip(item().message)} style={tabular}>
+      {text=><Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>
         {text()}
       </Text>}
     </If>
@@ -515,7 +515,6 @@ export function SidebarQuotaSection(p:{
         accessibilityLabel="引擎额度"
         expanded={isOpen()}
         hasPopup
-        tooltip={tooltip(summaryTooltip())}
         class={`w-full items-stretch justify-center gap-2 bg-transparent rounded-lg ${layoutSpace.rowPad} hover:bg-muted/85 active:bg-accent ${focusRingClass}`}
         classList={{'bg-accent':isOpen()}}
         activeStyle={pressScale()}

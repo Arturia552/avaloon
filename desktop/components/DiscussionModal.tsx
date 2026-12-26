@@ -5,7 +5,7 @@ import type {DiscussionRound,RepoStore} from '../store/repoStore';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {
   APP_SHEET_DETENTS,AppDialog,AppScroll,AppSheet,AppSheetHeader,AppTab,AppTabs,Glyph,IconButton,Spinner,StatusDot,
-  chatType,createRetainedValue,dialogStyles,discussionBadgeSurface,discussionInsetSurface,focusRingClass,hapticNotify,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,pushToast,spring,tabular,tooltip,typeClass,
+  chatType,createRetainedValue,dialogStyles,discussionBadgeSurface,discussionInsetSurface,focusRingClass,hapticNotify,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileSheetActionSurface,mobileTouchSize,pressScale,pressTransition,pushToast,spring,tabular,typeClass,
   scaledLineHeight,type SemanticTone
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
@@ -200,7 +200,7 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
             <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
               <View style={reduceMotion()?undefined:{transform:[{scale:copyPop}]}}>
                 <Button disabled={copying() || !canCopy()} busy={copying()}
-                  accessibilityLabel={copyAriaLabel()} tooltip={tooltip(copyAriaLabel())}
+                  accessibilityLabel={copyAriaLabel()}
                   onPress={()=>void handleCopy()}
                   class={'flex-row items-center gap-2 px-3 py-1 rounded-lg hover:bg-muted/80 active:bg-accent disabled:opacity-40 '+focusRingClass}
                   activeStyle={copying() || !canCopy()?undefined:pressScale(true)}
@@ -224,7 +224,7 @@ export function DiscussionModal(p:{detail:()=>DiscussionDetail|null;compact:()=>
             trailing={platform.desktop?(
               <View style={reduceMotion()?undefined:{transform:[{scale:copyPop}]}}>
                 <Button disabled={copying() || !canCopy()} busy={copying()}
-                  accessibilityLabel={copyAriaLabel()} tooltip={tooltip(copyAriaLabel())}
+                  accessibilityLabel={copyAriaLabel()}
                   onPress={()=>void handleCopy()}
                   class={'flex-row items-center gap-1 px-2 py-1 rounded-lg hover:bg-muted/80 active:bg-accent disabled:opacity-40 '+focusRingClass}
                   activeStyle={copying() || !canCopy()?undefined:pressScale(true)}

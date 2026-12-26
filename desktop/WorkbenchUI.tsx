@@ -456,14 +456,6 @@ function MarkdownInlineImage(p:{
   const dims=computed(()=>fitInlineImageSize(p.image,naturalSize(),!!p.small,!!p.outgoing));
   const surfaceBg=()=>p.outgoing?color.codeBlockSurface:color.source;
   const borderColor=()=>linked()?color.tintAccentBorder:color.mediaTileBorder;
-  const cardTooltip=()=>{
-    if(linked())return tooltip('打开链接 '+p.context.link!.url);
-    const target=resolved();
-    if(target.kind==='image' && target.source==='remote' && !canLoadRemoteImageDirectly()){
-      return tooltip('在浏览器打开 '+p.image.src);
-    }
-    return tooltip('预览图片 '+titleText());
-  };
 
   const isExternalHint=()=>{
     const target=resolved();
@@ -474,7 +466,6 @@ function MarkdownInlineImage(p:{
     <If when={loading()} else={
       <View testID="markdown-image-fallback"
         accessibilityLabel={titleText()+'，'+fallbackSubtitle()}
-        tooltip={cardTooltip()}
         class="flex-row items-center gap-2 rounded-[10px] overflow-hidden"
         style={{
           minWidth:168,
@@ -525,7 +516,6 @@ function MarkdownInlineImage(p:{
   }>
     {src=><View testID="markdown-image-card"
       accessibilityLabel={titleText()}
-      tooltip={cardTooltip()}
       class="rounded-[10px] overflow-hidden"
       style={{
         width:dims().width,
@@ -996,7 +986,7 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
     <View class="group self-stretch gap-1" style={{maxWidth:'100%',minWidth:0,...(reduceMotion()?{}:{opacity:enterOpacity,transform:[{translateY:enterLift}]})}}>
       <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
         <View style={{flexShrink:1,minWidth:0,maxWidth:p.meta?'52%':'78%'}}>
-          <Text class="text-foreground" tooltip={displayRole().length>10?tooltip(displayRole()):undefined}
+          <Text class="text-foreground"
             style={{...chatType.role,fontWeight:p.wide?chatType.role.fontWeight:700,numberOfLines:1,textOverflow:'ellipsis'}}>
             {displayRole()}
           </Text>
@@ -1011,7 +1001,7 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
         </If>
         <If when={headerTime()}>{text=><Text testID={tid('message-header-time')} class="text-muted-foreground" style={{...chatType.meta,...tabular,maxWidth:'100%'}}>{text()}</Text>}</If>
         <View class="flex-1" style={{minWidth:0}}>
-          <If when={p.meta}>{meta=><Text class={captionClass} tooltip={tooltip(meta())} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{meta()}</Text>}</If>
+          <If when={p.meta}>{meta=><Text class={captionClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{meta()}</Text>}</If>
         </View>
       </View>
       <ReportBody body={p.body} streaming={p.streaming} search={search} repo={p.repo} repoRoot={p.repoRoot} onPreview={p.onPreview} onAfterNavigate={p.onAfterNavigate}/>

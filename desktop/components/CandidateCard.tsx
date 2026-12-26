@@ -4,7 +4,7 @@ import {activityTitle,isAgentOperation} from '../../shared/tasks';
 import {
   Action,AppProgress,Collapsible,EvidenceScanBeam,Glyph,IconButton,InlineAction,StatusDot,
   captionClass,chatType,codeFont,color,focusRingClass,formatDuration,layoutSpace,mobileMinimalCardSurface,softShadow,
-  space,spring,tabular,tooltip,typeClass,withAlpha,type SemanticTone
+  space,spring,tabular,typeClass,withAlpha,type SemanticTone
 } from '../../shared/ui';
 import {
   candidateReviewLabel,deliveryGuidance,hasCandidateConflict,parseDeliveryError,reqStateLabels,
@@ -406,7 +406,6 @@ export function CandidateCard(p:CandidateCardProps){
               </View>
               <View class="flex-row flex-wrap gap-2" style={{minWidth:0,paddingLeft:p.compact?0:space.lg}}>
                 <Each of={info().paths} key={f=>f}>{path=><Button accessibilityLabel={'查看已解决冲突文件 '+path()}
-                  tooltip={tooltip('在代码改动中查看 '+path())}
                   hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
                   onPress={()=>p.openDiff(path())}
                   class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-card border border-border/70 hover:bg-muted active:bg-muted ${focusRingClass}`}
@@ -483,7 +482,7 @@ export function CandidateCard(p:CandidateCardProps){
               </View>
               <If when={err().conflicts.length>0}>
                 <View class="flex-row flex-wrap gap-2" style={{minWidth:0,paddingLeft:p.compact?0:space.lg}}>
-                  <Each of={err().conflicts} key={f=>f}>{path=><Button accessibilityLabel={'查看冲突文件 '+path()} tooltip={tooltip('在代码改动中查看 '+path())}
+                  <Each of={err().conflicts} key={f=>f}>{path=><Button accessibilityLabel={'查看冲突文件 '+path()}
                     hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
                     onPress={()=>p.openDiff(path())}
                     class={`flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-card border border-border/70 hover:bg-muted active:bg-muted ${focusRingClass}`}

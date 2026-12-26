@@ -4,7 +4,7 @@ import type {CandidateReviewTarget} from '../../shared/request';
 import {
   Action,AppCheckbox,Glyph,StatusDot,captionClass,chatType,codeFont,color,
   focusRingClass,formatDuration,hapticImpact,layoutSpace,mobileMinimalCardSurface,
-  pressScale,pressTransition,space,tabular,tooltip,typeClass,typeScale,type SemanticTone
+  pressScale,pressTransition,space,tabular,typeClass,typeScale,type SemanticTone
 } from '../../shared/ui';
 import {cardActionRow,CoordinatorAction} from './CoordinatorAction';
 import {canReviewCandidate,candidateReviewLabel,type DiffSide,type RepoStore,type Requirement} from '../store/repoStore';
@@ -202,7 +202,6 @@ function CandidateReview(p:ReviewCardProps & {
                       <Button testID={'candidate-review-finding-jump-'+item().id}
                         accessibilityLabel={'在代码改动中定位 '+location()}
                         accessibilityHint={'跳转到 '+location()}
-                        tooltip={tooltip('在代码改动中定位 '+location())}
                         hitSlop={touch()?{top:8,bottom:8,left:4,right:4}:undefined}
                         onPress={()=>{
                           hapticImpact('light');

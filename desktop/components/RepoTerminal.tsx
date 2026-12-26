@@ -37,7 +37,7 @@ import {isDisconnectError,repoBasename,type RepoStore} from '../store/repoStore'
 import {
   Action,Glyph,IconButton,Spinner,StatusDot,
   captionClass,chatType,codeFontFamily,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pushToast,
-  space,tabular,tooltip,typeClass,type SemanticTone,type SymbolName
+  space,tabular,typeClass,type SemanticTone,type SymbolName
 } from '../../shared/ui';
 import {
   createTerminalKeyBarController,
@@ -1992,7 +1992,6 @@ export function RepoTerminal(p:RepoTerminalProps){
           </View>
           <Text
             testID="terminal-repo-name"
-            tooltip={tooltip(p.root)}
             class={`${typeClass.caption} font-semibold text-foreground`}
             style={{flexShrink:0,maxWidth:140,numberOfLines:1,textOverflow:'ellipsis'}}>
             {repoBasename(p.root)}
@@ -2000,7 +1999,6 @@ export function RepoTerminal(p:RepoTerminalProps){
           <Text class={captionClass} style={{flexShrink:0}}>/</Text>
           <Text
             testID="terminal-shell-name"
-            tooltip={ctrl.shell()?tooltip(ctrl.shell()):undefined}
             class={`${typeClass.caption} font-medium text-foreground/85`}
             style={{fontFamily:codeFontFamily,flexShrink:0,maxWidth:120,numberOfLines:1,textOverflow:'ellipsis'}}>
             {shellLabel()}
@@ -2008,7 +2006,6 @@ export function RepoTerminal(p:RepoTerminalProps){
           <If when={!!ctrl.title()}>
             <Text
               testID="terminal-osc-title"
-              tooltip={tooltip(ctrl.title())}
               class={`${typeClass.caption} text-foreground/80`}
               style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
               {'· '+ctrl.title()}
@@ -2074,7 +2071,6 @@ export function RepoTerminal(p:RepoTerminalProps){
         <View class="flex-1" style={{minWidth:0,paddingRight:space.xs}}>
           <Text
             testID="terminal-shell-name"
-            tooltip={ctrl.title()?tooltip(ctrl.title()):ctrl.shell()?tooltip(ctrl.shell()):undefined}
             class="text-foreground"
             style={{
               ...chatType.role,

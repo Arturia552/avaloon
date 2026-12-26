@@ -144,17 +144,21 @@ export function RepoInspector(p:{
   };
 
   function InspectorTabs(opt:{align?:'center';glass?:boolean}){
+    const iconOnly=!!opt.glass;
     return <AppTabs variant="segmented" compact={!opt.glass} glass={opt.glass} align={opt.align} orientation="horizontal" accessibilityLabel="仓库检查器">
       <If when={showHistoryTabs()}>
-        <AppTab label="任务记录" accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{hapticSelection();r.openInspector({kind:'tasks'});}}/>
+        <AppTab label="任务记录" icon={iconOnly?'tree':undefined} iconOnly={iconOnly}
+          accessibilityLabel="任务记录" selected={tab()==='tasks'} onPress={()=>{hapticSelection();r.openInspector({kind:'tasks'});}}/>
       </If>
       <If when={showHistoryTabs()}>
-        <AppTab label="公告板" accessibilityLabel="公告板" selected={tab()==='board'}
+        <AppTab label="公告板" icon={iconOnly?'chat':undefined} iconOnly={iconOnly}
+          accessibilityLabel="公告板" selected={tab()==='board'}
           dot={boardAttentionDot()} dotActivity={boardAttentionDot()==='warning'?'waiting':'static'}
           onPress={()=>{hapticSelection();r.openInspector({kind:'board'});}}/>
       </If>
       <If when={showHistoryTabs()}>
-        <AppTab label="代码改动" accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{
+        <AppTab label="代码改动" icon={iconOnly?'fileDiff':undefined} iconOnly={iconOnly}
+          accessibilityLabel="代码改动" selected={tab()==='diff'} onPress={()=>{
           hapticSelection();
           const task=diffTabTask();
           r.openInspector(task?{kind:'diff',task}:{kind:'diff'});

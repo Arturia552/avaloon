@@ -2,7 +2,7 @@ import {cleanup,computed,effect,linkedSignal,platform,Text,untracked,View,type S
 import {Button} from 'nsh/base';
 import {
   Glyph,Spinner,StatusDot,
-  focusRingClass,hapticSelection,pressScale,pressTransition,radius,space,tooltip,typeClass
+  focusRingClass,hapticSelection,pressScale,pressTransition,radius,space,typeClass
 } from '../../shared/ui';
 import type {RepoStore} from '../store/repoStore';
 import {quietBarTouchHitSlop,SessionAgentFields} from './SessionAgentFields';
@@ -82,13 +82,13 @@ export function createComposerSettingsBarState(r:RepoStore):ComposerSettingsBarS
   }
 
   function toggleSkipModule(){
-    if(!controls.hasRequirement() || r.sessionReadOnly() || controls.skipDisabled())return false;
+    if(!controls.hasRequirement() || r.sessionReadOnly() || controls.skipModuleDisabled())return false;
     controls.setSkipModuleVerification(!controls.skipModuleVerification());
     return true;
   }
 
   function toggleSkipFull(){
-    if(!controls.hasRequirement() || r.sessionReadOnly() || controls.skipDisabled())return false;
+    if(!controls.hasRequirement() || r.sessionReadOnly() || controls.skipFullDisabled())return false;
     controls.setSkipFullVerification(!controls.skipFullVerification());
     return true;
   }
@@ -228,7 +228,6 @@ export function ComposerSettingsBar(p:{
               busy={state.nativeModeBusy()}
               accessibilityLabel={state.nativeModeActive()?'原生对话，已开启':'原生对话'}
               accessibilityHint={state.nativeModeHint()}
-              tooltip={tooltip(state.nativeModeHint())}
               hitSlop={touch?quietBarTouchHitSlop(visualHeight()):undefined}
               onPress={()=>{
                 if(state.nativeModeDisabled())return;

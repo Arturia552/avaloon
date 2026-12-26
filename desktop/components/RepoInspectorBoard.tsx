@@ -7,7 +7,7 @@ import {
   Action,Glyph,Spinner,StatusDot,
   captionClass,chatType,codeFont,color,focusRingClass,formatMessageTime,hapticSelection,
   layoutSpace,mobileGlassCardSurface,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,
-  softShadow,space,tabular,textScale,tooltip,typeClass,typeScale
+  softShadow,space,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
@@ -98,7 +98,6 @@ function BoardMediaTile(p:{
     testID={`board-media-tile-${p.postId()}-${p.tile().index}`}
     accessibilityLabel={'预览公告板图片 '+p.tile().item.name}
     accessibilityHint={showOverflow()?`另有 ${p.tile().overflow} 张，点击查看全部`:undefined}
-    tooltip={tooltip('预览 '+p.tile().item.name)}
     onPress={()=>p.onPress(p.tile().index)}
     class={'relative items-center justify-center overflow-hidden '+focusRingClass}
     activeStyle={pressScale()}
@@ -259,7 +258,7 @@ function BoardPostAttachmentsView(p:{
               class="flex-row items-center gap-1 px-2 py-1 rounded-[9px] bg-secondary border border-border/70"
               style={{maxWidth:'100%',minWidth:0,minHeight:26}}>
               <View class="shrink-0"><Glyph name="file" size={12} tone="muted"/></View>
-              <Text tooltip={tooltip(item().name)} class={`${typeClass.caption} font-medium text-foreground/90`}
+              <Text class={`${typeClass.caption} font-medium text-foreground/90`}
                 style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {item().name}
               </Text>
@@ -681,7 +680,6 @@ export function RepoInspectorBoard(p:{
           const hitSlop=touch?{top:3,bottom:3,left:2,right:2}:undefined;
           return <Button testID="board-open-repo-memory"
             accessibilityLabel={pendingMem()>0?`仓库记忆（${pendingMem()} 条待审核）`:'仓库记忆'}
-            tooltip={tooltip('查看和管理当前仓库的长期记忆')}
             hitSlop={hitSlop}
             onPress={()=>{hapticSelection();p.onOpenRepoMemory?.();}}
             class={'shrink-0 flex-row items-center gap-1 px-2 py-1 rounded-lg border '+focusRingClass}

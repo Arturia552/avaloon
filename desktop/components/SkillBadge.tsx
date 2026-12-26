@@ -3,7 +3,7 @@ import {Button} from 'nsh/base';
 import type {ChatSkill} from '../../shared/skills';
 import {
   Glyph,easeOutCurve,focusRingClass,hapticImpact,mobileTouchSize,motion,pressTransition,
-  skillBadgeActiveSurface,skillBadgeHoverSurface,skillBadgeSurface,skillDetailCardSurface,space,tooltip,typeClass,typeScale
+  skillBadgeActiveSurface,skillBadgeHoverSurface,skillBadgeSurface,skillDetailCardSurface,space,typeClass,typeScale
 } from '../../shared/ui';
 
 export function SkillStarIcon(p:{size?:number}){
@@ -28,7 +28,6 @@ export function SkillBadge(p:{
   return <Button
     accessibilityLabel={p.skill.name}
     accessibilityHint={p.skill.description||undefined}
-    tooltip={tooltip([p.skill.name,p.skill.description].filter(Boolean).join('\n'))}
     expanded={p.expanded}
     selected={p.expanded}
     hitSlop={hitSlop()}
@@ -105,7 +104,6 @@ export function InlineSkillBadge(p:{
     <Button
       accessibilityLabel={p.skill.name}
       accessibilityHint={p.skill.description||undefined}
-      tooltip={tooltip([p.skill.name,p.skill.description].filter(Boolean).join('\n'))}
       expanded={p.expanded}
       selected={p.expanded}
       hitSlop={hitSlop()}

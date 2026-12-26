@@ -9,7 +9,7 @@ import {
 } from 'nsh/base';
 import {auroraIntensity,auroraMotion,type AuroraIntensity} from './auroraMotion';
 import {DesktopDialogContext} from './Dialog';
-import {Glyph} from './Icon';
+import {Glyph,type SymbolName} from './Icon';
 import {iconDefs} from './icons.generated';
 import {
   codeFontFamily,color,dialogStyles,dotToneColor,focusRingClass,hapticSelection,layoutSpace,menuSurface,mobileGlassIslandSurface,mobileGlassTabIndicatorSurface,mobileTouchSize,mono,popupEdgeStyle,pressScale,pressTransition,softShadow,space,spring,statusToneColor,tabular,toneBgClass,toneColor,typeClass,typeScale,withAlpha,type IconTone,type SemanticTone
@@ -189,6 +189,9 @@ export function AppTabs(p:AppTabsProps){
 /** Props for AppTab. */
 export type AppTabProps=TabProps & {
   label:string;
+  icon?:SymbolName;
+  iconSize?:number;
+  iconOnly?:boolean;
   variant?:AppTabsVariant;
   compact?:boolean;
   equal?:boolean;
@@ -200,13 +203,14 @@ export type AppTabProps=TabProps & {
 
 /** Individual tab item inheriting layout and style variant from AppTabs. */
 export function AppTab(p:AppTabProps){
-  const [local,rest]=split(p,['label','selected','variant','compact','equal','glass','dot','dotPulse','dotActivity','class','style','hitSlop','accessibilityLabel']);
+  const [local,rest]=split(p,['label','icon','iconSize','iconOnly','selected','variant','compact','equal','glass','dot','dotPulse','dotActivity','class','style','hitSlop','accessibilityLabel']);
   const tabs=TabsCtx();
   const segmented=()=>(local.variant??tabs.variant())==='segmented';
   const compact=()=>local.compact??tabs.compact();
   const equal=()=>local.equal??tabs.equal();
   const glassSegmented=()=>segmented() && (local.glass??tabs.glass());
   const compactSegmented=()=>segmented() && compact() && !glassSegmented();
+  const iconOnly=()=>!!local.iconOnly && !!local.icon;
   const touchTarget=mobileTouchSize();
   const minHeight=()=>{
     if(!segmented())return touchTarget??32;
@@ -214,6 +218,12 @@ export function AppTab(p:AppTabProps){
     if(compactSegmented())return touchTarget?26:22;
     return touchTarget?32:24;
   };
+  const iconMinWidth=()=>{
+    if(glassSegmented())return touchTarget??44;
+    if(!segmented())return touchTarget??36;
+    return touchTarget??(compactSegmented()?28:34);
+  };
+  const resolvedIconSize=()=>local.iconSize??(iconOnly()?(glassSegmented()?18:compactSegmented()?15:16):(compactSegmented()?13:14));
   const tabHitSlop=()=>{
     if(local.hitSlop!==undefined)return local.hitSlop;
     if(!touchTarget || !segmented())return undefined;
@@ -221,34 +231,58 @@ export function AppTab(p:AppTabProps){
     return {top:y,bottom:y,left:0,right:0};
   };
   const tabClass=()=>{
+    if(iconOnly()){
+      if(!segmented())return 'px-2 rounded-t-md ';
+      if(glassSegmented())return 'px-2 rounded-full bg-transparent ';
+      return 'px-2 rounded-lg bg-transparent ';
+    }
     if(!segmented())return 'px-3 rounded-t-md ';
     if(glassSegmented())return 'px-3 rounded-full bg-transparent ';
     return (compact() || equal()?'px-2 ':'px-3 ')+'rounded-lg bg-transparent ';
   };
-  const baseStyle=():ViewStyle=>segmented()
-    ? {minHeight:minHeight(),minWidth:0,flexShrink:1}
-    : {minHeight:minHeight(),minWidth:equal()?0:undefined};
+  const baseStyle=():ViewStyle=>{
+    if(iconOnly()){
+      return {minHeight:minHeight(),minWidth:equal()?0:iconMinWidth(),flexShrink:equal()?1:0};
+    }
+    return segmented()
+      ? {minHeight:minHeight(),minWidth:0,flexShrink:1}
+      : {minHeight:minHeight(),minWidth:equal()?0:undefined};
+  };
   const labelType=()=>segmented() && (!touchTarget || compactSegmented())?typeScale.caption:typeScale.label;
   const labelWeight=():500|600=>local.selected?600:500;
   return <Tab {...rest} selected={local.selected} hitSlop={tabHitSlop()} accessibilityLabel={local.accessibilityLabel??local.label}
-    activeStyle={pressScale()}
-    class={'group flex-row items-center justify-center '+layoutSpace.tightGap+' '+tabClass()
+    activeStyle={pressScale(iconOnly())}
+    class={'group flex-row items-center justify-center '+(iconOnly()?'':layoutSpace.tightGap+' ')+tabClass()
       +(equal()?'flex-1 ':'')+focusRingClass+' '+(local.class??'')}
     classList={{'hover:bg-muted/70 active:bg-accent/70':!segmented() && !local.selected}}
-    style={local.style?[baseStyle(),pressTransition(),local.style]:[baseStyle(),pressTransition()]}>
-    <Text
-      style={{
-        ...labelType(),
-        fontWeight:labelWeight(),
-        ...(segmented()
-          ? {minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis' as const}
-          : equal()?{numberOfLines:1}:{})
-      }}
-      classList={{
-        'text-foreground':!!local.selected,
-        'text-muted-foreground group-hover:text-foreground':!local.selected
-      }}>{local.label}</Text>
-    <If when={local.dot}>{dot=><View class="shrink-0"><StatusDot tone={dot()} pulse={local.dotPulse} activity={local.dotActivity}/></View>}</If>
+    style={local.style?[baseStyle(),pressTransition(iconOnly()),local.style]:[baseStyle(),pressTransition(iconOnly())]}>
+    <If when={iconOnly()} else={
+      <>
+        <If when={local.icon}>{icon=><View class="shrink-0">
+          <Glyph name={icon()} size={resolvedIconSize()} selected={!!local.selected} tone={local.selected?'default':'muted'} animate={false}/>
+        </View>}</If>
+        <Text
+          style={{
+            ...labelType(),
+            fontWeight:labelWeight(),
+            ...(segmented()
+              ? {minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis' as const}
+              : equal()?{numberOfLines:1}:{})
+          }}
+          classList={{
+            'text-foreground':!!local.selected,
+            'text-muted-foreground group-hover:text-foreground':!local.selected
+          }}>{local.label}</Text>
+        <If when={local.dot}>{dot=><View class="shrink-0"><StatusDot tone={dot()} pulse={local.dotPulse} activity={local.dotActivity}/></View>}</If>
+      </>
+    }>
+      <View class="relative items-center justify-center shrink-0" style={{width:resolvedIconSize(),height:resolvedIconSize()}}>
+        <If when={local.icon}>{icon=><Glyph name={icon()} size={resolvedIconSize()} selected={!!local.selected} tone={local.selected?'default':'muted'} animate={false}/>}</If>
+        <If when={local.dot}>{dot=><View accessible={false} style={{position:'absolute',top:-2,right:-3,pointerEvents:'none'}}>
+          <StatusDot tone={dot()} pulse={local.dotPulse} activity={local.dotActivity}/>
+        </View>}</If>
+      </View>
+    </If>
   </Tab>;
 }
 

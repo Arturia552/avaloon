@@ -1,6 +1,6 @@
 import {computed,effect,Image,inputModality,linkedSignal,signal,Text,untracked,View,type ViewRef,type ViewStyle} from 'nsh';
 import {isImageFilename} from '../../shared/chat';
-import {Glyph,Spinner,color,focusRingClass,pressScale,pressTransition,softShadow,space,tabular,tooltip,typeClass,typeScale} from '../../shared/ui';
+import {Glyph,Spinner,color,focusRingClass,pressScale,pressTransition,softShadow,space,tabular,typeClass,typeScale} from '../../shared/ui';
 import type {RepoMessage,RepoMessageAttachment,RepoStore} from '../store/repoStore';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
 
@@ -365,7 +365,6 @@ function MediaTile(p:{
     accessibilityLabel={'查看截图 '+p.tile().item.name}
     accessibilityState={{busy:loading() && !usableSrc()}}
     accessibilityHint={showOverflow()?`另有 ${p.tile().overflow} 张，查看全部`:undefined}
-    tooltip={tooltip('预览 '+p.tile().item.name)}
     onFocus={()=>focused.set(true)}
     onBlur={()=>focused.set(false)}
     onPress={()=>p.onPress(p.tile().index)}
@@ -595,7 +594,6 @@ export function MessageAttachments(p:{
                 <Glyph name="file" size={13} tone="muted"/>
               </View>
               <Text
-                tooltip={tooltip(entry().item.name)}
                 class={`${typeClass.caption} font-medium text-foreground/90`}
                 style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {entry().item.name}

@@ -786,7 +786,6 @@ export function RepoComposer(p:{
                 <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
                   <Each of={selectedOptions()} key={item=>item.index}>
                     {item=><View class="flex-row items-center rounded-full bg-card border border-input"
-                      tooltip={tooltip(item().label)}
                       style={{
                         maxWidth:'100%',
                         minWidth:0,
@@ -858,7 +857,6 @@ export function RepoComposer(p:{
                         ...(reduceMotion()?{}:{transitionProperty:'background-color, border-color',transitionDuration:motion.fast})
                       }}>
                       <Button accessibilityLabel={(isSource()?'在源码中查看 ':'在代码改动中查看 ')+item().label}
-                        tooltip={tooltip((isSource()?'定位源码\n\n':'定位改动\n\n')+item().text)}
                         hitSlop={codeRefJumpHitSlop()}
                         onPress={()=>{
                           const loc=target();
@@ -953,7 +951,6 @@ export function RepoComposer(p:{
               {text=><Button testID="composer-predict-tab-hint"
                 accessibilityLabel={'填入预测：'+singleLinePrediction(text())}
                 accessibilityHint="点击或按 Tab、右方向键填入草稿，按 Esc 关闭"
-                tooltip={tooltip('按 Tab 或右方向键填入预测，Esc 关闭')}
                 onPress={acceptPrediction}
                 class={'group flex-row items-center gap-1 px-2 rounded-md border border-border bg-secondary/75 hover:bg-muted active:bg-accent '+focusRingClass}
                 activeStyle={pressScale()}

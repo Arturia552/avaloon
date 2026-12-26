@@ -1,6 +1,6 @@
 import {computed,linkedSignal,platform,safeAreaInsets,signal,Text,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
-import {AppPopover,AppScroll,chatType,focusRingClass,tooltip} from '../../shared/ui';
+import {AppPopover,AppScroll,chatType,focusRingClass} from '../../shared/ui';
 
 /** Single-line toolbar heading that opens a full-text popover when truncated by ellipsis or newlines. */
 export function ToolbarTitle(p:{title:string}){
@@ -24,8 +24,7 @@ export function ToolbarTitle(p:{title:string}){
         style={{minWidth:0,maxWidth:'100%'}}
         trigger={
           <Button accessibilityLabel={p.title} accessibilityHint="查看完整标题" expanded={open()} hasPopup
-            class={'bg-transparent '+focusRingClass} style={{minWidth:0,maxWidth:'100%',alignItems:'flex-start'}}
-            tooltip={!open()?tooltip(p.title):undefined}>
+            class={'bg-transparent '+focusRingClass} style={{minWidth:0,maxWidth:'100%',alignItems:'flex-start'}}>
             <Text role="header" accessibilityLevel={1} class="text-foreground"
               style={{...titleStyle,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>{p.title}</Text>
           </Button>

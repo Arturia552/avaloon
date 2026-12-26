@@ -454,7 +454,6 @@ export function AgentModelPicker(p:AgentModelPickerProps){
     label:()=>string;
     subLabel?:()=>string;
     hint?:()=>string|undefined;
-    tip?:()=>string|undefined;
     dimDisabled?:boolean;
     onPress:()=>void;
     trailing:JSX.Element;
@@ -465,7 +464,6 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       selected={cfg.active()}
       accessibilityLabel={cfg.label()}
       accessibilityHint={cfg.hint?.()}
-      tooltip={cfg.tip?tooltip(cfg.tip()):undefined}
       onPress={cfg.onPress}
       activeStyle={cfg.soft() && !p.disabled?pressScale():undefined}
       class={'flex-row items-center justify-between gap-2 '+(cfg.soft()?'px-3 py-1 rounded-lg ':'px-2 py-1 rounded-md ')+(cfg.dimDisabled && p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
@@ -501,7 +499,6 @@ export function AgentModelPicker(p:AgentModelPickerProps){
       subLabel,
       dimDisabled:true,
       hint:()=>sub()?`默认模型 ${sub()}`:undefined,
-      tip:()=>sub()?`${label()} (${sub()})`:label(),
       onPress:()=>selectModel(model()),
       trailing:<If when={active()}>
         <If when={p.showDesktopModelChevron && !soft()} else={
@@ -744,7 +741,7 @@ export function AgentModelPicker(p:AgentModelPickerProps){
               pressed={active()}
               disabled={providerToggleDisabled()}
               accessibilityLabel={providerLabels[item()]}
-              tooltip={tooltip(providerLabels[item()])}
+              tooltip={!showProviderText()?tooltip(providerLabels[item()]):undefined}
               onChange={e=>{if(e.pressed)selectProvider(item());}}
               class={'flex-1 flex-row gap-2 items-center justify-center px-2 py-1 '+(p.softSurface?'rounded-[10px] border ':'rounded-[7px] ')+(p.dimWhenDisabled?'disabled:opacity-50 ':'')+focusRingClass}
               classList={p.softSurface

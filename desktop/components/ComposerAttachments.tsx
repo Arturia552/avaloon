@@ -93,7 +93,7 @@ export function ComposerAttachments(p:{
                 ...chipMotion()
               }}>
               <Glyph name="file" size={13} tone="muted"/>
-              <Text tooltip={tooltip(hintPath())} class={`${typeClass.caption} font-medium text-foreground/90`}
+              <Text class={`${typeClass.caption} font-medium text-foreground/90`}
                 style={{flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                 {name()}
               </Text>
@@ -109,7 +109,7 @@ export function ComposerAttachments(p:{
           }>
             <View class="relative" style={{paddingTop:badgeInset(),paddingRight:badgeInset(),...chipMotion()}}>
               <Button class={'rounded-[10px] bg-secondary overflow-hidden '+focusRingClass}
-                accessibilityLabel={'预览图片 '+name()} tooltip={tooltip('预览图片 '+name())}
+                accessibilityLabel={'预览图片 '+name()}
                 onPress={()=>openDraftImagePreview(file())} activeStyle={pressScale()}
                 style={{width:thumbSize(),height:thumbSize(),...pressTransition()}}>
                 <If when={preview()} else={

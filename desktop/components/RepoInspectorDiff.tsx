@@ -3,7 +3,7 @@ import {Button,DiffView,type DiffFile,type DiffHunk,type DiffLayout,type DiffLin
 import {
   APP_SHEET_DETENTS,Action,AppPopover,AppScroll,AppSelect,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,CompactIconButton,Glyph,IconButton,Spinner,StatusDot,TopProgressBar,
   captionClass,chatType,codeFont,createRetainedValue,focusRingClass,hapticImpact,layoutSpace,mobileGlassCardSurface,mobileGlassIslandSurface,mobileMinimalCardSurface,mobileTouchSize,
-  ResizablePanel,SplitGroup,pressScale,pressTransition,radius,softShadow,space,spring,supportsDesktopBackdropBlur,tabular,textScale,tooltip,typeClass,typeScale
+  ResizablePanel,SplitGroup,pressScale,pressTransition,radius,softShadow,space,spring,supportsDesktopBackdropBlur,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {formatAccessError} from '../../shared/request';
 import {
@@ -76,7 +76,7 @@ function DiffFileList(p:{
   function renderFileButton(entry:()=>DiffFileEntry){
     const active=computed(()=>p.selectedFile()===entry().file.path);
     const opening=computed(()=>p.openingFile()===entry().file.path);
-    return <Button accessibilityLabel={'查看文件 '+entry().file.path} tooltip={tooltip(entry().file.path)} selected={active()}
+    return <Button accessibilityLabel={'查看文件 '+entry().file.path} selected={active()}
       busy={opening()} disabled={opening()} onPress={()=>p.onSelectFile(entry().file.path)}
       class={itemClass()} activeStyle={pressScale()}
       style={{minWidth:0,minHeight:itemMinHeight(),...pressTransition()}}>
@@ -705,7 +705,6 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                         accessibilityLabel={fileTriggerA11y()}
                         accessibilityHint="打开文件列表"
                         accessibilityState={{selected:r.diffFilePickerOpen(),expanded:r.diffFilePickerOpen()}}
-                        tooltip={tooltip(file() || '切换文件')}
                         hitSlop={controlHitSlop}
                         class={'flex-row items-center gap-2 hover:bg-muted active:bg-accent overflow-hidden '
                           +(p.mobileGlass?'px-3 rounded-[10px] ':'px-2 rounded-lg bg-secondary/75 ')+focusRingClass}
@@ -740,7 +739,6 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                   <Button testID="diff-file-picker-trigger"
                     accessibilityLabel={fileTriggerA11y()}
                     accessibilityHint="打开文件列表"
-                    tooltip={tooltip(file() || '切换文件')}
                     selected={r.diffFilePickerOpen()}
                     expanded={r.diffFilePickerOpen()}
                     hitSlop={controlHitSlop}
@@ -931,7 +929,7 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                 const touchHeight=r.mobile?(mobileTouchSize()??44):undefined;
                 return <View class="flex-1 flex-row items-center justify-between gap-2 px-3 bg-sidebar/55 border-b border-border/70"
                   style={{minHeight:touchHeight??28,paddingVertical:space.xs,minWidth:0}}>
-                  <Button accessibilityLabel={(f.collapsed?'展开':'折叠')+'文件 '+f.path} expanded={!f.collapsed} tooltip={tooltip(f.path)} onPress={()=>view()?.toggleFile(f.path)}
+                  <Button accessibilityLabel={(f.collapsed?'展开':'折叠')+'文件 '+f.path} expanded={!f.collapsed} onPress={()=>view()?.toggleFile(f.path)}
                     class={'flex-1 flex-row items-center gap-2 '+focusRingClass} style={{minWidth:0,minHeight:touchHeight}}>
                     <View class="shrink-0"><Glyph name={f.collapsed?'chevronRight':'chevronDown'} size={12} tone="muted"/></View>
                     <Text class={`${typeClass.caption} text-foreground font-medium`}
@@ -991,7 +989,6 @@ export function RepoInspectorDiff(p:{repo:RepoStore;compact:boolean;expanded?:bo
                   ...(reduceMotion()?{}:{opacity:barOpacity,transform:[{translateY:barLift},{scale:barScale}]})
                 }}>
                 <Text class={`flex-1 ${typeClass.caption} text-foreground font-medium`}
-                  tooltip={tooltip(info().fullLabel || undefined)}
                   style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {info().summary}
                 </Text>

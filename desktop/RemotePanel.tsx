@@ -13,7 +13,7 @@ import {formatAccessError} from '../shared/request';
 import {callWorkbenchOperation,desktopRequest} from './client';
 import {
   Action,AppInput,AppProgress,AppSwitch,Collapsible,Glyph,StatusDot,
-  captionClass,chatType,codeFont,color,confirmAlert,dialogStyles,easeOutCurve,focusRingClass,layoutSpace,motion,pressScale,pressTransition,pushToast,radius,softShadow,spring,tabular,tooltip,typeClass,typeScale,type SemanticTone
+  captionClass,chatType,codeFont,color,confirmAlert,dialogStyles,easeOutCurve,focusRingClass,layoutSpace,motion,pressScale,pressTransition,pushToast,radius,softShadow,spring,tabular,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
 
 export type OutboundPendingState={
@@ -631,7 +631,7 @@ export function RemotePanel(){
                     </If>
                   </View>
                   <If when={!binaryInstalling() && tunnelBinary().available?tunnelBinary().path:null}>{path=>
-                    <Text class={captionClass} tooltip={tooltip(path())}
+                    <Text class={captionClass}
                       style={{...dialogStyles.description,...codeFont,numberOfLines:1,textOverflow:'ellipsis'}}>
                       {path()}
                     </Text>

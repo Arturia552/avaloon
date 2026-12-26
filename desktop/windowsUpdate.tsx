@@ -5,7 +5,7 @@ import {formatAccessError,type RequestFn} from '../shared/request';
 import {
   Action,AppPopover,AppProgress,AppScroll,Glyph,Spinner,StatusDot,TextView,
   captionClass,color,confirmAlert,dialogStyles,easeOutCurve,focusRingClass,headingClass,
-  layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,space,tabular,tooltip,typeClass,typeScale,
+  layoutSpace,mono,motion,pressScale,pressTransition,pushToast,radius,space,tabular,typeClass,typeScale,
   type SemanticTone,type TextViewStyles
 } from '../shared/ui';
 import {openExternalLink} from './WorkbenchUI';
@@ -522,9 +522,6 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
     const isFocused=()=>p.focused!==false;
     const popoverWidth=()=>Math.min(360,Math.max(280,windowSize().width-space.xxl));
     const notesMaxHeight=()=>Math.min(220,Math.max(120,Math.round(windowSize().height*0.34)));
-    const tipText=()=>busy()
-      ? '正在更新到 v'+rel().version
-      : 'Avalonz v'+rel().version+' 已就绪，点击查看更新说明';
 
     return <AppPopover
       open={open()}
@@ -549,7 +546,6 @@ export function WindowsUpdateTitleBarButton(p:{update:WindowsUpdate;onOpenDetail
           hasPopup
           busy={busy()}
           disabled={disabled()}
-          tooltip={!open()?tooltip(tipText()):undefined}
           class={'flex-row items-center justify-center gap-2 px-3 py-1 rounded-full border border-action-soft-foreground/20 bg-action-soft hover:bg-action-soft-hover active:bg-action-soft-active aria-expanded:bg-action-soft-active disabled:opacity-65 '+focusRingClass}
           activeStyle={disabled()?undefined:pressScale(true)}
           style={{

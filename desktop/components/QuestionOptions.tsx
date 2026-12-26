@@ -2,7 +2,7 @@ import {Animated,createAnimatedValue,effect,platform,reduceMotion,Text,untracked
 import {Button} from 'nsh/base';
 import {
   AppCheckbox,Glyph,Radio,RadioGroup,StatusDot,
-  captionClass,discussionPillActiveSurface,discussionPillHoverSurface,discussionPillSurface,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pressTransition,space,spring,tooltip,typeClass,typeScale,
+  captionClass,discussionPillActiveSurface,discussionPillHoverSurface,discussionPillSurface,focusRingClass,hapticSelection,layoutSpace,mobileTouchSize,pressScale,pressTransition,space,spring,typeClass,typeScale,
   scaledLineHeight,type SemanticTone
 } from '../../shared/ui';
 import {recommendationForOption,type ChoiceQuestion} from '../../shared/chat';
@@ -86,7 +86,7 @@ export function DiscussionSummary(p:{id?:string;round:DiscussionRound;current:bo
 
   const pillId=()=>p.id?'discussion-pill-'+p.id:'discussion-pill';
   return <If when={interactive()} else={
-    <View testID={pillId()} tooltip={tooltip(title())}
+    <View testID={pillId()}
       class="flex-row items-center rounded-full"
       style={{...discussionPillSurface({tone:tone(),interactive:false}),...pillLayout()}}>
       {pillContent()}
@@ -94,7 +94,6 @@ export function DiscussionSummary(p:{id?:string;round:DiscussionRound;current:bo
   }>
     <Button testID={pillId()}
       accessibilityLabel={actionLabel()}
-      tooltip={tooltip(actionLabel())}
       hitSlop={hitSlop()}
       onPress={()=>openDetail(detailMode())}
       class={'flex-row items-center rounded-full '+focusRingClass}

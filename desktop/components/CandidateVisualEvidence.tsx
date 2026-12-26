@@ -2,7 +2,7 @@ import {computed,effect,Image,linkedSignal,Text,untracked,View,type ViewStyle} f
 import {Button} from 'nsh/base';
 import {
   Action,Glyph,Spinner,captionClass,color,focusRingClass,hapticSelection,
-  mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,space,tabular,tooltip,typeClass,typeScale
+  mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
 import {mediaTileBorderColor} from './MessageAttachments';
@@ -51,7 +51,6 @@ function EvidenceThumbTile(p:{
     testID={'candidate-visual-thumb-'+p.index()}
     accessibilityLabel={label()}
     accessibilityHint={p.overflow()>0?`另有 ${p.overflow()} 张视觉证据，点击查看全部`:'点击打开大图灯箱'}
-    tooltip={tooltip(label())}
     onPress={()=>p.onPress(p.index())}
     class={'items-center justify-center rounded-lg overflow-hidden '+focusRingClass}
     activeStyle={pressScale()}

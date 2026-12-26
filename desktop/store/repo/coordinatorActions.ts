@@ -710,11 +710,17 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
           ...(typeof skip.full==='boolean'?{full:skip.full}:{})
         };
     if(setting.module===undefined && setting.full===undefined)return Promise.resolve(false);
-    return setSessionOption('set-skip-verification',setting);
+    const scope=setting.module!==undefined && setting.full===undefined
+      ? 'module'
+      : setting.full!==undefined && setting.module===undefined
+        ? 'full'
+        : undefined;
+    return setSessionOption('set-skip-verification',setting,scope);
   }
   function setSessionOption(
     action:'set-read-only'|'set-skip-verification'|'set-reviewer-enabled'|'set-reviewer-config',
-    setting:{readOnly:boolean}|{module?:boolean;full?:boolean}|{enabled:boolean}|{reviewerConfig:AgentConfig|null}
+    setting:{readOnly:boolean}|{module?:boolean;full?:boolean}|{enabled:boolean}|{reviewerConfig:AgentConfig|null},
+    task?:string
   ){
     const root=activeRepo(),rid=requirement();
     const selected=selectedRequirement();
@@ -723,7 +729,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
     if(action!=='set-read-only' && (exec==='merged' || exec==='applied'))return Promise.resolve(false);
     const key=draftKey(),visit=getNavigation();
     const sendExpectedRev=action==='set-read-only' || !!getFederation()?.optimisticLock?.();
-    return runAction({action,root,id:rid},async()=>{
+    return runAction({action,root,id:rid,...(task?{task}:{})},async()=>{
       const prev=snapshots()[root];
       try{
         const {snapshot:next}=await requestCoordinatorSnapshot(root,{

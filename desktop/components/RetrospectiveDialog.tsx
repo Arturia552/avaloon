@@ -12,7 +12,7 @@ import {TokenAnalysis,hasPairedFallback,roleLabel,tokenCard,tokenMarkdown,type R
 import {estimateTokenCost,formatTokenCost,type TokenCostModel} from './TokenCost';
 import {
   Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
-  captionClass,chatType,codeFont,color,createRetainedValue,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,withAlpha,type SemanticTone
+  captionClass,chatType,codeFont,color,createRetainedValue,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,typeClass,typeScale,withAlpha,type SemanticTone
 } from '../../shared/ui';
 
 export type RetroTarget={kind:'repo';id:string;root:string};
@@ -926,7 +926,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
                         <View class="px-1 rounded bg-secondary" style={{flexShrink:0}}>
                           <Text class={`${typeClass.micro} text-muted-foreground`}>{roleLabel(span().role)}</Text>
                         </View>
-                        <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`} tooltip={tooltip(span().label)}
+                        <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
                           style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
                           {span().label}
                         </Text>
@@ -1017,7 +1017,7 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
               <Each of={p.data().slowCommands} key="index">
                 {(cmd,idx)=><TableRow class={`flex-row items-center ${layoutSpace.rowPad} gap-3`+(idx()%2===1?' bg-sidebar/35':'')}>
                   <TableCell class="flex-1" style={{minWidth:0}}>
-                    <Text class={`${typeClass.caption} text-foreground`} tooltip={tooltip(cmd().command)}
+                    <Text class={`${typeClass.caption} text-foreground`}
                       style={{...codeFont,numberOfLines:1,textOverflow:'ellipsis'}}>
                       {cmd().command}
                     </Text>
@@ -1070,7 +1070,7 @@ function CommandsTab(p:{data:()=>RetroData;compact:()=>boolean}){
           <Each of={p.data().failedCommands} key="index">
             {(cmd,idx)=><View class={`${p.compact()?'px-4 py-3':layoutSpace.rowPad} gap-1`+(idx()>0?' border-t border-destructive/15':'')+(idx()%2===1?' bg-destructive/[0.05]':'')}>
               <View class="flex-row items-center justify-between gap-2">
-                <Text class={`flex-1 ${typeClass.caption} text-foreground`} tooltip={tooltip(cmd().command)}
+                <Text class={`flex-1 ${typeClass.caption} text-foreground`}
                   style={{...codeFont,numberOfLines:1,textOverflow:'ellipsis'}}>
                   {cmd().command}
                 </Text>

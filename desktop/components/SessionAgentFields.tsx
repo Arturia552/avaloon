@@ -1,6 +1,6 @@
 import {batch,computed,linkedSignal,platform,signal,Text,untracked,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
-import {APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,Glyph,ProviderGlyph,Spinner,captionClass,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,radius,space,tooltip,typeClass,typeScale} from '../../shared/ui';
+import {APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,AppTab,AppTabs,Glyph,ProviderGlyph,Spinner,captionClass,createRetainedOpen,focusRingClass,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pressScale,pressTransition,radius,space,typeClass,typeScale} from '../../shared/ui';
 import type {AgentConfig,AgentSelection} from '../../shared/agents';
 import type {RepoStore} from '../store/repoStore';
 import {AgentModelPicker,createAgentModelCatalog,displayEffort,formatAgentModelShort,formatModelShortName,providerLabels} from './AgentModelPicker';
@@ -174,17 +174,6 @@ export function SessionAgentFields(p:OptionSource & {
     return 'lead';
   };
   const reviewerDisabled=()=>p.disabled || !!p.reviewerDisabled || !!p.reviewerBusy;
-  const hint=()=>{
-    if(p.sessionReadOnly)return '主代理：'+configSummary(p.value.lead);
-    const lines=[
-      '主代理：'+configSummary(p.value.lead),
-      '子代理：'+(p.value.worker?configSummary(p.value.worker):'沿用主代理配置')
-    ];
-    if(showReviewer()){
-      lines.push('审查员：'+(p.reviewer?configSummary(p.reviewer):'沿用主代理配置'));
-    }
-    return lines.join('\n');
-  };
   const inheritDisabled=()=>!!p.value.worker && !!p.existing && p.value.worker.provider!==p.value.lead.provider;
 
   function changeLead(lead:AgentConfig){
@@ -330,7 +319,6 @@ export function SessionAgentFields(p:OptionSource & {
       trigger={<Button testID={triggerTestID()}
         disabled={p.disabled} expanded={open()} hasPopup accessibilityLabel="模型与代理设置"
         accessibilityHint={triggerHintText()}
-        tooltip={open()?undefined:tooltip(hint())}
         hitSlop={triggerHitSlop()}
         class={triggerClass()}
         classList={{

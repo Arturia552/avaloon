@@ -6,7 +6,7 @@ import {
   Glyph,IconButton,StatusDot,StatusHint,Toolbar,
   captionClass,chatType,codeFont,color,createRetainedValue,dialogStyles,focusRingClass,
   formatMessageTime,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,
-  pressScale,pressTransition,pushToast,space,tabular,textScale,tooltip,typeClass,typeScale
+  pressScale,pressTransition,pushToast,space,tabular,textScale,typeClass,typeScale
 } from '../../shared/ui';
 import {ReportBody} from '../WorkbenchUI';
 import {AttachmentPreviewDialog,type OpenPreviewFn,type PreviewImage,type PreviewRequest} from './AttachmentPreviewDialog';
@@ -588,7 +588,6 @@ function RepoMemoryDialogContent(p:{
           }>
             <Button testID={'repo-memory-source-'+mem().id}
               accessibilityLabel="跳转到记忆来源会话"
-              tooltip={tooltip(mem().sourcePostId!=null?'打开来源会话并定位到公告板帖子':'切换到来源会话')}
               hitSlop={mobileTouchSize()?{top:3,bottom:3,left:2,right:2}:undefined}
               onPress={()=>{
                 hapticSelection();

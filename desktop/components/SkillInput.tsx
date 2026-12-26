@@ -43,7 +43,6 @@ export function ComposerSkillTags(p:{
     <View testID="composer-skill-tags" class="flex-row flex-wrap items-center gap-2 px-1 py-1">
       <Each of={p.skills()} key={s=>s.name}>
         {skill=><View class="flex-row items-center rounded-full"
-          tooltip={tooltip([skill().name,skill().description].filter(Boolean).join('\n'))}
           style={{
             ...skillBadgeSurface({variant:'composer'}),
             maxWidth:'100%',

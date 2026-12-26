@@ -1,16 +1,16 @@
 import {Animated,batch,cleanup,computed,createAnimatedValue,effect,keyboardFrame,keymap,lifecycle,linkedSignal,List,platform,reduceMotion,safeArea,signal,Text,untracked,View,type CompositeAnimation,type GestureResponderEvent,type JSX,type PressEvent} from 'nsh';
-import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button} from 'nsh/base';
+import {Accordion,AccordionHeader,AccordionItem,AccordionPanel,AccordionTrigger,Button,Tab} from 'nsh/base';
 import {
-  AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,Glyph,IconButton,MotionScope,Spinner,StatusDot,
+  Action,AppContextMenu,AppInput,AppMenuItem,AppMenuSeparator,AppScroll,AppTabs,Glyph,IconButton,MotionScope,Spinner,StatusDot,
   captionClass,chatLayout,chatType,color,easeOutCurve,focusRingClass,fontScalePercent,hapticSelection,layoutSpace,
   mobileFloatingHeaderPadBottom,mobileFloatingHeaderPadTop,mobileGlassBottomFadeTail,mobileGlassBottomOffset,
   mobileGlassBottomPadBottom,mobileGlassBottomPadTop,mobileGlassCardSurface,mobileGlassEdgeMask,mobileGlassIslandSurface,
-  mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,textScale,tooltip,typeClass,typeScale,type SemanticTone
+  mobileGlassTopFadeTail,mobileGlassTopOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressScale,pressTransition,space,spring,tabular,textScale,typeClass,typeScale,type SemanticTone,type StatusDotProps
 } from '../../shared/ui';
 import {matchRanges} from './matchRanges';
 import {
-  isRequirementActive,isRequirementHandedOff,repoBasename,requirementGroup,requirementStateLabel,
-  type RepoStore,type Requirement,type SessionSearchHit,type SessionSearchMatchSource,type TaskRow
+  isRequirementActive,isRequirementHandedOff,isTaskComplete,repoBasename,requirementGroup,requirementStateLabel,
+  type RepoMessage,type RepoStore,type Requirement,type SessionSearchHit,type SessionSearchMatchSource,type TaskRow
 } from '../store/repoStore';
 import type {CrossPcAttentionItem,PeerStore} from '../store/peerStore';
 import type {QuotaStore} from '../store/quotaStore';
@@ -318,6 +318,234 @@ function MobileSessionRow(p:{label:string;hint:string;trailingStatus?:string;ton
   </View>;
 }
 
+function MobileActiveSessionRow(p:{
+  testID:string;
+  label:string;
+  repoName:string;
+  detail:string;
+  hint:string;
+  trailingStatus:string;
+  tone:SemanticTone;
+  activity:StatusDotProps['activity'];
+  dotTestID:string;
+  current:boolean;
+  disabled:boolean;
+  onPressDown:()=>void;
+  onPress:(e:PressEvent)=>void;
+}){
+  const statusClass=()=>{
+    if(p.tone==='danger')return 'text-destructive font-medium';
+    if(p.tone==='warning')return 'text-warning font-medium';
+    if(p.tone==='primary')return 'text-primary font-medium';
+    if(p.tone==='success')return 'text-success font-medium';
+    return 'text-muted-foreground';
+  };
+  return <View testID={p.testID} role="button" accessible focusable
+    accessibilityLabel={sessionButtonLabel(p.label)}
+    accessibilityHint={p.repoName+'，'+p.hint}
+    accessibilityState={{selected:p.current}}
+    disabled={p.disabled}
+    onPressDown={p.onPressDown}
+    onPress={p.onPress}
+    class={`flex-row items-center px-3 py-2 ${focusRingClass}`}
+    activeStyle={pressScale()}
+    style={{
+      minHeight:Math.max(mobileTouchSize()??44,56),
+      borderRadius:14,
+      ...(p.current?{backgroundColor:color.selected}:{}),
+      ...pressTransition()
+    }}>
+    <View class="flex-1 gap-1" style={{minWidth:0}}>
+      <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
+        <View testID={p.dotTestID} class="shrink-0">
+          <StatusDot tone={p.tone} activity={p.activity}/>
+        </View>
+        <Text class="flex-1 text-foreground"
+          style={{...typeScale.label,minWidth:0,flexShrink:1,fontWeight:p.current?600:500,numberOfLines:1,textOverflow:'ellipsis'}}>
+          {p.label}
+        </Text>
+        <If when={!!p.trailingStatus}>
+          <Text class={`shrink-0 ${statusClass()}`} style={{...chatType.meta,numberOfLines:1}}>
+            {p.trailingStatus}
+          </Text>
+        </If>
+      </View>
+      <View class="flex-row items-center gap-1 pl-4" style={{minWidth:0}}>
+        <View accessible={false} class="shrink-0">
+          <Glyph name="folder" size={11} tone="muted" animate={false}/>
+        </View>
+        <Text class={`${typeClass.caption} font-medium text-muted-foreground`}
+          style={{
+            flexShrink:p.detail?0:1,
+            maxWidth:p.detail?136:undefined,
+            minWidth:0,
+            numberOfLines:1,
+            textOverflow:'ellipsis'
+          }}>
+          {p.repoName}
+        </Text>
+        <If when={!!p.detail}>
+          <>
+            <Text class={captionClass} style={{flexShrink:0}}>·</Text>
+            <Text class={`flex-1 ${captionClass}`}
+              style={{...tabular,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {p.detail}
+            </Text>
+          </>
+        </If>
+      </View>
+    </View>
+  </View>;
+}
+
+const MOBILE_RUNNING_STATES=new Set([
+  'planning','running','building','delivering','deleting','handing_off','waiting','queued'
+]);
+const MOBILE_ATTENTION_STATES=new Set([
+  'ready','artifact_ready','paused','failed','inspect','integration_conflict','delivery_interrupted'
+]);
+const MOBILE_TERMINAL_STATES=new Set([
+  'merged','applied','completed','stopped','handed_off'
+]);
+
+function isMobileRunningRequirement(req:Requirement):boolean{
+  if(MOBILE_RUNNING_STATES.has(req.state))return true;
+  if(req.state==='artifact_ready' && req.candidateReview?.status==='running')return true;
+  return !MOBILE_TERMINAL_STATES.has(req.state) && MOBILE_RUNNING_STATES.has(req.executionState??'');
+}
+
+type DraftPendingDecision='awaitingAnswer'|'awaitingConfirmation';
+
+function draftPendingDecisionStatus(req:Requirement,messages:readonly RepoMessage[]|undefined):DraftPendingDecision|null{
+  if(req.state!=='draft' || req.readOnly)return null;
+  if(req.question)return 'awaitingAnswer';
+  if(!messages?.length)return null;
+  for(let i=messages.length-1;i>=0;i--){
+    const msg=messages[i];
+    if(msg.requirement!==req.id)continue;
+    const status=msg.discussion?.status;
+    if(status==='awaitingConfirmation' || status==='awaitingAnswer')return status;
+    return null;
+  }
+  return null;
+}
+
+function formatMobileActiveDetail(
+  req:Requirement,
+  tasks:readonly TaskRow[]|undefined,
+  branch:string,
+  statusLabel:string,
+  draftPending?:DraftPendingDecision|null
+):string{
+  let total=0,running=0,sleeping=0,done=0,failed=0;
+  if(tasks?.length){
+    for(const t of tasks){
+      if(!t.enabled)continue;
+      total++;
+      if(t.state==='running')running++;
+      else if(t.state==='sleeping')sleeping++;
+      else if(isTaskComplete(t.state))done++;
+      else if(t.state==='failed' || t.state==='resume_failed')failed++;
+    }
+  }
+  if(req.state==='running'){
+    if(total>0){
+      if(running>0)return done>0?`${running} 运行 · ${done}/${total} 完成`:`${running}/${total} 任务执行中`;
+      if(sleeping>0)return `${sleeping} 个任务休眠中 (${done}/${total})`;
+      return `共 ${total} 个任务`;
+    }
+    return branch?`分支 ${branch}`:'';
+  }
+  if(req.state==='planning'){
+    const activeStep=req.analysisSteps?.findLast(s=>s.running && !!s.label?.trim());
+    if(activeStep)return activeStep.label.trim();
+    return branch?`分支 ${branch}`:'';
+  }
+  if(req.state==='building' || req.state==='delivering'){
+    const stage=req.buildView?.stage?.trim()||'';
+    if(stage && stage!==statusLabel)return stage;
+    if(total>0)return `${done}/${total} 任务就绪`;
+    return branch?`分支 ${branch}`:'';
+  }
+  if(req.state==='artifact_ready'){
+    const rev=req.candidateReview;
+    if(rev?.status==='running')return rev.step?.trim() || 'AI 审查运行中';
+    if(rev?.status==='succeeded' && rev.findings.length>0 && !rev.submission){
+      return `AI 审查 ${rev.findings.length} 项建议`;
+    }
+    return req.branch || branch?`分支 ${req.branch || branch}`:'';
+  }
+  if(req.state==='ready'){
+    const planned=req.planTasks?.length??0;
+    return planned>0?`${planned} 项待执行任务`:'计划待批准';
+  }
+  if(req.state==='paused'){
+    if(total>0)return `已完成 ${done}/${total} 任务`;
+    return branch?`分支 ${branch}`:'';
+  }
+  if(['failed','inspect','integration_conflict','delivery_interrupted'].includes(req.state)){
+    if(failed>0)return `${failed} 项任务失败`;
+    const firstErr=req.error?.split(/\r?\n/)[0]?.trim()||'';
+    if(firstErr)return firstErr;
+    return branch?`分支 ${branch}`:'';
+  }
+  if(req.state==='draft'){
+    return draftPending==='awaitingAnswer'?'等待回答澄清问题':'等待确认讨论方案';
+  }
+  return branch?`分支 ${branch}`:'';
+}
+
+type MobileSidebarView='repos'|'active';
+type MobileActiveItem={
+  key:string;
+  root:string;
+  repoName:string;
+  req:Requirement;
+  tone:SemanticTone;
+  activity:StatusDotProps['activity'];
+  statusLabel:string;
+  detail:string;
+  priority:number;
+};
+type MobileActiveGroups={
+  running:MobileActiveItem[];
+  attention:MobileActiveItem[];
+  total:number;
+  dotTone:SemanticTone|undefined;
+  dotActivity:StatusDotProps['activity'];
+  attentionTone:SemanticTone;
+  attentionActivity:StatusDotProps['activity'];
+};
+
+const EMPTY_MOBILE_ACTIVE_GROUPS:MobileActiveGroups={
+  running:[],
+  attention:[],
+  total:0,
+  dotTone:undefined,
+  dotActivity:'static',
+  attentionTone:'warning',
+  attentionActivity:'static'
+};
+
+function sameMobileActiveList(a:readonly MobileActiveItem[],b:readonly MobileActiveItem[]):boolean{
+  if(a===b)return true;
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++){
+    const x=a[i],y=b[i];
+    if(x!==y && (
+      x.key!==y.key
+      || x.repoName!==y.repoName
+      || x.tone!==y.tone
+      || x.activity!==y.activity
+      || x.statusLabel!==y.statusLabel
+      || x.detail!==y.detail
+      || x.priority!==y.priority
+      || !sameSidebarRequirement(x.req,y.req)
+    ))return false;
+  }
+  return true;
+}
+
 const EMPTY_REQUIREMENTS:Requirement[]=[];
 const EMPTY_STRING_SET:ReadonlySet<string>=new Set();
 const EMPTY_EXPANDED:Readonly<Record<string,boolean>>={};
@@ -342,8 +570,19 @@ function sameSidebarRequirement(a:Requirement,b:Requirement):boolean{
     && a.executionState===b.executionState
     && a.candidate===b.candidate
     && a.candidateReview?.status===b.candidateReview?.status
+    && a.candidateReview?.step===b.candidateReview?.step
+    && (a.candidateReview?.findings?.length??0)===(b.candidateReview?.findings?.length??0)
+    && a.candidateReview?.submission?.status===b.candidateReview?.submission?.status
     && Boolean(a.readOnly)===Boolean(b.readOnly)
     && a.handoffToPc===b.handoffToPc
+    && Boolean(a.question)===Boolean(b.question)
+    && a.buildView?.stage===b.buildView?.stage
+    && a.error===b.error
+    && (a.planTasks?.length??0)===(b.planTasks?.length??0)
+    && (a.analysisSteps?.length??0)===(b.analysisSteps?.length??0)
+    && a.analysisSteps?.at(-1)?.label===b.analysisSteps?.at(-1)?.label
+    && a.analysisSteps?.at(-1)?.running===b.analysisSteps?.at(-1)?.running
+    && a.branch===b.branch
   );
 }
 
@@ -469,6 +708,7 @@ export function RepoSidebar(p:{
   const settingsActive=()=>p.settingsOpen();
   const phone=()=>isMobile && p.compact();
   const searchOpen=signal(false);
+  const mobileView=signal<MobileSidebarView>('repos');
   const filter=signal('');
   const query=computed(()=>filter().trim().toLowerCase());
   const searchTokens=computed(()=>query().split(/\s+/).filter(Boolean));
@@ -476,6 +716,13 @@ export function RepoSidebar(p:{
   const sidebarSearching=signal(false);
   const focusedReqId=signal<string|null>(null);
   const mobileIslandSize=()=>mobileTouchSize()??44;
+  const phoneTabHeight=()=>mobileIslandSize()-8;
+  const phoneTabHitSlop=()=>{
+    const target=mobileTouchSize();
+    if(!target)return undefined;
+    const y=Math.ceil((target-phoneTabHeight())/2);
+    return {top:y,bottom:y,left:0,right:0};
+  };
   const keyboardHeight=()=>keyboardFrame().height;
   const keyboardOpen=computed(()=>keyboardHeight()>0);
   const showPhoneControls=()=>!keyboardOpen();
@@ -493,7 +740,6 @@ export function RepoSidebar(p:{
       opacity:clamp.interpolate({inputRange:[0,24],outputRange:[1,0.94],extrapolate:'clamp'})
     };
   })():undefined;
-  const phoneQuotaRowCount=computed(()=>p.quota?.supported()?p.quota.summary().length:-1);
   const phoneTopKey=computed(()=>`${Math.round(safeArea().top)}:${mobileIslandSize()}:${fontScalePercent()}`);
   const estimatedPhoneTopHeight=computed(()=>mobileGlassTopOffset(safeArea().top,2));
   const phoneTopOverlayHeight=computed(()=>{
@@ -505,7 +751,7 @@ export function RepoSidebar(p:{
   const hasPhoneRemote=()=>!!(p.onRemoteSettings && p.remoteStatus?.());
   const phoneBottomKey=computed(()=>{
     const baseInset=keyboardOpen()?0:Math.round(safeArea().bottom);
-    return `${baseInset}:${mobileIslandSize()}:${fontScalePercent()}:${showPhoneControls()?1:0}:${searchOpen()?1:0}:${hasPhoneRemote()?1:0}:${phoneQuotaRowCount()}`;
+    return `${baseInset}:${mobileIslandSize()}:${fontScalePercent()}:${showPhoneControls()?1:0}:${searchOpen()?1:0}:${hasPhoneRemote()?1:0}`;
   });
   const estimatedPhoneBottomHeight=computed(()=>{
     const baseInset=keyboardOpen()?0:safeArea().bottom;
@@ -514,18 +760,14 @@ export function RepoSidebar(p:{
     const searching=searchOpen();
     let contentHeight=0;
     if(controls){
+      const switcherRow=island+2;
       const primaryRow=hasPhoneRemote()
         ? Math.max(island,Math.round(12+33*textScale()))+2
         : island+2;
-      contentHeight+=primaryRow;
-      const quotaRows=phoneQuotaRowCount();
-      if(quotaRows>=0){
-        const quotaInner=quotaRows>0?12+quotaRows*16+(quotaRows-1)*4:28;
-        contentHeight+=8+Math.max(34,Math.round(quotaInner*textScale()))+2;
-      }
+      contentHeight+=switcherRow+space.sm+primaryRow;
     }
     if(searching){
-      contentHeight+=(controls?8:0)+island+2;
+      contentHeight+=(controls?space.sm:0)+island+2;
     }
     if(contentHeight<=0)return mobileGlassBottomOffset(baseInset,true);
     return baseInset+mobileGlassBottomPadTop+mobileGlassBottomPadBottom+contentHeight;
@@ -541,20 +783,84 @@ export function RepoSidebar(p:{
   });
   let railDisposed=false;
   cleanup(()=>{railDisposed=true;});
+  const mobileViewOpacity=createAnimatedValue(1);
+  const mobileViewShift=createAnimatedValue(0);
+  let lastMobileView=untracked(mobileView);
+  let mobileViewAnimDirty=false;
+  let mobileViewAnimSeq=0;
+  let mobileViewAnim:CompositeAnimation|null=null;
+  const stopMobileViewAnim=()=>{
+    if(mobileViewAnim){
+      mobileViewAnim.stop();
+      mobileViewAnim=null;
+    }
+  };
+  cleanup(()=>{mobileViewAnimSeq++;stopMobileViewAnim();});
+  if(isMobile){
+    effect(()=>{
+      const isPhone=phone();
+      const next=mobileView();
+      const searching=!!query();
+      const reduced=reduceMotion();
+      if(next===lastMobileView){
+        if(reduced && mobileViewAnimDirty){
+          const seq=++mobileViewAnimSeq;
+          stopMobileViewAnim();
+          queueMicrotask(()=>{
+            if(railDisposed || seq!==mobileViewAnimSeq)return;
+            mobileViewAnimDirty=false;
+            mobileViewOpacity.set(1);
+            mobileViewShift.set(0);
+          });
+        }
+        return;
+      }
+      const prev=lastMobileView;
+      lastMobileView=next;
+      const seq=++mobileViewAnimSeq;
+      stopMobileViewAnim();
+      if(!isPhone || searching || reduced){
+        queueMicrotask(()=>{
+          if(railDisposed || seq!==mobileViewAnimSeq)return;
+          mobileViewAnimDirty=false;
+          mobileViewOpacity.set(1);
+          mobileViewShift.set(0);
+        });
+        return;
+      }
+      const initialShift=next==='active' && prev==='repos'?10:-10;
+      queueMicrotask(()=>{
+        if(railDisposed || seq!==mobileViewAnimSeq)return;
+        mobileViewAnimDirty=true;
+        mobileViewOpacity.set(0.65);
+        mobileViewShift.set(initialShift);
+        const anim=Animated.parallel([
+          Animated.timing(mobileViewOpacity,{toValue:1,duration:150,easing:'easeOut'}),
+          Animated.spring(mobileViewShift,{toValue:0,...spring.snappy})
+        ]);
+        mobileViewAnim=anim;
+        void anim.start(()=>{if(mobileViewAnim===anim)mobileViewAnim=null;});
+      });
+    });
+  }
   if(phoneHeaderMotion){
     let lastPhone=untracked(phone);
     let lastQuery=untracked(query);
+    let lastHeaderView=untracked(mobileView);
     effect(()=>{
       const isPhone=phone();
       const q=query();
+      const view=mobileView();
       if(!isPhone){
         lastPhone=false;
         lastQuery=q;
+        lastHeaderView=view;
         return;
       }
-      const changed=!lastPhone || q!==lastQuery;
+      const changed=!lastPhone || q!==lastQuery || view!==lastHeaderView;
       lastPhone=true;
       lastQuery=q;
+      lastHeaderView=view;
       if(!changed)return;
       let active=true;
       queueMicrotask(()=>{
@@ -1136,6 +1442,138 @@ export function RepoSidebar(p:{
     return repoDisplayNames(visibleRepos().map(x=>x.root));
   });
 
+  const mobileActiveGroups=computed<MobileActiveGroups>((previous:MobileActiveGroups|undefined)=>{
+    if(!phone())return previous===EMPTY_MOBILE_ACTIVE_GROUPS?previous:EMPTY_MOBILE_ACTIVE_GROUPS;
+    const store=r();
+    const summary=readStoreSummary(store);
+    const snaps=store.snapshots();
+    const running:MobileActiveItem[]=[];
+    const attention:MobileActiveItem[]=[];
+    for(const repo of summary.allRepos){
+      const snap=snaps[repo.root];
+      let tasksByReq:Map<string,TaskRow[]>|undefined;
+      const getReqTasks=(rid:string)=>{
+        if(!snap?.tasks?.length)return undefined;
+        if(!tasksByReq){
+          tasksByReq=new Map();
+          for(const t of snap.tasks){
+            const list=tasksByReq.get(t.requirement);
+            if(list)list.push(t);
+            else tasksByReq.set(t.requirement,[t]);
+          }
+        }
+        return tasksByReq.get(rid);
+      };
+      for(const req of repo.reqs){
+        if(isMobileRunningRequirement(req)){
+          const queued=req.state==='waiting' || req.state==='queued';
+          const statusLabel=requirementInlineStatus(req);
+          running.push({
+            key:repo.root+'\0'+req.id,
+            root:repo.root,
+            repoName:repo.displayName,
+            req,
+            tone:'primary',
+            activity:queued?'static':'running',
+            statusLabel,
+            detail:formatMobileActiveDetail(req,getReqTasks(req.id),repo.branch,statusLabel),
+            priority:queued?1:0
+          });
+          continue;
+        }
+        const draftPending=MOBILE_ATTENTION_STATES.has(req.state)?null:draftPendingDecisionStatus(req,snap?.messages);
+        if(MOBILE_ATTENTION_STATES.has(req.state) || draftPending){
+          const isDraft=req.state==='draft';
+          const tone:SemanticTone=isDraft?'warning':reqStatusTone(req.state);
+          const statusLabel=isDraft?(draftPending==='awaitingAnswer'?'待回答':'待确认'):requirementInlineStatus(req);
+          attention.push({
+            key:repo.root+'\0'+req.id,
+            root:repo.root,
+            repoName:repo.displayName,
+            req,
+            tone,
+            activity:tone==='warning'?'waiting':'static',
+            statusLabel,
+            detail:formatMobileActiveDetail(req,getReqTasks(req.id),repo.branch,statusLabel,draftPending),
+            priority:tone==='danger'?0:tone==='warning'?1:2
+          });
+        }
+      }
+    }
+    running.sort((a,b)=>a.priority-b.priority);
+    attention.sort((a,b)=>a.priority-b.priority);
+    const total=running.length+attention.length;
+    const attentionTone:SemanticTone=attention.some(item=>item.tone==='danger')
+      ? 'danger'
+      : attention.some(item=>item.tone==='warning')
+        ? 'warning'
+        : 'success';
+    const attentionActivity:StatusDotProps['activity']=attentionTone==='warning'?'waiting':'static';
+    let dotTone:SemanticTone|undefined;
+    let dotActivity:StatusDotProps['activity']='static';
+    if(running.length>0){
+      dotTone='primary';
+      dotActivity=running.some(item=>item.activity==='running')?'running':'static';
+    }else if(attention.length>0){
+      dotTone=attentionTone;
+      dotActivity=attentionActivity;
+    }
+    if(previous && previous.total===total
+      && previous.dotTone===dotTone
+      && previous.dotActivity===dotActivity
+      && previous.attentionTone===attentionTone
+      && previous.attentionActivity===attentionActivity
+      && sameMobileActiveList(previous.running,running)
+      && sameMobileActiveList(previous.attention,attention)){
+      return previous;
+    }
+    if(total===0)return EMPTY_MOBILE_ACTIVE_GROUPS;
+    return {running,attention,total,dotTone,dotActivity,attentionTone,attentionActivity};
+  });
+
+  const activeTabA11yLabel=computed(()=>{
+    const groups=mobileActiveGroups();
+    if(groups.total===0)return '活跃会话，当前无活跃项';
+    const parts:string[]=[];
+    if(groups.running.length>0)parts.push(`${groups.running.length} 个正在执行`);
+    if(groups.attention.length>0)parts.push(`${groups.attention.length} 个待你决定`);
+    return '活跃会话，'+parts.join('，');
+  });
+
+  function renderPhoneSessionMenu(
+    root:()=>string,
+    item:()=>Requirement,
+    row:JSX.Element,
+    overrides?:{tone?:()=>SemanticTone;activity?:()=>StatusDotProps['activity'];status?:()=>string}
+  ){
+    const rid=()=>item().id;
+    const title=()=>item().goal?.trim()||'未命名会话';
+    const tone=()=>overrides?.tone?overrides.tone():reqStatusTone(item().state);
+    const activity=()=>overrides?.activity?overrides.activity():(isRequirementPulsing(item().state)?'running':'static');
+    const status=()=>overrides?.status?overrides.status():requirementStatus(root(),item());
+    return <AppContextMenu trigger={row}>
+      <>
+        <View class={`${layoutSpace.rowPad} ${layoutSpace.tightGap}`}>
+          <Text class={`${typeClass.heading} text-foreground`}>{title()}</Text>
+          <View class="flex-row items-center gap-2">
+            <View class="shrink-0"><StatusDot tone={tone()} activity={activity()}/></View>
+            <Text class={`${typeClass.label} text-muted-foreground`}>{status()}</Text>
+          </View>
+        </View>
+        <AppMenuSeparator/>
+        <AppMenuItem size="sm" icon="chat" label="打开会话" onSelect={()=>openRepoReq(root(),rid())}/>
+        <If when={!r().readOnly()}>
+          <>
+            <AppMenuSeparator/>
+            <AppMenuItem disabled={r().busy(root(),rid())} size="sm" icon="edit" label="重命名会话" onSelect={()=>void r().manage(root(),rid(),'rename')}/>
+            <AppMenuSeparator/>
+            <AppMenuItem disabled={r().busy(root(),rid())} size="sm" icon="trash" label="删除会话" danger onSelect={()=>void r().manage(root(),rid(),'delete')}/>
+          </>
+        </If>
+      </>
+    </AppContextMenu>;
+  }
+
   const revealAccordion=()=>shouldRevealSidebarAccordion(reduceMotion(),query());
 
   const openRepoRoots=computed<string[]>((previous:string[]|undefined)=>{
@@ -1223,9 +1661,66 @@ export function RepoSidebar(p:{
     </View>;
   }
 
+  function renderMobileActiveSection(opt:{
+    testID:string;
+    title:string;
+    items:()=>MobileActiveItem[];
+    dotTone:()=>SemanticTone;
+    dotActivity:()=>StatusDotProps['activity'];
+    countClass:string;
+  }){
+    return <If when={opt.items().length>0}>
+      <View testID={opt.testID} class={layoutSpace.inlineGap}>
+        <View class="flex-row items-center justify-between px-2">
+          <View class="flex-row items-center gap-2">
+            <View class="shrink-0">
+              <StatusDot tone={opt.dotTone()} activity={opt.dotActivity()}/>
+            </View>
+            <Text role="header" accessibilityLevel={3} class={`${typeClass.caption} font-semibold text-muted-foreground`}>
+              {opt.title}
+            </Text>
+          </View>
+          <Text class={`${typeClass.caption} font-semibold ${opt.countClass}`} style={tabular}>
+            {String(opt.items().length)}
+          </Text>
+        </View>
+        <View class="p-2 gap-1" style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+          <Each of={opt.items()} key={item=>item.key}>
+            {entry=>{
+              const root=()=>entry().root;
+              const req=()=>entry().req;
+              const rid=()=>req().id;
+              const key=()=>entry().key;
+              const trailing=()=>requirementBusyStatus(root(),req()) || entry().statusLabel;
+              const row=()=><MobileActiveSessionRow
+                testID={'sidebar-active-req-'+rid()}
+                label={req().goal?.trim()||'未命名会话'}
+                repoName={entry().repoName}
+                detail={entry().detail}
+                hint={trailing() || requirementStatus(root(),req())}
+                trailingStatus={trailing()}
+                tone={entry().tone}
+                activity={entry().activity}
+                dotTestID={'sidebar-active-dot-'+rid()+'-'+entry().tone}
+                current={r().activeRepo()===root() && r().requirement()===rid()}
+                disabled={!sessionsActive()}
+                onPressDown={sessionPress(()=>mobileTap!.begin(key()))}
+                onPress={e=>{if(mobileTap!.accept(key(),e.clickCount))openRepoReq(root(),rid());}}/>;
+              return renderPhoneSessionMenu(root,req,row(),{
+                tone:()=>entry().tone,
+                activity:()=>entry().activity,
+                status:trailing
+              });
+            }}
+          </Each>
+        </View>
+      </View>
+    </If>;
+  }
+
   return <View testID="sidebar-rail" class="flex-1 w-full" classList={{'bg-sidebar':!phone(),'overflow-hidden':!phone()}}>
     <If when={expandedMounted()}>
-      <MotionScope active={()=>!p.railCollapsed()}>
+      <MotionScope active={()=>!p.railCollapsed() && (!isMobile || p.visible())}>
         <View class="flex-1 flex-col"
           classList={{relative:phone()}}
           importantForAccessibility={railHidden()?'no-hide-descendants':'auto'}
@@ -1334,7 +1829,6 @@ export function RepoSidebar(p:{
                             const repoLabelContent=()=><>
                               <View class="shrink-0"><Glyph name="folder" size={14} tone={isCurRepo()?'default':'muted'}/></View>
                               <Text class="flex-1 text-foreground"
-                                tooltip={tooltip(root+(branch()?' ('+branch()+')':''))}
                                 style={{...typeScale.label,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isCurRepo()?600:500}}>
                                 {repoEntry().displayName}
                               </Text>
@@ -1598,85 +2092,109 @@ export function RepoSidebar(p:{
               }}
             </If>
 
-            <If when={phone() && visibleRepos().length>0}>
-              <Accordion multiple value={openRepoRoots()} class={layoutSpace.cardGap}
-                onChange={e=>handleRepoAccordionChange(e.value)}>
-                <Each of={visibleRepos()} key={repo=>repo.root}>
-                  {repo=>{
-                    const root=repo().root;
-                    const name=()=>visibleRepoNames()?.get(root)??repo().displayName;
-                    const expanded=()=>!!query() || !!r().expandedRepos()[root];
-                    const repoMeta=()=><>
-                      <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{name()}</Text>
-                      <If when={repoTransientStatus(root)}>
-                        {status=><Text class={`shrink-0 ${captionClass}`} style={{numberOfLines:1}}>{status()}</Text>}
-                      </If>
-                    </>;
-                    return <If when={repo().reqs.length>0} else={
-                      <View class="flex-row items-center gap-1 px-2 py-1" style={mobileMinimalCardSurface({radius:20,shadow:false})}>
-                        <Button accessibilityLabel={name()} accessibilityHint={repo().branch || undefined}
-                          onPress={()=>openNewReq(root)}
-                          class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:true})}
-                          activeStyle={pressScale()}
-                          style={{minWidth:0,minHeight:44,...pressTransition()}}>
-                          <View accessible={false} class="shrink-0 w-4 items-center justify-center">
-                            <Glyph name="folder" size={14} tone="muted"/>
-                          </View>
-                          {repoMeta()}
-                        </Button>
-                        <IconButton size="sm" touch icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>openNewReq(root)}/>
-                      </View>
-                    }>
-                      <AccordionItem value={root}>
-                        <View class="px-2 py-1" style={mobileMinimalCardSurface({radius:20,shadow:false})}>
-                          <AccordionHeader class="flex-row items-center gap-1">
-                            <AccordionTrigger accessibilityLabel={name()}
-                              class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:true})}
-                              style={{minWidth:0,minHeight:44,...pressTransition()}}>
-                              <View accessible={false} class="shrink-0 w-4 items-center justify-center" style={chevronStyle(expanded())}>
-                                <Glyph name="chevronRight" size={12} tone="muted"/>
-                              </View>
-                              {repoMeta()}
-                            </AccordionTrigger>
-                            <IconButton size="sm" touch icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>openNewReq(root)}/>
-                          </AccordionHeader>
-                          <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={name()}>
-                            {renderRepoSessionItems(()=>repo().reqs,'ml-4 pl-2 py-1',()=>sessionEstimatedHeight('phone'),item=>{
-                              const rid=()=>item().id;
-                              const title=()=>item().goal?.trim()||'未命名会话';
-                              const status=()=>requirementStatus(root,item());
-                              const tone=()=>reqStatusTone(item().state);
-                              const hit=()=>localSearchHits()?.get(root+'\0'+rid());
-                              const row=()=>mobileSessionRow(()=>root,item,()=>requirementBusyStatus(root,item()) || requirementInlineStatus(item()),hit);
-                              return <AppContextMenu trigger={row()}>
-                                <>
-                                  <View class={`${layoutSpace.rowPad} ${layoutSpace.tightGap}`}>
-                                    <Text class={`${typeClass.heading} text-foreground`}>{title()}</Text>
-                                    <View class="flex-row items-center gap-2">
-                                      <View class="shrink-0"><StatusDot tone={tone()} pulse={isRequirementPulsing(item().state)}/></View>
-                                      <Text class={`${typeClass.label} text-muted-foreground`}>{status()}</Text>
-                                    </View>
-                                  </View>
-                                  <AppMenuSeparator/>
-                                  <AppMenuItem size="sm" icon="chat" label="打开会话" onSelect={()=>openRepoReq(root,rid())}/>
-                                  <If when={!r().readOnly()}>
-                                    <>
-                                      <AppMenuSeparator/>
-                                      <AppMenuItem disabled={r().busy(root,rid())} size="sm" icon="edit" label="重命名会话" onSelect={()=>void r().manage(root,rid(),'rename')}/>
-                                      <AppMenuSeparator/>
-                                      <AppMenuItem disabled={r().busy(root,rid())} size="sm" icon="trash" label="删除会话" danger onSelect={()=>void r().manage(root,rid(),'delete')}/>
-                                    </>
-                                  </If>
-                                </>
-                              </AppContextMenu>;
-                            })}
-                          </AccordionPanel>
+            <If when={phone() && !query() && mobileView()==='active'}>
+              <View testID="sidebar-mobile-active-view" class={layoutSpace.sectionGapMobile}
+                style={reduceMotion()?undefined:{opacity:mobileViewOpacity,transform:[{translateX:mobileViewShift}]}}>
+                <If when={mobileActiveGroups().total>0} else={
+                  <View testID="sidebar-mobile-active-empty"
+                    class="px-5 py-7 items-center gap-3"
+                    style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+                    <View accessible={false} class="w-11 h-11 rounded-full items-center justify-center"
+                      style={{backgroundColor:color.surfaceSubtle}}>
+                      <Glyph name="resolveCheck" size={20} tone="muted" animate={false}/>
+                    </View>
+                    <View class="items-center gap-1">
+                      <Text class={`${typeClass.heading} text-foreground`}>暂无正在执行的会话</Text>
+                      <Text class={`${captionClass} text-center`}>
+                        当前没有运行中或待你处理的会话，可切回仓库列表查看全部会话或新建需求。
+                      </Text>
+                    </View>
+                    <View class="pt-1">
+                      <Action variant="tonal" size="md" touch centered label="查看全部仓库"
+                        onPress={()=>{hapticSelection();mobileView.set('repos');}}/>
+                    </View>
+                  </View>
+                }>
+                  <>
+                    {renderMobileActiveSection({
+                      testID:'sidebar-mobile-active-running',
+                      title:'正在执行',
+                      items:()=>mobileActiveGroups().running,
+                      dotTone:()=>'primary',
+                      dotActivity:()=>mobileActiveGroups().running.some(item=>item.activity==='running')?'running':'static',
+                      countClass:'text-primary'
+                    })}
+                    {renderMobileActiveSection({
+                      testID:'sidebar-mobile-active-attention',
+                      title:'待你决定',
+                      items:()=>mobileActiveGroups().attention,
+                      dotTone:()=>mobileActiveGroups().attentionTone,
+                      dotActivity:()=>mobileActiveGroups().attentionActivity,
+                      countClass:'text-muted-foreground'
+                    })}
+                  </>
+                </If>
+              </View>
+            </If>
+
+            <If when={phone() && (!!query() || mobileView()==='repos') && visibleRepos().length>0}>
+              <View style={reduceMotion() || !!query()?undefined:{opacity:mobileViewOpacity,transform:[{translateX:mobileViewShift}]}}>
+                <Accordion multiple value={openRepoRoots()} class={layoutSpace.cardGap}
+                  onChange={e=>handleRepoAccordionChange(e.value)}>
+                  <Each of={visibleRepos()} key={repo=>repo.root}>
+                    {repo=>{
+                      const root=repo().root;
+                      const name=()=>visibleRepoNames()?.get(root)??repo().displayName;
+                      const expanded=()=>!!query() || !!r().expandedRepos()[root];
+                      const repoMeta=()=><>
+                        <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>{name()}</Text>
+                        <If when={repoTransientStatus(root)}>
+                          {status=><Text class={`shrink-0 ${captionClass}`} style={{numberOfLines:1}}>{status()}</Text>}
+                        </If>
+                      </>;
+                      return <If when={repo().reqs.length>0} else={
+                        <View class="flex-row items-center gap-1 px-2 py-1" style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+                          <Button accessibilityLabel={name()} accessibilityHint={repo().branch || undefined}
+                            onPress={()=>openNewReq(root)}
+                            class={sidebarListRowClass('empty-repo',{mobile:isMobile,compact:true})}
+                            activeStyle={pressScale()}
+                            style={{minWidth:0,minHeight:44,...pressTransition()}}>
+                            <View accessible={false} class="shrink-0 w-4 items-center justify-center">
+                              <Glyph name="folder" size={14} tone="muted"/>
+                            </View>
+                            {repoMeta()}
+                          </Button>
+                          <IconButton size="sm" touch icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>openNewReq(root)}/>
                         </View>
-                      </AccordionItem>
-                    </If>;
-                  }}
-                </Each>
-              </Accordion>
+                      }>
+                        <AccordionItem value={root}>
+                          <View class="px-2 py-1" style={mobileMinimalCardSurface({radius:20,shadow:false})}>
+                            <AccordionHeader class="flex-row items-center gap-1">
+                              <AccordionTrigger accessibilityLabel={name()}
+                                class={sidebarListRowClass('repo-trigger',{mobile:isMobile,compact:true})}
+                                style={{minWidth:0,minHeight:44,...pressTransition()}}>
+                                <View accessible={false} class="shrink-0 w-4 items-center justify-center" style={chevronStyle(expanded())}>
+                                  <Glyph name="chevronRight" size={12} tone="muted"/>
+                                </View>
+                                {repoMeta()}
+                              </AccordionTrigger>
+                              <IconButton size="sm" touch icon="plus" label={'在 '+name()+' 新建会话'} onPress={()=>openNewReq(root)}/>
+                            </AccordionHeader>
+                            <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={name()}>
+                              {renderRepoSessionItems(()=>repo().reqs,'ml-4 pl-2 py-1',()=>sessionEstimatedHeight('phone'),item=>{
+                                const rid=()=>item().id;
+                                const hit=()=>localSearchHits()?.get(root+'\0'+rid());
+                                const row=mobileSessionRow(()=>root,item,()=>requirementBusyStatus(root,item()) || requirementInlineStatus(item()),hit);
+                                return renderPhoneSessionMenu(()=>root,item,row);
+                              })}
+                            </AccordionPanel>
+                          </View>
+                        </AccordionItem>
+                      </If>;
+                    }}
+                  </Each>
+                </Accordion>
+              </View>
             </If>
 
             <If when={!federated() && !phone() && visibleRepos().length>0}>
@@ -1686,7 +2204,6 @@ export function RepoSidebar(p:{
                   {repo=>{
                     const root=repo().root;
                     const name=()=>visibleRepoNames()?.get(root)??repo().displayName;
-                    const branch=()=>repo().branch;
                     const isCurrent=()=>r().activeRepo()===root;
                     const expanded=()=>!!query() || !!r().expandedRepos()[root];
                     const rowHeight=isMobile?44:36;
@@ -1703,7 +2220,6 @@ export function RepoSidebar(p:{
                     const repoLabelContent=()=><>
                       <View class="shrink-0"><Glyph name="folder" size={15} tone={isCurrent()?'default':'muted'}/></View>
                       <Text class="flex-1 text-foreground"
-                        tooltip={tooltip(root+(branch()?' ('+branch()+')':''))}
                         style={{...typeScale.label,flexShrink:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis',fontWeight:isCurrent()?600:500}}>
                         {name()}
                       </Text>
@@ -1760,7 +2276,6 @@ export function RepoSidebar(p:{
                               onFocusIn={()=>focusedReqId.set(rowKey())}
                               onFocusOut={()=>{const k=rowKey();if(focusedReqId()===k)focusedReqId.set(null);}}>
                               {isMobile?mobileSessionRow(()=>root,item,reqTrailingStatus,hit):<Button accessibilityLabel={a11yLabel()} selected={isSel()}
-                                tooltip={tooltip(a11yLabel())}
                                 onPress={sessionPress(()=>openRepoReq(root,rid()))}
                                 class={sidebarListRowClass('session',{mobile:isMobile,compact:false})}
                                 activeStyle={pressScale()}
@@ -1810,8 +2325,10 @@ export function RepoSidebar(p:{
         <If when={phone()} else={
           <>
             <View class="p-2 pt-3 gap-1">
-              <SidebarQuotaSection quota={p.quota} collapsed={false} compact={p.compact()} mobile={isMobile} visible={()=>!p.railCollapsed()}
-                canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin}/>
+              <If when={!isMobile}>
+                <SidebarQuotaSection quota={p.quota} collapsed={false} compact={p.compact()} mobile={isMobile} visible={()=>!p.railCollapsed()}
+                  canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin}/>
+              </If>
               <SettingsButton/>
             </View>
             <If when={p.compact() && searchOpen()}>
@@ -1914,8 +2431,79 @@ export function RepoSidebar(p:{
                   }}>
                   <If when={showPhoneControls()}>
                     <View class="gap-2" style={{pointerEvents:'box-none'}}>
-                      <SidebarQuotaSection quota={p.quota} collapsed={false} compact={p.compact()} mobile={isMobile} glass
-                        canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin}/>
+                      <View testID="sidebar-mobile-view-switcher" style={{pointerEvents:'auto'}}>
+                        <AppTabs variant="segmented" glass equal align="stretch" orientation="horizontal" accessibilityLabel="侧栏视图切换">
+                          <Tab testID="sidebar-mobile-tab-repos"
+                            selected={mobileView()==='repos'}
+                            accessibilityLabel="仓库"
+                            hitSlop={phoneTabHitSlop()}
+                            activeStyle={pressScale()}
+                            class={`group flex-1 flex-row items-center justify-center ${layoutSpace.tightGap} px-3 rounded-full bg-transparent ${focusRingClass}`}
+                            style={{minHeight:phoneTabHeight(),minWidth:0,flexShrink:1,...pressTransition()}}
+                            onPress={()=>{
+                              if(mobileView()==='repos')return;
+                              hapticSelection();
+                              mobileView.set('repos');
+                            }}>
+                            <Text
+                              style={{...typeScale.label,fontWeight:mobileView()==='repos'?600:500,numberOfLines:1}}
+                              classList={{
+                                'text-foreground':mobileView()==='repos',
+                                'text-muted-foreground group-hover:text-foreground':mobileView()!=='repos'
+                              }}>
+                              仓库
+                            </Text>
+                          </Tab>
+                          <Tab testID="sidebar-mobile-tab-active"
+                            selected={mobileView()==='active'}
+                            accessibilityLabel={activeTabA11yLabel()}
+                            hitSlop={phoneTabHitSlop()}
+                            activeStyle={pressScale()}
+                            class={`group flex-1 flex-row items-center justify-center ${layoutSpace.tightGap} px-3 rounded-full bg-transparent ${focusRingClass}`}
+                            style={{minHeight:phoneTabHeight(),minWidth:0,flexShrink:1,...pressTransition()}}
+                            onPress={()=>{
+                              if(mobileView()==='active')return;
+                              hapticSelection();
+                              mobileView.set('active');
+                            }}>
+                            <If when={mobileActiveGroups().dotTone}>
+                              {tone=><View testID="sidebar-mobile-tab-active-dot" class="shrink-0">
+                                <StatusDot tone={tone()} activity={mobileActiveGroups().dotActivity}/>
+                              </View>}
+                            </If>
+                            <Text
+                              style={{...typeScale.label,fontWeight:mobileView()==='active'?600:500,numberOfLines:1}}
+                              classList={{
+                                'text-foreground':mobileView()==='active',
+                                'text-muted-foreground group-hover:text-foreground':mobileView()!=='active'
+                              }}>
+                              活跃
+                            </Text>
+                            <If when={mobileActiveGroups().total>0}>
+                              <View testID="sidebar-mobile-tab-active-count"
+                                class="shrink-0 rounded-full items-center justify-center"
+                                classList={{
+                                  'bg-action-soft':mobileActiveGroups().running.length>0,
+                                  'bg-destructive/12':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='danger',
+                                  'bg-warning/15':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='warning',
+                                  'bg-success/12':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='success'
+                                }}
+                                style={{minWidth:20,paddingHorizontal:space.xs}}>
+                                <Text class={`${typeClass.micro} font-semibold`}
+                                  classList={{
+                                    'text-action-soft-foreground':mobileActiveGroups().running.length>0,
+                                    'text-destructive':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='danger',
+                                    'text-warning':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='warning',
+                                    'text-success':mobileActiveGroups().running.length===0 && mobileActiveGroups().dotTone==='success'
+                                  }}
+                                  style={tabular}>
+                                  {String(mobileActiveGroups().total)}
+                                </Text>
+                              </View>
+                            </If>
+                          </Tab>
+                        </AppTabs>
+                      </View>
                       <If when={p.onRemoteSettings ? p.remoteStatus?.() : undefined} else={<SettingsButton/>}>
                         {remote=><View class="flex-row items-center gap-2" style={{pointerEvents:'box-none'}}>
                           <Button accessibilityLabel={'切换 PC · '+remote().name} onPress={p.onRemoteSettings}
@@ -1984,8 +2572,10 @@ export function RepoSidebar(p:{
               onPress={()=>addFirstRepo()?r().openAddRepoDialog():p.onToggleRail()}/>
           </View>
           <View class="w-full items-center justify-center gap-2 py-3">
-            <SidebarQuotaSection quota={p.quota} collapsed compact={false} mobile={isMobile} visible={p.railCollapsed}
-              canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin}/>
+            <If when={!isMobile}>
+              <SidebarQuotaSection quota={p.quota} collapsed compact={false} mobile={isMobile} visible={p.railCollapsed}
+                canLogin={p.quotaCanLogin?.()} onLogin={p.onQuotaLogin}/>
+            </If>
             <SettingsButton/>
           </View>
         </View>

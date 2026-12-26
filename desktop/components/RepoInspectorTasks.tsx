@@ -11,7 +11,7 @@ import {
 } from './inspectorShared';
 import {
   Action,AppScroll,Collapsible,Glyph,IconButton,StatusDot,TextView,actionRef,captionClass,chatType,codeFont,color,easeOutCurve,focusRingClass,
-  formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileGlassCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,tooltip,typeClass,typeScale,
+  formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileGlassCardSurface,mobileTouchSize,motion,pressScale,pressTransition,pushToast,space,spring,tabular,typeClass,typeScale,
   type SemanticTone,type SymbolName,type TextViewStyles
 } from '../../shared/ui';
 import {
@@ -115,7 +115,7 @@ function RoutineOperationRow(p:{
   const hitSlop=()=>p.compact?operationRowHitSlop(rowHeight()):undefined;
   const rowContent=()=><>
     <View accessible={false} class="shrink-0 w-[5px] h-[5px] rounded-full bg-muted-foreground/45"/>
-    <Text class={`flex-1 ${typeClass.caption} text-foreground/85`} tooltip={tooltip(p.item().raw)}
+    <Text class={`flex-1 ${typeClass.caption} text-foreground/85`}
       style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
       {p.item().title}
     </Text>
@@ -170,7 +170,6 @@ function DetailedOperationRow(p:{
       <StatusDot tone={stateMeta().tone} activity={p.isLive() && p.item().isRunning?'running':'static'}/>
     </View>
     <Text class={`flex-1 ${typeClass.caption} `+(p.item().isIssue?'font-medium text-foreground':'text-foreground')}
-      tooltip={tooltip(p.item().raw)}
       style={{...codeFont,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
       {p.item().title}
     </Text>
@@ -1552,7 +1551,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                 const targetFile=()=>f().repoPath;
                 const parts=computed(()=>splitPathParts(targetFile()),{equals:(a,b)=>a===b || (!!a && !!b && a.name===b.name && a.dir===b.dir)});
                 const meta=computed(()=>fileKindMeta(f().kind),{equals:(a,b)=>a===b || (!!a && !!b && a.label===b.label && a.cls===b.cls)});
-                return <Button accessibilityLabel={'查看文件改动 '+targetFile()} tooltip={tooltip(targetFile())}
+                return <Button accessibilityLabel={'查看文件改动 '+targetFile()}
                   disabled={!canViewDiff()}
                   onPress={()=>{if(canViewDiff())r.openInspector({kind:'diff',task:t().id,file:targetFile()},{push:true});}}
                   class={'flex-row items-center gap-2 p-2 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent/70 '+focusRingClass}
