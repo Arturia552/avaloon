@@ -67,6 +67,7 @@ export type RetroRolloverMetrics={
   tokens?:RetroTokenBucket|null;
   proactiveTokens?:RetroTokenBucket|null;
   compactRecoveryTokens?:RetroTokenBucket|null;
+  forkTokens?:RetroTokenBucket|null;
 };
 
 export type RetroSpan={
@@ -222,10 +223,22 @@ function formatCompactTokens(bucket?:RetroTokenBucket|null):string{
   return String(n);
 }
 
+function formatCountedTokens(bucket:RetroTokenBucket|null|undefined,count:number):string{
+  if(!bucket?.recorded)return count>0?'未记录':'0';
+  return formatCompactTokens(bucket);
+}
+
 function formatPercentRate(rate:number|null|undefined):string{
   if(rate==null)return '--';
   if(rate>0 && rate<0.001)return '<0.1%';
   return Math.round(rate*1000)/10+'%';
+}
+
+function formatBucketCacheHit(bucket?:RetroTokenBucket|null):string{
+  if(!bucket?.recorded)return '';
+  if(bucket.cacheHitRate!=null)return '缓存命中 '+formatPercentRate(bucket.cacheHitRate);
+  if(hasPairedFallback(bucket))return '配对命中 '+formatPercentRate(bucket.pairedCacheHitRate);
+  return '';
 }
 
 export function estimateBucketCost(
@@ -248,7 +261,12 @@ export function hasBoardActivity(bm?:RetroBoardMetrics|null):boolean{
 }
 
 export function hasRolloverActivity(rm?:RetroRolloverMetrics|null):boolean{
-  return !!rm && (rm.totalCount>0 || (rm.forkCount??0)>0 || (rm.tokens?.records??0)>0);
+  return !!rm && (
+    rm.totalCount>0
+    || (rm.forkCount??0)>0
+    || (rm.tokens?.records??0)>0
+    || (rm.forkTokens?.records??0)>0
+  );
 }
 
 function sortedCountEntries(map?:Record<string,number>):Array<[string,number]>{
@@ -341,10 +359,30 @@ export function buildRetroMarkdown(d:RetroData,prices:SavedTokenPrices|null=null
   }
   if(hasRolloverActivity(d.rolloverMetrics)){
     const rm=d.rolloverMetrics!;
-    const costText=estimateBucketCost(rm.tokens,prices);
+    const hasRollover=rm.totalCount>0 || !!rm.tokens?.recorded;
+    const forkCount=rm.forkCount??0;
+    const hasFork=forkCount>0 || !!rm.forkTokens?.recorded;
     lines.push('','## 上下文重开与派生');
     lines.push(`- 75% 主动重开：${rm.proactiveCount} 次 | 超限恢复：${rm.compactRecoveryCount} 次${rm.forkCount?' | 线程派生：'+rm.forkCount+' 次':''}`);
-    lines.push(`- 重开 Token：${formatCompactTokens(rm.tokens)}（主动重开 ${formatCompactTokens(rm.proactiveTokens)} / 超限恢复 ${formatCompactTokens(rm.compactRecoveryTokens)}）${costText?' | 估算费用 '+costText:''}`);
+    if(hasRollover){
+      const costText=estimateBucketCost(rm.tokens,prices);
+      lines.push(
+        `- 重开 Token：${formatCountedTokens(rm.tokens,rm.totalCount)}`
+        +`（主动重开 ${formatCountedTokens(rm.proactiveTokens,rm.proactiveCount)} / 超限恢复 ${formatCountedTokens(rm.compactRecoveryTokens,rm.compactRecoveryCount)}）`
+        +(costText?' | 估算费用 '+costText:'')
+      );
+    }else{
+      lines.push('- 重开 Token：未触发上下文重开');
+    }
+    if(hasFork){
+      const forkCost=estimateBucketCost(rm.forkTokens,prices);
+      const forkHit=formatBucketCacheHit(rm.forkTokens);
+      lines.push(
+        `- 派生任务 Token：${formatCountedTokens(rm.forkTokens,forkCount)}`
+        +(forkHit?`（${forkHit}）`:'')
+        +(forkCost?` | 估算费用 ${forkCost}`:'')
+      );
+    }
   }
   const critical=d.spans.filter(s=>s.critical);
   if(critical.length){
@@ -618,6 +656,24 @@ function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>SavedTokenP
       <If when={rollover()}>
         {rm=>{
           const totalCost=computed(()=>estimateBucketCost(rm().tokens,p.prices()));
+          const forkCost=computed(()=>estimateBucketCost(rm().forkTokens,p.prices()));
+          const hasFork=computed(()=>(rm().forkCount??0)>0 || !!rm().forkTokens?.recorded);
+          const rolloverTokenLine=computed(()=>{
+            const cur=rm();
+            if(cur.totalCount<=0 && !cur.tokens?.recorded)return '未触发上下文重开';
+            return '重开 Token 成本 '+formatCountedTokens(cur.tokens,cur.totalCount)
+              +(totalCost()?'（估算 '+totalCost()+'）':'')
+              +' · 主动重开 '+formatCountedTokens(cur.proactiveTokens,cur.proactiveCount)
+              +' / 超限恢复 '+formatCountedTokens(cur.compactRecoveryTokens,cur.compactRecoveryCount);
+          });
+          const forkTokenLine=computed(()=>{
+            const cur=rm();
+            const count=cur.forkCount??0;
+            const cost=forkCost();
+            const hit=formatBucketCacheHit(cur.forkTokens);
+            const details=[cost?'估算 '+cost:'',hit].filter(Boolean).join('，');
+            return '派生任务 Token '+formatCountedTokens(cur.forkTokens,count)+(details?'（'+details+'）':'');
+          });
           const hasTags=computed(()=>
             (rm().workerProactiveCount??0)>0
             || (rm().coordinatorCapsuleCount??0)>0
@@ -633,12 +689,10 @@ function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>SavedTokenP
                   +((rm().forkCount??0)>0?' · 派生 '+rm().forkCount:'')}
               </Text>
             </View>
-            <Text class={captionClass} style={tabular}>
-              {'重开 Token 成本 '+formatCompactTokens(rm().tokens)
-                +(totalCost()?'（估算 '+totalCost()+'）':'')
-                +' · 主动重开 '+formatCompactTokens(rm().proactiveTokens)
-                +' / 超限恢复 '+formatCompactTokens(rm().compactRecoveryTokens)}
-            </Text>
+            <Text class={captionClass} style={tabular}>{rolloverTokenLine()}</Text>
+            <If when={hasFork()}>
+              <Text class={captionClass} style={tabular}>{forkTokenLine()}</Text>
+            </If>
             <If when={hasTags()}>
               <View class="flex-row flex-wrap gap-2">
                 <If when={(rm().workerProactiveCount??0)>0}>

@@ -152,6 +152,7 @@ struct RolloverMetrics {
     tokens: Value,
     proactive_tokens: Value,
     compact_recovery_tokens: Value,
+    fork_tokens: Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -679,6 +680,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
     let mut circuit_breaker_count = 0_usize;
     let mut circuit_breakers_by_reason: BTreeMap<String, usize> = BTreeMap::new();
     let mut worker_proactive_count = 0_usize;
+    let mut coordinator_capsule_count = 0_usize;
     let mut compact_recovery_count = 0_usize;
     let mut hot_extract_count = 0_usize;
     let mut deterministic_count = 0_usize;
@@ -746,6 +748,17 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 compact_recovery_count += 1;
             } else {
                 worker_proactive_count += 1;
+            }
+            match ev["source"].as_str() {
+                Some("hot_extract") => hot_extract_count += 1,
+                Some("deterministic") => deterministic_count += 1,
+                _ => {}
+            }
+        } else if kind == Some("coordinator_context_rollover") {
+            if ev["trigger"].as_str() == Some("compact_recovery") {
+                compact_recovery_count += 1;
+            } else {
+                coordinator_capsule_count += 1;
             }
             match ev["source"].as_str() {
                 Some("hot_extract") => hot_extract_count += 1,
@@ -1462,9 +1475,9 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         circuit_breakers_by_reason,
     };
 
-    let coordinator_capsule_count = token_collection.coordinator_capsule_count;
+    coordinator_capsule_count += token_collection.legacy_coordinator_capsule_count;
     let proactive_count = worker_proactive_count + coordinator_capsule_count;
-    hot_extract_count += coordinator_capsule_count;
+    hot_extract_count += token_collection.legacy_coordinator_capsule_count;
     let rollover_metrics = RolloverMetrics {
         total_count: proactive_count + compact_recovery_count,
         proactive_count,
@@ -1477,6 +1490,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
         tokens: token_collection.rollover_tokens,
         proactive_tokens: token_collection.proactive_tokens,
         compact_recovery_tokens: token_collection.compact_recovery_tokens,
+        fork_tokens: token_collection.fork_tokens,
     };
 
     let sleep_rel_intervals: Vec<(i64, i64)> = all_sleep_intervals

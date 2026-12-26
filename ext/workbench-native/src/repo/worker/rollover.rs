@@ -501,6 +501,96 @@ pub(super) struct RolloverRecordParams<'a> {
     pub(super) previous_thread: Option<&'a str>,
     pub(super) recovery_count: usize,
     pub(super) error: Option<&'a str>,
+    pub(super) provider: Option<&'a str>,
+    pub(super) model: Option<&'a str>,
+    pub(super) tokens: Option<&'a Value>,
+}
+
+fn parse_usage_snapshot(value: &Value) -> Option<Value> {
+    if value.is_object() {
+        Some(value.clone())
+    } else {
+        value
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(Value::is_object)
+    }
+}
+
+fn sum_strict_counter(acc: &mut Option<u64>, value: Option<u64>) {
+    *acc = match (*acc, value) {
+        (Some(sum), Some(v)) => sum.checked_add(v),
+        _ => None,
+    };
+}
+
+fn build_hot_extract_tokens(
+    provider: &str,
+    raw_usages: &[Value],
+    codex_baseline: Option<&Value>,
+) -> Option<Value> {
+    if provider == "codex" {
+        let raw_usage = raw_usages.last()?;
+        let base = codex_baseline?;
+        let input = raw_usage["input"]
+            .as_u64()
+            .zip(base["input"].as_u64())
+            .and_then(|(n, b)| n.checked_sub(b));
+        let cached = raw_usage["cached"]
+            .as_u64()
+            .zip(base["cached"].as_u64())
+            .and_then(|(n, b)| n.checked_sub(b));
+        let output = raw_usage["output"]
+            .as_u64()
+            .zip(base["output"].as_u64())
+            .and_then(|(n, b)| n.checked_sub(b));
+        if input.is_none() && output.is_none() {
+            return None;
+        }
+        Some(json!({
+            "input": input,
+            "cached": cached,
+            "output": output,
+            "tokenSource": "thread_delta",
+        }))
+    } else {
+        if raw_usages.is_empty() {
+            return None;
+        }
+        let mut input = Some(0_u64);
+        let mut cached = Some(0_u64);
+        let mut output = Some(0_u64);
+        for raw_usage in raw_usages {
+            let raw_input = raw_usage["input"].as_u64();
+            let raw_cached = raw_usage["cached"].as_u64();
+            let raw_output = raw_usage["output"].as_u64();
+            let (norm_input, norm_cached) =
+                if raw_usage["inputIncludesCache"].as_bool() == Some(true) {
+                    (
+                        raw_input,
+                        raw_cached.filter(|&n| raw_input.is_none_or(|i| n <= i)),
+                    )
+                } else {
+                    match (raw_input, raw_cached) {
+                        (Some(i), Some(c)) => (i.checked_add(c), Some(c)),
+                        (i, c) => (i, c),
+                    }
+                };
+            sum_strict_counter(&mut input, norm_input);
+            sum_strict_counter(&mut cached, norm_cached);
+            sum_strict_counter(&mut output, raw_output);
+        }
+        if input.is_none() && output.is_none() {
+            return None;
+        }
+        Some(json!({
+            "input": input,
+            "cached": cached,
+            "output": output,
+            "tokenSource": "response",
+            "inputIncludesCache": true,
+        }))
+    }
 }
 
 pub(super) fn clear_attempt_task_run(
@@ -560,6 +650,19 @@ pub(super) fn record_worker_rollover(
         if let Some(err) = params.error.map(str::trim).filter(|e| !e.is_empty()) {
             let (clipped, _) = crate::prompts::truncate_chars_counted(err, 400);
             event["error"] = json!(clipped);
+        }
+        if let Some(tokens) = params.tokens {
+            if let Some(provider) = params.provider.map(str::trim).filter(|p| !p.is_empty()) {
+                event["provider"] = json!(provider);
+            }
+            if let Some(model) = params
+                .model
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "default")
+            {
+                event["model"] = json!(model);
+            }
+            event["tokens"] = tokens.clone();
         }
         log(db, s, Some(tid), Some(attempt), &event)?;
         lifecycle::set_task_stage(db, s, tid, attempt, params.stage_label)?;
@@ -878,6 +981,21 @@ pub(super) async fn maybe_run_proactive_rollover(
     let prev_thread = prev_run["thread"].as_str().map(str::to_owned);
     let already_resumed = prev_run["already_resumed"] == 1;
     let allow_hot_extract = !was_fork && !already_resumed && window.allows_hot_capsule_extract();
+    let prev_usage_snapshot = parse_usage_snapshot(&prev_run["usage"]);
+    let mut extract_raw_usages: Vec<Value> = Vec::new();
+    let mut extract_model: Option<String> = prev_run["session_model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "default")
+        .map(str::to_owned)
+        .or_else(|| {
+            worker
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "default")
+                .map(str::to_owned)
+        });
     let mut extracted_summary: Option<crate::prompts::WorkerHandoffSummary> = None;
     if allow_hot_extract {
         lifecycle::set_task_stage_async(st, root, s, tid, attempt, "提炼上下文交接摘要").await?;
@@ -907,7 +1025,33 @@ pub(super) async fn maybe_run_proactive_rollover(
                 None,
                 None,
                 cancel,
-                |_| {},
+                |event| match event["kind"].as_str() {
+                    Some("usage" | "usage_partial") => {
+                        if let Some(model) = event["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty() && *m != "default")
+                        {
+                            extract_model = Some(model.to_owned());
+                        }
+                        if provider == "codex" {
+                            extract_raw_usages.clear();
+                            extract_raw_usages.push(event);
+                        } else if event["input"].is_u64() || event["output"].is_u64() {
+                            extract_raw_usages.push(event);
+                        }
+                    }
+                    Some("session_config" | "usage_request") => {
+                        if let Some(model) = event["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty() && *m != "default")
+                        {
+                            extract_model = Some(model.to_owned());
+                        }
+                    }
+                    _ => {}
+                },
             )
             .await;
         ensure!(!cancel.is_cancelled(), "任务已停止");
@@ -1016,8 +1160,37 @@ pub(super) async fn maybe_run_proactive_rollover(
         let tid = tid.to_owned();
         let attempt = attempt.to_owned();
         let prev_thread = prev_thread.clone();
+        let provider = provider.to_owned();
         let ws = spec.workspace;
         tokio::task::spawn_blocking(move || {
+            let extract_tokens = if extract_raw_usages.is_empty() {
+                None
+            } else {
+                let baseline = if provider == "codex" {
+                    prev_usage_snapshot.or_else(|| {
+                        prev_thread.as_deref().and_then(|thread| {
+                            st.read(|db| {
+                                Ok(db
+                                    .query_row(
+                                        "SELECT usage FROM task_runs
+                                         WHERE provider='codex' AND thread=?1 AND usage IS NOT NULL
+                                         ORDER BY rowid DESC LIMIT 1",
+                                        [thread],
+                                        |r| r.get::<_, String>(0),
+                                    )
+                                    .optional()?
+                                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                                    .filter(Value::is_object))
+                            })
+                            .ok()
+                            .flatten()
+                        })
+                    })
+                } else {
+                    None
+                };
+                build_hot_extract_tokens(&provider, &extract_raw_usages, baseline.as_ref())
+            };
             record_worker_rollover(
                 &st,
                 &root,
@@ -1035,6 +1208,9 @@ pub(super) async fn maybe_run_proactive_rollover(
                     previous_thread: prev_thread.as_deref(),
                     recovery_count: 0,
                     error: None,
+                    provider: Some(provider.as_str()),
+                    model: extract_model.as_deref(),
+                    tokens: extract_tokens.as_ref(),
                 },
             )
         })
@@ -1199,6 +1375,9 @@ pub(super) async fn run_compact_recovery(
                     previous_thread: parent_thread.as_deref(),
                     recovery_count: compact_recoveries,
                     error: Some(&err_text),
+                    provider: None,
+                    model: None,
+                    tokens: None,
                 },
             )
         })

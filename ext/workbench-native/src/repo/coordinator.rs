@@ -324,7 +324,9 @@ impl Analysis {
                 recovery = outcome.recovery;
                 let _ = tokio::task::spawn_blocking(move || drop(prepared)).await;
                 if recovery == Some(provider::Recovery::Compact) {
-                    self.synthesize_compact_capsule().await?;
+                    let previous_thread = self.provider_session.thread.take();
+                    self.synthesize_compact_capsule(false, previous_thread)
+                        .await?;
                 }
                 continue;
             }
@@ -390,6 +392,24 @@ impl Analysis {
 
         ensure!(!self.cancel.is_cancelled(), "已停止");
         let blocking = self.clone_for_blocking();
+        let window = plan.hot_session.window();
+        let previous_thread = plan
+            .hot_session
+            .thread
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let (rollover_source, rollover_reason) = if extracted.is_some() {
+            ("hot_extract", "proactive_threshold")
+        } else if plan.allow_llm_extract {
+            ("deterministic", "proactive_threshold_fallback")
+        } else if !window.allows_hot_capsule_extract() {
+            ("deterministic", "above_hot_ceiling")
+        } else {
+            ("deterministic", "cache_ttl_expired")
+        };
+        let native = plan.native;
         let hot_watermarks = plan.hot_watermarks;
         let seen_capsule_version = plan.seen_capsule_version;
         let seen_obs_ids = plan.seen_observation_ids;
@@ -464,6 +484,25 @@ impl Analysis {
                         )?;
                     }
                 }
+                let mut rollover_event = json!({
+                    "kind": "coordinator_context_rollover",
+                    "trigger": "proactive",
+                    "source": rollover_source,
+                    "reason": rollover_reason,
+                    "native": native,
+                    "used": window.used,
+                    "size": window.size,
+                });
+                if let Some(ref prev_thread) = previous_thread {
+                    rollover_event["previousThread"] = json!(prev_thread);
+                }
+                log(
+                    db,
+                    &blocking.session,
+                    None,
+                    Some(&blocking.token),
+                    &rollover_event,
+                )?;
                 storage::delete(db, &blocking.session, Some(&blocking.token))
             })?;
             cleanup(&blocking.st, removed);
@@ -474,12 +513,21 @@ impl Analysis {
         Ok(())
     }
 
-    async fn synthesize_compact_capsule(&mut self) -> Result<()> {
+    async fn synthesize_compact_capsule(
+        &mut self,
+        native: bool,
+        previous_thread: Option<String>,
+    ) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "已停止");
         if self.kind.is_board_escalation() {
             return Ok(());
         }
         let blocking = self.clone_for_blocking();
+        let previous_thread = previous_thread
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let gate = blocking.st.gate("session", &blocking.session);
             let _guard = gate.lock().expect("session lock poisoned");
@@ -488,34 +536,50 @@ impl Analysis {
                 ensure!(!blocking.cancel.is_cancelled(), "已停止");
                 // Preserve any persisted capsule in DB so Recovery::Compact renders it compactly
                 // in memory without downgrading PrefixedHandoff or Reflector capsules on disk.
-                if capsule::load_capsule(db, &blocking.session)?.is_some() {
-                    return Ok(());
-                }
-                let active_obs_ids: Vec<i64> =
-                    capsule::load_active_observations(db, &blocking.session)?
-                        .into_iter()
-                        .map(|o| o.id)
-                        .collect();
-                let mut cap = capsule::synthesize_deterministic_capsule(
-                    db,
-                    &blocking.session,
-                    capsule::CapsuleBudgetMode::Compact,
-                )?;
-                cap.watermarks = capsule::CapsuleWatermarks::default();
-                let saved = capsule::save_capsule(
-                    db,
-                    &blocking.session,
-                    capsule::CapsuleSource::Deterministic,
-                    &cap,
-                )?;
-                if !active_obs_ids.is_empty() {
-                    capsule::supersede_observations_by_ids(
+                if capsule::load_capsule(db, &blocking.session)?.is_none() {
+                    let active_obs_ids: Vec<i64> =
+                        capsule::load_active_observations(db, &blocking.session)?
+                            .into_iter()
+                            .map(|o| o.id)
+                            .collect();
+                    let mut cap = capsule::synthesize_deterministic_capsule(
                         db,
                         &blocking.session,
-                        &active_obs_ids,
-                        saved.version,
+                        capsule::CapsuleBudgetMode::Compact,
                     )?;
+                    cap.watermarks = capsule::CapsuleWatermarks::default();
+                    let saved = capsule::save_capsule(
+                        db,
+                        &blocking.session,
+                        capsule::CapsuleSource::Deterministic,
+                        &cap,
+                    )?;
+                    if !active_obs_ids.is_empty() {
+                        capsule::supersede_observations_by_ids(
+                            db,
+                            &blocking.session,
+                            &active_obs_ids,
+                            saved.version,
+                        )?;
+                    }
                 }
+                let mut rollover_event = json!({
+                    "kind": "coordinator_context_rollover",
+                    "trigger": "compact_recovery",
+                    "source": "deterministic",
+                    "reason": "context_overflow",
+                    "native": native,
+                });
+                if let Some(ref prev_thread) = previous_thread {
+                    rollover_event["previousThread"] = json!(prev_thread);
+                }
+                log(
+                    db,
+                    &blocking.session,
+                    None,
+                    Some(&blocking.token),
+                    &rollover_event,
+                )?;
                 Ok(())
             })
         })

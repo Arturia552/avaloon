@@ -1120,13 +1120,15 @@ impl Analysis {
                             provider::recovery(&error, final_resumed, final_thread_opened)
                     {
                         recovery = Some(next_recovery);
+                        let previous_thread = self.provider_session.thread.take();
                         let auto_title = self.provider_session.auto_title.take();
                         self.provider_session = Session {
                             auto_title,
                             ..Session::default()
                         };
                         if next_recovery == provider::Recovery::Compact {
-                            self.synthesize_compact_capsule().await?;
+                            self.synthesize_compact_capsule(true, previous_thread)
+                                .await?;
                         }
                         continue;
                     }

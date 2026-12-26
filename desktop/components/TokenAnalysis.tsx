@@ -28,7 +28,7 @@ type Model={provider:string|null;model:string|null};
 type Point=Attempt & Model & {
   at:number;
   offsetMs:number;
-  source:'coordinator_call'|'coordinator_analysis'|'usage'|'missing';
+  source:'coordinator_call'|'coordinator_analysis'|'usage'|'worker_context_rollover'|'missing';
   tokenSource:'thread_delta'|'response'|null;
 };
 type Breakdown={
@@ -142,7 +142,7 @@ function contextLabel(context:Context|null){
   return '上下文 '+context.used+' / '+context.size+' ('+percent(context.used/context.size)+'，'+source+')';
 }
 
-const sourceLabels={coordinator_call:'协调员调用',coordinator_analysis:'分析汇总',usage:'用量记录',missing:'用量缺报'};
+const sourceLabels:Record<Point['source'],string>={coordinator_call:'协调员调用',coordinator_analysis:'分析汇总',usage:'用量记录',worker_context_rollover:'上下文重开提取',missing:'用量缺报'};
 function sourceLabel(point:Point){
   const method=point.tokenSource==='thread_delta'?'线程增量':point.tokenSource==='response'?'单次响应':null;
   return [sourceLabels[point.source],method,point.provider??'服务商未知',point.model??'模型未知'].filter(Boolean).join(' / ');
