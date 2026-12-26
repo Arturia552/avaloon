@@ -356,15 +356,23 @@ export function PetSprite(p:PetSpriteProps){
 
         const nightRim=frame.auraKind==='night';
         const palette:CatPalette={
-          ink:dark?'#141926':ink,
-          farInk:dark?'#283246':'#2c3342',
-          rimHighlight:nightRim?withAlpha(mint,0.28):withAlpha(color.paper,0.12),
-          innerEar:withAlpha(mintSec,dark?0.36:0.25),
+          ink:dark?'#141b29':'#10141f',
+          inkLit:dark?'#253149':'#21293d',
+          inkDeep:dark?'#0c101a':'#090c14',
+          farInk:dark?'#1b2335':'#1a202e',
+          rimHighlight:nightRim
+            ? withAlpha(mint,0.34)
+            : dark
+              ? withAlpha(mint,0.30)
+              : withAlpha('#e2ecf7',0.24),
+          innerEar:dark?'#25404b':'#253642',
           mint,
           mintSec,
+          irisDeep:'#136b5e',
+          irisGlow:'#b4ffec',
           accent,
           paper:color.paper,
-          whisker:dark?withAlpha(color.ink,0.52):withAlpha(ink,0.68),
+          whisker:dark?withAlpha(color.ink,0.52):withAlpha('#1b2232',0.46),
           dark
         };
 

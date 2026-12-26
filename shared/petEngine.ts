@@ -33,6 +33,10 @@ const PAWPRINT_LIFE_MS=4200;
 const PAWPRINT_STEP_PX=28;
 const PACKET_LIFE_MS=900;
 const GRAVITY=980;
+const MAX_JUMP_VY=620;
+const MAX_JUMP_REACH_Y=175;
+const TARGET_TIMEOUT_MS=4000;
+const MAX_TARGET_HOP_ATTEMPTS=2;
 const EDGE_MARGIN_X=26;
 const PET_HALF_W=24;
 const PET_HEIGHT=44;
@@ -125,18 +129,18 @@ function parsePose(raw:string|null|undefined):PetPose|null{
 
 function tailRootLocal(pose:PetPose):{x:number;y:number}{
   switch(pose){
-    case 'idle':case 'perch':return {x:-10.0,y:-8.0};
-    case 'walk':return {x:-13.5,y:-17.5};
-    case 'run':return {x:-15.0,y:-18.0};
-    case 'hop':return {x:-13.0,y:-15.0};
-    case 'fall':return {x:-13.0,y:-20.5};
-    case 'stretch':return {x:-12.5,y:-23.0};
-    case 'nap':return {x:-11.0,y:-6.5};
-    case 'bristle':return {x:-12.5,y:-21.5};
-    case 'celebrate':return {x:-9.5,y:-10.0};
-    case 'dragged':return {x:-4.5,y:-9.0};
-    case 'peek':return {x:-12.0,y:-12.5};
-    case 'orb':return {x:-8.0,y:-16.0};
+    case 'idle':case 'perch':return {x:-8.5,y:-8.5};
+    case 'walk':return {x:-11.0,y:-18.0};
+    case 'run':return {x:-12.8,y:-18.4};
+    case 'hop':return {x:-11.0,y:-15.4};
+    case 'fall':return {x:-11.0,y:-20.5};
+    case 'stretch':return {x:-10.8,y:-22.8};
+    case 'nap':return {x:-9.5,y:-6.5};
+    case 'bristle':return {x:-10.8,y:-21.5};
+    case 'celebrate':return {x:-8.5,y:-10.5};
+    case 'dragged':return {x:-4.2,y:-9.5};
+    case 'peek':return {x:-10.5,y:-12.8};
+    case 'orb':return {x:-7.5,y:-16.0};
   }
 }
 
@@ -144,32 +148,40 @@ function tailRestOffset(pose:PetPose,mood:PetMood,frac:number,vx:number):{x:numb
   const pi=Math.PI;
   switch(pose){
     case 'walk':
-      return {x:-13.0*frac+6.0*frac*frac*frac,y:-21.0*frac+2.6*Math.sin(frac*pi)};
+      return {
+        x:-18.5*frac-2.4*Math.sin(frac*pi)+4.8*frac*frac*frac,
+        y:-23.5*frac-2.0*Math.sin(frac*pi)
+      };
     case 'run':
-      return {x:-25.0*frac,y:-4.5*frac+Math.sin(frac*pi*1.35)*2.8};
+      return {x:-27.5*frac,y:-5.5*frac+Math.sin(frac*pi)*2.4};
     case 'nap':
-      return {x:-5.5*Math.sin(frac*pi)+21.5*frac*frac,y:4.0*Math.sin(frac*pi*0.65)+2.2*frac};
+      return {x:-7.2*Math.sin(frac*pi)+22.0*frac*frac,y:3.8*Math.sin(frac*pi*0.72)+1.8*frac};
     case 'stretch':
-      return {x:-7.2*frac+5.8*frac*frac,y:-23.5*frac};
+      return {x:-11.5*frac+4.4*frac*frac,y:-26.2*frac};
     case 'bristle':
-      return {x:-4.4*Math.sin(frac*pi)+3.0*frac*frac,y:-25.5*frac};
+      return {x:-5.4*Math.sin(frac*pi)-3.6*frac,y:-27.0*frac};
     case 'hop':
-      return {x:-21.0*frac,y:-4.0*frac+5.0*Math.sin(frac*pi)};
+      return {x:-25.0*frac,y:-8.5*frac+3.5*Math.sin(frac*pi)};
     case 'fall':
-      return {x:-20.5*frac,y:-12.0*frac};
+      return {x:-22.5*frac,y:-16.5*frac};
     case 'dragged':{
       const drag=clamp(-vx*0.018,-7.5,7.5);
-      return {x:-4.8*Math.sin(frac*pi)+drag*frac,y:22.5*frac};
+      return {x:-5.0*Math.sin(frac*pi)+drag*frac,y:26.8*frac};
     }
     case 'celebrate':
-      return {x:-10.0*frac+6.5*frac*frac,y:-24.0*frac};
+      return {x:-12.5*frac+5.5*frac*frac,y:-26.2*frac};
     case 'peek':
-      return {x:-15.5*frac,y:-16.0*frac*frac};
+      return {x:-21.5*frac,y:-17.5*frac*frac};
     default:{
-      const lift=mood==='sleepy'?0.62:1.0;
+      if(mood==='sleepy'){
+        return {
+          x:-25.0*frac+2.5*frac*frac,
+          y:-10.8*frac-2.8*Math.sin(frac*pi)
+        };
+      }
       return {
-        x:-6.2*Math.sin(frac*2.15)-8.0*frac+6.6*frac*frac,
-        y:(-22.5*frac*frac-2.6*frac)*lift
+        x:-16.8*frac-3.4*Math.sin(frac*pi)+4.8*frac*frac,
+        y:-23.8*frac-1.8*Math.sin(frac*pi)
       };
     }
   }
@@ -214,7 +226,7 @@ class FallbackPetSimulation implements PetSimulationAdapter{
   private dragged=false;
   private dragX=0;
   private dragY=0;
-  private target:{x:number;y:number;landmarkId:string|null;pose:PetPose}|null=null;
+  private target:{x:number;y:number;landmarkId:string|null;pose:PetPose;ageMs:number;hopAttempts:number}|null=null;
   private decisionMs=2400;
   private poseLockMs=0;
   private moodDecayMs=0;
@@ -246,9 +258,24 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     return this.rng/0x100000000;
   }
 
+  private minY():number{
+    return this.cfg.safeTop+PET_HEIGHT+8;
+  }
+
   private floorY():number{
     const pad=this.cfg.isMobile?12:10;
-    return Math.max(this.cfg.safeTop+PET_HEIGHT+8,this.cfg.viewportHeight-this.cfg.safeBottom-this.cfg.keyboardHeight-pad);
+    return Math.max(this.minY(),this.cfg.viewportHeight-this.cfg.safeBottom-this.cfg.keyboardHeight-pad);
+  }
+
+  private isLandmarkPerchable(lm:PetLandmark):boolean{
+    return lm.width>=36
+      && lm.y>=this.minY()+4
+      && lm.y<=this.floorY()+2
+      && (this.y-lm.y)<=MAX_JUMP_REACH_Y;
+  }
+
+  private pointInAvoidZone(x:number,y:number):boolean{
+    return this.avoidZones.some(z=>x>=z.x && x<=z.x+z.width && y>=z.y && y<=z.y+z.height);
   }
 
   private resetTail(){
@@ -297,6 +324,12 @@ class FallbackPetSimulation implements PetSimulationAdapter{
         this.y=lm.y;
       }else{
         this.perchedId=null;
+      }
+    }
+    if(this.target?.landmarkId){
+      const lm=this.landmarks.find(l=>l.id===this.target!.landmarkId);
+      if(!lm || !this.isLandmarkPerchable(lm)){
+        this.target=null;
       }
     }
   }
@@ -389,7 +422,16 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       this.mood='alert';this.moodDecayMs=hold??10000;this.pose='bristle';this.poseLockMs=hold??2600;
       this.targetMorph=0;this.earTwitchMs=900;
       const lm=this.landmarks.find(l=>l.kind==='inspector' || l.id==='inspector');
-      if(lm)this.target={x:lm.x+lm.width*0.5,y:lm.y,landmarkId:lm.id,pose:'bristle'};
+      if(lm){
+        const minX=EDGE_MARGIN_X+PET_HALF_W;
+        const maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W);
+        if(this.isLandmarkPerchable(lm)){
+          this.target={x:clamp(lm.x+lm.width*0.5,minX,maxX),y:lm.y,landmarkId:lm.id,pose:'bristle',ageMs:0,hopAttempts:0};
+        }else{
+          const sideX=lm.x>minX+28?lm.x-18:lm.x+lm.width*0.5;
+          this.target={x:clamp(sideX,minX,maxX),y:this.floorY(),landmarkId:null,pose:'bristle',ageMs:0,hopAttempts:0};
+        }
+      }
     }else if(kind==='verify_fail'){
       this.mood='grumpy';this.moodDecayMs=hold??9000;this.pose='bristle';this.poseLockMs=hold??2200;this.targetMorph=0;
     }else if(kind==='delivery'){
@@ -400,14 +442,23 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       this.spawnPacket();
     }else if(kind==='forage_start'){
       this.mood='curious';this.moodDecayMs=7000;
+      const minX=EDGE_MARGIN_X+PET_HALF_W;
+      const maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W);
       const lm=this.landmarks.find(l=>l.kind==='sidebar' || l.id==='sidebar');
       this.target=lm
-        ? {x:Math.max(EDGE_MARGIN_X+PET_HALF_W,lm.x+lm.width-18),y:Math.min(this.floorY(),lm.y+lm.height*0.35),landmarkId:lm.id,pose:'peek'}
-        : {x:EDGE_MARGIN_X+PET_HALF_W,y:this.floorY(),landmarkId:null,pose:'peek'};
+        ? {x:clamp(lm.x+lm.width-18,minX,maxX),y:this.floorY(),landmarkId:null,pose:'peek',ageMs:0,hopAttempts:0}
+        : {x:minX,y:this.floorY(),landmarkId:null,pose:'peek',ageMs:0,hopAttempts:0};
     }else if(kind==='forage_return'){
       this.mood='proud';this.moodDecayMs=hold??7500;this.pose='celebrate';this.poseLockMs=hold??1800;
       const lm=this.landmarks.find(l=>l.kind==='composer' || l.id==='composer');
-      if(lm)this.target={x:lm.x+lm.width*0.82,y:lm.y,landmarkId:lm.id,pose:'perch'};
+      if(lm){
+        const minX=EDGE_MARGIN_X+PET_HALF_W;
+        const maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W);
+        const tx=clamp(lm.x+lm.width*0.82,minX,maxX);
+        this.target=this.isLandmarkPerchable(lm)
+          ? {x:tx,y:lm.y,landmarkId:lm.id,pose:'perch',ageMs:0,hopAttempts:0}
+          : {x:tx,y:this.floorY(),landmarkId:null,pose:'idle',ageMs:0,hopAttempts:0};
+      }
     }else if(kind==='jump_to'){
       this.dragged=false;this.perchedId=null;this.target=null;this.vx=0;this.vy=0;
       if(event.targetX!=null)this.x=finiteOr(event.targetX,this.x);
@@ -436,7 +487,16 @@ class FallbackPetSimulation implements PetSimulationAdapter{
         if(nextPose==='orb')this.targetMorph=0.92;
       }
       if(event.targetX!=null && event.targetY!=null){
-        this.target={x:finiteOr(event.targetX,this.x),y:finiteOr(event.targetY,this.floorY()),landmarkId:null,pose:this.pose};
+        const minX=EDGE_MARGIN_X+PET_HALF_W;
+        const maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W);
+        const rx=clamp(finiteOr(event.targetX,this.x),minX,maxX);
+        const ry=clamp(finiteOr(event.targetY,this.floorY()),this.minY(),this.floorY());
+        const matched=this.landmarks.find(lm=>
+          this.isLandmarkPerchable(lm) && rx>=lm.x+12 && rx<=lm.x+lm.width-12 && Math.abs(lm.y-ry)<=14
+        );
+        this.target=matched
+          ? {x:rx,y:matched.y,landmarkId:matched.id,pose:this.pose,ageMs:0,hopAttempts:0}
+          : {x:rx,y:this.floorY(),landmarkId:null,pose:this.pose,ageMs:0,hopAttempts:0};
       }
     }else if(event.mood){
       this.mood=normalizePetMood(event.mood,this.mood);
@@ -856,13 +916,13 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     const bodyY=this.y-PET_HEIGHT*0.5;
     if(this.cfg.focusMode==='edge' && !this.target && this.x>96 && this.x<this.cfg.viewportWidth-96){
       const tx=this.x<this.cfg.viewportWidth*0.5?EDGE_MARGIN_X+PET_HALF_W+8:this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W-8;
-      this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'peek'};
+      this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'peek',ageMs:0,hopAttempts:0};
     }else if(this.cfg.focusMode==='active' && !this.target){
       const hit=this.avoidZones.find(z=>this.x>=z.x-16 && this.x<=z.x+z.width+16 && bodyY>=z.y-16 && bodyY<=z.y+z.height+16);
       if(hit){
         const tx=this.x<hit.x+hit.width*0.5?EDGE_MARGIN_X+PET_HALF_W+14:this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W-14;
         this.perchedId=null;this.poseLockMs=0;this.toy=null;
-        this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'idle'};
+        this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'idle',ageMs:0,hopAttempts:0};
       }
     }
 
@@ -874,19 +934,25 @@ class FallbackPetSimulation implements PetSimulationAdapter{
         const roll=this.nextRand();
         if(this.cfg.focusMode==='edge'){
           const tx=this.x<this.cfg.viewportWidth*0.5?EDGE_MARGIN_X+PET_HALF_W+8:this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W-8;
-          this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'peek'};
+          this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'peek',ageMs:0,hopAttempts:0};
           this.decisionMs=4500+this.nextRand()*3200;
         }else if(this.mood==='sleepy' || roll<0.18){
           this.pose='nap';this.poseLockMs=3800+this.nextRand()*2200;this.decisionMs=this.poseLockMs+1200;
-        }else if(this.landmarks.length && roll<0.65){
-          const lm=this.landmarks[Math.floor(this.nextRand()*this.landmarks.length)];
-          const tx=lm.x+clamp(lm.width*0.2,16,48)+this.nextRand()*Math.max(0,lm.width-64);
-          this.target={x:tx,y:lm.y,landmarkId:lm.id,pose:'perch'};
-          this.decisionMs=3400+this.nextRand()*3000;
         }else{
-          const minX=EDGE_MARGIN_X+PET_HALF_W,maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W);
-          this.target={x:minX+this.nextRand()*(maxX-minX),y:this.floorY(),landmarkId:null,pose:'idle'};
-          this.decisionMs=2800+this.nextRand()*3200;
+          const perchable=this.landmarks.filter(lm=>
+            this.isLandmarkPerchable(lm) && !this.pointInAvoidZone(lm.x+lm.width*0.5,lm.y-PET_HEIGHT*0.5)
+          );
+          if(perchable.length && roll<0.65){
+            const lm=perchable[Math.floor(this.nextRand()*perchable.length)];
+            const inset=clamp(lm.width*0.2,16,48);
+            const tx=lm.x+inset+this.nextRand()*Math.max(0,lm.width-inset*2);
+            this.target={x:tx,y:lm.y,landmarkId:lm.id,pose:'perch',ageMs:0,hopAttempts:0};
+            this.decisionMs=3400+this.nextRand()*3000;
+          }else{
+            const minX=EDGE_MARGIN_X+PET_HALF_W,maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W);
+            this.target={x:minX+this.nextRand()*(maxX-minX),y:this.floorY(),landmarkId:null,pose:'idle',ageMs:0,hopAttempts:0};
+            this.decisionMs=2800+this.nextRand()*3200;
+          }
         }
       }
     }
@@ -895,17 +961,36 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     if(this.toy && !this.target){
       this.driveTowardToy(dt);
     }else if(this.target){
+      this.target.ageMs+=dtMs;
       const dx=this.target.x-this.x,dy=this.target.y-this.y;
       if(Math.abs(dx)<10 && Math.abs(dy)<12){
         this.x=this.target.x;this.y=this.target.y;this.vx=0;this.vy=0;
         this.perchedId=this.target.landmarkId;this.pose=this.target.pose;this.target=null;
+      }else if(this.target.ageMs>TARGET_TIMEOUT_MS){
+        this.target=null;
+        this.vx*=0.25;
+        if(this.isGrounded())this.pose=this.perchedId?'perch':'idle';
+        this.decisionMs=1800+this.nextRand()*1600;
       }else{
         const speed=Math.abs(dx)>220?168:92;
         const desired=Math.sign(dx)*Math.min(speed,Math.abs(dx)*4);
         this.vx+=(desired-this.vx)*Math.min(1,9*dt);
         if(Math.abs(desired)>4)this.facing=desired>=0?1:-1;
         if(dy<-20 && this.isGrounded() && Math.abs(dx)<240){
-          this.perchedId=null;this.vy=-clamp(Math.sqrt(2*GRAVITY*(-dy+28)),240,620);this.pose='hop';
+          if(this.target.hopAttempts>=MAX_TARGET_HOP_ATTEMPTS || -dy>MAX_JUMP_REACH_Y+18 || this.target.y<this.minY()+2){
+            this.target=null;
+            this.vx=0;
+            this.pose=this.perchedId?'perch':'idle';
+            this.decisionMs=2200+this.nextRand()*1800;
+          }else{
+            this.target.hopAttempts+=1;
+            this.perchedId=null;
+            this.vy=-clamp(Math.sqrt(2*GRAVITY*(-dy+28)),240,MAX_JUMP_VY);
+            this.pose='hop';
+          }
+        }else if(dy>24 && this.perchedId && Math.abs(dx)<90){
+          this.perchedId=null;
+          this.vy=-80;
         }
       }
     }
@@ -954,15 +1039,15 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     const rx=this.x+this.facing*root.x;
     const ry=this.y+root.y;
     this.tail[0]={x:rx,y:ry,px:rx,py:ry};
-    const freq=this.cfg.reduceMotion?0:this.mood==='grumpy'?0.0085:this.mood==='playful' || this.mood==='alert'?0.0062:this.mood==='sleepy'?0.0014:0.0028;
-    const amp=this.cfg.reduceMotion?0:this.mood==='grumpy'?6.4:this.mood==='playful' || this.mood==='alert'?5.2:this.mood==='sleepy'?1.2:3.4;
+    const freq=this.cfg.reduceMotion?0:this.mood==='grumpy'?0.0076:this.mood==='playful' || this.mood==='alert'?0.0056:this.mood==='sleepy'?0.0014:this.mood==='affectionate' || this.mood==='proud'?0.0038:0.0026;
+    const amp=this.cfg.reduceMotion?0:this.mood==='grumpy'?4.8:this.mood==='playful' || this.mood==='alert'?4.0:this.mood==='sleepy'?1.1:this.mood==='affectionate' || this.mood==='proud'?3.4:2.5;
     const damp=this.cfg.reduceMotion?0.65:0.84;
     const pull=Math.min(0.45,(this.cfg.reduceMotion?18.0:11.5)*dt);
     const horizWave=!(this.pose==='run' || this.pose==='hop' || this.pose==='fall');
     for(let i=1;i<TAIL_SEGMENTS;i++){
       const frac=i/(TAIL_SEGMENTS-1);
       const off=tailRestOffset(this.pose,this.mood,frac,this.vx);
-      const wave=Math.sin(this.clockMs*freq-frac*2.3)*amp*frac;
+      const wave=Math.sin(this.clockMs*freq-frac*1.55)*amp*frac;
       const tx=rx+this.facing*off.x+(horizWave?wave:0);
       const ty=ry+off.y+(horizWave?wave*0.25:wave);
       const n=this.tail[i];

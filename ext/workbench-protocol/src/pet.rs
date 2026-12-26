@@ -23,6 +23,11 @@ const PET_HALF_W: f64 = 24.0;
 const PET_HEIGHT: f64 = 44.0;
 const EDGE_MARGIN_X: f64 = 26.0;
 const GRAVITY: f64 = 980.0;
+const MAX_JUMP_VY: f64 = 620.0;
+// Safe single-jump vertical reach below the theoretical apex (620^2 / (2 * 980) ≈ 196px).
+const MAX_JUMP_REACH_Y: f64 = 175.0;
+const TARGET_TIMEOUT_MS: f64 = 4000.0;
+const MAX_TARGET_HOP_ATTEMPTS: u8 = 2;
 const MAX_STEP_MS: f64 = 50.0;
 const TAIL_SEG_LEN: f64 = 5.6;
 const PAWPRINT_STEP_PX: f64 = 28.0;
@@ -496,6 +501,21 @@ struct MoveTarget {
     y: f64,
     landmark_id: Option<String>,
     arrive_pose: Pose,
+    age_ms: f64,
+    hop_attempts: u8,
+}
+
+impl MoveTarget {
+    const fn new(x: f64, y: f64, landmark_id: Option<String>, arrive_pose: Pose) -> Self {
+        Self {
+            x,
+            y,
+            landmark_id,
+            arrive_pose,
+            age_ms: 0.0,
+            hop_attempts: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -675,6 +695,18 @@ impl PetSimulationEngine {
             });
         }
         self.reconcile_perch();
+        if let Some(ref target) = self.target
+            && let Some(ref target_lm_id) = target.landmark_id
+        {
+            let still_valid = self
+                .landmarks
+                .iter()
+                .find(|l| &l.id == target_lm_id)
+                .is_some_and(|lm| self.is_landmark_perchable(lm));
+            if !still_valid {
+                self.target = None;
+            }
+        }
     }
 
     /// Replaces the current list of soft avoidance rectangles (composer typing, Diff reading, modals).
@@ -912,12 +944,24 @@ impl PetSimulationEngine {
         self.ear_twitch_ms = 900.0;
         self.target_morph = 0.0;
         if let Some(lm) = self.find_landmark_by_kind("inspector") {
-            self.target = Some(MoveTarget {
-                x: lm.x + lm.width * 0.5,
-                y: lm.y,
-                landmark_id: Some(lm.id),
-                arrive_pose: Pose::Bristle,
-            });
+            let min_x = EDGE_MARGIN_X + PET_HALF_W;
+            let max_x = (self.config.viewport_width - EDGE_MARGIN_X - PET_HALF_W).max(min_x);
+            if self.is_landmark_perchable(&lm) {
+                let tx = (lm.x + lm.width * 0.5).clamp(min_x, max_x);
+                self.target = Some(MoveTarget::new(tx, lm.y, Some(lm.id), Pose::Bristle));
+            } else {
+                let side_x = if lm.x > min_x + 28.0 {
+                    lm.x - 18.0
+                } else {
+                    lm.x + lm.width * 0.5
+                };
+                self.target = Some(MoveTarget::new(
+                    side_x.clamp(min_x, max_x),
+                    self.floor_y(),
+                    None,
+                    Pose::Bristle,
+                ));
+            }
         }
     }
 
@@ -945,20 +989,13 @@ impl PetSimulationEngine {
 
     fn on_forage_start(&mut self) {
         self.set_mood(Mood::Curious, 7000.0);
+        let min_x = EDGE_MARGIN_X + PET_HALF_W;
+        let max_x = (self.config.viewport_width - EDGE_MARGIN_X - PET_HALF_W).max(min_x);
         if let Some(lm) = self.find_landmark_by_kind("sidebar") {
-            self.target = Some(MoveTarget {
-                x: (lm.x + lm.width - 18.0).max(EDGE_MARGIN_X + PET_HALF_W),
-                y: (lm.y + lm.height * 0.35).min(self.floor_y()),
-                landmark_id: Some(lm.id),
-                arrive_pose: Pose::Peek,
-            });
+            let tx = (lm.x + lm.width - 18.0).clamp(min_x, max_x);
+            self.target = Some(MoveTarget::new(tx, self.floor_y(), None, Pose::Peek));
         } else {
-            self.target = Some(MoveTarget {
-                x: EDGE_MARGIN_X + PET_HALF_W,
-                y: self.floor_y(),
-                landmark_id: None,
-                arrive_pose: Pose::Peek,
-            });
+            self.target = Some(MoveTarget::new(min_x, self.floor_y(), None, Pose::Peek));
         }
     }
 
@@ -967,12 +1004,14 @@ impl PetSimulationEngine {
         self.pose = Pose::Celebrate;
         self.pose_lock_ms = hold.unwrap_or(1800.0);
         if let Some(lm) = self.find_landmark_by_kind("composer") {
-            self.target = Some(MoveTarget {
-                x: lm.x + lm.width * 0.82,
-                y: lm.y,
-                landmark_id: Some(lm.id),
-                arrive_pose: Pose::Perch,
-            });
+            let min_x = EDGE_MARGIN_X + PET_HALF_W;
+            let max_x = (self.config.viewport_width - EDGE_MARGIN_X - PET_HALF_W).max(min_x);
+            let tx = (lm.x + lm.width * 0.82).clamp(min_x, max_x);
+            if self.is_landmark_perchable(&lm) {
+                self.target = Some(MoveTarget::new(tx, lm.y, Some(lm.id), Pose::Perch));
+            } else {
+                self.target = Some(MoveTarget::new(tx, self.floor_y(), None, Pose::Idle));
+            }
         }
     }
 
@@ -1177,12 +1216,21 @@ impl PetSimulationEngine {
             }
         }
         if let (Some(tx), Some(ty)) = (event.target_x, event.target_y) {
-            self.target = Some(MoveTarget {
-                x: finite_or(tx, self.x),
-                y: finite_or(ty, self.floor_y()),
-                landmark_id: None,
-                arrive_pose: self.pose,
+            let min_x = EDGE_MARGIN_X + PET_HALF_W;
+            let max_x = (self.config.viewport_width - EDGE_MARGIN_X - PET_HALF_W).max(min_x);
+            let rx = finite_or(tx, self.x).clamp(min_x, max_x);
+            let ry = finite_or(ty, self.floor_y()).clamp(self.min_y(), self.floor_y());
+            let matched = self.landmarks.iter().find(|lm| {
+                self.is_landmark_perchable(lm)
+                    && rx >= lm.x + 12.0
+                    && rx <= lm.x + lm.width - 12.0
+                    && (lm.y - ry).abs() <= 14.0
             });
+            if let Some(lm) = matched {
+                self.target = Some(MoveTarget::new(rx, lm.y, Some(lm.id.clone()), self.pose));
+            } else {
+                self.target = Some(MoveTarget::new(rx, self.floor_y(), None, self.pose));
+            }
         }
     }
 
@@ -1252,7 +1300,7 @@ impl PetSimulationEngine {
         if self.toy.is_some() && self.target.is_none() {
             self.drive_toward_toy(dt);
         } else {
-            self.drive_toward_target(dt);
+            self.drive_toward_target(dt_ms, dt);
         }
 
         if self.target_morph > 0.65 {
@@ -1322,12 +1370,7 @@ impl PetSimulationEngine {
             self.perched_id = None;
             self.pose_lock_ms = 0.0;
             self.toy = None;
-            self.target = Some(MoveTarget {
-                x: escape_x,
-                y: self.floor_y(),
-                landmark_id: None,
-                arrive_pose: Pose::Idle,
-            });
+            self.target = Some(MoveTarget::new(escape_x, self.floor_y(), None, Pose::Idle));
         }
     }
 
@@ -1571,6 +1614,15 @@ impl PetSimulationEngine {
         None
     }
 
+    fn is_landmark_perchable(&self, lm: &Landmark) -> bool {
+        let min_perch_y = self.min_y() + 4.0;
+        let max_perch_y = self.floor_y() + 2.0;
+        lm.width >= 36.0
+            && lm.y >= min_perch_y
+            && lm.y <= max_perch_y
+            && (self.y - lm.y) <= MAX_JUMP_REACH_Y
+    }
+
     fn pick_edge_target(&mut self) {
         let go_left = self.x < self.config.viewport_width * 0.5;
         let tx = if go_left {
@@ -1579,12 +1631,7 @@ impl PetSimulationEngine {
             (self.config.viewport_width - EDGE_MARGIN_X - PET_HALF_W - 8.0)
                 .max(EDGE_MARGIN_X + PET_HALF_W)
         };
-        self.target = Some(MoveTarget {
-            x: tx,
-            y: self.floor_y(),
-            landmark_id: None,
-            arrive_pose: Pose::Peek,
-        });
+        self.target = Some(MoveTarget::new(tx, self.floor_y(), None, Pose::Peek));
         self.decision_cooldown_ms = 4200.0 + self.next_unit() * 3600.0;
     }
 
@@ -1607,18 +1654,29 @@ impl PetSimulationEngine {
             return;
         }
         if !self.landmarks.is_empty() && roll < 0.68 {
-            let idx = (self.next_u64() as usize) % self.landmarks.len();
-            let lm = self.landmarks[idx].clone();
-            if !self.point_in_avoid_zone(lm.x + lm.width * 0.5, lm.y - PET_HEIGHT * 0.5) {
+            let perchable: Vec<usize> = self
+                .landmarks
+                .iter()
+                .enumerate()
+                .filter(|(_, lm)| {
+                    self.is_landmark_perchable(lm)
+                        && !self.point_in_avoid_zone(
+                            lm.x + lm.width * 0.5,
+                            lm.y - PET_HEIGHT * 0.5,
+                        )
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            if !perchable.is_empty() {
+                let pick = perchable[(self.next_u64() as usize) % perchable.len()];
+                let lm = &self.landmarks[pick];
                 let inset = (lm.width * 0.2).clamp(16.0, 48.0);
                 let span = (lm.width - inset * 2.0).max(0.0);
-                let tx = lm.x + inset + self.next_unit() * span;
-                self.target = Some(MoveTarget {
-                    x: tx,
-                    y: lm.y,
-                    landmark_id: Some(lm.id),
-                    arrive_pose: Pose::Perch,
-                });
+                let lm_id = lm.id.clone();
+                let lm_x = lm.x;
+                let lm_y = lm.y;
+                let tx = lm_x + inset + self.next_unit() * span;
+                self.target = Some(MoveTarget::new(tx, lm_y, Some(lm_id), Pose::Perch));
                 self.decision_cooldown_ms = 3400.0 + self.next_unit() * 3200.0;
                 return;
             }
@@ -1626,19 +1684,15 @@ impl PetSimulationEngine {
         let min_x = EDGE_MARGIN_X + PET_HALF_W;
         let max_x = (self.config.viewport_width - EDGE_MARGIN_X - PET_HALF_W).max(min_x);
         let tx = min_x + self.next_unit() * (max_x - min_x);
-        self.target = Some(MoveTarget {
-            x: tx,
-            y: self.floor_y(),
-            landmark_id: None,
-            arrive_pose: Pose::Idle,
-        });
+        self.target = Some(MoveTarget::new(tx, self.floor_y(), None, Pose::Idle));
         self.decision_cooldown_ms = 2800.0 + self.next_unit() * 3400.0;
     }
 
-    fn drive_toward_target(&mut self, dt: f64) {
-        let Some(goal) = self.target.clone() else {
+    fn drive_toward_target(&mut self, dt_ms: f64, dt: f64) {
+        let Some(mut goal) = self.target.take() else {
             return;
         };
+        goal.age_ms += dt_ms;
         let dx = goal.x - self.x;
         let dy = goal.y - self.y;
         let dist_x = dx.abs();
@@ -1649,7 +1703,18 @@ impl PetSimulationEngine {
             self.vy = 0.0;
             self.perched_id = goal.landmark_id;
             self.pose = goal.arrive_pose;
-            self.target = None;
+            return;
+        }
+        if goal.age_ms > TARGET_TIMEOUT_MS {
+            self.vx *= 0.25;
+            if self.is_grounded() {
+                self.pose = if self.perched_id.is_some() {
+                    Pose::Perch
+                } else {
+                    Pose::Idle
+                };
+            }
+            self.decision_cooldown_ms = 1800.0 + self.next_unit() * 1600.0;
             return;
         }
         let speed: f64 = if dist_x > 220.0 || matches!(self.mood, Mood::Playful | Mood::Alert) {
@@ -1664,14 +1729,29 @@ impl PetSimulationEngine {
         }
         // Hop upward when the goal ledge sits higher than our current elevation.
         if dy < -20.0 && self.is_grounded() && dist_x < 240.0 {
+            if goal.hop_attempts >= MAX_TARGET_HOP_ATTEMPTS
+                || -dy > MAX_JUMP_REACH_Y + 18.0
+                || goal.y < self.min_y() + 2.0
+            {
+                self.vx = 0.0;
+                self.pose = if self.perched_id.is_some() {
+                    Pose::Perch
+                } else {
+                    Pose::Idle
+                };
+                self.decision_cooldown_ms = 2200.0 + self.next_unit() * 1800.0;
+                return;
+            }
+            goal.hop_attempts = goal.hop_attempts.saturating_add(1);
             self.perched_id = None;
-            let needed = (2.0 * GRAVITY * (-dy + 28.0)).sqrt().clamp(240.0, 620.0);
+            let needed = (2.0 * GRAVITY * (-dy + 28.0)).sqrt().clamp(240.0, MAX_JUMP_VY);
             self.vy = -needed;
             self.pose = Pose::Hop;
         } else if dy > 24.0 && self.perched_id.is_some() && dist_x < 90.0 {
             self.perched_id = None;
             self.vy = -80.0;
         }
+        self.target = Some(goal);
     }
 
     fn resolve_surface_collisions(&mut self, prev_y: f64) {
@@ -1809,11 +1889,11 @@ impl PetSimulationEngine {
             (0.0, 0.0)
         } else {
             match self.mood {
-                Mood::Playful | Mood::Alert => (0.0062, 5.2),
-                Mood::Grumpy => (0.0085, 6.4),
-                Mood::Sleepy => (0.0014, 1.2),
-                Mood::Affectionate | Mood::Proud => (0.0042, 4.4),
-                _ => (0.0028, 3.4),
+                Mood::Playful | Mood::Alert => (0.0056, 4.0),
+                Mood::Grumpy => (0.0076, 4.8),
+                Mood::Sleepy => (0.0014, 1.1),
+                Mood::Affectionate | Mood::Proud => (0.0038, 3.4),
+                _ => (0.0026, 2.5),
             }
         };
 
@@ -1823,7 +1903,7 @@ impl PetSimulationEngine {
         for i in 1..TAIL_SEGMENTS {
             let frac = i as f64 / (TAIL_SEGMENTS - 1) as f64;
             let (rest_lx, rest_ly) = tail_rest_offset(self.pose, self.mood, frac, self.vx);
-            let wave = (self.clock_ms * sway_freq - frac * 2.3).sin() * sway_amp * frac;
+            let wave = (self.clock_ms * sway_freq - frac * 1.55).sin() * sway_amp * frac;
             let (wx, wy) = if matches!(self.pose, Pose::Run | Pose::Hop | Pose::Fall) {
                 (0.0, wave)
             } else {
@@ -2214,18 +2294,18 @@ fn finite_or(value: f64, fallback: f64) -> f64 {
 
 fn tail_root_local(pose: Pose) -> (f64, f64) {
     match pose {
-        Pose::Idle | Pose::Perch => (-10.0, -8.0),
-        Pose::Walk => (-13.5, -17.5),
-        Pose::Run => (-15.0, -18.0),
-        Pose::Hop => (-13.0, -15.0),
-        Pose::Fall => (-13.0, -20.5),
-        Pose::Stretch => (-12.5, -23.0),
-        Pose::Nap => (-11.0, -6.5),
-        Pose::Bristle => (-12.5, -21.5),
-        Pose::Celebrate => (-9.5, -10.0),
-        Pose::Dragged => (-4.5, -9.0),
-        Pose::Peek => (-12.0, -12.5),
-        Pose::Orb => (-8.0, -16.0),
+        Pose::Idle | Pose::Perch => (-8.5, -8.5),
+        Pose::Walk => (-11.0, -18.0),
+        Pose::Run => (-12.8, -18.4),
+        Pose::Hop => (-11.0, -15.4),
+        Pose::Fall => (-11.0, -20.5),
+        Pose::Stretch => (-10.8, -22.8),
+        Pose::Nap => (-9.5, -6.5),
+        Pose::Bristle => (-10.8, -21.5),
+        Pose::Celebrate => (-8.5, -10.5),
+        Pose::Dragged => (-4.2, -9.5),
+        Pose::Peek => (-10.5, -12.8),
+        Pose::Orb => (-7.5, -16.0),
     }
 }
 
@@ -2233,43 +2313,49 @@ fn tail_rest_offset(pose: Pose, mood: Mood, frac: f64, vx: f64) -> (f64, f64) {
     let pi = std::f64::consts::PI;
     match pose {
         Pose::Walk => {
-            let lx = -13.0 * frac + 6.0 * frac * frac * frac;
-            let ly = -21.0 * frac + 2.6 * (frac * pi).sin();
+            // Sweeping feline S-arc sized to match the 28px Verlet chain without accordion buckling.
+            let lx = -18.5 * frac - 2.4 * (frac * pi).sin() + 4.8 * frac * frac * frac;
+            let ly = -23.5 * frac - 2.0 * (frac * pi).sin();
             (lx, ly)
         }
         Pose::Run => {
-            let lx = -25.0 * frac;
-            let ly = -4.5 * frac + (frac * pi * 1.35).sin() * 2.8;
+            let lx = -27.5 * frac;
+            let ly = -5.5 * frac + (frac * pi).sin() * 2.4;
             (lx, ly)
         }
         Pose::Nap => {
-            let lx = -5.5 * (frac * pi).sin() + 21.5 * frac * frac;
-            let ly = 4.0 * (frac * pi * 0.65).sin() + 2.2 * frac;
+            let lx = -7.2 * (frac * pi).sin() + 22.0 * frac * frac;
+            let ly = 3.8 * (frac * pi * 0.72).sin() + 1.8 * frac;
             (lx, ly)
         }
         Pose::Stretch => {
-            let lx = -7.2 * frac + 5.8 * frac * frac;
-            let ly = -23.5 * frac;
+            let lx = -11.5 * frac + 4.4 * frac * frac;
+            let ly = -26.2 * frac;
             (lx, ly)
         }
         Pose::Bristle => {
-            let lx = -4.4 * (frac * pi).sin() + 3.0 * frac * frac;
-            let ly = -25.5 * frac;
+            let lx = -5.4 * (frac * pi).sin() - 3.6 * frac;
+            let ly = -27.0 * frac;
             (lx, ly)
         }
-        Pose::Hop => (-21.0 * frac, -4.0 * frac + 5.0 * (frac * pi).sin()),
-        Pose::Fall => (-20.5 * frac, -12.0 * frac),
+        Pose::Hop => (-25.0 * frac, -8.5 * frac + 3.5 * (frac * pi).sin()),
+        Pose::Fall => (-22.5 * frac, -16.5 * frac),
         Pose::Dragged => {
             let drag = (-vx * 0.018).clamp(-7.5, 7.5);
-            (-4.8 * (frac * pi).sin() + drag * frac, 22.5 * frac)
+            (-5.0 * (frac * pi).sin() + drag * frac, 26.8 * frac)
         }
-        Pose::Celebrate => (-10.0 * frac + 6.5 * frac * frac, -24.0 * frac),
-        Pose::Peek => (-15.5 * frac, -16.0 * frac * frac),
+        Pose::Celebrate => (-12.5 * frac + 5.5 * frac * frac, -26.2 * frac),
+        Pose::Peek => (-21.5 * frac, -17.5 * frac * frac),
         Pose::Idle | Pose::Perch | Pose::Orb => {
-            let lift = if mood == Mood::Sleepy { 0.62 } else { 1.0 };
-            let lx = -6.2 * (frac * 2.15).sin() - 8.0 * frac + 6.6 * frac * frac;
-            let ly = (-22.5 * frac * frac - 2.6 * frac) * lift;
-            (lx, ly)
+            if mood == Mood::Sleepy {
+                let lx = -25.0 * frac + 2.5 * frac * frac;
+                let ly = -10.8 * frac - 2.8 * (frac * pi).sin();
+                (lx, ly)
+            } else {
+                let lx = -16.8 * frac - 3.4 * (frac * pi).sin() + 4.8 * frac * frac;
+                let ly = -23.8 * frac - 1.8 * (frac * pi).sin();
+                (lx, ly)
+            }
         }
     }
 }
