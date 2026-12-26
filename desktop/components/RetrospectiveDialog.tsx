@@ -1097,6 +1097,7 @@ function RetrospectiveContent(p:{
   request:RequestFn;
   compact:()=>boolean;
   readOnly?:()=>boolean;
+  onLoaded?:(data:RetroData)=>void;
   onMemorySaved?:(memory:RepoMemory)=>void;
   onOpenRepoMemory?:(root:string,tab?:RepoMemoryTab)=>void;
   saving:Signal<boolean>;
@@ -1130,6 +1131,16 @@ function RetrospectiveContent(p:{
   const data=()=>fetched()??null;
   const memoryRoot=()=>p.target().root || data()?.root || '';
   const canSaveRule=()=>Boolean(data() && memoryRoot() && !p.readOnly?.());
+
+  let notifiedLoadedKey='';
+  effect(()=>{
+    const d=data();
+    if(!d)return;
+    const key=`${d.kind}\0${d.id}\0${memoryRoot()}`;
+    if(key===notifiedLoadedKey)return;
+    notifiedLoadedKey=key;
+    untracked(()=>{p.onLoaded?.(d);});
+  });
 
   const copying=signal(false);
   async function copyMarkdown(){
@@ -1412,6 +1423,7 @@ export function RetrospectiveDialog(p:{
   compact:()=>boolean;
   viewportWidth:()=>number;
   readOnly?:()=>boolean;
+  onLoaded?:(data:RetroData)=>void;
   onMemorySaved?:(memory:RepoMemory)=>void;
   onOpenRepoMemory?:(root:string,tab?:RepoMemoryTab)=>void;
   onClose:()=>void;
@@ -1431,6 +1443,7 @@ export function RetrospectiveDialog(p:{
       request={p.request}
       compact={p.compact}
       readOnly={p.readOnly}
+      onLoaded={p.onLoaded}
       onMemorySaved={p.onMemorySaved}
       onOpenRepoMemory={p.onOpenRepoMemory}
       saving={ruleSaving}

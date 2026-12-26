@@ -12,27 +12,36 @@ use super::{
         persist_ai_profile_updates, persist_forage_gift, read_impression_in,
     },
     types::{
-        MAX_FEED_CHARS, MAX_WHISPER_CHARS, PetConfig, PetFeedAiOutput, PetFeedKind,
-        PetFeedResponse, PetForageAiOutput, PetForageResponse, PetProfile, PetQuoteRef,
-        PetThinkAiOutput, PetThinkResponse, PetThinkTrigger, PetWhisperAiOutput,
-        PetWhisperResponse, normalize_action, normalize_mood,
+        ForageCandidate, MAX_FEED_CHARS, MAX_REPO_SUMMARY_CHARS, MAX_WHISPER_CHARS,
+        MAX_WHISPER_HISTORY_ITEM_CHARS, MAX_WHISPER_HISTORY_ITEMS, PetConfig, PetFeedAiOutput,
+        PetFeedKind, PetFeedResponse, PetForageAiOutput, PetForageResponse, PetGiftKind,
+        PetProfile, PetQuoteRef, PetRepoImpression, PetThinkAiOutput, PetThinkResponse,
+        PetThinkTrigger, PetWhisperAiOutput, PetWhisperResponse, normalize_action, normalize_mood,
     },
 };
 use crate::{
     AgentConfig,
+    repo::capsule::SessionCapsule,
     state::{State, field, id},
 };
 use anyhow::{Context, Result, ensure};
 use jiff::{Timestamp, tz::TimeZone};
+use rusqlite::OptionalExtension;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
     time::Duration,
 };
 
 const PET_AI_TIMEOUT: Duration = Duration::from_secs(18);
+const IMPRESSION_MILESTONES: [i64; 4] = [5, 15, 30, 60];
+const FORAGE_FAMILIARITY_STEP: i64 = 2;
+const MAX_SESSION_PULSE_CHARS: usize = 1_200;
+const MAX_PULSE_TASKS: usize = 8;
+const MAX_PULSE_BOARD_POSTS: usize = 3;
 
 static THINK_SCHEMA: LazyLock<String> = LazyLock::new(|| {
     crate::repo::schema::<PetThinkAiOutput>().expect("pet think JSON Schema is valid")
@@ -222,6 +231,344 @@ fn truncate_text(raw: &str, max_chars: usize) -> String {
 fn clean_opt_text(raw: Option<String>, max_chars: usize) -> Option<String> {
     raw.map(|s| truncate_text(&s, max_chars))
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+}
+
+struct WhisperHistoryTurn {
+    role: &'static str,
+    text: String,
+}
+
+fn parse_whisper_history(body: &Value) -> Vec<WhisperHistoryTurn> {
+    let Some(items) = body.get("history").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut parsed = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(raw_role) = obj.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        let role = match raw_role.trim().to_ascii_lowercase().as_str() {
+            "user" | "developer" => "user",
+            "pet" | "assistant" => "pet",
+            _ => continue,
+        };
+        let Some(raw_text) = obj.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let text = truncate_text(raw_text, MAX_WHISPER_HISTORY_ITEM_CHARS);
+        if !text.is_empty() {
+            parsed.push(WhisperHistoryTurn { role, text });
+        }
+    }
+    if parsed.len() > MAX_WHISPER_HISTORY_ITEMS {
+        let start = parsed.len() - MAX_WHISPER_HISTORY_ITEMS;
+        parsed.drain(..start);
+    }
+    parsed
+}
+
+fn format_whisper_history(turns: &[WhisperHistoryTurn]) -> String {
+    if turns.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("近期耳语对话(由旧到新):\n");
+    for turn in turns {
+        let speaker = if turn.role == "user" {
+            "开发者"
+        } else {
+            "猫灵"
+        };
+        let _ = writeln!(out, "- {speaker}: {}", turn.text.replace('\n', " "));
+    }
+    out
+}
+
+fn pulse_task_priority(state: &str, sleeping: bool) -> u8 {
+    match state {
+        "failed" | "error" => 0,
+        _ if sleeping || state == "sleeping" => 1,
+        "running" | "starting" => 2,
+        "waiting" => 3,
+        _ => 4,
+    }
+}
+
+fn load_session_pulse_sync(
+    st: &State,
+    root: Option<&str>,
+    requirement: &str,
+) -> Option<String> {
+    st.read_snapshot(|db| {
+        let session_row: Option<(String, String, String, Option<String>)> = if let Some(r) = root {
+            db.query_row(
+                "SELECT goal, state, branch, error FROM sessions WHERE id=?1 AND root=?2",
+                [requirement, r],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+        } else {
+            db.query_row(
+                "SELECT goal, state, branch, error FROM sessions WHERE id=?1",
+                [requirement],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+        };
+        let Some((goal, state, branch, session_err)) = session_row else {
+            return Ok(None);
+        };
+
+        let mut pulse = String::new();
+        let _ = writeln!(
+            pulse,
+            "目标={} | 状态={} | 分支={}",
+            truncate_text(&goal.replace('\n', " "), 120),
+            state.trim(),
+            truncate_text(branch.trim(), 48),
+        );
+        if let Some(err) = session_err.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = writeln!(pulse, "会话报错={}", truncate_text(&err.replace('\n', " "), 120));
+        }
+
+        struct PulseTask {
+            plan_key: String,
+            state: String,
+            stage: String,
+            error: Option<String>,
+            sleeping: bool,
+            sleep_reason: Option<String>,
+            ordinal: i64,
+        }
+        let mut tasks = Vec::new();
+        {
+            let mut stmt = db.prepare(
+                "SELECT t.plan_key, t.state, t.stage, t.error, t.ordinal,
+                        bc.sleep_after_post_id, bc.sleep_reason
+                 FROM tasks t
+                 LEFT JOIN board_cursors bc
+                   ON bc.requirement = t.requirement AND bc.task_id = t.id
+                 WHERE t.requirement=?1 AND t.enabled=1
+                 ORDER BY t.ordinal ASC",
+            )?;
+            for row in stmt.query_map([requirement], |r| {
+                let sleep_after: Option<i64> = r.get(5)?;
+                let state: String = r.get(1)?;
+                let sleeping = sleep_after.is_some() || state == "sleeping";
+                Ok(PulseTask {
+                    plan_key: r.get(0)?,
+                    state,
+                    stage: r.get(2)?,
+                    error: r.get(3)?,
+                    ordinal: r.get(4)?,
+                    sleeping,
+                    sleep_reason: if sleeping { r.get(6)? } else { None },
+                })
+            })? {
+                tasks.push(row?);
+            }
+        }
+
+        if !tasks.is_empty() {
+            let total = tasks.len();
+            let running = tasks
+                .iter()
+                .filter(|t| matches!(t.state.as_str(), "running" | "starting") && !t.sleeping)
+                .count();
+            let sleeping = tasks.iter().filter(|t| t.sleeping).count();
+            let failed = tasks
+                .iter()
+                .filter(|t| matches!(t.state.as_str(), "failed" | "error"))
+                .count();
+            let done = tasks
+                .iter()
+                .filter(|t| matches!(t.state.as_str(), "artifact_ready" | "completed" | "merged"))
+                .count();
+            let _ = writeln!(
+                pulse,
+                "任务概览: 共{total}项 (运行{running}/休眠{sleeping}/失败{failed}/完成{done})"
+            );
+
+            tasks.sort_by_key(|t| (pulse_task_priority(&t.state, t.sleeping), t.ordinal));
+            for task in tasks
+                .iter()
+                .filter(|t| pulse_task_priority(&t.state, t.sleeping) <= 3)
+                .take(MAX_PULSE_TASKS)
+            {
+                let mut line = format!(
+                    "- {} [{}/{}]",
+                    truncate_text(&task.plan_key, 32),
+                    task.state.trim(),
+                    truncate_text(&task.stage, 28)
+                );
+                if let Some(reason) = task
+                    .sleep_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = write!(line, " 休眠原因={}", truncate_text(&reason.replace('\n', " "), 60));
+                }
+                if let Some(err) = task
+                    .error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = write!(line, " 错误={}", truncate_text(&err.replace('\n', " "), 64));
+                }
+                let _ = writeln!(pulse, "{line}");
+            }
+        }
+
+        let mut posts = Vec::new();
+        {
+            let mut stmt = db.prepare(
+                "SELECT bp.id, bp.kind, bp.author_key, bp.body
+                 FROM board_posts bp
+                 WHERE bp.requirement=?1
+                   AND ((bp.pinned=1 AND bp.kind IN ('contract','decision')) OR bp.kind='blocker')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM board_posts newer
+                       WHERE newer.requirement = bp.requirement AND newer.supersedes = bp.id
+                   )
+                 ORDER BY CASE WHEN bp.kind='blocker' THEN 0 ELSE 1 END, bp.id DESC
+                 LIMIT ?2",
+            )?;
+            for row in stmt.query_map(rusqlite::params![requirement, MAX_PULSE_BOARD_POSTS as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })? {
+                posts.push(row?);
+            }
+        }
+        if !posts.is_empty() {
+            let _ = writeln!(pulse, "关键公告(置顶契约/未决阻塞):");
+            for (post_id, kind, author, body) in posts {
+                let _ = writeln!(
+                    pulse,
+                    "- #{post_id}[{kind}/{}]: {}",
+                    truncate_text(&author, 24),
+                    truncate_text(&body.replace('\n', " "), 90),
+                );
+            }
+        }
+
+        let capsule_raw: Option<String> = db
+            .query_row(
+                "SELECT capsule FROM session_capsules WHERE requirement=?1",
+                [requirement],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = capsule_raw
+            && let Ok(capsule) = serde_json::from_str::<SessionCapsule>(&raw)
+        {
+            let mut snippets = Vec::new();
+            for item in capsule.pitfalls.iter().take(2) {
+                let s = truncate_text(&item.replace('\n', " "), 64);
+                if !s.is_empty() {
+                    snippets.push(format!("卡点:{s}"));
+                }
+            }
+            for item in capsule.open_items.iter().take(2) {
+                let s = truncate_text(&item.replace('\n', " "), 64);
+                if !s.is_empty() {
+                    snippets.push(format!("待办:{s}"));
+                }
+            }
+            for item in capsule.progress.iter().take(2) {
+                let s = truncate_text(&item.replace('\n', " "), 64);
+                if !s.is_empty() {
+                    snippets.push(format!("进展:{s}"));
+                }
+            }
+            if snippets.is_empty() {
+                for item in capsule.decisions.iter().take(2) {
+                    let s = truncate_text(&item.replace('\n', " "), 64);
+                    if !s.is_empty() {
+                        snippets.push(format!("决策:{s}"));
+                    }
+                }
+            }
+            if !snippets.is_empty() {
+                let _ = writeln!(pulse, "胶囊精华: {}", snippets.join(" ; "));
+            }
+        }
+
+        let trimmed = truncate_text(&pulse, MAX_SESSION_PULSE_CHARS);
+        Ok((!trimmed.is_empty()).then_some(trimmed))
+    })
+    .ok()
+    .flatten()
+}
+
+async fn load_session_pulse(
+    st: &Arc<State>,
+    root: Option<&str>,
+    requirement: Option<&str>,
+) -> Option<String> {
+    let rid = requirement?.to_owned();
+    let st = Arc::clone(st);
+    let root = root.map(str::to_owned);
+    tokio::task::spawn_blocking(move || load_session_pulse_sync(&st, root.as_deref(), &rid))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn should_refresh_repo_summary(prev: Option<&PetRepoImpression>, delta: i64) -> bool {
+    let Some(imp) = prev else {
+        return true;
+    };
+    if imp.summary.trim().is_empty() {
+        return true;
+    }
+    let next_fam = imp.familiarity.saturating_add(delta);
+    IMPRESSION_MILESTONES
+        .iter()
+        .any(|&threshold| imp.familiarity < threshold && next_fam >= threshold)
+}
+
+fn build_deterministic_repo_summary(
+    root: &str,
+    candidate: &ForageCandidate,
+    prev_lang: &str,
+) -> String {
+    let repo_name = Path::new(root)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("当前仓库");
+    let lang = if !candidate.language_hint.trim().is_empty() {
+        candidate.language_hint.trim()
+    } else {
+        prev_lang.trim()
+    };
+    let focus = match (candidate.kind, candidate.file_path.as_deref()) {
+        (PetGiftKind::Hotspot, Some(path)) => format!("近期高频与热点模块集中在 {path}"),
+        (PetGiftKind::Todo, Some(path)) => format!("源码脉络常活跃在 {path} 等处"),
+        (PetGiftKind::Contract, _) => "团队通过公告板契约持续推进协作".to_owned(),
+        (PetGiftKind::Memory, _) => "仓库已沉淀稳定的架构与工程约定记忆".to_owned(),
+        (PetGiftKind::Insight, _) => "会话画布与技术文档正同步演进".to_owned(),
+        (PetGiftKind::Commit, _) => "近期提交迭代活跃、代码节奏紧凑".to_owned(),
+        (PetGiftKind::Hotspot | PetGiftKind::Todo, None) => {
+            "猫灵正持续熟悉这里的目录结构与开发节奏".to_owned()
+        }
+    };
+    let raw = if !lang.is_empty() {
+        format!("{repo_name} 以 {lang} 为主，{focus}。")
+    } else {
+        format!("{repo_name} 领地脉络渐明，{focus}。")
+    };
+    truncate_text(&raw, MAX_REPO_SUMMARY_CHARS)
 }
 
 fn resolve_effective_agent_config(
@@ -495,13 +842,15 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
     let manual = body["manual"] == true;
     let requirement = optional_non_empty_string(body, "requirement")?;
 
-    let candidate_opt = {
+    let (candidate_opt, prev_impression) = {
         let st = Arc::clone(st);
         let root_scan = root.clone();
         tokio::task::spawn_blocking(move || {
             st.read_snapshot(|db| {
-                let cursor = read_impression_in(db, &root_scan)?.map_or(0, |i| i.forage_cursor);
-                forage::scan_repository(db, &root_scan, cursor)
+                let prev = read_impression_in(db, &root_scan)?;
+                let cursor = prev.as_ref().map_or(0, |i| i.forage_cursor);
+                let candidate = forage::scan_repository(db, &root_scan, cursor)?;
+                Ok((candidate, prev))
             })
         })
         .await
@@ -516,6 +865,17 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
         })?);
     };
 
+    let refresh_summary =
+        should_refresh_repo_summary(prev_impression.as_ref(), FORAGE_FAMILIARITY_STEP);
+    let prev_lang = prev_impression
+        .as_ref()
+        .map(|i| i.language_hint.as_str())
+        .unwrap_or("");
+    let prev_summary = prev_impression
+        .as_ref()
+        .map(|i| i.summary.trim())
+        .unwrap_or("");
+
     let budget = {
         let st = Arc::clone(st);
         tokio::task::spawn_blocking(move || check_and_reserve_ai_budget(&st, !manual))
@@ -523,17 +883,30 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
             .context("检查猫灵探险额度任务异常退出")??
     };
 
-    let (title, note, diary_entry, degraded, reason) = match budget {
+    let (title, note, diary_entry, repo_summary, degraded, reason) = match budget {
         BudgetDecision::Allowed { config, profile } => {
             let mut scene = load_scene_context(st, Some(&root), requirement.as_deref(), None).await;
             if scene.language_hint.is_empty() && !candidate.language_hint.is_empty() {
                 scene.language_hint = candidate.language_hint.clone();
             }
+            let summary_hint = if refresh_summary {
+                if prev_summary.is_empty() {
+                    "请顺手在 repoSummary 字段用 24-60 字凝练一句该仓库的领地画像（体现主语言、架构或活跃热点）。".to_owned()
+                } else {
+                    format!(
+                        "旧领地印象: {}\n熟悉度跨阶，请顺手在 repoSummary 字段用 24-60 字迭代凝练一句更新后的领地画像。",
+                        truncate_text(prev_summary, MAX_REPO_SUMMARY_CHARS)
+                    )
+                }
+            } else {
+                "本次无需更新领地画像，repoSummary 请填 null。".to_owned()
+            };
             let prompt = format!(
-                "猫灵状态: {}\n环境语境: {}\n刚在仓库里只读发现了如下线索:\n{}\n请用你的性格和当前仓库语境把它包装成一张简短有趣的发现纸条。",
+                "猫灵状态: {}\n环境语境: {}\n刚在仓库里只读发现了如下线索:\n{}\n{}\n请用你的性格和当前仓库语境把它包装成一张简短有趣的发现纸条。",
                 profile_context_line(&profile),
                 scene_context_line(&scene),
-                candidate.raw_context
+                candidate.raw_context,
+                summary_hint
             );
             match invoke_pet_ai::<PetForageAiOutput>(
                 st,
@@ -550,6 +923,13 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
                 Ok(ai) => {
                     let t = truncate_text(&ai.title, 32);
                     let n = truncate_text(&ai.note, 96);
+                    let next_summary = if refresh_summary {
+                        clean_opt_text(ai.repo_summary, MAX_REPO_SUMMARY_CHARS).or_else(|| {
+                            Some(build_deterministic_repo_summary(&root, &candidate, prev_lang))
+                        })
+                    } else {
+                        None
+                    };
                     (
                         if t.is_empty() {
                             candidate.fallback_title.clone()
@@ -562,6 +942,7 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
                             n
                         },
                         clean_opt_text(ai.diary_entry, 80),
+                        next_summary,
                         false,
                         None,
                     )
@@ -570,6 +951,8 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
                     candidate.fallback_title.clone(),
                     candidate.fallback_note.clone(),
                     None,
+                    refresh_summary
+                        .then(|| build_deterministic_repo_summary(&root, &candidate, prev_lang)),
                     true,
                     Some(err_reason.to_owned()),
                 ),
@@ -579,6 +962,8 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
             candidate.fallback_title.clone(),
             candidate.fallback_note.clone(),
             None,
+            refresh_summary
+                .then(|| build_deterministic_repo_summary(&root, &candidate, prev_lang)),
             true,
             Some(reason.to_owned()),
         ),
@@ -598,6 +983,7 @@ pub(super) async fn forage_async(st: &Arc<State>, body: &Value) -> Result<Value>
             &candidate.fingerprint,
             &candidate.language_hint,
             diary_entry.as_deref(),
+            repo_summary.as_deref(),
         )
     })
     .await
@@ -617,6 +1003,7 @@ pub(super) async fn whisper_async(st: &Arc<State>, body: &Value) -> Result<Value
     let text = truncate_text(raw_text, MAX_WHISPER_CHARS);
     let root = optional_non_empty_string(body, "root")?;
     let requirement = optional_non_empty_string(body, "requirement")?;
+    let history = parse_whisper_history(body);
 
     let budget = {
         let st = Arc::clone(st);
@@ -646,11 +1033,22 @@ pub(super) async fn whisper_async(st: &Arc<State>, body: &Value) -> Result<Value
         body.get("context").cloned(),
     )
     .await;
-    let prompt = format!(
-        "猫灵状态: {}\n环境语境: {}\n开发者对你轻声说: {}\n请结合主语言、画布与时段语境，用 1-2 句温暖又机灵的中文回应；若对方想向主协调员提需求，可在 draftSuggestion 给一句草稿供人工确认，否则填 null。",
+    let session_pulse = load_session_pulse(st, root.as_deref(), requirement.as_deref()).await;
+    let history_block = format_whisper_history(&history);
+    let mut prompt = format!(
+        "猫灵状态: {}\n环境语境: {}\n",
         profile_context_line(&profile),
         scene_context_line(&scene),
-        text
+    );
+    if let Some(pulse) = session_pulse {
+        let _ = writeln!(prompt, "当前会话只读脉搏:\n{pulse}");
+    }
+    if !history_block.is_empty() {
+        prompt.push_str(&history_block);
+    }
+    let _ = write!(
+        prompt,
+        "开发者本轮轻声说: {text}\n请结合主语言、会话只读脉搏、画布、上文对话与时段语境，用 1-2 句温暖又机灵的中文准确回应（只读观察，绝不代发指令或修改代码）；若对方想向主协调员提需求，可在 draftSuggestion 给一句草稿供人工确认，否则填 null。"
     );
 
     match invoke_pet_ai::<PetWhisperAiOutput>(

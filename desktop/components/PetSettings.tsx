@@ -396,6 +396,16 @@ export function PetSettings(p:PetSettingsProps){
                   onChange={e=>{hapticSelection();p.pet.setHideInCapture(e.checked);}}/>
               </View>
             </If>
+            <View testID="pet-eyecare-setting" class="flex-row items-center justify-between gap-3">
+              <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+                <Text class={`${typeClass.label} font-medium text-foreground`}>专注护眼轻提醒</Text>
+                <Text class={captionClass}>仅保存在本机，活跃姿态连续专注满 50 分钟时由猫灵伸懒腰轻声提醒，空闲 5 分钟自动重置，不弹窗不抢焦点</Text>
+              </View>
+              <AppSwitch
+                checked={p.pet.eyeCareEnabled()}
+                accessibilityLabel="专注护眼轻提醒"
+                onChange={e=>{hapticSelection();p.pet.setEyeCareEnabled(e.checked);}}/>
+            </View>
             <View class="flex-row items-center justify-between gap-3">
               <View class="flex-1 gap-0.5" style={{minWidth:0}}>
                 <Text class={`${typeClass.label} font-medium text-foreground`}>轻柔音效反馈</Text>

@@ -5,6 +5,7 @@ import {
   cleanup,
   computed,
   effect,
+  keymap,
   signal,
   untracked,
   type Bounds,
@@ -12,6 +13,7 @@ import {
   type PressEvent,
   type Signal
 } from 'nsh';
+import {Button} from 'nsh/base';
 import {
   Menu as DesktopMenu,
   Window,
@@ -25,17 +27,38 @@ import {
   petFocusModeLabel,
   type PetDesktopWindowRect,
   type PetFocusMode,
-  type PetLandmark
+  type PetLandmark,
+  type PetWhisperTurn
 } from '../../shared/pet';
-import {Action,IconButton,StatusDot,popupSurface,radius,space,typeClass} from '../../shared/ui';
+import {
+  Action,
+  AppInput,
+  AppScroll,
+  IconButton,
+  StatusDot,
+  captionClass,
+  color,
+  focusRingClass,
+  popupSurface,
+  pressScale,
+  pressTransition,
+  radius,
+  softShadow,
+  space,
+  tooltip,
+  typeClass,
+  withAlpha
+} from '../../shared/ui';
 import {
   PET_SPRITE_ANCHOR_X,
   PET_SPRITE_ANCHOR_Y,
   PET_SPRITE_SIZE,
+  PetMiniAvatar,
   PetSprite,
   PetTrailCanvas
 } from '../../shared/ui/PetCanvas';
 import type {PetStore} from '../store/petStore';
+import {feedPetFromClipboard} from './PetInteractionSheet';
 
 export type PetFloatingAttention={
   id:string;
@@ -51,6 +74,7 @@ export type PetFloatingWindowProps={
   mainWindowBounds:()=>Bounds|null;
   mainWindowVisible:()=>boolean;
   activeDisplayId?:Signal<string|null>;
+  miniWhisperOpen?:Signal<boolean>;
   attention?:()=>PetFloatingAttention|null;
   onDismissAttention?:()=>void;
   onRecallMain:(target?:{root?:string;requirement?:string})=>void;
@@ -60,8 +84,15 @@ export type PetFloatingWindowProps={
 const FALLBACK_WORK_AREA:Bounds={origin:{x:0,y:0},size:{width:1280,height:720}};
 const HITBOX_W=72;
 const HITBOX_H=70;
+const WISP_HIT_SIZE=24;
+const ORB_HIT_SIZE=36;
 const CARD_MAX_W=284;
+const MINI_WHISPER_W=340;
+const MINI_WHISPER_H=268;
+const PET_WHISPER_SHORTCUT='alt+shift+w';
 const SENSOR_POLL_MS=140;
+const LASER_SENSOR_INTERVAL_MS=32;
+const LASER_MOVE_THRESHOLD_PX=1.5;
 const IDLE_FORAGE_THRESHOLD_MS=300_000;
 const DRAG_CROSS_MARGIN=12;
 const DRAG_CROSS_COOLDOWN_MS=240;
@@ -224,14 +255,42 @@ export function returnPetToMainWindow(
   }
 }
 
+function computeMiniWhisperBounds(area:Bounds,catLocalX:number,catLocalY:number):Bounds{
+  const w=Math.min(MINI_WHISPER_W,Math.max(240,area.size.width-24));
+  const h=Math.min(MINI_WHISPER_H,Math.max(200,area.size.height-24));
+  const minX=area.origin.x+12;
+  const maxX=Math.max(minX,area.origin.x+area.size.width-w-12);
+  const minY=area.origin.y+12;
+  const maxY=Math.max(minY,area.origin.y+area.size.height-h-12);
+  const catScreenX=area.origin.x+catLocalX;
+  const catScreenY=area.origin.y+catLocalY;
+  const preferredX=clamp(catScreenX-w*0.5,minX,maxX);
+  const aboveY=catScreenY-h-76;
+  const preferredY=aboveY>=minY
+    ? aboveY
+    : clamp(catScreenY-h*0.5-24,minY,maxY);
+  return {
+    origin:{x:Math.round(preferredX),y:Math.round(preferredY)},
+    size:{width:Math.round(w),height:Math.round(h)}
+  };
+}
+
 /** Windows system-level transparent click-through floating overlay window hosting the escaped pet. */
 export function PetFloatingWindow(p:PetFloatingWindowProps){
   let overlayWin:WindowRef|undefined;
+  let miniWhisperWin:WindowRef|undefined;
   const localDisplayId=signal<string|null>(null);
   const activeDisplayId=p.activeDisplayId??localDisplayId;
+  const localMiniWhisperOpen=signal(false);
+  const miniWhisperOpen=p.miniWhisperOpen??localMiniWhisperOpen;
+  const miniWhisperInput=signal('');
+  const miniWhisperBounds=signal<Bounds>(computeMiniWhisperBounds(FALLBACK_WORK_AREA,960,640));
   const dragging=signal(false);
+  const orbDragging=signal(false);
   let dragStartX=0;
   let dragStartY=0;
+  let orbDragStartX=0;
+  let orbDragStartY=0;
   let dragSensorOffsetX=0;
   let dragSensorOffsetY=0;
   let dragUsingSensor=false;
@@ -241,12 +300,56 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
   let pendingFollowDisplayId:string|null=null;
   let pendingFollowSince=0;
   let disposed=false;
-  cleanup(()=>{disposed=true;overlayWin=undefined;});
+  cleanup(()=>{disposed=true;overlayWin=undefined;miniWhisperWin=undefined;});
 
   const activeDisplay=computed(()=>resolveTargetDisplay(displays(),p.mainWindowBounds(),activeDisplayId()));
   const workArea=computed(()=>activeDisplay()?.visibleBounds??FALLBACK_WORK_AREA);
   const sensorActive=computed(()=>desktopAvailable && p.store.escaped() && p.store.enabled() && p.store.focusMode()!=='hidden');
   const windowOpen=computed(()=>sensorActive() && !p.store.fullscreenDuck());
+  const miniWhisperVisible=computed(()=>windowOpen() && miniWhisperOpen());
+  const recentWhisperTurns=computed<PetWhisperTurn[]>(()=>p.store.whisperHistory().slice(-6));
+  const latestDraftTurn=computed<PetWhisperTurn|null>(()=>{
+    const turns=p.store.whisperHistory();
+    for(let i=turns.length-1;i>=0;i--){
+      const t=turns[i];
+      if(t.role==='pet' && (t.draftSuggestion || t.quoteRef))return t;
+    }
+    return null;
+  });
+
+  function closeMiniWhisper(){
+    miniWhisperOpen.set(false);
+  }
+
+  function openMiniWhisper(){
+    p.onDismissAttention?.();
+    const area=untracked(workArea);
+    const frame=untracked(p.store.frame);
+    miniWhisperBounds.set(computeMiniWhisperBounds(area,frame.x,frame.y));
+    miniWhisperOpen.set(true);
+  }
+
+  async function submitMiniWhisper(){
+    const text=untracked(miniWhisperInput).trim();
+    if(!text || untracked(p.store.thinking))return;
+    miniWhisperInput.set('');
+    await p.store.whisper(text);
+  }
+
+  function applyTurnDraftToMain(turn:PetWhisperTurn){
+    closeMiniWhisper();
+    p.onRecallMain();
+    p.store.applyBubbleDraft({
+      id:turn.id,
+      text:turn.text,
+      mood:turn.mood??'curious',
+      kind:'whisper',
+      draftSuggestion:turn.draftSuggestion??null,
+      quoteRef:turn.quoteRef??null,
+      createdAt:turn.createdAt,
+      expiresAt:turn.createdAt
+    });
+  }
 
   function switchOverlayDisplay(
     nextDisplay:Display,
@@ -455,6 +558,30 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     if(!windowOpen())return;
     untracked(()=>{
       overlayWin?.set({capture:allowCapture});
+      if(untracked(miniWhisperVisible)){
+        miniWhisperWin?.set({capture:allowCapture});
+      }
+    });
+  });
+
+  // Close the mini whisper popup automatically whenever the floating overlay hides or returns to main window.
+  effect(()=>{
+    if(!windowOpen() && untracked(miniWhisperOpen)){
+      untracked(()=>{miniWhisperOpen.set(false);});
+    }
+  });
+
+  // Anchor and focus the mini whisper popup beside the pet when opened or when switching displays.
+  effect(()=>{
+    if(!miniWhisperVisible())return;
+    const area=workArea();
+    untracked(()=>{
+      const frame=untracked(p.store.frame);
+      const bounds=computeMiniWhisperBounds(area,frame.x,frame.y);
+      miniWhisperBounds.set(bounds);
+      miniWhisperWin?.setBounds(bounds);
+      miniWhisperWin?.set({capture:!untracked(p.store.hideInCapture)});
+      miniWhisperWin?.focus();
     });
   });
 
@@ -487,12 +614,40 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     let cancelled=false;
     let rafId:number|undefined;
     let lastTime=performance.now();
+    let lastLaserPollAt=0;
+    let lastLaserCursorX:number|null=null;
+    let lastLaserCursorY:number|null=null;
 
     const tick=(now:number)=>{
       if(cancelled || disposed)return;
       const dt=Math.max(0,Math.min(50,now-lastTime));
       lastTime=now;
-      untracked(()=>{p.store.step(dt);});
+      untracked(()=>{
+        const toy=untracked(p.store.activeToy);
+        if(toy && toy.kind==='laser'){
+          if(now-lastLaserPollAt>=LASER_SENSOR_INTERVAL_MS){
+            lastLaserPollAt=now;
+            const snap=p.store.pollDesktopSensor();
+            if(snap && snap.available){
+              const cx=snap.cursorX;
+              const cy=snap.cursorY;
+              if(lastLaserCursorX===null || lastLaserCursorY===null){
+                lastLaserCursorX=cx;
+                lastLaserCursorY=cy;
+              }else if(Math.hypot(cx-lastLaserCursorX,cy-lastLaserCursorY)>LASER_MOVE_THRESHOLD_PX){
+                lastLaserCursorX=cx;
+                lastLaserCursorY=cy;
+                const area=untracked(workArea);
+                p.store.setPointer(cx-area.origin.x,cy-area.origin.y,true);
+              }
+            }
+          }
+        }else{
+          lastLaserCursorX=null;
+          lastLaserCursorY=null;
+        }
+        p.store.step(dt);
+      });
       rafId=requestAnimationFrame(tick);
     };
     rafId=requestAnimationFrame(tick);
@@ -500,6 +655,30 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
       cancelled=true;
       cancelAnimationFrame(rafId);
     };
+  });
+
+  const orbPanResponder=PanResponder.create({
+    onStartShouldSetPanResponder:()=>false,
+    onMoveShouldSetPanResponder:(_e,g)=>Math.hypot(g.dx,g.dy)>6,
+    onPanResponderGrant:()=>{
+      const curToy=untracked(p.store.activeToy);
+      if(!curToy || curToy.kind!=='orb')return;
+      orbDragging.set(true);
+      orbDragStartX=curToy.x;
+      orbDragStartY=curToy.y;
+    },
+    onPanResponderMove:(_e,g)=>{
+      if(!untracked(orbDragging))return;
+      p.store.moveToy(orbDragStartX+g.dx,orbDragStartY+g.dy);
+    },
+    onPanResponderRelease:(_e,g)=>{
+      if(!untracked(orbDragging))return;
+      orbDragging.set(false);
+      p.store.tossToy(g.vx*1.15,g.vy*1.15,{x:orbDragStartX+g.dx,y:orbDragStartY+g.dy});
+    },
+    onPanResponderTerminate:()=>{
+      orbDragging.set(false);
+    }
   });
 
   const panResponder=PanResponder.create({
@@ -595,6 +774,9 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     if(!desktopAvailable)return;
     const mode=untracked(p.store.focusMode);
     const hideCapture=untracked(p.store.hideInCapture);
+    const reduceMotionNow=untracked(p.store.reduceMotion);
+    const currentToy=untracked(p.store.activeToy);
+    const toyDisabled=mode!=='active' || reduceMotionNow;
     const allDisplays=untracked(displays);
     const curDisp=untracked(activeDisplay);
     const nextDisplay=allDisplays.length>1
@@ -607,8 +789,53 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     });
     const mainVisible=untracked(p.mainWindowVisible);
     const items:(MenuItem|false)[]=[
+      {
+        label:untracked(miniWhisperOpen)
+          ? `收起原地耳语 (${keymap.label(PET_WHISPER_SHORTCUT)})`
+          : `原地耳语 (${keymap.label(PET_WHISPER_SHORTCUT)})`,
+        onSelect:()=>{
+          if(untracked(miniWhisperOpen))closeMiniWhisper();
+          else openMiniWhisper();
+        }
+      },
+      {
+        label:'投喂剪贴板内容',
+        disabled:untracked(p.store.thinking),
+        onSelect:()=>void feedPetFromClipboard(p.store)
+      },
+      {type:'separator'},
+      {
+        label:'极光激光点',
+        checked:currentToy?.kind==='laser',
+        disabled:toyDisabled,
+        onSelect:()=>{
+          const area=untracked(workArea);
+          const snap=untracked(p.store.desktopSensor);
+          const pos=snap?.available
+            ? {x:snap.cursorX-area.origin.x,y:snap.cursorY-area.origin.y}
+            : undefined;
+          p.store.startToy('laser',pos);
+        }
+      },
+      {
+        label:'星核毛线球',
+        checked:currentToy?.kind==='orb',
+        disabled:toyDisabled,
+        onSelect:()=>{
+          const f=untracked(p.store.frame);
+          p.store.startToy('orb',{
+            x:f.x+(f.facing || 1)*110,
+            y:Math.max(80,f.y-78)
+          });
+        }
+      },
+      !!currentToy && {
+        label:'收起逗猫玩具',
+        onSelect:()=>p.store.stopToy()
+      },
+      {type:'separator'},
       !mainVisible && {label:'唤回 Avalonz 主窗口',onSelect:()=>{p.onDismissAttention?.();p.onRecallMain();}},
-      {label:'跳回 Avalonz 窗内',onSelect:()=>p.onReturnToWindow()},
+      {label:'跳回 Avalonz 窗内',onSelect:()=>{closeMiniWhisper();p.onReturnToWindow();}},
       !!nextDisplay && {
         label:`跳到下一块屏幕${nextDisplay.name?` (${nextDisplay.name})`:''}`,
         onSelect:()=>{
@@ -620,7 +847,7 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
         }
       },
       {type:'separator'},
-      {label:'打开耳语与猫灵手账',onSelect:()=>{p.onDismissAttention?.();p.onRecallMain();p.store.openInteraction('whisper');}},
+      {label:'打开完整耳语与猫灵手账',onSelect:()=>{closeMiniWhisper();p.onDismissAttention?.();p.onRecallMain();p.store.openInteraction('whisper');}},
       {label:'派猫灵去仓库溜达',disabled:untracked(p.store.foraging) || !untracked(p.store.activeRepo),onSelect:()=>void p.store.forage(true)},
       {label:'录屏/共享屏幕自动隐身',checked:hideCapture,onSelect:()=>p.store.setHideInCapture(!hideCapture)},
       {type:'separator'},
@@ -639,7 +866,17 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     return {left,top};
   });
 
+  const toyStopPos=computed(()=>{
+    const f=p.store.frame();
+    const w=Math.max(320,workArea().size.width);
+    const pillW=88;
+    const left=clamp(f.x-pillW*0.5,space.md,Math.max(space.md,w-pillW-space.md));
+    const top=Math.max(space.md,f.y-88);
+    return {left,top};
+  });
+
   return <If when={desktopAvailable}>
+    <>
     <Window
     id="pet-overlay"
     kind="overlay"
@@ -683,6 +920,61 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
         frame={p.store.frame}
         paused={()=>!windowOpen()}/>
 
+      <Each of={p.store.frame().wisps} key={w=>w.id}>{wisp=>{
+        const meta=computed(()=>p.store.wispMetaById().get(wisp().id));
+        const tipText=computed(()=>{
+          const m=meta();
+          const stateTag=wisp().state==='error'?'异常':wisp().sleeping?'休眠中':'运行中';
+          return m?`${m.title} · ${m.stage} (${stateTag})`:`子任务 ${wisp().id} (${stateTag})`;
+        });
+        return <Button
+          testID={'pet-floating-wisp-'+wisp().id}
+          accessibilityLabel={`定位子任务：${tipText()}`}
+          tooltip={tooltip(tipText())}
+          onPress={()=>{
+            const taskId=untracked(wisp).id;
+            closeMiniWhisper();
+            p.onDismissAttention?.();
+            p.onRecallMain();
+            p.store.inspectWispTask(taskId);
+          }}
+          class={'rounded-full '+focusRingClass}
+          style={{
+            position:'absolute',
+            left:wisp().x-WISP_HIT_SIZE*0.5,
+            top:wisp().y-WISP_HIT_SIZE*0.5,
+            width:WISP_HIT_SIZE,
+            height:WISP_HIT_SIZE,
+            backgroundColor:'transparent',
+            pointerEvents:'auto'
+          }}/>;
+      }}</Each>
+
+      <If when={p.store.activeToy()?.kind==='orb' ? p.store.activeToy() : null}>
+        {orb=><View testID="pet-floating-toy-orb"
+          accessible
+          role="button"
+          accessibilityLabel="星核毛线球，点击拍飞或拖拽抛掷，右键收起"
+          onPress={()=>{
+            if(untracked(orbDragging))return;
+            const cur=untracked(orb);
+            const cat=untracked(p.store.frame);
+            const dir=cur.x>=cat.x?1:-1;
+            p.store.tossToy(dir*320,-340,{x:cur.x,y:cur.y});
+          }}
+          onContextMenu={()=>{p.store.stopToy();}}
+          {...orbPanResponder.panHandlers}
+          style={{
+            position:'absolute',
+            left:orb().x-ORB_HIT_SIZE*0.5,
+            top:orb().y-ORB_HIT_SIZE*0.5,
+            width:ORB_HIT_SIZE,
+            height:ORB_HIT_SIZE,
+            borderRadius:ORB_HIT_SIZE*0.5,
+            pointerEvents:'auto'
+          }}/>}
+      </If>
+
       <View accessible={false}
         style={{
           position:'absolute',
@@ -695,6 +987,7 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
         <PetSprite
           frame={p.store.frame}
           accessories={p.store.equippedAccessories}
+          languageHint={()=>p.store.impression()?.languageHint??''}
           paused={()=>!windowOpen()}/>
       </View>
 
@@ -714,8 +1007,29 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
           pointerEvents:'auto'
         }}/>
 
+      <If when={Boolean(p.store.activeToy()) && !miniWhisperVisible() && !p.store.bubble() && !(p.attention?.()??null)}>
+        <Button testID="pet-floating-toy-stop"
+          accessibilityLabel="收起逗猫玩具"
+          activeStyle={pressScale(true)}
+          onPress={()=>{p.store.stopToy();}}
+          class={'flex-row items-center gap-1 px-2.5 py-1 rounded-full '+focusRingClass}
+          style={{
+            position:'absolute',
+            left:toyStopPos().left,
+            top:toyStopPos().top,
+            backgroundColor:withAlpha(color.paper,0.92),
+            borderWidth:1,
+            borderColor:color.tintAccentBorder,
+            boxShadow:softShadow(),
+            ...pressTransition(true),
+            pointerEvents:'auto'
+          }}>
+          <Text class={`${typeClass.micro} font-medium text-foreground`}>收起玩具</Text>
+        </Button>
+      </If>
+
       <If when={p.attention?.()??null} else={
-        <If when={p.store.bubble()}>
+        <If when={!miniWhisperVisible() ? p.store.bubble() : null}>
           {item=><View testID="pet-floating-bubble"
             class="gap-1.5 px-3 py-2"
             style={{
@@ -797,5 +1111,172 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
       </If>
     </View>
   </Window>
+
+  <Window
+    id="pet-mini-whisper"
+    kind="overlay"
+    open={miniWhisperVisible()}
+    capture={!p.store.hideInCapture()}
+    ref={w=>{
+      miniWhisperWin=w;
+      const b=untracked(miniWhisperBounds);
+      w.setBounds(b);
+      w.set({capture:!untracked(p.store.hideInCapture)});
+    }}
+    title={`${p.store.profile().name} · 原地耳语`}
+    frame="none"
+    transparent
+    shadow={false}
+    level="floating"
+    taskbar={false}
+    focusable
+    activate
+    resizable={false}
+    movable={false}
+    minimizable={false}
+    maximizable={false}
+    closable
+    closeOnPress={false}
+    closeOnEscape
+    workspaces="all"
+    defaultPosition={miniWhisperBounds().origin}
+    defaultSize={miniWhisperBounds().size}
+    onClosePress={closeMiniWhisper}
+    onOpenChange={e=>{if(!e.open)closeMiniWhisper();}}>
+    <View testID="pet-mini-whisper-card"
+      class="flex-1 p-2.5 gap-2"
+      style={{
+        width:'100%',
+        height:'100%',
+        borderRadius:radius.popup,
+        ...popupSurface()
+      }}>
+      <View class="flex-row items-center justify-between gap-2">
+        <View class="flex-row items-center gap-1.5 flex-1" style={{minWidth:0}}>
+          <PetMiniAvatar size={18} active={p.store.visible()} alert={p.store.frame().mood==='alert'}/>
+          <Text class={`${typeClass.label} font-semibold text-foreground`}
+            style={{minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {p.store.profile().name}
+          </Text>
+          <Text class={`${typeClass.micro} text-muted-foreground shrink-0`}>
+            {p.store.thinking()?'思考中...':p.store.offline()?'离线静歇':'原地耳语'}
+          </Text>
+        </View>
+        <View class="flex-row items-center gap-1 shrink-0">
+          <If when={p.store.whisperHistory().length>0}>
+            <IconButton icon="trash" size="sm" compact iconSize={12}
+              label="清空当前耳语对话"
+              onPress={()=>p.store.clearWhisperHistory()}/>
+          </If>
+          <IconButton icon="panelRight" size="sm" compact iconSize={12}
+            label="回主窗打开完整猫灵面板"
+            onPress={()=>{
+              closeMiniWhisper();
+              p.onRecallMain();
+              p.store.openInteraction('whisper');
+            }}/>
+          <IconButton icon="close" size="sm" compact iconSize={12}
+            label="收起原地耳语 (Esc)"
+            onPress={closeMiniWhisper}/>
+        </View>
+      </View>
+
+      <If when={Boolean(p.store.error())}>
+        <Text class={`${typeClass.micro} text-destructive`} style={{numberOfLines:2}}>
+          {p.store.error()}
+        </Text>
+      </If>
+
+      <AppScroll class="flex-1" style={{minHeight:0}}>
+        <View class="gap-1.5 pb-1">
+          <If when={recentWhisperTurns().length>0} else={
+            <View class="py-4 px-2 items-center">
+              <Text class={`${captionClass} text-center`}>
+                轻声问问当前任务进展，或点左侧按钮一键投喂剪贴板，按 Esc 收起。
+              </Text>
+            </View>
+          }>
+            <Each of={recentWhisperTurns()} key={t=>t.id}>{turn=>{
+              const isUser=()=>turn().role==='user';
+              return <View class={isUser()?'items-end':'items-start'}>
+                <View
+                  class={isUser()
+                    ? 'px-2.5 py-1.5 rounded-lg bg-action-soft max-w-[88%]'
+                    : 'px-2.5 py-1.5 rounded-lg bg-muted/75 border border-border/60 max-w-[92%] gap-1'}>
+                  <Text class={isUser()
+                    ? `${typeClass.caption} text-action-soft-foreground`
+                    : `${typeClass.caption} text-foreground`}>
+                    {turn().text}
+                  </Text>
+                  <If when={!isUser() && Boolean(turn().draftSuggestion || turn().quoteRef)}>
+                    <View class="flex-row justify-end pt-0.5">
+                      <Action size="sm" compact variant="primary" label="回窗填草稿"
+                        onPress={()=>applyTurnDraftToMain(turn())}/>
+                    </View>
+                  </If>
+                </View>
+              </View>;
+            }}</Each>
+          </If>
+          <If when={p.store.bubble()?.kind==='feed' ? p.store.bubble() : null}>
+            {feedBubble=><View testID="pet-mini-whisper-feed-reply"
+              class="px-2.5 py-1.5 rounded-lg bg-muted/80 border border-border/70 gap-1">
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>投喂反馈</Text>
+                <IconButton icon="close" size="sm" compact iconSize={11}
+                  label="收起投喂反馈"
+                  onPress={p.store.dismissBubble}/>
+              </View>
+              <Text class={`${typeClass.caption} text-foreground`}>{feedBubble().text}</Text>
+              <If when={Boolean(feedBubble().draftSuggestion || feedBubble().quoteRef)}>
+                <View class="flex-row justify-end pt-0.5">
+                  <Action size="sm" compact variant="primary" label="回窗填草稿"
+                    onPress={()=>{
+                      const target=untracked(feedBubble);
+                      closeMiniWhisper();
+                      p.onRecallMain();
+                      p.store.applyBubbleDraft(target);
+                    }}/>
+                </View>
+              </If>
+            </View>}
+          </If>
+        </View>
+      </AppScroll>
+
+      <If when={!recentWhisperTurns().some(t=>t.role==='pet' && (t.draftSuggestion || t.quoteRef)) ? latestDraftTurn() : null}>
+        {draft=><View class="flex-row items-center justify-between gap-2 px-2 py-1 rounded-md bg-muted/60">
+          <Text class={`flex-1 ${typeClass.micro} text-muted-foreground`}
+            style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {draft().draftSuggestion || draft().quoteRef?.path || '草稿建议'}
+          </Text>
+          <Action size="sm" compact variant="primary" label="回窗填草稿"
+            onPress={()=>applyTurnDraftToMain(draft())}/>
+        </View>}
+      </If>
+
+      <View class="flex-row items-center gap-1.5 pt-1 border-t border-border/50">
+        <IconButton icon="copy" size="sm" compact iconSize={13}
+          label="一键投喂剪贴板"
+          disabled={p.store.thinking()}
+          onPress={()=>void feedPetFromClipboard(p.store)}/>
+        <AppInput testID="pet-mini-whisper-input" class="flex-1"
+          autoFocus
+          accessibilityLabel="原地对猫灵耳语"
+          placeholder="对猫灵耳语... (Enter 发送 / Esc 收起)"
+          submitBehavior="submit"
+          value={miniWhisperInput()}
+          readonly={p.store.thinking()}
+          onChange={e=>miniWhisperInput.set(e.value)}
+          onSubmit={()=>void submitMiniWhisper()}/>
+        <Action size="sm" compact variant="primary"
+          busy={p.store.thinking()} busyLabel="..."
+          disabled={!miniWhisperInput().trim()}
+          label="发送"
+          onPress={()=>void submitMiniWhisper()}/>
+      </View>
+    </View>
+  </Window>
+  </>
   </If>;
 }

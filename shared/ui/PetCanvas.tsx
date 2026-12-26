@@ -7,7 +7,7 @@ import {
   reduceMotion,
   type CanvasRenderingContext2D
 } from 'nsh';
-import type {PetFrameSnapshot,PetWorkspaceKind} from '../pet';
+import type {PetFrameSnapshot,PetToySnapshot,PetWorkspaceKind} from '../pet';
 import {brandPaths,iconDefs} from './icons.generated';
 import {PetAuroraShader} from './PetAuroraShader';
 import {
@@ -78,6 +78,126 @@ function drawPawprint(cx:CanvasRenderingContext2D,x:number,y:number,angle:number
   cx.restore();
 }
 
+function drawToy(
+  cx:CanvasRenderingContext2D,
+  toy:PetToySnapshot,
+  dark:boolean,
+  mint:string,
+  mintSec:string,
+  accent:string,
+  nowSec:number
+){
+  const fade=Math.max(0,Math.min(1,toy.ttlMs/900));
+  if(fade<=0.02)return;
+
+  if(toy.kind==='laser'){
+    const speed=Math.hypot(toy.vx,toy.vy);
+    const r=Math.max(3.5,toy.radius);
+    const pulse=1+0.16*Math.sin(nowSec*10.5);
+    cx.save();
+    cx.globalAlpha=fade;
+    if(speed>18){
+      const tailLen=Math.min(34,speed*0.045);
+      const tx=toy.x-(toy.vx/speed)*tailLen;
+      const ty=toy.y-(toy.vy/speed)*tailLen;
+      cx.lineCap='round';
+      cx.strokeStyle=withAlpha(mint,0.34);
+      cx.lineWidth=3.2;
+      cx.beginPath();
+      cx.moveTo(tx,ty);
+      cx.lineTo(toy.x,toy.y);
+      cx.stroke();
+      cx.strokeStyle=withAlpha(accent,0.68);
+      cx.lineWidth=1.35;
+      cx.beginPath();
+      cx.moveTo(tx+(toy.x-tx)*0.35,ty+(toy.y-ty)*0.35);
+      cx.lineTo(toy.x,toy.y);
+      cx.stroke();
+    }
+    cx.beginPath();
+    cx.arc(toy.x,toy.y,r*2.0*pulse,0,TAU);
+    cx.fillStyle=withAlpha(mint,dark?0.24:0.18);
+    cx.fill();
+    cx.beginPath();
+    cx.arc(toy.x,toy.y,r*1.2*pulse,0,TAU);
+    cx.fillStyle=withAlpha(accent,0.44);
+    cx.fill();
+    cx.beginPath();
+    cx.arc(toy.x,toy.y,r*0.64,0,TAU);
+    cx.fillStyle=accent;
+    cx.fill();
+    cx.beginPath();
+    cx.arc(toy.x,toy.y,r*0.28,0,TAU);
+    cx.fillStyle=color.paper;
+    cx.fill();
+    cx.restore();
+    return;
+  }
+
+  // Star-core yarn orb with rolling aurora weave lines and subtle ground shadow.
+  const r=Math.max(7,toy.radius);
+  const roll=toy.x/Math.max(4,r)+toy.y*0.015;
+  const speed=Math.hypot(toy.vx,toy.vy);
+  cx.save();
+  cx.globalAlpha=fade;
+  cx.beginPath();
+  cx.ellipse(toy.x,toy.y+r+2.4,r*0.86,2.4,0,0,TAU);
+  cx.fillStyle=withAlpha(dark?mint:color.ink,dark?0.16:0.13);
+  cx.fill();
+
+  cx.translate(toy.x,toy.y);
+  cx.beginPath();
+  cx.arc(0,0,r*1.48,0,TAU);
+  cx.fillStyle=withAlpha(mint,dark?0.22:0.16);
+  cx.fill();
+
+  // Trailing yarn whisker streaming slightly behind velocity vector.
+  const trailAng=speed>25?Math.atan2(-toy.vy,-toy.vx):(roll+2.2);
+  const tailX=Math.cos(trailAng)*(r+7.5);
+  const tailY=Math.sin(trailAng)*(r+7.5);
+  cx.strokeStyle=withAlpha(mintSec,0.78);
+  cx.lineWidth=1.35;
+  cx.lineCap='round';
+  cx.beginPath();
+  cx.moveTo(Math.cos(trailAng)*(r-1.5),Math.sin(trailAng)*(r-1.5));
+  cx.quadraticCurveTo(
+    Math.cos(trailAng+0.35)*(r+4.5),
+    Math.sin(trailAng+0.35)*(r+4.5),
+    tailX,
+    tailY
+  );
+  cx.stroke();
+
+  // Core yarn sphere with rotating meridian aurora strands.
+  cx.beginPath();
+  cx.arc(0,0,r,0,TAU);
+  cx.fillStyle=dark?'#182332':'#252e3f';
+  cx.fill();
+
+  cx.save();
+  cx.rotate(roll);
+  cx.lineWidth=1.2;
+  for(let i=0;i<3;i++){
+    cx.beginPath();
+    cx.ellipse(0,0,r*0.92,r*(0.34+i*0.18),(i*Math.PI)/3,0,TAU);
+    cx.strokeStyle=i%2===0?mint:mintSec;
+    cx.stroke();
+  }
+  cx.restore();
+
+  cx.beginPath();
+  cx.arc(0,0,r,0,TAU);
+  cx.strokeStyle=withAlpha(mint,0.88);
+  cx.lineWidth=1.15;
+  cx.stroke();
+
+  cx.beginPath();
+  cx.arc(-r*0.24,-r*0.26,2.1,0,TAU);
+  cx.fillStyle=withAlpha(color.paper,0.86);
+  cx.fill();
+  cx.restore();
+}
+
 export type PetTrailCanvasProps={
   width:()=>number;
   height:()=>number;
@@ -101,8 +221,10 @@ export function PetTrailCanvas(p:PetTrailCanvasProps){
       const frame=p.frame();
       const dark=colorScheme()==='dark';
       const mint=color.brandMint;
+      const mintSec=color.brandMintSecondary;
       const pawColor=dark?mint:color.ink;
       const zStroke=withAlpha(color.ink,dark?0.72:0.52);
+      const nowSec=performance.now()*0.001;
 
       for(const paw of frame.pawprints){
         drawPawprint(cx,paw.x,paw.y,paw.angle,dark?Math.min(0.55,paw.alpha*1.35):paw.alpha,pawColor);
@@ -174,12 +296,17 @@ export function PetTrailCanvas(p:PetTrailCanvasProps){
         }
         cx.restore();
       }
+
+      if(frame.toy){
+        drawToy(cx,frame.toy,dark,mint,mintSec,color.accent,nowSec);
+      }
     }}/>;
 }
 
 export type PetSpriteProps={
   frame:()=>PetFrameSnapshot;
   accessories?:()=>readonly string[];
+  languageHint?:()=>string;
   feedHover?:()=>boolean;
   paused?:()=>boolean;
 };
@@ -255,6 +382,7 @@ export function PetSprite(p:PetSpriteProps){
           scale:1.18,
           palette,
           accessories:equipped,
+          languageHint:p.languageHint?.(),
           reducedMotion:reduced,
           catAlpha
         });

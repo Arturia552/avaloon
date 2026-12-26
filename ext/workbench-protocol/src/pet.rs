@@ -28,6 +28,18 @@ const TAIL_SEG_LEN: f64 = 5.6;
 const PAWPRINT_STEP_PX: f64 = 28.0;
 const PAWPRINT_LIFE_MS: f64 = 4200.0;
 const PACKET_LIFE_MS: f64 = 900.0;
+const TOY_DEFAULT_TTL_MS: f64 = 18_000.0;
+const TOY_MIN_TTL_MS: f64 = 50.0;
+const TOY_MAX_TTL_MS: f64 = 45_000.0;
+const LASER_RADIUS: f64 = 5.5;
+const ORB_RADIUS: f64 = 11.0;
+const ORB_GRAVITY: f64 = 760.0;
+const ORB_BOUNCE: f64 = 0.72;
+const ORB_FLOOR_FRICTION: f64 = 0.965;
+const ORB_BAT_COOLDOWN_MS: f64 = 420.0;
+const ORB_DRAG_HOLD_MS: f64 = 220.0;
+const ORB_DRAG_COOLDOWN_MS: f64 = 380.0;
+const LASER_POUNCE_COOLDOWN_MS: f64 = 750.0;
 
 /// User-selected distraction focus posture for the pet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -185,6 +197,28 @@ pub enum AuraKind {
     Alert,
 }
 
+/// Interactive zero-token play toy active on the stage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToyKind {
+    /// Aurora laser dot chased and pounced on by the pet.
+    #[default]
+    Laser,
+    /// Star-core yarn orb with 2D gravity, elastic bounces, and paw bats.
+    Orb,
+}
+
+impl ToyKind {
+    /// Parses a loosely-typed string into a [`ToyKind`].
+    #[must_use]
+    pub fn from_loose_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "laser" | "dot" | "pointer" => Some(Self::Laser),
+            "orb" | "ball" | "yarn" => Some(Self::Orb),
+            _ => None,
+        }
+    }
+}
+
 /// Simulation viewport and environment configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -274,7 +308,8 @@ pub struct WispInput {
 pub struct SignalEvent {
     /// Signal discriminant (`"pet"`, `"poke"`, `"drag_start"`, `"drag_move"`, `"toss"`, `"feed"`,
     /// `"board_pulse"`, `"watchdog"`, `"verify_fail"`, `"delivery"`, `"forage_start"`,
-    /// `"forage_return"`, `"ai_intent"`, `"jump_to"`, `"rest_offline"`).
+    /// `"forage_return"`, `"ai_intent"`, `"jump_to"`, `"rest_offline"`, `"toy_start"`,
+    /// `"toy_move"`, `"toy_toss"`, `"toy_stop"`).
     pub kind: String,
     /// Optional loose mood name override.
     pub mood: Option<String>,
@@ -347,6 +382,26 @@ pub struct PawprintFrame {
     pub alpha: f64,
 }
 
+/// Render frame data for an active interactive toy (`laser` or `orb`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ToyFrame {
+    /// Toy category (`laser` or `orb`).
+    pub kind: ToyKind,
+    /// Horizontal center coordinate in stage points.
+    pub x: f64,
+    /// Vertical center coordinate in stage points.
+    pub y: f64,
+    /// Horizontal velocity in points/sec.
+    pub vx: f64,
+    /// Vertical velocity in points/sec.
+    pub vy: f64,
+    /// Visual and collision radius in stage points.
+    pub radius: f64,
+    /// Remaining active lifetime in milliseconds before auto-convergence.
+    pub ttl_ms: f64,
+}
+
 /// Complete compact frame snapshot emitted by [`PetSimulationEngine::step`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -389,6 +444,8 @@ pub struct FrameSnapshot {
     pub aura_kind: AuraKind,
     /// Landmark ID the pet is currently perched upon, if any.
     pub perched_id: Option<String>,
+    /// Active interactive play toy snapshot, if any.
+    pub toy: Option<ToyFrame>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -441,6 +498,22 @@ struct MoveTarget {
     arrive_pose: Pose,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActiveToy {
+    kind: ToyKind,
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    target_x: f64,
+    target_y: f64,
+    radius: f64,
+    ttl_ms: f64,
+    max_ttl_ms: f64,
+    action_cooldown_ms: f64,
+    drag_hold_ms: f64,
+}
+
 /// Stateful 60fps local physics and autonomous behavior simulation engine.
 #[derive(Debug, Clone)]
 pub struct PetSimulationEngine {
@@ -484,6 +557,7 @@ pub struct PetSimulationEngine {
     packets: Vec<BoardPacket>,
     pawprints: [PawprintSlot; MAX_PAWPRINTS],
     pawprint_head: usize,
+    toy: Option<ActiveToy>,
 }
 
 impl Default for PetSimulationEngine {
@@ -541,6 +615,7 @@ impl PetSimulationEngine {
             packets: Vec::new(),
             pawprints: [PawprintSlot::default(); MAX_PAWPRINTS],
             pawprint_head: 0,
+            toy: None,
         };
         engine.reset_tail_at(start_x, start_y);
         engine
@@ -569,11 +644,16 @@ impl PetSimulationEngine {
             self.vy = 0.0;
             self.dragged = false;
             self.target = None;
+            self.toy = None;
             self.clear_pawprints();
         } else if prev_mode != self.config.focus_mode && self.config.focus_mode == FocusMode::Edge {
+            self.toy = None;
             self.pick_edge_target();
+        } else if self.config.focus_mode != FocusMode::Active || self.config.reduce_motion {
+            self.toy = None;
         }
         self.clamp_to_bounds();
+        self.clamp_toy_to_bounds();
     }
 
     /// Replaces the current list of perchable UI or external-window landmarks.
@@ -614,13 +694,35 @@ impl PetSimulationEngine {
                 priority: finite_or(rect.priority, 1.0).clamp(0.1, 10.0),
             });
         }
+        if let Some(toy) = self.toy
+            && self.toy_in_avoid_zone(toy.x, toy.y, toy.radius)
+        {
+            self.toy = None;
+        }
     }
 
     /// Updates observed pointer coordinates without intercepting UI input.
     pub fn set_pointer(&mut self, x: f64, y: f64, active: bool) {
-        self.pointer_x = finite_or(x, self.pointer_x);
-        self.pointer_y = finite_or(y, self.pointer_y);
+        let next_x = finite_or(x, self.pointer_x);
+        let next_y = finite_or(y, self.pointer_y);
+        let moved = (next_x - self.pointer_x).hypot(next_y - self.pointer_y) > 1.5;
+        self.pointer_x = next_x;
+        self.pointer_y = next_y;
         self.pointer_active = active;
+        if active && moved {
+            if let Some(toy) = self.toy
+                && toy.kind == ToyKind::Laser
+            {
+                let (cx, cy) = self.clamp_toy_point(next_x, next_y, toy.radius);
+                if self.toy_in_avoid_zone(cx, cy, toy.radius) {
+                    self.toy = None;
+                } else if let Some(ref mut active_toy) = self.toy {
+                    active_toy.target_x = cx;
+                    active_toy.target_y = cy;
+                    active_toy.ttl_ms = active_toy.max_ttl_ms;
+                }
+            }
+        }
     }
 
     /// Synchronizes active subagent Swarm Wisps while preserving smooth orbital continuity by task ID.
@@ -680,6 +782,10 @@ impl PetSimulationEngine {
             "jump_to" => self.on_jump_to(&event),
             "rest_offline" => self.on_rest_offline(),
             "ai_intent" => self.on_ai_intent(&event, hold),
+            "toy_start" => self.on_toy_start(&event),
+            "toy_move" => self.on_toy_move(&event),
+            "toy_toss" => self.on_toy_toss(&event),
+            "toy_stop" => self.on_toy_stop(),
             _ => {
                 if let Some(m) = event.mood.as_deref().and_then(Mood::from_loose_str) {
                     self.set_mood(m, hold.unwrap_or(6000.0));
@@ -892,12 +998,170 @@ impl PetSimulationEngine {
     fn on_rest_offline(&mut self) {
         self.dragged = false;
         self.target = None;
+        self.toy = None;
         self.vx = 0.0;
         self.vy = 0.0;
         self.set_mood(Mood::Sleepy, 30_000.0);
         self.pose = Pose::Nap;
         self.pose_lock_ms = 6000.0;
         self.target_morph = 0.0;
+    }
+
+    fn on_toy_start(&mut self, event: &SignalEvent) {
+        if self.config.focus_mode != FocusMode::Active || self.config.reduce_motion {
+            self.toy = None;
+            return;
+        }
+        let kind = event
+            .pose
+            .as_deref()
+            .and_then(ToyKind::from_loose_str)
+            .unwrap_or(ToyKind::Laser);
+        let radius = match kind {
+            ToyKind::Laser => LASER_RADIUS,
+            ToyKind::Orb => ORB_RADIUS,
+        };
+        let ttl = event
+            .hold
+            .map_or(TOY_DEFAULT_TTL_MS, |v| {
+                finite_or(v, TOY_DEFAULT_TTL_MS).clamp(TOY_MIN_TTL_MS, TOY_MAX_TTL_MS)
+            });
+
+        let (init_x, init_y) = if event.target_x.is_some() || event.target_y.is_some() {
+            let rx = event.target_x.map_or(self.x + self.facing * 110.0, |v| finite_or(v, self.x));
+            let ry = event.target_y.map_or(self.floor_y() - 36.0, |v| finite_or(v, self.floor_y() - 36.0));
+            let (cx, cy) = self.clamp_toy_point(rx, ry, radius);
+            if self.toy_in_avoid_zone(cx, cy, radius) {
+                self.toy = None;
+                return;
+            }
+            (cx, cy)
+        } else {
+            let Some(pos) = self.pick_safe_toy_spawn(kind, radius) else {
+                self.toy = None;
+                return;
+            };
+            pos
+        };
+
+        let (vx, vy) = match kind {
+            ToyKind::Laser => (0.0, 0.0),
+            ToyKind::Orb => {
+                let default_vx = if init_x >= self.x { 150.0 } else { -150.0 };
+                let vx = event
+                    .impulse_x
+                    .map_or(default_vx, |v| finite_or(v, default_vx))
+                    .clamp(-950.0, 950.0);
+                let vy = event
+                    .impulse_y
+                    .map_or(-220.0, |v| finite_or(v, -220.0))
+                    .clamp(-950.0, 650.0);
+                (vx, vy)
+            }
+        };
+
+        self.target = None;
+        self.pose_lock_ms = 0.0;
+        self.target_morph = 0.0;
+        self.ear_twitch_ms = 500.0;
+        self.set_mood(Mood::Playful, ttl.min(12_000.0));
+        self.toy = Some(ActiveToy {
+            kind,
+            x: init_x,
+            y: init_y,
+            vx,
+            vy,
+            target_x: init_x,
+            target_y: init_y,
+            radius,
+            ttl_ms: ttl,
+            max_ttl_ms: ttl,
+            action_cooldown_ms: 180.0,
+            drag_hold_ms: 0.0,
+        });
+    }
+
+    fn on_toy_move(&mut self, event: &SignalEvent) {
+        let Some(toy) = self.toy else {
+            return;
+        };
+        if self.config.focus_mode != FocusMode::Active || self.config.reduce_motion {
+            self.toy = None;
+            return;
+        }
+        let raw_x = event.target_x.map_or(toy.target_x, |v| finite_or(v, toy.target_x));
+        let raw_y = event.target_y.map_or(toy.target_y, |v| finite_or(v, toy.target_y));
+        let (cx, cy) = self.clamp_toy_point(raw_x, raw_y, toy.radius);
+        if self.toy_in_avoid_zone(cx, cy, toy.radius) {
+            self.toy = None;
+            return;
+        }
+        if let Some(ref mut active_toy) = self.toy {
+            active_toy.target_x = cx;
+            active_toy.target_y = cy;
+            if active_toy.kind == ToyKind::Orb {
+                active_toy.x = cx;
+                active_toy.y = cy;
+                active_toy.vx = 0.0;
+                active_toy.vy = 0.0;
+                active_toy.drag_hold_ms = ORB_DRAG_HOLD_MS;
+                active_toy.action_cooldown_ms =
+                    active_toy.action_cooldown_ms.max(ORB_DRAG_COOLDOWN_MS);
+            }
+            if let Some(hold) = event.hold {
+                let next_ttl = finite_or(hold, active_toy.max_ttl_ms)
+                    .clamp(TOY_MIN_TTL_MS, TOY_MAX_TTL_MS);
+                active_toy.max_ttl_ms = next_ttl;
+                active_toy.ttl_ms = next_ttl;
+            } else {
+                active_toy.ttl_ms = active_toy.max_ttl_ms;
+            }
+        }
+    }
+
+    fn on_toy_toss(&mut self, event: &SignalEvent) {
+        let Some(toy) = self.toy else {
+            return;
+        };
+        if self.config.focus_mode != FocusMode::Active || self.config.reduce_motion {
+            self.toy = None;
+            return;
+        }
+        let next_x = event.target_x.map_or(toy.x, |v| finite_or(v, toy.x));
+        let next_y = event.target_y.map_or(toy.y, |v| finite_or(v, toy.y));
+        let (cx, cy) = self.clamp_toy_point(next_x, next_y, toy.radius);
+        if self.toy_in_avoid_zone(cx, cy, toy.radius) {
+            self.toy = None;
+            return;
+        }
+        let dir = if self.next_unit() > 0.5 { 1.0 } else { -1.0 };
+        let default_ix = dir * (220.0 + self.next_unit() * 140.0);
+        let default_iy = -(280.0 + self.next_unit() * 140.0);
+        let ix = event
+            .impulse_x
+            .map_or(default_ix, |v| finite_or(v, default_ix))
+            .clamp(-950.0, 950.0);
+        let iy = event
+            .impulse_y
+            .map_or(default_iy, |v| finite_or(v, default_iy))
+            .clamp(-950.0, 650.0);
+
+        if let Some(ref mut active_toy) = self.toy {
+            active_toy.x = cx;
+            active_toy.y = cy;
+            active_toy.target_x = cx;
+            active_toy.target_y = cy;
+            active_toy.vx = ix;
+            active_toy.vy = iy;
+            active_toy.ttl_ms = active_toy.max_ttl_ms;
+            active_toy.action_cooldown_ms = 240.0;
+            active_toy.drag_hold_ms = 0.0;
+        }
+        self.set_mood(Mood::Playful, 7000.0);
+    }
+
+    fn on_toy_stop(&mut self) {
+        self.toy = None;
     }
 
     fn on_ai_intent(&mut self, event: &SignalEvent, hold: Option<f64>) {
@@ -947,6 +1211,7 @@ impl PetSimulationEngine {
         self.vx = 0.0;
         self.vy = 0.0;
         self.target = None;
+        self.toy = None;
         if self.perched_id.is_none() {
             self.y = self.floor_y();
         }
@@ -958,6 +1223,7 @@ impl PetSimulationEngine {
 
     fn step_kinematics(&mut self, dt_ms: f64, dt: f64) {
         if self.dragged {
+            self.step_toy_physics(dt_ms, dt);
             let stiffness = 18.0;
             self.vx = (self.drag_x - self.x) * stiffness;
             self.vy = (self.drag_y - self.y) * stiffness;
@@ -972,14 +1238,22 @@ impl PetSimulationEngine {
         }
 
         self.apply_avoidance_steering();
-        self.decision_cooldown_ms -= dt_ms;
-        if self.decision_cooldown_ms <= 0.0 && self.target.is_none() && self.pose_lock_ms <= 0.0 {
-            self.pick_next_autonomy_goal();
+        self.step_toy_physics(dt_ms, dt);
+
+        if self.toy.is_none() {
+            self.decision_cooldown_ms -= dt_ms;
+            if self.decision_cooldown_ms <= 0.0 && self.target.is_none() && self.pose_lock_ms <= 0.0 {
+                self.pick_next_autonomy_goal();
+            }
         }
 
         let prev_x = self.x;
         let prev_y = self.y;
-        self.drive_toward_target(dt);
+        if self.toy.is_some() && self.target.is_none() {
+            self.drive_toward_toy(dt);
+        } else {
+            self.drive_toward_target(dt);
+        }
 
         if self.target_morph > 0.65 {
             let hover_y = (self.floor_y() - 56.0).max(self.min_y() + 20.0);
@@ -998,7 +1272,7 @@ impl PetSimulationEngine {
         if !grounded {
             self.vy += GRAVITY * dt;
         } else {
-            let damping = if self.target.is_some() { 0.92 } else { 0.80 };
+            let damping = if self.target.is_some() || self.toy.is_some() { 0.92 } else { 0.80 };
             self.vx *= damping_pow(damping, dt);
             if self.vx.abs() < 3.0 {
                 self.vx = 0.0;
@@ -1047,6 +1321,7 @@ impl PetSimulationEngine {
             };
             self.perched_id = None;
             self.pose_lock_ms = 0.0;
+            self.toy = None;
             self.target = Some(MoveTarget {
                 x: escape_x,
                 y: self.floor_y(),
@@ -1054,6 +1329,246 @@ impl PetSimulationEngine {
                 arrive_pose: Pose::Idle,
             });
         }
+    }
+
+    fn step_toy_physics(&mut self, dt_ms: f64, dt: f64) {
+        let Some(mut toy) = self.toy else {
+            return;
+        };
+        if self.config.focus_mode != FocusMode::Active || self.config.reduce_motion {
+            self.toy = None;
+            return;
+        }
+        toy.ttl_ms -= dt_ms;
+        toy.action_cooldown_ms = (toy.action_cooldown_ms - dt_ms).max(0.0);
+        let held_by_drag = toy.drag_hold_ms > 0.0;
+        toy.drag_hold_ms = (toy.drag_hold_ms - dt_ms).max(0.0);
+        if toy.ttl_ms <= 0.0 {
+            self.toy = None;
+            return;
+        }
+
+        let min_x = EDGE_MARGIN_X + toy.radius;
+        let max_x = (self.config.viewport_width - EDGE_MARGIN_X - toy.radius).max(min_x);
+        let min_y = self.config.safe_top + toy.radius + 10.0;
+        let floor = self.floor_y();
+        let max_y = (floor - toy.radius).max(min_y);
+
+        match toy.kind {
+            ToyKind::Laser => {
+                let prev_x = toy.x;
+                let prev_y = toy.y;
+                toy.target_x = toy.target_x.clamp(min_x, max_x);
+                toy.target_y = toy.target_y.clamp(min_y, max_y);
+                let alpha = (18.0 * dt).min(1.0);
+                toy.x += (toy.target_x - toy.x) * alpha;
+                toy.y += (toy.target_y - toy.y) * alpha;
+                if dt > 0.0001 {
+                    toy.vx = (toy.x - prev_x) / dt;
+                    toy.vy = (toy.y - prev_y) / dt;
+                }
+            }
+            ToyKind::Orb => {
+                if held_by_drag {
+                    toy.vx = 0.0;
+                    toy.vy = 0.0;
+                } else {
+                    let prev_y = toy.y;
+                    toy.vy += ORB_GRAVITY * dt;
+                    toy.vx *= damping_pow(0.994, dt);
+                    toy.x += toy.vx * dt;
+                    toy.y += toy.vy * dt;
+
+                    if toy.x < min_x {
+                        toy.x = min_x;
+                        toy.vx = toy.vx.abs() * ORB_BOUNCE;
+                    } else if toy.x > max_x {
+                        toy.x = max_x;
+                        toy.vx = -toy.vx.abs() * ORB_BOUNCE;
+                    }
+                    if toy.y < min_y {
+                        toy.y = min_y;
+                        toy.vy = toy.vy.abs() * ORB_BOUNCE;
+                    }
+
+                    if toy.vy >= 0.0 {
+                        for lm in &self.landmarks {
+                            if toy.x >= lm.x + 6.0
+                                && toy.x <= lm.x + lm.width - 6.0
+                                && prev_y + toy.radius <= lm.y + 8.0
+                                && toy.y + toy.radius >= lm.y
+                            {
+                                toy.y = lm.y - toy.radius;
+                                if toy.vy > 75.0 {
+                                    toy.vy = -toy.vy * ORB_BOUNCE;
+                                } else {
+                                    toy.vy = 0.0;
+                                    toy.vx *= damping_pow(ORB_FLOOR_FRICTION, dt);
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if toy.y >= max_y {
+                        toy.y = max_y;
+                        if toy.vy > 75.0 {
+                            toy.vy = -toy.vy * ORB_BOUNCE;
+                        } else {
+                            toy.vy = 0.0;
+                            toy.vx *= damping_pow(ORB_FLOOR_FRICTION, dt);
+                            if toy.vx.abs() < 6.0 {
+                                toy.vx = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.toy_in_avoid_zone(toy.x, toy.y, toy.radius) {
+            self.toy = None;
+        } else {
+            self.toy = Some(toy);
+        }
+    }
+
+    fn drive_toward_toy(&mut self, dt: f64) {
+        let Some(mut toy) = self.toy else {
+            return;
+        };
+        let dx = toy.x - self.x;
+        let dy = toy.y - (self.y - 18.0);
+        let dist_x = dx.abs();
+        let dist = dx.hypot(dy);
+        if dist_x > 6.0 {
+            self.facing = if dx >= 0.0 { 1.0 } else { -1.0 };
+        }
+
+        match toy.kind {
+            ToyKind::Laser => {
+                if dist_x > 26.0 {
+                    let speed = 245.0_f64.min(dist_x * 5.2);
+                    let desired_vx = dx.signum() * speed;
+                    self.vx += (desired_vx - self.vx) * (12.0 * dt).min(1.0);
+                    if dy < -36.0 && dist_x < 120.0 && self.is_grounded() && toy.action_cooldown_ms <= 0.0 {
+                        self.perched_id = None;
+                        self.vy = -300.0;
+                        self.pose = Pose::Hop;
+                        toy.action_cooldown_ms = LASER_POUNCE_COOLDOWN_MS;
+                    }
+                } else {
+                    self.vx *= damping_pow(0.55, dt);
+                    if self.vx.abs() < 4.0 {
+                        self.vx = 0.0;
+                    }
+                    if dist < 44.0 && self.is_grounded() && toy.action_cooldown_ms <= 0.0 {
+                        self.perched_id = None;
+                        self.vy = -165.0;
+                        self.pose = Pose::Hop;
+                        self.ear_twitch_ms = 420.0;
+                        self.set_mood(Mood::Playful, 4500.0);
+                        toy.action_cooldown_ms = LASER_POUNCE_COOLDOWN_MS;
+                    }
+                }
+            }
+            ToyKind::Orb => {
+                if dist_x > toy.radius + 14.0 {
+                    let speed = 220.0_f64.min(dist_x * 4.5);
+                    let desired_vx = dx.signum() * speed;
+                    self.vx += (desired_vx - self.vx) * (10.5 * dt).min(1.0);
+                }
+                if dy < -34.0 && dist_x < 110.0 && self.is_grounded() && toy.action_cooldown_ms <= 0.0 {
+                    self.perched_id = None;
+                    self.vy = -340.0;
+                    self.pose = Pose::Hop;
+                }
+                if dist <= toy.radius + 26.0 && toy.action_cooldown_ms <= 0.0 {
+                    let near_left = toy.x < EDGE_MARGIN_X + 90.0;
+                    let near_right = toy.x > self.config.viewport_width - EDGE_MARGIN_X - 90.0;
+                    let dir = if near_left {
+                        1.0
+                    } else if near_right {
+                        -1.0
+                    } else if self.facing != 0.0 {
+                        self.facing
+                    } else {
+                        1.0
+                    };
+                    toy.vx = dir * (260.0 + self.next_unit() * 220.0);
+                    toy.vy = -(250.0 + self.next_unit() * 170.0);
+                    toy.action_cooldown_ms = ORB_BAT_COOLDOWN_MS;
+                    self.ear_twitch_ms = 450.0;
+                    self.set_mood(Mood::Playful, 5500.0);
+                    if self.is_grounded() {
+                        self.perched_id = None;
+                        self.vy = -140.0;
+                        self.pose = Pose::Hop;
+                    }
+                }
+            }
+        }
+        self.toy = Some(toy);
+    }
+
+    fn clamp_toy_point(&self, x: f64, y: f64, radius: f64) -> (f64, f64) {
+        let min_x = EDGE_MARGIN_X + radius;
+        let max_x = (self.config.viewport_width - EDGE_MARGIN_X - radius).max(min_x);
+        let min_y = self.config.safe_top + radius + 10.0;
+        let max_y = (self.floor_y() - radius).max(min_y);
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    }
+
+    fn clamp_toy_to_bounds(&mut self) {
+        let Some(toy) = self.toy else {
+            return;
+        };
+        let (cx, cy) = self.clamp_toy_point(toy.x, toy.y, toy.radius);
+        let (tx, ty) = self.clamp_toy_point(toy.target_x, toy.target_y, toy.radius);
+        if self.toy_in_avoid_zone(cx, cy, toy.radius) {
+            self.toy = None;
+        } else if let Some(ref mut active_toy) = self.toy {
+            active_toy.x = cx;
+            active_toy.y = cy;
+            active_toy.target_x = tx;
+            active_toy.target_y = ty;
+        }
+    }
+
+    fn toy_in_avoid_zone(&self, x: f64, y: f64, radius: f64) -> bool {
+        let pad = radius + 4.0;
+        self.avoid_zones.iter().any(|z| {
+            x >= z.x - pad
+                && x <= z.x + z.width + pad
+                && y >= z.y - pad
+                && y <= z.y + z.height + pad
+        })
+    }
+
+    fn pick_safe_toy_spawn(&self, kind: ToyKind, radius: f64) -> Option<(f64, f64)> {
+        let floor = self.floor_y();
+        let base_y = match kind {
+            ToyKind::Laser => floor - 28.0,
+            ToyKind::Orb => self.y - 76.0,
+        };
+        let candidates = [
+            if kind == ToyKind::Laser && self.pointer_active {
+                Some((self.pointer_x, self.pointer_y))
+            } else {
+                None
+            },
+            Some((self.x + self.facing * 116.0, base_y)),
+            Some((self.x - self.facing * 116.0, base_y)),
+            Some((EDGE_MARGIN_X + 72.0, floor - 32.0)),
+            Some((self.config.viewport_width - EDGE_MARGIN_X - 72.0, floor - 32.0)),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            let (cx, cy) = self.clamp_toy_point(cand.0, cand.1, radius);
+            if !self.toy_in_avoid_zone(cx, cy, radius) {
+                return Some((cx, cy));
+            }
+        }
+        None
     }
 
     fn pick_edge_target(&mut self) {
@@ -1233,7 +1748,13 @@ impl PetSimulationEngine {
     fn update_ears_and_eyes(&mut self, dt: f64) {
         let head_x = self.x + self.facing * 6.0;
         let head_y = self.y - 26.0;
-        let (target_ex, target_ey) = if self.pointer_active {
+        let (target_ex, target_ey) = if let Some(toy) = self.toy {
+            let dx = toy.x - head_x;
+            let dy = toy.y - head_y;
+            let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+            let scale = (dist / 120.0).min(1.0);
+            ((dx / dist) * scale, (dy / dist) * scale)
+        } else if self.pointer_active {
             let dx = self.pointer_x - head_x;
             let dy = self.pointer_y - head_y;
             let dist = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -1668,6 +2189,15 @@ impl PetSimulationEngine {
             aura_intensity: self.aura_intensity,
             aura_kind: self.aura_kind,
             perched_id: self.perched_id.clone(),
+            toy: self.toy.map(|t| ToyFrame {
+                kind: t.kind,
+                x: t.x,
+                y: t.y,
+                vx: t.vx,
+                vy: t.vy,
+                radius: t.radius,
+                ttl_ms: t.ttl_ms.max(0.0),
+            }),
         }
     }
 }

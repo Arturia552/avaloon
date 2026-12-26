@@ -25,10 +25,21 @@ export type RepoMemoryPromotePayload={
   authorName?:string;
 };
 
+export type RepoMemoryPrefill={
+  kind?:RepoMemoryKind;
+  title:string;
+  body:string;
+  tags?:string[];
+  pinned?:boolean;
+  sourceLabel?:string;
+};
+
 export type RepoMemoryDialogRequest={
   root:string;
   initialTab?:RepoMemoryTab;
   promotePost?:RepoMemoryPromotePayload;
+  prefill?:RepoMemoryPrefill;
+  highlightMemoryId?:string;
 };
 
 export type RepoMemorySourceTarget={
@@ -38,7 +49,7 @@ export type RepoMemorySourceTarget={
 };
 
 type MemoryEditorState=
-  | {mode:'create'}
+  | {mode:'create';sourceLabel?:string}
   | {mode:'edit';memory:RepoMemory}
   | {mode:'supersede';target:RepoMemory}
   | {mode:'promote';payload:RepoMemoryPromotePayload};
@@ -114,9 +125,12 @@ function RepoMemoryDialogContent(p:{
   const formTags=signal('');
   const formPinned=signal(false);
   const formError=signal('');
+  const pendingHighlightId=signal(initialReq.highlightMemoryId?.trim()??'');
+  const highlightedMemoryId=signal('');
   const savingEditor=p.saving;
 
   let lastReq:RepoMemoryDialogRequest|null=initialReq;
+  let highlightSawLoading=false;
   let disposed=false;
   cleanup(()=>{disposed=true;});
 
@@ -131,7 +145,21 @@ function RepoMemoryDialogContent(p:{
       formError.set('');
     });
   }
+
+  function applyPrefillEditor(prefill:RepoMemoryPrefill){
+    batch(()=>{
+      editor.set({mode:'create',...(prefill.sourceLabel?{sourceLabel:prefill.sourceLabel}:{})});
+      formKind.set(prefill.kind??'convention');
+      formTitle.set(prefill.title);
+      formBody.set(prefill.body);
+      formTags.set(prefill.tags?.length?formatMemoryTagsInput(prefill.tags):'');
+      formPinned.set(Boolean(prefill.pinned));
+      formError.set('');
+    });
+  }
+
   if(initialReq.promotePost)applyPromoteEditor(initialReq.promotePost);
+  else if(initialReq.prefill)applyPrefillEditor(initialReq.prefill);
 
   function openCreateEditor(){
     hapticSelection();
@@ -186,13 +214,56 @@ function RepoMemoryDialogContent(p:{
     if(!req)return;
     queueMicrotask(()=>{
       if(disposed || untracked(p.liveRequest)!==req)return;
-      store.tab.set(req.initialTab??'active');
+      highlightSawLoading=false;
+      batch(()=>{
+        store.tab.set(req.initialTab??'active');
+        pendingHighlightId.set(req.highlightMemoryId?.trim()??'');
+        highlightedMemoryId.set('');
+      });
       if(req.promotePost){
         applyPromoteEditor(req.promotePost);
+      }else if(req.prefill){
+        applyPrefillEditor(req.prefill);
       }else{
         closeEditor();
       }
     });
+  });
+
+  // Locate and focus a requested memory entry once the list finishes loading.
+  effect(()=>{
+    const targetId=pendingHighlightId();
+    if(!targetId){
+      highlightSawLoading=false;
+      return;
+    }
+    const isLoading=store.loading();
+    if(isLoading){
+      highlightSawLoading=true;
+      return;
+    }
+    const map=store.memoryById();
+    const found=map.get(targetId);
+    if(found){
+      untracked(()=>{
+        highlightSawLoading=false;
+        pendingHighlightId.set('');
+        batch(()=>{
+          store.tab.set(found.status==='active'?'active':found.status==='proposed'?'proposed':'archived');
+          store.category.set('all');
+          store.pinnedOnly.set(false);
+          store.search.set(found.title);
+          highlightedMemoryId.set(found.id);
+        });
+      });
+      return;
+    }
+    if(highlightSawLoading || map.size>0 || Boolean(store.error())){
+      untracked(()=>{
+        highlightSawLoading=false;
+        pendingHighlightId.set('');
+      });
+    }
   });
 
   function resolveSessionTitle(sessionId:string):string{
@@ -362,6 +433,10 @@ function RepoMemoryDialogContent(p:{
       const cur=edAcc();
       return cur.mode==='promote'?cur.payload:null;
     };
+    const prefillSourceLabel=()=>{
+      const cur=edAcc();
+      return cur.mode==='create' && cur.sourceLabel?cur.sourceLabel:null;
+    };
     const canTogglePin=()=>{
       const cur=edAcc();
       if(cur.mode==='edit')return cur.memory.status==='active' || cur.memory.status==='proposed';
@@ -405,6 +480,17 @@ function RepoMemoryDialogContent(p:{
           </Text>
           <Text class={captionClass}>
             可调整分类、标题、内容与标签后沉淀为当前仓库的长期记忆。
+          </Text>
+        </View>}
+      </If>
+
+      <If when={prefillSourceLabel()}>
+        {label=><View testID="repo-memory-prefill-banner" class={`rounded-lg bg-action-soft/55 border border-border/70 ${layoutSpace.rowPad} gap-1`}>
+          <Text class={`${typeClass.caption} font-medium text-foreground`}>
+            {'来源: '+label()}
+          </Text>
+          <Text class={captionClass}>
+            已为你预填草稿，可修改分类、标题、内容与标签后手动点击保存沉淀为仓库记忆。
           </Text>
         </View>}
       </If>
@@ -500,11 +586,13 @@ function RepoMemoryDialogContent(p:{
     const isActive=()=>mem().status==='active';
     const isArchivedOrRejected=()=>mem().status==='archived' || mem().status==='rejected';
     const isSuperseded=()=>mem().status==='superseded';
+    const isHighlighted=()=>highlightedMemoryId()===mem().id;
 
     const surfaceStyle=():ViewStyle|undefined=>{
       if(p.compact()){
         return mobileMinimalCardSurface({tone:isSuperseded() || isArchivedOrRejected()?'muted':'default'});
       }
+      if(isHighlighted())return {borderWidth:1.5,borderColor:color.tintAccentBorder};
       if(isProposed())return {borderWidth:1,borderColor:color.tintWarningBorder};
       return undefined;
     };

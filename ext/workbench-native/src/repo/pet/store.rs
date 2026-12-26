@@ -6,9 +6,10 @@ use super::{
         DEFAULT_COOLDOWN_SEC, DEFAULT_DAILY_LIMIT, DEFAULT_HOURLY_LIMIT, ExportedPetDiaryEntry,
         ExportedPetGift, ExportedPetImpression, ExportedPetProfile, ExportedPetSnapshot,
         LOW_QUOTA_THRESHOLD_PERCENT, MAX_COOLDOWN_SEC, MAX_DAILY_LIMIT, MAX_DIARY_LIMIT,
-        MAX_GIFTS_LIMIT, MAX_HOURLY_LIMIT, MAX_PET_NAME_CHARS, MIN_COOLDOWN_SEC, PetConfig,
-        PetDiaryEntry, PetFocusMode, PetGift, PetGiftKind, PetInteractKind, PetProfile,
-        PetQuotaStatus, PetRepoImpression, PetStateResponse, PetTraits, normalize_mood,
+        MAX_GIFTS_LIMIT, MAX_HOURLY_LIMIT, MAX_MILESTONE_KEY_CHARS, MAX_MILESTONE_TEXT_CHARS,
+        MAX_PET_NAME_CHARS, MIN_COOLDOWN_SEC, PetConfig, PetDiaryEntry, PetFocusMode, PetGift,
+        PetGiftKind, PetGiftTargetKind, PetInteractKind, PetProfile, PetQuotaStatus,
+        PetRepoImpression, PetStateResponse, PetTraits, normalize_mood,
     },
 };
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 const HOUR_MS: i64 = 3_600_000;
@@ -64,6 +66,84 @@ fn validate_pet_name(raw: &str) -> Result<String> {
         "猫灵名字需为 1-{MAX_PET_NAME_CHARS} 个有效字符且不能包含控制字符"
     );
     Ok(trimmed.to_owned())
+}
+
+fn validate_milestone_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let len = trimmed.chars().count();
+    ensure!(
+        (1..=MAX_MILESTONE_KEY_CHARS).contains(&len) && !trimmed.chars().any(char::is_control),
+        "里程碑幂等键 milestoneKey 需为 1-{MAX_MILESTONE_KEY_CHARS} 个有效字符且不能包含控制字符"
+    );
+    Ok(trimmed.to_owned())
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    raw.trim().chars().take(max_chars).collect()
+}
+
+fn milestone_diary_id(milestone_key: &str) -> String {
+    let digest = Sha256::digest(milestone_key.trim().as_bytes());
+    format!("milestone:{}", hex::encode(&digest[..8]))
+}
+
+fn resolve_gift_target(
+    db: &Connection,
+    file_path: Option<&str>,
+    fingerprint: &str,
+) -> (Option<PetGiftTargetKind>, Option<String>, Option<String>) {
+    if let Some(path) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return (Some(PetGiftTargetKind::Source), Some(path.to_owned()), None);
+    }
+    let fp = fingerprint.trim();
+    if let Some(rest) = fp.strip_prefix("canvas:")
+        && let Some((canvas_id, ver_str)) = rest.rsplit_once(":v")
+    {
+        let canvas_id = canvas_id.trim();
+        if !canvas_id.is_empty()
+            && !ver_str.is_empty()
+            && ver_str.chars().all(|c| c.is_ascii_digit())
+        {
+            let canvas_req = db
+                .query_row(
+                    "SELECT requirement FROM session_canvases WHERE id=?1",
+                    [canvas_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            return (
+                Some(PetGiftTargetKind::Canvas),
+                Some(canvas_id.to_owned()),
+                canvas_req,
+            );
+        }
+    }
+    if let Some(rest) = fp.strip_prefix("contract:")
+        && let Some((post_id_raw, req_raw)) = rest.split_once(':')
+    {
+        let post_id = post_id_raw.trim();
+        let req_id = req_raw.trim();
+        if post_id.parse::<i64>().is_ok() && !req_id.is_empty() {
+            return (
+                Some(PetGiftTargetKind::Board),
+                Some(post_id.to_owned()),
+                Some(req_id.to_owned()),
+            );
+        }
+    }
+    if let Some(mem_raw) = fp.strip_prefix("memory:") {
+        let mem_id = mem_raw.trim();
+        if !mem_id.is_empty() {
+            return (
+                Some(PetGiftTargetKind::Memory),
+                Some(mem_id.to_owned()),
+                None,
+            );
+        }
+    }
+    (None, None, None)
 }
 
 fn parse_accessories_array(body: &Value) -> Result<Vec<String>> {
@@ -365,41 +445,76 @@ pub(super) fn read_impression_in(db: &Connection, root: &str) -> Result<Option<P
 }
 
 pub(super) fn read_gifts_in(db: &Connection, root: Option<&str>) -> Result<Vec<PetGift>> {
-    let mut out = Vec::new();
-    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PetGift> {
-        let kind_raw: String = r.get(2)?;
-        let acked: i64 = r.get(8)?;
-        Ok(PetGift {
+    struct RawGiftRow {
+        id: String,
+        root: String,
+        kind_raw: String,
+        title: String,
+        note: String,
+        file_path: Option<String>,
+        line: Option<i64>,
+        quote_text: Option<String>,
+        acked: i64,
+        created_at: i64,
+        fingerprint: String,
+    }
+
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawGiftRow> {
+        Ok(RawGiftRow {
             id: r.get(0)?,
             root: r.get(1)?,
-            kind: PetGiftKind::parse(&kind_raw),
+            kind_raw: r.get(2)?,
             title: r.get(3)?,
             note: r.get(4)?,
             file_path: r.get(5)?,
             line: r.get(6)?,
             quote_text: r.get(7)?,
-            acked: acked != 0,
+            acked: r.get(8)?,
             created_at: r.get(9)?,
+            fingerprint: r.get(10)?,
         })
     };
+
+    let mut raw_rows = Vec::new();
     if let Some(root) = root {
         let mut stmt = db.prepare(
-            "SELECT id, root, kind, title, note, file_path, line, quote_text, acked, created_at
+            "SELECT id, root, kind, title, note, file_path, line, quote_text, acked, created_at, fingerprint
              FROM pet_gifts WHERE root=?1
              ORDER BY created_at DESC, id DESC LIMIT ?2",
         )?;
         for item in stmt.query_map(params![root, MAX_GIFTS_LIMIT], map_row)? {
-            out.push(item?);
+            raw_rows.push(item?);
         }
     } else {
         let mut stmt = db.prepare(
-            "SELECT id, root, kind, title, note, file_path, line, quote_text, acked, created_at
+            "SELECT id, root, kind, title, note, file_path, line, quote_text, acked, created_at, fingerprint
              FROM pet_gifts
              ORDER BY created_at DESC, id DESC LIMIT ?1",
         )?;
         for item in stmt.query_map([MAX_GIFTS_LIMIT], map_row)? {
-            out.push(item?);
+            raw_rows.push(item?);
         }
+    }
+
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        let (target_kind, target_id, target_requirement) =
+            resolve_gift_target(db, row.file_path.as_deref(), &row.fingerprint);
+        out.push(PetGift {
+            id: row.id,
+            root: row.root,
+            kind: PetGiftKind::parse(&row.kind_raw),
+            title: row.title,
+            note: row.note,
+            file_path: row.file_path,
+            line: row.line,
+            quote_text: row.quote_text,
+            target_kind,
+            target_id,
+            target_requirement,
+            acked: row.acked != 0,
+            created_at: row.created_at,
+        });
     }
     Ok(out)
 }
@@ -618,6 +733,7 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
         .context("缺少字段 kind")?;
     let kind = PetInteractKind::parse(raw_kind).context("无效的互动类型 kind")?;
     let root = optional_non_empty_string(body, "root")?;
+    let _requirement = optional_non_empty_string(body, "requirement")?;
     let gift_id = optional_non_empty_string(body, "giftId")?;
     let diary_id = optional_non_empty_string(body, "diaryId")?;
     let next_name = match kind {
@@ -634,6 +750,26 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
         PetInteractKind::Equip => Some(parse_accessories_array(body)?),
         _ => None,
     };
+    let milestone_payload = match kind {
+        PetInteractKind::DiaryMilestone => {
+            let raw_key = body
+                .get("milestoneKey")
+                .and_then(Value::as_str)
+                .context("写入复盘里程碑时缺少字段 milestoneKey")?;
+            let key = validate_milestone_key(raw_key)?;
+            let raw_text = body
+                .get("text")
+                .and_then(Value::as_str)
+                .context("写入复盘里程碑时缺少字段 text")?;
+            let text = truncate_chars(raw_text, MAX_MILESTONE_TEXT_CHARS);
+            ensure!(!text.is_empty(), "复盘里程碑内容 text 不能为空");
+            let mood = optional_non_empty_string(body, "mood")?
+                .map(|m| normalize_mood(&m))
+                .unwrap_or("proud");
+            Some((key, text, mood))
+        }
+        _ => None,
+    };
     let focus_mode = match body.get("focusMode") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => Some(PetFocusMode::parse(raw).context("专注姿态无效")?),
@@ -643,11 +779,13 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
     let config_before = st.read_snapshot(read_config_in)?;
     let low_quota = effective_provider_low_quota(st, &config_before);
 
-    let result = st.write(TOPIC, |db| {
+    let (result, should_notify) = st.write_silent(|db| {
         let mut config = read_config_in(db)?;
         let mut profile = read_profile_in(db, &config, now_ms, low_quota)?;
         let mut profile_dirty = false;
         let mut touch_repo_familiarity = false;
+        let mut mutated = true;
+        let mut milestone_created: Option<bool> = None;
 
         match kind {
             PetInteractKind::Pet => {
@@ -726,6 +864,30 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
                 let did = diary_id.as_deref().context("删除手账时缺少字段 diaryId")?;
                 db.execute("DELETE FROM pet_diary WHERE id=?1", [did])?;
             }
+            PetInteractKind::DiaryMilestone => {
+                let (key, text, mood) = milestone_payload.expect("validated milestone payload");
+                let deterministic_id = milestone_diary_id(&key);
+                let valid_root = match root.as_deref() {
+                    Some(r) if project_exists(db, r)? => Some(r),
+                    _ => None,
+                };
+                let inserted = db.execute(
+                    "INSERT OR IGNORE INTO pet_diary(id, root, mood, entry, source, created_at)
+                     VALUES(?1, ?2, ?3, ?4, 'system', ?5)",
+                    params![deterministic_id, valid_root, mood, text, now_ms],
+                )?;
+                if inserted > 0 {
+                    profile.bond = profile.bond.saturating_add(2);
+                    profile.mood = mood.to_owned();
+                    profile.traits.diligence = (profile.traits.diligence + 0.01).min(1.0);
+                    profile_dirty = true;
+                    touch_repo_familiarity = true;
+                    milestone_created = Some(true);
+                } else {
+                    mutated = false;
+                    milestone_created = Some(false);
+                }
+            }
         }
 
         if profile_dirty {
@@ -775,21 +937,33 @@ pub(super) fn interact_sync(st: &State, body: &Value) -> Result<Value> {
             touch_impression_in(db, root_ref, None, None, 1, false, now_ms)?;
         }
 
+        if mutated {
+            db.prepare_cached("UPDATE sequence SET n=n+1")?
+                .execute([])?;
+        }
+
         let impression = match root.as_deref() {
             Some(r) => read_impression_in(db, r)?,
             None => None,
         };
         let gifts = read_gifts_in(db, root.as_deref())?;
         let diary = read_diary_in(db)?;
-        Ok(json!({
+        let mut payload = json!({
             "ok": true,
             "config": config,
             "profile": profile,
             "impression": impression,
             "gifts": gifts,
             "diary": diary,
-        }))
+        });
+        if let Some(created) = milestone_created {
+            payload["created"] = json!(created);
+        }
+        Ok((payload, mutated))
     })?;
+    if should_notify {
+        st.notify(TOPIC);
+    }
     Ok(result)
 }
 
@@ -1016,6 +1190,7 @@ pub(super) fn persist_forage_gift(
     fingerprint: &str,
     language_hint: &str,
     diary_entry: Option<&str>,
+    repo_summary: Option<&str>,
 ) -> Result<PetGift> {
     let now_ms = now();
     let gift_id = id();
@@ -1042,7 +1217,7 @@ pub(super) fn persist_forage_gift(
         touch_impression_in(
             db,
             root,
-            None,
+            repo_summary,
             (!language_hint.is_empty()).then_some(language_hint),
             2,
             true,
@@ -1051,6 +1226,8 @@ pub(super) fn persist_forage_gift(
         if let Some(entry) = diary_entry {
             insert_diary_in(db, Some(root), "curious", entry, "ai", now_ms)?;
         }
+        let (target_kind, target_id, target_requirement) =
+            resolve_gift_target(db, file_path, fingerprint);
         Ok(PetGift {
             id: gift_id.clone(),
             root: root.to_owned(),
@@ -1060,6 +1237,9 @@ pub(super) fn persist_forage_gift(
             file_path: file_path.map(str::to_owned),
             line,
             quote_text: quote_text.map(str::to_owned),
+            target_kind,
+            target_id,
+            target_requirement,
             acked: false,
             created_at: now_ms,
         })

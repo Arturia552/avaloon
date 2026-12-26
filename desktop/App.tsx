@@ -49,6 +49,7 @@ registerNativeEngines({
 });
 
 const PET_GLOBAL_TOGGLE_SHORTCUT='alt+shift+p';
+const PET_GLOBAL_MINI_WHISPER_SHORTCUT='alt+shift+w';
 
 const DESKTOP_NOTIFICATIONS_ASKED_KEY='desktop-notifications-asked';
 const request=desktopRequest;
@@ -128,6 +129,7 @@ function App(){
   const petStore=signal<PetStore|null>(null);
   const mainBounds=signal<Bounds|null>(null);
   const floatingDisplayId=signal<string|null>(null);
+  const floatingMiniWhisperOpen=signal(false);
   const floatingAttention=signal<PetFloatingAttention|null>(null);
   let window:WindowRef|undefined;
   let disposed=false;
@@ -162,6 +164,7 @@ function App(){
     if(untracked(pet.escaped)){
       autoEscapedByTray=false;
       floatingAttention.set(null);
+      floatingMiniWhisperOpen.set(false);
       if(!untracked(trayCtrl.visible))trayCtrl.reopen();
       returnPetToMainWindow(pet,readMainBounds(),floatingDisplayId);
     }else{
@@ -172,6 +175,7 @@ function App(){
 
   function recallMainWindow(target?:{root?:string;requirement?:string}){
     floatingAttention.set(null);
+    floatingMiniWhisperOpen.set(false);
     if(!untracked(trayCtrl.visible)){
       trayCtrl.reopen();
     }else{
@@ -185,6 +189,15 @@ function App(){
     if(target?.root && target.requirement){
       void navigation?.open({kind:'repo',pc:'',root:target.root,req:target.requirement},()=>!disposed);
     }
+  }
+
+  function toggleFloatingMiniWhisper(){
+    const pet=untracked(petStore);
+    if(!pet || !untracked(pet.enabled) || !untracked(pet.escaped) || untracked(pet.focusMode)==='hidden' || untracked(pet.fullscreenDuck)){
+      return;
+    }
+    floatingAttention.set(null);
+    floatingMiniWhisperOpen.update(open=>!open);
   }
 
   function togglePetGlobalHide(){
@@ -324,6 +337,35 @@ function App(){
     stops.push(()=>GlobalShortcut.unregister(PET_GLOBAL_TOGGLE_SHORTCUT));
   }
 
+  // Dynamically register global Alt+Shift+W only while escaped to desktop so main-window keymap never double-fires.
+  effect(()=>{
+    if(!desktopAvailable)return;
+    const pet=petStore();
+    const shouldBind=Boolean(
+      pet
+      && pet.enabled()
+      && pet.escaped()
+      && pet.focusMode()!=='hidden'
+      && !pet.fullscreenDuck()
+    );
+    if(!shouldBind)return;
+    let active=true;
+    let registeredGlobal=false;
+    void GlobalShortcut.register(PET_GLOBAL_MINI_WHISPER_SHORTCUT,toggleFloatingMiniWhisper).then(ok=>{
+      if(!active || disposed){
+        if(ok)GlobalShortcut.unregister(PET_GLOBAL_MINI_WHISPER_SHORTCUT);
+        return;
+      }
+      registeredGlobal=ok;
+    }).catch(()=>{});
+    return ()=>{
+      active=false;
+      if(registeredGlobal){
+        GlobalShortcut.unregister(PET_GLOBAL_MINI_WHISPER_SHORTCUT);
+      }
+    };
+  });
+
   const petAlert=computed(()=>petStore()?.frame().mood==='alert');
   let wasTrayAlert=false;
   effect(()=>{
@@ -424,6 +466,7 @@ function App(){
         mainWindowBounds={mainBounds}
         mainWindowVisible={trayCtrl.visible}
         activeDisplayId={floatingDisplayId}
+        miniWhisperOpen={floatingMiniWhisperOpen}
         attention={floatingAttention}
         onDismissAttention={()=>floatingAttention.set(null)}
         onRecallMain={recallMainWindow}

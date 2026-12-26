@@ -1467,6 +1467,158 @@ function drawCelebrateSparkles(cx:CatCanvas2D,rig:CatRigPose,palette:CatPalette,
   cx.restore();
 }
 
+type LanguageEmblemKind='rust'|'typescript'|'javascript'|'python'|'go'|'sql'|'generic';
+
+function resolveLanguageEmblem(raw:string|undefined):LanguageEmblemKind|null{
+  if(!raw)return null;
+  const norm=raw.trim().toLowerCase();
+  if(!norm)return null;
+  if(norm==='rust' || norm==='rs')return 'rust';
+  if(norm==='typescript' || norm==='ts' || norm==='tsx')return 'typescript';
+  if(norm==='javascript' || norm==='js' || norm==='jsx')return 'javascript';
+  if(norm==='python' || norm==='py')return 'python';
+  if(norm==='go' || norm==='golang')return 'go';
+  if(norm==='sql')return 'sql';
+  return 'generic';
+}
+
+/** Draws a subtle floating aurora micro-emblem reflecting the repository's dominant language. */
+function drawLanguageEmblem(
+  cx:CatCanvas2D,
+  rig:CatRigPose,
+  palette:CatPalette,
+  languageHint:string|undefined,
+  facing:number,
+  catAlpha:number,
+  timeSec:number,
+  reducedMotion:boolean
+){
+  const kind=resolveLanguageEmblem(languageHint);
+  if(!kind)return;
+  const bob=reducedMotion?0:Math.sin(timeSec*1.9)*1.15;
+  const pulse=reducedMotion?0.68:0.62+0.12*Math.sin(timeSec*2.5);
+  const ex=rig.headX+13.2;
+  const ey=rig.headY-9.4+bob;
+  const primary=kind==='rust'?palette.accent:palette.mint;
+  const secondary=kind==='rust'?palette.mint:palette.mintSec;
+
+  cx.save();
+  cx.translate(ex,ey);
+  // Undo horizontal facing flip so micro-glyph geometry never mirrors.
+  cx.scale(facing,1);
+  cx.globalAlpha=catAlpha*(palette.dark?0.74:0.64)*pulse;
+
+  // Soft aurora mist halo behind the emblem.
+  cx.beginPath();
+  cx.arc(0,0,5.2,0,TAU);
+  cx.fillStyle=withAlpha(primary,palette.dark?0.22:0.14);
+  cx.fill();
+
+  cx.strokeStyle=primary;
+  cx.fillStyle=primary;
+  cx.lineWidth=1.05;
+  cx.lineCap='round';
+  cx.lineJoin='round';
+
+  if(kind==='rust'){
+    // Minimal 6-tooth micro gear ring + core dot.
+    cx.beginPath();
+    cx.arc(0,0,2.7,0,TAU);
+    cx.stroke();
+    for(let i=0;i<6;i++){
+      const ang=(i*TAU)/6+(reducedMotion?0:timeSec*0.35);
+      cx.beginPath();
+      cx.moveTo(Math.cos(ang)*2.7,Math.sin(ang)*2.7);
+      cx.lineTo(Math.cos(ang)*4.1,Math.sin(ang)*4.1);
+      cx.stroke();
+    }
+    cx.fillStyle=secondary;
+    cx.beginPath();
+    cx.arc(0,0,0.95,0,TAU);
+    cx.fill();
+  }else if(kind==='typescript'){
+    // Crisp diamond frame with minimalist 'T' glyph inside.
+    cx.beginPath();
+    cx.moveTo(0,-4.0);
+    cx.lineTo(4.0,0);
+    cx.lineTo(0,4.0);
+    cx.lineTo(-4.0,0);
+    cx.closePath();
+    cx.stroke();
+    cx.strokeStyle=secondary;
+    cx.beginPath();
+    cx.moveTo(-1.7,-1.0);
+    cx.lineTo(1.7,-1.0);
+    cx.moveTo(0,-1.0);
+    cx.lineTo(0,1.9);
+    cx.stroke();
+  }else if(kind==='javascript'){
+    // Rounded micro-diamond with twin spark brackets.
+    cx.beginPath();
+    cx.moveTo(-1.8,-2.4);
+    cx.lineTo(-3.6,0);
+    cx.lineTo(-1.8,2.4);
+    cx.moveTo(1.8,-2.4);
+    cx.lineTo(3.6,0);
+    cx.lineTo(1.8,2.4);
+    cx.stroke();
+    cx.fillStyle=palette.accent;
+    cx.beginPath();
+    cx.arc(0,0,1.1,0,TAU);
+    cx.fill();
+  }else if(kind==='python'){
+    // Twin interlocking aurora arcs evoking Python's dual-coil emblem.
+    cx.beginPath();
+    cx.arc(-0.9,-0.8,2.3,Math.PI*0.95,Math.PI*2.15);
+    cx.stroke();
+    cx.strokeStyle=palette.accent;
+    cx.beginPath();
+    cx.arc(0.9,0.8,2.3,-Math.PI*0.05,Math.PI*1.15);
+    cx.stroke();
+    cx.fillStyle=palette.paper;
+    cx.beginPath();
+    cx.arc(-1.1,-1.9,0.55,0,TAU);
+    cx.arc(1.1,1.9,0.55,0,TAU);
+    cx.fill();
+  }else if(kind==='go'){
+    // Three staggered speed streaks + leading aurora orb.
+    cx.beginPath();
+    cx.moveTo(-3.8,-1.6);
+    cx.lineTo(-0.8,-1.6);
+    cx.moveTo(-4.2,0);
+    cx.lineTo(-0.4,0);
+    cx.moveTo(-3.4,1.6);
+    cx.lineTo(-1.0,1.6);
+    cx.stroke();
+    cx.fillStyle=secondary;
+    cx.beginPath();
+    cx.arc(2.1,0,1.8,0,TAU);
+    cx.fill();
+  }else if(kind==='sql'){
+    // Minimal 3-tier stacked cylinder mark.
+    cx.beginPath();
+    cx.ellipse(0,-2.0,3.1,1.15,0,0,TAU);
+    cx.stroke();
+    cx.beginPath();
+    cx.ellipse(0,0.2,3.1,1.15,0,0.15,Math.PI-0.15);
+    cx.stroke();
+    cx.beginPath();
+    cx.ellipse(0,2.2,3.1,1.15,0,0.15,Math.PI-0.15);
+    cx.stroke();
+  }else{
+    // Subtle aurora code chevrons '<>' for other recognized languages.
+    cx.beginPath();
+    cx.moveTo(-1.3,-2.3);
+    cx.lineTo(-3.4,0);
+    cx.lineTo(-1.3,2.3);
+    cx.moveTo(1.3,-2.3);
+    cx.lineTo(3.4,0);
+    cx.lineTo(1.3,2.3);
+    cx.stroke();
+  }
+  cx.restore();
+}
+
 export type DrawArticulatedCatOptions={
   frame:PetFrameSnapshot;
   anim:CatAnimState;
@@ -1475,6 +1627,7 @@ export type DrawArticulatedCatOptions={
   scale?:number;
   palette:CatPalette;
   accessories:readonly string[];
+  languageHint?:string;
   reducedMotion:boolean;
   catAlpha:number;
 };
@@ -1561,11 +1714,14 @@ export function drawArticulatedCat(cx:CatCanvas2D,opts:DrawArticulatedCatOptions
     drawTaperedTail(cx,frame,rig,palette,anim.timeSec,reducedMotion);
   }
 
-  // 8. Subtle pose accents (nap Zzz / celebration sparkles).
+  // 8. Subtle pose accents (nap Zzz / celebration sparkles) & restrained repo language micro-emblem.
   if(frame.pose==='nap' && !reducedMotion){
     drawNapZzz(cx,rig,palette,anim.timeSec);
   }else if(frame.pose==='celebrate' && !reducedMotion){
     drawCelebrateSparkles(cx,rig,palette,anim.timeSec);
+  }
+  if(opts.languageHint && frame.pose!=='nap' && frame.pose!=='dragged' && frame.pose!=='peek' && catAlpha>0.3){
+    drawLanguageEmblem(cx,rig,palette,opts.languageHint,facing,catAlpha,anim.timeSec,reducedMotion);
   }
 
   cx.restore();

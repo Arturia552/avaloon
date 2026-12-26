@@ -207,6 +207,7 @@ fn scan_todos_and_hotspots(
                         quote_text: Some(excerpt.clone()),
                         raw_context: format!("{rel_path}:{line_no} -> {excerpt}"),
                         fingerprint: fp,
+                        legacy_fingerprint: None,
                         language_hint: language_hint.to_owned(),
                     });
                     file_todo_added = true;
@@ -230,6 +231,7 @@ fn scan_todos_and_hotspots(
             quote_text: Some(format!("{rel_path} ({lines} 行)")),
             raw_context: format!("大文件 {rel_path} 共 {lines} 行"),
             fingerprint: fp,
+            legacy_fingerprint: None,
             language_hint: language_hint.to_owned(),
         });
     }
@@ -281,6 +283,7 @@ fn scan_git_commits(root: &Path, language_hint: &str) -> Vec<ForageCandidate> {
             quote_text: Some(format!("{short_hash} {excerpt}")),
             raw_context: format!("commit {short_hash} (anniversary={is_anniversary}): {excerpt}"),
             fingerprint: fp,
+            legacy_fingerprint: None,
             language_hint: language_hint.to_owned(),
         });
         if out.len() >= 6 {
@@ -312,7 +315,8 @@ fn scan_board_and_memories(
     })? {
         let (mem_id, mem_kind, title, body) = row?;
         let excerpt = truncate_chars(&body, MAX_LINE_EXCERPT_CHARS);
-        let fp = short_fingerprint(&format!("memory:{mem_id}"));
+        let fp = format!("memory:{mem_id}");
+        let legacy_fp = short_fingerprint(&fp);
         out.push(ForageCandidate {
             kind: PetGiftKind::Memory,
             fallback_title: format!("翻出一份仓库记忆：{}", truncate_chars(&title, 18)),
@@ -322,15 +326,22 @@ fn scan_board_and_memories(
             quote_text: Some(format!("{title}\n{excerpt}")),
             raw_context: format!("repo_memory[{mem_kind}] {title}: {excerpt}"),
             fingerprint: fp,
+            legacy_fingerprint: Some(legacy_fp),
             language_hint: language_hint.to_owned(),
         });
     }
 
     let mut post_stmt = db.prepare(
-        "SELECT bp.id, bp.kind, bp.body
+        "SELECT bp.id, bp.requirement, bp.kind, bp.body
          FROM board_posts bp
          JOIN sessions s ON s.id = bp.requirement
-         WHERE s.root=?1 AND bp.pinned=1 AND bp.kind IN ('contract','decision')
+         WHERE s.root=?1
+           AND bp.pinned=1
+           AND bp.kind IN ('contract','decision')
+           AND NOT EXISTS (
+               SELECT 1 FROM board_posts newer
+               WHERE newer.requirement = bp.requirement AND newer.supersedes = bp.id
+           )
          ORDER BY bp.created_at DESC LIMIT 3",
     )?;
     for row in post_stmt.query_map([root], |r| {
@@ -338,11 +349,13 @@ fn scan_board_and_memories(
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })? {
-        let (post_id, post_kind, body) = row?;
+        let (post_id, req_id, post_kind, body) = row?;
         let excerpt = truncate_chars(&body, MAX_LINE_EXCERPT_CHARS);
-        let fp = short_fingerprint(&format!("contract:{post_id}"));
+        let fp = format!("contract:{post_id}:{req_id}");
+        let legacy_fp = short_fingerprint(&format!("contract:{post_id}"));
         out.push(ForageCandidate {
             kind: PetGiftKind::Contract,
             fallback_title: format!("公告板置顶契约 #{post_id}"),
@@ -352,6 +365,7 @@ fn scan_board_and_memories(
             quote_text: Some(excerpt.clone()),
             raw_context: format!("board_post #{post_id} [{post_kind}]: {excerpt}"),
             fingerprint: fp,
+            legacy_fingerprint: Some(legacy_fp),
             language_hint: language_hint.to_owned(),
         });
     }
@@ -383,7 +397,8 @@ fn scan_active_canvases(
     })? {
         let (canvas_id, slug, title, kind, version) = row?;
         let short_title = truncate_chars(&title, 18);
-        let fp = short_fingerprint(&format!("canvas:{canvas_id}:v{version}"));
+        let fp = format!("canvas:{canvas_id}:v{version}");
+        let legacy_fp = short_fingerprint(&fp);
         out.push(ForageCandidate {
             kind: PetGiftKind::Insight,
             fallback_title: format!("巡逻到一份活跃画布：{short_title}"),
@@ -396,6 +411,7 @@ fn scan_active_canvases(
             quote_text: Some(format!("[{kind}] {title} (v{version}, slug={slug})")),
             raw_context: format!("session_canvas[{kind}] slug={slug} v{version}: {title}"),
             fingerprint: fp,
+            legacy_fingerprint: Some(legacy_fp),
             language_hint: language_hint.to_owned(),
         });
     }
@@ -471,6 +487,7 @@ fn scan_recent_churn_hotspots(root: &Path, language_hint: &str) -> Vec<ForageCan
                 quote_text: Some(format!("{rel_path} (近 7 天改动 {count} 次)")),
                 raw_context: format!("近 7 天高频改动文件 {rel_path}（{count} 次提交涉及）"),
                 fingerprint: fp,
+                legacy_fingerprint: None,
                 language_hint: language_hint.to_owned(),
             }
         })
@@ -500,7 +517,13 @@ pub(super) fn scan_repository(
 
     let fresh: Vec<ForageCandidate> = pool
         .iter()
-        .filter(|c| !existing.contains(&c.fingerprint))
+        .filter(|c| {
+            !existing.contains(&c.fingerprint)
+                && !c
+                    .legacy_fingerprint
+                    .as_deref()
+                    .is_some_and(|legacy| existing.contains(legacy))
+        })
         .cloned()
         .collect();
     let chosen_pool = if fresh.is_empty() { &pool } else { &fresh };

@@ -223,6 +223,34 @@ macro_rules! define_nsh_pet_engine {
             }
         }
 
+        /// Interactive play toy kind (`"laser"` or `"orb"`).
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
+        pub enum PetToyKind {
+            /// Aurora laser dot chased by the pet.
+            #[default]
+            Laser,
+            /// Star-core yarn orb with 2D gravity and elastic bounces.
+            Orb,
+        }
+
+        impl From<PetToyKind> for pet_sim::ToyKind {
+            fn from(kind: PetToyKind) -> Self {
+                match kind {
+                    PetToyKind::Laser => Self::Laser,
+                    PetToyKind::Orb => Self::Orb,
+                }
+            }
+        }
+
+        impl From<pet_sim::ToyKind> for PetToyKind {
+            fn from(kind: pet_sim::ToyKind) -> Self {
+                match kind {
+                    pet_sim::ToyKind::Laser => Self::Laser,
+                    pet_sim::ToyKind::Orb => Self::Orb,
+                }
+            }
+        }
+
         /// Viewport and behavior options passed to [`PetSimulationEngine::configure`].
         #[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
         #[non_exhaustive]
@@ -454,6 +482,40 @@ macro_rules! define_nsh_pet_engine {
             pub alpha: f64,
         }
 
+        /// Rendered state of an active interactive play toy (`laser` or `orb`).
+        #[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+        #[non_exhaustive]
+        pub struct PetToyFrame {
+            /// Toy category (`"laser"` or `"orb"`).
+            pub kind: PetToyKind,
+            /// Horizontal center coordinate.
+            pub x: f64,
+            /// Vertical center coordinate.
+            pub y: f64,
+            /// Horizontal velocity in points/sec.
+            pub vx: f64,
+            /// Vertical velocity in points/sec.
+            pub vy: f64,
+            /// Visual and collision radius in points.
+            pub radius: f64,
+            /// Remaining active lifetime in milliseconds.
+            pub ttl_ms: f64,
+        }
+
+        impl From<pet_sim::ToyFrame> for PetToyFrame {
+            fn from(toy: pet_sim::ToyFrame) -> Self {
+                Self {
+                    kind: toy.kind.into(),
+                    x: toy.x,
+                    y: toy.y,
+                    vx: toy.vx,
+                    vy: toy.vy,
+                    radius: toy.radius,
+                    ttl_ms: toy.ttl_ms,
+                }
+            }
+        }
+
         /// Compact frame snapshot returned by [`PetSimulationEngine::step`].
         #[derive(Debug, Clone, Default, PartialEq, JsObject)]
         #[non_exhaustive]
@@ -497,6 +559,9 @@ macro_rules! define_nsh_pet_engine {
             /// Perched landmark ID, if currently standing on a ledge.
             #[prop(skip_none)]
             pub perched_id: Option<String>,
+            /// Active interactive play toy snapshot, if any.
+            #[prop(skip_none)]
+            pub toy: Option<PetToyFrame>,
         }
 
         impl From<pet_sim::FrameSnapshot> for PetFrameSnapshot {
@@ -554,6 +619,7 @@ macro_rules! define_nsh_pet_engine {
                     aura_intensity: frame.aura_intensity,
                     aura_kind: frame.aura_kind.into(),
                     perched_id: frame.perched_id,
+                    toy: frame.toy.map(PetToyFrame::from),
                 }
             }
         }

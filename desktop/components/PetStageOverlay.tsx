@@ -37,6 +37,7 @@ import {
   radius,
   softShadow,
   space,
+  tooltip,
   typeClass,
   typeScale,
   withAlpha
@@ -63,7 +64,10 @@ export type PetStageOverlayProps={
 
 const HITBOX_W=72;
 const HITBOX_H=70;
+const WISP_HIT_SIZE=24;
+const ORB_HIT_SIZE=38;
 const BUBBLE_MAX_W=272;
+const WISP_LABEL_MAX_W=216;
 
 function extractFeedFromDrag(value:unknown):{
   kind:PetFeedKind;
@@ -113,8 +117,12 @@ export function PetStageOverlay(p:PetStageOverlayProps){
   const stageHeight=signal(0);
   const feedHover=signal(false);
   const dragging=signal(false);
+  const draggingOrb=signal(false);
+  const hoveredWispId=signal<string|null>(null);
   let dragStartX=0;
   let dragStartY=0;
+  let orbDragStartX=0;
+  let orbDragStartY=0;
   let disposed=false;
   cleanup(()=>{disposed=true;});
 
@@ -185,6 +193,41 @@ export function PetStageOverlay(p:PetStageOverlayProps){
     }
   });
 
+  const orbPanResponder=PanResponder.create({
+    onStartShouldSetPanResponder:()=>false,
+    onMoveShouldSetPanResponder:(_e,g)=>Math.hypot(g.dx,g.dy)>6,
+    onPanResponderGrant:()=>{
+      const toy=untracked(p.store.activeToy);
+      if(!toy || toy.kind!=='orb')return;
+      draggingOrb.set(true);
+      orbDragStartX=toy.x;
+      orbDragStartY=toy.y;
+      hapticSelection();
+    },
+    onPanResponderMove:(_e,g)=>{
+      p.store.moveToy(orbDragStartX+g.dx,orbDragStartY+g.dy);
+    },
+    onPanResponderRelease:(_e,g)=>{
+      draggingOrb.set(false);
+      hapticImpact('light');
+      const vx=Math.abs(g.vx)>25?g.vx*1.15:(g.dx>=0?240:-240);
+      const vy=Math.abs(g.vy)>25?g.vy*1.15:-280;
+      p.store.tossToy(vx,vy,{x:orbDragStartX+g.dx,y:orbDragStartY+g.dy});
+    },
+    onPanResponderTerminate:()=>{
+      draggingOrb.set(false);
+    }
+  });
+
+  function handleOrbPress(){
+    if(untracked(draggingOrb))return;
+    const toy=untracked(p.store.activeToy);
+    if(!toy || toy.kind!=='orb')return;
+    hapticImpact('light');
+    const dir=toy.x<Math.max(180,untracked(stageWidth)*0.5)?1:-1;
+    p.store.tossToy(dir*280,-340,{x:toy.x,y:toy.y});
+  }
+
   function handlePress(e:PressEvent){
     if(untracked(dragging))return;
     if(e.clickCount>=2){
@@ -205,6 +248,8 @@ export function PetStageOverlay(p:PetStageOverlayProps){
   function handleContextMenu(e:ContextMenuEvent){
     if(!desktopAvailable)return;
     const mode=untracked(p.store.focusMode);
+    const activeToy=untracked(p.store.activeToy);
+    const canPlayToy=mode==='active' && !untracked(p.store.reduceMotion);
     const modeItem=(target:PetFocusMode):MenuItem=>({
       label:petFocusModeLabel(target),
       checked:mode===target,
@@ -215,6 +260,10 @@ export function PetStageOverlay(p:PetStageOverlayProps){
       {label:'查看叼回的纸条',onSelect:()=>p.store.openInteraction('gifts')},
       {label:'派猫灵去仓库溜达',disabled:untracked(p.store.foraging) || !untracked(p.store.activeRepo),onSelect:()=>void p.store.forage(true)},
       {label:'投喂剪贴板内容',disabled:untracked(p.store.thinking),onSelect:()=>void feedPetFromClipboard(p.store)},
+      {type:'separator'},
+      {label:'极光激光点',checked:activeToy?.kind==='laser',disabled:!canPlayToy,onSelect:()=>p.store.startToy('laser')},
+      {label:'星核毛线球',checked:activeToy?.kind==='orb',disabled:!canPlayToy,onSelect:()=>p.store.startToy('orb')},
+      !!activeToy && {label:'收起逗猫玩具',onSelect:()=>p.store.stopToy()},
       {type:'separator'},
       modeItem('active'),
       modeItem('edge'),
@@ -280,6 +329,41 @@ export function PetStageOverlay(p:PetStageOverlayProps){
     return {left,top};
   });
 
+  const activeOrb=computed(()=>{
+    const toy=p.store.activeToy();
+    return toy && toy.kind==='orb'?toy:null;
+  });
+
+  const hoveredWisp=computed(()=>{
+    const id=hoveredWispId();
+    if(!id)return null;
+    const wisp=p.store.frame().wisps.find(item=>item.id===id);
+    if(!wisp)return null;
+    const meta=p.store.wispMetaById().get(id);
+    const w=Math.max(300,stageWidth());
+    const minTop=(isMobile?safeArea().top:0)+space.sm;
+    const left=Math.max(space.sm,Math.min(w-WISP_LABEL_MAX_W-space.sm,wisp.x-WISP_LABEL_MAX_W*0.5));
+    const top=Math.max(minTop,wisp.y-52);
+    const status=wisp.state==='error'
+      ? (meta?.error || '执行异常')
+      : (wisp.sleeping || meta?.sleeping)
+        ? (meta?.stage || '休眠等待')
+        : wisp.state==='done'
+          ? '已完成'
+          : (meta?.stage || '运行中');
+    const tone:'danger'|'warning'|'primary'=wisp.state==='error'
+      ? 'danger'
+      : (wisp.sleeping || meta?.sleeping)?'warning':'primary';
+    return {
+      id,
+      title:meta?.title || id,
+      status,
+      tone,
+      left,
+      top
+    };
+  });
+
   return <If when={active()}>
     <View testID="pet-stage-overlay"
       onLayout={e=>{
@@ -315,6 +399,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
         <PetSprite
           frame={p.store.frame}
           accessories={p.store.equippedAccessories}
+          languageHint={()=>p.store.impression()?.languageHint??''}
           feedHover={feedHover}
           paused={()=>!active() || lifecycle()!=='active'}/>
       </View>
@@ -343,6 +428,116 @@ export function PetStageOverlay(p:PetStageOverlayProps){
           height:HITBOX_H,
           pointerEvents:'auto'
         }}/>
+
+      <Each of={p.store.frame().wisps} key={w=>w.id}>{w=>{
+        const tip=computed(()=>{
+          const meta=p.store.wispMetaById().get(w().id);
+          const title=meta?.title || w().id;
+          const status=w().state==='error'
+            ? (meta?.error || '执行异常')
+            : (w().sleeping || meta?.sleeping)
+              ? (meta?.stage || '休眠等待')
+              : w().state==='done'
+                ? '已完成'
+                : (meta?.stage || '运行中');
+          return `${title} · ${status}`;
+        });
+        return <Button
+          testID={'pet-wisp-'+w().id}
+          accessibilityLabel={`子任务分身 ${tip()}，点击查看详情`}
+          tooltip={tooltip(tip())}
+          onMouseEnter={()=>{hoveredWispId.set(w().id);}}
+          onMouseLeave={()=>{if(untracked(hoveredWispId)===w().id)hoveredWispId.set(null);}}
+          onPress={()=>{
+            hapticSelection();
+            hoveredWispId.set(null);
+            p.store.inspectWispTask(w().id);
+          }}
+          class={'rounded-full '+focusRingClass}
+          style={{
+            position:'absolute',
+            left:w().x-WISP_HIT_SIZE*0.5,
+            top:w().y-WISP_HIT_SIZE*0.5,
+            width:WISP_HIT_SIZE,
+            height:WISP_HIT_SIZE,
+            backgroundColor:'transparent',
+            pointerEvents:'auto'
+          }}/>;
+      }}</Each>
+
+      <If when={hoveredWisp()}>
+        {info=><View testID="pet-wisp-tooltip"
+          class="px-2.5 py-1.5 gap-0.5"
+          style={{
+            position:'absolute',
+            left:info().left,
+            top:info().top,
+            maxWidth:WISP_LABEL_MAX_W,
+            borderRadius:radius.popup,
+            ...popupSurface(),
+            pointerEvents:'none'
+          }}>
+          <View class="flex-row items-center gap-1.5" style={{minWidth:0}}>
+            <View class="shrink-0"><StatusDot tone={info().tone}/></View>
+            <Text class={`flex-1 ${typeClass.micro} font-semibold text-foreground`}
+              style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {info().title}
+            </Text>
+          </View>
+          <Text class={`${typeClass.micro} text-muted-foreground`}
+            style={{numberOfLines:1,textOverflow:'ellipsis'}}>
+            {info().status}
+          </Text>
+        </View>}
+      </If>
+
+      <If when={activeOrb()}>
+        {orb=><View testID="pet-toy-orb-hitbox"
+          accessible
+          role="button"
+          accessibilityLabel="星核毛线球，点击拍飞或拖拽抛掷，右键收起"
+          onPress={handleOrbPress}
+          onContextMenu={e=>{
+            if(!desktopAvailable)return;
+            void DesktopMenu.popup([
+              {label:'拍飞毛线球',onSelect:handleOrbPress},
+              {label:'收起毛线球',onSelect:()=>p.store.stopToy()}
+            ],e.pagePosition);
+          }}
+          {...orbPanResponder.panHandlers}
+          style={{
+            position:'absolute',
+            left:orb().x-ORB_HIT_SIZE*0.5,
+            top:orb().y-ORB_HIT_SIZE*0.5,
+            width:ORB_HIT_SIZE,
+            height:ORB_HIT_SIZE,
+            pointerEvents:'auto'
+          }}/>}
+      </If>
+
+      <If when={p.store.activeToy()}>
+        {toy=><Button testID="pet-toy-stop-pill"
+          accessibilityLabel={toy().kind==='laser'?'收起极光激光点':'收起星核毛线球'}
+          activeStyle={pressScale()}
+          onPress={()=>{hapticSelection();p.store.stopToy();}}
+          class={'flex-row items-center gap-1.5 px-2.5 py-1 rounded-full '+focusRingClass}
+          style={{
+            position:'absolute',
+            right:space.md,
+            top:(isMobile?safeArea().top:0)+space.md,
+            backgroundColor:withAlpha(color.paper,0.92),
+            borderWidth:1,
+            borderColor:color.tintAccentBorder,
+            boxShadow:softShadow(),
+            ...pressTransition(true),
+            pointerEvents:'auto'
+          }}>
+          <Glyph name="close" size={11} tone="lead"/>
+          <Text class={`${typeClass.micro} font-semibold text-foreground`} style={typeScale.micro}>
+            {toy().kind==='laser'?'收起激光点':'收起毛线球'}
+          </Text>
+        </Button>}
+      </If>
 
       <If when={p.store.bubble()}>
         {item=><View testID="pet-speech-bubble"

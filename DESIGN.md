@@ -382,16 +382,17 @@ components:
 
 Avalonz 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora）」美学，覆盖 Windows 桌面端与移动端（不侵入 `web/` 预览），所有渲染与物理层遵循低眩光、防遮挡与隐私优先原则：
 
-- **程序化四足骨骼、配饰分层与局部光晕（`PetCanvas.tsx` / `petCatRig.ts` / `PetAuroraShader.tsx`）**：
-  - 猫灵由 `PetSimulationEngine`（60fps Rust 物理仿真 + TS 回退）驱动 13 种姿态、9 种情绪、四足 2-bone IK 步态（位移锁步防滑步）、6 节 Verlet 尾巴、光标注视瞳孔与 0..1 极光星核变形。
-  - 仅渲染用户实际穿戴的 `equippedAccessories`，按固定层次绘制避免叠加穿插：`aurora-collar`（颈部极光项圈带呼吸微光与轻摆铃铛）、`code-glasses`（半透明极光镜片与细框）、`night-cap`（守夜绒帽与微摆绒球）、`star-pin`（星核耳饰，与绒帽同戴时自动偏移至帽檐外沿）、`constellation-halo`（星轨光环配 3 颗绕轨星珠，与绒帽同戴时自动抬升防碰撞）。
-  - 全舞台非交互层 `PetTrailCanvas` 绘制渐隐墨迹猫爪印、按工作区模式着色的 Swarm Wisps 分身群（`readonly` 海蓝、`direct` 琥珀、`worktree` 极光薄荷、`error` 红褐）与公告板光点脉冲；底层 `PetAuroraShader` 为 `none` / `focus` / `celebrate` / `storm` / `night` / `alert` 六类情绪提供局部微光，并在深夜时段（23:00-05:00）空闲时自动呈现柔和月色呼吸光晕。
-- **零遮挡避让、Windows 多屏破壁与录屏隐身（`PetStageOverlay.tsx` / `PetFloatingWindow.tsx`）**：
-  - 三档专注姿态（`活跃自由`、`边缘守望`、`一键隐匿`）可从桌面标题栏胶囊、全局快捷键 `Alt+Shift+P` 或设置页即时切换；活跃态自动登记输入框打字区、检查器阅读区、模态弹窗与底部终端为避让区（`avoidZones`），全屏应用激活时自动退让隐藏（`fullscreenDuck`）。
-  - Windows 破壁窗正式采用 NSH `<Window kind="overlay" capture={!hideInCapture} transparent pointerEvents="box-none" ...>`，本机偏好 `hideInCapture` 默认开启（`Storage` 键 `pet/hide-in-capture`）使录屏与会议共享自动隐身；主副屏统一按当前活跃显示器 `visibleBounds` 换算局部坐标，支持拖拽/步行平滑跨屏穿越、同屏防抖跟随，以及外部活跃窗与 Avalonz 独立画布窗（标题含 `Avalonz 画布`）顶缘停靠；移动端舞台自动适配 `safeArea` 与 `keyboardFrame`。
+- **程序化四足骨骼、配饰分层、主语言徽记与逗猫物理玩具（`PetCanvas.tsx` / `petCatRig.ts` / `PetAuroraShader.tsx`）**：
+  - 猫灵由 `PetSimulationEngine`（60fps Rust 物理仿真 + TS 回退）驱动 13 种姿态、9 种情绪、四足 2-bone IK 步态（位移锁步防滑步）、6 节 Verlet 尾巴、光标注视瞳孔、0..1 极光星核变形与零 Token 逗猫物理玩具（`laser` 极光激光点追扑急停与 `orb` 星核毛线球 2D 重力弹跳、拖拽 220ms 保持窗口防抖与仅用户交互续期，无操作按期超时或进入避让区自动收敛）。
+  - 仅渲染用户实际穿戴的 `equippedAccessories`，按固定层次绘制避免叠加穿插：`aurora-collar`（颈部极光项圈带呼吸微光与轻摆铃铛）、`code-glasses`（半透明极光镜片与细框）、`night-cap`（守夜绒帽与微摆绒球）、`star-pin`（星核耳饰，与绒帽同戴时自动偏移至帽檐外沿）、`constellation-halo`（星轨光环配 3 颗绕轨星珠，与绒帽同戴时自动抬升防碰撞）；在非 `nap`/`dragged`/`peek` 姿态下于猫灵头部旁绘制克制的仓库主语言极光微光徽记（Rust / TypeScript / JavaScript / Python / Go / SQL 与通用 `<>`，左右转身自动保正不镜像，随透明度平滑淡出）。
+  - 全舞台非交互层 `PetTrailCanvas` 绘制渐隐墨迹猫爪印、按工作区模式着色的 Swarm Wisps 分身群（`readonly` 海蓝、`direct` 琥珀、`worktree` 极光薄荷、`error` 红褐）、公告板光点脉冲与极光激光点/星核毛线球轨迹；其上由 `PetStageOverlay` 与 `PetFloatingWindow` 为每枚分身挂载 24x24pt 轻量点击命中热区与悬停提示（窗内附实时悬浮信息卡），点击直达检查器定位对应子任务（悬浮态同步唤回主窗）；底层 `PetAuroraShader` 为 `none` / `focus` / `celebrate` / `storm` / `night` / `alert` 六类情绪提供局部微光，并在深夜时段（23:00-05:00）空闲时自动呈现柔和月色呼吸光晕。
+- **零遮挡避让、Windows 多屏破壁不抢焦点架构与原地迷你耳语窗（`PetStageOverlay.tsx` / `PetFloatingWindow.tsx` / `App.tsx`）**：
+  - 三档专注姿态（`活跃自由`、`边缘守望`、`一键隐匿`）可从桌面标题栏胶囊、全局快捷键 `Alt+Shift+P` 或设置页即时切换；活跃态自动登记输入框打字区、检查器阅读区、互动抽屉（`pet-sheet`）、模态弹窗与底部终端为避让区（`avoidZones`），全屏应用激活时自动退让隐藏（`fullscreenDuck`）。关闭互动抽屉或从抽屉启动逗猫玩具时立即同步注销 `pet-sheet` 避让区（先关闭再启动玩具），确保移动端底部抽屉与桌面端右侧抽屉不拦截玩具落点；活跃姿态连续专注满 50 分钟时仅由猫灵伸懒腰弹出单条温和护眼气泡（不弹窗、不抢焦点，真实空闲 5 分钟自动重置）。
+  - Windows 破壁主叠加窗正式采用 NSH `<Window id="pet-overlay" kind="overlay" focusable={false} activate={false} capture={!hideInCapture} transparent pointerEvents="box-none" ...>`，严守永不抢焦点约束，本机偏好 `hideInCapture` 默认开启（`Storage` 键 `pet/hide-in-capture`）使录屏与会议共享自动隐身；主副屏统一按当前活跃显示器 `visibleBounds` 换算局部坐标，支持拖拽/步行平滑跨屏穿越、同屏防抖跟随、激光点 `> 1.5px` 光标位移门槛超时收敛、星核毛线球拍飞/拖拽抛掷，以及外部活跃窗与 Avalonz 独立画布窗（标题含 `Avalonz 画布`）顶缘停靠；移动端舞台自动适配 `safeArea` 与 `keyboardFrame`。
+  - 悬浮态原地迷你耳语窗采用按需弹出的独立聚焦轻窗 `<Window id="pet-mini-whisper" kind="overlay" focusable activate closeOnEscape capture={!hideInCapture} ...>`（340x268pt，跟随猫灵与当前显示器可见区定位并继承录屏隐身偏好），支持在悬浮猫灵旁直接进行多轮耳语、一键投喂剪贴板、「回窗填草稿」与 `Esc` 收起，无需唤回主窗；`Alt+Shift+W` 仅在悬浮可见态由 `App.tsx` 动态全局注册控制 `pet-mini-whisper`，未悬浮时由主窗 `WorkbenchApp.tsx` 响应打开右侧互动抽屉，杜绝双触发。
 - **互动面板、设置页与克制程序化声效（`PetInteractionSheet.tsx` / `PetSettings.tsx` / `shared/petAudio.ts`）**：
-  - `PetInteractionSheet` 在桌面端为 416pt 右侧 `AppSheet`、移动端为 `surface="canvas"` 高底部抽屉，含顶部 1-24 字符内联改名与三档姿态切换，以及「耳语与投喂」（含显式「投喂剪贴板」按钮）、「叼回纸条」（单删、清理已读、跳转源码、引用到对话）、「猫灵手账」（性格四维、可点选配饰衣橱、含主语言标签的领地印象、显式导出 Markdown / Chart 体检画布、手账单删）三页签。
-  - `PetSettings` 沿用运行环境卡片规范，提供总开关、专注姿态、托盘自动破壁、本机录屏自动隐身开关、轻柔音效开关配本地「试听」按钮、专属 AI 模型选择、冷却与小时/日额度护栏以及桌面快捷键参考卡（`Alt+Shift+P` / `Alt+Shift+W` / `Alt+Shift+F`）。
+  - `PetInteractionSheet` 在桌面端为 416pt 右侧 `AppSheet`、移动端为 `surface="canvas"` 高底部抽屉，含顶部 1-24 字符内联改名与三档姿态切换，以及「耳语与投喂」（含「极光激光点」/「星核毛线球」快捷按钮、按会话内存隔离的最多 6 轮 / 12 条多轮耳语气泡流与「清空对话」、逐条「填入输入框草稿」及显式「投喂剪贴板」按钮）、「叼回纸条」（单删、清理已读、全类型直达「跳转源码 / 打开画布 / 查看原帖 / 查看记忆」、非记忆纸条「沉淀为记忆」预填打开 `RepoMemoryDialog` 创建态待人工确认保存、引用到对话）、「猫灵手账」（性格四维、可点选配饰衣橱、含主语言标签与自动演化摘要的领地印象、显式导出 Markdown / Chart 体检画布、含复盘里程碑在内的手账单删）三页签。
+  - `PetSettings` 沿用运行环境卡片规范，提供总开关、专注姿态、托盘自动破壁、本机录屏自动隐身开关、本机「专注护眼轻提醒」开关（`Storage` 键 `pet/eye-care-enabled`，默认开启）、轻柔音效开关配本地「试听」按钮、专属 AI 模型选择、冷却与小时/日额度护栏以及桌面快捷键参考卡（`Alt+Shift+P` / `Alt+Shift+W` / `Alt+Shift+F`）。
   - `shared/petAudio.ts` 零外部素材，纯内存生成 5 种 170ms-520ms 暖木极光 16-bit PCM WAV 短音效（`purr` / `chirp` / `gift` / `celebrate` / `alert`），经 NSH `Sound.load(Uint8Array)` 懒加载与节流播放，默认关闭且在不支持音频的平台静默降级。
 
 ## Motion & Micro-Interactions（流体物理与克制单色动效规范）
@@ -496,7 +497,7 @@ Avalonz 共生猫灵延续「暖纸墨韵 + 极光星核（Warm-Paper Ink-Aurora
 3. **后台与作用域强制停帧**：所有持续循环动画（`StatusDot` 呼吸/涟漪、`AppProgress` / `TopProgressBar` 扫光、`Spinner`、`AgentStatus` 编织、`TaskStatusMark` / `ExecutionTaskMark` 丝带）必须同时监听 `lifecycle() === 'active'`、`isMotionActive()`（`MotionScope`）与 `reduceMotion()`，切入后台、驻留托盘或被抽屉覆盖时零帧消耗。
 4. **减少动态效果（`reduceMotion()`）降级矩阵**：
    - 关闭所有弹簧位移、过冲、缩放（`pressScale`、`MobileStageDepth` 缩放、`translate`、`scale`）、水平微震及列表/工具提示的 `transition` 过渡类（`SkillPicker`、`CommandPaletteDialog`、`windowsUpdate`、`Toast`、`SplitGroup`、`RepoComposer`），改为即时落位或极短纯透明度切换。
-   - 暂停所有循环呼吸/旋转/丝带流动：`StatusDot` 直接退回 7pt 静态实心点（不挂载光晕/涟漪层）；不定进度 `AppProgress` 退回 35% 静态实条、`TopProgressBar` 退回 100% 宽 80% 透明度静态细条；`EvidenceScanBeam` 降级为目标区域 `800ms` 静态高亮（`bg-hit` 或 `bg-success/15`）；共生猫灵 `PetAuroraShader` 自动切至静态 2D Canvas 环晕、`PetSprite` 关闭步态摆动与粒子脚印，并跳过 `CandidateCard` 与检查器的 180ms 阻尼微晃。
+   - 暂停所有循环呼吸/旋转/丝带流动：`StatusDot` 直接退回 7pt 静态实心点（不挂载光晕/涟漪层）；不定进度 `AppProgress` 退回 35% 静态实条、`TopProgressBar` 退回 100% 宽 80% 透明度静态细条；`EvidenceScanBeam` 降级为目标区域 `800ms` 静态高亮（`bg-hit` 或 `bg-success/15`）；共生猫灵 `PetAuroraShader` 自动切至静态 2D Canvas 环晕、`PetSprite` 关闭步态摆动、粒子脚印与主语言微光徽记浮晃并自动收起/隐藏逗猫物理玩具，同时跳过 `CandidateCard` 与检查器的 180ms 阻尼微晃。
    - 完整保留颜色状态切换、黛青焦点轮廓（`focusRingClass`）、确定进度条数值与语义文字提示，绝不因降级丢失状态可读性。
 
 ## Do's and Don'ts

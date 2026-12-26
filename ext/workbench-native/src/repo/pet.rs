@@ -23,13 +23,13 @@ pub(crate) const TOPIC: &str = "pet";
 pub(crate) const STATE_ROUTE: &str = "/pet/state";
 /// Route updating pet settings and AI quota guardrails.
 pub(crate) const CONFIGURE_ROUTE: &str = "/pet/configure";
-/// Route recording zero-token local interactions (pet, poke, drag, focus mode, gift/diary management, rename, equip).
+/// Route recording zero-token local interactions (pet, poke, drag, focus mode, gift/diary management, rename, equip, diary milestone).
 pub(crate) const INTERACT_ROUTE: &str = "/pet/interact";
 /// Route requesting a lightweight structured AI behavior decision.
 pub(crate) const THINK_ROUTE: &str = "/pet/think";
 /// Route running strictly read-only repository foraging to bring back a gift note.
 pub(crate) const FORAGE_ROUTE: &str = "/pet/forage";
-/// Route handling a 1-2 sentence whisper chat with the pet.
+/// Route handling a multi-turn whisper chat with read-only session pulse context.
 pub(crate) const WHISPER_ROUTE: &str = "/pet/whisper";
 /// Route handling dragged/submitted code, error, diff, file, or text feeding.
 pub(crate) const FEED_ROUTE: &str = "/pet/feed";

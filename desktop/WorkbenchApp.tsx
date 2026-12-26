@@ -426,6 +426,7 @@ export function WorkbenchApp(p:{
   const activeStore=():RepoStore=>peerStore?peerStore.activeStore():localRepo;
   const pet=createPetStore({
     request:p.request,
+    getRequest:()=>activeStore().request,
     repo:activeStore,
     offline:()=>Boolean(p.readOnly?.()) || (p.mobileOnline?!p.mobileOnline():false) || activeStore().disconnected(),
     isMobile:mobile,
@@ -439,6 +440,79 @@ export function WorkbenchApp(p:{
         if(root && cur.activeRepo()!==root && cur.repos().includes(root)){
           void cur.selectRequirement(root,cur.requirement()).then(()=>{
             if(!closed && cur.activeRepo()===root)openTarget();
+          });
+        }else{
+          openTarget();
+        }
+      },
+      onJumpToCanvas:({root,canvasId,requirement})=>{
+        const cur=activeStore();
+        const openTarget=()=>{
+          cur.openCanvasInspector(canvasId);
+        };
+        const needSwitch=(root && cur.activeRepo()!==root && cur.repos().includes(root))
+          || (requirement && cur.requirement()!==requirement);
+        if(needSwitch){
+          const targetRoot=root || cur.activeRepo();
+          const targetReq=requirement??cur.requirement();
+          if(!targetRoot)return;
+          void cur.selectRequirement(targetRoot,targetReq).then(()=>{
+            if(!closed && cur.activeRepo()===targetRoot && (!requirement || cur.requirement()===requirement)){
+              openTarget();
+            }
+          });
+        }else{
+          openTarget();
+        }
+      },
+      onJumpToBoardPost:({root,postId,requirement})=>{
+        const cur=activeStore();
+        const openTarget=()=>{
+          cur.openBoardInspector(postId);
+        };
+        const needSwitch=(root && cur.activeRepo()!==root && cur.repos().includes(root))
+          || (requirement && cur.requirement()!==requirement);
+        if(needSwitch){
+          const targetRoot=root || cur.activeRepo();
+          const targetReq=requirement??cur.requirement();
+          if(!targetRoot)return;
+          void cur.selectRequirement(targetRoot,targetReq).then(()=>{
+            if(!closed && cur.activeRepo()===targetRoot && (!requirement || cur.requirement()===requirement)){
+              openTarget();
+            }
+          });
+        }else{
+          openTarget();
+        }
+      },
+      onOpenRepoMemory:({root,memoryId,prefill})=>{
+        const targetRoot=root || activeStore().activeRepo();
+        if(!targetRoot)return;
+        batch(()=>{
+          drawer.set(false);
+          memoryDialog.set({
+            root:targetRoot,
+            initialTab:'active',
+            ...(memoryId?{highlightMemoryId:memoryId}:{}),
+            ...(prefill?{prefill}:{})
+          });
+        });
+      },
+      onInspectTask:({root,requirement,taskId})=>{
+        const cur=activeStore();
+        const openTarget=()=>{
+          cur.openInspector({kind:'tasks',task:taskId});
+        };
+        const needSwitch=(root && cur.activeRepo()!==root && cur.repos().includes(root))
+          || (requirement && cur.requirement()!==requirement);
+        if(needSwitch){
+          const targetRoot=root || cur.activeRepo();
+          const targetReq=requirement??cur.requirement();
+          if(!targetRoot)return;
+          void cur.selectRequirement(targetRoot,targetReq).then(()=>{
+            if(!closed && cur.activeRepo()===targetRoot && (!requirement || cur.requirement()===requirement)){
+              openTarget();
+            }
           });
         }else{
           openTarget();
@@ -538,6 +612,9 @@ export function WorkbenchApp(p:{
       });
       return;
     }
+    if(!sheetOpen){
+      untracked(()=>{pet.unregisterAvoidZone('pet-sheet');});
+    }
     const gen=++sidebarMeasureGen;
     sidebarMeasureTimer=setTimeout(()=>{
       sidebarMeasureTimer=undefined;
@@ -575,7 +652,7 @@ export function WorkbenchApp(p:{
         }else{
           pet.unregisterLandmark('sidebar');
         }
-        if(sheetOpen){
+        if(sheetOpen && untracked(pet.interactionOpen)){
           const vh=Math.max(400,windowSize().height);
           if(mobile){
             const sheetH=Math.round(vh*0.78);
@@ -1738,6 +1815,19 @@ export function WorkbenchApp(p:{
     </Each>
     <RetrospectiveDialog target={retroTarget} request={activeStore().request} compact={compact} viewportWidth={width}
       readOnly={()=>activeStore().readOnly() || activeStore().disconnected()}
+      onLoaded={d=>{
+        const targetRoot=d.root || activeStore().activeRepo();
+        if(targetRoot && d.id){
+          void pet.recordRetroMilestone({
+            root:targetRoot,
+            requirement:d.id,
+            title:d.title,
+            succeededTasks:d.metrics.succeededTasks,
+            taskCount:d.metrics.taskCount,
+            wallMs:d.metrics.wallMs
+          });
+        }
+      }}
       onMemorySaved={mem=>{void activeStore().refresh(mem.root);}}
       onOpenRepoMemory={(root,tab)=>{
         batch(()=>{

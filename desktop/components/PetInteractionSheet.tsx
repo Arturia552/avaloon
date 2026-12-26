@@ -1,4 +1,4 @@
-import {Clipboard,platform,signal,Text,untracked,View} from 'nsh';
+import {Clipboard,computed,platform,signal,Text,untracked,View} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   PET_NAME_MAX_CHARS,
@@ -7,7 +7,8 @@ import {
   type PetFocusMode,
   type PetGift,
   type PetGiftKind,
-  type PetMood
+  type PetMood,
+  type PetWhisperTurn
 } from '../../shared/pet';
 import {
   APP_SHEET_DETENTS,
@@ -123,6 +124,47 @@ function formatTime(ts:number):string{
   return `${d.getMonth()+1}/${d.getDate()} ${hh}:${mm}`;
 }
 
+type GiftTargetPresentation={
+  label:string;
+  icon:'fileCode'|'panelRight'|'chat'|'skill';
+  badge:string;
+};
+
+function resolveGiftTarget(gift:PetGift):GiftTargetPresentation|null{
+  const targetKind=gift.targetKind??(gift.filePath?'source':null);
+  if(targetKind==='source'){
+    const path=gift.filePath || gift.targetId || '';
+    if(!path)return null;
+    return {
+      label:'跳转源码',
+      icon:'fileCode',
+      badge:gift.line?`${path}:${gift.line}`:path
+    };
+  }
+  if(targetKind==='canvas' && gift.targetId){
+    return {
+      label:'打开画布',
+      icon:'panelRight',
+      badge:'会话画布'
+    };
+  }
+  if(targetKind==='board' && gift.targetId){
+    return {
+      label:'查看原帖',
+      icon:'chat',
+      badge:`公告板 #${gift.targetId}`
+    };
+  }
+  if(targetKind==='memory'){
+    return {
+      label:'查看记忆',
+      icon:'skill',
+      badge:'仓库长期记忆'
+    };
+  }
+  return null;
+}
+
 /** Shared desktop side sheet / Android bottom AppSheet for Whisper chat, Quick Feed, Gifts, and Living Diary. */
 export function PetInteractionSheet(p:PetInteractionSheetProps){
   const whisperText=signal('');
@@ -132,6 +174,10 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
   const renameDraft=signal('');
   const renamingBusy=signal(false);
   const isMobile=!platform.desktop;
+  const nonWhisperBubble=computed(()=>{
+    const b=p.store.bubble();
+    return b && b.kind!=='whisper'?b:null;
+  });
 
   function beginRename(){
     if(p.store.offline())return;
@@ -195,7 +241,28 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
     </View>;
   }
 
+  function applyWhisperTurnDraft(turn:PetWhisperTurn){
+    hapticSelection();
+    p.store.applyBubbleDraft({
+      id:turn.id,
+      text:turn.text,
+      mood:turn.mood??'curious',
+      kind:'whisper',
+      draftSuggestion:turn.draftSuggestion??null,
+      quoteRef:turn.quoteRef??null,
+      createdAt:turn.createdAt,
+      expiresAt:turn.createdAt
+    });
+    p.store.closeInteraction();
+  }
+
   function renderGiftCard(gift:()=>PetGift){
+    const target=()=>resolveGiftTarget(gift());
+    const canPromote=()=>{
+      const g=gift();
+      const targetKind=g.targetKind??(g.filePath?'source':null);
+      return g.kind!=='memory' && targetKind!=='memory';
+    };
     return <View testID={'pet-gift-'+gift().id} class={cardSurfaceClass()} style={cardSurfaceStyle()}>
       <View class="flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-1.5 flex-1" style={{minWidth:0}}>
@@ -217,14 +284,14 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
 
       <Text class={`${typeClass.caption} text-foreground`}>{gift().note}</Text>
 
-      <If when={Boolean(gift().filePath)}>
-        <View class="flex-row items-center gap-1.5 px-2 py-1 rounded bg-muted/60">
-          <Glyph name="fileCode" size={12} tone="link"/>
+      <If when={target()}>
+        {meta=><View class="flex-row items-center gap-1.5 px-2 py-1 rounded bg-muted/60">
+          <Glyph name={meta().icon} size={12} tone="link"/>
           <Text class={`flex-1 ${typeClass.micro} text-link`}
             style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-            {gift().line?`${gift().filePath}:${gift().line}`:gift().filePath}
+            {meta().badge}
           </Text>
-        </View>
+        </View>}
       </If>
 
       <View class="flex-row items-center justify-between gap-2 pt-1">
@@ -232,14 +299,24 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
           label="删除纸条"
           disabled={p.store.offline()}
           onPress={()=>{hapticSelection();void p.store.deleteGift(gift().id);}}/>
-        <View class="flex-row items-center gap-2">
-          <If when={Boolean(gift().filePath)}>
-            <Action size="sm" variant="secondary" touch={isMobile} label="跳转源码"
+        <View class="flex-row flex-wrap items-center justify-end gap-1.5">
+          <If when={canPromote()}>
+            <Action size="sm" variant="ghost" touch={isMobile}
+              disabled={p.store.offline() || !p.store.activeRepo()}
+              label="沉淀为记忆"
+              onPress={()=>{
+                hapticSelection();
+                p.store.promoteGiftToMemory(gift());
+                p.store.closeInteraction();
+              }}/>
+          </If>
+          <If when={target()}>
+            {meta=><Action size="sm" variant="secondary" touch={isMobile} label={meta().label}
               onPress={()=>{
                 hapticSelection();
                 p.store.jumpToGift(gift());
                 p.store.closeInteraction();
-              }}/>
+              }}/>}
           </If>
           <Action size="sm" variant="primary" touch={isMobile} label="引用到对话"
             onPress={()=>{
@@ -362,7 +439,7 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
       <View class="gap-3 pb-4">
         <If when={p.store.interactionTab()==='whisper'}>
           <View class="gap-3">
-            <If when={p.store.bubble()}>
+            <If when={nonWhisperBubble()}>
               {b=><View class={cardSurfaceClass()} style={cardSurfaceStyle()}>
                 <View class="flex-row items-center justify-between">
                   <Text class={`${typeClass.caption} font-semibold text-foreground`}>猫灵回应</Text>
@@ -389,15 +466,84 @@ export function PetInteractionSheet(p:PetInteractionSheetProps){
                 disabled={!p.store.activeRepo() || p.store.offline()}
                 label="出去仓库溜达"
                 onPress={()=>{hapticSelection();void p.store.forage(true);}}/>
+              <If when={p.store.focusMode()==='active' && !p.store.reduceMotion()}>
+                <Action size="sm" variant="secondary" touch={isMobile}
+                  selected={p.store.activeToy()?.kind==='laser'}
+                  label={p.store.activeToy()?.kind==='laser'?'收起激光点':'极光激光点'}
+                  onPress={()=>{
+                    hapticSelection();
+                    if(p.store.activeToy()?.kind==='laser'){
+                      p.store.stopToy();
+                    }else{
+                      p.store.closeInteraction();
+                      p.store.startToy('laser');
+                    }
+                  }}/>
+                <Action size="sm" variant="secondary" touch={isMobile}
+                  selected={p.store.activeToy()?.kind==='orb'}
+                  label={p.store.activeToy()?.kind==='orb'?'收起毛线球':'星核毛线球'}
+                  onPress={()=>{
+                    hapticSelection();
+                    if(p.store.activeToy()?.kind==='orb'){
+                      p.store.stopToy();
+                    }else{
+                      p.store.closeInteraction();
+                      p.store.startToy('orb');
+                    }
+                  }}/>
+              </If>
             </View>
 
             <View class={cardSurfaceClass()} style={cardSurfaceStyle()}>
-              <Text class={`${typeClass.label} font-semibold text-foreground`}>耳语速聊</Text>
-              <Text class={captionClass}>轻声聊 1-2 句，猫灵只读感知当前会话；若有建议仅提供草稿按钮由你确认发送。</Text>
-              <View class="flex-row items-center gap-2">
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class={`${typeClass.label} font-semibold text-foreground`}>耳语速聊</Text>
+                <If when={p.store.whisperHistory().length>0}>
+                  <View testID="pet-whisper-clear">
+                    <Action size="sm" compact variant="ghost"
+                      label="清空对话"
+                      onPress={()=>{hapticSelection();p.store.clearWhisperHistory();}}/>
+                  </View>
+                </If>
+              </View>
+              <Text class={captionClass}>支持多轮轻聊并只读感知当前会话任务脉搏；若有草稿建议仅由你手动确认发送。</Text>
+              <If when={p.store.whisperHistory().length>0}>
+                <View testID="pet-whisper-thread" class="gap-2 pt-1">
+                  <Each of={p.store.whisperHistory()} key={t=>t.id}>{turn=>{
+                    const isUser=()=>turn().role==='user';
+                    return <View
+                      testID={'pet-whisper-turn-'+turn().id}
+                      class={isUser()?'items-end':'items-start'}>
+                      <View
+                        class={isUser()
+                          ? 'rounded-xl px-3 py-2 gap-1 bg-action-soft border border-primary/25'
+                          : 'rounded-xl px-3 py-2 gap-1.5 bg-muted/70 border border-border/70'}
+                        style={{maxWidth:'92%'}}>
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text class={`${typeClass.micro} font-medium ${isUser()?'text-action-soft-foreground':'text-muted-foreground'}`}>
+                            {isUser()
+                              ? '你'
+                              : `${p.store.profile().name}${turn().mood?` · ${MOOD_LABELS[turn().mood!]??'宁静'}`:''}`}
+                          </Text>
+                          <Text class={`${typeClass.micro} text-muted-foreground`}>
+                            {formatTime(turn().createdAt)}
+                          </Text>
+                        </View>
+                        <Text class={`${typeClass.caption} text-foreground`}>{turn().text}</Text>
+                        <If when={!isUser() && Boolean(turn().draftSuggestion || turn().quoteRef)}>
+                          <View class="flex-row justify-end pt-0.5">
+                            <Action size="sm" compact variant="primary" label="填入输入框草稿"
+                              onPress={()=>applyWhisperTurnDraft(turn())}/>
+                          </View>
+                        </If>
+                      </View>
+                    </View>;
+                  }}</Each>
+                </View>
+              </If>
+              <View class="flex-row items-center gap-2 pt-0.5">
                 <AppInput class="flex-1"
                   accessibilityLabel="对猫灵耳语"
-                  placeholder="问问它在看什么，或聊一句现在的想法..."
+                  placeholder="问问任务进展、卡点或聊聊现在的想法..."
                   submitBehavior="submit"
                   value={whisperText()}
                   readonly={p.store.thinking()}

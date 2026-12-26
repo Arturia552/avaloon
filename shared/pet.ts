@@ -44,6 +44,7 @@ export type PetMood=
   |'grumpy'
   |'affectionate';
 export type PetAuraKind='none'|'focus'|'celebrate'|'storm'|'night'|'alert';
+export type PetToyKind='laser'|'orb';
 
 export type PetConfig={
   enabled:boolean;
@@ -142,6 +143,7 @@ export type PetRepoImpression={
 };
 
 export type PetGiftKind='todo'|'commit'|'hotspot'|'contract'|'memory'|'insight';
+export type PetGiftTargetKind='source'|'canvas'|'board'|'memory';
 
 export type PetGift={
   id:string;
@@ -152,6 +154,9 @@ export type PetGift={
   filePath?:string|null;
   line?:number|null;
   quoteText?:string|null;
+  targetKind?:PetGiftTargetKind|null;
+  targetId?:string|null;
+  targetRequirement?:string|null;
   createdAt:number;
   acked:boolean;
 };
@@ -195,16 +200,21 @@ export type PetInteractKind=
   |'equip'
   |'gift_delete'
   |'gifts_clear_acked'
-  |'diary_delete';
+  |'diary_delete'
+  |'diary_milestone';
 
 export type PetInteractRequest={
   kind:PetInteractKind;
   root?:string;
+  requirement?:string;
   giftId?:string;
   diaryId?:string;
   focusMode?:PetFocusMode;
   name?:string;
   accessories?:string[];
+  milestoneKey?:string;
+  text?:string;
+  mood?:PetMood;
 };
 
 export type PetInteractResponse={
@@ -260,10 +270,30 @@ export type PetForageResponse={
   reason?:string|null;
 };
 
+export const PET_WHISPER_HISTORY_MAX=12;
+
+export type PetWhisperRole='user'|'pet';
+
+export type PetWhisperHistoryItem={
+  role:PetWhisperRole;
+  text:string;
+};
+
+export type PetWhisperTurn={
+  id:string;
+  role:PetWhisperRole;
+  text:string;
+  mood?:PetMood;
+  draftSuggestion?:string|null;
+  quoteRef?:PetQuoteRef|null;
+  createdAt:number;
+};
+
 export type PetWhisperRequest={
   root?:string;
   requirement?:string;
   text:string;
+  history?:PetWhisperHistoryItem[];
 };
 
 export type PetWhisperResponse={
@@ -381,6 +411,16 @@ export type PetPawprintFrame={
   alpha:number;
 };
 
+export type PetToySnapshot={
+  kind:PetToyKind;
+  x:number;
+  y:number;
+  vx:number;
+  vy:number;
+  radius:number;
+  ttlMs:number;
+};
+
 export type PetFrameSnapshot={
   x:number;
   y:number;
@@ -401,6 +441,7 @@ export type PetFrameSnapshot={
   auraIntensity:number;
   auraKind:PetAuraKind;
   perchedId?:string|null;
+  toy?:PetToySnapshot|null;
 };
 
 export type PetDesktopWindowRect={
@@ -429,6 +470,10 @@ const VALID_MOODS=new Set<PetMood>([
 const VALID_GIFT_KINDS=new Set<PetGiftKind>([
   'todo','commit','hotspot','contract','memory','insight'
 ]);
+const VALID_GIFT_TARGET_KINDS=new Set<PetGiftTargetKind>([
+  'source','canvas','board','memory'
+]);
+const VALID_TOY_KINDS=new Set<PetToyKind>(['laser','orb']);
 
 function isRecord(value:unknown):value is Record<string,unknown>{
   return !!value && typeof value==='object' && !Array.isArray(value);
@@ -459,6 +504,47 @@ function cleanStringList(value:unknown,limit:number):string[]{
 
 export function isPetFocusMode(value:unknown):value is PetFocusMode{
   return typeof value==='string' && VALID_FOCUS_MODES.has(value as PetFocusMode);
+}
+
+export function isPetToyKind(value:unknown):value is PetToyKind{
+  return typeof value==='string' && VALID_TOY_KINDS.has(value as PetToyKind);
+}
+
+export function isPetGiftTargetKind(value:unknown):value is PetGiftTargetKind{
+  return typeof value==='string' && VALID_GIFT_TARGET_KINDS.has(value as PetGiftTargetKind);
+}
+
+export function normalizePetToySnapshot(raw:unknown):PetToySnapshot|null{
+  if(!isRecord(raw) || !isPetToyKind(raw.kind))return null;
+  if(
+    typeof raw.x!=='number' || !Number.isFinite(raw.x)
+    || typeof raw.y!=='number' || !Number.isFinite(raw.y)
+  )return null;
+  return {
+    kind:raw.kind,
+    x:raw.x,
+    y:raw.y,
+    vx:typeof raw.vx==='number' && Number.isFinite(raw.vx)?raw.vx:0,
+    vy:typeof raw.vy==='number' && Number.isFinite(raw.vy)?raw.vy:0,
+    radius:typeof raw.radius==='number' && Number.isFinite(raw.radius) && raw.radius>0?raw.radius:(raw.kind==='laser'?5.5:11),
+    ttlMs:typeof raw.ttlMs==='number' && Number.isFinite(raw.ttlMs)?Math.max(0,raw.ttlMs):0
+  };
+}
+
+export function normalizePetWhisperHistory(raw:unknown,limit=PET_WHISPER_HISTORY_MAX):PetWhisperHistoryItem[]{
+  if(!Array.isArray(raw))return [];
+  const cap=Math.max(0,Math.min(PET_WHISPER_HISTORY_MAX,Math.round(limit)));
+  if(cap===0)return [];
+  const out:PetWhisperHistoryItem[]=[];
+  for(const item of raw){
+    if(!isRecord(item))continue;
+    const role=item.role;
+    if(role!=='user' && role!=='pet')continue;
+    const text=typeof item.text==='string'?item.text.trim():'';
+    if(!text)continue;
+    out.push({role,text});
+  }
+  return out.length>cap?out.slice(out.length-cap):out;
 }
 
 export function normalizePetMood(value:unknown,fallback:PetMood='calm'):PetMood{
@@ -614,15 +700,27 @@ export function normalizePetGift(raw:unknown):PetGift|null{
   const title=typeof raw.title==='string'?raw.title.trim():'';
   const note=typeof raw.note==='string'?raw.note.trim():'';
   if(!title && !note)return null;
+  const filePath=typeof raw.filePath==='string' && raw.filePath.trim()?raw.filePath.trim():null;
+  const rawTargetKind=isPetGiftTargetKind(raw.targetKind)?raw.targetKind:null;
+  const rawTargetId=typeof raw.targetId==='string' && raw.targetId.trim()?raw.targetId.trim():null;
+  const rawTargetRequirement=typeof raw.targetRequirement==='string' && raw.targetRequirement.trim()
+    ? raw.targetRequirement.trim()
+    : null;
+  const targetKind:PetGiftTargetKind|null=rawTargetKind??(filePath?'source':null);
+  const targetId:string|null=rawTargetKind?rawTargetId:(filePath??null);
+  const targetRequirement:string|null=rawTargetKind?rawTargetRequirement:null;
   return {
     id:raw.id.trim(),
     root:typeof raw.root==='string'?raw.root:'',
     kind,
     title:title || '猫灵纸条',
     note:note || title,
-    filePath:typeof raw.filePath==='string' && raw.filePath.trim()?raw.filePath.trim():null,
+    filePath,
     line:typeof raw.line==='number' && Number.isFinite(raw.line) && raw.line>0?Math.round(raw.line):null,
     quoteText:typeof raw.quoteText==='string' && raw.quoteText.trim()?raw.quoteText.trim():null,
+    targetKind,
+    targetId,
+    targetRequirement,
     createdAt:typeof raw.createdAt==='number' && Number.isFinite(raw.createdAt)?raw.createdAt:Date.now(),
     acked:Boolean(raw.acked)
   };

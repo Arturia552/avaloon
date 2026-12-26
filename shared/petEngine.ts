@@ -15,6 +15,8 @@ import {
   type PetPose,
   type PetSignalInput,
   type PetSimConfig,
+  type PetToyKind,
+  type PetToySnapshot,
   type PetWispFrame,
   type PetWispInput
 } from './pet';
@@ -35,6 +37,33 @@ const EDGE_MARGIN_X=26;
 const PET_HALF_W=24;
 const PET_HEIGHT=44;
 const TAU=Math.PI*2;
+const TOY_DEFAULT_TTL_MS=18_000;
+const TOY_MIN_TTL_MS=50;
+const TOY_MAX_TTL_MS=45_000;
+const LASER_RADIUS=5.5;
+const ORB_RADIUS=11;
+const ORB_GRAVITY=760;
+const ORB_BOUNCE=0.72;
+const ORB_FLOOR_FRICTION=0.965;
+const ORB_BAT_COOLDOWN_MS=420;
+const ORB_DRAG_HOLD_MS=220;
+const ORB_DRAG_COOLDOWN_MS=380;
+const LASER_POUNCE_COOLDOWN_MS=750;
+
+type FallbackToy={
+  kind:PetToyKind;
+  x:number;
+  y:number;
+  vx:number;
+  vy:number;
+  targetX:number;
+  targetY:number;
+  radius:number;
+  ttlMs:number;
+  maxTtlMs:number;
+  actionCooldownMs:number;
+  dragHoldMs:number;
+};
 
 type FallbackWisp={
   id:string;
@@ -63,6 +92,15 @@ function clamp(v:number,min:number,max:number):number{
 
 function finiteOr(v:number|null|undefined,fallback:number):number{
   return typeof v==='number' && Number.isFinite(v)?v:fallback;
+}
+
+function parseToyKind(raw:string|null|undefined):PetToyKind|null{
+  if(!raw)return null;
+  switch(raw.trim().toLowerCase()){
+    case 'laser':case 'dot':case 'pointer':return 'laser';
+    case 'orb':case 'ball':case 'yarn':return 'orb';
+    default:return null;
+  }
 }
 
 function parsePose(raw:string|null|undefined):PetPose|null{
@@ -188,6 +226,7 @@ class FallbackPetSimulation implements PetSimulationAdapter{
   private packets:FallbackPacket[]=[];
   private pawprints:FallbackPaw[]=Array.from({length:PAWPRINT_CAP},()=>({x:0,y:0,angle:0,remaining:0}));
   private pawHead=0;
+  private toy:FallbackToy|null=null;
 
   constructor(seed?:number|null){
     this.rng=((typeof seed==='number' && Number.isFinite(seed)?seed|0:0x5EEDCAFE) || 0x5EEDCAFE)>>>0;
@@ -240,10 +279,13 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       keyboardHeight:clamp(finiteOr(opts.keyboardHeight,0),0,h*0.75)
     };
     if(this.cfg.focusMode==='hidden'){
-      this.vx=0;this.vy=0;this.dragged=false;this.target=null;
+      this.vx=0;this.vy=0;this.dragged=false;this.target=null;this.toy=null;
       for(const p of this.pawprints)p.remaining=0;
+    }else if(this.cfg.focusMode!=='active' || this.cfg.reduceMotion){
+      this.toy=null;
     }
     this.clampBounds();
+    this.clampToyBounds();
   }
 
   setLandmarks(rects:PetLandmark[]):void{
@@ -261,12 +303,28 @@ class FallbackPetSimulation implements PetSimulationAdapter{
 
   setAvoidZones(rects:PetAvoidZone[]):void{
     this.avoidZones=rects.filter(r=>r && r.width>=8 && r.height>=8).slice(0,16);
+    if(this.toy && this.toyInAvoidZone(this.toy.x,this.toy.y,this.toy.radius)){
+      this.toy=null;
+    }
   }
 
   setPointer(x:number,y:number,active:boolean):void{
-    this.pointerX=finiteOr(x,this.pointerX);
-    this.pointerY=finiteOr(y,this.pointerY);
+    const nx=finiteOr(x,this.pointerX);
+    const ny=finiteOr(y,this.pointerY);
+    const moved=Math.hypot(nx-this.pointerX,ny-this.pointerY)>1.5;
+    this.pointerX=nx;
+    this.pointerY=ny;
     this.pointerActive=Boolean(active);
+    if(this.pointerActive && moved && this.toy && this.toy.kind==='laser'){
+      const clamped=this.clampToyPoint(nx,ny,this.toy.radius);
+      if(this.toyInAvoidZone(clamped.x,clamped.y,this.toy.radius)){
+        this.toy=null;
+      }else{
+        this.toy.targetX=clamped.x;
+        this.toy.targetY=clamped.y;
+        this.toy.ttlMs=this.toy.maxTtlMs;
+      }
+    }
   }
 
   setSwarm(wisps:PetWispInput[]):void{
@@ -358,8 +416,16 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       const nextPose=parsePose(event.pose);
       if(nextPose)this.pose=nextPose;
     }else if(kind==='rest_offline'){
-      this.dragged=false;this.target=null;this.vx=0;this.vy=0;this.mood='sleepy';this.moodDecayMs=30000;
+      this.dragged=false;this.target=null;this.toy=null;this.vx=0;this.vy=0;this.mood='sleepy';this.moodDecayMs=30000;
       this.pose='nap';this.poseLockMs=6000;this.targetMorph=0;
+    }else if(kind==='toy_start'){
+      this.onToyStart(event);
+    }else if(kind==='toy_move'){
+      this.onToyMove(event);
+    }else if(kind==='toy_toss'){
+      this.onToyToss(event);
+    }else if(kind==='toy_stop'){
+      this.toy=null;
     }else if(kind==='ai_intent'){
       if(event.mood)this.mood=normalizePetMood(event.mood,this.mood);
       this.moodDecayMs=Math.max(6000,hold??6500);
@@ -454,10 +520,11 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       }
 
       if(this.cfg.reduceMotion){
-        this.vx=0;this.vy=0;this.target=null;
+        this.vx=0;this.vy=0;this.target=null;this.toy=null;
         if(!this.perchedId)this.y=this.floorY();
         this.clampBounds();
       }else if(this.dragged){
+        this.stepToyPhysics(clampedMs,dt);
         this.vx=(this.dragX-this.x)*18;
         this.vy=(this.dragY-this.y)*18;
         this.x+=this.vx*dt;this.y+=this.vy*dt;
@@ -471,7 +538,12 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       const smooth=Math.min(1,10*dt);
       const hx=this.x+this.facing*6,hy=this.y-26;
       let tex=this.facing*0.22,tey=0;
-      if(this.pointerActive){
+      if(this.toy){
+        const dx=this.toy.x-hx,dy=this.toy.y-hy;
+        const d=Math.max(1,Math.hypot(dx,dy));
+        const s=Math.min(1,d/120);
+        tex=(dx/d)*s;tey=(dy/d)*s;
+      }else if(this.pointerActive){
         const dx=this.pointerX-hx,dy=this.pointerY-hy;
         const d=Math.max(1,Math.hypot(dx,dy));
         const s=Math.min(1,d/160);
@@ -495,6 +567,291 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     return this.snapshot();
   }
 
+  private clampToyPoint(x:number,y:number,radius:number):{x:number;y:number}{
+    const minX=EDGE_MARGIN_X+radius;
+    const maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-radius);
+    const minY=this.cfg.safeTop+radius+10;
+    const maxY=Math.max(minY,this.floorY()-radius);
+    return {x:clamp(x,minX,maxX),y:clamp(y,minY,maxY)};
+  }
+
+  private clampToyBounds(){
+    if(!this.toy)return;
+    const pos=this.clampToyPoint(this.toy.x,this.toy.y,this.toy.radius);
+    const tgt=this.clampToyPoint(this.toy.targetX,this.toy.targetY,this.toy.radius);
+    if(this.toyInAvoidZone(pos.x,pos.y,this.toy.radius)){
+      this.toy=null;
+      return;
+    }
+    this.toy.x=pos.x;this.toy.y=pos.y;
+    this.toy.targetX=tgt.x;this.toy.targetY=tgt.y;
+  }
+
+  private toyInAvoidZone(x:number,y:number,radius:number):boolean{
+    const pad=radius+4;
+    return this.avoidZones.some(z=>
+      x>=z.x-pad && x<=z.x+z.width+pad && y>=z.y-pad && y<=z.y+z.height+pad
+    );
+  }
+
+  private pickSafeToySpawn(kind:PetToyKind,radius:number):{x:number;y:number}|null{
+    const floor=this.floorY();
+    const baseY=kind==='laser'?floor-28:this.y-76;
+    const candidates:Array<{x:number;y:number}>=[];
+    if(kind==='laser' && this.pointerActive)candidates.push({x:this.pointerX,y:this.pointerY});
+    candidates.push(
+      {x:this.x+this.facing*116,y:baseY},
+      {x:this.x-this.facing*116,y:baseY},
+      {x:EDGE_MARGIN_X+72,y:floor-32},
+      {x:this.cfg.viewportWidth-EDGE_MARGIN_X-72,y:floor-32}
+    );
+    for(const cand of candidates){
+      const clamped=this.clampToyPoint(cand.x,cand.y,radius);
+      if(!this.toyInAvoidZone(clamped.x,clamped.y,radius))return clamped;
+    }
+    return null;
+  }
+
+  private onToyStart(event:PetSignalInput){
+    if(this.cfg.focusMode!=='active' || this.cfg.reduceMotion){
+      this.toy=null;
+      return;
+    }
+    const kind:PetToyKind=parseToyKind(event.pose)??'laser';
+    const radius=kind==='laser'?LASER_RADIUS:ORB_RADIUS;
+    const ttl=event.hold!=null
+      ? clamp(finiteOr(event.hold,TOY_DEFAULT_TTL_MS),TOY_MIN_TTL_MS,TOY_MAX_TTL_MS)
+      : TOY_DEFAULT_TTL_MS;
+
+    let initPos:{x:number;y:number}|null;
+    if(event.targetX!=null || event.targetY!=null){
+      const rx=event.targetX!=null?finiteOr(event.targetX,this.x):this.x+this.facing*110;
+      const ry=event.targetY!=null?finiteOr(event.targetY,this.floorY()-36):this.floorY()-36;
+      const clamped=this.clampToyPoint(rx,ry,radius);
+      if(this.toyInAvoidZone(clamped.x,clamped.y,radius)){
+        this.toy=null;
+        return;
+      }
+      initPos=clamped;
+    }else{
+      initPos=this.pickSafeToySpawn(kind,radius);
+      if(!initPos){
+        this.toy=null;
+        return;
+      }
+    }
+
+    let vx=0,vy=0;
+    if(kind==='orb'){
+      const defVx=initPos.x>=this.x?150:-150;
+      vx=clamp(finiteOr(event.impulseX,defVx),-950,950);
+      vy=clamp(finiteOr(event.impulseY,-220),-950,650);
+    }
+
+    this.target=null;
+    this.poseLockMs=0;
+    this.targetMorph=0;
+    this.earTwitchMs=500;
+    this.mood='playful';
+    this.moodDecayMs=Math.min(ttl,12_000);
+    this.toy={
+      kind,
+      x:initPos.x,
+      y:initPos.y,
+      vx,
+      vy,
+      targetX:initPos.x,
+      targetY:initPos.y,
+      radius,
+      ttlMs:ttl,
+      maxTtlMs:ttl,
+      actionCooldownMs:180,
+      dragHoldMs:0
+    };
+  }
+
+  private onToyMove(event:PetSignalInput){
+    if(!this.toy)return;
+    if(this.cfg.focusMode!=='active' || this.cfg.reduceMotion){
+      this.toy=null;
+      return;
+    }
+    const rx=event.targetX!=null?finiteOr(event.targetX,this.toy.targetX):this.toy.targetX;
+    const ry=event.targetY!=null?finiteOr(event.targetY,this.toy.targetY):this.toy.targetY;
+    const clamped=this.clampToyPoint(rx,ry,this.toy.radius);
+    if(this.toyInAvoidZone(clamped.x,clamped.y,this.toy.radius)){
+      this.toy=null;
+      return;
+    }
+    this.toy.targetX=clamped.x;
+    this.toy.targetY=clamped.y;
+    if(this.toy.kind==='orb'){
+      this.toy.x=clamped.x;
+      this.toy.y=clamped.y;
+      this.toy.vx=0;
+      this.toy.vy=0;
+      this.toy.dragHoldMs=ORB_DRAG_HOLD_MS;
+      this.toy.actionCooldownMs=Math.max(this.toy.actionCooldownMs,ORB_DRAG_COOLDOWN_MS);
+    }
+    if(event.hold!=null){
+      const nextTtl=clamp(finiteOr(event.hold,this.toy.maxTtlMs),TOY_MIN_TTL_MS,TOY_MAX_TTL_MS);
+      this.toy.maxTtlMs=nextTtl;
+      this.toy.ttlMs=nextTtl;
+    }else{
+      this.toy.ttlMs=this.toy.maxTtlMs;
+    }
+  }
+
+  private onToyToss(event:PetSignalInput){
+    if(!this.toy)return;
+    if(this.cfg.focusMode!=='active' || this.cfg.reduceMotion){
+      this.toy=null;
+      return;
+    }
+    const rx=event.targetX!=null?finiteOr(event.targetX,this.toy.x):this.toy.x;
+    const ry=event.targetY!=null?finiteOr(event.targetY,this.toy.y):this.toy.y;
+    const clamped=this.clampToyPoint(rx,ry,this.toy.radius);
+    if(this.toyInAvoidZone(clamped.x,clamped.y,this.toy.radius)){
+      this.toy=null;
+      return;
+    }
+    const dir=this.nextRand()>0.5?1:-1;
+    const defIx=dir*(220+this.nextRand()*140);
+    const defIy=-(280+this.nextRand()*140);
+    this.toy.x=clamped.x;
+    this.toy.y=clamped.y;
+    this.toy.targetX=clamped.x;
+    this.toy.targetY=clamped.y;
+    this.toy.vx=clamp(finiteOr(event.impulseX,defIx),-950,950);
+    this.toy.vy=clamp(finiteOr(event.impulseY,defIy),-950,650);
+    this.toy.ttlMs=this.toy.maxTtlMs;
+    this.toy.actionCooldownMs=240;
+    this.toy.dragHoldMs=0;
+    this.mood='playful';
+    this.moodDecayMs=7000;
+  }
+
+  private stepToyPhysics(dtMs:number,dt:number){
+    const toy=this.toy;
+    if(!toy)return;
+    if(this.cfg.focusMode!=='active' || this.cfg.reduceMotion){
+      this.toy=null;
+      return;
+    }
+    toy.ttlMs-=dtMs;
+    toy.actionCooldownMs=Math.max(0,toy.actionCooldownMs-dtMs);
+    const heldByDrag=toy.dragHoldMs>0;
+    toy.dragHoldMs=Math.max(0,toy.dragHoldMs-dtMs);
+    if(toy.ttlMs<=0){
+      this.toy=null;
+      return;
+    }
+    const minX=EDGE_MARGIN_X+toy.radius;
+    const maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-toy.radius);
+    const minY=this.cfg.safeTop+toy.radius+10;
+    const maxY=Math.max(minY,this.floorY()-toy.radius);
+
+    if(toy.kind==='laser'){
+      const prevX=toy.x,prevY=toy.y;
+      toy.targetX=clamp(toy.targetX,minX,maxX);
+      toy.targetY=clamp(toy.targetY,minY,maxY);
+      const alpha=Math.min(1,18*dt);
+      toy.x+=(toy.targetX-toy.x)*alpha;
+      toy.y+=(toy.targetY-toy.y)*alpha;
+      if(dt>0.0001){
+        toy.vx=(toy.x-prevX)/dt;
+        toy.vy=(toy.y-prevY)/dt;
+      }
+    }else if(heldByDrag){
+      toy.vx=0;
+      toy.vy=0;
+    }else{
+      const prevY=toy.y;
+      toy.vy+=ORB_GRAVITY*dt;
+      toy.vx*=Math.pow(0.994,clamp(dt*60,0,4));
+      toy.x+=toy.vx*dt;
+      toy.y+=toy.vy*dt;
+
+      if(toy.x<minX){toy.x=minX;toy.vx=Math.abs(toy.vx)*ORB_BOUNCE;}
+      else if(toy.x>maxX){toy.x=maxX;toy.vx=-Math.abs(toy.vx)*ORB_BOUNCE;}
+      if(toy.y<minY){toy.y=minY;toy.vy=Math.abs(toy.vy)*ORB_BOUNCE;}
+
+      if(toy.vy>=0){
+        for(const lm of this.landmarks){
+          if(toy.x>=lm.x+6 && toy.x<=lm.x+lm.width-6 && prevY+toy.radius<=lm.y+8 && toy.y+toy.radius>=lm.y){
+            toy.y=lm.y-toy.radius;
+            if(toy.vy>75)toy.vy=-toy.vy*ORB_BOUNCE;
+            else{toy.vy=0;toy.vx*=Math.pow(ORB_FLOOR_FRICTION,clamp(dt*60,0,4));}
+            break;
+          }
+        }
+      }
+      if(toy.y>=maxY){
+        toy.y=maxY;
+        if(toy.vy>75)toy.vy=-toy.vy*ORB_BOUNCE;
+        else{
+          toy.vy=0;
+          toy.vx*=Math.pow(ORB_FLOOR_FRICTION,clamp(dt*60,0,4));
+          if(Math.abs(toy.vx)<6)toy.vx=0;
+        }
+      }
+    }
+
+    if(this.toyInAvoidZone(toy.x,toy.y,toy.radius)){
+      this.toy=null;
+    }
+  }
+
+  private driveTowardToy(dt:number){
+    const toy=this.toy;
+    if(!toy)return;
+    const dx=toy.x-this.x;
+    const dy=toy.y-(this.y-18);
+    const distX=Math.abs(dx);
+    const dist=Math.hypot(dx,dy);
+    if(distX>6)this.facing=dx>=0?1:-1;
+
+    if(toy.kind==='laser'){
+      if(distX>26){
+        const speed=Math.min(245,distX*5.2);
+        const desired=Math.sign(dx)*speed;
+        this.vx+=(desired-this.vx)*Math.min(1,12*dt);
+        if(dy<-36 && distX<120 && this.isGrounded() && toy.actionCooldownMs<=0){
+          this.perchedId=null;this.vy=-300;this.pose='hop';toy.actionCooldownMs=LASER_POUNCE_COOLDOWN_MS;
+        }
+      }else{
+        this.vx*=Math.pow(0.55,clamp(dt*60,0,4));
+        if(Math.abs(this.vx)<4)this.vx=0;
+        if(dist<44 && this.isGrounded() && toy.actionCooldownMs<=0){
+          this.perchedId=null;this.vy=-165;this.pose='hop';this.earTwitchMs=420;
+          this.mood='playful';this.moodDecayMs=4500;toy.actionCooldownMs=LASER_POUNCE_COOLDOWN_MS;
+        }
+      }
+    }else{
+      if(distX>toy.radius+14){
+        const speed=Math.min(220,distX*4.5);
+        const desired=Math.sign(dx)*speed;
+        this.vx+=(desired-this.vx)*Math.min(1,10.5*dt);
+      }
+      if(dy<-34 && distX<110 && this.isGrounded() && toy.actionCooldownMs<=0){
+        this.perchedId=null;this.vy=-340;this.pose='hop';
+      }
+      if(dist<=toy.radius+26 && toy.actionCooldownMs<=0){
+        const nearLeft=toy.x<EDGE_MARGIN_X+90;
+        const nearRight=toy.x>this.cfg.viewportWidth-EDGE_MARGIN_X-90;
+        const dir=nearLeft?1:nearRight?-1:(this.facing || 1);
+        toy.vx=dir*(260+this.nextRand()*220);
+        toy.vy=-(250+this.nextRand()*170);
+        toy.actionCooldownMs=ORB_BAT_COOLDOWN_MS;
+        this.earTwitchMs=450;
+        this.mood='playful';this.moodDecayMs=5500;
+        if(this.isGrounded()){
+          this.perchedId=null;this.vy=-140;this.pose='hop';
+        }
+      }
+    }
+  }
+
   private stepAutonomyAndMove(dtMs:number,dt:number){
     const bodyY=this.y-PET_HEIGHT*0.5;
     if(this.cfg.focusMode==='edge' && !this.target && this.x>96 && this.x<this.cfg.viewportWidth-96){
@@ -504,34 +861,40 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       const hit=this.avoidZones.find(z=>this.x>=z.x-16 && this.x<=z.x+z.width+16 && bodyY>=z.y-16 && bodyY<=z.y+z.height+16);
       if(hit){
         const tx=this.x<hit.x+hit.width*0.5?EDGE_MARGIN_X+PET_HALF_W+14:this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W-14;
-        this.perchedId=null;this.poseLockMs=0;
+        this.perchedId=null;this.poseLockMs=0;this.toy=null;
         this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'idle'};
       }
     }
 
-    this.decisionMs-=dtMs;
-    if(this.decisionMs<=0 && !this.target && this.poseLockMs<=0){
-      const roll=this.nextRand();
-      if(this.cfg.focusMode==='edge'){
-        const tx=this.x<this.cfg.viewportWidth*0.5?EDGE_MARGIN_X+PET_HALF_W+8:this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W-8;
-        this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'peek'};
-        this.decisionMs=4500+this.nextRand()*3200;
-      }else if(this.mood==='sleepy' || roll<0.18){
-        this.pose='nap';this.poseLockMs=3800+this.nextRand()*2200;this.decisionMs=this.poseLockMs+1200;
-      }else if(this.landmarks.length && roll<0.65){
-        const lm=this.landmarks[Math.floor(this.nextRand()*this.landmarks.length)];
-        const tx=lm.x+clamp(lm.width*0.2,16,48)+this.nextRand()*Math.max(0,lm.width-64);
-        this.target={x:tx,y:lm.y,landmarkId:lm.id,pose:'perch'};
-        this.decisionMs=3400+this.nextRand()*3000;
-      }else{
-        const minX=EDGE_MARGIN_X+PET_HALF_W,maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W);
-        this.target={x:minX+this.nextRand()*(maxX-minX),y:this.floorY(),landmarkId:null,pose:'idle'};
-        this.decisionMs=2800+this.nextRand()*3200;
+    this.stepToyPhysics(dtMs,dt);
+
+    if(!this.toy){
+      this.decisionMs-=dtMs;
+      if(this.decisionMs<=0 && !this.target && this.poseLockMs<=0){
+        const roll=this.nextRand();
+        if(this.cfg.focusMode==='edge'){
+          const tx=this.x<this.cfg.viewportWidth*0.5?EDGE_MARGIN_X+PET_HALF_W+8:this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W-8;
+          this.target={x:tx,y:this.floorY(),landmarkId:null,pose:'peek'};
+          this.decisionMs=4500+this.nextRand()*3200;
+        }else if(this.mood==='sleepy' || roll<0.18){
+          this.pose='nap';this.poseLockMs=3800+this.nextRand()*2200;this.decisionMs=this.poseLockMs+1200;
+        }else if(this.landmarks.length && roll<0.65){
+          const lm=this.landmarks[Math.floor(this.nextRand()*this.landmarks.length)];
+          const tx=lm.x+clamp(lm.width*0.2,16,48)+this.nextRand()*Math.max(0,lm.width-64);
+          this.target={x:tx,y:lm.y,landmarkId:lm.id,pose:'perch'};
+          this.decisionMs=3400+this.nextRand()*3000;
+        }else{
+          const minX=EDGE_MARGIN_X+PET_HALF_W,maxX=Math.max(minX,this.cfg.viewportWidth-EDGE_MARGIN_X-PET_HALF_W);
+          this.target={x:minX+this.nextRand()*(maxX-minX),y:this.floorY(),landmarkId:null,pose:'idle'};
+          this.decisionMs=2800+this.nextRand()*3200;
+        }
       }
     }
 
     const prevX=this.x,prevY=this.y;
-    if(this.target){
+    if(this.toy && !this.target){
+      this.driveTowardToy(dt);
+    }else if(this.target){
       const dx=this.target.x-this.x,dy=this.target.y-this.y;
       if(Math.abs(dx)<10 && Math.abs(dy)<12){
         this.x=this.target.x;this.y=this.target.y;this.vx=0;this.vy=0;
@@ -557,7 +920,7 @@ class FallbackPetSimulation implements PetSimulationAdapter{
 
     if(!this.isGrounded())this.vy+=GRAVITY*dt;
     else{
-      this.vx*=Math.pow(this.target?0.92:0.8,dt*60);
+      this.vx*=Math.pow(this.target || this.toy?0.92:0.8,dt*60);
       if(Math.abs(this.vx)<3)this.vx=0;
     }
     this.x+=this.vx*dt;this.y+=this.vy*dt;
@@ -661,6 +1024,17 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     const pawprints:PetPawprintFrame[]=this.pawprints
       .filter(p=>p.remaining>0)
       .map(p=>({x:p.x,y:p.y,angle:p.angle,alpha:clamp(p.remaining/PAWPRINT_LIFE_MS,0,1)*0.28}));
+    const toy:PetToySnapshot|null=this.toy
+      ? {
+        kind:this.toy.kind,
+        x:this.toy.x,
+        y:this.toy.y,
+        vx:this.toy.vx,
+        vy:this.toy.vy,
+        radius:this.toy.radius,
+        ttlMs:Math.max(0,this.toy.ttlMs)
+      }
+      : null;
     return {
       x:this.x,y:this.y,vx:this.vx,vy:this.vy,facing:this.facing,
       pose:this.pose,mood:this.mood,morph:this.morph,
@@ -668,12 +1042,13 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       eyeOffsetX:this.eyeOffsetX,eyeOffsetY:this.eyeOffsetY,
       tailPoints,wisps,packets,pawprints,
       auraIntensity:this.auraIntensity,auraKind:this.auraKind,
-      perchedId:this.perchedId
+      perchedId:this.perchedId,
+      toy
     };
   }
 
   dispose():void{
-    this.landmarks=[];this.avoidZones=[];this.wisps=[];this.packets=[];
+    this.landmarks=[];this.avoidZones=[];this.wisps=[];this.packets=[];this.toy=null;
   }
 }
 

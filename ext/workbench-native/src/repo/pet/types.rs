@@ -15,8 +15,13 @@ pub(super) const LOW_QUOTA_THRESHOLD_PERCENT: u8 = 10;
 pub(super) const MAX_GIFTS_LIMIT: i64 = 20;
 pub(super) const MAX_DIARY_LIMIT: i64 = 30;
 pub(super) const MAX_WHISPER_CHARS: usize = 500;
+pub(super) const MAX_WHISPER_HISTORY_ITEMS: usize = 12;
+pub(super) const MAX_WHISPER_HISTORY_ITEM_CHARS: usize = 240;
 pub(super) const MAX_FEED_CHARS: usize = 3_000;
 pub(super) const MAX_PET_NAME_CHARS: usize = 24;
+pub(super) const MAX_MILESTONE_KEY_CHARS: usize = 128;
+pub(super) const MAX_MILESTONE_TEXT_CHARS: usize = 120;
+pub(super) const MAX_REPO_SUMMARY_CHARS: usize = 80;
 
 /// Normalizes any model or legacy mood string onto the authoritative 9-mood wire vocabulary.
 pub(super) fn normalize_mood(raw: &str) -> &'static str {
@@ -234,6 +239,16 @@ impl PetGiftKind {
     }
 }
 
+/// Navigable workbench target category parsed from a gift's path or deterministic fingerprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum PetGiftTargetKind {
+    Source,
+    Canvas,
+    Board,
+    Memory,
+}
+
 /// Foraged gift note stored in `pet_gifts`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -246,6 +261,9 @@ pub(super) struct PetGift {
     pub file_path: Option<String>,
     pub line: Option<i64>,
     pub quote_text: Option<String>,
+    pub target_kind: Option<PetGiftTargetKind>,
+    pub target_id: Option<String>,
+    pub target_requirement: Option<String>,
     pub acked: bool,
     pub created_at: i64,
 }
@@ -297,6 +315,7 @@ pub(super) enum PetInteractKind {
     GiftDelete,
     GiftsClearAcked,
     DiaryDelete,
+    DiaryMilestone,
 }
 
 impl PetInteractKind {
@@ -312,6 +331,7 @@ impl PetInteractKind {
             "gift_delete" => Some(Self::GiftDelete),
             "gifts_clear_acked" => Some(Self::GiftsClearAcked),
             "diary_delete" => Some(Self::DiaryDelete),
+            "diary_milestone" => Some(Self::DiaryMilestone),
             _ => None,
         }
     }
@@ -469,6 +489,7 @@ pub(super) struct ForageCandidate {
     pub quote_text: Option<String>,
     pub raw_context: String,
     pub fingerprint: String,
+    pub legacy_fingerprint: Option<String>,
     pub language_hint: String,
 }
 
@@ -517,6 +538,9 @@ pub(super) struct PetForageAiOutput {
     /// 可选手账短句（最多 60 字，无需记录时填 null）。
     #[serde(rename = "diaryEntry")]
     pub diary_entry: Option<String>,
+    /// 可选仓库领地画像短句（24-60 字，仅在被要求凝练或刷新领地印象时填写，否则填 null）。
+    #[serde(rename = "repoSummary")]
+    pub repo_summary: Option<String>,
 }
 
 /// Response returned by `POST /pet/forage`.

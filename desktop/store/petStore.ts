@@ -8,6 +8,7 @@ import {
   PET_NAME_MAX_CHARS,
   PET_ROUTES,
   PET_TOPIC,
+  PET_WHISPER_HISTORY_MAX,
   cyclePetFocusMode,
   isPetFocusMode,
   normalizePetConfig,
@@ -38,7 +39,12 @@ import {
   type PetSimConfig,
   type PetThinkContext,
   type PetThinkTrigger,
-  type PetWispInput
+  type PetToyKind,
+  type PetToySnapshot,
+  type PetWhisperHistoryItem,
+  type PetWhisperTurn,
+  type PetWispInput,
+  type PetWorkspaceKind
 } from '../../shared/pet';
 import {createPetAudioEngine,type PetSoundCue} from '../../shared/petAudio';
 import {createPetSimulation,type PetSimulationAdapter} from '../../shared/petEngine';
@@ -72,14 +78,49 @@ export type PetNudgeTarget={
   dy:number;
 };
 
+export type PetMemoryKind='architecture'|'contract'|'decision'|'convention'|'pitfall'|'workflow';
+
+export type PetMemoryPrefill={
+  kind?:PetMemoryKind;
+  title:string;
+  body:string;
+  tags?:string[];
+  pinned?:boolean;
+  sourceLabel?:string;
+};
+
+export type PetWispTaskMeta={
+  id:string;
+  title:string;
+  stage:string;
+  state:string;
+  workspace:PetWorkspaceKind;
+  sleeping:boolean;
+  error?:string|null;
+};
+
+export type PetRetroMilestoneInput={
+  root:string;
+  requirement:string;
+  title:string;
+  succeededTasks:number;
+  taskCount:number;
+  wallMs:number;
+};
+
 export type PetBridgeCallbacks={
   onJumpToSource?:(target:{root:string;path:string;line?:number})=>void;
+  onJumpToCanvas?:(target:{root:string;canvasId:string;requirement?:string})=>void;
+  onJumpToBoardPost?:(target:{root:string;postId:number;requirement?:string})=>void;
+  onOpenRepoMemory?:(target:{root:string;memoryId?:string;prefill?:PetMemoryPrefill})=>void;
+  onInspectTask?:(target:{root:string;requirement?:string;taskId:string})=>void;
   onFillComposerDraft?:(payload:{text?:string;quoteRef?:PetQuoteRef|null})=>void;
   onOpenSession?:(target:{root:string;requirement?:string})=>void;
 };
 
 export type CreatePetStoreOptions={
   request:RequestFn;
+  getRequest?:()=>RequestFn;
   repo?:()=>RepoStore|null;
   offline?:()=>boolean;
   isMobile?:boolean;
@@ -91,6 +132,7 @@ export type CreatePetStoreOptions={
 
 const FOCUS_MODE_STORAGE_KEY='pet/focus-mode';
 const HIDE_IN_CAPTURE_STORAGE_KEY='pet/hide-in-capture';
+const EYE_CARE_STORAGE_KEY='pet/eye-care-enabled';
 const DIGEST_MARKDOWN_SLUG='pet-repo-digest';
 const DIGEST_CHART_SLUG='pet-activity-chart';
 const OFFLINE_ERROR='当前处于离线状态，猫灵先在本地静歇陪伴';
@@ -98,6 +140,9 @@ const DEFAULT_BUBBLE_MS=7_500;
 const AUTO_FORAGE_INTERVAL_MS=12*60*1_000;
 const IDLE_NAP_THRESHOLD_MS=180_000;
 const LATE_NIGHT_CHECK_MS=60_000;
+const EYE_CARE_TICK_MS=30_000;
+const EYE_CARE_THRESHOLD_MS=50*60*1_000;
+const EYE_CARE_IDLE_RESET_MS=5*60*1_000;
 const WATCHDOG_RE=/watchdog|告警|停滞|死锁|阻塞|卡住/i;
 const CONTROL_CHAR_RE=/[\u0000-\u001F\u007F]/;
 
@@ -147,8 +192,30 @@ function wispStateForTask(task:TaskRow):PetWispInput['state']|null{
   return null;
 }
 
+function formatShortDuration(ms:number):string{
+  if(!Number.isFinite(ms) || ms<=0)return '不足 1 秒';
+  const totalSec=Math.max(1,Math.round(ms/1000));
+  if(totalSec<60)return `${totalSec} 秒`;
+  const mins=Math.floor(totalSec/60);
+  const secs=totalSec%60;
+  if(mins<60)return secs>0?`${mins} 分 ${secs} 秒`:`${mins} 分钟`;
+  const hrs=Math.floor(mins/60);
+  const remMins=mins%60;
+  return remMins>0?`${hrs} 小时 ${remMins} 分`:`${hrs} 小时`;
+}
+
+function memoryKindForGift(gift:PetGift):PetMemoryKind{
+  switch(gift.kind){
+    case 'contract':return 'contract';
+    case 'todo':
+    case 'hotspot':return 'pitfall';
+    case 'commit':return 'decision';
+    default:return 'convention';
+  }
+}
+
 export function createPetStore(options:CreatePetStoreOptions){
-  const {request}=options;
+  const fallbackRequest=options.request;
   const storage=options.storage??Storage;
   const isMobile=Boolean(options.isMobile);
   const sim:PetSimulationAdapter=createPetSimulation(options.seed??null);
@@ -165,6 +232,7 @@ export function createPetStore(options:CreatePetStoreOptions){
   const escaped=signal(false);
   const fullscreenDuck=signal(false);
   const hideInCapture=signal(true);
+  const eyeCareEnabled=signal(true);
   const nudgeTarget=signal<PetNudgeTarget|null>(null);
   const desktopSensor=signal<PetDesktopSensorSnapshot|null>(null);
   const loading=signal(false);
@@ -177,9 +245,13 @@ export function createPetStore(options:CreatePetStoreOptions){
   const winStreak=signal(0);
   const failStreak=signal(0);
   const isLateNight=signal(isLateNightNow());
+  const whisperSeq=signal(0);
 
+  const activeMachineKey=computed(()=>options.repo?.()?.peerId || 'local');
+  const activeRequest=computed<RequestFn>(()=>options.repo?.()?.request ?? options.getRequest?.() ?? fallbackRequest);
   const activeRepo=computed(()=>options.repo?.()?.activeRepo()??'');
   const activeRequirement=computed(()=>options.repo?.()?.requirement()??'');
+  const whisperScopeKey=computed(()=>`${activeMachineKey()}::${activeRepo() || '__global__'}::${activeRequirement() || '__repo__'}`);
   const isOffline=computed(()=>Boolean(options.offline?.()) || Boolean(options.repo?.()?.disconnected()));
   const reduceMotion=computed(()=>Boolean(options.reduceMotion?.()));
   const focusMode=computed<PetFocusMode>(()=>config().focusMode);
@@ -188,6 +260,32 @@ export function createPetStore(options:CreatePetStoreOptions){
   const equippedAccessories=computed<string[]>(()=>profile().equippedAccessories);
   const unackedGifts=computed(()=>gifts().filter(g=>!g.acked));
   const unackedGiftCount=computed(()=>unackedGifts().length);
+  const activeToy=computed<PetToySnapshot|null>(()=>frame().toy??null);
+
+  const whisperThreads=new Map<string,PetWhisperTurn[]>();
+  const whisperHistory=computed<PetWhisperTurn[]>(()=>{
+    whisperSeq();
+    return whisperThreads.get(whisperScopeKey())??[];
+  });
+
+  const wispMetaById=computed<Map<string,PetWispTaskMeta>>(()=>{
+    const map=new Map<string,PetWispTaskMeta>();
+    const tasks=options.repo?.()?.enabledSessionTasks()??[];
+    for(const task of tasks){
+      const sleeping=task.state==='sleeping' || Boolean(task.view?.sleep);
+      const sleepReason=task.view?.sleep?.reason?.trim();
+      map.set(task.id,{
+        id:task.id,
+        title:task.spec?.title?.trim() || task.plan_key || task.id,
+        stage:sleeping && sleepReason?`休眠：${sleepReason}`:(task.stage || task.state),
+        state:task.state,
+        workspace:taskWorkspace(task.spec?.workspace),
+        sleeping,
+        error:task.error??null
+      });
+    }
+    return map;
+  });
 
   const audio=createPetAudioEngine({
     soundEnabled:()=>untracked(config).soundEnabled,
@@ -203,12 +301,18 @@ export function createPetStore(options:CreatePetStoreOptions){
   let loadController:AbortController|null=null;
   let aiController:AbortController|null=null;
   let stopSubscribe:(()=>void)|null=null;
+  let subscribedMachineKey='';
   let bubbleTimer:ReturnType<typeof setTimeout>|undefined;
   let lateNightTimer:ReturnType<typeof setInterval>|undefined;
+  let eyeCareTimer:ReturnType<typeof setInterval>|undefined;
   let lastAutoThinkAt=0;
   let lastAutoForageAt=0;
+  let lastLocalActivityAt=Date.now();
+  let lastEyeCareTickAt=Date.now();
+  let focusAccumulatedMs=0;
   let idleNapping=false;
   let confirmedConfig:PetConfig={...DEFAULT_PET_CONFIG};
+  const recordedRetroMilestones=new Set<string>();
 
   let viewportConfig:PetSimConfig={
     viewportWidth:1180,
@@ -248,17 +352,88 @@ export function createPetStore(options:CreatePetStoreOptions){
     else if(raw==='1' || raw==='true')hideInCapture.set(true);
   }).catch(()=>{});
 
+  // Restore device-local focus eye-care reminder preference (default true).
+  void storage.getItem(EYE_CARE_STORAGE_KEY).then(raw=>{
+    if(closed || raw===null)return;
+    if(raw==='0' || raw==='false')eyeCareEnabled.set(false);
+    else if(raw==='1' || raw==='true')eyeCareEnabled.set(true);
+  }).catch(()=>{});
+
   lateNightTimer=setInterval(()=>{
     if(!closed){
       isLateNight.set(isLateNightNow());
     }
   },LATE_NIGHT_CHECK_MS);
 
+  function noteLocalActivity(){
+    lastLocalActivityAt=Date.now();
+  }
+
+  function readEffectiveIdleMs(now:number):number{
+    if(!isMobile){
+      const existing=untracked(desktopSensor);
+      if(existing && existing.available && untracked(escaped)){
+        return Math.max(0,existing.idleMs);
+      }
+      const sensor=getNativePetDesktopSensor();
+      if(sensor){
+        try{
+          const snap=sensor.poll();
+          if(snap && snap.available)return Math.max(0,snap.idleMs);
+        }catch{
+          // Fall back to local UI interaction timestamp when desktop sensor is unavailable.
+        }
+      }
+    }
+    return Math.max(0,now-lastLocalActivityAt);
+  }
+
+  eyeCareTimer=setInterval(()=>{
+    if(closed)return;
+    const now=Date.now();
+    // Cap elapsed delta to avoid false triggers right after OS sleep/resume.
+    const elapsedMs=Math.min(EYE_CARE_TICK_MS*2,Math.max(0,now-lastEyeCareTickAt));
+    lastEyeCareTickAt=now;
+
+    const idleMs=readEffectiveIdleMs(now);
+    if(idleMs>=EYE_CARE_IDLE_RESET_MS){
+      focusAccumulatedMs=0;
+      return;
+    }
+    if(
+      !untracked(eyeCareEnabled)
+      || !untracked(enabled)
+      || untracked(focusMode)!=='active'
+      || untracked(fullscreenDuck)
+    ){
+      return;
+    }
+    focusAccumulatedMs+=elapsedMs;
+    if(focusAccumulatedMs>=EYE_CARE_THRESHOLD_MS){
+      focusAccumulatedMs=0;
+      sim.applySignal({kind:'ai_intent',pose:'stretch',mood:'affectionate',hold:4500});
+      showBubble({
+        text:'已经连续专注满 50 分钟啦，和我一起伸个懒腰，远眺放松一下眼睛吧。',
+        mood:'affectionate',
+        kind:'thought'
+      },11_000);
+    }
+  },EYE_CARE_TICK_MS);
+
   function setHideInCapture(next:boolean){
     const resolved=Boolean(next);
     if(untracked(hideInCapture)===resolved)return;
     hideInCapture.set(resolved);
     void storage.setItem(HIDE_IN_CAPTURE_STORAGE_KEY,resolved?'1':'0').catch(()=>{});
+  }
+
+  function setEyeCareEnabled(next:boolean){
+    const resolved=Boolean(next);
+    if(untracked(eyeCareEnabled)===resolved)return;
+    eyeCareEnabled.set(resolved);
+    if(!resolved)focusAccumulatedMs=0;
+    else lastEyeCareTickAt=Date.now();
+    void storage.setItem(EYE_CARE_STORAGE_KEY,resolved?'1':'0').catch(()=>{});
   }
 
   function previewSound(cue:PetSoundCue='gift'):Promise<boolean>{
@@ -331,6 +506,8 @@ export function createPetStore(options:CreatePetStoreOptions){
     }
     if(!force && untracked(loaded) && !dirty)return;
     const myVersion=++loadVersion;
+    const reqMachineKey=untracked(activeMachineKey);
+    const req=untracked(activeRequest);
     if(loadController){
       loadController.abort();
       loadController=null;
@@ -340,12 +517,12 @@ export function createPetStore(options:CreatePetStoreOptions){
     loading.set(true);
     try{
       const root=untracked(activeRepo);
-      const raw=await request<unknown>(
+      const raw=await req<unknown>(
         PET_ROUTES.state,
         root?{root}:{},
         {signal:controller.signal}
       );
-      if(closed || myVersion!==loadVersion || controller.signal.aborted)return;
+      if(closed || myVersion!==loadVersion || controller.signal.aborted || untracked(activeMachineKey)!==reqMachineKey)return;
       const parsed=normalizePetState(raw);
       if(!parsed)return;
       confirmedConfig=parsed.config;
@@ -362,7 +539,7 @@ export function createPetStore(options:CreatePetStoreOptions){
       void storage.setItem(FOCUS_MODE_STORAGE_KEY,parsed.config.focusMode).catch(()=>{});
       syncSimConfig();
     }catch(err){
-      if(closed || myVersion!==loadVersion || controller.signal.aborted || isAbortError(err))return;
+      if(closed || myVersion!==loadVersion || controller.signal.aborted || isAbortError(err) || untracked(activeMachineKey)!==reqMachineKey)return;
       if(isTransientOfflineError(err,untracked(isOffline))){
         dirty=true;
         return;
@@ -398,6 +575,8 @@ export function createPetStore(options:CreatePetStoreOptions){
       return false;
     }
     const mySave=++saveSeq;
+    const reqMachineKey=untracked(activeMachineKey);
+    const req=untracked(activeRequest);
     batch(()=>{
       if(!samePetConfig(prev,next))config.set(next);
       saving.set(true);
@@ -405,8 +584,8 @@ export function createPetStore(options:CreatePetStoreOptions){
     });
     syncSimConfig();
     try{
-      const raw=await request<unknown>(PET_ROUTES.configure,patch);
-      if(closed || mySave!==saveSeq)return false;
+      const raw=await req<unknown>(PET_ROUTES.configure,patch);
+      if(closed || mySave!==saveSeq || untracked(activeMachineKey)!==reqMachineKey)return false;
       const resolved=normalizePetConfig(raw)??next;
       confirmedConfig=resolved;
       dirty=false;
@@ -418,7 +597,7 @@ export function createPetStore(options:CreatePetStoreOptions){
       syncSimConfig();
       return true;
     }catch(err){
-      if(closed || mySave!==saveSeq || isAbortError(err))return false;
+      if(closed || mySave!==saveSeq || isAbortError(err) || untracked(activeMachineKey)!==reqMachineKey)return false;
       batch(()=>{
         if(!samePetConfig(untracked(config),confirmedConfig))config.set(confirmedConfig);
         error.set(isTransientOfflineError(err,untracked(isOffline))
@@ -435,25 +614,32 @@ export function createPetStore(options:CreatePetStoreOptions){
   async function submitInteract(
     kind:PetInteractKind,
     extra?:Omit<PetInteractRequest,'kind'|'root'>,
-    reportError=false
+    reportError=false,
+    rootOverride?:string
   ):Promise<boolean>{
     if(closed || untracked(isOffline)){
       if(reportError)error.set(OFFLINE_ERROR);
       return false;
     }
-    const root=untracked(activeRepo);
+    const reqMachineKey=untracked(activeMachineKey);
+    const req=untracked(activeRequest);
+    const root=(rootOverride??untracked(activeRepo)).trim();
     const body:PetInteractRequest={
       kind,
       ...(root?{root}:{}),
+      ...(root && extra?.requirement?{requirement:extra.requirement}:{}),
       ...(extra?.giftId?{giftId:extra.giftId}:{}),
       ...(extra?.diaryId?{diaryId:extra.diaryId}:{}),
       ...(extra?.focusMode?{focusMode:extra.focusMode}:{}),
       ...(extra?.name!==undefined?{name:extra.name}:{}),
-      ...(extra?.accessories!==undefined?{accessories:extra.accessories}:{})
+      ...(extra?.accessories!==undefined?{accessories:extra.accessories}:{}),
+      ...(extra?.milestoneKey?{milestoneKey:extra.milestoneKey}:{}),
+      ...(extra?.text!==undefined?{text:extra.text}:{}),
+      ...(extra?.mood?{mood:extra.mood}:{})
     };
     try{
-      const raw=await request<unknown>(PET_ROUTES.interact,body);
-      if(closed || !raw || typeof raw!=='object')return false;
+      const raw=await req<unknown>(PET_ROUTES.interact,body);
+      if(closed || !raw || typeof raw!=='object' || untracked(activeMachineKey)!==reqMachineKey)return false;
       const rec=raw as Record<string,unknown>;
       if('config' in rec && 'profile' in rec){
         const parsed=normalizePetState(raw);
@@ -482,7 +668,7 @@ export function createPetStore(options:CreatePetStoreOptions){
       if(reportError)error.set('');
       return true;
     }catch(err){
-      if(closed || isAbortError(err))return false;
+      if(closed || isAbortError(err) || untracked(activeMachineKey)!==reqMachineKey)return false;
       if(reportError){
         error.set(isTransientOfflineError(err,untracked(isOffline))
           ? OFFLINE_ERROR
@@ -512,9 +698,10 @@ export function createPetStore(options:CreatePetStoreOptions){
       error.set(OFFLINE_ERROR);
       return false;
     }
+    const reqMachineKey=untracked(activeMachineKey);
     profile.set({...prev,name:trimmed});
     const ok=await submitInteract('rename',{name:trimmed},true);
-    if(!ok && !closed){
+    if(!ok && !closed && untracked(activeMachineKey)===reqMachineKey){
       profile.set(prev);
     }
     return ok;
@@ -540,13 +727,14 @@ export function createPetStore(options:CreatePetStoreOptions){
       error.set(OFFLINE_ERROR);
       return false;
     }
+    const reqMachineKey=untracked(activeMachineKey);
     profile.set({
       ...prev,
       equippedAccessories:cleaned,
       activeAccessory:cleaned[0]??null
     });
     const ok=await submitInteract('equip',{accessories:cleaned},true);
-    if(!ok && !closed){
+    if(!ok && !closed && untracked(activeMachineKey)===reqMachineKey){
       profile.set(prev);
     }
     return ok;
@@ -569,9 +757,10 @@ export function createPetStore(options:CreatePetStoreOptions){
       error.set(OFFLINE_ERROR);
       return false;
     }
+    const reqMachineKey=untracked(activeMachineKey);
     gifts.set(prev.filter(g=>g.id!==giftId));
     const ok=await submitInteract('gift_delete',{giftId},true);
-    if(!ok && !closed){
+    if(!ok && !closed && untracked(activeMachineKey)===reqMachineKey){
       gifts.set(prev);
     }
     return ok;
@@ -584,9 +773,10 @@ export function createPetStore(options:CreatePetStoreOptions){
       error.set(OFFLINE_ERROR);
       return false;
     }
+    const reqMachineKey=untracked(activeMachineKey);
     gifts.set(prev.filter(g=>!g.acked));
     const ok=await submitInteract('gifts_clear_acked',undefined,true);
-    if(!ok && !closed){
+    if(!ok && !closed && untracked(activeMachineKey)===reqMachineKey){
       gifts.set(prev);
     }
     return ok;
@@ -599,9 +789,10 @@ export function createPetStore(options:CreatePetStoreOptions){
       error.set(OFFLINE_ERROR);
       return false;
     }
+    const reqMachineKey=untracked(activeMachineKey);
     diary.set(prev.filter(d=>d.id!==diaryId));
     const ok=await submitInteract('diary_delete',{diaryId},true);
-    if(!ok && !closed){
+    if(!ok && !closed && untracked(activeMachineKey)===reqMachineKey){
       diary.set(prev);
     }
     return ok;
@@ -634,6 +825,7 @@ export function createPetStore(options:CreatePetStoreOptions){
     const repoName=repoShortName(root);
     const pct=(v:number)=>Math.round(Math.max(0,Math.min(1,v))*100);
 
+    const reqMachineKey=untracked(activeMachineKey);
     exportingCanvas.set(true);
     error.set('');
     try{
@@ -715,7 +907,7 @@ export function createPetStore(options:CreatePetStoreOptions){
         content,
         changeNote
       });
-      if(closed || !detail)return null;
+      if(closed || !detail || untracked(activeMachineKey)!==reqMachineKey)return null;
       repoStore.openCanvasInspector(detail.id);
       sim.applySignal({kind:'board_pulse'});
       void audio.play('gift');
@@ -728,7 +920,7 @@ export function createPetStore(options:CreatePetStoreOptions){
       },6500);
       return detail;
     }catch(err){
-      if(!closed && !isAbortError(err)){
+      if(!closed && !isAbortError(err) && untracked(activeMachineKey)===reqMachineKey){
         error.set(formatAccessError(err,'导出猫灵画布失败') || '导出猫灵画布失败');
       }
       return null;
@@ -766,7 +958,8 @@ export function createPetStore(options:CreatePetStoreOptions){
     foraging.set(false);
     if(closed || untracked(isOffline))return;
     try{
-      await request<unknown>(PET_ROUTES.cancel,{});
+      const req=untracked(activeRequest);
+      await req<unknown>(PET_ROUTES.cancel,{});
     }catch{
       // Ignore cancel errors.
     }
@@ -792,6 +985,8 @@ export function createPetStore(options:CreatePetStoreOptions){
       }
       lastAutoThinkAt=now;
     }
+    const reqMachineKey=untracked(activeMachineKey);
+    const req=untracked(activeRequest);
     const controller=startAiRequest();
     thinking.set(true);
     try{
@@ -807,7 +1002,7 @@ export function createPetStore(options:CreatePetStoreOptions){
         ...(languageHint?{languageHint}:{}),
         ...(context??{})
       };
-      const raw=await request<unknown>(
+      const raw=await req<unknown>(
         PET_ROUTES.think,
         {
           ...(root?{root}:{}),
@@ -817,7 +1012,7 @@ export function createPetStore(options:CreatePetStoreOptions){
         },
         {signal:controller.signal}
       );
-      if(closed || controller.signal.aborted)return;
+      if(closed || controller.signal.aborted || untracked(activeMachineKey)!==reqMachineKey)return;
       const res=normalizePetThinkResponse(raw);
       if(!res)return;
       sim.applySignal({
@@ -844,18 +1039,21 @@ export function createPetStore(options:CreatePetStoreOptions){
         diary.set([entry,...untracked(diary)].slice(0,30));
       }
     }catch(err){
-      if(closed || controller.signal.aborted || isAbortError(err))return;
+      if(closed || controller.signal.aborted || isAbortError(err) || untracked(activeMachineKey)!==reqMachineKey)return;
       if(!isTransientOfflineError(err,untracked(isOffline)) && manual){
         error.set(formatAccessError(err,'猫灵思考暂时失败') || '猫灵思考暂时失败');
       }
     }finally{
-      if(aiController===controller)aiController=null;
-      if(!closed)thinking.set(false);
+      if(aiController===controller){
+        aiController=null;
+        if(!closed)thinking.set(false);
+      }
     }
   }
 
   async function forage(manual=false):Promise<PetGift|null>{
     if(closed || !untracked(enabled))return null;
+    if(manual)noteLocalActivity();
     const root=untracked(activeRepo);
     if(!root)return null;
     if(untracked(isOffline)){
@@ -871,16 +1069,18 @@ export function createPetStore(options:CreatePetStoreOptions){
       lastAutoForageAt=now;
     }
     sim.applySignal({kind:'forage_start'});
+    const reqMachineKey=untracked(activeMachineKey);
+    const req=untracked(activeRequest);
     const controller=startAiRequest();
     foraging.set(true);
     try{
       const reqId=untracked(activeRequirement);
-      const raw=await request<unknown>(
+      const raw=await req<unknown>(
         PET_ROUTES.forage,
         {root,manual,...(reqId?{requirement:reqId}:{})},
         {signal:controller.signal}
       );
-      if(closed || controller.signal.aborted)return null;
+      if(closed || controller.signal.aborted || untracked(activeMachineKey)!==reqMachineKey)return null;
       const res=normalizePetForageResponse(raw);
       if(!res.gift){
         if(manual){
@@ -900,44 +1100,93 @@ export function createPetStore(options:CreatePetStoreOptions){
       },9000);
       return res.gift;
     }catch(err){
-      if(closed || controller.signal.aborted || isAbortError(err))return null;
+      if(closed || controller.signal.aborted || isAbortError(err) || untracked(activeMachineKey)!==reqMachineKey)return null;
       if(manual && !isTransientOfflineError(err,untracked(isOffline))){
         error.set(formatAccessError(err,'猫灵仓库探险失败') || '猫灵仓库探险失败');
       }
       return null;
     }finally{
-      if(aiController===controller)aiController=null;
-      if(!closed)foraging.set(false);
+      if(aiController===controller){
+        aiController=null;
+        if(!closed)foraging.set(false);
+      }
+    }
+  }
+
+  function appendWhisperTurn(scopeKey:string,turn:PetWhisperTurn){
+    const prev=whisperThreads.get(scopeKey)??[];
+    const next=[...prev,turn];
+    whisperThreads.set(
+      scopeKey,
+      next.length>PET_WHISPER_HISTORY_MAX?next.slice(next.length-PET_WHISPER_HISTORY_MAX):next
+    );
+    whisperSeq.update(n=>n+1);
+  }
+
+  function clearWhisperHistory(){
+    const key=untracked(whisperScopeKey);
+    if(whisperThreads.delete(key)){
+      whisperSeq.update(n=>n+1);
     }
   }
 
   async function whisper(text:string):Promise<string|null>{
     const trimmed=text.trim();
     if(closed || !trimmed)return null;
+    noteLocalActivity();
+    const scopeKey=untracked(whisperScopeKey);
+    const priorHistory:PetWhisperHistoryItem[]=(whisperThreads.get(scopeKey)??[])
+      .slice(-PET_WHISPER_HISTORY_MAX)
+      .map(t=>({role:t.role,text:t.text}));
+    appendWhisperTurn(scopeKey,{
+      id:newId(),
+      role:'user',
+      text:trimmed,
+      createdAt:Date.now()
+    });
     if(untracked(isOffline)){
       const fallback='现在处于离线模式，我先记住你的悄悄话，连回 PC 后再细聊。';
+      appendWhisperTurn(scopeKey,{
+        id:newId(),
+        role:'pet',
+        text:fallback,
+        mood:'affectionate',
+        createdAt:Date.now()
+      });
       sim.applySignal({kind:'pet'});
       showBubble({text:fallback,mood:'affectionate',kind:'whisper'},6000);
       return fallback;
     }
+    const reqMachineKey=untracked(activeMachineKey);
+    const req=untracked(activeRequest);
     const controller=startAiRequest();
     thinking.set(true);
     error.set('');
     try{
       const root=untracked(activeRepo);
       const reqId=untracked(activeRequirement);
-      const raw=await request<unknown>(
+      const raw=await req<unknown>(
         PET_ROUTES.whisper,
         {
           ...(root?{root}:{}),
           ...(root && reqId?{requirement:reqId}:{}),
-          text:trimmed
+          text:trimmed,
+          ...(priorHistory.length?{history:priorHistory}:{})
         },
         {signal:controller.signal}
       );
-      if(closed || controller.signal.aborted)return null;
+      if(closed || controller.signal.aborted || untracked(activeMachineKey)!==reqMachineKey)return null;
       const res=normalizePetWhisperResponse(raw);
       if(!res)return null;
+      appendWhisperTurn(scopeKey,{
+        id:newId(),
+        role:'pet',
+        text:res.reply,
+        mood:res.mood,
+        draftSuggestion:res.draftSuggestion??null,
+        quoteRef:res.quoteRef??null,
+        createdAt:Date.now()
+      });
       sim.applySignal({kind:'ai_intent',mood:res.mood,pose:res.action});
       showBubble({
         text:res.reply,
@@ -948,12 +1197,14 @@ export function createPetStore(options:CreatePetStoreOptions){
       },9500);
       return res.reply;
     }catch(err){
-      if(closed || controller.signal.aborted || isAbortError(err))return null;
+      if(closed || controller.signal.aborted || isAbortError(err) || untracked(activeMachineKey)!==reqMachineKey)return null;
       error.set(formatAccessError(err,'耳语速聊失败') || '耳语速聊失败');
       return null;
     }finally{
-      if(aiController===controller)aiController=null;
-      if(!closed)thinking.set(false);
+      if(aiController===controller){
+        aiController=null;
+        if(!closed)thinking.set(false);
+      }
     }
   }
 
@@ -966,19 +1217,22 @@ export function createPetStore(options:CreatePetStoreOptions){
   }):Promise<void>{
     const content=payload.content.trim();
     if(closed || !content)return;
+    noteLocalActivity();
     sim.applySignal({kind:'feed'});
     void audio.play('chirp');
     if(untracked(isOffline)){
       showBubble({text:'嚼嚼嚼，离线也收到这份投喂啦。',mood:'affectionate',kind:'feed'},5500);
       return;
     }
+    const reqMachineKey=untracked(activeMachineKey);
+    const req=untracked(activeRequest);
     const controller=startAiRequest();
     thinking.set(true);
     error.set('');
     try{
       const root=untracked(activeRepo);
       const reqId=untracked(activeRequirement);
-      const raw=await request<unknown>(
+      const raw=await req<unknown>(
         PET_ROUTES.feed,
         {
           ...(root?{root}:{}),
@@ -991,7 +1245,7 @@ export function createPetStore(options:CreatePetStoreOptions){
         },
         {signal:controller.signal}
       );
-      if(closed || controller.signal.aborted)return;
+      if(closed || controller.signal.aborted || untracked(activeMachineKey)!==reqMachineKey)return;
       const res=normalizePetFeedResponse(raw);
       if(!res)return;
       sim.applySignal({kind:'ai_intent',mood:res.mood,pose:'celebrate'});
@@ -1003,11 +1257,13 @@ export function createPetStore(options:CreatePetStoreOptions){
         quoteRef:res.quoteRef
       },9500);
     }catch(err){
-      if(closed || controller.signal.aborted || isAbortError(err))return;
+      if(closed || controller.signal.aborted || isAbortError(err) || untracked(activeMachineKey)!==reqMachineKey)return;
       error.set(formatAccessError(err,'投喂互动失败') || '投喂互动失败');
     }finally{
-      if(aiController===controller)aiController=null;
-      if(!closed)thinking.set(false);
+      if(aiController===controller){
+        aiController=null;
+        if(!closed)thinking.set(false);
+      }
     }
   }
 
@@ -1024,13 +1280,150 @@ export function createPetStore(options:CreatePetStoreOptions){
     const bridge=options.bridge?.();
     if(!bridge)return;
     const root=gift.root || untracked(activeRepo);
-    if(gift.filePath && bridge.onJumpToSource){
-      bridge.onJumpToSource({root,path:gift.filePath,line:gift.line??undefined});
-      return;
+    const targetKind=gift.targetKind??(gift.filePath?'source':null);
+    if(targetKind==='source'){
+      const path=gift.filePath || gift.targetId || '';
+      if(path && bridge.onJumpToSource){
+        bridge.onJumpToSource({root,path,line:gift.line??undefined});
+        return;
+      }
+    }else if(targetKind==='canvas'){
+      if(gift.targetId && bridge.onJumpToCanvas){
+        bridge.onJumpToCanvas({
+          root,
+          canvasId:gift.targetId,
+          ...(gift.targetRequirement?{requirement:gift.targetRequirement}:{})
+        });
+        return;
+      }
+    }else if(targetKind==='board'){
+      const postId=gift.targetId?Number(gift.targetId):NaN;
+      if(Number.isFinite(postId) && postId>0 && bridge.onJumpToBoardPost){
+        bridge.onJumpToBoardPost({
+          root,
+          postId:Math.trunc(postId),
+          ...(gift.targetRequirement?{requirement:gift.targetRequirement}:{})
+        });
+        return;
+      }
+    }else if(targetKind==='memory'){
+      if(bridge.onOpenRepoMemory){
+        bridge.onOpenRepoMemory({
+          root,
+          ...(gift.targetId?{memoryId:gift.targetId}:{})
+        });
+        return;
+      }
     }
     if(root && bridge.onOpenSession){
-      bridge.onOpenSession({root});
+      bridge.onOpenSession({
+        root,
+        ...(gift.targetRequirement?{requirement:gift.targetRequirement}:{})
+      });
     }
+  }
+
+  function promoteGiftToMemory(gift:PetGift){
+    ackGift(gift.id);
+    const bridge=options.bridge?.();
+    if(!bridge?.onOpenRepoMemory)return;
+    const root=gift.root || untracked(activeRepo);
+    if(!root)return;
+    const lines:string[]=[gift.note.trim()];
+    if(gift.filePath){
+      lines.push('',`相关位置：\`${gift.line?`${gift.filePath}:${gift.line}`:gift.filePath}\``);
+    }
+    if(gift.quoteText && gift.quoteText.trim() && gift.quoteText.trim()!==gift.note.trim()){
+      lines.push('',`> ${gift.quoteText.trim().replace(/\r?\n/g,'\n> ')}`);
+    }
+    const prefill:PetMemoryPrefill={
+      kind:memoryKindForGift(gift),
+      title:gift.title.trim() || '猫灵发现摘录',
+      body:lines.join('\n').trim(),
+      tags:['pet-gift',gift.kind],
+      pinned:false,
+      sourceLabel:`猫灵纸条 · ${gift.title}`
+    };
+    // Strictly read-only: only opens RepoMemoryDialog in prefilled create mode for human confirmation.
+    bridge.onOpenRepoMemory({root,prefill});
+  }
+
+  async function recordRetroMilestone(input:PetRetroMilestoneInput):Promise<boolean>{
+    if(closed || untracked(isOffline) || !untracked(enabled))return false;
+    const reqId=input.requirement.trim();
+    const root=input.root.trim() || untracked(activeRepo);
+    if(!reqId || !root)return false;
+    const milestoneKey=`retro:${reqId}`;
+    const dedupKey=`${untracked(activeMachineKey)}::${milestoneKey}`;
+    if(recordedRetroMilestones.has(dedupKey))return true;
+    const shortTitle=input.title.trim().slice(0,28) || '本次会话';
+    const dur=formatShortDuration(input.wallMs);
+    const taskPart=input.taskCount>0
+      ? `，${input.succeededTasks}/${input.taskCount} 项任务收官`
+      : '';
+    const text=`完成「${shortTitle}」复盘${taskPart}，用时 ${dur}。`;
+    const ok=await submitInteract(
+      'diary_milestone',
+      {
+        requirement:reqId,
+        milestoneKey,
+        text,
+        mood:'proud'
+      },
+      false,
+      root
+    );
+    if(ok && !closed){
+      recordedRetroMilestones.add(dedupKey);
+    }
+    return ok;
+  }
+
+  function inspectWispTask(taskId:string){
+    const trimmed=taskId.trim();
+    if(!trimmed)return;
+    const bridge=options.bridge?.();
+    if(!bridge?.onInspectTask)return;
+    const root=untracked(activeRepo);
+    const reqId=untracked(activeRequirement);
+    bridge.onInspectTask({
+      root,
+      ...(reqId?{requirement:reqId}:{}),
+      taskId:trimmed
+    });
+  }
+
+  function startToy(kind:PetToyKind,pos?:{x:number;y:number}){
+    if(closed || !untracked(enabled) || untracked(reduceMotion))return;
+    noteLocalActivity();
+    sim.applySignal({
+      kind:'toy_start',
+      pose:kind,
+      ...(pos?{targetX:pos.x,targetY:pos.y}:{})
+    });
+    void audio.play('chirp');
+  }
+
+  function moveToy(x:number,y:number){
+    if(closed || !untracked(enabled))return;
+    noteLocalActivity();
+    sim.applySignal({kind:'toy_move',targetX:x,targetY:y});
+  }
+
+  function tossToy(impulseX:number,impulseY:number,pos?:{x:number;y:number}){
+    if(closed || !untracked(enabled))return;
+    noteLocalActivity();
+    sim.applySignal({
+      kind:'toy_toss',
+      impulseX,
+      impulseY,
+      ...(pos?{targetX:pos.x,targetY:pos.y}:{})
+    });
+    void audio.play('chirp');
+  }
+
+  function stopToy(){
+    sim.applySignal({kind:'toy_stop'});
   }
 
   function quoteGiftToComposer(gift:PetGift){
@@ -1065,18 +1458,21 @@ export function createPetStore(options:CreatePetStoreOptions){
   }
 
   function pet(){
+    noteLocalActivity();
     sim.applySignal({kind:'pet'});
     void audio.play('purr');
     sendInteract('pet');
   }
 
   function poke(){
+    noteLocalActivity();
     sim.applySignal({kind:'poke'});
     void audio.play('chirp');
     sendInteract('poke');
   }
 
   function startDrag(x:number,y:number){
+    noteLocalActivity();
     sim.applySignal({kind:'drag_start',targetX:x,targetY:y});
     sendInteract('drag');
   }
@@ -1131,6 +1527,7 @@ export function createPetStore(options:CreatePetStoreOptions){
   }
 
   function setPointer(x:number,y:number,active:boolean){
+    if(active)noteLocalActivity();
     sim.setPointer(x,y,active);
   }
 
@@ -1187,9 +1584,49 @@ export function createPetStore(options:CreatePetStoreOptions){
     }
   }
 
-  if(typeof request.subscribe==='function'){
-    stopSubscribe=request.subscribe(onTopicChange);
-  }
+  // Dynamically bind to the active federated machine's RPC transport and pet change topic.
+  effect(()=>{
+    const machineKey=activeMachineKey();
+    const req=activeRequest();
+    untracked(()=>{
+      stopSubscribe?.();
+      stopSubscribe=null;
+      if(typeof req.subscribe==='function'){
+        stopSubscribe=req.subscribe(topic=>{
+          if(closed || untracked(activeMachineKey)!==machineKey)return;
+          onTopicChange(topic);
+        });
+      }
+      if(subscribedMachineKey && subscribedMachineKey!==machineKey){
+        loadVersion++;
+        saveSeq++;
+        loadController?.abort();
+        loadController=null;
+        aiController?.abort();
+        aiController=null;
+        dismissBubble();
+        sim.applySignal({kind:'toy_stop'});
+        dirty=true;
+        batch(()=>{
+          loading.set(false);
+          saving.set(false);
+          thinking.set(false);
+          foraging.set(false);
+          loaded.set(false);
+          impression.set(null);
+          gifts.set([]);
+          diary.set([]);
+          error.set('');
+          winStreak.set(0);
+          failStreak.set(0);
+        });
+        if(!untracked(isOffline) || isMobile){
+          void load(true);
+        }
+      }
+      subscribedMachineKey=machineKey;
+    });
+  });
 
   function openInteraction(tab?:PetInteractionTab){
     if(tab)interactionTab.set(tab);
@@ -1198,6 +1635,7 @@ export function createPetStore(options:CreatePetStoreOptions){
 
   function closeInteraction(){
     interactionOpen.set(false);
+    unregisterAvoidZone('pet-sheet');
   }
 
   // Sync focus posture and reduced-motion changes into simulation engine.
@@ -1208,8 +1646,9 @@ export function createPetStore(options:CreatePetStoreOptions){
     untracked(syncSimConfig);
   });
 
-  // React to repo switching and online/offline transitions.
+  // React to repo switching, machine switching, and online/offline transitions.
   effect(()=>{
+    const machineKey=activeMachineKey();
     const root=activeRepo();
     const offline=isOffline();
     untracked(()=>{
@@ -1224,7 +1663,13 @@ export function createPetStore(options:CreatePetStoreOptions){
       }
       dirty=true;
       void load(true).then(()=>{
-        if(closed || !root || untracked(activeRepo)!==root || untracked(isOffline))return;
+        if(
+          closed
+          || !root
+          || untracked(activeMachineKey)!==machineKey
+          || untracked(activeRepo)!==root
+          || untracked(isOffline)
+        )return;
         if(!untracked(enabled) || untracked(focusMode)!=='active' || untracked(foraging))return;
         const last=untracked(impression)?.lastForageAt??0;
         if(Date.now()-last>AUTO_FORAGE_INTERVAL_MS){
@@ -1238,13 +1683,14 @@ export function createPetStore(options:CreatePetStoreOptions){
   effect(()=>{
     const repoStore=options.repo?.();
     if(!repoStore)return;
+    const machineKey=repoStore.peerId || 'local';
     const root=repoStore.activeRepo();
     const req=repoStore.selectedRequirement();
     const tasks=repoStore.enabledSessionTasks();
     const posts=repoStore.boardPosts();
     const canvases=repoStore.canvases();
     untracked(()=>{
-      const sessionKey=`${root}::${req?.id??''}`;
+      const sessionKey=`${machineKey}::${root}::${req?.id??''}`;
       if(sessionKey!==prevSessionKey){
         prevSessionKey=sessionKey;
         prevTaskStates.clear();
@@ -1384,6 +1830,10 @@ export function createPetStore(options:CreatePetStoreOptions){
       clearInterval(lateNightTimer);
       lateNightTimer=undefined;
     }
+    if(eyeCareTimer!==undefined){
+      clearInterval(eyeCareTimer);
+      eyeCareTimer=undefined;
+    }
     loadController?.abort();
     loadController=null;
     aiController?.abort();
@@ -1397,19 +1847,22 @@ export function createPetStore(options:CreatePetStoreOptions){
     nativeBacked:sim.nativeBacked,
     audioAvailable:audio.available,
     config,profile,equippedAccessories,impression,gifts,unackedGifts,unackedGiftCount,diary,
-    frame,bubble,interactionOpen,interactionTab,escaped,fullscreenDuck,hideInCapture,nudgeTarget,desktopSensor,
+    frame,activeToy,bubble,whisperHistory,wispMetaById,
+    interactionOpen,interactionTab,escaped,fullscreenDuck,hideInCapture,eyeCareEnabled,nudgeTarget,desktopSensor,
     winStreak,failStreak,isLateNight,
     loading,saving,thinking,foraging,exportingCanvas,loaded,error,
-    activeRepo,activeRequirement,offline:isOffline,reduceMotion,focusMode,enabled,visible,
-    load,onTopicChange,configure,setFocusMode,cycleFocusMode,setEscaped,setHideInCapture,previewSound,
+    activeMachineKey,activeRepo,activeRequirement,offline:isOffline,reduceMotion,focusMode,enabled,visible,
+    load,onTopicChange,configure,setFocusMode,cycleFocusMode,setEscaped,setHideInCapture,setEyeCareEnabled,previewSound,
     renamePet,equipAccessories,toggleAccessory,deleteGift,clearAckedGifts,deleteDiaryEntry,exportDigestToCanvas,
     configureViewport,registerLandmark,unregisterLandmark,setLandmarks,
     registerAvoidZone,unregisterAvoidZone,setAvoidZones,setPointer,
     signalEngine,step,pollDesktopSensor,triggerNudge,
     pet,poke,startDrag,moveDrag,toss,
-    whisper,feed,forage,think,ackGift,cancelAi,
+    startToy,moveToy,tossToy,stopToy,
+    whisper,clearWhisperHistory,feed,forage,think,ackGift,cancelAi,
     dismissBubble,openInteraction,closeInteraction,
-    jumpToGift,quoteGiftToComposer,applyBubbleDraft,
+    jumpToGift,promoteGiftToMemory,quoteGiftToComposer,applyBubbleDraft,
+    inspectWispTask,recordRetroMilestone,
     dispose
   };
 }
