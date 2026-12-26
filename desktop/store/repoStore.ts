@@ -813,7 +813,7 @@ export function createRepoStore(options:{
     mobile,openNotification:nav.openNotification,pickStatus:attachments.pickStatus,cancelPick:attachments.cancelPick,readOnly,disconnected:isDisconnected,busy,discussing,agents,setAgents,editAgentOptions,
     addRepoOpen:snapshotSync.addRepoOpen,setAddRepoOpen:snapshotSync.setAddRepoOpen,
     addRepoPath:snapshotSync.addRepoPath,setAddRepoPath:snapshotSync.setAddRepoPath,
-    actionBusy,repoLoading:snapshotSync.repoLoading,adding:snapshotSync.adding,addRepoError:snapshotSync.addRepoError,addRepoLoading:snapshotSync.addRepoLoading,openAddRepoDialog:snapshotSync.openAddRepoDialog,submitAddRepo:snapshotSync.submitAddRepo,pickAndOpenRepo:snapshotSync.pickAndOpenRepo,
+    actionBusy,repoLoading:snapshotSync.repoLoading,repoError:snapshotSync.repoError,adding:snapshotSync.adding,addRepoError:snapshotSync.addRepoError,addRepoLoading:snapshotSync.addRepoLoading,openAddRepoDialog:snapshotSync.openAddRepoDialog,submitAddRepo:snapshotSync.submitAddRepo,pickAndOpenRepo:snapshotSync.pickAndOpenRepo,
     workspacesRepo,workspacesError:nav.workspacesError,openWorkspaces:nav.openWorkspaces,closeWorkspaces:nav.closeWorkspaces,activeInspector:nav.activeInspector,previousInspector:nav.previousInspector,inspectorAnimatedSeq:nav.inspectorAnimatedSeq,diffExpanded:nav.diffExpanded,
     diffFilePickerOpen:nav.diffFilePickerOpen,setDiffFilePickerOpen:nav.setDiffFilePickerOpen,
     openWideDiff:nav.openWideDiff,closeWideDiff:nav.closeWideDiff,

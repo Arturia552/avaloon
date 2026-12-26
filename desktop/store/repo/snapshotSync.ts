@@ -321,6 +321,21 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
     await saving;
   }
 
+  const repoErrors=signal<Record<string,string>>({});
+  function clearRepoError(root:string){
+    const current=untracked(repoErrors);
+    if(!(root in current))return;
+    const next={...current};
+    delete next[root];
+    repoErrors.set(next);
+  }
+  function setRepoError(root:string,message:string){
+    if(!root || !message)return;
+    const current=untracked(repoErrors);
+    if(current[root]===message)return;
+    repoErrors.set({...current,[root]:message});
+  }
+
   function storeSnapshot(root:string,next:RepoSnapshot,syncNative=false){
     if(isClosed() || ((mobile || isRemotePeer) && !repos().includes(root)))return;
     const prev=snapshots()[root];
@@ -366,6 +381,7 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
       && !!deps.activeInspector() && deps.activeInspector()?.kind!=='source';
     batch(()=>{
       snapshots.set({...snapshots(),[root]:next});
+      clearRepoError(root);
       if(closeHiddenInspector)deps.closeInspector();
       if(remainingAnswers)answeredQuestions.set(remainingAnswers);
       if(removedReqIds){
@@ -407,13 +423,37 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
     if(!listedOnly)return readRepoMeta(dir,false);
     const pending=repoReads.get(dir);
     if(pending && (!mobile || pending.gen===getConnectionGen()))return pending.read;
-    const read:Promise<RepoSnapshot>=readRepoMeta(dir,true).finally(()=>{
-      if(repoReads.get(dir)?.read!==read)return;
-      repoReads.delete(dir);
+    const gen=getConnectionGen();
+    const read:Promise<RepoSnapshot>=readRepoMeta(dir,true).then(
+      value=>{
+        if(repoReads.get(dir)?.read===read){
+          repoReads.delete(dir);
+          loadingRoots.set([...repoReads.keys()]);
+        }
+        return value;
+      },
+      e=>{
+        if(repoReads.get(dir)?.read===read){
+          repoReads.delete(dir);
+          batch(()=>{
+            if(!isClosed()){
+              const message=formatAccessError(e);
+              const skipRemoteDisconnect=(mobile || isRemotePeer) && (networkOffline() || isDisconnectError(e,message));
+              if(!isStaleMobileDisconnect(gen,e,message) && !skipRemoteDisconnect && (repos().includes(dir) || dir===activeRepo())){
+                setRepoError(dir,message);
+              }
+            }
+            loadingRoots.set([...repoReads.keys()]);
+          });
+        }
+        throw e;
+      }
+    );
+    repoReads.set(dir,{gen,read});
+    batch(()=>{
+      clearRepoError(dir);
       loadingRoots.set([...repoReads.keys()]);
     });
-    repoReads.set(dir,{gen:getConnectionGen(),read});
-    loadingRoots.set([...repoReads.keys()]);
     return read;
   }
   async function readRepoMeta(dir:string,listedOnly:boolean){
@@ -531,10 +571,12 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
     const prevRepos=repos();
     const prevSnapshots=snapshots();
     const prevExpanded=expandedRepos();
+    const prevErrors=untracked(repoErrors);
     const reposChanged=prevRepos.length!==nextList.length || prevRepos.some((root,i)=>root!==nextList[i]);
     if(mobile && reposChanged)deps.pruneDrafts(nextList);
     let nextSnapshots:Record<string,RepoSnapshot>|undefined;
     let nextExpanded:Record<string,boolean>|undefined;
+    let nextErrors:Record<string,string>|undefined;
     let removedReqIds:string[]|undefined;
     const removedRoots=reposChanged?prevRepos.filter(root=>!nextList.includes(root)):[];
     for(const root of removedRoots){
@@ -549,6 +591,10 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
       if(root in prevExpanded){
         nextExpanded??={...prevExpanded};
         delete nextExpanded[root];
+      }
+      if(root in prevErrors){
+        nextErrors??={...prevErrors};
+        delete nextErrors[root];
       }
       fullProjectedRoots.delete(root);
       if(isSnapshotStoreUsable())currentSnapshotStore().removeRepo(machineId,root);
@@ -578,11 +624,12 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
       nextExpanded[fallback]=true;
     }
     const clearWorkspaces=!!workspacesRepo() && !nextList.includes(workspacesRepo());
-    if(reposChanged || nextSnapshots || nextExpanded || clearWorkspaces || wasActive || initPrimary){
+    if(reposChanged || nextSnapshots || nextExpanded || nextErrors || clearWorkspaces || wasActive || initPrimary){
       batch(()=>{
         if(reposChanged)repos.set(nextList);
         if(nextSnapshots)snapshots.set(nextSnapshots);
         if(nextExpanded)expandedRepos.set(nextExpanded);
+        if(nextErrors)repoErrors.set(nextErrors);
         if(removedRoots.length){
           if(removedReqIds)deps.pruneCandidateUiStates(removedReqIds);
           if(mobile){
@@ -902,6 +949,7 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
     getMobileSynced:()=>mobileSynced,
     loadingRoots,
     repoLoading:(root:string)=>loadingRoots().includes(root),
+    repoError:(root:string)=>root?repoErrors()[root]??'':'',
     loadRepoMeta,
     refreshWorkspace,
     addRepoOpen,

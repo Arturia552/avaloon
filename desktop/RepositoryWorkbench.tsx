@@ -14,8 +14,9 @@ import {requirementActivity} from './components/inspectorShared';
 import {RepoTerminal} from './components/RepoTerminal';
 import {ToolbarTitle} from './components/ToolbarTitle';
 import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
+import {RepositoryLoadState} from './components/RepositoryLoadState';
 import {
-  isRequirementActive,repoBasename,
+  isDisconnectErrorMessage,isRequirementActive,repoBasename,
   type BoardPost,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
 } from './store/repoStore';
 import type {RepoMemoryTab} from './store/repoMemoryStore';
@@ -488,6 +489,16 @@ export function RepositoryWorkbench(p:{
     if(!raw)return {first:'',hasDetail:false,raw:''};
     const lines=raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
     return {first:lines[0]||raw,hasDetail:lines.length>1 || raw.length>140,raw};
+  });
+  const showStatusNotice=computed(()=>{
+    const raw=r.status().trim();
+    if(!raw)return false;
+    if(!repo() && !!r.activeRepo()){
+      const openErr=r.repoError(r.activeRepo()).trim();
+      if(openErr && raw===openErr)return false;
+      if((r.mobile || r.isRemotePeer) && isDisconnectErrorMessage(raw))return false;
+    }
+    return true;
   });
   const currentDiscussion=computed(()=>r.messages().at(-1)?.discussion);
   const mobileIslandSize=()=>mobileTouchSize()??44;
@@ -985,7 +996,7 @@ export function RepositoryWorkbench(p:{
               <IconButton size="md" touch={p.compact()} icon="arrowLeft" label="返回对话" hint="退出宽屏审查 (Esc)" onPress={r.closeWideDiff}/>
             </If>
           </View>
-          <If when={!!r.status()}>
+          <If when={showStatusNotice()}>
             <View style={{marginTop:space.sm,marginHorizontal:gutter()}}>
               {renderStatusNotice()}
             </View>
@@ -998,23 +1009,14 @@ export function RepositoryWorkbench(p:{
           <MotionScope active={baseMotionActive}>
             <View class="flex-1" style={{position:'relative',minHeight:0}}>
               <If when={!!r.activeRepo()} else={<RepositoryWelcome/>}>
-                <View class="flex-1 items-center justify-center p-6" style={{minHeight:0,paddingTop:headerHeight()+space.xxl}}>
-                  <View class="items-center gap-3" style={{maxWidth:chatLayout.column,width:'100%'}}>
-                    <Text role="header" accessibilityLevel={2} class={`${typeClass.display} text-foreground`} style={{textAlign:'center'}}>
-                      {r.repoLoading(r.activeRepo())?'正在读取仓库':'无法打开仓库'}
-                    </Text>
-                    <Text class={captionClass} style={{textAlign:'center',maxWidth:460}}>
-                      {r.activeRepo()+(r.repoLoading(r.activeRepo())?'':'\n请确认目录存在且是有效的 Git 仓库，或稍后重试。')}
-                    </Text>
-                    <View class={p.compact()?'w-full items-stretch gap-2 pt-1':'flex-row items-center justify-center gap-2 pt-1'}
-                      style={p.compact()?{maxWidth:320}:undefined}>
-                      <Action variant="primary" size={p.compact()?'lg':'md'} centered touch={p.compact()} fullWidth={p.compact()} label="重新连接仓库" busy={r.repoLoading(r.activeRepo())} busyLabel="正在连接仓库" onPress={()=>void r.selectRequirement(r.activeRepo(),r.requirement())}/>
-                      <If when={!r.mobile}>
-                        <Action variant="ghost" size="md" centered touch={p.compact()} fullWidth={p.compact()} label="添加本地仓库" onPress={r.openAddRepoDialog}/>
-                      </If>
-                    </View>
-                  </View>
-                </View>
+                <RepositoryLoadState
+                  repo={r}
+                  compact={p.compact}
+                  showRail={p.showRail}
+                  headerHeight={headerHeight}
+                  onToggleRail={p.onToggleRail}
+                  remoteStatus={p.remoteStatus}
+                  onRemoteSettings={p.onRemoteSettings}/>
               </If>
             </View>
           </MotionScope>
@@ -1070,7 +1072,7 @@ export function RepositoryWorkbench(p:{
           </View>
         </If>
 
-        <If when={r.mobile && !!r.status() && !mobileTerminalOpen()}>
+        <If when={r.mobile && showStatusNotice() && !mobileTerminalOpen()}>
           <View style={{position:'absolute',top:headerHeight()+space.sm,left:gutter(),right:gutter(),zIndex:25,pointerEvents:'box-none'}}>
             {renderStatusNotice()}
           </View>

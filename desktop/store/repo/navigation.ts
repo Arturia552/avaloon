@@ -85,7 +85,7 @@ export function createNavigationController(deps:NavigationDeps){
     });
     if(needsLoad){
       try{await deps.loadRepoMeta(root);}
-      catch(e){if(visit===navigation)setStatus(formatAccessError(e));return;}
+      catch(e){if(visit===navigation && snapshots()[root])setStatus(formatAccessError(e));return;}
     }
     if(isClosed() || visit!==navigation || activeRepo()!==root || requirement()!==rid)return;
     void deps.persistLastRepo(root);
