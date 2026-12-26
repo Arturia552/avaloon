@@ -4,6 +4,7 @@ mod apk;
 mod cache;
 mod connection;
 mod lan_discovery;
+mod pet_engine;
 mod qr;
 mod remote_client;
 mod session;
@@ -538,6 +539,7 @@ fn native(registry: &mut Registry) {
     registry.class::<text_engine::SkillCatalog>();
     registry.class::<snapshot_engine::FederationSnapshotStore>();
     registry.class::<terminal_engine::TerminalClientEngine>();
+    registry.class::<pet_engine::PetSimulationEngine>();
 }
 
 #[cfg(test)]

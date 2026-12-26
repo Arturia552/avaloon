@@ -1,11 +1,24 @@
 import {ErrorBoundary,mount,Text,View} from 'nsh';
+import * as mobileNative from 'workbench-mobile-native';
 import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine} from 'workbench-mobile-native';
-import {registerNativeEngines} from '../shared/nativeEngines';
+import {registerNativeEngines,type NativePetSimulationEngineConstructor} from '../shared/nativeEngines';
 import {Action,captionClass,headingClass,restoreAppFontScale,space} from '../shared/ui';
 import {MobileShell} from './MobileShell';
 import {createTextShares} from './TextShares';
 
-registerNativeEngines({DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine});
+const petMobileNative=mobileNative as typeof mobileNative & {
+  PetSimulationEngine?:NativePetSimulationEngineConstructor;
+};
+registerNativeEngines({
+  DiffIndex,
+  FederationSnapshotStore,
+  SkillCatalog,
+  SnapshotEngine,
+  TerminalClientEngine,
+  TerminalKeyEncoder,
+  TextEngine,
+  PetSimulationEngine:petMobileNative.PetSimulationEngine
+});
 
 mount(()=>{
   void restoreAppFontScale();

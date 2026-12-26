@@ -1,0 +1,409 @@
+import {
+  PanResponder,
+  Text,
+  View,
+  cleanup,
+  computed,
+  effect,
+  keyboardFrame,
+  lifecycle,
+  platform,
+  safeArea,
+  signal,
+  untracked,
+  type ContextMenuEvent,
+  type PressEvent
+} from 'nsh';
+import {Button} from 'nsh/base';
+import {Menu as DesktopMenu,isAvailable as desktopAvailable,type MenuItem} from 'nsh/desktop';
+import {
+  petFocusModeLabel,
+  type PetFeedKind,
+  type PetFocusMode
+} from '../../shared/pet';
+import {
+  Action,
+  Glyph,
+  IconButton,
+  StatusDot,
+  color,
+  focusRingClass,
+  hapticImpact,
+  hapticNotify,
+  hapticSelection,
+  popupSurface,
+  pressScale,
+  pressTransition,
+  radius,
+  softShadow,
+  space,
+  typeClass,
+  typeScale,
+  withAlpha
+} from '../../shared/ui';
+import {
+  PET_SPRITE_ANCHOR_X,
+  PET_SPRITE_ANCHOR_Y,
+  PET_SPRITE_SIZE,
+  PetSprite,
+  PetTrailCanvas
+} from '../../shared/ui/PetCanvas';
+import type {PetStore} from '../store/petStore';
+
+export type PetStageOverlayProps={
+  store:PetStore;
+  /** Temporarily suspends in-app rendering/stepping (for example while escaped into Windows floating window). */
+  suspended?:()=>boolean;
+  /** Explicit mobile soft keyboard height override when hosted inside a custom mobile container. */
+  keyboardHeight?:()=>number;
+  /** Optional callback to toggle Windows desktop break-out floating window from context menu. */
+  onToggleEscape?:()=>void;
+};
+
+const HITBOX_W=72;
+const HITBOX_H=70;
+const BUBBLE_MAX_W=272;
+
+function extractFeedFromDrag(value:unknown):{
+  kind:PetFeedKind;
+  content:string;
+  filePath?:string;
+  lineStart?:number;
+  lineEnd?:number;
+}|null{
+  if(typeof value==='string'){
+    const text=value.trim();
+    return text?{kind:'text',content:text}:null;
+  }
+  if(!value || typeof value!=='object' || Array.isArray(value))return null;
+  const rec=value as Record<string,unknown>;
+  const rawText=typeof rec.text==='string'
+    ? rec.text
+    : typeof rec.content==='string'
+      ? rec.content
+      : typeof rec.label==='string'
+        ? rec.label
+        : '';
+  const path=typeof rec.path==='string'
+    ? rec.path
+    : typeof rec.filePath==='string'
+      ? rec.filePath
+      : undefined;
+  const start=typeof rec.startLine==='number'
+    ? rec.startLine
+    : typeof rec.lineStart==='number'
+      ? rec.lineStart
+      : undefined;
+  const end=typeof rec.endLine==='number'
+    ? rec.endLine
+    : typeof rec.lineEnd==='number'
+      ? rec.lineEnd
+      : undefined;
+  const content=(rawText || path || '').trim();
+  if(!content)return null;
+  const isDiff=Boolean(rec.side) || content.includes('\n@@ ') || content.startsWith('diff --git');
+  const kind:PetFeedKind=isDiff?'diff':path?'code':'text';
+  return {kind,content,filePath:path,lineStart:start,lineEnd:end};
+}
+
+/** Transparent box-none in-app roaming stage hosting the procedural cat, WGSL aurora, Swarm Wisps, and bubbles. */
+export function PetStageOverlay(p:PetStageOverlayProps){
+  const stageWidth=signal(0);
+  const stageHeight=signal(0);
+  const feedHover=signal(false);
+  const dragging=signal(false);
+  let dragStartX=0;
+  let dragStartY=0;
+  let disposed=false;
+  cleanup(()=>{disposed=true;});
+
+  const isSuspended=computed(()=>Boolean(p.suspended?.()));
+  const active=computed(()=>p.store.visible() && !isSuspended());
+  const isMobile=!platform.desktop;
+
+  effect(()=>{
+    const w=stageWidth();
+    const h=stageHeight();
+    if(w<=0 || h<=0)return;
+    const insets=safeArea();
+    const kb=p.keyboardHeight?p.keyboardHeight():keyboardFrame().height;
+    untracked(()=>{
+      p.store.configureViewport({
+        viewportWidth:w,
+        viewportHeight:h,
+        safeTop:isMobile?insets.top:0,
+        safeBottom:isMobile?insets.bottom:0,
+        keyboardHeight:isMobile?Math.max(0,kb):0,
+        isMobile
+      });
+    });
+  });
+
+  effect(()=>{
+    if(!active() || lifecycle()!=='active')return;
+    let cancelled=false;
+    let rafId:number|undefined;
+    let lastTime=performance.now();
+
+    const tick=(now:number)=>{
+      if(cancelled || disposed)return;
+      const dt=Math.max(0,Math.min(50,now-lastTime));
+      lastTime=now;
+      untracked(()=>{p.store.step(dt);});
+      rafId=requestAnimationFrame(tick);
+    };
+    rafId=requestAnimationFrame(tick);
+    return ()=>{
+      cancelled=true;
+      cancelAnimationFrame(rafId);
+    };
+  });
+
+  const panResponder=PanResponder.create({
+    onStartShouldSetPanResponder:()=>false,
+    onMoveShouldSetPanResponder:(_e,g)=>Math.hypot(g.dx,g.dy)>8,
+    onPanResponderGrant:()=>{
+      dragging.set(true);
+      const cur=untracked(p.store.frame);
+      dragStartX=cur.x;
+      dragStartY=cur.y;
+      hapticSelection();
+      p.store.startDrag(dragStartX,dragStartY);
+    },
+    onPanResponderMove:(_e,g)=>{
+      p.store.moveDrag(dragStartX+g.dx,dragStartY+g.dy);
+    },
+    onPanResponderRelease:(_e,g)=>{
+      dragging.set(false);
+      hapticImpact('light');
+      p.store.toss(g.vx,g.vy);
+    },
+    onPanResponderTerminate:()=>{
+      dragging.set(false);
+      p.store.toss(0,0);
+    }
+  });
+
+  function handlePress(e:PressEvent){
+    if(untracked(dragging))return;
+    if(e.clickCount>=2){
+      hapticSelection();
+      p.store.openInteraction('whisper');
+      return;
+    }
+    hapticImpact('soft');
+    p.store.pet();
+  }
+
+  function handleLongPress(){
+    if(untracked(dragging))return;
+    hapticSelection();
+    p.store.openInteraction('whisper');
+  }
+
+  function handleContextMenu(e:ContextMenuEvent){
+    if(!desktopAvailable)return;
+    const mode=untracked(p.store.focusMode);
+    const modeItem=(target:PetFocusMode):MenuItem=>({
+      label:petFocusModeLabel(target),
+      checked:mode===target,
+      onSelect:()=>p.store.setFocusMode(target)
+    });
+    const items:(MenuItem|false)[]=[
+      {label:'打开耳语与猫灵手账',onSelect:()=>p.store.openInteraction('whisper')},
+      {label:'查看叼回的纸条',onSelect:()=>p.store.openInteraction('gifts')},
+      {label:'派猫灵去仓库溜达',disabled:untracked(p.store.foraging) || !untracked(p.store.activeRepo),onSelect:()=>void p.store.forage(true)},
+      {type:'separator'},
+      modeItem('active'),
+      modeItem('edge'),
+      modeItem('hidden'),
+      !!p.onToggleEscape && {type:'separator'},
+      !!p.onToggleEscape && {
+        label:untracked(p.store.escaped)?'回到 Avalonz 窗内':'破壁跃出到桌面悬浮',
+        onSelect:()=>p.onToggleEscape?.()
+      }
+    ];
+    void DesktopMenu.popup(items,e.pagePosition);
+  }
+
+  function handleDropValue(value:unknown){
+    feedHover.set(false);
+    const payload=extractFeedFromDrag(value);
+    if(!payload)return;
+    hapticNotify('success');
+    void p.store.feed(payload);
+  }
+
+  function handleFileDrop(e:{uris:string[];links:string[];files:{name:string;type:string;size:number}[]}){
+    feedHover.set(false);
+    const firstFile=e.files[0];
+    const firstUri=e.uris[0];
+    const firstLink=e.links[0];
+    if(firstFile){
+      hapticNotify('success');
+      void p.store.feed({
+        kind:'file',
+        content:`投喂文件 ${firstFile.name} (${firstFile.type || 'unknown'}, ${firstFile.size} B)`,
+        filePath:firstFile.name
+      });
+      return;
+    }
+    if(firstUri){
+      const name=firstUri.split(/[\\/]/).pop() || firstUri;
+      hapticNotify('success');
+      void p.store.feed({kind:'file',content:`投喂本地文件 ${name}`,filePath:firstUri});
+      return;
+    }
+    if(firstLink){
+      hapticNotify('success');
+      void p.store.feed({kind:'text',content:`投喂链接 ${firstLink}`});
+    }
+  }
+
+  const bubblePos=computed(()=>{
+    const f=p.store.frame();
+    const w=Math.max(300,stageWidth());
+    const minTop=(isMobile?safeArea().top:0)+space.sm;
+    const left=Math.max(space.sm,Math.min(w-BUBBLE_MAX_W-space.sm,f.x-BUBBLE_MAX_W*0.5));
+    const top=Math.max(minTop,f.y-126);
+    return {left,top};
+  });
+
+  const giftPillPos=computed(()=>{
+    const f=p.store.frame();
+    const w=Math.max(300,stageWidth());
+    const pillW=108;
+    const left=Math.max(space.sm,Math.min(w-pillW-space.sm,f.x+24));
+    const top=Math.max(space.sm,f.y-64);
+    return {left,top};
+  });
+
+  return <If when={active()}>
+    <View testID="pet-stage-overlay"
+      onLayout={e=>{
+        const w=e.bounds.size.width;
+        const h=e.bounds.size.height;
+        if(w>0 && Math.abs(w-untracked(stageWidth))>0.5)stageWidth.set(w);
+        if(h>0 && Math.abs(h-untracked(stageHeight))>0.5)stageHeight.set(h);
+      }}
+      style={{
+        position:'absolute',
+        left:0,
+        top:0,
+        right:0,
+        bottom:0,
+        zIndex:28,
+        pointerEvents:'box-none'
+      }}>
+      <PetTrailCanvas
+        width={stageWidth}
+        height={stageHeight}
+        frame={p.store.frame}
+        paused={()=>!active() || lifecycle()!=='active'}/>
+
+      <View accessible={false}
+        style={{
+          position:'absolute',
+          left:p.store.frame().x-PET_SPRITE_ANCHOR_X,
+          top:p.store.frame().y-PET_SPRITE_ANCHOR_Y,
+          width:PET_SPRITE_SIZE,
+          height:PET_SPRITE_SIZE,
+          pointerEvents:'none'
+        }}>
+        <PetSprite
+          frame={p.store.frame}
+          accessories={()=>p.store.profile().accessories}
+          feedHover={feedHover}
+          paused={()=>!active() || lifecycle()!=='active'}/>
+      </View>
+
+      <View testID="pet-hitbox"
+        accessible
+        role="button"
+        accessibilityLabel={`${p.store.profile().name} 猫灵，点按抚摸，双击打开耳语与手账`}
+        panActivation={isMobile?{activeOffsetX:12,activeOffsetY:16}:undefined}
+        onPress={handlePress}
+        onLongPress={handleLongPress}
+        onContextMenu={handleContextMenu}
+        canDrop={v=>extractFeedFromDrag(v)!==null}
+        onDragEnter={()=>{feedHover.set(true);}}
+        onDragLeave={()=>{feedHover.set(false);}}
+        onDrop={e=>handleDropValue(e.value)}
+        onFileDragEnter={()=>{feedHover.set(true);}}
+        onFileDragLeave={()=>{feedHover.set(false);}}
+        onFileDrop={handleFileDrop}
+        {...panResponder.panHandlers}
+        style={{
+          position:'absolute',
+          left:p.store.frame().x-HITBOX_W*0.5,
+          top:p.store.frame().y-HITBOX_H+6,
+          width:HITBOX_W,
+          height:HITBOX_H,
+          pointerEvents:'auto'
+        }}/>
+
+      <If when={p.store.bubble()}>
+        {item=><View testID="pet-speech-bubble"
+          class="gap-1.5 px-3 py-2"
+          style={{
+            position:'absolute',
+            left:bubblePos().left,
+            top:bubblePos().top,
+            maxWidth:BUBBLE_MAX_W,
+            borderRadius:radius.popup,
+            ...popupSurface(),
+            pointerEvents:'auto'
+          }}>
+          <View class="flex-row items-start justify-between gap-2">
+            <View class="flex-1 flex-row items-start gap-1.5" style={{minWidth:0}}>
+              <View class="mt-1 shrink-0">
+                <StatusDot tone={item().kind==='alert'?'danger':item().kind==='gift'?'success':'primary'}/>
+              </View>
+              <Text class={`flex-1 ${typeClass.caption} text-foreground`} style={{minWidth:0}}>
+                {item().text}
+              </Text>
+            </View>
+            <IconButton icon="close" size="sm" compact iconSize={12} label="收起猫灵气泡" onPress={p.store.dismissBubble}/>
+          </View>
+          <If when={Boolean(item().draftSuggestion || item().quoteRef || item().giftId)}>
+            <View class="flex-row items-center justify-end gap-1.5 pt-0.5">
+              <If when={Boolean(item().giftId)}>
+                <Action size="sm" compact variant="tonal" label="查看纸条" onPress={()=>{
+                  p.store.dismissBubble();
+                  p.store.openInteraction('gifts');
+                }}/>
+              </If>
+              <If when={Boolean(item().draftSuggestion || item().quoteRef)}>
+                <Action size="sm" compact variant="primary" label="填入输入框" onPress={()=>p.store.applyBubbleDraft(item())}/>
+              </If>
+            </View>
+          </If>
+        </View>}
+      </If>
+
+      <If when={p.store.unackedGiftCount()>0 && p.store.focusMode()==='active' && !p.store.bubble()}>
+        <Button testID="pet-gift-pill"
+          accessibilityLabel={`猫灵叼回了 ${p.store.unackedGiftCount()} 张新纸条`}
+          activeStyle={pressScale()}
+          onPress={()=>{hapticSelection();p.store.openInteraction('gifts');}}
+          class={'flex-row items-center gap-1.5 px-2.5 py-1 rounded-full '+focusRingClass}
+          style={{
+            position:'absolute',
+            left:giftPillPos().left,
+            top:giftPillPos().top,
+            backgroundColor:withAlpha(color.paper,0.92),
+            borderWidth:1,
+            borderColor:color.tintAccentBorder,
+            boxShadow:softShadow(),
+            ...pressTransition(true),
+            pointerEvents:'auto'
+          }}>
+          <Glyph name="skill" size={12} tone="lead"/>
+          <Text class={`${typeClass.micro} font-semibold text-foreground`} style={typeScale.micro}>
+            {`纸条 ${p.store.unackedGiftCount()}`}
+          </Text>
+        </Button>
+      </If>
+    </View>
+  </If>;
+}

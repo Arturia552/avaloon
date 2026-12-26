@@ -260,7 +260,7 @@ fn schema_upgrades_131_to_132_persists_timeline_outputs_and_cascades_fts() -> Re
     let (keep_id, single_del_id, sess_del_id, proj_del_id) = st.write_silent(|db| {
         let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         assert_eq!(ver, crate::state::SCHEMA);
-        assert_eq!(crate::state::SCHEMA, 132);
+        assert_eq!(crate::state::SCHEMA, 133);
         assert_fk_clean(db)?;
 
         fresh_st.read(|fresh_db| {

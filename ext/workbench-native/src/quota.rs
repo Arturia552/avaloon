@@ -261,6 +261,18 @@ struct Session {
 }
 
 impl QuotaCache {
+    pub(crate) fn cached_low_quota(&self, threshold_percent: u8) -> bool {
+        let current = self.session.lock().expect("quota session lock");
+        let Some(session) = current.as_ref() else {
+            return false;
+        };
+        let cache = session.cache.lock().expect("quota cache lock");
+        cache
+            .quota
+            .as_ref()
+            .is_some_and(|quota| provider_quota_is_low(quota, threshold_percent))
+    }
+
     pub(crate) fn invalidate(&self) {
         let current = self.session.lock().expect("quota session lock");
         if let Some(session) = current.as_ref() {
@@ -543,6 +555,13 @@ pub(crate) struct AntigravityCache {
 }
 
 impl AntigravityCache {
+    pub(crate) fn cached_low_quota(&self, threshold_percent: u8) -> bool {
+        let latest = self.latest.lock().expect("Antigravity quota lock");
+        latest
+            .as_ref()
+            .is_some_and(|quota| provider_quota_is_low(quota, threshold_percent))
+    }
+
     pub(crate) fn new(events: tokio::sync::broadcast::Sender<String>) -> Self {
         Self {
             events,
@@ -822,6 +841,29 @@ pub(crate) async fn request_async(st: &Arc<State>, body: &Value) -> Result<Value
         }),
     );
     Ok(serde_json::to_value(snapshot(codex, agy))?)
+}
+
+fn provider_quota_is_low(quota: &ProviderQuota, threshold_percent: u8) -> bool {
+    match quota.status {
+        QuotaStatus::Ready => {
+            !quota.windows.is_empty()
+                && quota
+                    .windows
+                    .iter()
+                    .any(|w| w.remaining_percent <= threshold_percent)
+        }
+        QuotaStatus::Unauthenticated | QuotaStatus::NotInstalled => true,
+        QuotaStatus::ApiKey | QuotaStatus::Error => false,
+    }
+}
+
+/// Non-blocking check against cached provider quota snapshots for low-quota degradation.
+pub(crate) fn is_provider_low_quota(st: &State, provider: &str, threshold_percent: u8) -> bool {
+    match provider {
+        "antigravity" => st.antigravity_quota.cached_low_quota(threshold_percent),
+        "codex" => st.app_servers.quota.cached_low_quota(threshold_percent),
+        _ => false,
+    }
 }
 
 pub(crate) fn request(st: &Arc<State>, body: &Value) -> Result<Value> {

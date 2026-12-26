@@ -6,6 +6,8 @@ mod bridge;
 mod files;
 mod gateway;
 pub mod handoff;
+mod pet_desktop_sensor;
+mod pet_engine;
 mod process;
 mod project;
 pub(crate) mod prompts;
@@ -35,6 +37,7 @@ use nsh_core::prelude::*;
 fn native(registry: &mut Registry) {
     registry.module::<bridge::Workbench>();
     registry.module::<files::SourceFiles>();
+    registry.module::<pet_desktop_sensor::PetDesktopSensor>();
     registry.module::<text_engine::TextEngine>();
     registry.module::<snapshot_engine::SnapshotEngine>();
     registry.module::<terminal_engine::TerminalKeyEncoder>();
@@ -42,6 +45,7 @@ fn native(registry: &mut Registry) {
     registry.class::<text_engine::SkillCatalog>();
     registry.class::<snapshot_engine::FederationSnapshotStore>();
     registry.class::<terminal_engine::TerminalClientEngine>();
+    registry.class::<pet_engine::PetSimulationEngine>();
 }
 #[cfg(test)]
 mod tests;

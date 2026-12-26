@@ -821,7 +821,12 @@ pub fn visible_topic(st: &State, device: &Device<'_>, topic: &str) -> Result<boo
         let _ = authorize_grant(db, device)?;
         if matches!(
             topic,
-            "attention" | "auth" | "quota" | crate::repo::predict::CONFIG_TOPIC | "*"
+            "attention"
+                | "auth"
+                | "quota"
+                | crate::repo::predict::CONFIG_TOPIC
+                | crate::repo::pet::TOPIC
+                | "*"
         ) {
             return Ok(true);
         }
@@ -1059,6 +1064,35 @@ pub fn request_response_with_conn(
                 body["root"] = json!(canonical);
                 let rid = field(&body, "requirement")?;
                 authorize_session(db, &canonical, rid)?;
+            }
+            route if crate::repo::pet::is_route(route) => {
+                let raw_root = body
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let req_id = body
+                    .get("requirement")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if route == crate::repo::pet::FORAGE_ROUTE {
+                    let canonical = authorized_root(db, field(&body, "root")?)?;
+                    body["root"] = json!(canonical);
+                    if let Some(rid) = req_id.as_deref() {
+                        authorize_session(db, &canonical, rid)?;
+                    }
+                } else if let Some(root_str) = raw_root.as_deref() {
+                    let canonical = authorized_root(db, root_str)?;
+                    body["root"] = json!(canonical);
+                    if let Some(rid) = req_id.as_deref() {
+                        authorize_session(db, &canonical, rid)?;
+                    }
+                } else if req_id.is_some() {
+                    bail!("指定 requirement 时必须同时提供 root");
+                }
             }
             route if crate::repo::memory_routes::is_route(route) => {
                 let canonical = authorized_root(db, field(&body, "root")?)?;

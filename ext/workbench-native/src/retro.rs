@@ -873,6 +873,7 @@ fn collect_repo(db: &Connection, session_id: &str) -> Result<Value> {
                 "build" => "候选合成".to_owned(),
                 "review" => "候选审查".to_owned(),
                 "predict" => "输入预测".to_owned(),
+                "pet" => "共生猫灵".to_owned(),
                 _ => "协调员".to_owned(),
             }
         } else {
