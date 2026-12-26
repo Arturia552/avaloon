@@ -24,8 +24,8 @@ const PET_HEIGHT: f64 = 44.0;
 const EDGE_MARGIN_X: f64 = 26.0;
 const GRAVITY: f64 = 980.0;
 const MAX_STEP_MS: f64 = 50.0;
-const TAIL_SEG_LEN: f64 = 6.5;
-const PAWPRINT_STEP_PX: f64 = 22.0;
+const TAIL_SEG_LEN: f64 = 5.6;
+const PAWPRINT_STEP_PX: f64 = 28.0;
 const PAWPRINT_LIFE_MS: f64 = 4200.0;
 const PACKET_LIFE_MS: f64 = 900.0;
 
@@ -1270,9 +1270,13 @@ impl PetSimulationEngine {
         self.aura_intensity += (self.target_aura_intensity - self.aura_intensity) * (3.5 * dt).min(1.0);
     }
 
+    fn tail_root(&self) -> (f64, f64) {
+        let (lx, ly) = tail_root_local(self.pose);
+        (self.x + self.facing * lx, self.y + ly)
+    }
+
     fn update_tail(&mut self, dt: f64) {
-        let root_x = self.x - self.facing * 14.0;
-        let root_y = self.y - 11.0;
+        let (root_x, root_y) = self.tail_root();
         self.tail[0] = TailNode {
             x: root_x,
             y: root_y,
@@ -1280,43 +1284,44 @@ impl PetSimulationEngine {
             prev_y: root_y,
         };
 
-        let sway_freq = match self.mood {
-            Mood::Playful | Mood::Alert => 0.0065,
-            Mood::Grumpy => 0.008,
-            Mood::Sleepy => 0.0014,
-            _ => 0.0028,
-        };
-        let sway_amp = if self.config.reduce_motion {
-            0.0
+        let (sway_freq, sway_amp) = if self.config.reduce_motion {
+            (0.0, 0.0)
         } else {
             match self.mood {
-                Mood::Playful | Mood::Alert => 14.0,
-                Mood::Grumpy => 18.0,
-                Mood::Sleepy => 3.0,
-                _ => 7.5,
+                Mood::Playful | Mood::Alert => (0.0062, 5.2),
+                Mood::Grumpy => (0.0085, 6.4),
+                Mood::Sleepy => (0.0014, 1.2),
+                Mood::Affectionate | Mood::Proud => (0.0042, 4.4),
+                _ => (0.0028, 3.4),
             }
         };
-        let lift = match self.mood {
-            Mood::Alert | Mood::Proud | Mood::Affectionate => -42.0,
-            Mood::Sleepy => 18.0,
-            _ => -18.0,
-        };
 
-        let damping = if self.config.reduce_motion { 0.72 } else { 0.88 };
+        let damping = if self.config.reduce_motion { 0.65 } else { 0.84 };
+        let spring = if self.config.reduce_motion { 18.0 } else { 11.5 };
+        let pull = (spring * dt).min(0.45);
         for i in 1..TAIL_SEGMENTS {
+            let frac = i as f64 / (TAIL_SEGMENTS - 1) as f64;
+            let (rest_lx, rest_ly) = tail_rest_offset(self.pose, self.mood, frac, self.vx);
+            let wave = (self.clock_ms * sway_freq - frac * 2.3).sin() * sway_amp * frac;
+            let (wx, wy) = if matches!(self.pose, Pose::Run | Pose::Hop | Pose::Fall) {
+                (0.0, wave)
+            } else {
+                (wave, wave * 0.25)
+            };
+            let target_x = root_x + self.facing * rest_lx + wx;
+            let target_y = root_y + rest_ly + wy;
+
             let node = &mut self.tail[i];
             let vx = (node.x - node.prev_x) * damping;
             let vy = (node.y - node.prev_y) * damping;
             node.prev_x = node.x;
             node.prev_y = node.y;
-            let frac = i as f64 / (TAIL_SEGMENTS - 1) as f64;
-            let wave = (self.clock_ms * sway_freq + frac * 2.2).sin() * sway_amp * frac;
-            node.x += vx - self.facing * 24.0 * dt * dt * 60.0 + wave * dt;
-            node.y += vy + lift * dt * dt * 60.0 * 0.25;
+            node.x += vx + (target_x - node.x) * pull;
+            node.y += vy + (target_y - node.y) * pull;
         }
 
-        // Three Verlet distance relaxation passes keep the tail smoothly inextensible.
-        for _ in 0..3 {
+        // Four Verlet distance relaxation passes keep the tail smoothly inextensible.
+        for _ in 0..4 {
             self.tail[0].x = root_x;
             self.tail[0].y = root_y;
             for i in 1..TAIL_SEGMENTS {
@@ -1452,12 +1457,18 @@ impl PetSimulationEngine {
         if self.config.reduce_motion || self.config.focus_mode == FocusMode::Hidden {
             return;
         }
-        let lateral = if self.next_paw_left { -3.0 } else { 3.0 };
-        self.next_paw_left = !self.next_paw_left;
-        let angle = if self.facing >= 0.0 { 0.12 } else { std::f64::consts::PI - 0.12 };
+        let left = self.next_paw_left;
+        let lateral = if left { -2.4 } else { 2.4 };
+        self.next_paw_left = !left;
+        let tilt = if left { -0.14 } else { 0.14 };
+        let angle = if self.facing >= 0.0 {
+            tilt
+        } else {
+            std::f64::consts::PI - tilt
+        };
         self.pawprints[self.pawprint_head] = PawprintSlot {
             x: self.x,
-            y: self.y + lateral * 0.25,
+            y: self.y + lateral * 0.65,
             angle,
             remaining_ms: PAWPRINT_LIFE_MS,
         };
@@ -1565,9 +1576,14 @@ impl PetSimulationEngine {
     }
 
     fn reset_tail_at(&mut self, x: f64, y: f64) {
+        let (lx, ly) = tail_root_local(self.pose);
+        let root_x = x + self.facing * lx;
+        let root_y = y + ly;
         for (i, node) in self.tail.iter_mut().enumerate() {
-            let nx = x - self.facing * (14.0 + i as f64 * TAIL_SEG_LEN);
-            let ny = y - 11.0 - (i as f64 * 1.5);
+            let frac = i as f64 / (TAIL_SEGMENTS - 1) as f64;
+            let (ox, oy) = tail_rest_offset(self.pose, self.mood, frac, 0.0);
+            let nx = root_x + self.facing * ox;
+            let ny = root_y + oy;
             *node = TailNode {
                 x: nx,
                 y: ny,
@@ -1629,7 +1645,7 @@ impl PetSimulationEngine {
                 x: p.x,
                 y: p.y,
                 angle: p.angle,
-                alpha: (p.remaining_ms / PAWPRINT_LIFE_MS).clamp(0.0, 1.0) * 0.42,
+                alpha: (p.remaining_ms / PAWPRINT_LIFE_MS).clamp(0.0, 1.0) * 0.28,
             })
             .collect();
         FrameSnapshot {
@@ -1664,6 +1680,68 @@ fn floor_y_for(config: &SimConfig) -> f64 {
 
 fn finite_or(value: f64, fallback: f64) -> f64 {
     if value.is_finite() { value } else { fallback }
+}
+
+fn tail_root_local(pose: Pose) -> (f64, f64) {
+    match pose {
+        Pose::Idle | Pose::Perch => (-10.0, -8.0),
+        Pose::Walk => (-13.5, -17.5),
+        Pose::Run => (-15.0, -18.0),
+        Pose::Hop => (-13.0, -15.0),
+        Pose::Fall => (-13.0, -20.5),
+        Pose::Stretch => (-12.5, -23.0),
+        Pose::Nap => (-11.0, -6.5),
+        Pose::Bristle => (-12.5, -21.5),
+        Pose::Celebrate => (-9.5, -10.0),
+        Pose::Dragged => (-4.5, -9.0),
+        Pose::Peek => (-12.0, -12.5),
+        Pose::Orb => (-8.0, -16.0),
+    }
+}
+
+fn tail_rest_offset(pose: Pose, mood: Mood, frac: f64, vx: f64) -> (f64, f64) {
+    let pi = std::f64::consts::PI;
+    match pose {
+        Pose::Walk => {
+            let lx = -13.0 * frac + 6.0 * frac * frac * frac;
+            let ly = -21.0 * frac + 2.6 * (frac * pi).sin();
+            (lx, ly)
+        }
+        Pose::Run => {
+            let lx = -25.0 * frac;
+            let ly = -4.5 * frac + (frac * pi * 1.35).sin() * 2.8;
+            (lx, ly)
+        }
+        Pose::Nap => {
+            let lx = -5.5 * (frac * pi).sin() + 21.5 * frac * frac;
+            let ly = 4.0 * (frac * pi * 0.65).sin() + 2.2 * frac;
+            (lx, ly)
+        }
+        Pose::Stretch => {
+            let lx = -7.2 * frac + 5.8 * frac * frac;
+            let ly = -23.5 * frac;
+            (lx, ly)
+        }
+        Pose::Bristle => {
+            let lx = -4.4 * (frac * pi).sin() + 3.0 * frac * frac;
+            let ly = -25.5 * frac;
+            (lx, ly)
+        }
+        Pose::Hop => (-21.0 * frac, -4.0 * frac + 5.0 * (frac * pi).sin()),
+        Pose::Fall => (-20.5 * frac, -12.0 * frac),
+        Pose::Dragged => {
+            let drag = (-vx * 0.018).clamp(-7.5, 7.5);
+            (-4.8 * (frac * pi).sin() + drag * frac, 22.5 * frac)
+        }
+        Pose::Celebrate => (-10.0 * frac + 6.5 * frac * frac, -24.0 * frac),
+        Pose::Peek => (-15.5 * frac, -16.0 * frac * frac),
+        Pose::Idle | Pose::Perch | Pose::Orb => {
+            let lift = if mood == Mood::Sleepy { 0.62 } else { 1.0 };
+            let lx = -6.2 * (frac * 2.15).sin() - 8.0 * frac + 6.6 * frac * frac;
+            let ly = (-22.5 * frac * frac - 2.6 * frac) * lift;
+            (lx, ly)
+        }
+    }
 }
 
 fn damping_pow(base: f64, dt: f64) -> f64 {
