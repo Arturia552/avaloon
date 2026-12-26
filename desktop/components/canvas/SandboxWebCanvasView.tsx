@@ -3,7 +3,7 @@ import {
   type JSX,type WebViewRef
 } from 'nsh';
 import {
-  CANVAS_SANDBOX_ORIGIN,parseSandboxPostMessage,sanitizeSvg,wrapHtmlSandbox,wrapMermaidSandbox,
+  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,parseSandboxPostMessage,sanitizeSvg,wrapHtmlSandbox,wrapMermaidSandbox,
   type CanvasViewportMode,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {bytesToBase64} from '../../../shared/chat';
@@ -21,6 +21,7 @@ export type SandboxWebCanvasViewProps=SandboxCanvasProps & {
 };
 
 const utf8Encoder=new TextEncoder();
+const CANVAS_SANDBOX_ALLOWED_HOSTS=[CANVAS_SANDBOX_HOST];
 const MOBILE_VIEWPORT_WIDTH=390;
 const MIN_ZOOM=0.5;
 const MAX_ZOOM=2.5;
@@ -409,7 +410,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
                     baseUrl={CANVAS_SANDBOX_ORIGIN}
                     html={sandboxDocument()!.html}
                     incognito={true}
-                    allowNavigation={[]}
+                    allowNavigation={CANVAS_SANDBOX_ALLOWED_HOSTS}
                     javaScriptEnabled={true}
                     scrollable={true}
                     accessibilityLabel={p.title+' 沙箱预览'}
