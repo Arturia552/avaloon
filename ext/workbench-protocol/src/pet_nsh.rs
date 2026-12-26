@@ -528,6 +528,21 @@ macro_rules! define_nsh_pet_engine {
             pub vx: f64,
             /// Vertical velocity.
             pub vy: f64,
+            /// Horizontal acceleration in points/sec^2.
+            #[prop(default)]
+            pub ax: f64,
+            /// Vertical acceleration in points/sec^2.
+            #[prop(default)]
+            pub ay: f64,
+            /// Whether the pet is currently grounded on the floor or perched on a landmark.
+            #[prop(default)]
+            pub grounded: bool,
+            /// Normalized landing impact impulse (`0.0..=1.0`) injected on touchdown.
+            #[prop(default)]
+            pub landing_impact: f64,
+            /// Independent tail-tip curl drive (`-1.0..=1.0`) from mood, pose, and micro-motion.
+            #[prop(default)]
+            pub tail_tip_curl: f64,
             /// Facing direction (`-1.0` left, `1.0` right).
             pub facing: f64,
             /// Current animation pose.
@@ -544,7 +559,7 @@ macro_rules! define_nsh_pet_engine {
             pub eye_offset_x: f64,
             /// Normalized pupil vertical offset.
             pub eye_offset_y: f64,
-            /// Six-node Verlet tail control points.
+            /// Verlet tail control points in stage coordinates.
             pub tail_points: Vec<PetPoint2D>,
             /// Active Swarm Wisps.
             pub wisps: Vec<PetWispFrame>,
@@ -571,6 +586,11 @@ macro_rules! define_nsh_pet_engine {
                     y: frame.y,
                     vx: frame.vx,
                     vy: frame.vy,
+                    ax: frame.ax,
+                    ay: frame.ay,
+                    grounded: frame.grounded,
+                    landing_impact: frame.landing_impact,
+                    tail_tip_curl: frame.tail_tip_curl,
                     facing: frame.facing,
                     pose: frame.pose.into(),
                     mood: frame.mood.into(),

@@ -426,6 +426,11 @@ export type PetFrameSnapshot={
   y:number;
   vx:number;
   vy:number;
+  ax?:number;
+  ay?:number;
+  grounded?:boolean;
+  landingImpact?:number;
+  tailTipCurl?:number;
   facing:number;
   pose:PetPose;
   mood:PetMood;

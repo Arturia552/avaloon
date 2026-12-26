@@ -3,8 +3,10 @@ import {
   Path2D,
   View,
   colorScheme,
+  effect,
   lifecycle,
   reduceMotion,
+  untracked,
   type CanvasRenderingContext2D
 } from 'nsh';
 import type {PetFrameSnapshot,PetToySnapshot,PetWorkspaceKind} from '../pet';
@@ -25,12 +27,15 @@ const starPath=new Path2D(iconDefs.skill.d);
 const headPoints=brandPaths.head.match(/\d+/g)!.map(Number);
 const TAU=Math.PI*2;
 
-export const PET_SPRITE_SIZE=128;
+export const PET_SPRITE_SIZE=152;
 export const PET_SPRITE_ANCHOR_X=PET_SPRITE_SIZE*0.5;
-export const PET_SPRITE_ANCHOR_Y=PET_SPRITE_SIZE*0.75;
+export const PET_SPRITE_ANCHOR_Y=108;
+const PET_AURORA_SIZE=128;
+const PET_AURORA_LEFT=PET_SPRITE_ANCHOR_X-PET_AURORA_SIZE*0.5;
+const PET_AURORA_TOP=PET_SPRITE_ANCHOR_Y-PET_AURORA_SIZE*0.75;
 
-function canAnimate():boolean{
-  return !reduceMotion() && lifecycle()==='active' && isMotionActive();
+function canAnimate(allowBackground=false):boolean{
+  return !reduceMotion() && (allowBackground || lifecycle()==='active') && isMotionActive();
 }
 
 function wispRingColor(workspace:PetWorkspaceKind,isError:boolean):string{
@@ -309,27 +314,48 @@ export type PetSpriteProps={
   languageHint?:()=>string;
   feedHover?:()=>boolean;
   paused?:()=>boolean;
+  resetKey?:()=>string|number|null|undefined;
+  allowBackground?:boolean;
 };
 
 /** Procedural Warm-Paper Ink-Aurora articulated cat sprite driven by PetSimulationEngine + WGSL aura shader. */
 export function PetSprite(p:PetSpriteProps){
   const anim=createCatAnimState();
+  let lastResetKey=untracked(()=>p.resetKey?.());
+  effect(()=>{
+    const paused=Boolean(p.paused?.());
+    const key=p.resetKey?.();
+    if(paused || key!==lastResetKey){
+      lastResetKey=key;
+      anim.initialized=false;
+    }
+  });
 
   return <View accessible={false}
     style={{width:PET_SPRITE_SIZE,height:PET_SPRITE_SIZE,pointerEvents:'none'}}>
-    <PetAuroraShader
-      size={PET_SPRITE_SIZE}
-      auraKind={()=>p.frame().auraKind}
-      intensity={()=>p.feedHover?.()?Math.max(0.75,p.frame().auraIntensity):p.frame().auraIntensity}
-      morph={()=>p.frame().morph}
-      paused={p.paused}/>
+    <View accessible={false}
+      style={{
+        position:'absolute',
+        left:PET_AURORA_LEFT,
+        top:PET_AURORA_TOP,
+        width:PET_AURORA_SIZE,
+        height:PET_AURORA_SIZE,
+        pointerEvents:'none'
+      }}>
+      <PetAuroraShader
+        size={PET_AURORA_SIZE}
+        auraKind={()=>p.frame().auraKind}
+        intensity={()=>p.feedHover?.()?Math.max(0.75,p.frame().auraIntensity):p.frame().auraIntensity}
+        morph={()=>p.frame().morph}
+        paused={p.paused}/>
+    </View>
 
     <Canvas testID="pet-sprite-canvas" accessible={false}
       style={{position:'absolute',left:0,top:0,width:PET_SPRITE_SIZE,height:PET_SPRITE_SIZE,pointerEvents:'none'}}
       draw={cx=>{
         const frame=p.frame();
         const dark=colorScheme()==='dark';
-        const reduced=Boolean(p.paused?.()) || !canAnimate();
+        const reduced=Boolean(p.paused?.()) || !canAnimate(p.allowBackground);
         stepCatAnimState(anim,frame,performance.now(),reduced);
 
         const ink=color.brandInk;

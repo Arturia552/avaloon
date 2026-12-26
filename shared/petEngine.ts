@@ -26,8 +26,21 @@ export interface PetSimulationAdapter extends NativePetSimulationEngine{
   dispose():void;
 }
 
-const TAIL_SEGMENTS=6;
-const TAIL_SEG_LEN=5.6;
+const TAIL_SEGMENTS=12;
+const TAIL_SEG_LEN=2.7;
+const TAIL_RELAX_ITERS=6;
+const MAX_TAIL_BEND_RAD=0.62;
+const COS_MAX_TAIL_BEND=Math.cos(MAX_TAIL_BEND_RAD);
+const SIN_MAX_TAIL_BEND=Math.sin(MAX_TAIL_BEND_RAD);
+const HARD_TAIL_BEND_RAD=MAX_TAIL_BEND_RAD*1.15;
+const COS_HARD_TAIL_BEND=Math.cos(HARD_TAIL_BEND_RAD);
+const SIN_HARD_TAIL_BEND=Math.sin(HARD_TAIL_BEND_RAD);
+const ACCEL_SMOOTH=12.0;
+const MAX_ACCEL=2400;
+const LANDING_MIN_VY=60;
+const LANDING_VY_SPAN=480;
+const LANDING_MIN_IMPACT=0.18;
+const LANDING_DECAY_RATE=9.5;
 const PAWPRINT_CAP=18;
 const PAWPRINT_LIFE_MS=4200;
 const PAWPRINT_STEP_PX=28;
@@ -187,6 +200,26 @@ function tailRestOffset(pose:PetPose,mood:PetMood,frac:number,vx:number):{x:numb
   }
 }
 
+const tailBendScratch={x:0,y:0};
+
+function clampTailBend(
+  v1x:number,
+  v1y:number,
+  l1:number,
+  v2x:number,
+  v2y:number,
+  l2:number,
+  cosMax:number,
+  sinMax:number
+):boolean{
+  if(v1x*v2x+v1y*v2y>=l1*l2*cosMax)return false;
+  const sinC=(v1x*v2y-v1y*v2x)>=0?sinMax:-sinMax;
+  const scale=l2/l1;
+  tailBendScratch.x=(v1x*cosMax-v1y*sinC)*scale;
+  tailBendScratch.y=(v1x*sinC+v1y*cosMax)*scale;
+  return true;
+}
+
 class FallbackPetSimulation implements PetSimulationAdapter{
   readonly nativeBacked=false;
   private rng:number;
@@ -209,6 +242,21 @@ class FallbackPetSimulation implements PetSimulationAdapter{
   private y=770;
   private vx=0;
   private vy=0;
+  private prevVx=0;
+  private prevVy=0;
+  private ax=0;
+  private ay=0;
+  private wasGrounded=true;
+  private landingImpact=0;
+  private landingWaveMs=0;
+  private tailTipCurl=0;
+  private tailFlickCooldownMs=2200;
+  private tailFlickAgeMs=0;
+  private tailFlickDurationMs=0;
+  private tailFlickAmp=0;
+  private tailFlickSign=1;
+  private tailRootOffX=0;
+  private tailRootOffY=0;
   private facing=-1;
   private pose:PetPose='idle';
   private mood:PetMood='calm';
@@ -244,6 +292,8 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     this.rng=((typeof seed==='number' && Number.isFinite(seed)?seed|0:0x5EEDCAFE) || 0x5EEDCAFE)>>>0;
     this.x=Math.max(EDGE_MARGIN_X+PET_HALF_W,this.cfg.viewportWidth-120);
     this.y=this.floorY();
+    this.wasGrounded=this.isSnapshotGrounded();
+    this.tailFlickCooldownMs=1400+this.nextRand()*2800;
     this.pointerX=this.x;
     this.pointerY=this.y-40;
     this.resetTail();
@@ -278,17 +328,48 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     return this.avoidZones.some(z=>x>=z.x && x<=z.x+z.width && y>=z.y && y<=z.y+z.height);
   }
 
+  private resetMotionDerivatives(){
+    this.prevVx=this.vx;
+    this.prevVy=this.vy;
+    this.ax=0;
+    this.ay=0;
+    this.landingImpact=0;
+    this.landingWaveMs=0;
+    this.tailFlickDurationMs=0;
+    this.tailFlickAgeMs=0;
+    this.tailFlickAmp=0;
+    this.wasGrounded=this.isSnapshotGrounded();
+  }
+
   private resetTail(){
-    this.tail=[];
     const root=tailRootLocal(this.pose);
-    const rx=this.x+this.facing*root.x;
-    const ry=this.y+root.y;
-    for(let i=0;i<TAIL_SEGMENTS;i++){
+    this.tailRootOffX=this.facing*root.x;
+    this.tailRootOffY=root.y;
+    const rx=this.x+this.tailRootOffX;
+    const ry=this.y+this.tailRootOffY;
+    if(this.tail.length!==TAIL_SEGMENTS){
+      this.tail=Array.from({length:TAIL_SEGMENTS},()=>({x:rx,y:ry,px:rx,py:ry}));
+    }
+    this.tail[0].x=rx;this.tail[0].y=ry;this.tail[0].px=rx;this.tail[0].py=ry;
+    for(let i=1;i<TAIL_SEGMENTS;i++){
       const frac=i/(TAIL_SEGMENTS-1);
       const off=tailRestOffset(this.pose,this.mood,frac,0);
-      const nx=rx+this.facing*off.x;
-      const ny=ry+off.y;
-      this.tail.push({x:nx,y:ny,px:nx,py:ny});
+      const tx=rx+this.facing*off.x;
+      const ty=ry+off.y;
+      const prev=this.tail[i-1];
+      const dx=tx-prev.x;
+      const dy=ty-prev.y;
+      const d=Math.hypot(dx,dy);
+      let nx:number,ny:number;
+      if(Number.isFinite(d) && d>0.0001){
+        nx=prev.x+(dx/d)*TAIL_SEG_LEN;
+        ny=prev.y+(dy/d)*TAIL_SEG_LEN;
+      }else{
+        nx=prev.x-this.facing*TAIL_SEG_LEN;
+        ny=prev.y;
+      }
+      const node=this.tail[i];
+      node.x=nx;node.y=ny;node.px=nx;node.py=ny;
     }
   }
 
@@ -307,11 +388,14 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     };
     if(this.cfg.focusMode==='hidden'){
       this.vx=0;this.vy=0;this.dragged=false;this.target=null;this.toy=null;
+      this.resetMotionDerivatives();
       for(const p of this.pawprints)p.remaining=0;
     }else if(this.cfg.focusMode!=='active' || this.cfg.reduceMotion){
       this.toy=null;
+      if(this.cfg.reduceMotion)this.resetMotionDerivatives();
     }
     this.clampBounds();
+    this.wasGrounded=this.isSnapshotGrounded();
     this.clampToyBounds();
   }
 
@@ -463,12 +547,15 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       this.dragged=false;this.perchedId=null;this.target=null;this.vx=0;this.vy=0;
       if(event.targetX!=null)this.x=finiteOr(event.targetX,this.x);
       if(event.targetY!=null)this.y=finiteOr(event.targetY,this.y);
-      this.clampBounds();this.resetTail();
+      this.clampBounds();
       const nextPose=parsePose(event.pose);
       if(nextPose)this.pose=nextPose;
+      this.resetMotionDerivatives();
+      this.resetTail();
     }else if(kind==='rest_offline'){
       this.dragged=false;this.target=null;this.toy=null;this.vx=0;this.vy=0;this.mood='sleepy';this.moodDecayMs=30000;
       this.pose='nap';this.poseLockMs=6000;this.targetMorph=0;
+      this.resetMotionDerivatives();
     }else if(kind==='toy_start'){
       this.onToyStart(event);
     }else if(kind==='toy_move'){
@@ -544,6 +631,10 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     return this.perchedId!==null || Math.abs(this.y-this.floorY())<=1;
   }
 
+  private isSnapshotGrounded():boolean{
+    return !this.dragged && this.pose!=='orb' && this.isGrounded();
+  }
+
   private depositPaw(){
     if(this.cfg.reduceMotion || this.cfg.focusMode==='hidden')return;
     const left=this.pawLeft;
@@ -556,13 +647,86 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     this.pawHead=(this.pawHead+1)%PAWPRINT_CAP;
   }
 
+  private injectLandingImpact(impactVy:number){
+    if(this.cfg.reduceMotion || this.wasGrounded || impactVy<=LANDING_MIN_VY)return;
+    const impact=clamp((impactVy-LANDING_MIN_VY)/LANDING_VY_SPAN,LANDING_MIN_IMPACT,1);
+    if(impact>this.landingImpact){
+      this.landingImpact=impact;
+      this.landingWaveMs=0;
+    }
+  }
+
+  private stepTailTipCurl(dtMs:number,dt:number){
+    let baseCurl=0.05;
+    if(this.pose==='nap' || this.mood==='sleepy'){
+      baseCurl=-0.55;
+    }else if(this.pose==='celebrate' || this.mood==='affectionate' || this.mood==='proud'){
+      baseCurl=0.65;
+    }else if(this.pose==='bristle' || this.mood==='alert' || this.mood==='grumpy'){
+      baseCurl=-0.25;
+    }else if(this.mood==='playful' || this.mood==='curious'){
+      baseCurl=0.30;
+    }
+
+    let flickPulse=0;
+    const allowIdleFlick=!this.cfg.reduceMotion
+      && !this.dragged
+      && (this.pose==='idle' || this.pose==='perch')
+      && Math.abs(this.vx)<6.0
+      && this.mood!=='sleepy';
+    if(allowIdleFlick){
+      if(this.tailFlickDurationMs>0){
+        this.tailFlickAgeMs+=dtMs;
+        if(this.tailFlickAgeMs>=this.tailFlickDurationMs){
+          this.tailFlickDurationMs=0;
+          this.tailFlickAgeMs=0;
+          this.tailFlickAmp=0;
+          this.tailFlickCooldownMs=1400+this.nextRand()*2800;
+        }else{
+          const u=this.tailFlickAgeMs/this.tailFlickDurationMs;
+          flickPulse=Math.pow(Math.max(0,Math.sin(u*Math.PI)),0.85)*this.tailFlickAmp*this.tailFlickSign;
+        }
+      }else{
+        this.tailFlickCooldownMs-=dtMs;
+        if(this.tailFlickCooldownMs<=0){
+          this.tailFlickDurationMs=350+this.nextRand()*300;
+          this.tailFlickAgeMs=0;
+          this.tailFlickAmp=0.25+this.nextRand()*0.30;
+          this.tailFlickSign=this.nextRand()<0.75?1.0:-0.65;
+        }
+      }
+    }else if(this.tailFlickDurationMs>0){
+      this.tailFlickDurationMs=0;
+      this.tailFlickAgeMs=0;
+      this.tailFlickAmp=0;
+    }
+
+    const targetCurl=clamp(baseCurl+flickPulse,-1,1);
+    if(dt<=0.0001){
+      if(this.cfg.reduceMotion)this.tailTipCurl=targetCurl;
+      return;
+    }
+    const alpha=Math.min(1,(this.cfg.reduceMotion?12.0:8.5)*dt);
+    this.tailTipCurl=clamp(this.tailTipCurl+(targetCurl-this.tailTipCurl)*alpha,-1,1);
+  }
+
   step(dtMs:number):PetFrameSnapshot{
     const clampedMs=clamp(finiteOr(dtMs,16.67),0,50);
     const dt=clampedMs/1000;
     this.clockMs+=clampedMs;
 
-    if(this.cfg.focusMode!=='hidden'){
+    if(this.cfg.focusMode==='hidden'){
+      this.resetMotionDerivatives();
+    }else{
       this.earTwitchMs=Math.max(0,this.earTwitchMs-clampedMs);
+      if(this.landingImpact>0){
+        this.landingWaveMs+=clampedMs;
+        this.landingImpact*=Math.exp(-LANDING_DECAY_RATE*dt);
+        if(this.landingImpact<0.01){
+          this.landingImpact=0;
+          this.landingWaveMs=0;
+        }
+      }
       if(this.poseLockMs>0){
         this.poseLockMs=Math.max(0,this.poseLockMs-clampedMs);
         if(this.poseLockMs===0 && (this.pose==='celebrate' || this.pose==='stretch' || this.pose==='bristle')){
@@ -583,6 +747,7 @@ class FallbackPetSimulation implements PetSimulationAdapter{
         this.vx=0;this.vy=0;this.target=null;this.toy=null;
         if(!this.perchedId)this.y=this.floorY();
         this.clampBounds();
+        this.resetMotionDerivatives();
       }else if(this.dragged){
         this.stepToyPhysics(clampedMs,dt);
         this.vx=(this.dragX-this.x)*18;
@@ -593,6 +758,21 @@ class FallbackPetSimulation implements PetSimulationAdapter{
         this.clampBounds();
       }else{
         this.stepAutonomyAndMove(clampedMs,dt);
+      }
+
+      if(!this.cfg.reduceMotion){
+        if(dt>0.0001){
+          const rawAx=clamp((this.vx-this.prevVx)/dt,-MAX_ACCEL,MAX_ACCEL);
+          const rawAy=clamp((this.vy-this.prevVy)/dt,-MAX_ACCEL,MAX_ACCEL);
+          const accelAlpha=Math.min(1,ACCEL_SMOOTH*dt);
+          this.ax+=(rawAx-this.ax)*accelAlpha;
+          this.ay+=(rawAy-this.ay)*accelAlpha;
+          if(Math.abs(this.ax)<1.0)this.ax=0;
+          if(Math.abs(this.ay)<1.0)this.ay=0;
+        }
+        this.prevVx=this.vx;
+        this.prevVy=this.vy;
+        this.wasGrounded=this.isSnapshotGrounded();
       }
 
       const smooth=Math.min(1,10*dt);
@@ -618,6 +798,7 @@ class FallbackPetSimulation implements PetSimulationAdapter{
 
       this.morph+=(this.targetMorph-this.morph)*Math.min(1,(this.cfg.reduceMotion?12:4.2)*dt);
       this.auraIntensity+=(this.targetAura-this.auraIntensity)*Math.min(1,3.5*dt);
+      this.stepTailTipCurl(clampedMs,dt);
       this.stepTail(dt);
       for(const p of this.pawprints)if(p.remaining>0)p.remaining=Math.max(0,p.remaining-clampedMs);
       this.packets=this.packets.filter(p=>{p.age+=clampedMs;return p.age<p.life;});
@@ -964,8 +1145,10 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       this.target.ageMs+=dtMs;
       const dx=this.target.x-this.x,dy=this.target.y-this.y;
       if(Math.abs(dx)<10 && Math.abs(dy)<12){
+        const impactVy=Math.max(this.vy,this.prevVy);
         this.x=this.target.x;this.y=this.target.y;this.vx=0;this.vy=0;
         this.perchedId=this.target.landmarkId;this.pose=this.target.pose;this.target=null;
+        this.injectLandingImpact(impactVy);
       }else if(this.target.ageMs>TARGET_TIMEOUT_MS){
         this.target=null;
         this.vx*=0.25;
@@ -1013,11 +1196,19 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     if(this.vy>=0){
       for(const lm of this.landmarks){
         if(this.x>=lm.x+12 && this.x<=lm.x+lm.width-12 && prevY<=lm.y+6 && this.y>=lm.y){
-          this.y=lm.y;this.vy=0;this.perchedId=lm.id;this.depositPaw();break;
+          const impactVy=Math.max(this.vy,this.prevVy);
+          this.y=lm.y;this.vy=0;this.perchedId=lm.id;this.depositPaw();
+          this.injectLandingImpact(impactVy);
+          break;
         }
       }
     }
-    if(this.y>=this.floorY()){this.y=this.floorY();this.vy=0;this.perchedId=null;}
+    if(this.y>=this.floorY()){
+      const impactVy=Math.max(this.vy,this.prevVy);
+      if(impactVy>180)this.depositPaw();
+      this.y=this.floorY();this.vy=0;this.perchedId=null;
+      this.injectLandingImpact(impactVy);
+    }
     this.clampBounds();
 
     const moved=Math.abs(this.x-prevX);
@@ -1036,35 +1227,126 @@ class FallbackPetSimulation implements PetSimulationAdapter{
 
   private stepTail(dt:number){
     const root=tailRootLocal(this.pose);
-    const rx=this.x+this.facing*root.x;
-    const ry=this.y+root.y;
-    this.tail[0]={x:rx,y:ry,px:rx,py:ry};
-    const freq=this.cfg.reduceMotion?0:this.mood==='grumpy'?0.0076:this.mood==='playful' || this.mood==='alert'?0.0056:this.mood==='sleepy'?0.0014:this.mood==='affectionate' || this.mood==='proud'?0.0038:0.0026;
-    const amp=this.cfg.reduceMotion?0:this.mood==='grumpy'?4.8:this.mood==='playful' || this.mood==='alert'?4.0:this.mood==='sleepy'?1.1:this.mood==='affectionate' || this.mood==='proud'?3.4:2.5;
-    const damp=this.cfg.reduceMotion?0.65:0.84;
-    const pull=Math.min(0.45,(this.cfg.reduceMotion?18.0:11.5)*dt);
+    const targetRootOffX=this.facing*root.x;
+    const targetRootOffY=root.y;
+    if(this.cfg.reduceMotion){
+      this.tailRootOffX=targetRootOffX;
+      this.tailRootOffY=targetRootOffY;
+    }else if(dt>0){
+      const rootAlpha=Math.min(1,14.0*dt);
+      this.tailRootOffX+=(targetRootOffX-this.tailRootOffX)*rootAlpha;
+      this.tailRootOffY+=(targetRootOffY-this.tailRootOffY)*rootAlpha;
+    }
+    const rx=this.x+this.tailRootOffX;
+    const ry=this.y+this.tailRootOffY;
+    this.tail[0].x=rx;this.tail[0].y=ry;this.tail[0].px=rx;this.tail[0].py=ry;
+    if(dt<=1e-5)return;
+    const reduced=this.cfg.reduceMotion;
+    const freq=reduced?0:this.mood==='grumpy'?0.0076:this.mood==='playful' || this.mood==='alert'?0.0056:this.mood==='sleepy'?0.0014:this.mood==='affectionate' || this.mood==='proud'?0.0038:0.0026;
+    const amp=reduced?0:this.mood==='grumpy'?4.8:this.mood==='playful' || this.mood==='alert'?4.0:this.mood==='sleepy'?1.1:this.mood==='affectionate' || this.mood==='proud'?3.4:2.5;
     const horizWave=!(this.pose==='run' || this.pose==='hop' || this.pose==='fall');
+    const dt60=clamp(dt*60,0,4);
+    const reducedDamp=reduced?Math.pow(0.65,dt60):0;
+    const accelScale=this.pose==='dragged'?1.0:0.35;
+    const accBaseX=reduced?0:clamp(-this.ax*0.0022*accelScale,-6.5,6.5);
+    const accBaseY=reduced?0:clamp(-this.ay*0.0014*accelScale,-4.5,4.5);
+    const hasLandingPulse=!reduced && this.landingImpact>0.01;
+    const localVx=this.vx*this.facing;
+
     for(let i=1;i<TAIL_SEGMENTS;i++){
       const frac=i/(TAIL_SEGMENTS-1);
-      const off=tailRestOffset(this.pose,this.mood,frac,this.vx);
-      const wave=Math.sin(this.clockMs*freq-frac*1.55)*amp*frac;
-      const tx=rx+this.facing*off.x+(horizWave?wave:0);
-      const ty=ry+off.y+(horizWave?wave*0.25:wave);
+      const frac2=frac*frac;
+      const off=tailRestOffset(this.pose,this.mood,frac,localVx);
+      const spring=reduced?18.0:(17.0+(5.5-17.0)*frac*Math.sqrt(Math.sqrt(frac)));
+      const pull=Math.min(0.55,spring*dt);
+      const damp=reduced?reducedDamp:Math.pow(0.76+(0.90-0.76)*frac,dt60);
+
+      const wave=amp===0?0:Math.sin(this.clockMs*freq-frac*2.1)*amp*frac2;
+      let tx=rx+this.facing*off.x+(horizWave?wave:0)+accBaseX*frac2;
+      let ty=ry+off.y+(horizWave?wave*0.25:wave)+accBaseY*frac2;
+
+      if(hasLandingPulse){
+        const localT=this.landingWaveMs*0.001-frac*0.075;
+        if(localT>0){
+          const landWave=Math.sin(localT*26.0)*Math.exp(-localT*10.5)*this.landingImpact*4.5*(0.35+0.65*frac);
+          ty+=landWave;
+        }
+      }
+
+      if(frac>=0.65){
+        const tipU=(frac-0.65)/0.35;
+        const tipW=tipU*tipU*this.tailTipCurl*(this.pose==='nap'?0.35:1.0);
+        tx+=this.facing*tipW*3.8;
+        ty-=tipW*4.4;
+      }
+
       const n=this.tail[i];
-      const vx=(n.x-n.px)*damp,vy=(n.y-n.py)*damp;
+      const nvx=clamp((n.x-n.px)*damp,-14,14);
+      const nvy=clamp((n.y-n.py)*damp,-14,14);
       n.px=n.x;n.py=n.y;
-      n.x+=vx+(tx-n.x)*pull;
-      n.y+=vy+(ty-n.y)*pull;
+      n.x+=nvx+(tx-n.x)*pull;
+      n.y+=nvy+(ty-n.y)*pull;
     }
-    for(let iter=0;iter<4;iter++){
+
+    for(let iter=0;iter<TAIL_RELAX_ITERS;iter++){
       this.tail[0].x=rx;this.tail[0].y=ry;
       for(let i=1;i<TAIL_SEGMENTS;i++){
         const a=this.tail[i-1],b=this.tail[i];
         const dx=b.x-a.x,dy=b.y-a.y;
-        const d=Math.max(0.0001,Math.hypot(dx,dy));
+        const d=Math.sqrt(dx*dx+dy*dy);
+        if(!Number.isFinite(d) || d<0.0001){
+          b.x=a.x-this.facing*TAIL_SEG_LEN;
+          b.y=a.y;
+          continue;
+        }
         const diff=(d-TAIL_SEG_LEN)/d;
-        if(i===1){b.x-=dx*diff;b.y-=dy*diff;}
-        else{a.x+=dx*diff*0.35;a.y+=dy*diff*0.35;b.x-=dx*diff*0.65;b.y-=dy*diff*0.65;}
+        if(i===1){
+          b.x-=dx*diff;
+          b.y-=dy*diff;
+        }else{
+          const frac=i/(TAIL_SEGMENTS-1);
+          const wA=0.22+0.16*frac;
+          const wB=1-wA;
+          a.x+=dx*diff*wA;
+          a.y+=dy*diff*wA;
+          b.x-=dx*diff*wB;
+          b.y-=dy*diff*wB;
+        }
+      }
+      for(let i=2;i<TAIL_SEGMENTS;i++){
+        const p0=this.tail[i-2],p1=this.tail[i-1],p2=this.tail[i];
+        const v1x=p1.x-p0.x,v1y=p1.y-p0.y;
+        const v2x=p2.x-p1.x,v2y=p2.y-p1.y;
+        const l1=Math.sqrt(v1x*v1x+v1y*v1y);
+        const l2=Math.sqrt(v2x*v2x+v2y*v2y);
+        if(l1>0.0001 && l2>0.0001 && clampTailBend(v1x,v1y,l1,v2x,v2y,l2,COS_MAX_TAIL_BEND,SIN_MAX_TAIL_BEND)){
+          p2.x+=(p1.x+tailBendScratch.x-p2.x)*0.65;
+          p2.y+=(p1.y+tailBendScratch.y-p2.y)*0.65;
+        }
+      }
+    }
+
+    this.tail[0].x=rx;this.tail[0].y=ry;
+    let prevUx=-this.facing,prevUy=0;
+    for(let i=1;i<TAIL_SEGMENTS;i++){
+      const a=this.tail[i-1],b=this.tail[i];
+      const dx=b.x-a.x,dy=b.y-a.y;
+      const d=Math.sqrt(dx*dx+dy*dy);
+      let ux:number,uy:number;
+      if(!Number.isFinite(d) || d<0.0001){
+        ux=prevUx;uy=prevUy;
+      }else{
+        ux=dx/d;uy=dy/d;
+        if(i>=2 && clampTailBend(prevUx,prevUy,1,ux,uy,1,COS_HARD_TAIL_BEND,SIN_HARD_TAIL_BEND)){
+          ux=tailBendScratch.x;
+          uy=tailBendScratch.y;
+        }
+      }
+      b.x=a.x+ux*TAIL_SEG_LEN;
+      b.y=a.y+uy*TAIL_SEG_LEN;
+      prevUx=ux;prevUy=uy;
+      if(!Number.isFinite(b.px) || !Number.isFinite(b.py)){
+        b.px=b.x;b.py=b.y;
       }
     }
   }
@@ -1121,7 +1403,12 @@ class FallbackPetSimulation implements PetSimulationAdapter{
       }
       : null;
     return {
-      x:this.x,y:this.y,vx:this.vx,vy:this.vy,facing:this.facing,
+      x:this.x,y:this.y,vx:this.vx,vy:this.vy,
+      ax:this.ax,ay:this.ay,
+      grounded:this.isSnapshotGrounded(),
+      landingImpact:this.landingImpact,
+      tailTipCurl:this.tailTipCurl,
+      facing:this.facing,
       pose:this.pose,mood:this.mood,morph:this.morph,
       earAngleL:this.earAngleL,earAngleR:this.earAngleR,
       eyeOffsetX:this.eyeOffsetX,eyeOffsetY:this.eyeOffsetY,

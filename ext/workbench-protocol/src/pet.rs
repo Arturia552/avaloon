@@ -4,7 +4,7 @@
 use std::f64::consts::TAU;
 
 /// Number of Verlet chain nodes representing the pet's tail.
-pub const TAIL_SEGMENTS: usize = 6;
+pub const TAIL_SEGMENTS: usize = 12;
 /// Fixed ring-buffer capacity for fading warm-paper ink pawprints.
 pub const MAX_PAWPRINTS: usize = 18;
 /// Maximum concurrent board-post light packets traveling between wisps.
@@ -29,7 +29,14 @@ const MAX_JUMP_REACH_Y: f64 = 175.0;
 const TARGET_TIMEOUT_MS: f64 = 4000.0;
 const MAX_TARGET_HOP_ATTEMPTS: u8 = 2;
 const MAX_STEP_MS: f64 = 50.0;
-const TAIL_SEG_LEN: f64 = 5.6;
+const TAIL_SEG_LEN: f64 = 2.7;
+const TAIL_RELAX_ITERS: usize = 6;
+const MAX_TAIL_BEND_RAD: f64 = 0.62;
+const ACCEL_SMOOTH: f64 = 12.0;
+const MAX_ACCEL: f64 = 2400.0;
+const LANDING_MIN_VY: f64 = 60.0;
+const LANDING_MAX_VY_SPAN: f64 = 480.0;
+const LANDING_DECAY_RATE: f64 = 9.5;
 const PAWPRINT_STEP_PX: f64 = 28.0;
 const PAWPRINT_LIFE_MS: f64 = 4200.0;
 const PACKET_LIFE_MS: f64 = 900.0;
@@ -419,6 +426,16 @@ pub struct FrameSnapshot {
     pub vx: f64,
     /// Vertical velocity in points/sec.
     pub vy: f64,
+    /// Horizontal acceleration in points/sec^2.
+    pub ax: f64,
+    /// Vertical acceleration in points/sec^2.
+    pub ay: f64,
+    /// Whether the pet is currently grounded on the floor or perched on a landmark.
+    pub grounded: bool,
+    /// Normalized landing impact impulse (`0.0..=1.0`) injected on touchdown.
+    pub landing_impact: f64,
+    /// Independent tail-tip curl drive (`-1.0..=1.0`) from mood, pose, and micro-motion.
+    pub tail_tip_curl: f64,
     /// Facing sign (`-1.0` left, `1.0` right).
     pub facing: f64,
     /// Current animation pose.
@@ -435,7 +452,7 @@ pub struct FrameSnapshot {
     pub eye_offset_x: f64,
     /// Normalized pupil Y look offset (`-1.0..=1.0`).
     pub eye_offset_y: f64,
-    /// Six-node Verlet tail control points in stage coordinates.
+    /// Verlet tail control points in stage coordinates.
     pub tail_points: Vec<Point2D>,
     /// Active Swarm Wisps orbiting or resting beside the pet.
     pub wisps: Vec<WispFrame>,
@@ -548,6 +565,21 @@ pub struct PetSimulationEngine {
     y: f64,
     vx: f64,
     vy: f64,
+    prev_vx: f64,
+    prev_vy: f64,
+    ax: f64,
+    ay: f64,
+    was_grounded: bool,
+    landing_impact: f64,
+    landing_wave_ms: f64,
+    tail_tip_curl: f64,
+    tip_flick_cooldown_ms: f64,
+    tip_flick_elapsed_ms: f64,
+    tip_flick_duration_ms: f64,
+    tip_flick_amp: f64,
+    tip_flick_dir: f64,
+    tail_root_off_x: f64,
+    tail_root_off_y: f64,
     facing: f64,
     pose: Pose,
     mood: Mood,
@@ -606,6 +638,21 @@ impl PetSimulationEngine {
             y: start_y,
             vx: 0.0,
             vy: 0.0,
+            prev_vx: 0.0,
+            prev_vy: 0.0,
+            ax: 0.0,
+            ay: 0.0,
+            was_grounded: true,
+            landing_impact: 0.0,
+            landing_wave_ms: 0.0,
+            tail_tip_curl: 0.0,
+            tip_flick_cooldown_ms: 1800.0,
+            tip_flick_elapsed_ms: 0.0,
+            tip_flick_duration_ms: 0.0,
+            tip_flick_amp: 0.0,
+            tip_flick_dir: 1.0,
+            tail_root_off_x: 0.0,
+            tail_root_off_y: 0.0,
             facing: -1.0,
             pose: Pose::Idle,
             mood: Mood::Calm,
@@ -666,6 +713,7 @@ impl PetSimulationEngine {
             self.target = None;
             self.toy = None;
             self.clear_pawprints();
+            self.reset_motion_derivatives();
         } else if prev_mode != self.config.focus_mode && self.config.focus_mode == FocusMode::Edge {
             self.toy = None;
             self.pick_edge_target();
@@ -838,20 +886,24 @@ impl PetSimulationEngine {
         self.clock_ms += dt_ms;
 
         if self.config.focus_mode == FocusMode::Hidden {
+            self.reset_motion_derivatives();
             self.update_wisps(dt_ms, dt);
             return self.snapshot();
         }
 
         self.tick_timers(dt_ms);
+        self.decay_landing_impact(dt_ms, dt);
 
         if self.config.reduce_motion {
             self.step_reduced_motion(dt_ms, dt);
         } else {
             self.step_kinematics(dt_ms, dt);
+            self.update_motion_derivatives(dt);
         }
 
         self.update_ears_and_eyes(dt);
         self.update_morph_and_aura(dt);
+        self.update_tail_tip_curl(dt_ms, dt);
         self.update_tail(dt);
         self.update_wisps(dt_ms, dt);
         self.update_packets(dt_ms);
@@ -1027,11 +1079,12 @@ impl PetSimulationEngine {
         }
         self.vx = 0.0;
         self.vy = 0.0;
-        self.clamp_to_bounds();
-        self.reset_tail_at(self.x, self.y);
         if let Some(pose) = event.pose.as_deref().and_then(Pose::from_loose_str) {
             self.pose = pose;
         }
+        self.clamp_to_bounds();
+        self.reset_motion_derivatives();
+        self.reset_tail_at(self.x, self.y);
     }
 
     fn on_rest_offline(&mut self) {
@@ -1044,6 +1097,7 @@ impl PetSimulationEngine {
         self.pose = Pose::Nap;
         self.pose_lock_ms = 6000.0;
         self.target_morph = 0.0;
+        self.reset_motion_derivatives();
     }
 
     fn on_toy_start(&mut self, event: &SignalEvent) {
@@ -1267,6 +1321,7 @@ impl PetSimulationEngine {
             self.pose = if self.perched_id.is_some() { Pose::Perch } else { Pose::Idle };
         }
         self.clamp_to_bounds();
+        self.reset_motion_derivatives();
     }
 
     fn step_kinematics(&mut self, dt_ms: f64, dt: f64) {
@@ -1697,12 +1752,14 @@ impl PetSimulationEngine {
         let dy = goal.y - self.y;
         let dist_x = dx.abs();
         if dist_x < 10.0 && dy.abs() < 12.0 {
+            let impact_vy = self.vy.max(self.prev_vy);
             self.x = goal.x;
             self.y = goal.y;
             self.vx = 0.0;
             self.vy = 0.0;
             self.perched_id = goal.landmark_id;
             self.pose = goal.arrive_pose;
+            self.register_landing_impact(impact_vy);
             return;
         }
         if goal.age_ms > TARGET_TIMEOUT_MS {
@@ -1782,21 +1839,25 @@ impl PetSimulationEngine {
                 }
             }
             if let Some((id, ledge_y)) = landed {
+                let impact_vy = self.vy.max(self.prev_vy);
                 self.y = ledge_y;
                 self.vy = 0.0;
                 self.perched_id = Some(id);
+                self.register_landing_impact(impact_vy);
                 self.deposit_pawprint();
                 return;
             }
         }
 
         if self.y >= floor {
+            let impact_vy = self.vy.max(self.prev_vy);
             if self.vy > 180.0 {
                 self.deposit_pawprint();
             }
             self.y = floor;
             self.vy = 0.0;
             self.perched_id = None;
+            self.register_landing_impact(impact_vy);
         }
     }
 
@@ -1871,58 +1932,244 @@ impl PetSimulationEngine {
         self.aura_intensity += (self.target_aura_intensity - self.aura_intensity) * (3.5 * dt).min(1.0);
     }
 
-    fn tail_root(&self) -> (f64, f64) {
+    fn reset_motion_derivatives(&mut self) {
+        self.prev_vx = self.vx;
+        self.prev_vy = self.vy;
+        self.ax = 0.0;
+        self.ay = 0.0;
+        self.landing_impact = 0.0;
+        self.landing_wave_ms = 0.0;
+        self.tip_flick_duration_ms = 0.0;
+        self.tip_flick_elapsed_ms = 0.0;
+        self.tip_flick_amp = 0.0;
+        self.was_grounded = self.grounded_state();
+    }
+
+    fn decay_landing_impact(&mut self, dt_ms: f64, dt: f64) {
+        if self.landing_impact > 0.0 {
+            self.landing_wave_ms += dt_ms;
+            self.landing_impact *= (-LANDING_DECAY_RATE * dt).exp();
+            if self.landing_impact < 0.01 {
+                self.landing_impact = 0.0;
+                self.landing_wave_ms = 0.0;
+            }
+        }
+    }
+
+    fn register_landing_impact(&mut self, impact_vy: f64) {
+        if self.config.reduce_motion || self.was_grounded || impact_vy <= LANDING_MIN_VY {
+            return;
+        }
+        let next = ((impact_vy - LANDING_MIN_VY) / LANDING_MAX_VY_SPAN).clamp(0.18, 1.0);
+        if next > self.landing_impact {
+            self.landing_impact = next;
+            self.landing_wave_ms = 0.0;
+        }
+    }
+
+    fn update_motion_derivatives(&mut self, dt: f64) {
+        if dt > 1.0e-4 {
+            let raw_ax = finite_or((self.vx - self.prev_vx) / dt, 0.0).clamp(-MAX_ACCEL, MAX_ACCEL);
+            let raw_ay = finite_or((self.vy - self.prev_vy) / dt, 0.0).clamp(-MAX_ACCEL, MAX_ACCEL);
+            let alpha = (ACCEL_SMOOTH * dt).min(1.0);
+            self.ax = finite_or(self.ax + (raw_ax - self.ax) * alpha, 0.0).clamp(-MAX_ACCEL, MAX_ACCEL);
+            self.ay = finite_or(self.ay + (raw_ay - self.ay) * alpha, 0.0).clamp(-MAX_ACCEL, MAX_ACCEL);
+            if self.ax.abs() < 1.0 && raw_ax.abs() < 1.0 {
+                self.ax = 0.0;
+            }
+            if self.ay.abs() < 1.0 && raw_ay.abs() < 1.0 {
+                self.ay = 0.0;
+            }
+        }
+        self.prev_vx = self.vx;
+        self.prev_vy = self.vy;
+        self.was_grounded = self.grounded_state();
+    }
+
+    fn grounded_state(&self) -> bool {
+        !self.dragged && self.pose != Pose::Orb && self.is_grounded()
+    }
+
+    fn update_tail_tip_curl(&mut self, dt_ms: f64, dt: f64) {
+        let base_target = match (self.pose, self.mood) {
+            (Pose::Nap, _) | (_, Mood::Sleepy) => -0.55,
+            (Pose::Celebrate, _) | (_, Mood::Affectionate | Mood::Proud) => 0.65,
+            (Pose::Bristle, _) | (_, Mood::Alert | Mood::Grumpy) => -0.25,
+            (_, Mood::Playful | Mood::Curious) => 0.30,
+            _ => 0.05,
+        };
+
+        let can_idle_flick = !self.config.reduce_motion
+            && matches!(self.pose, Pose::Idle | Pose::Perch)
+            && self.vx.abs() < 6.0
+            && self.mood != Mood::Sleepy;
+
+        let mut flick_offset = 0.0;
+        if can_idle_flick {
+            if self.tip_flick_duration_ms > 0.0 {
+                self.tip_flick_elapsed_ms += dt_ms;
+                let progress =
+                    (self.tip_flick_elapsed_ms / self.tip_flick_duration_ms).clamp(0.0, 1.0);
+                let envelope = (progress * std::f64::consts::PI).sin().powf(0.85);
+                flick_offset = self.tip_flick_dir * self.tip_flick_amp * envelope;
+                if self.tip_flick_elapsed_ms >= self.tip_flick_duration_ms {
+                    self.tip_flick_duration_ms = 0.0;
+                    self.tip_flick_elapsed_ms = 0.0;
+                    self.tip_flick_amp = 0.0;
+                    self.tip_flick_cooldown_ms = 1400.0 + self.next_unit() * 2800.0;
+                }
+            } else {
+                self.tip_flick_cooldown_ms -= dt_ms;
+                if self.tip_flick_cooldown_ms <= 0.0 {
+                    self.tip_flick_duration_ms = 350.0 + self.next_unit() * 300.0;
+                    self.tip_flick_elapsed_ms = 0.0;
+                    self.tip_flick_amp = 0.25 + self.next_unit() * 0.30;
+                    self.tip_flick_dir = if self.next_unit() < 0.75 { 1.0 } else { -0.65 };
+                }
+            }
+        } else {
+            self.tip_flick_duration_ms = 0.0;
+            self.tip_flick_elapsed_ms = 0.0;
+            self.tip_flick_amp = 0.0;
+            if self.tip_flick_cooldown_ms < 600.0 {
+                self.tip_flick_cooldown_ms = 900.0 + self.next_unit() * 1400.0;
+            }
+        }
+
+        let target = (base_target + flick_offset).clamp(-1.0, 1.0);
+        let rate = if self.config.reduce_motion { 12.0 } else { 8.5 };
+        self.tail_tip_curl += (target - self.tail_tip_curl) * (rate * dt).min(1.0);
+        self.tail_tip_curl = finite_or(self.tail_tip_curl, 0.0).clamp(-1.0, 1.0);
+    }
+
+    fn update_tail_root(&mut self, dt: f64) -> (f64, f64) {
         let (lx, ly) = tail_root_local(self.pose);
-        (self.x + self.facing * lx, self.y + ly)
+        let target_ox = self.facing * lx;
+        let target_oy = ly;
+        if self.config.reduce_motion || dt <= 1.0e-5 {
+            self.tail_root_off_x = target_ox;
+            self.tail_root_off_y = target_oy;
+        } else {
+            let alpha = (14.0 * dt).min(1.0);
+            self.tail_root_off_x += (target_ox - self.tail_root_off_x) * alpha;
+            self.tail_root_off_y += (target_oy - self.tail_root_off_y) * alpha;
+        }
+        (self.x + self.tail_root_off_x, self.y + self.tail_root_off_y)
     }
 
     fn update_tail(&mut self, dt: f64) {
-        let (root_x, root_y) = self.tail_root();
+        let (root_x, root_y) = self.update_tail_root(dt);
         self.tail[0] = TailNode {
             x: root_x,
             y: root_y,
             prev_x: root_x,
             prev_y: root_y,
         };
+        if dt <= 1.0e-5 {
+            return;
+        }
 
-        let (sway_freq, sway_amp) = if self.config.reduce_motion {
+        let reduced = self.config.reduce_motion;
+        let (sway_freq, sway_amp) = if reduced {
             (0.0, 0.0)
         } else {
             match self.mood {
-                Mood::Playful | Mood::Alert => (0.0056, 4.0),
-                Mood::Grumpy => (0.0076, 4.8),
-                Mood::Sleepy => (0.0014, 1.1),
-                Mood::Affectionate | Mood::Proud => (0.0038, 3.4),
-                _ => (0.0026, 2.5),
+                Mood::Playful | Mood::Alert => (0.0056, 3.8),
+                Mood::Grumpy => (0.0076, 4.5),
+                Mood::Sleepy => (0.0014, 1.0),
+                Mood::Affectionate | Mood::Proud => (0.0038, 3.2),
+                _ => (0.0026, 2.3),
             }
         };
 
-        let damping = if self.config.reduce_motion { 0.65 } else { 0.84 };
-        let spring = if self.config.reduce_motion { 18.0 } else { 11.5 };
-        let pull = (spring * dt).min(0.45);
+        let local_vx = self.vx * self.facing;
+        let accel_scale = if self.pose == Pose::Dragged { 1.0 } else { 0.35 };
+        let base_accel_x = if reduced {
+            0.0
+        } else {
+            (-self.ax * 0.0022 * accel_scale).clamp(-6.5, 6.5)
+        };
+        let base_accel_y = if reduced {
+            0.0
+        } else {
+            (-self.ay * 0.0014 * accel_scale).clamp(-4.5, 4.5)
+        };
+        let tip_scale = if self.pose == Pose::Nap { 0.35 } else { 1.0 };
+        let horiz_wave = !matches!(self.pose, Pose::Run | Pose::Hop | Pose::Fall);
+        let has_land_wave = self.landing_impact > 0.01 && !reduced;
+        let reduced_damp = if reduced { damping_pow(0.65, dt) } else { 0.0 };
+
         for i in 1..TAIL_SEGMENTS {
             let frac = i as f64 / (TAIL_SEGMENTS - 1) as f64;
-            let (rest_lx, rest_ly) = tail_rest_offset(self.pose, self.mood, frac, self.vx);
-            let wave = (self.clock_ms * sway_freq - frac * 1.55).sin() * sway_amp * frac;
-            let (wx, wy) = if matches!(self.pose, Pose::Run | Pose::Hop | Pose::Fall) {
-                (0.0, wave)
+            let (rest_lx, rest_ly) = tail_rest_offset(self.pose, self.mood, frac, local_vx);
+            let wave = if reduced {
+                0.0
             } else {
-                (wave, wave * 0.25)
+                (self.clock_ms * sway_freq - frac * 1.9).sin() * sway_amp * frac
             };
-            let target_x = root_x + self.facing * rest_lx + wx;
-            let target_y = root_y + rest_ly + wy;
+            let (wx, wy) = if horiz_wave {
+                (wave, wave * 0.25)
+            } else {
+                (0.0, wave)
+            };
+
+            let accel_w = frac * frac;
+            let land_wave_y = if has_land_wave {
+                let local_t = (self.landing_wave_ms * 0.001 - frac * 0.075).max(0.0);
+                if local_t > 0.0 {
+                    let env = (-local_t * 10.5).exp();
+                    (local_t * 26.0).sin() * env * self.landing_impact * 4.5 * (0.35 + 0.65 * frac)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let (tip_x, tip_y) = if frac >= 0.65 {
+                let tip_u = ((frac - 0.65) / 0.35).clamp(0.0, 1.0);
+                let tip_w = tip_u * tip_u * self.tail_tip_curl * tip_scale;
+                (self.facing * tip_w * 3.8, -tip_w * 4.4)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let target_x = root_x + self.facing * rest_lx + wx + base_accel_x * accel_w + tip_x;
+            let target_y = root_y + rest_ly + wy + base_accel_y * accel_w + land_wave_y + tip_y;
+
+            let spring_i = if reduced {
+                18.0
+            } else {
+                lerp(17.0, 5.5, frac * frac.sqrt().sqrt())
+            };
+            let pull = (spring_i * dt).min(0.55);
+            let damp = if reduced {
+                reduced_damp
+            } else {
+                damping_pow(lerp(0.76, 0.90, frac), dt)
+            };
 
             let node = &mut self.tail[i];
-            let vx = (node.x - node.prev_x) * damping;
-            let vy = (node.y - node.prev_y) * damping;
+            if !node.x.is_finite() || !node.y.is_finite() {
+                node.x = target_x;
+                node.y = target_y;
+                node.prev_x = target_x;
+                node.prev_y = target_y;
+                continue;
+            }
+            let vel_x = ((node.x - node.prev_x) * damp).clamp(-14.0, 14.0);
+            let vel_y = ((node.y - node.prev_y) * damp).clamp(-14.0, 14.0);
             node.prev_x = node.x;
             node.prev_y = node.y;
-            node.x += vx + (target_x - node.x) * pull;
-            node.y += vy + (target_y - node.y) * pull;
+            node.x += vel_x + (target_x - node.x) * pull;
+            node.y += vel_y + (target_y - node.y) * pull;
         }
 
-        // Four Verlet distance relaxation passes keep the tail smoothly inextensible.
-        for _ in 0..4 {
+        let (sin_soft, cos_soft) = MAX_TAIL_BEND_RAD.sin_cos();
+        let (sin_hard, cos_hard) = (MAX_TAIL_BEND_RAD * 1.15).sin_cos();
+
+        // Six relaxation passes enforce inextensible segment lengths and smooth per-joint bend limits.
+        for _ in 0..TAIL_RELAX_ITERS {
             self.tail[0].x = root_x;
             self.tail[0].y = root_y;
             for i in 1..TAIL_SEGMENTS {
@@ -1930,19 +2177,69 @@ impl PetSimulationEngine {
                 let ay = self.tail[i - 1].y;
                 let bx = self.tail[i].x;
                 let by = self.tail[i].y;
-                let dx = bx - ax;
-                let dy = by - ay;
-                let dist = (dx * dx + dy * dy).sqrt().max(0.0001);
+                let mut dx = bx - ax;
+                let mut dy = by - ay;
+                let mut dist = (dx * dx + dy * dy).sqrt();
+                if !dist.is_finite() || dist < 1.0e-5 {
+                    dx = -self.facing * TAIL_SEG_LEN;
+                    dy = -0.35 * TAIL_SEG_LEN;
+                    dist = (dx * dx + dy * dy).sqrt();
+                }
                 let diff = (dist - TAIL_SEG_LEN) / dist;
                 if i == 1 {
-                    self.tail[i].x -= dx * diff;
-                    self.tail[i].y -= dy * diff;
+                    self.tail[i].x = ax + dx * (1.0 - diff);
+                    self.tail[i].y = ay + dy * (1.0 - diff);
                 } else {
-                    self.tail[i - 1].x += dx * diff * 0.35;
-                    self.tail[i - 1].y += dy * diff * 0.35;
-                    self.tail[i].x -= dx * diff * 0.65;
-                    self.tail[i].y -= dy * diff * 0.65;
+                    let frac = i as f64 / (TAIL_SEGMENTS - 1) as f64;
+                    let w_a = lerp(0.22, 0.38, frac);
+                    let w_b = 1.0 - w_a;
+                    self.tail[i - 1].x += dx * diff * w_a;
+                    self.tail[i - 1].y += dy * diff * w_a;
+                    self.tail[i].x -= dx * diff * w_b;
+                    self.tail[i].y -= dy * diff * w_b;
                 }
+            }
+            for i in 2..TAIL_SEGMENTS {
+                let p0x = self.tail[i - 2].x;
+                let p0y = self.tail[i - 2].y;
+                let p1x = self.tail[i - 1].x;
+                let p1y = self.tail[i - 1].y;
+                let curr_dx = self.tail[i].x - p1x;
+                let curr_dy = self.tail[i].y - p1y;
+                let (clamped_dx, clamped_dy) = clamp_segment_bend(
+                    p1x - p0x,
+                    p1y - p0y,
+                    curr_dx,
+                    curr_dy,
+                    cos_soft,
+                    sin_soft,
+                );
+                self.tail[i].x = p1x + lerp(curr_dx, clamped_dx, 0.65);
+                self.tail[i].y = p1y + lerp(curr_dy, clamped_dy, 0.65);
+            }
+        }
+
+        // Final forward hard pass guarantees exact segment length and eliminates residual NaN or kinks.
+        self.tail[0].x = root_x;
+        self.tail[0].y = root_y;
+        for i in 1..TAIL_SEGMENTS {
+            let p1x = self.tail[i - 1].x;
+            let p1y = self.tail[i - 1].y;
+            let mut dx = self.tail[i].x - p1x;
+            let mut dy = self.tail[i].y - p1y;
+            if i >= 2 {
+                let prev_dx = p1x - self.tail[i - 2].x;
+                let prev_dy = p1y - self.tail[i - 2].y;
+                (dx, dy) = clamp_segment_bend(prev_dx, prev_dy, dx, dy, cos_hard, sin_hard);
+            }
+            let (ox, oy) = project_tail_offset(dx, dy, self.facing);
+            let nx = p1x + ox;
+            let ny = p1y + oy;
+            self.tail[i].x = nx;
+            self.tail[i].y = ny;
+            if !self.tail[i].prev_x.is_finite() || !self.tail[i].prev_y.is_finite() {
+                self.tail[i].prev_x = nx;
+                self.tail[i].prev_y = ny;
             }
         }
     }
@@ -2178,14 +2475,29 @@ impl PetSimulationEngine {
 
     fn reset_tail_at(&mut self, x: f64, y: f64) {
         let (lx, ly) = tail_root_local(self.pose);
-        let root_x = x + self.facing * lx;
-        let root_y = y + ly;
-        for (i, node) in self.tail.iter_mut().enumerate() {
+        self.tail_root_off_x = self.facing * lx;
+        self.tail_root_off_y = ly;
+        let root_x = x + self.tail_root_off_x;
+        let root_y = y + self.tail_root_off_y;
+        self.tail[0] = TailNode {
+            x: root_x,
+            y: root_y,
+            prev_x: root_x,
+            prev_y: root_y,
+        };
+        for i in 1..TAIL_SEGMENTS {
             let frac = i as f64 / (TAIL_SEGMENTS - 1) as f64;
-            let (ox, oy) = tail_rest_offset(self.pose, self.mood, frac, 0.0);
-            let nx = root_x + self.facing * ox;
-            let ny = root_y + oy;
-            *node = TailNode {
+            let (rest_x, rest_y) = tail_rest_offset(self.pose, self.mood, frac, 0.0);
+            let p1x = self.tail[i - 1].x;
+            let p1y = self.tail[i - 1].y;
+            let (ox, oy) = project_tail_offset(
+                root_x + self.facing * rest_x - p1x,
+                root_y + rest_y - p1y,
+                self.facing,
+            );
+            let nx = p1x + ox;
+            let ny = p1y + oy;
+            self.tail[i] = TailNode {
                 x: nx,
                 y: ny,
                 prev_x: nx,
@@ -2254,6 +2566,11 @@ impl PetSimulationEngine {
             y: self.y,
             vx: self.vx,
             vy: self.vy,
+            ax: self.ax,
+            ay: self.ay,
+            grounded: self.grounded_state(),
+            landing_impact: self.landing_impact,
+            tail_tip_curl: self.tail_tip_curl,
             facing: self.facing,
             pose: self.pose,
             mood: self.mood,
@@ -2362,4 +2679,46 @@ fn tail_rest_offset(pose: Pose, mood: Mood, frac: f64, vx: f64) -> (f64, f64) {
 
 fn damping_pow(base: f64, dt: f64) -> f64 {
     base.powf((dt * 60.0).clamp(0.0, 4.0))
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn project_tail_offset(dx: f64, dy: f64, facing: f64) -> (f64, f64) {
+    let mut dx = dx;
+    let mut dy = dy;
+    let mut dist = (dx * dx + dy * dy).sqrt();
+    if !dist.is_finite() || dist < 1.0e-5 {
+        dx = -facing;
+        dy = -0.35;
+        dist = (dx * dx + dy * dy).sqrt();
+    }
+    let scale = TAIL_SEG_LEN / dist;
+    (dx * scale, dy * scale)
+}
+
+fn clamp_segment_bend(
+    prev_dx: f64,
+    prev_dy: f64,
+    dx: f64,
+    dy: f64,
+    cos_max: f64,
+    sin_max: f64,
+) -> (f64, f64) {
+    let prev_len = (prev_dx * prev_dx + prev_dy * prev_dy).sqrt();
+    let curr_len = (dx * dx + dy * dy).sqrt();
+    if !prev_len.is_finite() || !curr_len.is_finite() || prev_len < 1.0e-5 || curr_len < 1.0e-5 {
+        return (dx, dy);
+    }
+    let dot = prev_dx * dx + prev_dy * dy;
+    if dot >= prev_len * curr_len * cos_max {
+        return (dx, dy);
+    }
+    let cross = prev_dx * dy - prev_dy * dx;
+    let sin_a = if cross.is_sign_negative() { -sin_max } else { sin_max };
+    let scale = curr_len / prev_len;
+    let rx = (prev_dx * cos_max - prev_dy * sin_a) * scale;
+    let ry = (prev_dx * sin_a + prev_dy * cos_max) * scale;
+    (rx, ry)
 }

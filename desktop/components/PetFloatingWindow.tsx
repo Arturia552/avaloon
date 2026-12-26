@@ -988,7 +988,9 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
           frame={p.store.frame}
           accessories={p.store.equippedAccessories}
           languageHint={()=>p.store.impression()?.languageHint??''}
-          paused={()=>!windowOpen()}/>
+          paused={()=>!windowOpen()}
+          resetKey={activeDisplayId}
+          allowBackground/>
       </View>
 
       <View testID="pet-floating-hitbox"
