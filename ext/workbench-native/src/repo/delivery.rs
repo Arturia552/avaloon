@@ -1173,9 +1173,6 @@ impl Delivery {
             if let Some(error) = &error {
                 self.event(db, json!({"kind":"error","error":error}))?;
             }
-            if question.is_some() {
-                db.execute("INSERT INTO messages(requirement,role,content,created_at) VALUES(?,'lead',?,?)", params![self.session, MISSING_MERGE_TEST, now()])?;
-            }
             Ok(None)
         })?;
         if state == "merged" {

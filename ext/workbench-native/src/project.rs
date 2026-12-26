@@ -485,6 +485,102 @@ pub fn commit_tree(root: &Path, tree: &str, parent: &str, message: &str) -> Resu
     Ok(sha)
 }
 
+pub(crate) fn is_pytest_test_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+        })
+}
+
+fn pyproject_has_pytest_config(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(doc) = toml_edit::ImDocument::parse(text) else {
+        return false;
+    };
+    doc.get("tool")
+        .and_then(|tool| tool.get("pytest"))
+        .is_some()
+}
+
+fn ini_has_pytest_section(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        matches!(
+            line.trim_start_matches('\u{feff}').trim(),
+            "[pytest]" | "[tool:pytest]"
+        )
+    })
+}
+
+pub(crate) fn has_pytest_config(dir: &Path) -> bool {
+    dir.join("pytest.ini").is_file()
+        || dir.join(".pytest.ini").is_file()
+        || dir.join("conftest.py").is_file()
+        || dir.join("tests/conftest.py").is_file()
+        || (dir.join("pyproject.toml").is_file()
+            && pyproject_has_pytest_config(&dir.join("pyproject.toml")))
+        || (dir.join("tox.ini").is_file() && ini_has_pytest_section(&dir.join("tox.ini")))
+        || (dir.join("setup.cfg").is_file() && ini_has_pytest_section(&dir.join("setup.cfg")))
+}
+
+pub(crate) fn has_python_project_marker(dir: &Path) -> bool {
+    const MARKERS: &[&str] = &[
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "Pipfile",
+        "poetry.lock",
+        "uv.lock",
+    ];
+    MARKERS.iter().any(|name| dir.join(name).is_file())
+}
+
+fn is_root_pytest_test_path(path: &Path) -> bool {
+    is_pytest_test_file(path)
+        && (path.parent().is_none_or(|p| p.as_os_str().is_empty())
+            || path.starts_with("tests")
+            || path.starts_with("test"))
+}
+
+pub(crate) fn is_python_pytest_root_with_files<'a>(
+    dir: &Path,
+    tracked_py_files: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    if has_pytest_config(dir) {
+        return true;
+    }
+    let has_marker = has_python_project_marker(dir);
+    for file in tracked_py_files {
+        let path = Path::new(file);
+        if !is_pytest_test_file(path) {
+            continue;
+        }
+        if has_marker || is_root_pytest_test_path(path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_python_pytest_root(dir: &Path, cancel: &Cancellation) -> Result<bool> {
+    if has_pytest_config(dir) {
+        return Ok(true);
+    }
+    let tracked = git_cancellable(dir, &["ls-files", "-z", "--", "*.py"], cancel)?;
+    Ok(is_python_pytest_root_with_files(
+        dir,
+        tracked.split_terminator('\0'),
+    ))
+}
+
 pub fn verification_command(dir: &Path, cancel: &Cancellation) -> Result<Option<String>> {
     let configured = git_cancellable(
         dir,
@@ -509,6 +605,8 @@ pub fn verification_command(dir: &Path, cancel: &Cancellation) -> Result<Option<
             .is_string()
     {
         "npm test".into()
+    } else if is_python_pytest_root(dir, cancel)? {
+        "pytest".into()
     } else {
         return Ok(None);
     };

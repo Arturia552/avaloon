@@ -256,8 +256,10 @@ pub(super) fn step_lock(step: &Step<'_>, full: bool) -> StepLock {
 
 fn is_plain_step_command(cmd: &str) -> bool {
     static PLAIN: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"^(?:nsh|cargo|npm)(?: +(?:[\w./-]+|"[\w ./-]+"))+$"#)
-            .expect("valid plain step regex")
+        regex::Regex::new(
+            r#"^(?:(?:nsh|cargo|npm)(?: +(?:[\w./-]+|"[\w ./-]+"))+|pytest(?: +(?:[\w./-]+|"[\w ./-]+"))*)$"#,
+        )
+        .expect("valid plain step regex")
     });
     PLAIN.is_match(cmd) || is_cargo_check_command(cmd) || npm_typecheck_dir(cmd).is_some()
 }

@@ -589,15 +589,88 @@ pub(super) fn preview_tests(
     affected_tests(dir, base, sha, true, cancel)
 }
 
+fn is_requirements_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("requirements") && name.ends_with(".txt"))
+}
+
+fn is_python_related_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext == "py")
+        || is_requirements_file(path)
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "pyproject.toml" | "pytest.ini" | ".pytest.ini" | "setup.cfg" | "tox.ini"
+                )
+            })
+}
+
 #[derive(Clone)]
 enum DirMatch {
     Command(String),
     NshSuite(String),
+    PytestRoot,
+    PytestDir(String),
+}
+
+#[derive(Clone)]
+enum CachedDir {
+    Match(DirMatch),
+    SkipNonPython,
+    None,
+}
+
+struct PytestIndex {
+    root_is_pytest: bool,
+    test_dirs: HashSet<PathBuf>,
+}
+
+impl PytestIndex {
+    fn get_or_load<'a>(
+        cache: &'a mut Option<Self>,
+        dir: &Path,
+        cancel: &Cancellation,
+    ) -> Result<&'a Self> {
+        if cache.is_none() {
+            let tracked =
+                project::git_cancellable(dir, &["ls-files", "-z", "--", "*.py"], cancel)?;
+            let mut test_dirs = HashSet::new();
+            for file in tracked.split_terminator('\0') {
+                let path = Path::new(file);
+                if !project::is_pytest_test_file(path) {
+                    continue;
+                }
+                for ancestor in path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|p| !p.as_os_str().is_empty())
+                {
+                    test_dirs.insert(ancestor.to_path_buf());
+                }
+            }
+            let root_is_pytest =
+                project::is_python_pytest_root_with_files(dir, tracked.split_terminator('\0'));
+            *cache = Some(Self {
+                root_is_pytest,
+                test_dirs,
+            });
+        }
+        Ok(cache.as_ref().expect("pytest index initialized"))
+    }
 }
 
 struct AffectedScan {
     commands: BTreeSet<String>,
     legacy_nsh_targets: BTreeSet<String>,
+    pytest_root: bool,
+    pytest_dirs: BTreeSet<String>,
+    pytest_files: BTreeSet<String>,
     nsh_changed_needed: bool,
     can_use_changed: bool,
     complete: bool,
@@ -618,6 +691,9 @@ fn scan_affected_tests(
     )?;
     let mut commands = BTreeSet::new();
     let mut legacy_nsh_targets = BTreeSet::new();
+    let mut pytest_root = false;
+    let mut pytest_dirs = BTreeSet::new();
+    let mut pytest_files = BTreeSet::new();
     let mut nsh_changed_needed = false;
     let mut complete = !quick;
     let is_nsh_repo = dir.join("nsh.json").is_file();
@@ -662,7 +738,21 @@ fn scan_affected_tests(
             .is_some_and(|(head, target)| !head.is_empty() && head == target);
     let has_root_cargo = dir.join("Cargo.toml").is_file();
     let has_root_lib = has_root_cargo && dir.join("src/lib.rs").is_file();
-    let mut dir_cache: HashMap<&Path, Option<DirMatch>> = HashMap::new();
+    let root_pkg_json = dir
+        .join("package.json")
+        .is_file()
+        .then(|| fs::read(dir.join("package.json")))
+        .transpose()?
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+    let has_root_npm_typecheck = root_pkg_json
+        .as_ref()
+        .is_some_and(|p| p["scripts"]["typecheck"].is_string());
+    let has_root_npm_test = root_pkg_json
+        .as_ref()
+        .is_some_and(|p| p["scripts"]["test"].is_string());
+    let has_non_python_root = is_nsh_repo || has_root_cargo || has_root_npm_test;
+    let mut pytest_index: Option<PytestIndex> = None;
+    let mut dir_cache: HashMap<&Path, CachedDir> = HashMap::new();
     for file in changed.split_terminator('\0') {
         let path = Path::new(file);
         if quick {
@@ -672,8 +762,9 @@ fn scan_affected_tests(
                 .unwrap_or_default();
             if !matches!(
                 extension,
-                "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "lock"
-            ) {
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "lock" | "py" | "ini" | "cfg"
+            ) && !is_requirements_file(path)
+            {
                 continue;
             }
             if safe_test_path(file) && suite_files.contains(file) && dir.join(path).is_file() {
@@ -683,6 +774,7 @@ fn scan_affected_tests(
         }
         let mut matched: Option<DirMatch> = None;
         let mut unsafe_parent = false;
+        let mut blocked_by_non_python = false;
         for parent in path
             .ancestors()
             .skip(1)
@@ -697,36 +789,66 @@ fn scan_affected_tests(
                 cached
             } else {
                 let package = dir.join(parent);
-                let resolved = if quick && package.join("Cargo.toml").is_file() {
-                    Some(DirMatch::Command(format!(
+                let has_cargo = package.join("Cargo.toml").is_file();
+                let has_nsh = package.join("nsh.json").is_file();
+                let resolved = if quick && has_cargo {
+                    CachedDir::Match(DirMatch::Command(format!(
                         "cargo check --tests --manifest-path \"./{module}/Cargo.toml\""
                     )))
-                } else if quick && package.join("nsh.json").is_file() {
-                    Some(DirMatch::Command(typecheck::check_label(module)))
-                } else if package.join("Cargo.toml").is_file() {
-                    Some(DirMatch::Command(format!(
+                } else if quick && has_nsh {
+                    CachedDir::Match(DirMatch::Command(typecheck::check_label(module)))
+                } else if has_cargo {
+                    CachedDir::Match(DirMatch::Command(format!(
                         "cargo test --manifest-path \"./{module}/Cargo.toml\""
                     )))
-                } else if package.join("package.json").is_file()
-                    && serde_json::from_slice::<Value>(&fs::read(package.join("package.json"))?)
-                        .is_ok_and(|p| {
-                            p["scripts"][if quick { "typecheck" } else { "test" }].is_string()
-                        })
-                {
-                    let script = if quick { "run typecheck" } else { "test" };
-                    Some(DirMatch::Command(format!(
-                        "npm --prefix \"./{module}\" {script}"
-                    )))
-                } else if !quick && suite_dirs.contains(parent) {
-                    Some(DirMatch::NshSuite(format!("./{module}")))
                 } else {
-                    None
+                    let pkg_json = package
+                        .join("package.json")
+                        .is_file()
+                        .then(|| fs::read(package.join("package.json")))
+                        .transpose()?
+                        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+                    let has_npm_typecheck = pkg_json
+                        .as_ref()
+                        .is_some_and(|p| p["scripts"]["typecheck"].is_string());
+                    let has_npm_test = pkg_json
+                        .as_ref()
+                        .is_some_and(|p| p["scripts"]["test"].is_string());
+                    if quick && has_npm_typecheck {
+                        CachedDir::Match(DirMatch::Command(format!(
+                            "npm --prefix \"./{module}\" run typecheck"
+                        )))
+                    } else if !quick && has_npm_test {
+                        CachedDir::Match(DirMatch::Command(format!(
+                            "npm --prefix \"./{module}\" test"
+                        )))
+                    } else if !quick && suite_dirs.contains(parent) {
+                        CachedDir::Match(DirMatch::NshSuite(format!("./{module}")))
+                    } else if has_nsh || (quick && has_npm_test) {
+                        CachedDir::SkipNonPython
+                    } else if project::has_pytest_config(&package)
+                        || (project::has_python_project_marker(&package)
+                            && PytestIndex::get_or_load(&mut pytest_index, dir, cancel)?
+                                .test_dirs
+                                .contains(parent))
+                    {
+                        CachedDir::Match(DirMatch::PytestDir(module.to_owned()))
+                    } else {
+                        CachedDir::None
+                    }
                 };
                 dir_cache.entry(parent).or_insert(resolved)
             };
-            if let Some(found) = entry {
-                matched = Some(found.clone());
-                break;
+            match entry {
+                CachedDir::Match(DirMatch::PytestDir(_)) if blocked_by_non_python => {}
+                CachedDir::Match(found) => {
+                    matched = Some(found.clone());
+                    break;
+                }
+                CachedDir::SkipNonPython => {
+                    blocked_by_non_python = true;
+                }
+                CachedDir::None => {}
             }
         }
         let mut covered = false;
@@ -735,11 +857,7 @@ fn scan_affected_tests(
                 matched = Some(DirMatch::Command("cargo check --tests".into()));
             } else if quick && is_nsh_repo {
                 matched = Some(DirMatch::Command(typecheck::check_label("")));
-            } else if quick
-                && dir.join("package.json").is_file()
-                && serde_json::from_slice::<Value>(&fs::read(dir.join("package.json"))?)
-                    .is_ok_and(|p| p["scripts"]["typecheck"].is_string())
-            {
+            } else if quick && has_root_npm_typecheck {
                 matched = Some(DirMatch::Command("npm run typecheck".into()));
             } else if safe_test_path(file) && suite_files.contains(file) {
                 matched = Some(DirMatch::NshSuite(format!("./{file}")));
@@ -765,7 +883,21 @@ fn scan_affected_tests(
                 nsh_changed_needed = true;
                 covered = true;
             }
+            if matched.is_none()
+                && !covered
+                && !blocked_by_non_python
+                && !has_non_python_root
+                && is_python_related_file(path)
+                && (project::has_pytest_config(dir)
+                    || PytestIndex::get_or_load(&mut pytest_index, dir, cancel)?.root_is_pytest)
+            {
+                matched = Some(DirMatch::PytestRoot);
+            }
         }
+        let narrow_pytest_file = quick
+            && safe_test_path(file)
+            && project::is_pytest_test_file(path)
+            && dir.join(path).is_file();
         match matched {
             Some(DirMatch::Command(command)) => {
                 commands.insert(command);
@@ -773,6 +905,20 @@ fn scan_affected_tests(
             Some(DirMatch::NshSuite(target)) => {
                 legacy_nsh_targets.insert(target);
                 nsh_changed_needed = true;
+            }
+            Some(DirMatch::PytestRoot) => {
+                if narrow_pytest_file {
+                    pytest_files.insert(file.to_owned());
+                } else {
+                    pytest_root = true;
+                }
+            }
+            Some(DirMatch::PytestDir(target)) => {
+                if narrow_pytest_file {
+                    pytest_files.insert(file.to_owned());
+                } else {
+                    pytest_dirs.insert(target);
+                }
             }
             None if !covered => {
                 complete = false;
@@ -783,6 +929,9 @@ fn scan_affected_tests(
     Ok(AffectedScan {
         commands,
         legacy_nsh_targets,
+        pytest_root,
+        pytest_dirs,
+        pytest_files,
         nsh_changed_needed,
         can_use_changed,
         complete,
@@ -812,6 +961,34 @@ fn affected_tests(
     } else {
         for target in scan.legacy_nsh_targets {
             scan.commands.insert(format!("nsh test \"{target}\""));
+        }
+    }
+    if scan.pytest_root {
+        scan.commands.insert("pytest".into());
+    } else {
+        let kept_dirs: Vec<String> = scan
+            .pytest_dirs
+            .iter()
+            .filter(|dir| {
+                let path = Path::new(dir.as_str());
+                !scan
+                    .pytest_dirs
+                    .iter()
+                    .any(|other| other != *dir && path.starts_with(Path::new(other.as_str())))
+            })
+            .cloned()
+            .collect();
+        for target in &kept_dirs {
+            scan.commands.insert(format!("pytest \"./{target}\""));
+        }
+        for file in scan.pytest_files {
+            let path = Path::new(&file);
+            if !kept_dirs
+                .iter()
+                .any(|dir| path.starts_with(Path::new(dir.as_str())))
+            {
+                scan.commands.insert(format!("pytest \"./{file}\""));
+            }
         }
     }
     Ok(CandidateTests::new(
