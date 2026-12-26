@@ -29,6 +29,8 @@ const STDERR_TAIL_BYTES: usize = 32 * 1024;
 const MAX_REVERSE_REQUESTS: usize = 128;
 const EVENT_CAPACITY: usize = 512;
 const OUTBOUND_CAPACITY: usize = 128;
+const LIGHT_IDLE_TTL: Duration = Duration::from_secs(60);
+const LIGHT_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ProcessMode {
@@ -604,7 +606,15 @@ impl Manager {
             }
             Entry::Vacant(vacant) => vacant.into_key(),
         };
-        let (client, rx) = Client::new(self.lifecycle);
+        let lifecycle = match config.process_mode {
+            ProcessMode::SingleProcess => LifecyclePolicy {
+                idle_ttl: self.lifecycle.idle_ttl.min(LIGHT_IDLE_TTL),
+                max_age: self.lifecycle.max_age.min(LIGHT_MAX_AGE),
+                ..self.lifecycle
+            },
+            ProcessMode::ProcessPerSession => self.lifecycle,
+        };
+        let (client, rx) = Client::new(lifecycle);
         if track_session {
             let mut registry = client.0.registry.lock().expect("acp server lock poisoned");
             registry.active_sessions = 1;

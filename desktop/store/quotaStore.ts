@@ -17,7 +17,7 @@ export type QuotaTarget={
   machineName?:string;
 };
 
-const DEFAULT_POLL_MS=5*60_000;
+const DEFAULT_POLL_MS=10*60_000;
 const CLOCK_TICK_MS=60_000;
 const ACTIVITY_DEBOUNCE_MS=1_500;
 
@@ -109,15 +109,21 @@ export function createQuotaStore(options:{
       clearTimeout(activityTimer);
       activityTimer=undefined;
       if(preserveAsDirty && pendingActivityKey){
-        markDirty(pendingActivityKey,true);
+        markDirty(pendingActivityKey,false);
       }
       pendingActivityKey='';
     }
   }
 
-  function isStale(cached:QuotaSnapshot|undefined):boolean{
+  function isCacheExpired(cached:QuotaSnapshot|undefined):boolean{
     if(!cached)return true;
-    if(cached.validUntil!==undefined && cached.validUntil<=Date.now())return true;
+    const nowMs=Date.now();
+    if(cached.validUntil!==undefined && cached.validUntil<=nowMs)return true;
+    return pollMs>0 && nowMs-cached.updatedAt>=pollMs;
+  }
+
+  function isPollDue(cached:QuotaSnapshot|undefined):boolean{
+    if(!cached)return true;
     return pollMs>0 && Date.now()-cached.updatedAt>=pollMs;
   }
 
@@ -175,13 +181,27 @@ export function createQuotaStore(options:{
     void refresh(force);
   }
 
+  function refreshIfStale():void{
+    const target=untracked(currentTarget);
+    if(closed || !target || !target.enabled || untracked(lifecycle)!=='active')return;
+    const cur=untracked(snapshots)[target.key];
+    if(target.offline){
+      if(!cur)requestAutoRefresh(false);
+      return;
+    }
+    const dirty=dirtyByKey.get(target.key);
+    if(!cur || dirty || isCacheExpired(cur)){
+      requestAutoRefresh(dirty==='force');
+    }
+  }
+
   function scheduleActivityRefresh(){
     if(closed)return;
     const target=untracked(currentTarget);
     if(!target || !target.enabled || target.offline)return;
     if(!untracked(isVisible) || untracked(lifecycle)!=='active'){
       clearActivityTimer(pendingActivityKey!=='' && pendingActivityKey!==target.key);
-      markDirty(target.key,true);
+      markDirty(target.key,false);
       return;
     }
     clearActivityTimer(pendingActivityKey!=='' && pendingActivityKey!==target.key);
@@ -193,9 +213,9 @@ export function createQuotaStore(options:{
       if(closed)return;
       const cur=untracked(currentTarget);
       if(untracked(lifecycle)==='active' && untracked(isVisible) && cur && cur.key===key && cur.enabled && !cur.offline){
-        requestAutoRefresh(true);
+        requestAutoRefresh(false);
       }else{
-        markDirty(key,true);
+        markDirty(key,false);
       }
     },ACTIVITY_DEBOUNCE_MS);
   }
@@ -243,6 +263,7 @@ export function createQuotaStore(options:{
       if(topic==='activity'){
         scheduleActivityRefresh();
       }else if((topic==='quota' || topic===AUTH_TOPIC) && target.key===untracked(currentKey)){
+        if(pendingActivityKey===target.key)clearActivityTimer(false);
         const force=topic===AUTH_TOPIC;
         if(untracked(isVisible) && untracked(lifecycle)==='active')void refresh(force);
         else markDirty(target.key,force);
@@ -277,6 +298,7 @@ export function createQuotaStore(options:{
   // Periodic refresh while visible & active + resume refresh when missing, dirty, or stale.
   let hasRun=false;
   let wasRunning=false;
+  let wasVisible=false;
   let wasBackground=false;
   effect(()=>{
     const active=lifecycle()==='active';
@@ -301,27 +323,26 @@ export function createQuotaStore(options:{
         wasBackground=false;
         if(target && target.enabled && !target.offline){
           const cur=untracked(snapshots)[target.key];
-          if(isStale(cur)){
+          if(isPollDue(cur)){
             markDirty(target.key,false);
           }
         }
       }
       hasRun=true;
       wasRunning=false;
+      wasVisible=visible;
       return;
     }
+    const becameVisible=hasRun && !wasVisible;
     const resumed=(hasRun && !wasRunning) || wasBackground;
     hasRun=true;
     wasRunning=true;
+    wasVisible=true;
     wasBackground=false;
     clockTimer=setInterval(()=>{
       if(!closed && untracked(lifecycle)==='active' && untracked(isVisible)){
         lastClockNow=Date.now();
         clockNow.set(lastClockNow);
-        const until=untracked(snapshot)?.validUntil;
-        if(pollMs>0 && !untracked(currentTarget)?.offline && until!==undefined && until<=Date.now()){
-          requestAutoRefresh();
-        }
       }
     },CLOCK_TICK_MS);
     if(!target || !target.enabled)return;
@@ -338,7 +359,8 @@ export function createQuotaStore(options:{
     if(resumed){
       const cur=untracked(snapshots)[target.key];
       const dirty=dirtyByKey.get(target.key);
-      if(!cur || dirty || isStale(cur)){
+      const expired=becameVisible?isCacheExpired(cur):isPollDue(cur);
+      if(!cur || dirty || expired){
         const force=dirty==='force';
         queueMicrotask(()=>{
           if(!closed && untracked(lifecycle)==='active' && untracked(isVisible)){
@@ -384,7 +406,8 @@ export function createQuotaStore(options:{
     machineName,
     clockNow,
     provider,
-    refresh
+    refresh,
+    refreshIfStale
   };
 }
 

@@ -1246,7 +1246,6 @@ pub(crate) fn projects(st: &State, route: &str, body: &Value) -> Result<Value> {
             })?;
             if imported {
                 st.auth_cache.invalidate_listed_projects();
-                st.terminals.prewarm_roots(&listed);
                 st.notify("*");
             }
             Ok(json!(listed))

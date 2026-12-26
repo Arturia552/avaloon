@@ -323,11 +323,10 @@ impl<E> SessionRunner<'_, E> {
             return;
         }
         drop(self.sub);
-        let _ = self
-            .lease
-            .client()
-            .close_session(&self.id, CLOSE_TIMEOUT)
-            .await;
+        let client = self.lease.client();
+        if client.close_session(&self.id, CLOSE_TIMEOUT).await.is_err() {
+            client.drain_when_idle();
+        }
     }
 }
 

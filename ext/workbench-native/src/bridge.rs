@@ -84,12 +84,6 @@ impl PeerTransport for GatewayPeerTransport {
     }
 }
 
-fn prewarm_listed_projects(st: &State) {
-    if let Ok(roots) = remote_storage::listed_project_roots(st) {
-        st.terminals.prewarm_roots(roots);
-    }
-}
-
 fn terminal_recv_to_value(
     event: std::result::Result<crate::terminal::TerminalEvent, RecvError>,
 ) -> Option<Value> {
@@ -134,7 +128,6 @@ fn service(dir: Option<PathBuf>) -> Result<Arc<State>> {
     s.set_peer_transport(Arc::new(GatewayPeerTransport));
     register_current_host_runtime();
     crate::gateway::start(s.clone());
-    prewarm_listed_projects(&s);
     let _ = SERVICE.set(s.clone());
     Ok(s)
 }

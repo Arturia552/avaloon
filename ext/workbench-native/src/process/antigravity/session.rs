@@ -92,7 +92,10 @@ impl OpenedSession {
 
     pub(super) async fn close(self, lease: &SessionLease) -> String {
         drop(self.sub);
-        let _ = lease.client().close_session(&self.id, CLOSE_TIMEOUT).await;
+        let client = lease.client();
+        if client.close_session(&self.id, CLOSE_TIMEOUT).await.is_err() {
+            client.drain_when_idle();
+        }
         self.id
     }
 }
@@ -229,7 +232,10 @@ fn cancel_open(lease: &SessionLease, mut pending: InFlight, mode: CancelOpenMode
                 (session_id, None)
             }
         };
-        let _ = lease.client().close_session(&sid, CLOSE_TIMEOUT).await;
+        let client = lease.client();
+        if client.close_session(&sid, CLOSE_TIMEOUT).await.is_err() {
+            client.drain_when_idle();
+        }
         drop(lease);
         if let Some(cleanup) = cleanup {
             cleanup(sid);

@@ -808,6 +808,24 @@ export function WorkbenchApp(p:{
     remoteRuntimeQuota && runtimeMachineId()!==activeQuotaKey()?remoteRuntimeQuota:quota
   );
 
+  let wasRuntimeQuotaVisible=false;
+  let lastRuntimeQuotaMachine='';
+  effect(()=>{
+    const visible=settingsOpen() && activeTab()==='runtime';
+    const machine=runtimeMachineId();
+    const store=systemPanelQuota();
+    if(!visible){
+      wasRuntimeQuotaVisible=false;
+      lastRuntimeQuotaMachine='';
+      return;
+    }
+    if(!wasRuntimeQuotaVisible || machine!==lastRuntimeQuotaMachine){
+      wasRuntimeQuotaVisible=true;
+      lastRuntimeQuotaMachine=machine;
+      untracked(()=>{store.refreshIfStale();});
+    }
+  });
+
   const authTargetMachineId=computed<string>(()=>authModal()?.machineId??runtimeMachineId());
   const authStore=createAuthStore({
     target:()=>resolveAuthTarget(authTargetMachineId()),

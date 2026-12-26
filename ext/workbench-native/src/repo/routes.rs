@@ -134,7 +134,6 @@ pub(crate) fn request_for(
             })?;
             if added != 0 {
                 st.auth_cache.invalidate_listed_projects();
-                st.terminals.prewarm_root(&root);
                 st.notify("*");
             }
         }

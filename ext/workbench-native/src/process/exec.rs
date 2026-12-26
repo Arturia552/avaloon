@@ -441,7 +441,7 @@ pub(crate) fn bound_command_output(output: &str) -> (std::borrow::Cow<'_, str>, 
 }
 
 pub(super) const FRAME_LIMIT: usize = 16 * 1024 * 1024;
-const DEFAULT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const DEFAULT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const DEFAULT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
 const DEFAULT_MAX_SESSIONS: usize = 100;
 

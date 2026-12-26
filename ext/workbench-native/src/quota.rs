@@ -280,9 +280,22 @@ impl QuotaCache {
         }
     }
 
+    fn cached_fresh(&self, config: &app_server::Config) -> Option<ProviderQuota> {
+        let current = self.session.lock().expect("quota session lock");
+        let session = current.as_ref().filter(|s| s.config == *config)?;
+        let cache = session.cache.lock().expect("quota cache lock");
+        cache.fresh()
+    }
+
     pub(crate) async fn fetch_async(&self, st: &Arc<State>, mode: FetchMode) -> ProviderQuota {
         let _refresh = self.refresh.lock().await;
-        match self.session(st, st.agent.codex_config()).await {
+        let config = st.agent.codex_config();
+        if mode == FetchMode::Cached
+            && let Some(quota) = self.cached_fresh(&config)
+        {
+            return quota;
+        }
+        match self.session(st, config).await {
             Ok(session) => session.refresh(mode).await,
             Err(app_server::Error::NotInstalled) => {
                 ProviderQuota::unavailable(QuotaStatus::NotInstalled, false, "未安装 Codex CLI")

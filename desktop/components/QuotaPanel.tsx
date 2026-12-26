@@ -419,7 +419,12 @@ export function SidebarQuotaSection(p:{
   });
   const isOpen=computed(()=>visible() && open());
   const setOpen=(next:boolean)=>{
-    open.set(next && untracked(visible));
+    const shouldOpen=next && untracked(visible);
+    const wasOpen=untracked(isOpen);
+    open.set(shouldOpen);
+    if(shouldOpen && !wasOpen){
+      p.quota?.refreshIfStale();
+    }
   };
   const handleQuickLogin=(provider:QuotaProviderId)=>{
     setOpen(false);
