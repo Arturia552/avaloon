@@ -170,33 +170,11 @@ impl CodexPolicy {
         if let Some(schema) = args.schema {
             turn["outputSchema"] = serde_json::from_str(schema)?;
         }
-        if !matches!(self, Self::Worker(_) | Self::NativeDirect) {
-            thread["approvalPolicy"] = json!("never");
-            thread["sandbox"] = json!("read-only");
-            turn["approvalPolicy"] = json!("never");
-            turn["sandboxPolicy"] = json!({
-                "type": "readOnly",
-                "networkAccess": self == Self::Coordinator,
-            });
-        }
         Ok(CodexRequest {
             method,
             thread,
             turn,
         })
-    }
-
-    pub(super) fn check_permissions(self, result: &Value) -> Result<()> {
-        if !matches!(self, Self::Worker(_) | Self::NativeDirect) {
-            // The thread can start offline. The coordinator enables networking per turn.
-            ensure!(
-                result["approvalPolicy"] == "never"
-                    && result["sandbox"]["type"] == "readOnly"
-                    && (self == Self::Coordinator || result["sandbox"]["networkAccess"] == false),
-                "Codex 未确认只读权限"
-            );
-        }
-        Ok(())
     }
 }
 
@@ -247,20 +225,10 @@ mod tests {
                 "{feature}"
             );
         }
-        assert_eq!(request.thread["sandbox"], "read-only");
-        assert_eq!(request.thread["approvalPolicy"], "never");
-        assert_eq!(request.turn["approvalPolicy"], "never");
-        assert_eq!(
-            request.turn["sandboxPolicy"],
-            json!({"type":"readOnly","networkAccess":true})
-        );
-        let mut result = json!({"approvalPolicy":"never","sandbox":request.turn["sandboxPolicy"]});
-        policy.check_permissions(&result)?;
-        result["sandbox"]["type"] = json!("workspaceWrite");
-        assert!(policy.check_permissions(&result).is_err());
-        result["sandbox"]["type"] = json!("readOnly");
-        result["approvalPolicy"] = json!("on-request");
-        assert!(policy.check_permissions(&result).is_err());
+        assert!(request.thread.get("sandbox").is_none());
+        assert!(request.thread.get("approvalPolicy").is_none());
+        assert!(request.turn.get("approvalPolicy").is_none());
+        assert!(request.turn.get("sandboxPolicy").is_none());
         Ok(())
     }
 
@@ -276,21 +244,12 @@ mod tests {
             )?;
             assert_eq!(request.method, "thread/start");
             assert_eq!(request.thread["ephemeral"], true);
-            assert_eq!(request.thread["sandbox"], "read-only");
+            assert!(request.thread.get("sandbox").is_none());
+            assert!(request.thread.get("approvalPolicy").is_none());
             assert_eq!(request.thread["config"]["agents.enabled"], false);
             assert_eq!(request.thread["config"]["features.multi_agent_v2"], false);
-            assert_eq!(
-                request.turn["sandboxPolicy"],
-                json!({"type":"readOnly","networkAccess":false})
-            );
-            assert_eq!(request.turn["approvalPolicy"], "never");
-            let mut result =
-                json!({"approvalPolicy":"never","sandbox":request.turn["sandboxPolicy"]});
-            policy.check_permissions(&result)?;
-            result["sandbox"]["networkAccess"] = json!(true);
-            assert!(policy.check_permissions(&result).is_err());
-            result["sandbox"] = json!({"type":"workspaceWrite","networkAccess":false});
-            assert!(policy.check_permissions(&result).is_err());
+            assert!(request.turn.get("sandboxPolicy").is_none());
+            assert!(request.turn.get("approvalPolicy").is_none());
             assert!(!request.turn["input"].as_array().unwrap().is_empty());
             assert_eq!(request.turn["input"][0]["text"], "system\nprompt");
             assert_eq!(request.turn["outputSchema"]["type"], "object");
@@ -374,6 +333,22 @@ mod tests {
                     Some(&endpoint),
                 )?;
                 assert_eq!(request.method, expected_method);
+                assert!(
+                    request.thread.get("sandbox").is_none(),
+                    "policy={policy:?} method={expected_method}"
+                );
+                assert!(
+                    request.thread.get("approvalPolicy").is_none(),
+                    "policy={policy:?} method={expected_method}"
+                );
+                assert!(
+                    request.turn.get("approvalPolicy").is_none(),
+                    "policy={policy:?} method={expected_method}"
+                );
+                assert!(
+                    request.turn.get("sandboxPolicy").is_none(),
+                    "policy={policy:?} method={expected_method}"
+                );
                 assert_eq!(
                     request.thread["config"]["mcp_servers"]["workbench_board"], expected_entry,
                     "policy={policy:?} method={expected_method}"
@@ -389,6 +364,19 @@ mod tests {
                 None,
                 Some(&endpoint),
             )?;
+            assert!(request.thread.get("sandbox").is_none(), "policy={policy:?}");
+            assert!(
+                request.thread.get("approvalPolicy").is_none(),
+                "policy={policy:?}"
+            );
+            assert!(
+                request.turn.get("approvalPolicy").is_none(),
+                "policy={policy:?}"
+            );
+            assert!(
+                request.turn.get("sandboxPolicy").is_none(),
+                "policy={policy:?}"
+            );
             assert_eq!(request.thread["config"]["mcp_servers"], json!({}));
             request.disable_inherited_mcp(
                 &json!({"config":{"mcp_servers":{"workbench_board":{},"docs":{}}}}),

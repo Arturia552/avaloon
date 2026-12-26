@@ -781,14 +781,19 @@ async fn board_mcp_injected_across_start_resume_fork_while_reusing_app_server_po
             saved.threads.set(threadId, `${process.pid}:${method}:${auth}`);
             const thread = { id: threadId, cwd: params.cwd, ephemeral: false };
             if (method === 'thread/fork') thread.forkedFromId = params.threadId;
-            const result = { cwd: params.cwd, thread };
-            if (params.sandbox === 'read-only') {
-                result.approvalPolicy = 'never';
-                result.sandbox = { type: 'readOnly', networkAccess: false };
-            }
+            assert.equal(params.sandbox, undefined, `unexpected sandbox override in ${method}`);
+            assert.equal(params.approvalPolicy, undefined, `unexpected approvalPolicy override in ${method}`);
+            const result = {
+                cwd: params.cwd,
+                approvalPolicy: 'on-request',
+                sandbox: { type: 'workspaceWrite', networkAccess: true },
+                thread,
+            };
             return send({ id, result });
         }
         if (method === 'turn/start') {
+            assert.equal(params.approvalPolicy, undefined, 'unexpected turn approvalPolicy override');
+            assert.equal(params.sandboxPolicy, undefined, 'unexpected turn sandboxPolicy override');
             saved.seq += 1;
             const turnId = `turn-${saved.seq}`;
             const summary = saved.threads.get(params.threadId);
@@ -967,6 +972,8 @@ async fn restricted_codex_policies_disable_board_mcp_even_when_endpoint_supplied
             return send({ id, result: { config: { mcp_servers: { workbench_board: { url: 'http://127.0.0.1:1/mcp' }, docs: {} } } } });
         }
         if (method === 'thread/start') {
+            assert.equal(params.sandbox, undefined, 'unexpected sandbox override');
+            assert.equal(params.approvalPolicy, undefined, 'unexpected approvalPolicy override');
             assert.deepEqual(params.config.mcp_servers, {
                 workbench_board: { enabled: false },
                 docs: { enabled: false },
@@ -975,13 +982,15 @@ async fn restricted_codex_policies_disable_board_mcp_even_when_endpoint_supplied
                 id,
                 result: {
                     cwd: params.cwd,
-                    approvalPolicy: 'never',
-                    sandbox: { type: 'readOnly', networkAccess: false },
+                    approvalPolicy: 'on-request',
+                    sandbox: { type: 'workspaceWrite', networkAccess: true },
                     thread: { id: threadId, cwd: params.cwd, ephemeral: true },
                 },
             });
         }
         if (method === 'turn/start') {
+            assert.equal(params.approvalPolicy, undefined, 'unexpected turn approvalPolicy override');
+            assert.equal(params.sandboxPolicy, undefined, 'unexpected turn sandboxPolicy override');
             const turn = { id: 'turn-1', status: 'inProgress', error: null };
             send({ id, result: { threadId, turn } });
             send({ method: 'turn/started', params: { threadId, turn } });

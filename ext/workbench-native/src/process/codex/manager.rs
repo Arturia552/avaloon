@@ -315,7 +315,7 @@ impl Manager {
         };
         let thread =
             confirmed_thread(&result, method, expected).map_err(|e| not_started(task, e))?;
-        let validation = (|| {
+        let validation = (|| -> anyhow::Result<()> {
             if expected.is_some() {
                 let cwd = Path::new(request.turn["cwd"].as_str().context("缺少任务工作目录")?);
                 let paths = [result.get("cwd"), result["thread"].get("cwd")];
@@ -347,7 +347,7 @@ impl Manager {
                     .is_none_or(|value| value != persistent),
                 "Codex 会话持久化模式不匹配"
             );
-            policy.check_permissions(&result)
+            Ok(())
         })();
         let reply = async {
             validation.map_err(|e| not_started(task, e))?;
@@ -468,7 +468,7 @@ impl Manager {
             result = pending.call(method, frame, REPLY_TIMEOUT) => result?,
         };
         let thread = confirmed_thread(&result, method, expected)?;
-        let validation = (|| {
+        let validation = (|| -> anyhow::Result<()> {
             if expected.is_some() {
                 let cwd = Path::new(request.turn["cwd"].as_str().context("缺少任务工作目录")?);
                 let paths = [result.get("cwd"), result["thread"].get("cwd")];
@@ -500,7 +500,7 @@ impl Manager {
                     .is_none_or(|value| value != persistent),
                 "Codex 会话持久化模式不匹配"
             );
-            policy.check_permissions(&result)
+            Ok(())
         })();
         let loop_result: anyhow::Result<()> = async {
             validation?;
