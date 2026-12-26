@@ -18,6 +18,7 @@ const REPO_MEMORY_CONTEXT_MAX_CHARS: usize = crate::repo::memory::DEFAULT_CONTEX
 const REPO_MEMORY_REVIEW_CONTEXT_MAX_CHARS: usize = 3_000;
 const REPO_MEMORY_ESCALATION_CONTEXT_MAX_CHARS: usize = 4_000;
 const OBSERVATIONS_CONTEXT_MAX_CHARS: usize = 4_000;
+const CANVASES_CONTEXT_MAX_ITEMS: usize = 16;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -64,6 +65,8 @@ pub(crate) struct ContextSnapshot {
     board: BoardSnapshot,
     #[serde(default)]
     repo_memory: RepoMemorySnapshot,
+    #[serde(default)]
+    canvases: BTreeMap<String, String>,
     #[serde(default)]
     session_capsule: String,
     #[serde(default)]
@@ -975,6 +978,58 @@ fn project_repo_memory(
     }
 }
 
+fn project_canvases(model: &mut Value, next: &mut ContextSnapshot, incremental: bool) {
+    let mut present = HashSet::new();
+    if let Some(Value::Array(items)) = model.get_mut("canvases") {
+        if items.len() > CANVASES_CONTEXT_MAX_ITEMS {
+            items.truncate(CANVASES_CONTEXT_MAX_ITEMS);
+        }
+        for item in items.iter_mut() {
+            cap_field(item, "title", 120);
+            if let Some(id) = item["id"]
+                .as_str()
+                .or_else(|| item["slug"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                present.insert(id.to_owned());
+            }
+        }
+        items.retain(|item| {
+            let key = item["id"]
+                .as_str()
+                .or_else(|| item["slug"].as_str())
+                .filter(|s| !s.is_empty());
+            key.and_then(|id| next.canvases.get(id))
+                .is_none_or(|old| *old != digest(item))
+        });
+        for item in items.iter() {
+            if let Some(id) = item["id"]
+                .as_str()
+                .or_else(|| item["slug"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                next.canvases.insert(id.to_owned(), digest(item));
+            }
+        }
+    }
+    let removed: Vec<Value> = next
+        .canvases
+        .extract_if(.., |id, _| !present.contains(id))
+        .map(|(id, _)| Value::String(id))
+        .collect();
+    if incremental && !removed.is_empty() {
+        model["removedCanvasIds"] = Value::Array(removed);
+    }
+    if model
+        .get("canvases")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && let Some(fields) = model.as_object_mut()
+    {
+        fields.remove("canvases");
+    }
+}
+
 fn trim_handoff_section(handoff_section: &str, has_capsule: bool) -> &str {
     let mut summary = handoff_section
         .split("\n既有子任务进展：\n")
@@ -1136,6 +1191,7 @@ pub(crate) fn coordinator_model_context(
         incremental,
     );
     project_repo_memory(&mut payload, &mut snapshot, &budget, incremental);
+    project_canvases(&mut payload, &mut snapshot, incremental);
     if let Some(post) = payload.pointer_mut("/escalation/post") {
         cap_field(post, "body", BOARD_POST_ITEM_MAX_CHARS);
     }
@@ -1156,7 +1212,9 @@ pub(crate) fn coordinator_model_context(
         if let Some(fields) = payload.as_object_mut() {
             fields.retain(|key, v| match key.as_str() {
                 "messages" | "tasks" | "verification" | "observations"
-                | "removedObservationIds" => !v.as_array().is_some_and(Vec::is_empty),
+                | "removedObservationIds" | "canvases" | "removedCanvasIds" => {
+                    !v.as_array().is_some_and(Vec::is_empty)
+                }
                 "session" => !v.as_object().is_some_and(serde_json::Map::is_empty),
                 _ => true,
             });

@@ -1126,7 +1126,14 @@ mod tests {
 
         assert_eq!(
             *observed_tools.lock().unwrap(),
-            vec!["board_read", "memory_read", "context_search", "context_read"]
+            vec![
+                "board_read",
+                "memory_read",
+                "context_search",
+                "context_read",
+                "canvas_list",
+                "canvas_read"
+            ]
         );
         let prompt = captured_prompt
             .lock()

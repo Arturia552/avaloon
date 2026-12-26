@@ -15,7 +15,12 @@
     },
     "notifications": true,
     "clipboard": true,
-    "picker": true
+    "picker": true,
+    "webview": {
+      "hosts": [
+        "canvas.avalonz.invalid"
+      ]
+    }
   },
   "entry": "App.tsx",
   "singleInstance": true,

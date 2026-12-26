@@ -2,6 +2,7 @@
 
 mod apk;
 mod cache;
+mod canvas_engine;
 mod connection;
 mod lan_discovery;
 mod pet_engine;
@@ -530,6 +531,7 @@ impl MobileNative {
 #[native_module("workbench-mobile-native")]
 fn native(registry: &mut Registry) {
     registry.module::<MobileNative>();
+    registry.module::<canvas_engine::CanvasEngine>();
     registry.module::<text_engine::TextEngine>();
     registry.module::<snapshot_engine::SnapshotEngine>();
     registry.module::<terminal_engine::TerminalKeyEncoder>();

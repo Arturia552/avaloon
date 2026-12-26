@@ -366,11 +366,93 @@ CREATE TRIGGER repo_memories_fts_au AFTER UPDATE OF root,title,body,tags ON repo
     );
 END;
 
+CREATE TABLE session_canvases(
+    id TEXT PRIMARY KEY,
+    root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    slug TEXT NOT NULL CHECK(length(slug)>0),
+    title TEXT NOT NULL CHECK(length(title)>0),
+    kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html')),
+    language TEXT,
+    current_version INTEGER NOT NULL DEFAULT 1 CHECK(current_version>=1),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+    created_by_kind TEXT NOT NULL CHECK(created_by_kind IN ('coordinator','native','worker','user')),
+    created_by_key TEXT NOT NULL CHECK(length(created_by_key)>0),
+    source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(requirement,slug)
+) STRICT;
+CREATE INDEX session_canvases_session ON session_canvases(requirement,archived,pinned DESC,updated_at DESC);
+CREATE INDEX session_canvases_root ON session_canvases(root,requirement,updated_at DESC);
+
+CREATE TABLE session_canvas_versions(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    canvas_id TEXT NOT NULL REFERENCES session_canvases(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK(version>=1),
+    content TEXT NOT NULL,
+    content_encoding TEXT NOT NULL DEFAULT 'plain' CHECK(content_encoding IN ('plain','deflate_base64')),
+    content_sha256 TEXT NOT NULL CHECK(length(content_sha256)>0),
+    change_note TEXT,
+    author_kind TEXT NOT NULL CHECK(author_kind IN ('coordinator','native','worker','user')),
+    author_key TEXT NOT NULL CHECK(length(author_key)>0),
+    author_attempt TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE(canvas_id,version)
+) STRICT;
+CREATE INDEX session_canvas_versions_canvas ON session_canvas_versions(canvas_id,version DESC);
+
+CREATE TABLE session_canvas_render_cache(
+    cache_key TEXT PRIMARY KEY,
+    canvas_id TEXT NOT NULL REFERENCES session_canvases(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK(version>=1),
+    theme TEXT NOT NULL CHECK(theme IN ('light','dark')),
+    svg TEXT NOT NULL CHECK(length(svg)>0),
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX session_canvas_render_cache_canvas ON session_canvas_render_cache(canvas_id,version,theme);
+
+CREATE VIRTUAL TABLE session_canvases_fts USING fts5(
+    canvas_id UNINDEXED,
+    requirement UNINDEXED,
+    title,
+    slug,
+    body,
+    tokenize='trigram'
+);
+CREATE TRIGGER session_canvases_fts_ai AFTER INSERT ON session_canvases BEGIN
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    VALUES(NEW.id,NEW.requirement,NEW.title,NEW.slug,'');
+END;
+CREATE TRIGGER session_canvases_fts_ad AFTER DELETE ON session_canvases BEGIN
+    DELETE FROM session_canvases_fts WHERE canvas_id=OLD.id;
+END;
+CREATE TRIGGER session_canvases_fts_au AFTER UPDATE OF requirement,title,slug,current_version ON session_canvases BEGIN
+    DELETE FROM session_canvases_fts WHERE canvas_id=OLD.id;
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    VALUES(
+        NEW.id,NEW.requirement,NEW.title,NEW.slug,
+        coalesce((SELECT content FROM session_canvas_versions WHERE canvas_id=NEW.id AND version=NEW.current_version AND content_encoding='plain'), '')
+    );
+END;
+CREATE TRIGGER session_canvases_fts_vi AFTER INSERT ON session_canvas_versions BEGIN
+    DELETE FROM session_canvases_fts
+    WHERE canvas_id=NEW.canvas_id
+      AND EXISTS(SELECT 1 FROM session_canvases WHERE id=NEW.canvas_id AND current_version=NEW.version);
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    SELECT c.id,c.requirement,c.title,c.slug,
+        CASE WHEN NEW.content_encoding='plain' THEN NEW.content ELSE '' END
+    FROM session_canvases c
+    WHERE c.id=NEW.canvas_id AND c.current_version=NEW.version;
+END;
+
 CREATE TRIGGER sessions_fts_bd BEFORE DELETE ON sessions BEGIN
     DELETE FROM messages_fts WHERE requirement=OLD.id;
     DELETE FROM board_posts_fts WHERE requirement=OLD.id;
     DELETE FROM timeline_fts WHERE requirement=OLD.id;
     DELETE FROM timeline_outputs_fts WHERE requirement=OLD.id;
+    DELETE FROM session_canvases_fts WHERE requirement=OLD.id;
 END;
 
 CREATE TRIGGER projects_fts_bd BEFORE DELETE ON projects BEGIN
@@ -379,6 +461,7 @@ CREATE TRIGGER projects_fts_bd BEFORE DELETE ON projects BEGIN
     DELETE FROM board_posts_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
     DELETE FROM timeline_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
     DELETE FROM timeline_outputs_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+    DELETE FROM session_canvases_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
 END;
 
 CREATE TABLE pet_config(

@@ -16,6 +16,7 @@ import * as workbenchNative from 'workbench-native';
 import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine,Workbench} from 'workbench-native';
 import {
   registerNativeEngines,
+  type NativeCanvasEngine,
   type NativePetDesktopSensor,
   type NativePetSimulationEngineConstructor
 } from '../shared/nativeEngines';
@@ -33,7 +34,9 @@ const petNative=workbenchNative as typeof workbenchNative & {
   PetSimulationEngine?:NativePetSimulationEngineConstructor;
   PetDesktopSensor?:NativePetDesktopSensor;
 };
+const CanvasEngine=(workbenchNative as unknown as {CanvasEngine?:NativeCanvasEngine}).CanvasEngine;
 registerNativeEngines({
+  CanvasEngine,
   DiffIndex,
   FederationSnapshotStore,
   SkillCatalog,

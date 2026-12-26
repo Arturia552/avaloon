@@ -854,7 +854,7 @@ pub(super) fn build_worker_prompt_bundle(
     } else {
         String::new()
     };
-    let (mut board_context, pinned_memories) = st.read(|db| {
+    let (mut board_context, pinned_memories, active_canvases) = st.read(|db| {
         let board_context = board::worker_board_context(db, s, tid)?;
         let pinned_memories = memory::pinned_memories_for_worker(
             db,
@@ -862,7 +862,8 @@ pub(super) fn build_worker_prompt_bundle(
             memory::DEFAULT_WORKER_PINNED_MAX_ITEMS,
             memory::DEFAULT_WORKER_PINNED_MAX_CHARS,
         )?;
-        Ok((board_context, pinned_memories))
+        let active_canvases = crate::repo::canvas::list_active_index_for_prompt(db, s, 16)?;
+        Ok((board_context, pinned_memories, active_canvases))
     })?;
     let upper_post_ids = board_context.displayed_upper_post_ids(budget_mode);
     crate::prompts::trim_worker_board_mentions(
@@ -888,6 +889,7 @@ pub(super) fn build_worker_prompt_bundle(
             cross_task_fork_section,
             pinned_memories: Some(&pinned_memories),
             board_context: Some(&board_context),
+            active_canvases: &active_canvases,
             source_message: &message,
             task_spec_json: &task_spec_json,
         },

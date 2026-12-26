@@ -11,6 +11,11 @@
         "http",
         "https"
       ]
+    },
+    "webview": {
+      "hosts": [
+        "canvas.avalonz.invalid"
+      ]
     }
   }
 }

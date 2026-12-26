@@ -1,5 +1,8 @@
 import type {DiffSide} from 'nsh/base';
 import type {AgentConfig,SessionAgents} from '../../shared/agents';
+import type {
+  CanvasActionKind,CanvasAuthorKind,CanvasDetail,CanvasKind,CanvasSummary,CanvasTheme,CanvasVersionMeta
+} from '../../shared/canvas';
 import type {ChoiceQuestion} from '../../shared/chat';
 import type {TaskActivity,TaskSpec} from '../../shared/tasks';
 import type {
@@ -8,7 +11,10 @@ import type {
 } from '../../shared/remote-protocol';
 import type {CodeReference} from './diffReference';
 
-export type {CodeReference,DiffSide,PeerRole,RemotePeerSummary};
+export type {
+  CanvasActionKind,CanvasAuthorKind,CanvasDetail,CanvasKind,CanvasSummary,CanvasTheme,CanvasVersionMeta,
+  CodeReference,DiffSide,PeerRole,RemotePeerSummary
+};
 export type FederationBindings={
   isActiveMachine?:()=>boolean;
   optimisticLock?:()=>boolean;
@@ -139,6 +145,7 @@ export type RepoSnapshot={
   seq:number;stateHash?:string;cached?:boolean;repo:RepoInfo;project:{root:string};spaces:Space[];
   requirements:Requirement[];tasks:TaskRow[];messages:RepoMessage[];
   boardPosts?:BoardPost[];boardPostsTruncated?:boolean;
+  canvases?:CanvasSummary[];
   pendingMemoryCount?:number;activeMemoryCount?:number;
   timeline:{id:number;requirement:string;task:string|null;attempt:string|null;at:number;event:{
     kind:string;text?:string;op?:string;command?:string;exit?:number|null;duration?:number|null;error?:string;
@@ -156,6 +163,7 @@ export type RepoSnapshotDelta={
   requirements?:Requirement[];tasks?:TaskRow[];
   messages?:RepoMessage[];timeline?:RepoSnapshot['timeline'];
   boardPosts?:BoardPost[];boardPostsTruncated?:boolean;
+  canvases?:CanvasSummary[];
   pendingMemoryCount?:number;activeMemoryCount?:number;
   requirement?:string;
 };
@@ -171,8 +179,8 @@ export type SessionSearchHit={
 export type SourceTarget='candidate'|'workspace';
 export type SourceReadResponse={content:string;target:SourceTarget;writable:boolean};
 export type SourceWriteResponse={ok:boolean;target:SourceTarget;candidate:string|null};
-export type RepoInspectorTab='tasks'|'board'|'diff'|'source';
-export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;file?:string;line?:number;side?:DiffSide;postId?:number};
+export type RepoInspectorTab='tasks'|'board'|'diff'|'source'|'canvas';
+export type RepoInspectorItem={kind:RepoInspectorTab;task?:string;file?:string;line?:number;side?:DiffSide;postId?:number;canvasId?:string};
 export type DiffFileStat={path:string;added:number;removed:number;binary?:boolean};
 export type DiffOptions={file?:string;indexOnly?:boolean};
 export type DiffResponse={

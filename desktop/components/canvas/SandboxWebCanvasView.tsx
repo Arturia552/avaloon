@@ -1,0 +1,469 @@
+import {
+  cleanup,Clipboard,computed,effect,Image,linkedSignal,signal,Text,untracked,View,WebView,
+  type JSX,type WebViewRef
+} from 'nsh';
+import {
+  CANVAS_SANDBOX_ORIGIN,parseSandboxPostMessage,sanitizeSvg,wrapHtmlSandbox,wrapMermaidSandbox,
+  type CanvasViewportMode,type SandboxCanvasProps
+} from '../../../shared/canvas';
+import {bytesToBase64} from '../../../shared/chat';
+import {loadMermaidScript,peekMermaidScript} from '../../../shared/mermaidAsset';
+import {
+  Action,AppScroll,AppTab,AppTabs,Spinner,Toolbar,
+  captionClass,color,hapticSelection,headingClass,pushToast,radius,softShadow,space,tabular,typeClass
+} from '../../../shared/ui';
+
+export type SandboxWebCanvasViewProps=SandboxCanvasProps & {
+  onExportSvg?:(svg:string)=>void;
+  onViewportChange?:(viewport:CanvasViewportMode)=>void;
+  onReload?:()=>void;
+  hideToolbar?:boolean;
+};
+
+const utf8Encoder=new TextEncoder();
+const MOBILE_VIEWPORT_WIDTH=390;
+const MIN_ZOOM=0.5;
+const MAX_ZOOM=2.5;
+const ZOOM_STEP=0.25;
+
+let cachedWebViewAvailable:boolean|null=null;
+let inflightAvailability:Promise<boolean>|null=null;
+
+function probeWebViewAvailable():Promise<boolean>{
+  if(cachedWebViewAvailable!==null)return Promise.resolve(cachedWebViewAvailable);
+  if(!inflightAvailability){
+    inflightAvailability=WebView.available()
+      .then(ok=>{
+        cachedWebViewAvailable=!!ok;
+        return cachedWebViewAvailable;
+      })
+      .catch(()=>{
+        cachedWebViewAvailable=false;
+        return false;
+      });
+  }
+  return inflightAvailability;
+}
+
+function svgToDataUrl(svg:string):string{
+  return 'data:image/svg+xml;base64,'+bytesToBase64(utf8Encoder.encode(svg));
+}
+
+function parseSvgIntrinsicSize(svg:string):{width:number;height:number}{
+  const head=svg.slice(0,512);
+  const vb=head.match(/\bviewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+  if(vb){
+    const w=Number(vb[1]),h=Number(vb[2]);
+    if(Number.isFinite(w) && Number.isFinite(h) && w>0 && h>0){
+      return {width:Math.min(2400,Math.max(120,Math.round(w))),height:Math.min(2400,Math.max(80,Math.round(h)))};
+    }
+  }
+  const wm=head.match(/\bwidth\s*=\s*["']\s*([\d.]+)/i);
+  const hm=head.match(/\bheight\s*=\s*["']\s*([\d.]+)/i);
+  const w=wm?Number(wm[1]):Number.NaN;
+  const h=hm?Number(hm[1]):Number.NaN;
+  if(Number.isFinite(w) && Number.isFinite(h) && w>0 && h>0){
+    return {width:Math.min(2400,Math.max(120,Math.round(w))),height:Math.min(2400,Math.max(80,Math.round(h)))};
+  }
+  return {width:680,height:420};
+}
+
+function formatWebViewErrorMessage(e:{message?:string;code?:string}):string{
+  if(e.code==='ERR_FEATURE_UNAVAILABLE_ON_PLATFORM'){
+    return '当前平台不支持内置 WebView 沙箱预览，请切换至源码视图查看。';
+  }
+  if(e.code==='ERR_ACCESS_DENIED'){
+    return 'WebView 沙箱权限未启用或受限，请检查应用能力配置或切换至源码视图。';
+  }
+  if(e.code==='ERR_NSH_WEBVIEW_TERMINATED'){
+    return 'WebView 渲染进程已意外终止，请点击重新加载恢复，或切换至源码视图。';
+  }
+  const detail=e.message?.trim();
+  if(detail)return `WebView 沙箱启动失败（请确认本机已安装 WebView2 运行时）：${detail}`;
+  return 'WebView 沙箱不可用（Windows 请确认已安装 WebView2 运行时），可切换至源码视图查看。';
+}
+
+export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
+  let disposed=false;
+  let webViewRef:WebViewRef|undefined;
+  let lastReportedSvgKey='';
+
+  const webViewAvailable=signal<boolean|null>(cachedWebViewAvailable);
+  const localViewport=signal<CanvasViewportMode>(p.viewport??'desktop');
+  const viewport=computed<CanvasViewportMode>(()=>p.viewport??localViewport());
+  const internalReload=signal(0);
+  const remounting=signal(false);
+  const zoom=signal(1);
+
+  const renderSignature=computed(()=>`${p.kind}\0${p.canvasId}\0${p.version}\0${p.theme}\0${p.content}`);
+  const effectiveReload=computed(()=>(p.reloadKey??0)+internalReload());
+
+  const localMermaidCache=signal<{key:string;svg:string}|null>(null);
+  const bypassCacheKey=signal<string|null>(null);
+  const mermaidScript=signal<string|null>(peekMermaidScript());
+  const mermaidScriptError=signal<string|null>(null);
+  const svgImageFailed=signal(false);
+  const naturalSvgSize=signal<{width:number;height:number}|null>(null);
+
+  const webViewError=linkedSignal<string|null>(()=>{
+    void renderSignature();
+    void effectiveReload();
+    return null;
+  });
+  const runtimeError=linkedSignal<string|null>(()=>{
+    void renderSignature();
+    void effectiveReload();
+    return null;
+  });
+  const loading=linkedSignal<boolean>(()=>{
+    void renderSignature();
+    void effectiveReload();
+    return true;
+  });
+
+  effect(()=>{
+    void renderSignature();
+    svgImageFailed.set(false);
+    naturalSvgSize.set(null);
+  });
+
+  let prevExternalReload=untracked(()=>p.reloadKey??0);
+  effect(()=>{
+    const next=p.reloadKey??0;
+    if(next===prevExternalReload)return;
+    prevExternalReload=next;
+    if(p.kind==='mermaid'){
+      bypassCacheKey.set(untracked(renderSignature));
+      svgImageFailed.set(false);
+    }
+    webViewError.set(null);
+    runtimeError.set(null);
+    loading.set(true);
+    if(webViewRef){
+      remounting.set(true);
+      queueMicrotask(()=>{
+        if(!disposed)remounting.set(false);
+      });
+    }
+  });
+
+  if(cachedWebViewAvailable===null){
+    void probeWebViewAvailable().then(ok=>{
+      if(!disposed)webViewAvailable.set(ok);
+    });
+  }
+
+  cleanup(()=>{
+    disposed=true;
+    webViewRef=undefined;
+  });
+
+  const cachedMermaidSvg=computed<string|null>(()=>{
+    if(p.kind!=='mermaid')return null;
+    const sig=renderSignature();
+    if(bypassCacheKey()===sig)return null;
+    const local=localMermaidCache();
+    if(local && local.key===sig && local.svg.trim())return local.svg;
+    const propSvg=p.renderedSvg?.trim();
+    if(!propSvg)return null;
+    const sanitized=sanitizeSvg(propSvg).svg;
+    return sanitized.trim()?sanitized:null;
+  });
+
+  const needsMermaidWebView=computed(()=>
+    p.kind==='mermaid' && !cachedMermaidSvg() && webViewAvailable()!==false
+  );
+
+  effect(()=>{
+    if(!needsMermaidWebView())return;
+    if(mermaidScript()!==null)return;
+    const ac=new AbortController();
+    mermaidScriptError.set(null);
+    void loadMermaidScript({signal:ac.signal})
+      .then(script=>{
+        if(disposed || ac.signal.aborted)return;
+        mermaidScript.set(script);
+      })
+      .catch(err=>{
+        if(disposed || ac.signal.aborted)return;
+        const msg=err instanceof Error && err.message?err.message:'离线 Mermaid 运行时加载失败';
+        mermaidScriptError.set(msg);
+        p.onRuntimeError?.(msg);
+      });
+    return ()=>{ac.abort();};
+  });
+
+  const sandboxDocument=computed<{html:string;warnings:string[]}|null>(()=>{
+    void effectiveReload();
+    if(p.kind==='html'){
+      return wrapHtmlSandbox(p.content,p.theme);
+    }
+    if(cachedMermaidSvg())return null;
+    const script=mermaidScript();
+    if(!script)return null;
+    const wrapped=wrapMermaidSandbox(p.content,p.theme,script);
+    return {html:wrapped.html,warnings:[]};
+  });
+
+  function setViewport(next:CanvasViewportMode){
+    hapticSelection();
+    localViewport.set(next);
+    p.onViewportChange?.(next);
+  }
+
+  function triggerReload(){
+    hapticSelection();
+    if(p.kind==='mermaid'){
+      bypassCacheKey.set(untracked(renderSignature));
+      svgImageFailed.set(false);
+    }
+    webViewError.set(null);
+    runtimeError.set(null);
+    loading.set(true);
+    internalReload.update(n=>n+1);
+    p.onReload?.();
+    if(webViewRef){
+      remounting.set(true);
+      queueMicrotask(()=>{
+        if(!disposed)remounting.set(false);
+      });
+    }
+  }
+
+  function adjustZoom(delta:number){
+    hapticSelection();
+    zoom.update(cur=>Math.max(MIN_ZOOM,Math.min(MAX_ZOOM,Math.round((cur+delta)*100)/100)));
+  }
+
+  async function handleExportSvg(svg:string){
+    if(p.onExportSvg){
+      p.onExportSvg(svg);
+      return;
+    }
+    try{
+      await Clipboard.writeText(svg);
+      pushToast('已复制 SVG 到剪贴板','success');
+    }catch{
+      pushToast('导出 SVG 失败，请切至源码视图手动复制','warning');
+    }
+  }
+
+  function handleMessage(e:{data:string}){
+    if(disposed)return;
+    const msg=parseSandboxPostMessage(e.data);
+    if(!msg)return;
+    switch(msg.type){
+      case 'ready':
+        loading.set(false);
+        return;
+      case 'resize':
+        return;
+      case 'runtime_error':{
+        loading.set(false);
+        const loc=msg.line!==undefined?(msg.col!==undefined?` (L${msg.line}:${msg.col})`:` (L${msg.line})`):'';
+        runtimeError.set(msg.message+loc);
+        p.onRuntimeError?.(msg.message,msg.line,msg.col);
+        return;
+      }
+      case 'link_click':
+        if(p.onLinkClick)p.onLinkClick(msg.href);
+        else pushToast('沙箱内已拦截外链跳转：'+msg.href,'muted');
+        return;
+      case 'mermaid_svg':{
+        if(p.kind!=='mermaid')return;
+        loading.set(false);
+        const sanitized=sanitizeSvg(msg.svg).svg.trim();
+        if(!sanitized){
+          const err='Mermaid 渲染生成的 SVG 经净化后为空';
+          runtimeError.set(err);
+          p.onRuntimeError?.(err);
+          return;
+        }
+        const sig=untracked(renderSignature);
+        if(untracked(bypassCacheKey)===sig)bypassCacheKey.set(null);
+        localMermaidCache.set({key:sig,svg:sanitized});
+        const reportKey=sig+'\0'+sanitized.length;
+        if(lastReportedSvgKey!==reportKey){
+          lastReportedSvgKey=reportKey;
+          p.onMermaidSvg?.(sanitized);
+        }
+        return;
+      }
+    }
+  }
+
+  function handleWebViewError(e:{message:string;code?:string}){
+    if(disposed)return;
+    loading.set(false);
+    const msg=formatWebViewErrorMessage(e);
+    webViewError.set(msg);
+    p.onRuntimeError?.(msg);
+  }
+
+  function FallbackCard(opt:{title:string;detail:string;canReload?:boolean}){
+    return <View testID="canvas-sandbox-fallback" class="flex-1 items-center justify-center p-6 bg-background" style={{minHeight:180}}>
+      <View class="w-full bg-card border border-border rounded-[12px] p-5 gap-3" style={{maxWidth:460}}>
+        <Text class={`${headingClass} text-foreground`}>{opt.title}</Text>
+        <Text class={`${captionClass} text-muted-foreground`}>{opt.detail}</Text>
+        <View class="flex-row items-center gap-2" style={{flexWrap:'wrap'}}>
+          <If when={opt.canReload!==false}>
+            <Action size="sm" variant="secondary" icon="refresh" label="重新加载" onPress={triggerReload}/>
+          </If>
+          <If when={!!p.onSwitchToSource}>
+            <Action size="sm" variant="primary" icon="fileCode" label="切到源码" onPress={()=>p.onSwitchToSource?.()}/>
+          </If>
+        </View>
+      </View>
+    </View>;
+  }
+
+  const cachedSvgDataUrl=computed(()=>{
+    const svg=cachedMermaidSvg();
+    return svg?svgToDataUrl(svg):null;
+  });
+
+  const cachedSvgDimensions=computed(()=>{
+    const svg=cachedMermaidSvg();
+    if(!svg)return {width:680,height:420};
+    return naturalSvgSize()??parseSvgIntrinsicSize(svg);
+  });
+
+  return <View testID="canvas-sandbox-root" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0,minWidth:0}}>
+    <If when={!p.hideToolbar}>
+      <View class="flex-row items-center justify-between gap-2 px-3 py-1.5 border-b border-border/70 bg-card" style={{minHeight:38}}>
+        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+          <If when={p.kind==='html'}>
+            <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="沙箱视口切换">
+              <AppTab label="桌面" icon="expand" selected={viewport()==='desktop'} onPress={()=>setViewport('desktop')}/>
+              <AppTab label="手机" icon="remote" selected={viewport()==='mobile'} onPress={()=>setViewport('mobile')}/>
+            </AppTabs>
+          </If>
+          <If when={p.kind==='mermaid' && !!cachedMermaidSvg()}>
+            <Toolbar axis="horizontal" accessibilityLabel="图表缩放控制" class="flex-row items-center gap-1">
+              <Action size="sm" variant="ghost" icon="minus" label="缩小" disabled={zoom()<=MIN_ZOOM} onPress={()=>adjustZoom(-ZOOM_STEP)}/>
+              <Text class={`${typeClass.micro} text-muted-foreground px-1`} style={tabular}>{Math.round(zoom()*100)}%</Text>
+              <Action size="sm" variant="ghost" icon="plus" label="放大" disabled={zoom()>=MAX_ZOOM} onPress={()=>adjustZoom(ZOOM_STEP)}/>
+              <If when={zoom()!==1}>
+                <Action size="sm" variant="ghost" label="重置" onPress={()=>{hapticSelection();zoom.set(1);}}/>
+              </If>
+            </Toolbar>
+          </If>
+          <If when={p.kind==='mermaid' && !cachedMermaidSvg()}>
+            <Text class={`${typeClass.caption} text-muted-foreground`}>离线 Mermaid 渲染中</Text>
+          </If>
+        </View>
+        <Toolbar axis="horizontal" accessibilityLabel="沙箱预览操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
+          <If when={p.kind==='mermaid' && !!cachedMermaidSvg()}>
+            <Action size="sm" variant="ghost" icon="copy" label="导出 SVG"
+              onPress={()=>{const svg=untracked(cachedMermaidSvg);if(svg)void handleExportSvg(svg);}}/>
+          </If>
+          <Action size="sm" variant="ghost" icon="refresh" label={p.kind==='mermaid'?'重新渲染':'重载'} onPress={triggerReload}/>
+        </Toolbar>
+      </View>
+    </If>
+
+    <If when={!!sandboxDocument()?.warnings.length}>
+      <View class="px-3 py-1.5 bg-sidebar border-b border-border/60">
+        <Text class={`${typeClass.micro} text-muted-foreground`}>
+          安全沙箱已清理：{sandboxDocument()!.warnings.join('；')}
+        </Text>
+      </View>
+    </If>
+
+    <If when={runtimeError()}>
+      {err=><View testID="canvas-sandbox-runtime-error" class="flex-row items-center justify-between gap-2 px-3 py-2 border-b border-border/70 bg-card">
+        <Text class={`${typeClass.caption} text-destructive flex-1`} style={{minWidth:0}}>
+          运行错误：{err()}
+        </Text>
+        <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+          <Action size="sm" variant="ghost" icon="refresh" label="重试" onPress={triggerReload}/>
+          <If when={!!p.onSwitchToSource}>
+            <Action size="sm" variant="ghost" icon="fileCode" label="源码" onPress={()=>p.onSwitchToSource?.()}/>
+          </If>
+        </View>
+      </View>}
+    </If>
+
+    <If when={p.kind==='mermaid' && !!cachedSvgDataUrl() && !svgImageFailed()} else={
+      <If when={webViewAvailable()===false} else={
+        <If when={webViewError()} else={
+          <If when={p.kind==='mermaid' ? mermaidScriptError() : null} else={
+            <If when={!remounting() && !!sandboxDocument()} else={
+              <View class="flex-1 items-center justify-center gap-2 bg-background p-6">
+                <Spinner size={20} tone="primary"/>
+                <Text class={`${captionClass} text-muted-foreground`}>
+                  {p.kind==='mermaid'?'正在加载离线 Mermaid 运行时...':'正在准备安全沙箱...'}
+                </Text>
+              </View>
+            }>
+              <View class={'flex-1 '+(p.kind==='html' && viewport()==='mobile'?'items-center bg-background p-4':'bg-card')}
+                style={{minHeight:0,minWidth:0,flexDirection:'column'}}>
+                <View
+                  class={p.kind==='html' && viewport()==='mobile'?'flex-1 bg-card border border-border overflow-hidden':'flex-1'}
+                  style={p.kind==='html' && viewport()==='mobile'
+                    ? {width:MOBILE_VIEWPORT_WIDTH,maxWidth:'100%',minHeight:0,borderRadius:radius.dialog,boxShadow:softShadow()}
+                    : {width:'100%',minHeight:0,minWidth:0,flexDirection:'column'}}>
+                  <WebView
+                    testID="canvas-sandbox-webview"
+                    ref={node=>{webViewRef=node;}}
+                    baseUrl={CANVAS_SANDBOX_ORIGIN}
+                    html={sandboxDocument()!.html}
+                    incognito={true}
+                    allowNavigation={[]}
+                    javaScriptEnabled={true}
+                    scrollable={true}
+                    accessibilityLabel={p.title+' 沙箱预览'}
+                    style={{flex:1,width:'100%',minHeight:0}}
+                    onMessage={handleMessage}
+                    onLoad={()=>{if(!disposed)loading.set(false);}}
+                    onError={handleWebViewError}/>
+                </View>
+                <If when={loading()}>
+                  <View class="px-3 py-1 bg-sidebar border-t border-border/60 flex-row items-center gap-2">
+                    <Spinner size={12} tone="primary"/>
+                    <Text class={`${typeClass.micro} text-muted-foreground`}>
+                      {p.kind==='mermaid'?'正在离线渲染 Mermaid 图表...':'正在加载沙箱页面...'}
+                    </Text>
+                  </View>
+                </If>
+              </View>
+            </If>
+          }>
+            {err=><FallbackCard title="离线 Mermaid 运行时不可用" detail={err()}/>}
+          </If>
+        }>
+          {err=><FallbackCard title="WebView 沙箱预览不可用" detail={err()}/>}
+        </If>
+      }>
+        <FallbackCard title="当前环境不支持 WebView 沙箱" detail="当前平台或构建配置未启用 WebView 能力，无法运行交互式 HTML 或离线 Mermaid 渲染，请切换至源码视图查看。" canReload={false}/>
+      </If>
+    }>
+      <AppScroll testID="canvas-mermaid-svg-scroll" class="flex-1 bg-card" contentStyle={{flexGrow:1,alignItems:'center',justifyContent:'center',padding:space.lg}}>
+        <View class="items-center justify-center rounded-[10px] border border-border/60 p-3"
+          style={{backgroundColor:p.theme==='dark'?'#1f2221':color.paper}}>
+          <Image
+            testID="canvas-mermaid-svg-image"
+            src={cachedSvgDataUrl()!}
+            accessibilityLabel={p.title+' Mermaid 图表'}
+            onLoad={e=>{
+              if(!disposed && e.size.width>0 && e.size.height>0){
+                naturalSvgSize.set({width:e.size.width,height:e.size.height});
+              }
+            }}
+            onError={()=>{
+              if(!disposed){
+                svgImageFailed.set(true);
+                bypassCacheKey.set(untracked(renderSignature));
+              }
+            }}
+            style={{
+              width:Math.round(cachedSvgDimensions().width*zoom()),
+              height:Math.round(cachedSvgDimensions().height*zoom()),
+              maxWidth:zoom()<=1?'100%':undefined,
+              objectFit:'contain'
+            }}/>
+        </View>
+      </AppScroll>
+    </If>
+  </View>;
+}

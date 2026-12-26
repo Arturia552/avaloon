@@ -1,0 +1,160 @@
+import {Canvas,computed,Image,linkedSignal,signal,Text,View} from 'nsh';
+import {sanitizeSvg} from '../../../shared/canvas';
+import {
+  Action,AppScroll,AppTab,AppTabs,Glyph,IconButton,
+  captionClass,radius,space,tabular,typeClass
+} from '../../../shared/ui';
+
+type SvgBackdrop='light'|'dark'|'checker';
+
+const ZOOM_MIN=50;
+const ZOOM_MAX=300;
+const ZOOM_STEP=25;
+
+export type SvgCanvasViewProps={
+  content:string;
+  title?:string;
+  bottomInset?:number;
+  onSwitchToSource?:()=>void;
+  onReportError?:(message:string)=>void;
+  onRepairError?:(message:string)=>void;
+};
+
+function extractSvgAspect(svg:string):{width:number;height:number}{
+  const vb=svg.match(/viewBox\s*=\s*["']\s*[-+]?\d*\.?\d+[\s,]+[-+]?\d*\.?\d+[\s,]+(\d*\.?\d+)[\s,]+(\d*\.?\d+)\s*["']/i);
+  if(vb){
+    const w=Number(vb[1]),h=Number(vb[2]);
+    if(Number.isFinite(w) && Number.isFinite(h) && w>0 && h>0){
+      return {width:Math.min(1200,Math.max(160,Math.round(w))),height:Math.min(1000,Math.max(120,Math.round(h)))};
+    }
+  }
+  const wMatch=svg.match(/\bwidth\s*=\s*["']\s*(\d*\.?\d+)/i);
+  const hMatch=svg.match(/\bheight\s*=\s*["']\s*(\d*\.?\d+)/i);
+  const w=wMatch?Number(wMatch[1]):480;
+  const h=hMatch?Number(hMatch[1]):320;
+  return {
+    width:Number.isFinite(w) && w>0?Math.min(1200,Math.max(160,Math.round(w))):480,
+    height:Number.isFinite(h) && h>0?Math.min(1000,Math.max(120,Math.round(h))):320
+  };
+}
+
+function CheckerBackdrop(p:{width:number;height:number}){
+  return <Canvas accessible={false} style={{position:'absolute',top:0,left:0,width:p.width,height:p.height,pointerEvents:'none'}}
+    draw={cx=>{
+      const tile=12;
+      cx.fillStyle='#f4f3ee';
+      cx.fillRect(0,0,p.width,p.height);
+      cx.fillStyle='#e3e2db';
+      for(let y=0;y<p.height;y+=tile){
+        for(let x=0;x<p.width;x+=tile){
+          if(((x/tile)+(y/tile))%2===0)cx.fillRect(x,y,tile,tile);
+        }
+      }
+    }}/>;
+}
+
+export function SvgCanvasView(p:SvgCanvasViewProps){
+  const zoom=signal(100);
+  const backdrop=signal<SvgBackdrop>('checker');
+  const sanitized=computed(()=>sanitizeSvg(p.content));
+  const hasRootSvg=computed(()=>/<svg[\s>]/i.test(sanitized().svg));
+  const dataUrl=computed(()=>{
+    const svg=sanitized().svg;
+    if(!svg || !hasRootSvg())return '';
+    return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+  });
+  const natural=computed(()=>extractSvgAspect(sanitized().svg));
+  const loadError=linkedSignal(()=>{
+    void dataUrl();
+    return '';
+  });
+
+  const frameWidth=computed(()=>Math.max(80,Math.round((natural().width*zoom())/100)));
+  const frameHeight=computed(()=>Math.max(60,Math.round((natural().height*zoom())/100)));
+
+  function stepZoom(delta:number){
+    zoom.set(Math.max(ZOOM_MIN,Math.min(ZOOM_MAX,zoom()+delta)));
+  }
+
+  const stageBg=()=>backdrop()==='dark'?'#181a19':backdrop()==='light'?'#ffffff':'transparent';
+
+  return <View testID="canvas-svg-view" class="flex-1" style={{minWidth:0,minHeight:0}}>
+    <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
+      <View class="flex-row items-center gap-1">
+        <IconButton size="sm" compact icon="minus" label="缩小" disabled={zoom()<=ZOOM_MIN} onPress={()=>stepZoom(-ZOOM_STEP)}/>
+        <Action size="sm" compact variant="ghost" label={`${zoom()}%`} hint="重置为 100%" onPress={()=>zoom.set(100)}/>
+        <IconButton size="sm" compact icon="plus" label="放大" disabled={zoom()>=ZOOM_MAX} onPress={()=>stepZoom(ZOOM_STEP)}/>
+      </View>
+
+      <AppTabs variant="segmented" compact accessibilityLabel="SVG 背景底色">
+        <AppTab label="棋盘" selected={backdrop()==='checker'} onPress={()=>backdrop.set('checker')}/>
+        <AppTab label="浅底" selected={backdrop()==='light'} onPress={()=>backdrop.set('light')}/>
+        <AppTab label="深底" selected={backdrop()==='dark'} onPress={()=>backdrop.set('dark')}/>
+      </AppTabs>
+    </View>
+
+    <If when={sanitized().warnings.length>0}>
+      <View testID="canvas-svg-warnings" class="px-3 py-1 border-b border-warning/30 bg-warning/10 flex-row flex-wrap items-center gap-2">
+        <Text class={`${typeClass.micro} text-warning`}>
+          {'安全净化已过滤：'+sanitized().warnings.join('；')}
+        </Text>
+      </View>
+    </If>
+
+    <If when={!hasRootSvg() || !!loadError()} else={
+      <AppScroll class="flex-1" style={{minWidth:0,minHeight:0}}
+        contentStyle={{
+          padding:space.lg,
+          paddingBottom:space.lg+(p.bottomInset??0),
+          alignItems:'center',
+          justifyContent:'center',
+          flexGrow:1
+        }}>
+        <View class="relative overflow-hidden border border-border"
+          style={{
+            width:frameWidth()+space.lg*2,
+            height:frameHeight()+space.lg*2,
+            borderRadius:radius.sheet,
+            backgroundColor:stageBg(),
+            padding:space.lg,
+            alignItems:'center',
+            justifyContent:'center'
+          }}>
+          <If when={backdrop()==='checker'}>
+            <CheckerBackdrop width={frameWidth()+space.lg*2} height={frameHeight()+space.lg*2}/>
+          </If>
+          <Image
+            testID="canvas-svg-image"
+            src={dataUrl()}
+            accessibilityLabel={p.title || 'SVG 画布预览'}
+            style={{width:frameWidth(),height:frameHeight(),objectFit:'contain'}}
+            onError={e=>{
+              const msg=e.message || 'SVG 图形解码失败';
+              loadError.set(msg);
+              p.onReportError?.(msg);
+            }}/>
+        </View>
+        <Text class={`mt-2 ${captionClass}`} style={tabular}>
+          {`${natural().width} x ${natural().height} · ${zoom()}%`}
+        </Text>
+      </AppScroll>
+    }>
+      <View class="flex-1 items-center justify-center p-6 gap-3">
+        <Glyph name="image" size={24} tone="muted"/>
+        <Text class={`${typeClass.heading} text-foreground`}>无法渲染 SVG</Text>
+        <Text class={`${captionClass} text-center`} style={{maxWidth:360}}>
+          {loadError() || '内容中未包含有效的 <svg> 根节点，或内容已被安全净化清空。'}
+        </Text>
+        <View class="flex-row items-center gap-2">
+          <If when={!!p.onSwitchToSource}>
+            <Action size="sm" variant="secondary" label="查看源码" onPress={p.onSwitchToSource!}/>
+          </If>
+          <If when={!!(p.onRepairError??p.onReportError)}>
+            <Action size="sm" variant="tonal" label="带错返修"
+              onPress={()=>(p.onRepairError??p.onReportError)!(loadError() || 'SVG 缺少有效根节点或无法解码')}/>
+          </If>
+        </View>
+      </View>
+    </If>
+  </View>;
+}

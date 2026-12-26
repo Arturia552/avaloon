@@ -594,7 +594,10 @@ export function WorkbenchApp(p:{
     const cur=activeStore();
     const item=cur.activeInspector();
     if(!item)return null;
-    if(!cur.canInspectTasks())return !mobile && item.kind==='source'?item:null;
+    if(!cur.canInspectTasks()){
+      if(item.kind==='canvas' && !!cur.requirement())return item;
+      return !mobile && item.kind==='source'?item:null;
+    }
     return item;
   });
   const hasInspector=computed(()=>!!visibleInspector());
@@ -1404,14 +1407,25 @@ export function WorkbenchApp(p:{
         run:()=>{cur.toggleSourceInspector();}
       });
     }
+    if(rid && (cur.hasSessionCanvases() || cur.activeInspector()?.kind==='canvas')){
+      const inCanvas=cur.activeInspector()?.kind==='canvas';
+      list.push({
+        id:'toggle-canvas',
+        label:inCanvas?'收起画布':'打开画布',
+        description:'查看当前会话的文档、代码、SVG、图表、Mermaid 与 HTML 画布产物',
+        icon:'panelRight',
+        keywords:['canvas','artifact','preview','mermaid','chart','画布','预览','产物'],
+        run:()=>{if(inCanvas)cur.closeInspector();else cur.openCanvasInspector();}
+      });
+    }
     if(rid && cur.canInspectTasks()){
       const inBoard=cur.activeInspector()?.kind==='board';
       list.push({
         id:'toggle-inspector',
         label:hasInspector?'收起检查器':'打开检查器',
-        description:'任务记录、公告板、代码改动与源码',
+        description:'任务记录、公告板、代码改动、画布与源码',
         icon:'panelRight',
-        keywords:['inspector','tasks','board','diff','右侧检查器','任务','公告板','改动'],
+        keywords:['inspector','tasks','board','diff','canvas','右侧检查器','任务','公告板','改动','画布'],
         run:()=>{cur.toggleTasksInspector();}
       });
       list.push({

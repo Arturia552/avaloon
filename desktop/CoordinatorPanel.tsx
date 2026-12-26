@@ -6,7 +6,7 @@ import {CandidateCard,SkipVerificationBadge} from './components/CandidateCard';
 import {createSessionSettingsState} from './components/SessionSettingsPopover';
 import {Animated,cleanup,computed,createAnimatedValue,effect,keyboardFrame,lifecycle,linkedSignal,List,localeSettings,platform,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,type AnimatedValue,type CompositeAnimation,type ListRef,type Signal} from 'nsh';
 import {activityTitle,hasNonWorktreeWorkspace,isAgentOperation,taskWorkspace,type TaskSpec} from '../shared/tasks';
-import {Button} from 'nsh/base';
+import {Button,type TextViewCodeBlock} from 'nsh/base';
 import {mentionedSkillNames,selectSkills,skillCatalogTtlMs} from '../shared/skills';
 import {
   Action,AgentStatus,AgentWelcome,AppInput,AppProgress,Collapsible,Glyph,IconButton,InlineAction,isMotionActive,PillButton,
@@ -14,7 +14,7 @@ import {
   captionClass,chatType,codeFont,color,easeOutCurve,floatingBottomBackdropSurface,floatingBottomFadeTail,focusRingClass,formatDuration,formatMessageTime,hapticImpact,hapticNotify,headingClass,layoutSpace,mobileFloatingHeaderOffset,mobileMinimalCardSurface,mobileTouchSize,motion,pressTransition,
   scaledLineHeight,softShadow,space,spring,tabular,textScale,typeClass,typeScale,type SemanticTone
 } from '../shared/ui';
-import {Message} from './WorkbenchUI';
+import {Message,promoteCodeBlockToCanvas} from './WorkbenchUI';
 import {DiscussionModal,type DiscussionDetail} from './components/DiscussionModal';
 import {isMessageImageAttachment,MEDIA_GRID_MAX_VISIBLE,MessageAttachments} from './components/MessageAttachments';
 import {DiscussionSummary,discussionLabels,QuestionOptions} from './components/QuestionOptions';
@@ -26,10 +26,79 @@ import {createThreadListSource,type ThreadListSource} from './store/threadListSo
 import {
   getMessageAttachments,getPlanTasks,getTaskSpec,hasCandidateConflict,hasDiscussionPlan,
   isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,shouldShowCandidate,
-  type AnalysisGroup,type AnalysisStep,type DiffSide,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
+  type AnalysisGroup,type AnalysisStep,type CanvasSummary,type DiffSide,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
 } from './store/repoStore';
 
 export {reqStateLabels as labels} from './store/repoStore';
+
+const EMPTY_CANVASES:CanvasSummary[]=[];
+
+export function resolveMessageCanvases(
+  messages:readonly RepoMessage[],
+  canvases:readonly CanvasSummary[]
+):ReadonlyMap<number,CanvasSummary[]>{
+  const map=new Map<number,CanvasSummary[]>();
+  if(!messages.length || !canvases.length)return map;
+  const active=canvases.filter(c=>!c.archived);
+  if(!active.length)return map;
+
+  const validMsgIds=new Set<number>();
+  const assistantEntries:Array<{id:number;createdAt:number|null;prevUserAt:number|null}>=[];
+  let lastUserAt:number|null=null;
+  for(const msg of messages){
+    const ts=typeof msg.createdAt==='number' && Number.isFinite(msg.createdAt) && msg.createdAt>0
+      ? msg.createdAt
+      : null;
+    if(msg.role==='user'){
+      if(ts!==null)lastUserAt=ts;
+    }
+    if(msg.id==null)continue;
+    validMsgIds.add(msg.id);
+    if(msg.role!=='user'){
+      assistantEntries.push({id:msg.id,createdAt:ts,prevUserAt:lastUserAt});
+    }
+  }
+
+  const push=(msgId:number,canvas:CanvasSummary)=>{
+    const list=map.get(msgId);
+    if(list){
+      if(!list.some(item=>item.id===canvas.id))list.push(canvas);
+    }else{
+      map.set(msgId,[canvas]);
+    }
+  };
+
+  const latestAssistantId=assistantEntries.at(-1)?.id;
+  for(const canvas of active){
+    if(canvas.sourceMessageId!=null && validMsgIds.has(canvas.sourceMessageId)){
+      push(canvas.sourceMessageId,canvas);
+      continue;
+    }
+    if(latestAssistantId==null)continue;
+    let matchedId:number|undefined;
+    if(Number.isFinite(canvas.updatedAt) && canvas.updatedAt>0){
+      for(const entry of assistantEntries){
+        if(entry.createdAt===null)continue;
+        if(entry.createdAt>=canvas.updatedAt-1500
+          && (entry.prevUserAt===null || entry.prevUserAt<=canvas.updatedAt+1500)){
+          matchedId=entry.id;
+          break;
+        }
+      }
+      if(matchedId===undefined){
+        for(let i=assistantEntries.length-1;i>=0;i--){
+          const entry=assistantEntries[i];
+          if(entry.createdAt!==null && entry.createdAt<=canvas.updatedAt){
+            matchedId=entry.id;
+            break;
+          }
+        }
+      }
+    }
+    push(matchedId??latestAssistantId,canvas);
+  }
+  return map;
+}
 
 type MessagePart='message'|'confirm';
 export type ThreadRow=
@@ -304,6 +373,12 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   const emptyTitle=()=>r.sessionReadOnly()?'直接开始对话':'有什么可以帮你';
   const boardTitle='执行任务';
   const messages=r.messages;
+  const canvasesByMessage=computed<ReadonlyMap<number,CanvasSummary[]>>(()=>resolveMessageCanvases(messages(),r.canvases()));
+  const activeCanvasId=computed(()=>{
+    const item=r.activeInspector();
+    return item?.kind==='canvas'?(item.canvasId??''):'';
+  });
+  const canPreviewCodeBlock=computed(()=>!!rid() && !r.readOnly() && !r.disconnected());
   const corrections=computed(()=>messages().filter(m=>m.correction && m.targetTaskId));
   let awaitingHydration=true;
   const lastMessage=computed(()=>messages().at(-1));
@@ -938,7 +1013,11 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const historySteps=computed(()=>!outgoing() && m().analysisGroups===undefined && m().analysisSteps?.length?m().analysisSteps:undefined,{equals:sameAnalysisSteps});
     const hasHistory=()=>!!(historyGroups() || historySteps());
     const interrupted=()=>!outgoing() && !!m().interrupted;
-    const hasBody=()=>!!m().content.trim() || getMessageAttachments(m()).length>0 || !!m().discussion;
+    const messageCanvases=computed<CanvasSummary[]>(()=>{
+      const id=m().id;
+      return id!=null?(canvasesByMessage().get(id)??EMPTY_CANVASES):EMPTY_CANVASES;
+    });
+    const hasBody=()=>!!m().content.trim() || getMessageAttachments(m()).length>0 || !!m().discussion || messageCanvases().length>0;
     const showThinking=()=>hasHistory() || interrupted();
     return <>
       <If when={showThinking()}>
@@ -952,6 +1031,10 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           outgoing={outgoing()} sending={sending()} time={messageTime()} duration={showThinking()?undefined:replyDuration()}
           streaming={row().current && !outgoing() && !interrupted() && (m().analysisState==='running' || showLiveStatus())}
           body={m().content} repo={r} onPreview={p.onPreview}
+          canvases={messageCanvases()}
+          activeCanvasId={activeCanvasId()}
+          onOpenCanvas={canvasId=>{r.openCanvasInspector(canvasId);}}
+          onPreviewCodeBlock={canPreviewCodeBlock()?(code:TextViewCodeBlock)=>{void promoteCodeBlockToCanvas(r,code,m().id);}:undefined}
           enter={(void unread(),enteringMessages.has(m()))} onEntered={()=>{enteringMessages.delete(m());}}
           meta={m().authorName || undefined}
           expandedSkill={expandedSkills()[key()]??''}

@@ -1090,6 +1090,7 @@ async fn worker_cross_pc_capsule_hydration_fits_worker_prompt_without_mid_trunca
             cross_task_fork_section: "",
             pinned_memories: None,
             board_context: None,
+            active_canvases: &[],
             source_message: &source_msg,
             task_spec_json: "{\"key\":\"worker-1\"}",
         },

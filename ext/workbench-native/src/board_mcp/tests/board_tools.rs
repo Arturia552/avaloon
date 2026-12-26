@@ -68,7 +68,10 @@ async fn mcp_tools_roundtrip_permissions_three_workspaces_and_hooks() -> Result<
             "memory_read",
             "memory_propose",
             "context_search",
-            "context_read"
+            "context_read",
+            "canvas_list",
+            "canvas_read",
+            "canvas_upsert"
         ]
     );
 
@@ -90,7 +93,9 @@ async fn mcp_tools_roundtrip_permissions_three_workspaces_and_hooks() -> Result<
             "board_read",
             "memory_read",
             "context_search",
-            "context_read"
+            "context_read",
+            "canvas_list",
+            "canvas_read"
         ]
     );
 
@@ -116,7 +121,10 @@ async fn mcp_tools_roundtrip_permissions_three_workspaces_and_hooks() -> Result<
                 "memory_read",
                 "memory_propose",
                 "context_search",
-                "context_read"
+                "context_read",
+                "canvas_list",
+                "canvas_read",
+                "canvas_upsert"
             ]
         );
     }
@@ -955,7 +963,7 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
             .contains("read-only coordinator")
     );
 
-    // tools/list exposes only the 4 read tools, while retaining advanceCursor on board_read.
+    // tools/list exposes only read-only tools, while retaining advanceCursor on board_read.
     let (_, ro_tools_res) = mcp_post(
         &coord_ro_ep,
         None,
@@ -973,7 +981,9 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
             "board_read",
             "memory_read",
             "context_search",
-            "context_read"
+            "context_read",
+            "canvas_list",
+            "canvas_read"
         ]
     );
     let ro_board_read = &ro_tools[0];

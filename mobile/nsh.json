@@ -23,7 +23,7 @@
     "picker": true,
     "openUrl": {"schemes": ["http", "https"]},
     "statusBar": true,
-    "webview": {"hosts": ["scanner.invalid"], "media": ["camera"]},
+    "webview": {"hosts": ["scanner.invalid", "canvas.avalonz.invalid"], "media": ["camera"]},
     "network": {"hosts": ["*"]}
   },
   "dependencies": {

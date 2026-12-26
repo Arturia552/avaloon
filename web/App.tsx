@@ -19,6 +19,17 @@ import {
   type ProviderAuthStatus
 } from '../shared/auth';
 import {
+  CANVAS_ROUTES,
+  isCanvasKind,
+  sanitizeSvg,
+  type CanvasActionKind,
+  type CanvasDetail,
+  type CanvasKind,
+  type CanvasSummary,
+  type CanvasTheme,
+  type CanvasVersionMeta
+} from '../shared/canvas';
+import {
   COMPOSER_PREDICT_CONFIG_TOPIC,
   COMPOSER_PREDICT_ROUTES,
   DEFAULT_COMPOSER_PREDICT_CONFIG,
@@ -269,6 +280,10 @@ function webApplyRepoSnapshotResponse(prevRaw:unknown|null,responseRaw:unknown):
     out.requirements=requirements;
     const tasks=responseRaw.tasks!==undefined && responseRaw.tasks!==null?responseRaw.tasks:prev.tasks;
     if(tasks!==undefined)out.tasks=cloneJson(tasks);
+    const canvases=responseRaw.canvases!==undefined && responseRaw.canvases!==null
+      ? responseRaw.canvases
+      : (Array.isArray(prev.canvases)?(liveReqs?(prev.canvases as unknown[]).filter(isLive):prev.canvases):undefined);
+    if(canvases!==undefined)out.canvases=cloneJson(canvases);
     out.messages=messages;
     out.timeline=timeline;
     out.boardPosts=boardPosts;
@@ -524,6 +539,7 @@ class WebFederationSnapshotStore implements NativeFederationSnapshotStore{
       messages:[],
       timeline:[],
       boardPosts:[],
+      ...(stored.canvases!==undefined?{canvases:cloneJson(stored.canvases)}:{}),
       tasks
     };
   }
@@ -937,12 +953,120 @@ index 8f7e6d5..9c0b1a2 100644
      <View class="flex-row items-center">
 `;
 
+type PreviewCanvasRecord={
+  summary:CanvasSummary;
+  versions:Array<{meta:CanvasVersionMeta;content:string}>;
+  svgCache:Map<string,string>;
+};
+
+function previewHash(text:string):string{
+  let h=2166136261>>>0;
+  for(let i=0;i<text.length;i++){
+    h^=text.charCodeAt(i);
+    h=Math.imul(h,16777619)>>>0;
+  }
+  return h.toString(16).padStart(8,'0');
+}
+
+const previewCanvasStore=new Map<string,PreviewCanvasRecord>();
+function seedPreviewCanvas(record:PreviewCanvasRecord){
+  previewCanvasStore.set(record.summary.id,record);
+}
+
+const sampleCanvasMdV1='# 检查器与画布架构概览\n\n## 目标\n\n- 原生对话与编排模式共用会话画布\n- 一期支持 Markdown、代码、SVG 与 `nsh/base/plot` 原生图表\n';
+const sampleCanvasMdV2='# 检查器与画布架构概览\n\n## 核心目标\n\n- 原生对话与编排模式共用会话画布\n- 一期支持 Markdown、代码、SVG 与 `nsh/base/plot` 原生图表\n- 二期接入受控 WebView 沙箱，支持 HTML 原型与离线 Mermaid\n\n$$T_{total} = T_{parse} + T_{render}$$\n';
+const sampleCanvasChart=JSON.stringify({
+  chartType:'bar',
+  title:'各阶段渲染耗时 (ms)',
+  subtitle:'Web 预览样例数据',
+  xField:'stage',
+  yField:'ms',
+  data:[
+    {stage:'解析',ms:4},
+    {stage:'净化',ms:2},
+    {stage:'布局',ms:9},
+    {stage:'绘制',ms:6}
+  ]
+},null,2);
+const sampleCanvasSvg='<svg viewBox="0 0 360 120" xmlns="http://www.w3.org/2000/svg"><rect x="12" y="24" width="96" height="72" rx="10" fill="#e3efef" stroke="#2f6b70" stroke-width="2"/><text x="60" y="64" text-anchor="middle" font-size="13" fill="#1e201f">MCP 工具</text><line x1="108" y1="60" x2="140" y2="60" stroke="#5a605d" stroke-width="2"/><rect x="140" y="24" width="96" height="72" rx="10" fill="#f0efe9" stroke="#2f6b70" stroke-width="2"/><text x="188" y="64" text-anchor="middle" font-size="13" fill="#1e201f">Rust 引擎</text><line x1="236" y1="60" x2="268" y2="60" stroke="#5a605d" stroke-width="2"/><rect x="268" y="24" width="80" height="72" rx="10" fill="#e3efe8" stroke="#23654d" stroke-width="2"/><text x="308" y="64" text-anchor="middle" font-size="13" fill="#1e201f">画布视图</text></svg>';
+
+seedPreviewCanvas({
+  summary:{
+    id:'cv-1',
+    requirement:'req-1',
+    slug:'canvas-architecture',
+    title:'画布架构设计说明',
+    kind:'markdown',
+    currentVersion:2,
+    pinned:true,
+    archived:false,
+    createdByKind:'coordinator',
+    createdByKey:'lead',
+    sourceMessageId:2,
+    createdAt:started+12000,
+    updatedAt:started+24000
+  },
+  versions:[
+    {meta:{version:1,contentSha256:previewHash(sampleCanvasMdV1),changeNote:'初稿',authorKind:'coordinator',authorKey:'lead',createdAt:started+12000},content:sampleCanvasMdV1},
+    {meta:{version:2,contentSha256:previewHash(sampleCanvasMdV2),changeNote:'补充二期沙箱与公式',authorKind:'coordinator',authorKey:'lead',createdAt:started+24000},content:sampleCanvasMdV2}
+  ],
+  svgCache:new Map()
+});
+seedPreviewCanvas({
+  summary:{
+    id:'cv-2',
+    requirement:'req-1',
+    slug:'render-latency',
+    title:'渲染阶段耗时分布',
+    kind:'chart',
+    currentVersion:1,
+    pinned:false,
+    archived:false,
+    createdByKind:'worker',
+    createdByKey:'ui-inspector',
+    createdAt:started+26000,
+    updatedAt:started+26000
+  },
+  versions:[
+    {meta:{version:1,contentSha256:previewHash(sampleCanvasChart),changeNote:'初始基准数据',authorKind:'worker',authorKey:'ui-inspector',createdAt:started+26000},content:sampleCanvasChart}
+  ],
+  svgCache:new Map()
+});
+seedPreviewCanvas({
+  summary:{
+    id:'cv-3',
+    requirement:'req-1',
+    slug:'pipeline-diagram',
+    title:'画布渲染管线示意图',
+    kind:'svg',
+    currentVersion:1,
+    pinned:false,
+    archived:false,
+    createdByKind:'native',
+    createdByKey:'native',
+    createdAt:started+28000,
+    updatedAt:started+28000
+  },
+  versions:[
+    {meta:{version:1,contentSha256:previewHash(sampleCanvasSvg),changeNote:'初始矢量图',authorKind:'native',authorKey:'native',createdAt:started+28000},content:sampleCanvasSvg}
+  ],
+  svgCache:new Map()
+});
+
+function syncPreviewCanvasesToSnapshot(snap:RepoSnapshot){
+  const list=[...previewCanvasStore.values()]
+    .map(r=>cloneJson(r.summary))
+    .filter(s=>!s.archived);
+  snap.canvases=list;
+}
+
 const repoSnapshots=new Map<string,RepoSnapshot>([[sampleRepoRoot,{
   seq:1,
   repo:{root:sampleRepoRoot,branch:'main',head:'f2d90328a1bc45de901234567890abcdef123456',changes:['desktop/CoordinatorPanel.tsx']},
   project:{
     root:sampleRepoRoot
   },
+  canvases:[...previewCanvasStore.values()].map(r=>cloneJson(r.summary)),
   spaces:[
     {id:'sp-1',dir:'D:/projects/.worktrees/agent-workbench/candidate-9a8b7c6d',status:'候选',requirement:'req-1',goal:'对齐项目视图与光棱观测台设计规范',active:0,idle:0},
     {id:'sp-2',dir:'D:/projects/.worktrees/agent-workbench/ui-inspector-1a2b3c4d',status:'已完成',requirement:'req-1',goal:'对齐项目视图与光棱观测台设计规范',active:0,idle:1}
@@ -1104,8 +1228,19 @@ const sampleSourceFiles=new Map<string,string>([
 const previewSourceEdits=new Map<string,string>();
 
 type PreviewRequestBody={
-  kind?:'repo';
+  kind?:'repo'|CanvasKind;
   id?:string;
+  canvasId?:string;
+  slug?:string;
+  title?:string;
+  language?:string|null;
+  changeNote?:string|null;
+  expectedVersion?:number;
+  version?:number;
+  theme?:CanvasTheme;
+  svg?:string;
+  includeArchived?:boolean;
+  sourceMessageId?:number|null;
   agents?:AgentSelection;
   provider?:string;
   method?:AuthLoginMethod;
@@ -1283,6 +1418,141 @@ const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestO
     };
     return options as T;
   }
+  if(route===CANVAS_ROUTES.list){
+    const rid=body.requirement||'';
+    const includeArchived=Boolean(body.includeArchived);
+    const canvases=[...previewCanvasStore.values()]
+      .map(entry=>cloneJson(entry.summary))
+      .filter(item=>(!rid || item.requirement===rid) && (includeArchived || !item.archived));
+    return {canvases} as T;
+  }
+  if(route===CANVAS_ROUTES.get){
+    const rec=body.canvasId?previewCanvasStore.get(body.canvasId):undefined;
+    if(!rec)throw Error('找不到指定画布');
+    const ver=typeof body.version==='number' && body.version>=1?body.version:rec.summary.currentVersion;
+    const found=rec.versions.find(v=>v.meta.version===ver)??rec.versions[rec.versions.length-1];
+    if(!found)throw Error('找不到指定画布版本');
+    const theme=body.theme==='dark'?'dark':'light';
+    const cachedSvg=rec.svgCache.get(`${found.meta.version}:${theme}`)??null;
+    const detail:CanvasDetail={
+      ...cloneJson(rec.summary),
+      version:found.meta.version,
+      content:found.content,
+      ...(cachedSvg?{renderedSvg:cachedSvg}:{}),
+      versions:cloneJson(rec.versions.map(v=>v.meta).reverse())
+    };
+    return detail as T;
+  }
+  if(route===CANVAS_ROUTES.save){
+    const snap=repoSnapshots.get(body.root||sampleRepoRoot)??repoSnapshots.get(sampleRepoRoot)!;
+    const rid=body.requirement||'req-1';
+    const slug=(body.slug||'untitled').trim();
+    const title=(body.title||slug).trim();
+    const kind:CanvasKind=isCanvasKind(body.kind)?body.kind:'markdown';
+    const rawContent=body.content??'';
+    const finalContent=kind==='svg'?sanitizeSvg(rawContent).svg:rawContent;
+    const hash=previewHash(finalContent);
+    const nowMs=Date.now();
+    let rec=[...previewCanvasStore.values()].find(r=>r.summary.requirement===rid && r.summary.slug===slug);
+    if(rec){
+      if(typeof body.expectedVersion==='number' && body.expectedVersion!==rec.summary.currentVersion){
+        throw Error(`画布版本冲突：当前版本为 v${rec.summary.currentVersion}`);
+      }
+      const latest=rec.versions[rec.versions.length-1];
+      if(!latest || latest.meta.contentSha256!==hash){
+        const nextVer=rec.summary.currentVersion+1;
+        rec.summary={
+          ...rec.summary,
+          title,
+          kind,
+          ...(body.language!==undefined?{language:body.language}:{}),
+          currentVersion:nextVer,
+          archived:false,
+          updatedAt:nowMs
+        };
+        rec.versions.push({
+          meta:{version:nextVer,contentSha256:hash,changeNote:body.changeNote??null,authorKind:'user',authorKey:'user',createdAt:nowMs},
+          content:finalContent
+        });
+      }
+    }else{
+      const id='cv-'+(previewCanvasStore.size+1);
+      rec={
+        summary:{
+          id,
+          requirement:rid,
+          slug,
+          title,
+          kind,
+          ...(body.language?{language:body.language}:{}),
+          currentVersion:1,
+          pinned:false,
+          archived:false,
+          createdByKind:'user',
+          createdByKey:'user',
+          ...(body.sourceMessageId!==undefined?{sourceMessageId:body.sourceMessageId}:{}),
+          createdAt:nowMs,
+          updatedAt:nowMs
+        },
+        versions:[{
+          meta:{version:1,contentSha256:hash,changeNote:body.changeNote??null,authorKind:'user',authorKey:'user',createdAt:nowMs},
+          content:finalContent
+        }],
+        svgCache:new Map()
+      };
+      previewCanvasStore.set(id,rec);
+    }
+    syncPreviewCanvasesToSnapshot(snap);
+    snap.seq++;
+    const latest=rec.versions[rec.versions.length-1];
+    return {
+      ...cloneJson(rec.summary),
+      version:latest.meta.version,
+      content:latest.content,
+      versions:cloneJson(rec.versions.map(v=>v.meta).reverse())
+    } as T;
+  }
+  if(route===CANVAS_ROUTES.action){
+    const snap=repoSnapshots.get(body.root||sampleRepoRoot)??repoSnapshots.get(sampleRepoRoot)!;
+    const rec=body.canvasId?previewCanvasStore.get(body.canvasId):undefined;
+    if(!rec)throw Error('找不到指定画布');
+    const act=body.action as CanvasActionKind;
+    const nowMs=Date.now();
+    if(act==='delete'){
+      previewCanvasStore.delete(rec.summary.id);
+      syncPreviewCanvasesToSnapshot(snap);
+      snap.seq++;
+      return {ok:true,canvas:null} as T;
+    }
+    if(act==='pin')rec.summary.pinned=true;
+    else if(act==='unpin')rec.summary.pinned=false;
+    else if(act==='archive')rec.summary.archived=true;
+    else if(act==='restore_archive')rec.summary.archived=false;
+    else if(act==='restore_version'){
+      const target=rec.versions.find(v=>v.meta.version===body.version);
+      if(!target)throw Error('找不到要恢复的历史版本');
+      const nextVer=rec.summary.currentVersion+1;
+      rec.summary.currentVersion=nextVer;
+      rec.summary.archived=false;
+      rec.versions.push({
+        meta:{version:nextVer,contentSha256:target.meta.contentSha256,changeNote:`恢复自 v${target.meta.version}`,authorKind:'user',authorKey:'user',createdAt:nowMs},
+        content:target.content
+      });
+    }
+    rec.summary.updatedAt=nowMs;
+    syncPreviewCanvasesToSnapshot(snap);
+    snap.seq++;
+    return {ok:true,canvas:cloneJson(rec.summary)} as T;
+  }
+  if(route===CANVAS_ROUTES.cacheSvg){
+    const rec=body.canvasId?previewCanvasStore.get(body.canvasId):undefined;
+    if(!rec)throw Error('找不到指定画布');
+    const cleaned=sanitizeSvg(body.svg??'').svg;
+    const ver=typeof body.version==='number'?body.version:rec.summary.currentVersion;
+    const theme=body.theme==='dark'?'dark':'light';
+    rec.svgCache.set(`${ver}:${theme}`,cleaned);
+    return {ok:true,svg:cleaned} as T;
+  }
   if(route==='/peers/list')return [] as T;
   if(route==='/projects' || route==='/projects/migrate')return [...projects] as T;
   if(route==='/projects/remove'){
@@ -1347,6 +1617,10 @@ const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestO
       snap.tasks=snap.tasks.filter(t=>t.requirement!==body.requirement);
       snap.messages=snap.messages.filter(m=>m.requirement!==body.requirement);
       snap.timeline=snap.timeline.filter(t=>t.requirement!==body.requirement);
+      for(const [cid,entry] of [...previewCanvasStore.entries()]){
+        if(entry.summary.requirement===body.requirement)previewCanvasStore.delete(cid);
+      }
+      syncPreviewCanvasesToSnapshot(snap);
       snap.seq++;
       return copySnapshot(snap) as T;
     }

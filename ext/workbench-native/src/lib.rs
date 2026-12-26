@@ -3,6 +3,7 @@ mod apk;
 mod auth;
 pub(crate) mod board_mcp;
 mod bridge;
+mod canvas_engine;
 mod files;
 mod gateway;
 pub mod handoff;
@@ -38,6 +39,7 @@ fn native(registry: &mut Registry) {
     registry.module::<bridge::Workbench>();
     registry.module::<files::SourceFiles>();
     registry.module::<pet_desktop_sensor::PetDesktopSensor>();
+    registry.module::<canvas_engine::CanvasEngine>();
     registry.module::<text_engine::TextEngine>();
     registry.module::<snapshot_engine::SnapshotEngine>();
     registry.module::<terminal_engine::TerminalKeyEncoder>();

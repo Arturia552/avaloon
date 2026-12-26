@@ -295,6 +295,7 @@ pub(crate) fn dispatch_with_conn(
         route if repo::memory_routes::is_route(route) => {
             repo::memory_routes::handle_route(st, route, body)
         }
+        route if repo::canvas::is_route(route) => repo::canvas::handle_route(st, route, body),
         "/source/question" => {
             let question = field(body, "question")?;
             let reference = field(&body["reference"], "text")?;

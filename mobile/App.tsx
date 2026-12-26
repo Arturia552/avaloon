@@ -1,7 +1,11 @@
 import {ErrorBoundary,mount,Text,View} from 'nsh';
 import * as mobileNative from 'workbench-mobile-native';
 import {DiffIndex,FederationSnapshotStore,SkillCatalog,SnapshotEngine,TerminalClientEngine,TerminalKeyEncoder,TextEngine} from 'workbench-mobile-native';
-import {registerNativeEngines,type NativePetSimulationEngineConstructor} from '../shared/nativeEngines';
+import {
+  registerNativeEngines,
+  type NativeCanvasEngine,
+  type NativePetSimulationEngineConstructor
+} from '../shared/nativeEngines';
 import {Action,captionClass,headingClass,restoreAppFontScale,space} from '../shared/ui';
 import {MobileShell} from './MobileShell';
 import {createTextShares} from './TextShares';
@@ -9,7 +13,9 @@ import {createTextShares} from './TextShares';
 const petMobileNative=mobileNative as typeof mobileNative & {
   PetSimulationEngine?:NativePetSimulationEngineConstructor;
 };
+const CanvasEngine=(mobileNative as unknown as {CanvasEngine?:NativeCanvasEngine}).CanvasEngine;
 registerNativeEngines({
+  CanvasEngine,
   DiffIndex,
   FederationSnapshotStore,
   SkillCatalog,

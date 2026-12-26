@@ -1,10 +1,15 @@
 import {Animated,cleanup,Clipboard,computed,createAnimatedValue,createMotion,effect,Image,linkedSignal,motions,openUrl,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
-import {Button,type TextViewDocument,type TextViewImage,type TextViewImageContext,type TextViewLinkPressEvent,type TextViewRef} from 'nsh/base';
+import {
+  Button,
+  type TextViewCodeAction,type TextViewCodeActionEvent,type TextViewCodeBlock,
+  type TextViewDocument,type TextViewImage,type TextViewImageContext,type TextViewLinkPressEvent,type TextViewRef
+} from 'nsh/base';
+import {canvasKindLabel,prepareChartSpec,type CanvasKind,type CanvasSummary} from '../shared/canvas';
 import {matchRanges} from './components/matchRanges';
 import {
-  AppPopover,Collapsible,CompactIconButton,Glyph,Spinner,StatusHint,TextView,
-  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,
-  type TextViewStyles
+  Action,AppPopover,Collapsible,CompactIconButton,Glyph,Spinner,StatusHint,TextView,
+  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,
+  type SymbolName,type TextViewStyles
 } from '../shared/ui';
 import {prepareOutgoingSkills,splitLeadingSkills,type ChatSkill} from '../shared/skills';
 import {formatAccessError} from '../shared/request';
@@ -25,7 +30,169 @@ const markdownOptions={math:false,html:false} as const;
 const streamingOptions={...markdownOptions,streaming:true} as const;
 const smallBody={fontSize:typeScale.label.fontSize,lineHeight:typeScale.label.lineHeight} as const;
 const metaTabular={...chatType.meta,...tabular} as const;
-const codeBlockActions=[{id:'copy'}];
+const codeBlockActions:TextViewCodeAction[]=[{id:'copy'}];
+const CODE_BLOCK_PREVIEW_ACTION_ID='preview-canvas';
+const codeBlockActionsWithCanvas:TextViewCodeAction[]=[
+  {id:CODE_BLOCK_PREVIEW_ACTION_ID,label:'在画布中预览'},
+  {id:'copy'}
+];
+
+function canvasKindIcon(kind:CanvasKind):SymbolName{
+  switch(kind){
+    case 'markdown':return 'file';
+    case 'code':return 'fileCode';
+    case 'svg':return 'image';
+    case 'chart':return 'retro';
+    case 'mermaid':return 'tree';
+    case 'html':return 'panelRight';
+  }
+}
+
+function hashSnippetHex(raw:string):string{
+  let h=2166136261>>>0;
+  for(let i=0;i<raw.length;i++){
+    h^=raw.charCodeAt(i);
+    h=Math.imul(h,16777619)>>>0;
+  }
+  return h.toString(16).padStart(8,'0');
+}
+
+export function inferCanvasFromCodeBlock(block:TextViewCodeBlock):{
+  slug:string;
+  title:string;
+  kind:CanvasKind;
+  language?:string;
+  content:string;
+}{
+  const rawLang=(block.language??'').trim().toLowerCase();
+  const content=block.code??'';
+  const trimmed=content.trim();
+  let kind:CanvasKind='code';
+  let language:string|undefined=rawLang || undefined;
+  let inferredTitle='';
+
+  if(rawLang==='mermaid' || rawLang==='mmd'){
+    kind='mermaid';
+    language=undefined;
+  }else if(rawLang==='html' || rawLang==='htm'){
+    kind='html';
+    language=undefined;
+    const m=trimmed.match(/<title[^>]*>([^<]{1,80})<\/title>/i);
+    if(m?.[1]?.trim())inferredTitle=m[1].trim();
+  }else if(rawLang==='svg' || ((rawLang==='xml' || !rawLang) && /^(?:<\?xml[\s\S]*?\?>\s*)?<svg[\s>]/i.test(trimmed))){
+    kind='svg';
+    language=undefined;
+  }else if(rawLang==='markdown' || rawLang==='md'){
+    kind='markdown';
+    language=undefined;
+    const heading=trimmed.match(/^#{1,3}\s+(.{1,80})$/m);
+    if(heading?.[1]?.trim())inferredTitle=heading[1].trim();
+  }else if(rawLang==='chart' || (rawLang==='json' && trimmed.startsWith('{') && prepareChartSpec(trimmed).ok)){
+    kind='chart';
+    language=undefined;
+    const prepared=prepareChartSpec(trimmed);
+    if(prepared.ok && prepared.spec?.title?.trim())inferredTitle=prepared.spec.title.trim();
+  }
+
+  const meta=(block.meta??'').trim();
+  if(!inferredTitle && meta){
+    const metaTitle=meta.match(/(?:title|file|name)=["']?([^"'\s]{1,64})["']?/i)?.[1];
+    if(metaTitle)inferredTitle=metaTitle;
+  }
+  const title=inferredTitle || (kind==='code' && language?`${language.toUpperCase()} 代码片段`:`${canvasKindLabel(kind)}预览`);
+  const slug=`preview-${kind}-${hashSnippetHex(`${kind}\0${language??''}\0${content}`)}`;
+  return {slug,title,kind,...(language?{language}:{}),content};
+}
+
+export async function promoteCodeBlockToCanvas(
+  repo:RepoStore,
+  block:TextViewCodeBlock,
+  sourceMessageId?:number|null
+):Promise<void>{
+  if(!repo.requirement() || repo.readOnly() || repo.disconnected())return;
+  if(!block.code?.trim()){
+    pushToast('代码块内容为空，无法在画布中预览','warning');
+    return;
+  }
+  const spec=inferCanvasFromCodeBlock(block);
+  const saved=await repo.canvas.save({
+    slug:spec.slug,
+    title:spec.title,
+    kind:spec.kind,
+    ...(spec.language?{language:spec.language}:{}),
+    content:spec.content,
+    changeNote:'来自对话代码块预览',
+    ...(sourceMessageId!=null?{sourceMessageId}:{})
+  });
+  if(saved){
+    hapticSelection();
+    repo.openCanvasInspector(saved.id);
+    pushToast(`已在画布中打开「${saved.title}」`,'success');
+  }
+}
+
+function renderCodeBlockActionContent(action:TextViewCodeAction):JSX.Element|null{
+  if(action.id!==CODE_BLOCK_PREVIEW_ACTION_ID)return null;
+  return <View class="flex-row items-center gap-1 px-1">
+    <Glyph name="panelRight" size={12} tone="muted" animate={false}/>
+    <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>在画布中预览</Text>
+  </View>;
+}
+
+export function MessageCanvasCards(p:{
+  canvases:CanvasSummary[];
+  activeCanvasId?:string;
+  mobile?:boolean;
+  onOpenCanvas:(canvasId:string)=>void;
+}){
+  return <If when={p.canvases.length>0}>
+    <View testID="message-canvas-cards" class="self-stretch gap-1.5 pt-1" style={{minWidth:0}}>
+      <Each of={p.canvases} key={c=>c.id}>
+        {item=>{
+          const active=()=>!!p.activeCanvasId && p.activeCanvasId===item().id;
+          return <View testID={'message-canvas-card-'+item().slug}
+            class={p.mobile
+              ? 'flex-row items-center gap-2 px-3 py-2'
+              : 'flex-row items-center gap-2 px-3 py-2 rounded-[10px] bg-card border border-border'}
+            style={{
+              minWidth:0,
+              ...(p.mobile
+                ? mobileMinimalCardSurface({radius:14,shadow:false})
+                : {boxShadow:softShadow()})
+            }}>
+            <View class="shrink-0">
+              <Glyph name={canvasKindIcon(item().kind)} size={15} selected={active()} tone={active()?'default':'muted'} animate={false}/>
+            </View>
+            <View class="flex-1 gap-0.5" style={{minWidth:0}}>
+              <Text class={`${typeClass.label} font-semibold text-foreground`}
+                style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                {item().title}
+              </Text>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <View class="px-1.5 py-0.5 rounded bg-secondary/85">
+                  <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>
+                    {canvasKindLabel(item().kind)}
+                  </Text>
+                </View>
+                <Text class={captionClass} style={tabular}>{`v${item().currentVersion}`}</Text>
+                <If when={item().pinned}>
+                  <Text class={`${typeClass.micro} text-muted-foreground`}>· 置顶</Text>
+                </If>
+              </View>
+            </View>
+            <View class="shrink-0">
+              <Action size="sm" compact
+                variant={active()?'tonal':'secondary'}
+                leadingIcon="panelRight"
+                label={active()?'查看中':'打开画布'}
+                onPress={()=>{hapticSelection();p.onOpenCanvas(item().id);}}/>
+            </View>
+          </View>;
+        }}
+      </Each>
+    </View>
+  </If>;
+}
 const markdownStyleCache=new Map<string,TextViewStyles>();
 
 function markdownStyles(small=false,outgoing=false):TextViewStyles{
@@ -582,8 +749,10 @@ export function ReportBody(p:{
   repoRoot?:string;
   onPreview?:OpenPreviewFn;
   onAfterNavigate?:()=>void;
+  onPreviewCodeBlock?:(code:TextViewCodeBlock)=>void;
 }){
   const markdown=computed(()=>p.body);
+  const canPreviewBlock=()=>!!p.onPreviewCodeBlock && !p.streaming;
   const interactionOptions=():MarkdownInteractionOptions=>({
     repo:p.repo,
     repoRoot:p.repoRoot,
@@ -594,7 +763,12 @@ export function ReportBody(p:{
   return <TextView selectable markdown={markdown()} document={p.document} options={p.streaming?streamingOptions:markdownOptions}
     ref={p.search?.bind} searchMatches={p.search?.ranges()}
     styles={p.styles??markdownStyles(p.small)}
-    codeBlockActions={codeBlockActions} codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}
+    codeBlockActions={canPreviewBlock()?codeBlockActionsWithCanvas:codeBlockActions}
+    renderCodeBlockAction={canPreviewBlock()?renderCodeBlockActionContent:undefined}
+    onCodeBlockAction={canPreviewBlock()?(e:TextViewCodeActionEvent)=>{
+      if(e.id===CODE_BLOCK_PREVIEW_ACTION_ID)p.onPreviewCodeBlock?.(e.code);
+    }:undefined}
+    codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}
     renderImage={(image:TextViewImage,context:TextViewImageContext)=>
       <MarkdownInlineImage image={image} context={context} repo={p.repo} repoRoot={p.repoRoot} small={p.small}/>}
     onLinkPress={(e:TextViewLinkPressEvent)=>{void dispatchMarkdownLink(e.url,interactionOptions());}}
@@ -695,7 +869,7 @@ function SendingSpinner(p:{active:boolean;rowKey?:string}){
 
 type MessageSearch={bind:(ref:TextViewRef)=>void;ranges:()=>ReturnType<typeof matchRanges>|undefined};
 
-export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;avatarLabel?:string;badge?:string;body:string;streaming?:boolean;outgoing?:boolean;skills?:ChatSkill[];task?:boolean;wide?:boolean;mobile?:boolean;time?:string;duration?:string;sending?:boolean;meta?:string;attachments?:(onLongPress?:()=>void)=>ReturnType<typeof View>|null;footerEnd?:()=>JSX.Element|null;onReuse?:()=>void;reuseDisabled?:boolean;hoverActions?:boolean;enter?:boolean;onEntered?:()=>void;initialSkill?:string;expandedSkill?:string;onSkillChange?:(name:string)=>void;repo?:RepoStore;repoRoot?:string;onPreview?:OpenPreviewFn;onAfterNavigate?:()=>void}){
+export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;avatarLabel?:string;badge?:string;body:string;streaming?:boolean;outgoing?:boolean;skills?:ChatSkill[];task?:boolean;wide?:boolean;mobile?:boolean;time?:string;duration?:string;sending?:boolean;meta?:string;attachments?:(onLongPress?:()=>void)=>ReturnType<typeof View>|null;footerEnd?:()=>JSX.Element|null;onReuse?:()=>void;reuseDisabled?:boolean;hoverActions?:boolean;enter?:boolean;onEntered?:()=>void;initialSkill?:string;expandedSkill?:string;onSkillChange?:(name:string)=>void;repo?:RepoStore;repoRoot?:string;onPreview?:OpenPreviewFn;onAfterNavigate?:()=>void;canvases?:CanvasSummary[];activeCanvasId?:string;onOpenCanvas?:(canvasId:string)=>void;onPreviewCodeBlock?:(code:TextViewCodeBlock)=>void}){
   const localExpandedSkill=linkedSignal(()=>{
     void p.rowKey;
     return untracked(()=>p.initialSkill??'');
@@ -937,7 +1111,12 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
       <If when={hasBody()}>
         <TextView testID={tid('message-outgoing-text')} selectable={!p.mobile} markdown={outgoingSkills()?.markdown??outgoingText()} options={markdownOptions} styles={markdownStyles(false,true)}
           ref={search.bind} searchMatches={search.ranges()}
-          codeBlockActions={codeBlockActions} codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}
+          codeBlockActions={p.onPreviewCodeBlock?codeBlockActionsWithCanvas:codeBlockActions}
+          renderCodeBlockAction={p.onPreviewCodeBlock?renderCodeBlockActionContent:undefined}
+          onCodeBlockAction={p.onPreviewCodeBlock?(e:TextViewCodeActionEvent)=>{
+            if(e.id===CODE_BLOCK_PREVIEW_ACTION_ID)p.onPreviewCodeBlock?.(e.code);
+          }:undefined}
+          codeBlockScrollbar={platform.desktop} tableScrollbar={platform.desktop}
           renderImage={(image:TextViewImage,context:TextViewImageContext)=>
             <MarkdownInlineImage image={image} context={context} repo={p.repo} repoRoot={p.repoRoot} outgoing/>}
           onLinkPress={(e:TextViewLinkPressEvent)=>{
@@ -1004,8 +1183,11 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
           <If when={p.meta}>{meta=><Text class={captionClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{meta()}</Text>}</If>
         </View>
       </View>
-      <ReportBody body={p.body} streaming={p.streaming} search={search} repo={p.repo} repoRoot={p.repoRoot} onPreview={p.onPreview} onAfterNavigate={p.onAfterNavigate}/>
+      <ReportBody body={p.body} streaming={p.streaming} search={search} repo={p.repo} repoRoot={p.repoRoot} onPreview={p.onPreview} onAfterNavigate={p.onAfterNavigate} onPreviewCodeBlock={p.onPreviewCodeBlock}/>
       {p.attachments?.()}
+      <If when={!!p.canvases?.length && !!p.onOpenCanvas}>
+        <MessageCanvasCards canvases={p.canvases!} activeCanvasId={p.activeCanvasId} mobile={p.mobile} onOpenCanvas={p.onOpenCanvas!}/>
+      </If>
       <View testID={tid('message-incoming-footer')} class="self-stretch flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
         {actionBar()}
         <If when={!!p.footerEnd}>
@@ -1092,6 +1274,11 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
           </If>
         </View>
       </View>
+      <If when={!!p.canvases?.length && !!p.onOpenCanvas}>
+        <View style={{width:'100%',maxWidth:p.mobile?'100%':'76%',minWidth:0}}>
+          <MessageCanvasCards canvases={p.canvases!} activeCanvasId={p.activeCanvasId} mobile={p.mobile} onOpenCanvas={p.onOpenCanvas!}/>
+        </View>
+      </If>
       <If when={!p.mobile || !!p.meta || !!p.time || !!p.footerEnd}>
         <View testID={tid('message-outgoing-footer')} class="flex-row flex-wrap items-center justify-end gap-2" style={{maxWidth:'100%',minWidth:0,minHeight:p.mobile?16:24}}>
           <If when={!p.mobile}>{actionBar()}</If>

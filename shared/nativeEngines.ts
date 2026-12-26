@@ -504,6 +504,42 @@ export interface NativeSnapshotEngine{
   boardPostCursor(boardPosts:unknown[]):number;
 }
 
+export type NativeCanvasTheme='light'|'dark';
+
+export type NativeSanitizedSvg={
+  svg:string;
+  warnings:string[];
+};
+
+export type NativeWrappedHtmlSandbox={
+  html:string;
+  warnings:string[];
+};
+
+export type NativeWrappedMermaidSandbox={
+  html:string;
+};
+
+export type NativeUtf16Range={
+  start:number;
+  end:number;
+};
+
+export type NativePreparedChartSpec={
+  ok:boolean;
+  error?:string|null;
+  spec?:unknown;
+};
+
+export interface NativeCanvasEngine{
+  sanitizeSvg(raw:string):NativeSanitizedSvg;
+  wrapHtmlSandbox(raw:string,theme:NativeCanvasTheme):NativeWrappedHtmlSandbox;
+  wrapMermaidSandbox(source:string,theme:NativeCanvasTheme,mermaidScript:string):NativeWrappedMermaidSandbox;
+  prepareChartSpec(rawJson:string):NativePreparedChartSpec;
+  findUtf16Matches(content:string,query:string):NativeUtf16Range[];
+  sha256Hex?(content:string):string;
+}
+
 export interface NativeFederationSnapshotStore{
   readonly machineCount:number;
   readonly repoCount:number;
@@ -563,6 +599,7 @@ export type NativeEngines={
   TerminalKeyEncoder?:NativeTerminalKeyEncoder|null;
   PetSimulationEngine?:NativePetSimulationEngineConstructor|null;
   PetDesktopSensor?:NativePetDesktopSensor|null;
+  CanvasEngine?:NativeCanvasEngine|null;
 };
 
 let registered:{
@@ -575,6 +612,7 @@ let registered:{
   TerminalKeyEncoder:NativeTerminalKeyEncoder|null;
   PetSimulationEngine:NativePetSimulationEngineConstructor|null;
   PetDesktopSensor:NativePetDesktopSensor|null;
+  CanvasEngine:NativeCanvasEngine|null;
 }={
   DiffIndex:null,
   SkillCatalog:null,
@@ -584,7 +622,8 @@ let registered:{
   TerminalClientEngine:null,
   TerminalKeyEncoder:null,
   PetSimulationEngine:null,
-  PetDesktopSensor:null
+  PetDesktopSensor:null,
+  CanvasEngine:null
 };
 
 function isTextEngine(value:NativeTextEngine|null|undefined):value is NativeTextEngine{
@@ -622,6 +661,15 @@ function isPetDesktopSensor(value:NativePetDesktopSensor|null|undefined):value i
   return !!value && typeof value.poll==='function';
 }
 
+function isCanvasEngine(value:NativeCanvasEngine|null|undefined):value is NativeCanvasEngine{
+  return !!value
+    && typeof value.sanitizeSvg==='function'
+    && typeof value.wrapHtmlSandbox==='function'
+    && typeof value.wrapMermaidSandbox==='function'
+    && typeof value.prepareChartSpec==='function'
+    && typeof value.findUtf16Matches==='function';
+}
+
 export function registerNativeEngines(engines:NativeEngines|null):void{
   if(!engines){
     registered={
@@ -633,7 +681,8 @@ export function registerNativeEngines(engines:NativeEngines|null):void{
       TerminalClientEngine:null,
       TerminalKeyEncoder:null,
       PetSimulationEngine:null,
-      PetDesktopSensor:null
+      PetDesktopSensor:null,
+      CanvasEngine:null
     };
     return;
   }
@@ -646,7 +695,8 @@ export function registerNativeEngines(engines:NativeEngines|null):void{
     TerminalClientEngine:typeof engines.TerminalClientEngine==='function'?engines.TerminalClientEngine:null,
     TerminalKeyEncoder:isTerminalKeyEncoder(engines.TerminalKeyEncoder)?engines.TerminalKeyEncoder:null,
     PetSimulationEngine:typeof engines.PetSimulationEngine==='function'?engines.PetSimulationEngine:null,
-    PetDesktopSensor:isPetDesktopSensor(engines.PetDesktopSensor)?engines.PetDesktopSensor:null
+    PetDesktopSensor:isPetDesktopSensor(engines.PetDesktopSensor)?engines.PetDesktopSensor:null,
+    CanvasEngine:isCanvasEngine(engines.CanvasEngine)?engines.CanvasEngine:null
   };
 }
 
@@ -684,4 +734,8 @@ export function getNativePetSimulationEngine():NativePetSimulationEngineConstruc
 
 export function getNativePetDesktopSensor():NativePetDesktopSensor|null{
   return registered.PetDesktopSensor;
+}
+
+export function getNativeCanvasEngine():NativeCanvasEngine|null{
+  return registered.CanvasEngine;
 }

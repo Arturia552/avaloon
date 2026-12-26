@@ -462,6 +462,7 @@ pub(super) fn export_session_package(
         )?;
         let session_capsule = repo::capsule::load_capsule(db, requirement)?;
         let session_observations = repo::capsule::load_active_observations(db, requirement)?;
+        let canvases = repo::canvas::export_session_canvases(db, requirement)?;
 
         // Map task.source old message ID to messageIndex so foreign keys remap cleanly.
         let mapped_tasks: Vec<Value> = tasks
@@ -502,6 +503,7 @@ pub(super) fn export_session_package(
             "repoMemories": repo_memories,
             "sessionCapsule": session_capsule,
             "sessionObservations": session_observations,
+            "canvases": canvases,
         });
         Ok((pkg, wants, prev_state))
     })
@@ -984,6 +986,10 @@ pub(crate) fn receive_session(
         )?;
 
         db.execute(
+            "DELETE FROM session_canvases WHERE requirement=?",
+            [requirement],
+        )?;
+        db.execute(
             "DELETE FROM session_capsules WHERE requirement=?",
             [requirement],
         )?;
@@ -1272,6 +1278,19 @@ pub(crate) fn receive_session(
                     repo::board::attachments::import_post_files(db, new_post_id, &post_files)?;
                 }
             }
+        }
+
+        if let Some(raw_canvases) = pkg.get("canvases").filter(|v| !v.is_null()) {
+            let canvases: Vec<repo::canvas::ExportedCanvas> =
+                serde_json::from_value(raw_canvases.clone())
+                    .context("迁移会话中的 canvases 格式无效")?;
+            repo::canvas::import_session_canvases(
+                db,
+                target_root,
+                requirement,
+                &canvases,
+                &message_ids,
+            )?;
         }
 
         if let Some(raw_memories) = pkg.get("repoMemories").filter(|v| !v.is_null()) {

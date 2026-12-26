@@ -825,7 +825,7 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
             observed_recalls.lock().unwrap().push(content);
 
             if is_coord {
-                // Coordinator token can publish a board post stamped with session rev.
+                // Read-only coordinator token must reject board_post and canvas_upsert.
                 let (status, post_resp) = mcp_post_sync(
                     ep,
                     &json!({
@@ -836,14 +836,13 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
                             "name": "board_post",
                             "arguments": {
                                 "kind": "notice",
-                                "body": "协调员通过回环 MCP 发布公告"
+                                "body": "只读协调员禁止通过 MCP 发帖"
                             }
                         }
                     }),
                 )?;
                 assert_eq!(status, 200);
-                assert_eq!(post_resp["result"]["isError"], false);
-                assert_eq!(post_resp["result"]["structuredContent"]["post"]["rev"], 4);
+                assert_eq!(post_resp["result"]["isError"], true);
                 emit(json!({"kind": "thread", "thread": uuid::Uuid::new_v4().to_string()}));
                 Ok(json!({
                     "intent": "reply",
@@ -857,7 +856,7 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
                 })
                 .to_string())
             } else {
-                // Native observer token is strictly read-only and must reject board_post.
+                // NativeChat token keeps board read-only and must reject board_post.
                 let (status, post_resp) = mcp_post_sync(
                     ep,
                     &json!({
@@ -868,7 +867,7 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
                             "name": "board_post",
                             "arguments": {
                                 "kind": "notice",
-                                "body": "observer 禁止发帖"
+                                "body": "native_chat 禁止发帖"
                             }
                         }
                     }),
@@ -903,11 +902,17 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
 
     let tools = observed_tools.lock().unwrap();
     assert_eq!(tools.len(), 2);
-    assert!(tools[0].contains(&"board_post".to_owned()));
-    assert!(tools[0].contains(&"memory_propose".to_owned()));
-    assert!(tools[0].contains(&"context_search".to_owned()));
-    assert!(tools[0].contains(&"context_read".to_owned()));
-    assert!(!tools[0].contains(&"board_sleep".to_owned()));
+    assert_eq!(
+        tools[0],
+        vec![
+            "board_read",
+            "memory_read",
+            "context_search",
+            "context_read",
+            "canvas_list",
+            "canvas_read"
+        ]
+    );
 
     assert_eq!(
         tools[1],
@@ -915,7 +920,10 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
             "board_read",
             "memory_read",
             "context_search",
-            "context_read"
+            "context_read",
+            "canvas_list",
+            "canvas_read",
+            "canvas_upsert"
         ]
     );
 

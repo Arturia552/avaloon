@@ -1,0 +1,137 @@
+//! HTTP/bridge route handlers for `/canvas/*`.
+
+use super::{
+    store::{
+        apply_canvas_action, cache_rendered_svg, get_canvas, list_canvases, upsert_canvas,
+    },
+    types::{CanvasAction, CanvasAuthorKind, CanvasKind, CanvasTheme, UpsertCanvasInput},
+};
+use crate::state::{State, field};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::str::FromStr;
+
+pub(crate) const LIST_ROUTE: &str = "/canvas/list";
+pub(crate) const GET_ROUTE: &str = "/canvas/get";
+pub(crate) const SAVE_ROUTE: &str = "/canvas/save";
+pub(crate) const ACTION_ROUTE: &str = "/canvas/action";
+pub(crate) const CACHE_SVG_ROUTE: &str = "/canvas/cache-svg";
+
+pub(crate) fn is_route(path: &str) -> bool {
+    matches!(
+        path,
+        LIST_ROUTE | GET_ROUTE | SAVE_ROUTE | ACTION_ROUTE | CACHE_SVG_ROUTE
+    )
+}
+
+fn required_nonempty<'a>(body: &'a Value, key: &str) -> Result<&'a str> {
+    let val = field(body, key)?;
+    let trimmed = val.trim();
+    ensure!(!trimmed.is_empty(), "缺少字段 {key}");
+    Ok(trimmed)
+}
+
+fn optional_str(body: &Value, key: &str) -> Result<Option<String>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => bail!("字段 {key} 必须为字符串"),
+    }
+}
+
+fn optional_bool(body: &Value, key: &str) -> Result<Option<bool>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => Ok(Some(
+            v.as_bool()
+                .with_context(|| format!("字段 {key} 必须为布尔值"))?,
+        )),
+    }
+}
+
+fn optional_i64(body: &Value, key: &str) -> Result<Option<i64>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => Ok(Some(
+            v.as_i64()
+                .with_context(|| format!("字段 {key} 必须为整数"))?,
+        )),
+    }
+}
+
+fn optional_theme(body: &Value) -> Result<Option<CanvasTheme>> {
+    match optional_str(body, "theme")? {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => Ok(Some(CanvasTheme::from_str(&raw)?)),
+    }
+}
+
+pub(crate) fn handle_route(st: &State, route: &str, body: &Value) -> Result<Value> {
+    ensure!(body.is_object(), "请求格式无效");
+    let root = required_nonempty(body, "root")?;
+    let requirement = required_nonempty(body, "requirement")?;
+
+    match route {
+        LIST_ROUTE => {
+            let include_archived = optional_bool(body, "includeArchived")?.unwrap_or(false);
+            let canvases =
+                st.read_snapshot(|db| list_canvases(db, root, requirement, include_archived))?;
+            Ok(json!({ "canvases": canvases }))
+        }
+        GET_ROUTE => {
+            let canvas_id = required_nonempty(body, "canvasId")?;
+            let version = optional_i64(body, "version")?;
+            let theme = optional_theme(body)?;
+            let detail = st
+                .read_snapshot(|db| get_canvas(db, root, requirement, canvas_id, version, theme))?
+                .context("画布或指定版本不存在")?;
+            Ok(serde_json::to_value(detail)?)
+        }
+        SAVE_ROUTE => {
+            let slug = required_nonempty(body, "slug")?.to_owned();
+            let title = required_nonempty(body, "title")?.to_owned();
+            let kind = CanvasKind::from_str(required_nonempty(body, "kind")?)?;
+            let content = body
+                .get("content")
+                .and_then(Value::as_str)
+                .context("缺少字段 content")?
+                .to_owned();
+            let input = UpsertCanvasInput {
+                slug,
+                title,
+                kind,
+                language: optional_str(body, "language")?,
+                content,
+                change_note: optional_str(body, "changeNote")?,
+                expected_version: optional_i64(body, "expectedVersion")?,
+                author_kind: CanvasAuthorKind::User,
+                author_key: "user".to_owned(),
+                author_attempt: None,
+                source_message_id: optional_i64(body, "sourceMessageId")?,
+            };
+            let saved = st.write(root, |db| upsert_canvas(db, root, requirement, &input))?;
+            Ok(serde_json::to_value(saved)?)
+        }
+        ACTION_ROUTE => {
+            let canvas_id = required_nonempty(body, "canvasId")?;
+            let action = CanvasAction::from_str(required_nonempty(body, "action")?)?;
+            let version = optional_i64(body, "version")?;
+            let result = st.write(root, |db| {
+                apply_canvas_action(db, root, requirement, canvas_id, action, version)
+            })?;
+            Ok(serde_json::to_value(result)?)
+        }
+        CACHE_SVG_ROUTE => {
+            let canvas_id = required_nonempty(body, "canvasId")?;
+            let version = optional_i64(body, "version")?.context("缺少字段 version")?;
+            let theme = optional_theme(body)?.context("缺少字段 theme")?;
+            let svg = required_nonempty(body, "svg")?;
+            let sanitized = st.write_silent(|db| {
+                cache_rendered_svg(db, root, requirement, canvas_id, version, theme, svg)
+            })?;
+            Ok(json!({ "ok": true, "svg": sanitized }))
+        }
+        _ => bail!("未知的画布路由: {route}"),
+    }
+}

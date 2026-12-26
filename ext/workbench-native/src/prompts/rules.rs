@@ -40,6 +40,12 @@ pub(super) const COORDINATOR_RECALL_RULES: &str = concat!(
     "如需核对被截断内容或水印前的完整历史消息、公告板帖子、验证/时间线日志、当前会话胶囊或仓库记忆原文，请调用回环 MCP 的 context_search（支持 FTS5 trigram 与短词检索）定位条目，再调用 context_read 按字符偏移分页读取无损原文。",
 );
 
+pub(super) const COORDINATOR_CANVAS_RULES: &str = concat!(
+    "上下文中的 canvases 为当前会话活跃画布的轻量索引（最多 16 条，原生对话与编排模式共享，不含正文）。",
+    "支持 markdown（文档）、code（独立代码片段）、svg（矢量图）、chart（声明式 Plot JSON 图表）、mermaid（流程图/时序图等）与 html（单文件交互原型）六类画布；",
+    "协调员可通过 canvas_list / canvas_read 只读查阅画布内容，需要创建或更新画布时请通过子任务调用 canvas_upsert（按稳定 slug 幂等更新，支持 expectedVersion 乐观锁，单 attempt 最多写入 6 次）。",
+);
+
 pub(super) const COORDINATOR_HISTORY_RULES: &str = concat!(
     "现有任务默认保留，cancelTasks 只列本轮明确撤回或替换的任务 ID，tasks 只列新增或替换项。",
     "原任务整体返修时替换该任务，reuseAttempt 填原 current_attempt，delivery 写本轮改动。",
@@ -121,6 +127,13 @@ pub(super) const WORKER_MEMORY_PROTOCOL: &str = concat!(
     "提示词仅自动注入当前仓库已置顶的核心记忆；如需查阅其余架构、契约、裁决、约定、踩坑或流程记忆，请调用 memory_read 按类别、标签或关键词按需检索；",
     "当你在任务中发现值得跨会话长期沉淀的稳定结论（如架构不变量、模块契约、高频踩坑或团队约定）时，可调用 memory_propose 提交待审记忆提议供用户审核；一次性任务进展与当前会话交接仍发会话公告板 handoff/status 帖，避免重复或低价值提议。",
     "如需回查被截断或更早的历史对话、公告板帖、验证/时间线日志、当前会话胶囊或仓库记忆原文，可调用 context_search 检索并用 context_read 按字符分页无损读取。",
+);
+
+pub(super) const WORKER_CANVAS_PROTOCOL: &str = concat!(
+    "会话画布共享协议（原生对话与编排模式共用）：",
+    "当任务需要产出或更新结构化文档（markdown）、独立代码或配置模板（code）、矢量图（svg）、声明式数据图表（chart）、Mermaid 图（mermaid）或自包含交互原型（html）时，",
+    "可调用 canvas_list 查看画布目录、canvas_read 按 UTF-8 字符分页读取、canvas_upsert 按稳定 slug 写入新版本（单版本上限 512 KiB，支持 expectedVersion 乐观锁，单 attempt 最多写入 6 次）。",
+    "提示词仅注入轻量活跃画布索引（最多 16 条，不含正文），更新前请按需读取确认版本。",
 );
 
 pub(super) const WORKER_FORK_FANOUT_PROTOCOL: &str = concat!(
@@ -232,9 +245,10 @@ pub(super) const COORDINATOR_INCREMENTAL_NOTICE: &str = concat!(
     "消息、验证事件和任务按 id 更新，removedTaskIds 表示已撤销或删除的任务。",
     "board 按帖子 id 增量更新，supersededPostIds 表示已失效或被替代的旧帖，wokenTaskIds 表示已结束休眠的任务。",
     "repoMemory 按记忆 id 增量更新，removedIds 表示已失效、归档或移除的仓库记忆。",
+    "canvases 按 id 增量更新，removedCanvasIds 表示已归档或移除的画布。",
     "sessionCapsule 变更时整体替换（null 表示清空），observations 按 id 增量更新，removedObservationIds 表示已被胶囊吸收或移除的观察条目。",
     "targetTask 变更只切换本轮目标，最新消息为本轮需求。"
 );
 
 pub(super) const REVIEW_BOARD_CONTEXT_MAX_CHARS: usize = 4_000;
-pub(super) const REVIEW_BOARD_MCP_HOST_RULE: &str = "\n- 只读 MCP 与契约边界：当前已接入只读 workbench_board MCP（仅允许调用 board_read、memory_read、context_search、context_read，禁止任何写入操作），可按需查阅完整会话公告板、仓库长期记忆与历史上下文；勿将已置顶或生效的契约、裁决与仓库记忆中明确约定的设计取舍误报为缺陷，但若候选改动违背既定契约或存在真实代码缺陷则应按严重程度如实报告。";
+pub(super) const REVIEW_BOARD_MCP_HOST_RULE: &str = "\n- 只读 MCP 与契约边界：当前已接入只读 workbench_board MCP（仅允许调用 board_read、memory_read、context_search、context_read、canvas_list、canvas_read，禁止任何写入操作），可按需查阅完整会话公告板、仓库长期记忆、会话画布与历史上下文；勿将已置顶或生效的契约、裁决与仓库记忆中明确约定的设计取舍误报为缺陷，但若候选改动违背既定契约或存在真实代码缺陷则应按严重程度如实报告。";

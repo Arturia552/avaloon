@@ -2,7 +2,7 @@
 //! scoped to one repository (`root`), supporting single-session (default) and same-repository
 //! cross-session recall without ever crossing repository boundaries.
 
-use crate::repo::{capsule, memory};
+use crate::repo::{canvas, capsule, memory};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use schemars::JsonSchema;
@@ -129,6 +129,7 @@ pub enum RecallSearchSource {
     Verification,
     Timeline,
     Memories,
+    Canvases,
 }
 
 impl RecallSearchSource {
@@ -139,6 +140,7 @@ impl RecallSearchSource {
         Self::Verification,
         Self::Timeline,
         Self::Memories,
+        Self::Canvases,
     ];
 
     /// Canonical wire string representation.
@@ -150,6 +152,7 @@ impl RecallSearchSource {
             Self::Verification => "verification",
             Self::Timeline => "timeline",
             Self::Memories => "memories",
+            Self::Canvases => "canvases",
         }
     }
 }
@@ -170,6 +173,7 @@ impl FromStr for RecallSearchSource {
             "verification" => Ok(Self::Verification),
             "timeline" => Ok(Self::Timeline),
             "memories" => Ok(Self::Memories),
+            "canvases" => Ok(Self::Canvases),
             _ => Err(ParseRecallEnumError {
                 kind: "RecallSearchSource",
                 value: s.to_owned(),
@@ -189,6 +193,7 @@ pub enum RecallItemSource {
     Timeline,
     Memory,
     Capsule,
+    Canvas,
 }
 
 impl RecallItemSource {
@@ -199,6 +204,7 @@ impl RecallItemSource {
         Self::Timeline,
         Self::Memory,
         Self::Capsule,
+        Self::Canvas,
     ];
 
     /// Canonical wire string representation.
@@ -210,6 +216,7 @@ impl RecallItemSource {
             Self::Timeline => "timeline",
             Self::Memory => "memory",
             Self::Capsule => "capsule",
+            Self::Canvas => "canvas",
         }
     }
 }
@@ -230,6 +237,7 @@ impl FromStr for RecallItemSource {
             "timeline" => Ok(Self::Timeline),
             "memory" => Ok(Self::Memory),
             "capsule" => Ok(Self::Capsule),
+            "canvas" => Ok(Self::Canvas),
             _ => Err(ParseRecallEnumError {
                 kind: "RecallItemSource",
                 value: s.to_owned(),
@@ -1255,6 +1263,137 @@ fn search_memories(
     Ok(())
 }
 
+fn search_canvases(
+    db: &Connection,
+    scope: RecallScope<'_>,
+    parsed: &ParsedQuery,
+    query: &ContextSearchQuery,
+    bucket_limit: usize,
+    out: &mut Vec<ScoredHit>,
+) -> Result<()> {
+    let mut sql = String::new();
+    let mut values: Vec<SqlValue> = Vec::new();
+    if let Some(ref fts) = parsed.fts_expr {
+        sql.push_str(
+            "SELECT c.id, c.kind, c.slug, c.title,
+                    coalesce(v.content, ''), c.updated_at,
+                    s.id, s.goal, s.state, s.branch,
+                    bm25(session_canvases_fts, 0.0, 0.0, 2.0, 1.5, 1.0)
+             FROM session_canvases_fts
+             JOIN session_canvases c ON c.id = session_canvases_fts.canvas_id
+             JOIN sessions s ON s.id = c.requirement AND s.root = c.root
+             LEFT JOIN session_canvas_versions v
+               ON v.canvas_id = c.id AND v.version = c.current_version AND v.content_encoding = 'plain'
+             WHERE session_canvases_fts MATCH ?
+               AND c.root = ?",
+        );
+        values.push(SqlValue::Text(fts.clone()));
+        values.push(SqlValue::Text(scope.root.to_owned()));
+    } else {
+        sql.push_str(
+            "SELECT c.id, c.kind, c.slug, c.title,
+                    coalesce(v.content, ''), c.updated_at,
+                    s.id, s.goal, s.state, s.branch, 0.0
+             FROM session_canvases c
+             JOIN sessions s ON s.id = c.requirement AND s.root = c.root
+             LEFT JOIN session_canvas_versions v
+               ON v.canvas_id = c.id AND v.version = c.current_version AND v.content_encoding = 'plain'
+             WHERE c.root = ?",
+        );
+        values.push(SqlValue::Text(scope.root.to_owned()));
+    }
+    if query.scope == RecallSearchScope::Session {
+        sql.push_str(" AND c.requirement = ?");
+        values.push(SqlValue::Text(scope.requirement.to_owned()));
+    }
+    for term in &parsed.sql_short_terms_lower {
+        sql.push_str(
+            " AND (instr(lower(c.title), ?) > 0 \
+               OR instr(lower(c.slug), ?) > 0 \
+               OR instr(lower(coalesce(v.content, '')), ?) > 0)",
+        );
+        values.push(SqlValue::Text(term.clone()));
+        values.push(SqlValue::Text(term.clone()));
+        values.push(SqlValue::Text(term.clone()));
+    }
+    if parsed.fts_expr.is_some() {
+        sql.push_str(
+            " ORDER BY bm25(session_canvases_fts, 0.0, 0.0, 2.0, 1.5, 1.0) ASC, c.pinned DESC, c.updated_at DESC",
+        );
+    } else {
+        sql.push_str(" ORDER BY c.pinned DESC, c.updated_at DESC");
+    }
+    let has_rust_filter = !parsed.rust_short_terms_lower.is_empty();
+    if !has_rust_filter {
+        sql.push_str(" LIMIT ?");
+        values.push(SqlValue::Integer(bucket_limit as i64));
+    }
+
+    let mut stmt = db.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(values))?;
+    let mut matched = 0usize;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let slug: String = row.get(2)?;
+        let title: String = row.get(3)?;
+        let body: String = row.get(4)?;
+        if has_rust_filter {
+            let title_l = title.to_lowercase();
+            let slug_l = slug.to_lowercase();
+            let body_l = body.to_lowercase();
+            let all_hit = parsed
+                .rust_short_terms_lower
+                .iter()
+                .all(|t| title_l.contains(t) || slug_l.contains(t) || body_l.contains(t));
+            if !all_hit {
+                continue;
+            }
+        }
+        let updated_at: i64 = row.get(5)?;
+        let session_id: String = row.get(6)?;
+        let session_goal: String = row.get(7)?;
+        let session_state: String = row.get(8)?;
+        let session_branch: String = row.get(9)?;
+        let bm25: f64 = row.get(10)?;
+        let total_chars = body.chars().count();
+        let snippet_src = if find_earliest_char_match(&body, &parsed.all_terms_lower).is_some() {
+            body
+        } else {
+            format!("{title} ({slug})\n{body}")
+        };
+        let snippet =
+            build_centered_snippet(&snippet_src, &parsed.all_terms_lower, MAX_SNIPPET_CHARS);
+        let session = make_session_meta(
+            session_id.clone(),
+            session_goal,
+            session_state,
+            session_branch,
+            scope.requirement,
+        );
+        out.push(ScoredHit {
+            rank_score: bm25_to_rank(bm25),
+            recency: updated_at,
+            hit: ContextSearchHit {
+                source: RecallItemSource::Canvas,
+                id,
+                kind,
+                title: Some(title),
+                snippet,
+                total_chars,
+                created_at: Some(updated_at),
+                session_id: Some(session_id),
+                session: Some(session),
+            },
+        });
+        matched += 1;
+        if matched >= bucket_limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Searches historical session records and active repository memories within `scope`.
 ///
 /// When `query.scope` is [`RecallSearchScope::Session`] (default), searches records belonging to
@@ -1330,6 +1469,9 @@ pub fn search(
     }
     if has(RecallSearchSource::Memories) {
         search_memories(db, scope, &parsed, bucket_limit, &mut scored)?;
+    }
+    if has(RecallSearchSource::Canvases) {
+        search_canvases(db, scope, &parsed, query, bucket_limit, &mut scored)?;
     }
 
     scored.sort_by(|a, b| {
@@ -1732,6 +1874,46 @@ pub fn read_item(
                 Some(target_session),
                 Some(meta),
                 &pretty,
+                req.offset_chars,
+                max_chars,
+            ))
+        }
+        RecallItemSource::Canvas => {
+            let canvas_ref = req
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("读取 canvas 时必须提供 id 或 slug")?;
+            let detail = canvas::get_canvas_by_id_or_slug(
+                db,
+                scope.root,
+                &target_session.id,
+                canvas_ref,
+                None,
+                None,
+            )?
+            .context("画布不存在或不属于目标会话")?;
+            let meta = json!({
+                "slug": detail.summary.slug,
+                "kind": detail.summary.kind,
+                "language": detail.summary.language,
+                "version": detail.version,
+                "currentVersion": detail.summary.current_version,
+                "pinned": detail.summary.pinned,
+                "archived": detail.summary.archived,
+                "createdByKind": detail.summary.created_by_kind,
+                "createdByKey": detail.summary.created_by_key,
+            });
+            Ok(build_read_result(
+                RecallItemSource::Canvas,
+                detail.summary.id,
+                detail.summary.kind.as_str().to_owned(),
+                Some(detail.summary.title),
+                Some(detail.summary.updated_at),
+                Some(target_session),
+                Some(meta),
+                &detail.content,
                 req.offset_chars,
                 max_chars,
             ))

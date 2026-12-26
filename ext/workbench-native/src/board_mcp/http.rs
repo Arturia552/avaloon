@@ -6,6 +6,7 @@ use crate::{
     repo::{
         TaskWorkspace,
         board::{BoardAuthorKind, BoardCircuitLimits, COORDINATOR_CURSOR_ID, COORDINATOR_KEY},
+        canvas::CanvasAuthorKind,
     },
     state::State,
 };
@@ -110,7 +111,9 @@ pub(crate) enum BoardPrincipal {
         attempt: String,
         workspace: TaskWorkspace,
     },
-    /// Read-only observer (such as candidate review or native chat): may only call `board_read` (without advancing cursors), `memory_read`, `context_search`, and `context_read`.
+    /// Native direct chat session: read-only on board/memory/context recall (same as `Observer`, without advancing cursors), with read/write session canvas tools.
+    NativeChat,
+    /// Read-only observer (such as candidate review or verification assessment): may only call `board_read` (without advancing cursors), `memory_read`, `context_search`, `context_read`, `canvas_list`, and `canvas_read`.
     Observer { actor_key: String },
 }
 
@@ -176,6 +179,18 @@ impl BoardTokenSpec {
         }
     }
 
+    /// Creates a native direct-chat board token spec with read-only board/memory/recall access and read/write session canvas tools.
+    #[must_use]
+    pub(crate) fn native_chat(root: impl Into<String>, requirement: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            requirement: requirement.into(),
+            rev: None,
+            principal: BoardPrincipal::NativeChat,
+            limits: BoardCircuitLimits::default(),
+        }
+    }
+
     /// Creates a read-only observer board token spec for a session.
     #[must_use]
     pub(crate) fn observer(
@@ -215,7 +230,9 @@ impl BoardTokenSpec {
             ensure!(rev >= 0, "公告板令牌会话版本号无效");
         }
         match &self.principal {
-            BoardPrincipal::Coordinator | BoardPrincipal::CoordinatorReadonly => {}
+            BoardPrincipal::Coordinator
+            | BoardPrincipal::CoordinatorReadonly
+            | BoardPrincipal::NativeChat => {}
             BoardPrincipal::Worker {
                 task_id,
                 task_key,
@@ -239,7 +256,7 @@ impl BoardTokenSpec {
                 Some(COORDINATOR_CURSOR_ID)
             }
             BoardPrincipal::Worker { task_id, .. } => Some(task_id.as_str()),
-            BoardPrincipal::Observer { .. } => None,
+            BoardPrincipal::NativeChat | BoardPrincipal::Observer { .. } => None,
         }
     }
 
@@ -263,11 +280,51 @@ impl BoardTokenSpec {
         self.author_fields().is_some()
     }
 
+    pub(super) fn can_write_canvas(&self) -> bool {
+        matches!(
+            self.principal,
+            BoardPrincipal::Coordinator
+                | BoardPrincipal::Worker { .. }
+                | BoardPrincipal::NativeChat
+        )
+    }
+
+    pub(super) fn canvas_author(&self) -> Option<(CanvasAuthorKind, &str, Option<&str>)> {
+        match &self.principal {
+            BoardPrincipal::Coordinator => {
+                Some((CanvasAuthorKind::Coordinator, COORDINATOR_KEY, None))
+            }
+            BoardPrincipal::Worker {
+                task_key, attempt, ..
+            } => Some((
+                CanvasAuthorKind::Worker,
+                task_key.as_str(),
+                Some(attempt.as_str()),
+            )),
+            BoardPrincipal::NativeChat => Some((CanvasAuthorKind::Native, "native", None)),
+            BoardPrincipal::CoordinatorReadonly | BoardPrincipal::Observer { .. } => None,
+        }
+    }
+
+    pub(super) fn canvas_write_key(&self, token_hash: [u8; 32]) -> CanvasWriteKey {
+        match &self.principal {
+            BoardPrincipal::Worker {
+                task_id, attempt, ..
+            } => CanvasWriteKey::WorkerAttempt {
+                requirement: self.requirement.clone(),
+                task_id: task_id.clone(),
+                attempt: attempt.clone(),
+            },
+            _ => CanvasWriteKey::Token(token_hash),
+        }
+    }
+
     pub(super) fn worker_task_id(&self) -> Option<&str> {
         match &self.principal {
             BoardPrincipal::Worker { task_id, .. } => Some(task_id.as_str()),
             BoardPrincipal::Coordinator
             | BoardPrincipal::CoordinatorReadonly
+            | BoardPrincipal::NativeChat
             | BoardPrincipal::Observer { .. } => None,
         }
     }
@@ -290,18 +347,20 @@ impl BoardTokenSpec {
                 task_key.as_str(),
                 Some(attempt.as_str()),
             )),
-            BoardPrincipal::CoordinatorReadonly | BoardPrincipal::Observer { .. } => None,
+            BoardPrincipal::CoordinatorReadonly
+            | BoardPrincipal::NativeChat
+            | BoardPrincipal::Observer { .. } => None,
         }
     }
 
     fn initialize_instructions(&self) -> String {
         match &self.principal {
             BoardPrincipal::Coordinator => format!(
-                "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose, context search/read enabled).",
+                "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose, context search/read, canvas list/read/upsert enabled).",
                 self.requirement
             ),
             BoardPrincipal::CoordinatorReadonly => format!(
-                "Session board MCP for session {} as read-only coordinator (board_read, memory_read, context_search, and context_read only).",
+                "Session board MCP for session {} as read-only coordinator (board_read, memory_read, context_search, context_read, canvas_list, and canvas_read only).",
                 self.requirement
             ),
             BoardPrincipal::Worker {
@@ -315,12 +374,16 @@ impl BoardTokenSpec {
                     TaskWorkspace::Worktree => "worktree",
                 };
                 format!(
-                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read/propose, context search/read enabled).",
+                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read/propose, context search/read, canvas list/read/upsert enabled).",
                     self.requirement
                 )
             }
+            BoardPrincipal::NativeChat => format!(
+                "Session board MCP for session {} as native chat (board_read, memory_read, context_search, and context_read read-only; canvas_list, canvas_read, and canvas_upsert enabled).",
+                self.requirement
+            ),
             BoardPrincipal::Observer { actor_key } => format!(
-                "Session board MCP for session {} as read-only observer {actor_key} (board_read, memory_read, context_search, and context_read only).",
+                "Session board MCP for session {} as read-only observer {actor_key} (board_read, memory_read, context_search, context_read, canvas_list, and canvas_read only).",
                 self.requirement
             ),
         }
@@ -376,12 +439,23 @@ struct ServerLifecycle {
 
 type WorkerAttemptKey = (String, String, String);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum CanvasWriteKey {
+    WorkerAttempt {
+        requirement: String,
+        task_id: String,
+        attempt: String,
+    },
+    Token([u8; 32]),
+}
+
 /// In-process loopback Streamable HTTP MCP server mounted on [`State`].
 #[derive(Default)]
 pub(crate) struct BoardMcpServer {
     lifecycle: Mutex<ServerLifecycle>,
     tokens: Mutex<HashMap<[u8; 32], Arc<BoardTokenSpec>>>,
     worker_memory_proposals: Mutex<HashMap<WorkerAttemptKey, HashSet<String>>>,
+    canvas_writes: Mutex<HashMap<CanvasWriteKey, u32>>,
 }
 
 impl BoardMcpServer {
@@ -482,13 +556,15 @@ impl BoardMcpServer {
         Ok(addr)
     }
 
-    fn authenticate(&self, raw_token: &str) -> Option<Arc<BoardTokenSpec>> {
+    fn authenticate(&self, raw_token: &str) -> Option<([u8; 32], Arc<BoardTokenSpec>)> {
         let hash = hash_token(raw_token);
-        self.tokens
+        let record = self
+            .tokens
             .lock()
             .expect("board mcp token lock poisoned")
             .get(&hash)
-            .cloned()
+            .cloned()?;
+        Some((hash, record))
     }
 
     fn remove_token(&self, token_hash: &[u8; 32]) {
@@ -496,6 +572,49 @@ impl BoardMcpServer {
             .lock()
             .expect("board mcp token lock poisoned")
             .remove(token_hash);
+        self.canvas_writes
+            .lock()
+            .expect("board mcp canvas write lock poisoned")
+            .remove(&CanvasWriteKey::Token(*token_hash));
+    }
+
+    pub(super) fn try_reserve_canvas_write(
+        &self,
+        key: &CanvasWriteKey,
+        limit: u32,
+    ) -> std::result::Result<u32, u32> {
+        let mut guard = self
+            .canvas_writes
+            .lock()
+            .expect("board mcp canvas write lock poisoned");
+        let count = guard.entry(key.clone()).or_insert(0);
+        if *count >= limit {
+            return Err(*count);
+        }
+        *count = count.saturating_add(1);
+        Ok(*count)
+    }
+
+    pub(super) fn release_canvas_write(&self, key: &CanvasWriteKey) {
+        let mut guard = self
+            .canvas_writes
+            .lock()
+            .expect("board mcp canvas write lock poisoned");
+        if let Some(count) = guard.get_mut(key) {
+            if *count <= 1 {
+                guard.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(crate) fn reset_canvas_writes_for_token(&self, raw_token: &str) {
+        let hash = hash_token(raw_token);
+        self.canvas_writes
+            .lock()
+            .expect("board mcp canvas write lock poisoned")
+            .remove(&CanvasWriteKey::Token(hash));
     }
 
     pub(super) fn worker_memory_proposal_count(
@@ -586,6 +705,10 @@ impl BoardMcpServer {
         self.worker_memory_proposals
             .lock()
             .expect("board mcp memory proposal lock poisoned")
+            .clear();
+        self.canvas_writes
+            .lock()
+            .expect("board mcp canvas write lock poisoned")
             .clear();
     }
 }
@@ -748,7 +871,7 @@ async fn handle_connection(
             continue;
         }
 
-        let Some(record) = head
+        let Some((token_hash, record)) = head
             .authorization
             .as_deref()
             .and_then(parse_bearer_token)
@@ -809,7 +932,7 @@ async fn handle_connection(
                         .await?;
                         return Ok(());
                     };
-                    let outcome = handle_mcp_post(&st, &record, &body).await;
+                    let outcome = handle_mcp_post(&st, &record, token_hash, &body).await;
                     drop(st);
                     match outcome {
                         McpHttpReply::Accepted => {
@@ -1216,6 +1339,7 @@ pub(super) fn jsonrpc_err(
 async fn handle_mcp_post(
     st: &Arc<State>,
     record: &Arc<BoardTokenSpec>,
+    token_hash: [u8; 32],
     body: &[u8],
 ) -> McpHttpReply {
     let message: Value = match serde_json::from_slice(body) {
@@ -1282,7 +1406,7 @@ async fn handle_mcp_post(
         "initialize" => handle_initialize(id, &params, record),
         "ping" => jsonrpc_ok(id, json!({})),
         "tools/list" => jsonrpc_ok(id, json!({ "tools": tools::tool_definitions(record) })),
-        "tools/call" => tools::handle_tools_call(st, record, id, params).await,
+        "tools/call" => tools::handle_tools_call(st, record, token_hash, id, params).await,
         _ => jsonrpc_err(
             200,
             "OK",

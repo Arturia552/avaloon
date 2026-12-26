@@ -1,6 +1,7 @@
 //! Shared remote protocol (`workbench/1`) for Avalonz desktop gateway and mobile client.
 
 pub mod auth;
+pub mod canvas;
 pub mod chunks;
 pub mod crypto;
 pub mod diff;
@@ -18,6 +19,17 @@ pub mod version;
 pub use auth::{
     AuthMode, AuthOutcome, AuthPhase, AuthorizationState, PeerCaps, TransportCaps, intersect_caps,
     intersect_peer_caps, merge_cap_names, parse_combined_cap_names, parse_combined_caps,
+};
+pub use canvas::{
+    CANVAS_CONTENT_ENCODING_DEFLATE_BASE64, CANVAS_CONTENT_ENCODING_PLAIN,
+    CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES, CANVAS_MAX_VERSIONS_PER_CANVAS,
+    CANVAS_MAX_WRITES_PER_TURN, CANVAS_POST_MESSAGE_MAX_BYTES, CANVAS_SANDBOX_CSP,
+    CANVAS_SANDBOX_HOST, CANVAS_SANDBOX_ORIGIN, CHART_DOWNSAMPLE_THRESHOLD, CanvasAuthorKind,
+    CanvasKind, CanvasTheme, ChartType, NormalizedChartSpec, NormalizedSankeyLink,
+    PreparedChartSpec, SanitizedSvg, Utf16Range, WrappedHtmlSandbox, WrappedMermaidSandbox,
+    canvas_render_cache_key, compress_canvas_content, decompress_canvas_content,
+    find_utf16_matches, prepare_chart_spec, sanitize_svg, sha256_hex, wrap_html_sandbox,
+    wrap_mermaid_sandbox,
 };
 pub use chunks::{
     Chunk, ChunkReceiver, OutboundScheduler, OutboundStream, PriorityClass, PriorityQueue,
@@ -2709,5 +2721,181 @@ macro_rules! define_nsh_snapshot_engine {
             }
         }
 
+    };
+}
+
+/// Defines the NSH `CanvasEngine` module and supporting `JsObject`/`PropEnum` bridge types
+/// inside a native extension crate (`workbench-native` and `workbench-mobile-native`).
+#[macro_export]
+macro_rules! define_nsh_canvas_engine {
+    ($registry:path) => {
+        use ::nsh_core::prelude::{JsObject, PropEnum, module};
+        use ::serde_json::Value;
+        use $crate::canvas as canvas_engine;
+
+        /// Appearance theme passed to HTML and Mermaid sandbox builders.
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
+        pub enum CanvasTheme {
+            /// Warm Paper light theme.
+            #[default]
+            Light,
+            /// Warm Charcoal dark theme.
+            Dark,
+        }
+
+        impl From<CanvasTheme> for canvas_engine::CanvasTheme {
+            fn from(theme: CanvasTheme) -> Self {
+                match theme {
+                    CanvasTheme::Light => Self::Light,
+                    CanvasTheme::Dark => Self::Dark,
+                }
+            }
+        }
+
+        /// Result returned by [`CanvasEngine::sanitize_svg`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct SanitizedSvg {
+            /// Sanitized SVG markup safe for native rendering.
+            pub svg: String,
+            /// Deduplicated warnings describing stripped elements or attributes.
+            pub warnings: Vec<String>,
+        }
+
+        impl From<canvas_engine::SanitizedSvg> for SanitizedSvg {
+            fn from(out: canvas_engine::SanitizedSvg) -> Self {
+                Self {
+                    svg: out.svg,
+                    warnings: out.warnings,
+                }
+            }
+        }
+
+        /// Result returned by [`CanvasEngine::wrap_html_sandbox`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct WrappedHtmlSandbox {
+            /// Self-contained HTML document with strict CSP and rate-limited monitor bridge.
+            pub html: String,
+            /// Deduplicated warnings describing stripped `<meta>` or `<base>` tags.
+            pub warnings: Vec<String>,
+        }
+
+        impl From<canvas_engine::WrappedHtmlSandbox> for WrappedHtmlSandbox {
+            fn from(out: canvas_engine::WrappedHtmlSandbox) -> Self {
+                Self {
+                    html: out.html,
+                    warnings: out.warnings,
+                }
+            }
+        }
+
+        /// Result returned by [`CanvasEngine::wrap_mermaid_sandbox`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct WrappedMermaidSandbox {
+            /// Self-contained offline HTML document rendering the Mermaid diagram.
+            pub html: String,
+        }
+
+        impl From<canvas_engine::WrappedMermaidSandbox> for WrappedMermaidSandbox {
+            fn from(out: canvas_engine::WrappedMermaidSandbox) -> Self {
+                Self { html: out.html }
+            }
+        }
+
+        /// Half-open UTF-16 code-unit range `[start, end)` for `TextView.searchMatches`.
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct Utf16Range {
+            /// Inclusive UTF-16 start offset.
+            pub start: usize,
+            /// Exclusive UTF-16 end offset.
+            pub end: usize,
+        }
+
+        impl From<canvas_engine::Utf16Range> for Utf16Range {
+            fn from(range: canvas_engine::Utf16Range) -> Self {
+                Self {
+                    start: range.start,
+                    end: range.end,
+                }
+            }
+        }
+
+        /// Result returned by [`CanvasEngine::prepare_chart_spec`].
+        #[derive(Debug, Clone, Default, PartialEq, JsObject)]
+        #[non_exhaustive]
+        pub struct PreparedChartSpec {
+            /// Whether the chart specification is valid and ready for plotting.
+            pub ok: bool,
+            /// Validation error message when `ok` is `false`.
+            #[prop(skip_none)]
+            pub error: Option<String>,
+            /// Normalized chart specification payload when `ok` is `true`.
+            #[prop(skip_none)]
+            pub spec: Option<Value>,
+        }
+
+        impl From<canvas_engine::PreparedChartSpec> for PreparedChartSpec {
+            fn from(out: canvas_engine::PreparedChartSpec) -> Self {
+                let spec = out
+                    .spec
+                    .and_then(|normalized| ::serde_json::to_value(normalized).ok());
+                Self {
+                    ok: out.ok && spec.is_some(),
+                    error: out.error,
+                    spec,
+                }
+            }
+        }
+
+        /// Native canvas sanitization, sandboxing, chart normalization, and UTF-16 search module.
+        #[module]
+        pub struct CanvasEngine;
+
+        #[module]
+        impl CanvasEngine {
+            /// Sanitizes raw SVG markup using a single-pass whitelist scanner.
+            pub fn sanitize_svg(raw: String) -> SanitizedSvg {
+                SanitizedSvg::from(canvas_engine::sanitize_svg(&raw))
+            }
+
+            /// Wraps raw HTML with strict CSP and the rate-limited monitor bridge.
+            pub fn wrap_html_sandbox(raw: String, theme: CanvasTheme) -> WrappedHtmlSandbox {
+                WrappedHtmlSandbox::from(canvas_engine::wrap_html_sandbox(&raw, theme.into()))
+            }
+
+            /// Wraps Mermaid source and offline script inside a strict-CSP HTML shell.
+            pub fn wrap_mermaid_sandbox(
+                source: String,
+                theme: CanvasTheme,
+                mermaid_script: String,
+            ) -> WrappedMermaidSandbox {
+                WrappedMermaidSandbox::from(canvas_engine::wrap_mermaid_sandbox(
+                    &source,
+                    theme.into(),
+                    &mermaid_script,
+                ))
+            }
+
+            /// Validates, cleans, downsamples (> 500 points/series), and computes domains for a chart JSON spec.
+            pub fn prepare_chart_spec(raw_json: String) -> PreparedChartSpec {
+                PreparedChartSpec::from(canvas_engine::prepare_chart_spec(&raw_json))
+            }
+
+            /// Finds case-insensitive matches in `content` as UTF-16 code-unit ranges.
+            pub fn find_utf16_matches(content: String, query: String) -> Vec<Utf16Range> {
+                canvas_engine::find_utf16_matches(&content, &query)
+                    .into_iter()
+                    .map(Utf16Range::from)
+                    .collect()
+            }
+
+            /// Computes the lowercase hex SHA-256 digest of UTF-8 text.
+            pub fn sha256_hex(content: String) -> String {
+                canvas_engine::sha256_hex(content.as_bytes())
+            }
+        }
     };
 }

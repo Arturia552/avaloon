@@ -9,6 +9,7 @@ import type {BoardPost,RepoInspectorTab,RepoStore} from '../store/repoStore';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import {isTaskDiffable} from './inspectorShared';
 import {RepoInspectorBoard} from './RepoInspectorBoard';
+import {RepoInspectorCanvas} from './RepoInspectorCanvas';
 import {RepoInspectorDiff} from './RepoInspectorDiff';
 import {RepoInspectorTasks,selectedInspectorTask} from './RepoInspectorTasks';
 import {SourceReader} from './SourceReader';
@@ -39,10 +40,17 @@ export function RepoInspector(p:{
     ? p.pendingMemoryCount()
     : Math.max(0,Math.trunc(r.snapshot()?.pendingMemoryCount??0));
   const showHistoryTabs=()=>r.canInspectTasks();
+  const showCanvasTab=()=>!!r.requirement();
   const showSourceTab=()=>!r.mobile;
   const tab=():RepoInspectorTab|null=>{
-    if(!showHistoryTabs())return showSourceTab()?'source':null;
     const cur=r.activeInspector()?.kind ?? p.defaultTab();
+    if(!showHistoryTabs()){
+      if(cur==='canvas' && showCanvasTab())return 'canvas';
+      if(cur==='source' && showSourceTab())return 'source';
+      if(showCanvasTab() && (r.hasSessionCanvases() || !showSourceTab()))return 'canvas';
+      return showSourceTab()?'source':null;
+    }
+    if(cur==='canvas')return showCanvasTab()?'canvas':'tasks';
     if(cur==='source')return showSourceTab()?'source':'tasks';
     if(cur==='diff')return 'diff';
     if(cur==='board')return 'board';
@@ -60,6 +68,7 @@ export function RepoInspector(p:{
     if(!prev)return '关闭检查器';
     if(prev.kind==='tasks')return prev.task?'返回任务详情':'返回任务列表';
     if(prev.kind==='board')return '返回公告板';
+    if(prev.kind==='canvas')return '返回画布';
     return '返回上一步';
   };
   const showMobileTasksRetro=()=>r.mobile && tab()==='tasks' && !!p.canRetro?.() && !!p.onOpenRetro;
@@ -90,7 +99,7 @@ export function RepoInspector(p:{
       return;
     }
     if(!current || !prev || current===prev || reduceMotion())return;
-    const rank=(k:RepoInspectorTab)=>k==='tasks'?0:k==='board'?1:k==='diff'?2:3;
+    const rank=(k:RepoInspectorTab)=>k==='tasks'?0:k==='board'?1:k==='diff'?2:k==='canvas'?3:4;
     const initialShift=rank(current)>rank(prev)?10:-10;
     let active=true;
     let anim:CompositeAnimation|null=null;
@@ -162,6 +171,14 @@ export function RepoInspector(p:{
           hapticSelection();
           const task=diffTabTask();
           r.openInspector(task?{kind:'diff',task}:{kind:'diff'});
+        }}/>
+      </If>
+      <If when={showCanvasTab()}>
+        <AppTab label="画布" icon={iconOnly?'files':undefined} iconOnly={iconOnly}
+          accessibilityLabel="画布" selected={tab()==='canvas'} onPress={()=>{
+          hapticSelection();
+          const cur=r.activeInspector();
+          r.openCanvasInspector(cur?.kind==='canvas'?cur.canvasId:undefined);
         }}/>
       </If>
       <If when={showSourceTab()}>
@@ -318,6 +335,10 @@ export function RepoInspector(p:{
           pendingMemoryCount={pendingMemoryCount}
           onOpenRepoMemory={p.onOpenRepoMemory}
           onPromoteToMemory={p.onPromoteToMemory}/>
+      </If>
+      <If when={tab()==='canvas' && !!r.requirement()}>
+        <RepoInspectorCanvas repo={r} compact={!p.docked}
+          mobileGlass={mobileGlass()} topInset={floatingTopInset} bottomInset={floatingBottomInset}/>
       </If>
       <If when={tab()==='source' && !!r.activeRepo()}>
         <SourceReader repo={r} root={r.activeRepo()} compact={!p.docked}/>

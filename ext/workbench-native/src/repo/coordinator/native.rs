@@ -2,10 +2,10 @@
 //! injection, and reply/interrupt commit.
 
 use super::{
-    Analysis, HotCapsulePlan, PrepareStep, Prepared, PreparedMode, analysis_session, capsule,
-    cleanup, insert_analysis_reply, insert_interrupted_reply, insert_native_input_to_message,
-    log_agent_event, memory, native_queue, prepare_attachments, provider, reply_excerpt,
-    session::Session, storage, usage,
+    Analysis, HotCapsulePlan, PrepareStep, Prepared, PreparedMode, analysis_session, canvas,
+    capsule, cleanup, insert_analysis_reply, insert_interrupted_reply,
+    insert_native_input_to_message, log_agent_event, memory, native_queue, prepare_attachments,
+    provider, reply_excerpt, session::Session, storage, usage,
 };
 use crate::{
     AgentConfig, State,
@@ -17,7 +17,8 @@ use crate::{
     },
     prompts::{
         HISTORY_MESSAGE_MAX_CHARS, HISTORY_MESSAGES_TOTAL_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
-        format_memory_item_line, truncate_chars_counted, truncate_history_messages,
+        format_canvas_index_line, format_memory_item_line, truncate_chars_counted,
+        truncate_history_messages,
     },
     repo::AnalysisKind,
     state::{NativeInterruptTarget, one, rows},
@@ -45,6 +46,7 @@ const NATIVE_REPO_MEMORY_MAX_ITEMS: usize = memory::DEFAULT_CONTEXT_MAX_ITEMS;
 const NATIVE_REPO_MEMORY_MAX_CHARS: usize = memory::DEFAULT_CONTEXT_MAX_CHARS;
 const NATIVE_COMPACT_REPO_MEMORY_MAX_ITEMS: usize = memory::DEFAULT_WORKER_PINNED_MAX_ITEMS;
 const NATIVE_COMPACT_REPO_MEMORY_MAX_CHARS: usize = memory::DEFAULT_CONTEXT_MAX_CHARS / 3;
+const NATIVE_CANVAS_INDEX_MAX_ITEMS: usize = 16;
 const NATIVE_TITLE_MAX_CHARS: usize = 80;
 const NATIVE_RECALL_HINT: &str = "提示：以上为结构化交接胶囊；如需查看胶囊水印前或被截断的历史对话、公告板帖子、验证/时间线日志或仓库记忆原文，可调用 context_search 检索并用 context_read 分页读取。";
 
@@ -109,6 +111,20 @@ fn format_native_repo_memory(slice: &memory::MemoryContextSlice) -> Option<Strin
             "\n（另有 {} 条生效仓库记忆因预算省略）",
             slice.omitted_count
         );
+    }
+    Some(out)
+}
+
+fn format_native_canvas_index(canvases: &[canvas::CanvasSummary]) -> Option<String> {
+    if canvases.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "当前会话活跃画布索引（最多 16 条，原生对话与编排模式共享，不含正文；可调用 canvas_read 分页读取、canvas_list 查看全部、canvas_upsert 创建或更新）：",
+    );
+    for item in canvases.iter().take(NATIVE_CANVAS_INDEX_MAX_ITEMS) {
+        out.push('\n');
+        out.push_str(&format_canvas_index_line(item));
     }
     Some(out)
 }
@@ -203,8 +219,29 @@ fn format_native_completed_tasks(
     Some(format!("近期已完成任务摘要：\n{}", kept_rev.join("\n")))
 }
 
+#[cfg(test)]
 pub(super) fn build_native_fallback_prompt(
     repo_memory: &memory::MemoryContextSlice,
+    session_capsule: Option<&capsule::SessionCapsuleRecord>,
+    history: Vec<Value>,
+    completed_tasks: &[Value],
+    current_prompt: String,
+    compact: bool,
+) -> (String, bool) {
+    build_native_fallback_prompt_with_canvases(
+        repo_memory,
+        &[],
+        session_capsule,
+        history,
+        completed_tasks,
+        current_prompt,
+        compact,
+    )
+}
+
+pub(super) fn build_native_fallback_prompt_with_canvases(
+    repo_memory: &memory::MemoryContextSlice,
+    active_canvases: &[canvas::CanvasSummary],
     session_capsule: Option<&capsule::SessionCapsuleRecord>,
     mut history: Vec<Value>,
     completed_tasks: &[Value],
@@ -246,6 +283,9 @@ pub(super) fn build_native_fallback_prompt(
     let mut sections = Vec::new();
     if let Some(memory_block) = format_native_repo_memory(repo_memory) {
         sections.push(memory_block);
+    }
+    if let Some(canvas_block) = format_native_canvas_index(active_canvases) {
+        sections.push(canvas_block);
     }
     let mut has_history = false;
     if let Some(record) = session_capsule {
@@ -551,7 +591,7 @@ impl Analysis {
             )
             .with_thread(initial_thread.as_deref());
 
-            let board_spec = BoardTokenSpec::observer(&self.root, &self.session, "native")
+            let board_spec = BoardTokenSpec::native_chat(&self.root, &self.session)
                 .with_limits(self.st.board_limits());
             let (board_endpoint, _board_guard) = self.st.register_board_token(board_spec)?;
 
@@ -631,6 +671,7 @@ impl Analysis {
             let cb_cancel = self.cancel.clone();
             let cb_shared = Arc::clone(&shared);
             let cb_writer_tx = writer_tx.clone();
+            let cb_board_token = board_endpoint.token().to_owned();
             let on_turn_done = move |outcome: NativeTurnOutcome| {
                 let st = Arc::clone(&cb_st);
                 let root = cb_root.clone();
@@ -638,6 +679,7 @@ impl Analysis {
                 let cancel = cb_cancel.clone();
                 let shared = Arc::clone(&cb_shared);
                 let writer_tx = cb_writer_tx.clone();
+                let board_token = cb_board_token.clone();
                 async move {
                     ensure!(!cancel.is_cancelled(), "已停止");
                     if matches!(
@@ -981,6 +1023,7 @@ impl Analysis {
                                     guard.active_attachments = Some(next_prepared.attachments);
                                     guard.exit_action = NativeLoopExit::Done;
                                 }
+                                st.board_mcp.reset_canvas_writes_for_token(&board_token);
                                 Ok(NativeNextTurn::Continue(NativeTurnRequest {
                                     config: next_lead,
                                     prompt: next_prepared.prompt,
@@ -1199,6 +1242,7 @@ impl Analysis {
             history,
             completed_tasks,
             repo_memory,
+            active_canvases,
         ) = st.read(|db| {
             self.current(db)?;
             let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
@@ -1231,7 +1275,8 @@ impl Analysis {
             let wm_tl_id = session_capsule
                 .as_ref()
                 .map_or(0, |rec| rec.watermarks.timeline_id);
-            let (history, completed_tasks, repo_memory) = if session.thread.is_none() {
+            let (history, completed_tasks, repo_memory, active_canvases) =
+                if session.thread.is_none() {
                 let latest_lead_id: Option<i64> = db
                     .query_row(
                         "SELECT id FROM messages
@@ -1298,12 +1343,15 @@ impl Analysis {
                 };
                 let repo_memory =
                     memory::active_memories_for_context(db, &self.root, mem_items, mem_chars)?;
-                (history, completed_tasks, repo_memory)
+                let active_canvases =
+                    canvas::list_active_index_for_prompt(db, s, NATIVE_CANVAS_INDEX_MAX_ITEMS)?;
+                (history, completed_tasks, repo_memory, active_canvases)
             } else {
                 (
                     Vec::new(),
                     Vec::new(),
                     memory::MemoryContextSlice::default(),
+                    Vec::new(),
                 )
             };
             Ok((
@@ -1314,6 +1362,7 @@ impl Analysis {
                 history,
                 completed_tasks,
                 repo_memory,
+                active_canvases,
             ))
         })?;
         let image_dir = tempfile::tempdir()?;
@@ -1372,8 +1421,9 @@ impl Analysis {
             session.seen_capsule_version = session_capsule
                 .as_ref()
                 .map_or(0, |rec| rec.version.max(0));
-            let (prompt, has_history) = build_native_fallback_prompt(
+            let (prompt, has_history) = build_native_fallback_prompt_with_canvases(
                 &repo_memory,
+                &active_canvases,
                 session_capsule.as_ref(),
                 history,
                 &completed_tasks,

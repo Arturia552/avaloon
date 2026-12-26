@@ -145,14 +145,14 @@ export function createNavigationController(deps:NavigationDeps){
   }
 
   function openInspector(item:RepoInspectorItem,options?:{push?:boolean;replace?:boolean}){
-    if(!canInspectTasks() && item.kind!=='source')return;
+    if(!canInspectTasks() && item.kind!=='source' && !(item.kind==='canvas' && !!requirement()))return;
     batch(()=>{
       diffFilePickerOpen.set(false);
       inspectorAnimatedSeq.update(n=>n+1);
       inspectorStack.update(stack=>{
         if(options?.push && stack.length){
           const top=stack.at(-1)!;
-          if(top.kind===item.kind && top.task===item.task && top.file===item.file && top.line===item.line && (top.side??'new')===(item.side??'new') && top.postId===item.postId)return stack;
+          if(top.kind===item.kind && top.task===item.task && top.file===item.file && top.line===item.line && (top.side??'new')===(item.side??'new') && top.postId===item.postId && top.canvasId===item.canvasId)return stack;
           return [...stack,item];
         }
         if(options?.replace && stack.length){
@@ -191,7 +191,7 @@ export function createNavigationController(deps:NavigationDeps){
 
   function closeNonSourceInspector(){
     const current=activeInspector();
-    if(current && current.kind!=='source')closeInspector();
+    if(current && current.kind!=='source' && !(current.kind==='canvas' && !!requirement()))closeInspector();
   }
 
   function openWideDiff(file?:string,task?:string,location?:{line?:number;side?:DiffSide}){
@@ -251,6 +251,11 @@ export function createNavigationController(deps:NavigationDeps){
     openInspector(postId!==undefined?{kind:'board',postId}:{kind:'board'});
   }
 
+  function openCanvasInspector(canvasId?:string){
+    if(!requirement())return;
+    openInspector(canvasId?{kind:'canvas',canvasId}:{kind:'canvas'});
+  }
+
   function toggleSourceInspector(file?:string){
     if(file){
       openInspector({kind:'source',file});
@@ -288,6 +293,7 @@ export function createNavigationController(deps:NavigationDeps){
     stepBackInspector,
     toggleTasksInspector,
     openBoardInspector,
+    openCanvasInspector,
     toggleSourceInspector
   };
 }

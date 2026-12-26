@@ -17,7 +17,7 @@ mod tests;
 use super::{
     AnalysisKind, CandidateAction, Decision, DiscussionStatus, Intent, ReviewRepair,
     ScheduleDependencyConflicts, analysis_session, awaiting_merge_command, board,
-    board_escalation_eligible, build_coordinator_context, candidate, capsule,
+    board_escalation_eligible, build_coordinator_context, candidate, canvas, capsule,
     coordinator_skill_references, delivery, insert_analysis_reply, insert_interrupted_reply,
     insert_native_input_to_message, install_with_posts, log, log_agent_event, memory, native_queue,
     next_pending_analysis, pending_plan, prepare_attachments, publish_decision_board_posts,
@@ -142,6 +142,38 @@ fn compact_repo_memory_item(item: &memory::ContextMemoryItem) -> Value {
     }
     map.insert("updatedAt".into(), json!(item.updated_at));
     Value::Object(map)
+}
+
+const COORDINATOR_CANVAS_INDEX_MAX_ITEMS: usize = 16;
+
+fn compact_canvas_index_item(item: &canvas::CanvasSummary) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), json!(item.id));
+    map.insert("slug".into(), json!(item.slug));
+    map.insert("title".into(), json!(item.title));
+    map.insert("kind".into(), json!(item.kind));
+    if let Some(language) = item.language.as_deref() {
+        map.insert("language".into(), json!(language));
+    }
+    map.insert("currentVersion".into(), json!(item.current_version));
+    if item.pinned {
+        map.insert("pinned".into(), json!(true));
+    }
+    Value::Object(map)
+}
+
+fn build_coordinator_canvases_context(
+    db: &Connection,
+    requirement: &str,
+) -> Result<Option<Value>> {
+    let items =
+        canvas::list_active_index_for_prompt(db, requirement, COORDINATOR_CANVAS_INDEX_MAX_ITEMS)?;
+    if items.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Value::Array(
+        items.iter().map(compact_canvas_index_item).collect(),
+    )))
 }
 
 fn build_coordinator_repo_memory_context(db: &Connection, root: &str) -> Result<Option<Value>> {
@@ -660,6 +692,9 @@ impl Analysis {
             if let Some(repo_memory) = build_coordinator_repo_memory_context(db, &self.root)? {
                 context["repoMemory"] = repo_memory;
             }
+            if let Some(canvases) = build_coordinator_canvases_context(db, s)? {
+                context["canvases"] = canvases;
+            }
             let user_texts: Vec<String> = db
                 .prepare(
                     "SELECT content FROM messages WHERE requirement=? AND id<=? AND role='user'
@@ -879,7 +914,7 @@ impl Analysis {
                                 sync_mode: *sync_mode,
                             },
                             Some(
-                                BoardTokenSpec::observer(&self.root, &self.session, "native")
+                                BoardTokenSpec::native_chat(&self.root, &self.session)
                                     .with_limits(self.st.board_limits()),
                             ),
                         ),

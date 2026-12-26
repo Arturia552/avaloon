@@ -19,6 +19,7 @@ use std::{
 
 pub(crate) mod board;
 mod candidate;
+pub(crate) mod canvas;
 pub mod capsule;
 pub(crate) mod commit;
 pub mod context_recall;

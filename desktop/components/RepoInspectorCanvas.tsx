@@ -1,0 +1,715 @@
+import {batch,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,signal,Text,View,type JSX} from 'nsh';
+import {DiffView} from 'nsh/base';
+import {
+  canvasKindLabel,
+  type CanvasDetail,
+  type CanvasKind,
+  type CanvasSummary,
+  type CanvasTheme,
+  type CanvasViewportMode,
+  type SandboxCanvasProps
+} from '../../shared/canvas';
+import {sourceCodeReference} from '../store/diffReference';
+import type {RepoStore} from '../store/repoStore';
+import {
+  Action,AppSelect,AppSwitch,AppTab,AppTabs,Glyph,IconButton,Spinner,
+  captionClass,codeFont,hapticImpact,hapticSelection,pushToast,tabular,typeClass
+} from '../../shared/ui';
+import {CanvasStandaloneWindow,canOpenStandaloneCanvasWindow} from './canvas/CanvasStandaloneWindow';
+import {ChartCanvasView} from './canvas/ChartCanvasView';
+import {CodeCanvasView} from './canvas/CodeCanvasView';
+import {MarkdownCanvasView} from './canvas/MarkdownCanvasView';
+import {SandboxWebCanvasView} from './canvas/SandboxWebCanvasView';
+import {SvgCanvasView} from './canvas/SvgCanvasView';
+
+export type CanvasViewMode='preview'|'source'|'diff';
+
+export type RepoInspectorCanvasProps={
+  repo:RepoStore;
+  compact?:boolean;
+  mobileGlass?:boolean;
+  topInset?:()=>number;
+  bottomInset?:()=>number;
+  renderSandbox?:(props:SandboxCanvasProps)=>JSX.Element;
+  onOpenStandaloneWindow?:(detail:CanvasDetail)=>void;
+  onExportCanvas?:(detail:CanvasDetail)=>Promise<void>|void;
+};
+
+function defaultExtension(kind:CanvasKind,language?:string|null):string{
+  switch(kind){
+    case 'markdown':return 'md';
+    case 'svg':return 'svg';
+    case 'chart':return 'json';
+    case 'mermaid':return 'mmd';
+    case 'html':return 'html';
+    case 'code':{
+      const lang=(language??'').trim().toLowerCase();
+      if(lang && /^[a-z0-9]+$/.test(lang))return lang;
+      return 'txt';
+    }
+  }
+}
+
+function sourceLanguageFor(detail:CanvasDetail):string{
+  switch(detail.kind){
+    case 'markdown':return 'markdown';
+    case 'svg':return 'xml';
+    case 'chart':return 'json';
+    case 'mermaid':return 'text';
+    case 'html':return 'html';
+    case 'code':return detail.language?.trim() || 'text';
+  }
+}
+
+function authorLabel(kind:CanvasSummary['createdByKind'],key:string):string{
+  if(kind==='coordinator')return '协调员';
+  if(kind==='native')return '原生对话';
+  if(kind==='user')return '用户';
+  return key || '子任务';
+}
+
+function isHttpUrl(raw:string):boolean{
+  if(!/^https?:\/\//i.test(raw))return false;
+  try{
+    const parsed=new URL(raw);
+    return (parsed.protocol==='http:' || parsed.protocol==='https:') && !!parsed.hostname;
+  }catch{
+    return false;
+  }
+}
+
+export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
+  const r=p.repo;
+  const includeArchived=signal(false);
+  const mode=signal<CanvasViewMode>('preview');
+  const viewport=signal<CanvasViewportMode>('desktop');
+  const reloadKey=signal(0);
+  const runtimeError=signal('');
+  const standaloneOpen=linkedSignal(()=>{
+    void r.activeRepo();
+    void r.requirement();
+    return false;
+  });
+
+  const theme=computed<CanvasTheme>(()=>colorScheme()==='dark'?'dark':'light');
+  const canvases=computed<CanvasSummary[]>(()=>r.canvas.canvasesForSession(includeArchived()));
+
+  const inspectorCanvasId=computed(()=>{
+    const item=r.activeInspector();
+    return item?.kind==='canvas'?item.canvasId??'':'';
+  });
+
+  const selectedId=linkedSignal<string>(()=>{
+    const list=canvases();
+    const explicit=inspectorCanvasId();
+    if(explicit && list.some(item=>item.id===explicit))return explicit;
+    return list[0]?.id??'';
+  });
+
+  const selectedSummary=computed<CanvasSummary|null>(()=>{
+    const id=selectedId();
+    const list=canvases();
+    return (id?list.find(item=>item.id===id):undefined)??list[0]??null;
+  });
+
+  const selectedVersion=linkedSignal<number>(()=>{
+    const summary=selectedSummary();
+    return summary?.currentVersion??0;
+  });
+
+  const compareBaseVersion=linkedSignal<number>(()=>{
+    const cur=selectedVersion();
+    return cur>1?cur-1:0;
+  });
+
+  const activeThemeArg=computed<CanvasTheme|undefined>(()=>{
+    const summary=selectedSummary();
+    return summary?.kind==='mermaid'?theme():undefined;
+  });
+
+  const detail=computed<CanvasDetail|undefined>(()=>{
+    const summary=selectedSummary();
+    if(!summary)return undefined;
+    const ver=selectedVersion() || summary.currentVersion;
+    return r.canvas.getDetail(summary.id,ver,activeThemeArg());
+  });
+
+  const detailLoading=computed(()=>{
+    const summary=selectedSummary();
+    if(!summary)return false;
+    const ver=selectedVersion() || summary.currentVersion;
+    return r.canvas.isDetailLoading(summary.id,ver,activeThemeArg());
+  });
+
+  const detailLoadError=computed(()=>{
+    const summary=selectedSummary();
+    if(!summary)return '';
+    const ver=selectedVersion() || summary.currentVersion;
+    return r.canvas.detailError(summary.id,ver,activeThemeArg());
+  });
+
+  const compareDetail=computed<CanvasDetail|undefined>(()=>{
+    if(mode()!=='diff')return undefined;
+    const summary=selectedSummary();
+    const baseVer=compareBaseVersion();
+    if(!summary || baseVer<=0)return undefined;
+    return r.canvas.getDetail(summary.id,baseVer);
+  });
+
+  const compareLoading=computed(()=>{
+    if(mode()!=='diff')return false;
+    const summary=selectedSummary();
+    const baseVer=compareBaseVersion();
+    if(!summary || baseVer<=0)return false;
+    return r.canvas.isDetailLoading(summary.id,baseVer);
+  });
+
+  effect(()=>{
+    const root=r.activeRepo(),rid=r.requirement();
+    const archived=includeArchived();
+    if(!root || !rid || r.disconnected())return;
+    void r.canvas.list(archived);
+  });
+
+  effect(()=>{
+    const summary=selectedSummary();
+    const ver=selectedVersion();
+    const t=activeThemeArg();
+    if(!summary || !ver)return;
+    runtimeError.set('');
+    void r.canvas.loadDetail(summary.id,{version:ver,theme:t});
+  });
+
+  effect(()=>{
+    if(mode()!=='diff')return;
+    const summary=selectedSummary();
+    const baseVer=compareBaseVersion();
+    if(!summary || baseVer<=0)return;
+    void r.canvas.loadDetail(summary.id,{version:baseVer});
+  });
+
+  const canvasSelectItems=computed(()=>canvases().map(item=>({
+    value:item.id,
+    title:`${item.pinned?'[置顶] ':''}${item.title} (${canvasKindLabel(item.kind)} · v${item.currentVersion}${item.archived?' · 已归档':''})`
+  })));
+
+  const versionList=computed(()=>{
+    const d=detail();
+    if(d?.versions?.length)return d.versions;
+    const s=selectedSummary();
+    if(!s)return [];
+    const out:Array<{version:number;changeNote?:string|null;authorKind:CanvasSummary['createdByKind'];authorKey:string}>=[];
+    for(let v=s.currentVersion;v>=1;v--){
+      out.push({version:v,authorKind:s.createdByKind,authorKey:s.createdByKey});
+    }
+    return out;
+  });
+
+  const versionSelectItems=computed(()=>versionList().map(v=>({
+    value:String(v.version),
+    title:`v${v.version}${v.changeNote?' · '+v.changeNote:''} (${authorLabel(v.authorKind,v.authorKey)})`
+  })));
+
+  const compareSelectItems=computed(()=>{
+    const cur=selectedVersion();
+    return versionList()
+      .filter(v=>v.version!==cur)
+      .map(v=>({value:String(v.version),title:`对比 v${v.version}`}));
+  });
+
+  const canEditCurrent=computed(()=>{
+    const d=detail();
+    const s=selectedSummary();
+    if(!d || !s)return false;
+    return !r.mobile && !r.readOnly() && !r.disconnected() && !s.archived && d.version===s.currentVersion;
+  });
+
+  async function copyContent(){
+    const d=detail();
+    if(!d)return;
+    try{
+      await Clipboard.writeText(d.content);
+      pushToast('已复制画布内容','success');
+    }catch{
+      pushToast('复制失败','danger');
+    }
+  }
+
+  async function exportContent(){
+    const d=detail();
+    if(!d)return;
+    if(p.onExportCanvas){
+      await p.onExportCanvas(d);
+      return;
+    }
+    const ext=defaultExtension(d.kind,d.language);
+    const filename=`${d.slug}-v${d.version}.${ext}`;
+    try{
+      await Clipboard.writeText(d.content);
+      pushToast(`已复制导出内容（建议文件名：${filename}）`,'success');
+    }catch{
+      pushToast('导出复制失败','danger');
+    }
+  }
+
+  async function saveEditedContent(nextContent:string):Promise<boolean>{
+    const d=detail();
+    if(!d)return false;
+    const saved=await r.canvas.save({
+      slug:d.slug,
+      title:d.title,
+      kind:d.kind,
+      ...(d.language?{language:d.language}:{}),
+      content:nextContent,
+      changeNote:'手动编辑保存',
+      expectedVersion:d.currentVersion
+    });
+    if(!saved)return false;
+    batch(()=>{
+      selectedVersion.set(saved.version);
+      runtimeError.set('');
+    });
+    pushToast(`已保存为 v${saved.version}`,'success');
+    return true;
+  }
+
+  async function togglePin(){
+    const s=selectedSummary();
+    if(!s)return;
+    const updated=await r.canvas.runAction(s.id,s.pinned?'unpin':'pin');
+    if(updated)pushToast(updated.pinned?'已置顶画布':'已取消置顶','success');
+  }
+
+  async function toggleArchive(){
+    const s=selectedSummary();
+    if(!s)return;
+    const updated=await r.canvas.runAction(s.id,s.archived?'restore_archive':'archive');
+    if(updated)pushToast(updated.archived?'已归档画布':'已恢复画布','success');
+  }
+
+  async function restoreViewingVersion(){
+    const d=detail();
+    if(!d || d.version===d.currentVersion)return;
+    const updated=await r.canvas.runAction(d.id,'restore_version',d.version);
+    if(updated){
+      selectedVersion.set(updated.currentVersion);
+      pushToast(`已恢复 v${d.version} 为新版本 v${updated.currentVersion}`,'success');
+    }
+  }
+
+  function quoteCanvasToChat(){
+    const d=detail();
+    if(!d || r.readOnly())return;
+    const line=`[画布 ${d.slug} v${d.version}：${d.title} (${canvasKindLabel(d.kind)})] `;
+    if(!r.appendDraftText(r.draftKey(),line))void r.fillDraft(line);
+    hapticImpact('light');
+    if(p.compact)r.closeInspector();
+    r.focusComposer();
+  }
+
+  function quoteCodeSelection(startLine:number,endLine:number,excerpt:string){
+    const d=detail();
+    if(!d || r.readOnly())return;
+    const ext=defaultExtension(d.kind,d.language);
+    const ref=sourceCodeReference({
+      path:`canvas/${d.slug}-v${d.version}.${ext}`,
+      startLine,
+      endLine,
+      text:excerpt
+    });
+    const res=r.addCodeRef(ref);
+    if(res.status==='limit_reached')return;
+    if(p.compact)r.closeInspector();
+    r.focusComposer();
+  }
+
+  function repairErrorInChat(errText?:string){
+    const d=detail();
+    const msg=(errText??runtimeError()).trim();
+    if(!d || !msg || r.readOnly())return;
+    const prompt=`[画布 ${d.slug} v${d.version}] 渲染报错：${msg}\n请修复后更新画布。`;
+    if(!r.appendDraftText(r.draftKey(),prompt))void r.fillDraft(prompt);
+    hapticImpact('light');
+    if(p.compact)r.closeInspector();
+    r.focusComposer();
+  }
+
+  function handleSandboxRuntimeError(msg:string,line?:number,col?:number){
+    const loc=line!==undefined?` (L${line}${col!==undefined?`:${col}`:''})`:'';
+    runtimeError.set(msg+loc);
+  }
+
+  function handleSandboxLinkClick(href:string){
+    const target=href.trim();
+    if(!target)return;
+    if(!isHttpUrl(target)){
+      pushToast('已拦截非 HTTP/HTTPS 沙箱链接','warning');
+      return;
+    }
+    void openUrl(target)
+      .then(res=>{if(res && res.opened===false)pushToast('无法打开外部链接','warning');})
+      .catch(()=>pushToast('打开外部链接失败','danger'));
+  }
+
+  function renderSandboxSlot(d:CanvasDetail){
+    if((d.kind!=='html' && d.kind!=='mermaid') || !p.renderSandbox)return null;
+    return p.renderSandbox({
+      kind:d.kind,
+      canvasId:d.id,
+      slug:d.slug,
+      title:d.title,
+      version:d.version,
+      content:d.content,
+      renderedSvg:d.renderedSvg??null,
+      theme:theme(),
+      viewport:viewport(),
+      reloadKey:reloadKey(),
+      onRuntimeError:handleSandboxRuntimeError,
+      onLinkClick:handleSandboxLinkClick,
+      onMermaidSvg:svg=>{
+        void r.canvas.cacheMermaidSvg(d.id,d.version,theme(),svg);
+      },
+      onSwitchToSource:()=>mode.set('source')
+    });
+  }
+
+  function renderNativeStandaloneBody(d:CanvasDetail):JSX.Element{
+    if(d.kind==='markdown'){
+      return <MarkdownCanvasView content={d.content}/>;
+    }
+    if(d.kind==='code'){
+      return <CodeCanvasView
+        content={d.content}
+        language={d.language}
+        label={'画布代码 '+d.title}
+        editable={canEditCurrent()}
+        saving={r.canvas.saving()}
+        canQuote={!r.readOnly()}
+        onSave={saveEditedContent}
+        onQuoteSelection={quoteCodeSelection}/>;
+    }
+    if(d.kind==='svg'){
+      return <SvgCanvasView
+        content={d.content}
+        title={d.title}
+        onSwitchToSource={()=>{standaloneOpen.set(false);mode.set('source');}}
+        onReportError={msg=>{runtimeError.set(msg);}}
+        onRepairError={msg=>{standaloneOpen.set(false);repairErrorInChat(msg);}}/>;
+    }
+    return <ChartCanvasView
+      content={d.content}
+      onSwitchToSource={()=>{standaloneOpen.set(false);mode.set('source');}}
+      onReportError={msg=>{standaloneOpen.set(false);repairErrorInChat(msg);}}/>;
+  }
+
+  const canOpenStandalone=()=>!!p.onOpenStandaloneWindow || canOpenStandaloneCanvasWindow();
+  const standaloneDetail=computed<CanvasDetail|null>(()=>
+    canOpenStandaloneCanvasWindow() && !p.onOpenStandaloneWindow ? (detail()??null) : null
+  );
+
+  const topPad=()=>p.topInset?p.topInset():0;
+  const bottomPad=()=>p.bottomInset?p.bottomInset():0;
+
+  return <View testID="repo-inspector-canvas" class="flex-1" style={{minWidth:0,minHeight:0,paddingTop:topPad()}}>
+    <View class="border-b border-border/70 bg-card/85 px-3 py-2 gap-2" style={{minWidth:0}}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+        <View class="flex-1 flex-row items-center gap-2" style={{minWidth:140}}>
+          <If when={canvasSelectItems().length>0} else={
+            <Text class={captionClass}>暂无画布产物</Text>
+          }>
+            <AppSelect compact accessibilityLabel="选择画布产物"
+              items={canvasSelectItems()}
+              value={selectedSummary()?.id??''}
+              minWidth={180} maxWidth={320}
+              class="flex-1 overflow-hidden border-transparent bg-secondary/75 hover:bg-muted"
+              style={{minWidth:0,maxWidth:280}}
+              onChange={e=>{
+                const id=String(e.value??'');
+                if(!id)return;
+                hapticSelection();
+                selectedId.set(id);
+                const next=canvases().find(item=>item.id===id);
+                if(next)selectedVersion.set(next.currentVersion);
+                runtimeError.set('');
+              }}/>
+          </If>
+
+          <If when={versionSelectItems().length>0}>
+            <AppSelect compact accessibilityLabel="选择画布版本"
+              items={versionSelectItems()}
+              value={String(selectedVersion())}
+              minWidth={112} maxWidth={240}
+              class="shrink-0 overflow-hidden border-transparent bg-secondary/75 hover:bg-muted"
+              style={{maxWidth:148}}
+              onChange={e=>{
+                const ver=Number(e.value);
+                if(Number.isFinite(ver) && ver>=1){
+                  hapticSelection();
+                  selectedVersion.set(Math.trunc(ver));
+                  runtimeError.set('');
+                }
+              }}/>
+          </If>
+        </View>
+
+        <View class="shrink-0 flex-row items-center gap-2">
+          <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
+            disabled={r.canvas.listLoading()}
+            onChange={e=>includeArchived.set(e.checked)}>
+            <Text class={captionClass}>含归档</Text>
+          </AppSwitch>
+          <IconButton size="sm" compact icon="refresh" label="刷新画布"
+            busy={r.canvas.listLoading() || detailLoading()}
+            onPress={()=>{
+              void r.canvas.list(includeArchived());
+              const s=selectedSummary();
+              if(s)void r.canvas.loadDetail(s.id,{version:selectedVersion() || s.currentVersion,theme:activeThemeArg(),force:true});
+            }}/>
+        </View>
+      </View>
+
+      <If when={selectedSummary()}>
+        {summary=><View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+          <View class="flex-row items-center gap-2">
+            <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
+              <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
+              <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
+              <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
+            </AppTabs>
+
+            <If when={mode()==='preview' && summary().kind==='html'}>
+              <AppTabs variant="segmented" compact accessibilityLabel="HTML 预览视口">
+                <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
+                <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
+              </AppTabs>
+              <IconButton size="sm" compact icon="refresh" label="重载沙箱"
+                onPress={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}/>
+            </If>
+          </View>
+
+          <View class="flex-row flex-wrap items-center gap-1">
+            <If when={!!detail() && detail()!.version!==summary().currentVersion && !r.readOnly()}>
+              <Action size="sm" compact variant="tonal" leadingIcon="reuse" label={`恢复 v${detail()!.version}`}
+                busy={r.canvas.acting()} onPress={()=>void restoreViewingVersion()}/>
+            </If>
+            <IconButton size="sm" compact icon="copy" label="复制内容" disabled={!detail()} onPress={()=>void copyContent()}/>
+            <Action size="sm" compact variant="ghost" label="导出" disabled={!detail()} onPress={()=>void exportContent()}/>
+            <If when={!r.readOnly()}>
+              <Action size="sm" compact variant={summary().pinned?'tonal':'ghost'}
+                label={summary().pinned?'已置顶':'置顶'}
+                disabled={r.canvas.acting()}
+                onPress={()=>void togglePin()}/>
+              <Action size="sm" compact variant="ghost"
+                label={summary().archived?'恢复':'归档'}
+                disabled={r.canvas.acting()}
+                onPress={()=>void toggleArchive()}/>
+              <Action size="sm" compact variant="secondary" leadingIcon="quote" label="引用到对话"
+                disabled={!detail()}
+                onPress={quoteCanvasToChat}/>
+            </If>
+            <If when={canOpenStandalone() && !!detail()}>
+              <IconButton size="sm" compact icon="expand" label="独立窗口预览"
+                onPress={()=>{
+                  const cur=detail();
+                  if(!cur)return;
+                  if(p.onOpenStandaloneWindow)p.onOpenStandaloneWindow(cur);
+                  else standaloneOpen.set(true);
+                }}/>
+            </If>
+          </View>
+        </View>}
+      </If>
+    </View>
+
+    <If when={!!runtimeError()}>
+      <View testID="canvas-runtime-error-banner"
+        class="px-3 py-2 border-b border-destructive/30 bg-destructive/10 flex-row flex-wrap items-center justify-between gap-2">
+        <Text class={`flex-1 ${typeClass.caption} text-destructive`} style={{minWidth:160,numberOfLines:2}}>
+          {'渲染报错：'+runtimeError()}
+        </Text>
+        <View class="shrink-0 flex-row items-center gap-1">
+          <If when={!r.readOnly()}>
+            <Action size="sm" compact variant="tonal" leadingIcon="quote" label="带错返修"
+              onPress={()=>repairErrorInChat()}/>
+          </If>
+          <IconButton size="sm" compact icon="close" label="关闭错误提示" onPress={()=>runtimeError.set('')}/>
+        </View>
+      </View>
+    </If>
+
+    <If when={selectedSummary()} else={
+      <View testID="canvas-empty-state" class="flex-1 items-center justify-center p-6 gap-2">
+        <Glyph name="panelRight" size={24} tone="muted"/>
+        <Text class={`${typeClass.heading} text-foreground`}>当前会话尚无画布产物</Text>
+        <Text class={`${captionClass} text-center`} style={{maxWidth:340}}>
+          原生对话、协调员与子任务通过画布工具生成的文档、代码、SVG、图表、Mermaid 与 HTML 原型会集中显示在此处，支持版本切换与对比。
+        </Text>
+      </View>
+    }>
+      {summary=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
+        <If when={detailLoading() && !detail()}>
+          <View class="flex-1 items-center justify-center p-6 gap-2">
+            <Spinner size={18}/>
+            <Text class={captionClass}>正在加载画布内容...</Text>
+          </View>
+        </If>
+
+        <If when={!detailLoading() && !detail() && !!detailLoadError()}>
+          <View class="flex-1 items-center justify-center p-6 gap-3">
+            <Text class={`${typeClass.caption} text-destructive text-center`}>{detailLoadError()}</Text>
+            <Action size="sm" variant="secondary" label="重试"
+              onPress={()=>void r.canvas.loadDetail(summary().id,{version:selectedVersion() || summary().currentVersion,theme:activeThemeArg(),force:true})}/>
+          </View>
+        </If>
+
+        <If when={detail()}>
+          {loaded=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
+            <If when={mode()==='preview'}>
+              <If when={loaded().kind==='markdown'}>
+                <MarkdownCanvasView content={loaded().content} compact={p.compact} bottomInset={bottomPad()}/>
+              </If>
+              <If when={loaded().kind==='code'}>
+                <CodeCanvasView
+                  content={loaded().content}
+                  language={loaded().language}
+                  label={'画布代码 '+loaded().title}
+                  editable={canEditCurrent()}
+                  saving={r.canvas.saving()}
+                  canQuote={!r.readOnly()}
+                  onSave={saveEditedContent}
+                  onQuoteSelection={quoteCodeSelection}/>
+              </If>
+              <If when={loaded().kind==='svg'}>
+                <SvgCanvasView
+                  content={loaded().content}
+                  title={loaded().title}
+                  bottomInset={bottomPad()}
+                  onSwitchToSource={()=>mode.set('source')}
+                  onReportError={msg=>{runtimeError.set(msg);}}
+                  onRepairError={msg=>repairErrorInChat(msg)}/>
+              </If>
+              <If when={loaded().kind==='chart'}>
+                <ChartCanvasView
+                  content={loaded().content}
+                  compact={p.compact}
+                  bottomInset={bottomPad()}
+                  onSwitchToSource={()=>mode.set('source')}
+                  onReportError={msg=>repairErrorInChat(msg)}/>
+              </If>
+              <If when={loaded().kind==='html' || loaded().kind==='mermaid'}>
+                <If when={!!p.renderSandbox} else={
+                  <SandboxWebCanvasView
+                    kind={loaded().kind==='mermaid'?'mermaid':'html'}
+                    canvasId={loaded().id}
+                    slug={loaded().slug}
+                    title={loaded().title}
+                    version={loaded().version}
+                    content={loaded().content}
+                    renderedSvg={loaded().renderedSvg??null}
+                    theme={theme()}
+                    viewport={viewport()}
+                    reloadKey={reloadKey()}
+                    hideToolbar={loaded().kind==='html'}
+                    onViewportChange={v=>viewport.set(v)}
+                    onReload={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}
+                    onRuntimeError={handleSandboxRuntimeError}
+                    onLinkClick={handleSandboxLinkClick}
+                    onMermaidSvg={svg=>{
+                      const cur=loaded();
+                      void r.canvas.cacheMermaidSvg(cur.id,cur.version,theme(),svg);
+                    }}
+                    onSwitchToSource={()=>mode.set('source')}/>
+                }>
+                  <View class="flex-1" style={{minWidth:0,minHeight:0}}>
+                    {()=>renderSandboxSlot(loaded())}
+                  </View>
+                </If>
+              </If>
+            </If>
+
+            <If when={mode()==='source'}>
+              <CodeCanvasView
+                content={loaded().content}
+                language={sourceLanguageFor(loaded())}
+                label={'画布源码 '+loaded().title}
+                editable={canEditCurrent()}
+                saving={r.canvas.saving()}
+                canQuote={!r.readOnly()}
+                onSave={saveEditedContent}
+                onQuoteSelection={quoteCodeSelection}/>
+            </If>
+
+            <If when={mode()==='diff'}>
+              <View class="flex-1" style={{minWidth:0,minHeight:0}}>
+                <If when={compareSelectItems().length>0} else={
+                  <View class="flex-1 items-center justify-center p-6 gap-2">
+                    <Text class={`${typeClass.heading} text-foreground`}>暂无历史版本可对比</Text>
+                    <Text class={captionClass}>画布产生多个版本后可在此查看任意版本间的行级差异。</Text>
+                  </View>
+                }>
+                  <View class="flex-row items-center justify-between gap-2 px-3 py-1 border-b border-border/60 bg-card/70" style={{minHeight:32}}>
+                    <View class="flex-row items-center gap-2">
+                      <AppSelect compact accessibilityLabel="选择对比基准版本"
+                        items={compareSelectItems()}
+                        value={String(compareBaseVersion())}
+                        minWidth={112} maxWidth={180}
+                        class="border-transparent bg-secondary/75"
+                        onChange={e=>{
+                          const ver=Number(e.value);
+                          if(Number.isFinite(ver) && ver>=1)compareBaseVersion.set(Math.trunc(ver));
+                        }}/>
+                      <Text class={captionClass} style={tabular}>{`-> v${loaded().version}`}</Text>
+                    </View>
+                    <Text class={captionClass} style={codeFont}>{loaded().slug}</Text>
+                  </View>
+
+                  <If when={compareLoading() && !compareDetail()} else={
+                    <DiffView
+                      class="flex-1"
+                      oldValue={compareDetail()?.content??''}
+                      newValue={loaded().content}
+                      language={sourceLanguageFor(loaded())}
+                      layout={p.compact?'unified':'split'}
+                      inline="wordAlt"
+                      lineHeight={r.mobile?24:22}
+                      contentInset={{bottom:bottomPad()}}/>
+                  }>
+                    <View class="flex-1 items-center justify-center p-6 gap-2">
+                      <Spinner size={16}/>
+                      <Text class={captionClass}>正在加载对比版本...</Text>
+                    </View>
+                  </If>
+                </If>
+              </View>
+            </If>
+          </View>}
+        </If>
+      </View>}
+    </If>
+
+    <If when={standaloneDetail()}>
+      {d=><CanvasStandaloneWindow
+        open={standaloneOpen()}
+        windowId="canvas-standalone-preview"
+        canvasId={d().id}
+        slug={d().slug}
+        title={d().title}
+        kind={d().kind}
+        version={d().version}
+        content={d().content}
+        renderedSvg={d().renderedSvg??null}
+        theme={theme()}
+        onClose={()=>standaloneOpen.set(false)}
+        onRuntimeError={handleSandboxRuntimeError}
+        onLinkClick={handleSandboxLinkClick}
+        onMermaidSvg={svg=>{
+          const cur=d();
+          void r.canvas.cacheMermaidSvg(cur.id,cur.version,theme(),svg);
+        }}
+        onQuoteToChat={r.readOnly()?undefined:()=>{standaloneOpen.set(false);quoteCanvasToChat();}}
+        renderBody={d().kind==='html' || d().kind==='mermaid'?undefined:()=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
+          {()=>renderNativeStandaloneBody(d())}
+        </View>}/>}
+    </If>
+  </View>;
+}

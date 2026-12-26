@@ -13,6 +13,7 @@ use crate::{
             BoardSleepInput, MAX_BOARD_ATTACHMENTS, MAX_POST_BODY_CHARS, MAX_READ_LIMIT,
             MAX_SLEEP_REASON_CHARS,
         },
+        canvas::{self, CanvasKind, UpsertCanvasInput},
         context_recall::{
             self, ContextReadRequest, ContextSearchQuery, RecallItemSource, RecallScope,
             RecallSearchScope, RecallSearchSource,
@@ -39,6 +40,9 @@ pub(crate) const BOARD_MCP_TOOL_NAMES: &[&str] = &[
     "memory_propose",
     "context_search",
     "context_read",
+    "canvas_list",
+    "canvas_read",
+    "canvas_upsert",
 ];
 
 /// Maximum number of MCP `image` content blocks appended to a single `board_read` response.
@@ -91,6 +95,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         RecallSearchSource::ALL.iter().map(|s| s.as_str()).collect();
     let all_recall_item_sources: Vec<&str> =
         RecallItemSource::ALL.iter().map(|s| s.as_str()).collect();
+    let all_canvas_kinds: Vec<&str> = CanvasKind::ALL.iter().map(|k| k.as_str()).collect();
 
     let mut read_props = serde_json::Map::new();
     read_props.insert(
@@ -526,6 +531,134 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         }
     }));
 
+    tools.push(json!({
+        "name": "canvas_list",
+        "description": "List session canvases (lightweight metadata without body) shared across native chat and orchestration mode.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "includeArchived": {
+                    "type": "boolean",
+                    "description": "Include archived canvases in the listing. Defaults to false."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "canvas_read",
+        "description": "Read a session canvas by canvasId or slug with UTF-8 character pagination and version history metadata.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canvasId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Canvas ID. Provide either canvasId or slug."
+                },
+                "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Canvas slug within the current session. Provide either canvasId or slug."
+                },
+                "version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional historical version number. Defaults to currentVersion."
+                },
+                "offsetChars": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Zero-based UTF-8 character offset into the canvas content. Defaults to 0."
+                },
+                "maxChars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": canvas::MAX_READ_PAGE_CHARS,
+                    "description": format!(
+                        "Maximum UTF-8 characters to return per page (1..={}, defaults to {}).",
+                        canvas::MAX_READ_PAGE_CHARS,
+                        canvas::DEFAULT_READ_PAGE_CHARS
+                    )
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }
+    }));
+
+    if record.can_write_canvas() {
+        tools.push(json!({
+            "name": "canvas_upsert",
+            "description": format!(
+                "Create or update a session canvas by slug (markdown, code, svg, chart, mermaid, or html). Enforces {} KiB max content, optimistic expectedVersion lock, SVG sanitization, and max {} writes per attempt/turn.",
+                workbench_protocol::CANVAS_MAX_CONTENT_BYTES / 1024,
+                workbench_protocol::CANVAS_MAX_WRITES_PER_TURN
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Stable kebab-case or identifier slug unique within the session (no whitespace)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "Concise human-readable canvas title."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": all_canvas_kinds,
+                        "description": "Canvas rendering kind."
+                    },
+                    "language": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "description": "Optional syntax language identifier for code canvases (e.g. rust, typescript, sql)."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full UTF-8 canvas body (max 512 KiB). For kind='chart', pass valid declarative Plot JSON spec; for kind='html', pass a self-contained HTML document."
+                    },
+                    "changeNote": {
+                        "type": "string",
+                        "maxLength": 500,
+                        "description": "Optional concise summary of changes in this version."
+                    },
+                    "expectedVersion": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional optimistic lock version; fails with ERR_CANVAS_VERSION_CONFLICT if currentVersion differs."
+                    }
+                },
+                "required": ["slug", "title", "kind", "content"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }));
+    }
+
     for tool in &mut tools {
         if matches!(
             tool["name"].as_str(),
@@ -647,9 +780,46 @@ struct ContextReadToolArgs {
     max_chars: Option<usize>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanvasListToolArgs {
+    #[serde(default, alias = "include_archived")]
+    include_archived: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanvasReadToolArgs {
+    #[serde(default, alias = "canvas_id")]
+    canvas_id: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    version: Option<i64>,
+    #[serde(default, alias = "offset_chars")]
+    offset_chars: usize,
+    #[serde(alias = "max_chars")]
+    max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanvasUpsertToolArgs {
+    slug: String,
+    title: String,
+    kind: CanvasKind,
+    #[serde(default)]
+    language: Option<String>,
+    content: String,
+    #[serde(default, alias = "change_note")]
+    change_note: Option<String>,
+    #[serde(alias = "expected_version")]
+    expected_version: Option<i64>,
+}
+
 pub(super) async fn handle_tools_call(
     st: &Arc<State>,
     record: &Arc<BoardTokenSpec>,
+    token_hash: [u8; 32],
     id: Value,
     params: Value,
 ) -> McpHttpReply {
@@ -705,6 +875,9 @@ pub(super) async fn handle_tools_call(
         "memory_propose" => exec_memory_propose(&st, &record, arguments),
         "context_search" => exec_context_search(&st, &record, arguments),
         "context_read" => exec_context_read(&st, &record, arguments),
+        "canvas_list" => exec_canvas_list(&st, &record, arguments),
+        "canvas_read" => exec_canvas_read(&st, &record, arguments),
+        "canvas_upsert" => exec_canvas_upsert(&st, &record, token_hash, arguments),
         _ => unreachable!(),
     })
     .await;
@@ -1351,5 +1524,136 @@ fn exec_context_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value)
     match read_result {
         Ok(res) => tool_ok(serde_json::to_value(res)?),
         Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn exec_canvas_list(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    let args: CanvasListToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("canvas_list 参数无效: {err}"))),
+    };
+    let read_result = st.read_snapshot(|db| {
+        canvas::list_canvases(db, &record.root, &record.requirement, args.include_archived)
+    });
+    match read_result {
+        Ok(canvases) => {
+            let count = canvases.len();
+            tool_ok(json!({
+                "canvases": canvases,
+                "count": count,
+            }))
+        }
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn exec_canvas_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
+    let args: CanvasReadToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("canvas_read 参数无效: {err}"))),
+    };
+    if args
+        .canvas_id
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Ok(tool_err("canvas_read 参数无效: canvasId 不能为空字符串"));
+    }
+    if args.slug.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Ok(tool_err("canvas_read 参数无效: slug 不能为空字符串"));
+    }
+    let Some(id_or_slug) = args.canvas_id.as_deref().or(args.slug.as_deref()) else {
+        return Ok(tool_err("canvas_read 参数无效: 必须提供 canvasId 或 slug"));
+    };
+    if let Some(version) = args.version
+        && version < 1
+    {
+        return Ok(tool_err("canvas_read 参数无效: version 必须 >= 1"));
+    }
+    if let Some(max_chars) = args.max_chars
+        && !(1..=canvas::MAX_READ_PAGE_CHARS).contains(&max_chars)
+    {
+        return Ok(tool_err(format!(
+            "canvas_read 参数无效: maxChars 必须在 1..={} 之间",
+            canvas::MAX_READ_PAGE_CHARS
+        )));
+    }
+    let read_result = st.read_snapshot(|db| {
+        canvas::read_canvas_page(
+            db,
+            &record.root,
+            &record.requirement,
+            id_or_slug,
+            args.version,
+            args.offset_chars,
+            args.max_chars,
+        )
+    });
+    match read_result {
+        Ok(page) => tool_ok(serde_json::to_value(page)?),
+        Err(err) => Ok(tool_err(err.to_string())),
+    }
+}
+
+fn exec_canvas_upsert(
+    st: &Arc<State>,
+    record: &BoardTokenSpec,
+    token_hash: [u8; 32],
+    arguments: Value,
+) -> Result<Value> {
+    let Some((author_kind, author_key, author_attempt)) = record.canvas_author() else {
+        return Ok(tool_err(
+            "当前令牌无写入画布权限（仅协调员、worker 和原生对话可调用 canvas_upsert）",
+        ));
+    };
+    let args: CanvasUpsertToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("canvas_upsert 参数无效: {err}"))),
+    };
+    if let Some(expected) = args.expected_version
+        && expected < 1
+    {
+        return Ok(tool_err("canvas_upsert 参数无效: expectedVersion 必须 >= 1"));
+    }
+
+    let write_key = record.canvas_write_key(token_hash);
+    let max_writes = workbench_protocol::CANVAS_MAX_WRITES_PER_TURN as u32;
+    let write_count = match st.board_mcp.try_reserve_canvas_write(&write_key, max_writes) {
+        Ok(count) => count,
+        Err(current) => {
+            return Ok(tool_err(format!(
+                "ERR_CANVAS_WRITE_LIMIT: 本轮/当前 attempt 写入画布次数已达上限 ({current}/{max_writes})"
+            )));
+        }
+    };
+
+    let input = UpsertCanvasInput {
+        slug: args.slug,
+        title: args.title,
+        kind: args.kind,
+        language: args.language,
+        content: args.content,
+        change_note: args.change_note,
+        expected_version: args.expected_version,
+        author_kind,
+        author_key: author_key.to_owned(),
+        author_attempt: author_attempt.map(str::to_owned),
+        source_message_id: None,
+    };
+    let write_result = st.write(&record.root, |db| {
+        canvas::upsert_canvas(db, &record.root, &record.requirement, &input)
+    });
+    match write_result {
+        Ok(detail) => tool_ok(json!({
+            "canvas": detail.summary,
+            "version": detail.version,
+            "versions": detail.versions,
+            "writeCount": write_count,
+            "maxWritesPerTurn": max_writes,
+        })),
+        Err(err) => {
+            st.board_mcp.release_canvas_write(&write_key);
+            Ok(tool_err(err.to_string()))
+        }
     }
 }

@@ -275,6 +275,7 @@ fn skill_and_dynamic_data_cannot_close_or_open_prompt_sections() {
         cross_task_fork_section: "",
         pinned_memories: None,
         board_context: None,
+        active_canvases: &[],
         source_message: &msg,
         task_spec_json: &spec,
     };
@@ -511,6 +512,7 @@ fn worker_prompt_branches_for_readonly_direct_and_worktree_with_board_protocol()
             cross_task_fork_section: "",
             pinned_memories: None,
             board_context: None,
+            active_canvases: &[],
             source_message: &msg,
             task_spec_json: &spec,
         };
@@ -549,6 +551,7 @@ fn worker_prompt_branches_for_readonly_direct_and_worktree_with_board_protocol()
             cross_task_fork_section: "",
             pinned_memories: None,
             board_context: None,
+            active_canvases: &[],
             source_message: &msg,
             task_spec_json: &spec,
         };
@@ -587,6 +590,7 @@ fn worker_prompt_branches_for_readonly_direct_and_worktree_with_board_protocol()
             cross_task_fork_section: "",
             pinned_memories: None,
             board_context: None,
+            active_canvases: &[],
             source_message: &msg,
             task_spec_json: &spec,
         };
@@ -711,6 +715,7 @@ fn worker_sections_render_board_context_dedup_truncate_and_escape_prompt_tags() 
         cross_task_fork_section: "",
         pinned_memories: None,
         board_context: Some(&board_ctx),
+        active_canvases: &[],
         source_message: &msg,
         task_spec_json: &spec,
     };
@@ -831,6 +836,7 @@ fn worker_sections_render_pinned_memories_with_omitted_footer_and_tag_escaping()
         cross_task_fork_section: "",
         pinned_memories: Some(&pinned_slice),
         board_context: Some(&board_ctx),
+        active_canvases: &[],
         source_message: &msg,
         task_spec_json: &spec,
     };
@@ -1021,6 +1027,7 @@ fn worker_sections_render_rollover_section_and_compact_budget_tightens_prompt() 
         cross_task_fork_section: "",
         pinned_memories: Some(&pinned_slice),
         board_context: Some(&board_ctx),
+        active_canvases: &[],
         source_message: &msg,
         task_spec_json: &spec,
     };
@@ -1104,6 +1111,7 @@ fn worker_prompt_includes_fork_fanout_rules_and_cross_task_context_switch_header
         cross_task_fork_section: &header,
         pinned_memories: None,
         board_context: None,
+        active_canvases: &[],
         source_message: &msg,
         task_spec_json: &spec,
     };
@@ -1238,6 +1246,7 @@ fn worker_resume_sections_omit_unchanged_source_prior_inputs_and_full_spec_while
         cross_task_fork_section: "",
         pinned_memories: Some(&pinned_slice),
         board_context: Some(&board_ctx),
+        active_canvases: &[],
         source_message: &wake_only_msg,
         task_spec_json: &full_spec,
     };

@@ -474,6 +474,211 @@ pub struct State {
     board_event_hook: Mutex<Arc<dyn crate::repo::board::BoardEventHook>>,
     board_limits: Mutex<crate::repo::board::BoardCircuitLimits>,
 }
+
+const PET_TABLES_133: &[&str] = &[
+    "pet_config",
+    "pet_profile",
+    "pet_repo_impressions",
+    "pet_gifts",
+    "pet_diary",
+];
+
+const CANVAS_TABLES_133: &[&str] = &[
+    "session_canvases",
+    "session_canvas_versions",
+    "session_canvas_render_cache",
+    "session_canvases_fts",
+];
+
+const PET_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS pet_config(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+    focus_mode TEXT NOT NULL DEFAULT 'active' CHECK(focus_mode IN ('active','edge','hidden')),
+    sound_enabled INTEGER NOT NULL DEFAULT 0 CHECK(sound_enabled IN (0,1)),
+    auto_escape_on_tray INTEGER NOT NULL DEFAULT 1 CHECK(auto_escape_on_tray IN (0,1)),
+    model_config TEXT,
+    cooldown_sec INTEGER NOT NULL DEFAULT 120 CHECK(cooldown_sec>=10),
+    hourly_limit INTEGER NOT NULL DEFAULT 12 CHECK(hourly_limit>=0),
+    daily_limit INTEGER NOT NULL DEFAULT 60 CHECK(daily_limit>=0),
+    updated_at INTEGER NOT NULL DEFAULT 0
+ ) STRICT;
+ INSERT OR IGNORE INTO pet_config(id) VALUES(1);
+
+ CREATE TABLE IF NOT EXISTS pet_profile(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    name TEXT NOT NULL DEFAULT '墨灵' CHECK(length(name)>0),
+    mood TEXT NOT NULL DEFAULT 'curious' CHECK(length(mood)>0),
+    bond INTEGER NOT NULL DEFAULT 0 CHECK(bond>=0),
+    stage INTEGER NOT NULL DEFAULT 1 CHECK(stage>=1),
+    traits TEXT NOT NULL DEFAULT '{"curiosity":0.55,"playfulness":0.50,"diligence":0.50,"affection":0.50}' CHECK(json_valid(traits)),
+    quirks TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(quirks) AND json_type(quirks)='array'),
+    accessories TEXT NOT NULL DEFAULT '["aurora-collar"]' CHECK(json_valid(accessories) AND json_type(accessories)='array'),
+    active_accessory TEXT DEFAULT 'aurora-collar',
+    last_ai_at INTEGER NOT NULL DEFAULT 0,
+    hour_window_start INTEGER NOT NULL DEFAULT 0,
+    hour_ai_count INTEGER NOT NULL DEFAULT 0 CHECK(hour_ai_count>=0),
+    day_window_start INTEGER NOT NULL DEFAULT 0,
+    day_ai_count INTEGER NOT NULL DEFAULT 0 CHECK(day_ai_count>=0),
+    updated_at INTEGER NOT NULL DEFAULT 0
+ ) STRICT;
+ INSERT OR IGNORE INTO pet_profile(id) VALUES(1);
+
+ CREATE TABLE IF NOT EXISTS pet_repo_impressions(
+    root TEXT PRIMARY KEY REFERENCES projects(root) ON DELETE CASCADE,
+    summary TEXT NOT NULL DEFAULT '',
+    familiarity INTEGER NOT NULL DEFAULT 0 CHECK(familiarity>=0),
+    language_hint TEXT NOT NULL DEFAULT '',
+    forage_cursor INTEGER NOT NULL DEFAULT 0 CHECK(forage_cursor>=0),
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    last_foraged_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+ ) STRICT;
+
+ CREATE TABLE IF NOT EXISTS pet_gifts(
+    id TEXT PRIMARY KEY,
+    root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('todo','commit','hotspot','contract','memory','insight')),
+    title TEXT NOT NULL CHECK(length(title)>0),
+    note TEXT NOT NULL CHECK(length(note)>0),
+    file_path TEXT,
+    line INTEGER CHECK(line IS NULL OR line>=1),
+    quote_text TEXT,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    acked INTEGER NOT NULL DEFAULT 0 CHECK(acked IN (0,1)),
+    created_at INTEGER NOT NULL
+ ) STRICT;
+ CREATE INDEX IF NOT EXISTS pet_gifts_root_created ON pet_gifts(root,created_at DESC,id DESC);
+ CREATE INDEX IF NOT EXISTS pet_gifts_root_fp ON pet_gifts(root,fingerprint) WHERE length(fingerprint)>0;
+
+ CREATE TABLE IF NOT EXISTS pet_diary(
+    id TEXT PRIMARY KEY,
+    root TEXT REFERENCES projects(root) ON DELETE SET NULL,
+    mood TEXT NOT NULL DEFAULT 'curious' CHECK(length(mood)>0),
+    entry TEXT NOT NULL CHECK(length(entry)>0),
+    source TEXT NOT NULL DEFAULT 'ai' CHECK(source IN ('ai','system','interaction')),
+    created_at INTEGER NOT NULL
+ ) STRICT;
+ CREATE INDEX IF NOT EXISTS pet_diary_created ON pet_diary(created_at DESC,id DESC);"#;
+
+const CANVAS_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS session_canvases(
+    id TEXT PRIMARY KEY,
+    root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    slug TEXT NOT NULL CHECK(length(slug)>0),
+    title TEXT NOT NULL CHECK(length(title)>0),
+    kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html')),
+    language TEXT,
+    current_version INTEGER NOT NULL DEFAULT 1 CHECK(current_version>=1),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+    created_by_kind TEXT NOT NULL CHECK(created_by_kind IN ('coordinator','native','worker','user')),
+    created_by_key TEXT NOT NULL CHECK(length(created_by_key)>0),
+    source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(requirement,slug)
+ ) STRICT;
+ CREATE INDEX IF NOT EXISTS session_canvases_session ON session_canvases(requirement,archived,pinned DESC,updated_at DESC);
+ CREATE INDEX IF NOT EXISTS session_canvases_root ON session_canvases(root,requirement,updated_at DESC);
+
+ CREATE TABLE IF NOT EXISTS session_canvas_versions(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    canvas_id TEXT NOT NULL REFERENCES session_canvases(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK(version>=1),
+    content TEXT NOT NULL,
+    content_encoding TEXT NOT NULL DEFAULT 'plain' CHECK(content_encoding IN ('plain','deflate_base64')),
+    content_sha256 TEXT NOT NULL CHECK(length(content_sha256)>0),
+    change_note TEXT,
+    author_kind TEXT NOT NULL CHECK(author_kind IN ('coordinator','native','worker','user')),
+    author_key TEXT NOT NULL CHECK(length(author_key)>0),
+    author_attempt TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE(canvas_id,version)
+ ) STRICT;
+ CREATE INDEX IF NOT EXISTS session_canvas_versions_canvas ON session_canvas_versions(canvas_id,version DESC);
+
+ CREATE TABLE IF NOT EXISTS session_canvas_render_cache(
+    cache_key TEXT PRIMARY KEY,
+    canvas_id TEXT NOT NULL REFERENCES session_canvases(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK(version>=1),
+    theme TEXT NOT NULL CHECK(theme IN ('light','dark')),
+    svg TEXT NOT NULL CHECK(length(svg)>0),
+    updated_at INTEGER NOT NULL
+ ) STRICT;
+ CREATE INDEX IF NOT EXISTS session_canvas_render_cache_canvas ON session_canvas_render_cache(canvas_id,version,theme);
+
+ CREATE VIRTUAL TABLE IF NOT EXISTS session_canvases_fts USING fts5(
+    canvas_id UNINDEXED,
+    requirement UNINDEXED,
+    title,
+    slug,
+    body,
+    tokenize='trigram'
+ );
+ DROP TRIGGER IF EXISTS session_canvases_fts_ai;
+ CREATE TRIGGER session_canvases_fts_ai AFTER INSERT ON session_canvases BEGIN
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    VALUES(NEW.id,NEW.requirement,NEW.title,NEW.slug,'');
+ END;
+ DROP TRIGGER IF EXISTS session_canvases_fts_ad;
+ CREATE TRIGGER session_canvases_fts_ad AFTER DELETE ON session_canvases BEGIN
+    DELETE FROM session_canvases_fts WHERE canvas_id=OLD.id;
+ END;
+ DROP TRIGGER IF EXISTS session_canvases_fts_au;
+ CREATE TRIGGER session_canvases_fts_au AFTER UPDATE OF requirement,title,slug,current_version ON session_canvases BEGIN
+    DELETE FROM session_canvases_fts WHERE canvas_id=OLD.id;
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    VALUES(
+        NEW.id,NEW.requirement,NEW.title,NEW.slug,
+        coalesce((SELECT content FROM session_canvas_versions WHERE canvas_id=NEW.id AND version=NEW.current_version AND content_encoding='plain'), '')
+    );
+ END;
+ DROP TRIGGER IF EXISTS session_canvases_fts_vi;
+ CREATE TRIGGER session_canvases_fts_vi AFTER INSERT ON session_canvas_versions BEGIN
+    DELETE FROM session_canvases_fts
+    WHERE canvas_id=NEW.canvas_id
+      AND EXISTS(SELECT 1 FROM session_canvases WHERE id=NEW.canvas_id AND current_version=NEW.version);
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    SELECT c.id,c.requirement,c.title,c.slug,
+        CASE WHEN NEW.content_encoding='plain' THEN NEW.content ELSE '' END
+    FROM session_canvases c
+    WHERE c.id=NEW.canvas_id AND c.current_version=NEW.version;
+ END;
+
+ DROP TRIGGER IF EXISTS sessions_fts_bd;
+ CREATE TRIGGER sessions_fts_bd BEFORE DELETE ON sessions BEGIN
+    DELETE FROM messages_fts WHERE requirement=OLD.id;
+    DELETE FROM board_posts_fts WHERE requirement=OLD.id;
+    DELETE FROM timeline_fts WHERE requirement=OLD.id;
+    DELETE FROM timeline_outputs_fts WHERE requirement=OLD.id;
+    DELETE FROM session_canvases_fts WHERE requirement=OLD.id;
+ END;
+ DROP TRIGGER IF EXISTS projects_fts_bd;
+ CREATE TRIGGER projects_fts_bd BEFORE DELETE ON projects BEGIN
+    DELETE FROM repo_memories_fts WHERE root=OLD.root;
+    DELETE FROM messages_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+    DELETE FROM board_posts_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+    DELETE FROM timeline_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+    DELETE FROM timeline_outputs_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+    DELETE FROM session_canvases_fts WHERE requirement IN (SELECT id FROM sessions WHERE root=OLD.root);
+ END;
+
+ DELETE FROM session_canvases_fts;
+ INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+ SELECT c.id,c.requirement,c.title,c.slug,
+    coalesce((SELECT v.content FROM session_canvas_versions v WHERE v.canvas_id=c.id AND v.version=c.current_version AND v.content_encoding='plain'), '')
+ FROM session_canvases c;"#;
+
+fn missing_any_table(db: &Connection, tables: &[&str]) -> Result<bool> {
+    let mut stmt = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?;
+    for &table in tables {
+        if !stmt.exists([table])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl State {
     /// Accepts grouped account quota from ACP /usage.
     pub fn update_antigravity_usage(&self, data: &Value) -> Result<()> {
@@ -1015,77 +1220,8 @@ impl State {
                     )?;
                 }
                 if version < 133 {
-                    tx.execute_batch(
-                        r#"CREATE TABLE IF NOT EXISTS pet_config(
-                            id INTEGER PRIMARY KEY CHECK(id=1),
-                            enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-                            focus_mode TEXT NOT NULL DEFAULT 'active' CHECK(focus_mode IN ('active','edge','hidden')),
-                            sound_enabled INTEGER NOT NULL DEFAULT 0 CHECK(sound_enabled IN (0,1)),
-                            auto_escape_on_tray INTEGER NOT NULL DEFAULT 1 CHECK(auto_escape_on_tray IN (0,1)),
-                            model_config TEXT,
-                            cooldown_sec INTEGER NOT NULL DEFAULT 120 CHECK(cooldown_sec>=10),
-                            hourly_limit INTEGER NOT NULL DEFAULT 12 CHECK(hourly_limit>=0),
-                            daily_limit INTEGER NOT NULL DEFAULT 60 CHECK(daily_limit>=0),
-                            updated_at INTEGER NOT NULL DEFAULT 0
-                         ) STRICT;
-                         INSERT OR IGNORE INTO pet_config(id) VALUES(1);
-
-                         CREATE TABLE IF NOT EXISTS pet_profile(
-                            id INTEGER PRIMARY KEY CHECK(id=1),
-                            name TEXT NOT NULL DEFAULT '墨灵' CHECK(length(name)>0),
-                            mood TEXT NOT NULL DEFAULT 'curious' CHECK(length(mood)>0),
-                            bond INTEGER NOT NULL DEFAULT 0 CHECK(bond>=0),
-                            stage INTEGER NOT NULL DEFAULT 1 CHECK(stage>=1),
-                            traits TEXT NOT NULL DEFAULT '{"curiosity":0.55,"playfulness":0.50,"diligence":0.50,"affection":0.50}' CHECK(json_valid(traits)),
-                            quirks TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(quirks) AND json_type(quirks)='array'),
-                            accessories TEXT NOT NULL DEFAULT '["aurora-collar"]' CHECK(json_valid(accessories) AND json_type(accessories)='array'),
-                            active_accessory TEXT DEFAULT 'aurora-collar',
-                            last_ai_at INTEGER NOT NULL DEFAULT 0,
-                            hour_window_start INTEGER NOT NULL DEFAULT 0,
-                            hour_ai_count INTEGER NOT NULL DEFAULT 0 CHECK(hour_ai_count>=0),
-                            day_window_start INTEGER NOT NULL DEFAULT 0,
-                            day_ai_count INTEGER NOT NULL DEFAULT 0 CHECK(day_ai_count>=0),
-                            updated_at INTEGER NOT NULL DEFAULT 0
-                         ) STRICT;
-                         INSERT OR IGNORE INTO pet_profile(id) VALUES(1);
-
-                         CREATE TABLE IF NOT EXISTS pet_repo_impressions(
-                            root TEXT PRIMARY KEY REFERENCES projects(root) ON DELETE CASCADE,
-                            summary TEXT NOT NULL DEFAULT '',
-                            familiarity INTEGER NOT NULL DEFAULT 0 CHECK(familiarity>=0),
-                            language_hint TEXT NOT NULL DEFAULT '',
-                            forage_cursor INTEGER NOT NULL DEFAULT 0 CHECK(forage_cursor>=0),
-                            last_seen_at INTEGER NOT NULL DEFAULT 0,
-                            last_foraged_at INTEGER NOT NULL DEFAULT 0,
-                            updated_at INTEGER NOT NULL DEFAULT 0
-                         ) STRICT;
-
-                         CREATE TABLE IF NOT EXISTS pet_gifts(
-                            id TEXT PRIMARY KEY,
-                            root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
-                            kind TEXT NOT NULL CHECK(kind IN ('todo','commit','hotspot','contract','memory','insight')),
-                            title TEXT NOT NULL CHECK(length(title)>0),
-                            note TEXT NOT NULL CHECK(length(note)>0),
-                            file_path TEXT,
-                            line INTEGER CHECK(line IS NULL OR line>=1),
-                            quote_text TEXT,
-                            fingerprint TEXT NOT NULL DEFAULT '',
-                            acked INTEGER NOT NULL DEFAULT 0 CHECK(acked IN (0,1)),
-                            created_at INTEGER NOT NULL
-                         ) STRICT;
-                         CREATE INDEX IF NOT EXISTS pet_gifts_root_created ON pet_gifts(root,created_at DESC,id DESC);
-                         CREATE INDEX IF NOT EXISTS pet_gifts_root_fp ON pet_gifts(root,fingerprint) WHERE length(fingerprint)>0;
-
-                         CREATE TABLE IF NOT EXISTS pet_diary(
-                            id TEXT PRIMARY KEY,
-                            root TEXT REFERENCES projects(root) ON DELETE SET NULL,
-                            mood TEXT NOT NULL DEFAULT 'curious' CHECK(length(mood)>0),
-                            entry TEXT NOT NULL CHECK(length(entry)>0),
-                            source TEXT NOT NULL DEFAULT 'ai' CHECK(source IN ('ai','system','interaction')),
-                            created_at INTEGER NOT NULL
-                         ) STRICT;
-                         CREATE INDEX IF NOT EXISTS pet_diary_created ON pet_diary(created_at DESC,id DESC);"#,
-                    )?;
+                    tx.execute_batch(PET_SCHEMA_133_SQL)?;
+                    tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
                 }
                 ensure!(
                     !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
@@ -1093,6 +1229,13 @@ impl State {
                 );
             }
             tx.pragma_update(None, "user_version", SCHEMA)?;
+        } else {
+            if missing_any_table(&tx, PET_TABLES_133)? {
+                tx.execute_batch(PET_SCHEMA_133_SQL)?;
+            }
+            if missing_any_table(&tx, CANVAS_TABLES_133)? {
+                tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
+            }
         }
         if !tx.column_exists(None, "board_cursors", "last_delivered_post_id")? {
             tx.execute_batch(
@@ -3124,11 +3267,19 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
              DROP TRIGGER repo_memories_fts_ai;
              DROP TRIGGER repo_memories_fts_ad;
              DROP TRIGGER repo_memories_fts_au;
+             DROP TRIGGER session_canvases_fts_ai;
+             DROP TRIGGER session_canvases_fts_ad;
+             DROP TRIGGER session_canvases_fts_au;
+             DROP TRIGGER session_canvases_fts_vi;
              DROP TABLE messages_fts;
              DROP TABLE board_posts_fts;
              DROP TABLE timeline_fts;
              DROP TABLE timeline_outputs_fts;
              DROP TABLE repo_memories_fts;
+             DROP TABLE session_canvases_fts;
+             DROP TABLE session_canvas_render_cache;
+             DROP TABLE session_canvas_versions;
+             DROP TABLE session_canvases;
              DROP TABLE timeline_outputs;
              DROP TABLE session_observations;
              DROP TABLE session_capsules;

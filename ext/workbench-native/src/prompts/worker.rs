@@ -9,7 +9,7 @@ use super::{
         VERIFICATION_DIAGNOSTICS_MAX_ITEMS, VERIFICATION_DIAGNOSTICS_TOTAL_CHARS,
         VERIFICATION_KEY_TAIL_MAX_CHARS, WORKER_BOARD_CONTRACTS_CHARS,
         WORKER_BOARD_HANDOFFS_CHARS, WORKER_BOARD_MENTIONS_CHARS, WORKER_BOARD_PINNED_CHARS,
-        WORKER_BOARD_PROTOCOL, WORKER_COMPACT_BOARD_CONTRACTS_CHARS,
+        WORKER_BOARD_PROTOCOL, WORKER_CANVAS_PROTOCOL, WORKER_COMPACT_BOARD_CONTRACTS_CHARS,
         WORKER_COMPACT_BOARD_HANDOFFS_CHARS, WORKER_COMPACT_BOARD_MENTIONS_CHARS,
         WORKER_COMPACT_BOARD_PINNED_CHARS, WORKER_COMPACT_BOARD_POST_MAX_CHARS,
         WORKER_COMPACT_HANDOFF_MAX_CHARS, WORKER_COMPACT_PINNED_MEMORIES_CHARS,
@@ -104,6 +104,7 @@ pub(crate) struct WorkerPrompt<'a> {
     pub cross_task_fork_section: &'a str,
     pub pinned_memories: Option<&'a crate::repo::memory::MemoryContextSlice>,
     pub board_context: Option<&'a crate::repo::board::WorkerBoardContext>,
+    pub active_canvases: &'a [crate::repo::canvas::CanvasSummary],
     pub source_message: &'a Value,
     pub task_spec_json: &'a str,
 }
@@ -199,6 +200,40 @@ fn cap_compact_task_inputs(inputs: &mut [Value]) {
             WORKER_COMPACT_TASK_INPUT_MAX_CHARS.saturating_sub(used),
         );
     }
+}
+
+/// Formats a single lightweight [`crate::repo::canvas::CanvasSummary`] index line (no body).
+#[must_use]
+pub(crate) fn format_canvas_index_line(item: &crate::repo::canvas::CanvasSummary) -> String {
+    let (title, _) = truncate_chars_counted(item.title.trim(), 120);
+    let mut line = format!("- {} | {} | {}", item.slug, title, item.kind);
+    if let Some(lang) = item
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = write!(line, " ({lang})");
+    }
+    let _ = write!(line, " | v{}", item.current_version);
+    if item.pinned {
+        line.push_str(" | 置顶");
+    }
+    line
+}
+
+fn format_worker_active_canvases(canvases: &[crate::repo::canvas::CanvasSummary]) -> String {
+    if canvases.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "当前会话活跃画布索引（最多 16 条，仅作只读上下文，不含正文，如需查阅或更新请调用 canvas_read / canvas_upsert）：\n",
+    );
+    for item in canvases.iter().take(16) {
+        out.push_str(&format_canvas_index_line(item));
+        out.push('\n');
+    }
+    out
 }
 
 /// Formats a single [`crate::repo::memory::ContextMemoryItem`] bullet line for prompt blocks.
@@ -766,6 +801,7 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
                  仅做只读分析、排查或只读验证，不修改任何文件，也不依赖 worktree 或候选提交。\n\
                  {WORKER_BOARD_PROTOCOL}\n\
                  {WORKER_MEMORY_PROTOCOL}\n\
+                 {WORKER_CANVAS_PROTOCOL}\n\
                  {WORKER_FORK_FANOUT_PROTOCOL}\n\
                  遇到阻塞先完成可独立推进的部分，说明阻塞原因和所需条件。交付前逐项核对 delivery。"
             );
@@ -789,6 +825,7 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
                  直接复用主工作区未提交现场与本地构建缓存，保留无关本地修改和未跟踪文件；本任务不经过 worktree 隔离与候选合并流程。\n\
                  {WORKER_BOARD_PROTOCOL}\n\
                  {WORKER_MEMORY_PROTOCOL}\n\
+                 {WORKER_CANVAS_PROTOCOL}\n\
                  {WORKER_FORK_FANOUT_PROTOCOL}\n\
                  遇到阻塞先完成可独立推进的部分，说明阻塞原因和所需条件。交付前逐项核对 delivery。"
             );
@@ -817,6 +854,7 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
                  工作台负责提交并在合成候选后验证受影响的模块。\n\
                  {WORKER_BOARD_PROTOCOL}\n\
                  {WORKER_MEMORY_PROTOCOL}\n\
+                 {WORKER_CANVAS_PROTOCOL}\n\
                  {WORKER_FORK_FANOUT_PROTOCOL}\n\
                  遇到阻塞先完成可独立推进的部分，说明阻塞原因和所需条件。交付前逐项核对 delivery。"
             );
@@ -1017,6 +1055,9 @@ fn worker_sections(input: &WorkerPrompt<'_>) -> PromptSections {
         if !board_section.is_empty() {
             user.push_str(&board_section);
         }
+    }
+    if !input.active_canvases.is_empty() {
+        user.push_str(&format_worker_active_canvases(input.active_canvases));
     }
     match input.mode {
         WorkerSessionMode::Fresh => {

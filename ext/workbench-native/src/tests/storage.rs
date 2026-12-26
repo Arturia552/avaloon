@@ -188,6 +188,14 @@ fn schema_upgrades_131_to_132_persists_timeline_outputs_and_cascades_fts() -> Re
         r#"DROP TRIGGER timeline_outputs_fts_ai;
          DROP TRIGGER timeline_outputs_fts_ad;
          DROP TRIGGER timeline_outputs_fts_au;
+         DROP TRIGGER session_canvases_fts_ai;
+         DROP TRIGGER session_canvases_fts_ad;
+         DROP TRIGGER session_canvases_fts_au;
+         DROP TRIGGER session_canvases_fts_vi;
+         DROP TABLE session_canvases_fts;
+         DROP TABLE session_canvas_render_cache;
+         DROP TABLE session_canvas_versions;
+         DROP TABLE session_canvases;
          DROP TABLE timeline_outputs_fts;
          DROP TABLE timeline_outputs;
          DROP TRIGGER timeline_fts_ad;

@@ -1,0 +1,1032 @@
+import {
+  getNativeCanvasEngine,
+  type NativeCanvasTheme,
+  type NativeSanitizedSvg,
+  type NativeUtf16Range,
+  type NativeWrappedHtmlSandbox,
+  type NativeWrappedMermaidSandbox
+} from './nativeEngines';
+
+export type CanvasKind='markdown'|'code'|'svg'|'chart'|'mermaid'|'html';
+export const CANVAS_KINDS:readonly CanvasKind[]=['markdown','code','svg','chart','mermaid','html'];
+export type CanvasAuthorKind='coordinator'|'native'|'worker'|'user';
+export type CanvasTheme=NativeCanvasTheme;
+export type CanvasActionKind='pin'|'unpin'|'archive'|'restore_archive'|'restore_version'|'delete';
+export type ChartType='bar'|'line'|'area'|'pie'|'sankey'|'treemap';
+export type CanvasViewportMode='desktop'|'mobile';
+
+export const CANVAS_MAX_CONTENT_BYTES=512*1024;
+export const CANVAS_MAX_ACTIVE_PER_SESSION=32;
+export const CANVAS_MAX_VERSIONS_PER_CANVAS=32;
+export const CANVAS_MAX_WRITES_PER_TURN=6;
+export const CHART_DOWNSAMPLE_THRESHOLD=500;
+export const CANVAS_POST_MESSAGE_MAX_BYTES=2048;
+export const CANVAS_SANDBOX_HOST='canvas.avalonz.invalid';
+export const CANVAS_SANDBOX_ORIGIN='https://canvas.avalonz.invalid/';
+export const CANVAS_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
+
+export const CANVAS_ROUTES={
+  list:'/canvas/list',
+  get:'/canvas/get',
+  save:'/canvas/save',
+  action:'/canvas/action',
+  cacheSvg:'/canvas/cache-svg'
+} as const;
+
+export type CanvasSummary={
+  id:string;
+  requirement:string;
+  slug:string;
+  title:string;
+  kind:CanvasKind;
+  language?:string|null;
+  currentVersion:number;
+  pinned:boolean;
+  archived:boolean;
+  createdByKind:CanvasAuthorKind;
+  createdByKey:string;
+  sourceMessageId?:number|null;
+  createdAt:number;
+  updatedAt:number;
+};
+
+export type CanvasVersionMeta={
+  version:number;
+  contentSha256:string;
+  changeNote?:string|null;
+  authorKind:CanvasAuthorKind;
+  authorKey:string;
+  authorAttempt?:string|null;
+  createdAt:number;
+};
+
+export type CanvasDetail=CanvasSummary & {
+  version:number;
+  content:string;
+  renderedSvg?:string|null;
+  versions:CanvasVersionMeta[];
+};
+
+export type CanvasListRequest={
+  root:string;
+  requirement:string;
+  includeArchived?:boolean;
+};
+
+export type CanvasListResponse={
+  canvases:CanvasSummary[];
+};
+
+export type CanvasGetRequest={
+  root:string;
+  requirement:string;
+  canvasId:string;
+  version?:number;
+  theme?:CanvasTheme;
+};
+
+export type CanvasSaveRequest={
+  root:string;
+  requirement:string;
+  slug:string;
+  title:string;
+  kind:CanvasKind;
+  language?:string|null;
+  content:string;
+  changeNote?:string|null;
+  expectedVersion?:number;
+  sourceMessageId?:number|null;
+};
+
+export type CanvasActionRequest={
+  root:string;
+  requirement:string;
+  canvasId:string;
+  action:CanvasActionKind;
+  version?:number;
+};
+
+export type CanvasActionResponse={
+  ok:true;
+  canvas?:CanvasSummary|null;
+};
+
+export type CanvasCacheSvgRequest={
+  root:string;
+  requirement:string;
+  canvasId:string;
+  version:number;
+  theme:CanvasTheme;
+  svg:string;
+};
+
+export type CanvasCacheSvgResponse={
+  ok:true;
+  svg:string;
+};
+
+export type SanitizedSvg=NativeSanitizedSvg;
+export type WrappedHtmlSandbox=NativeWrappedHtmlSandbox;
+export type WrappedMermaidSandbox=NativeWrappedMermaidSandbox;
+export type Utf16Range=NativeUtf16Range;
+
+export type NormalizedSankeyLink={
+  source:number;
+  target:number;
+  value:number;
+};
+
+export type NormalizedChartSpec={
+  chartType:ChartType;
+  title?:string;
+  subtitle?:string;
+  xField?:string;
+  yField?:string;
+  seriesField?:string;
+  valueField?:string;
+  labelField?:string;
+  idField?:string;
+  parentField?:string;
+  xScaleType:'linear'|'band'|'point'|'none';
+  xDomain?:[number,number];
+  yDomain?:[number,number];
+  xCategories:string[];
+  seriesNames:string[];
+  data:Record<string,unknown>[];
+  links:NormalizedSankeyLink[];
+  options:Record<string,unknown>;
+  downsampled:boolean;
+  originalPointCount:number;
+  renderedPointCount:number;
+  droppedRows:number;
+  warnings:string[];
+};
+
+export type PreparedChartSpec={
+  ok:boolean;
+  error?:string;
+  spec?:NormalizedChartSpec;
+};
+
+export type SandboxPostMessage=
+  | {type:'ready'}
+  | {type:'resize';height:number}
+  | {type:'runtime_error';message:string;line?:number;col?:number}
+  | {type:'link_click';href:string}
+  | {type:'mermaid_svg';svg:string};
+
+export type SandboxCanvasProps={
+  kind:'html'|'mermaid';
+  canvasId:string;
+  slug:string;
+  title:string;
+  version:number;
+  content:string;
+  renderedSvg?:string|null;
+  theme:CanvasTheme;
+  viewport?:CanvasViewportMode;
+  reloadKey?:number;
+  onRuntimeError?:(message:string,line?:number,col?:number)=>void;
+  onLinkClick?:(href:string)=>void;
+  onMermaidSvg?:(svg:string)=>void;
+  onSwitchToSource?:()=>void;
+};
+
+export function isCanvasKind(value:unknown):value is CanvasKind{
+  return typeof value==='string' && (CANVAS_KINDS as readonly string[]).includes(value);
+}
+
+export function canvasKindLabel(kind:CanvasKind):string{
+  switch(kind){
+    case 'markdown':return '文档';
+    case 'code':return '代码';
+    case 'svg':return 'SVG';
+    case 'chart':return '图表';
+    case 'mermaid':return 'Mermaid';
+    case 'html':return 'HTML';
+  }
+}
+
+export function parseSandboxPostMessage(raw:string):SandboxPostMessage|null{
+  if(!raw || typeof raw!=='string')return null;
+  let parsed:unknown;
+  try{parsed=JSON.parse(raw);}catch{return null;}
+  if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))return null;
+  const obj=parsed as Record<string,unknown>;
+  switch(obj.type){
+    case 'ready':
+      return {type:'ready'};
+    case 'resize':{
+      const h=obj.height;
+      if(typeof h!=='number' || !Number.isFinite(h) || h<=0 || h>100_000)return null;
+      return {type:'resize',height:Math.round(h)};
+    }
+    case 'runtime_error':{
+      if(typeof obj.message!=='string' || !obj.message.trim())return null;
+      const msg=obj.message.slice(0,CANVAS_POST_MESSAGE_MAX_BYTES);
+      const line=typeof obj.line==='number' && Number.isFinite(obj.line) && obj.line>0?Math.trunc(obj.line):undefined;
+      const col=typeof obj.col==='number' && Number.isFinite(obj.col) && obj.col>0?Math.trunc(obj.col):undefined;
+      return {type:'runtime_error',message:msg,...(line!==undefined?{line}:{}),...(col!==undefined?{col}:{})};
+    }
+    case 'link_click':{
+      if(typeof obj.href!=='string' || !obj.href.trim())return null;
+      return {type:'link_click',href:obj.href.trim().slice(0,CANVAS_POST_MESSAGE_MAX_BYTES)};
+    }
+    case 'mermaid_svg':{
+      if(typeof obj.svg!=='string' || !obj.svg.trim() || obj.svg.length>CANVAS_MAX_CONTENT_BYTES)return null;
+      return {type:'mermaid_svg',svg:obj.svg};
+    }
+    default:
+      return null;
+  }
+}
+
+const MAX_WARNINGS=32;
+const MAX_MATCHES=2000;
+
+function pushWarn(warnings:string[],msg:string){
+  if(warnings.length<MAX_WARNINGS && !warnings.includes(msg))warnings.push(msg);
+}
+
+function decodeEntities(raw:string):string{
+  if(!raw.includes('&'))return raw;
+  return raw.replace(/&#x([0-9a-fA-F]{1,8});?|&#([0-9]{1,8});?|&(amp|lt|gt|quot|apos|colon|tab|newline);/gi,(m:string,hex?:string,dec?:string,named?:string)=>{
+    if(hex){
+      const cp=parseInt(hex,16);
+      return Number.isFinite(cp) && cp>=0 && cp<=0x10ffff?String.fromCodePoint(cp):m;
+    }
+    if(dec){
+      const cp=parseInt(dec,10);
+      return Number.isFinite(cp) && cp>=0 && cp<=0x10ffff?String.fromCodePoint(cp):m;
+    }
+    switch(String(named).toLowerCase()){
+      case 'amp':return '&';
+      case 'lt':return '<';
+      case 'gt':return '>';
+      case 'quot':return '"';
+      case 'apos':return "'";
+      case 'colon':return ':';
+      case 'tab':return '\t';
+      case 'newline':return '\n';
+      default:return m;
+    }
+  });
+}
+
+function schemeProbe(value:string):string{
+  return decodeEntities(value).replace(/[\u0000-\u0020\s]+/g,'').toLowerCase();
+}
+
+function safeFragmentHref(value:string):boolean{
+  const trimmed=decodeEntities(value).trim();
+  return trimmed.startsWith('#') && trimmed.length>1 && !trimmed.includes(':') && !trimmed.includes('//') && !trimmed.includes('\\');
+}
+
+function safeRasterDataUrl(value:string):boolean{
+  const p=schemeProbe(value);
+  return p.startsWith('data:image/png;base64,')
+    || p.startsWith('data:image/jpeg;base64,')
+    || p.startsWith('data:image/jpg;base64,')
+    || p.startsWith('data:image/gif;base64,')
+    || p.startsWith('data:image/webp;base64,');
+}
+
+function escapeXmlAttr(raw:string):string{
+  return raw.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function sanitizeSvgCssFallback(css:string,warnings:string[]):string{
+  const noComments=css.replace(/\/\*[\s\S]*?\*\//g,'');
+  const urlClean=noComments.replace(/url\(([^)]*)\)/gi,(m:string,inner:string)=>{
+    const cleaned=String(inner).trim().replace(/^['"]|['"]$/g,'');
+    if(safeFragmentHref(cleaned))return m;
+    pushWarn(warnings,'已移除 SVG 样式中的外部或非局部 url() 引用');
+    return 'none';
+  });
+  const kept:string[]=[];
+  for(const part of urlClean.split(';')){
+    const probe=schemeProbe(part);
+    if(probe.includes('@import') || probe.includes('expression(') || probe.includes('javascript:')
+      || probe.includes('vbscript:') || probe.includes('behavior:') || probe.includes('-moz-binding')){
+      pushWarn(warnings,'已移除 SVG 样式中的不安全规则');
+      continue;
+    }
+    kept.push(part);
+  }
+  return kept.join(';').replace(/<\//g,'<\\/');
+}
+
+const SVG_BLOCKED_TAGS=new Set([
+  'script','foreignobject','iframe','object','embed','applet','audio','video','canvas',
+  'form','input','button','textarea','select','link','meta','base','animate',
+  'animatemotion','animatetransform','set','handler','listener','feimage'
+]);
+
+const SVG_ALLOWED_TAGS=new Set([
+  'svg','g','defs','symbol','switch','a','title','desc','path','rect','circle','ellipse',
+  'line','polyline','polygon','marker','clippath','mask','pattern','lineargradient',
+  'radialgradient','stop','use','text','tspan','textpath','image','filter',
+  'fegaussianblur','feoffset','feblend','fecolormatrix','fecomponenttransfer','fefuncr',
+  'fefuncg','fefuncb','fefunca','fecomposite','fedropshadow','feflood','femerge',
+  'femergenode','femorphology','fespecularlighting','fediffuselighting','fepointlight',
+  'fedistantlight','fespotlight','feturbulence','fedisplacementmap','feconvolvematrix'
+]);
+
+const SVG_ALLOWED_ATTRS=new Set([
+  'id','class','role','tabindex','lang','xml:space','xmlns','xmlns:xlink','viewbox',
+  'preserveaspectratio','width','height','x','y','x1','y1','x2','y2','cx','cy','r','rx','ry',
+  'fx','fy','fr','d','points','pathlength','transform','transform-origin','fill','fill-opacity',
+  'fill-rule','stroke','stroke-opacity','stroke-width','stroke-linecap','stroke-linejoin',
+  'stroke-miterlimit','stroke-dasharray','stroke-dashoffset','opacity','color','display',
+  'visibility','overflow','paint-order','vector-effect','shape-rendering','text-rendering',
+  'image-rendering','color-interpolation','color-interpolation-filters','font-family',
+  'font-size','font-weight','font-style','font-variant','text-anchor','text-decoration',
+  'dominant-baseline','alignment-baseline','baseline-shift','letter-spacing','word-spacing',
+  'dx','dy','rotate','textlength','lengthadjust','startoffset','method','spacing','offset',
+  'stop-color','stop-opacity','gradientunits','gradienttransform','spreadmethod','patternunits',
+  'patterncontentunits','patterntransform','clip-path','clip-rule','clippathunits','mask',
+  'maskunits','maskcontentunits','marker','marker-start','marker-mid','marker-end',
+  'markerwidth','markerheight','markerunits','refx','refy','orient','filter','filterunits',
+  'primitiveunits','stddeviation','in','in2','result','mode','type','values','operator',
+  'k1','k2','k3','k4','radius','scale','edgemode','flood-color','flood-opacity',
+  'lighting-color','style','href','xlink:href','version','focusable'
+]);
+
+function sanitizeSvgFallback(raw:string):SanitizedSvg{
+  const warnings:string[]=[];
+  let out='';
+  const skipStack:string[]=[];
+  let inStyle=false;
+  let styleBuf='';
+  let i=0;
+  const n=raw.length;
+
+  while(i<n){
+    if(raw[i]!=='<'){
+      const next=raw.indexOf('<',i);
+      const end=next===-1?n:next;
+      const text=raw.slice(i,end);
+      if(inStyle)styleBuf+=text;
+      else if(!skipStack.length)out+=text.replace(/>/g,'&gt;');
+      i=end;
+      continue;
+    }
+    if(raw.startsWith('<!--',i)){
+      const end=raw.indexOf('-->',i+4);
+      i=end===-1?n:end+3;
+      continue;
+    }
+    if(raw.startsWith('<![CDATA[',i)){
+      const end=raw.indexOf(']]>',i+9);
+      const cdata=raw.slice(i+9,end===-1?n:end);
+      if(inStyle)styleBuf+=cdata;
+      else if(!skipStack.length)out+=cdata.replace(/</g,'&lt;').replace(/>/g,'&gt;');
+      i=end===-1?n:end+3;
+      continue;
+    }
+    if(raw.startsWith('<?',i)){
+      const end=raw.indexOf('?>',i+2);
+      i=end===-1?n:end+2;
+      continue;
+    }
+    if(raw.startsWith('<!',i)){
+      pushWarn(warnings,'已移除 SVG DOCTYPE/实体声明');
+      let j=i+2,depth=0,q='';
+      while(j<n){
+        const ch=raw[j];
+        if(q){if(ch===q)q='';}
+        else if(ch==='"' || ch==="'")q=ch;
+        else if(ch==='[')depth++;
+        else if(ch===']' && depth>0)depth--;
+        else if(ch==='>' && depth===0){j++;break;}
+        j++;
+      }
+      i=j;
+      continue;
+    }
+    const tag=parseTag(raw,i);
+    if(!tag){
+      if(!skipStack.length && !inStyle)out+='&lt;';
+      i++;
+      continue;
+    }
+    const lower=tag.name.toLowerCase();
+    i=tag.end;
+    if(inStyle){
+      if(tag.closing && lower==='style'){
+        const cleaned=sanitizeSvgCssFallback(styleBuf,warnings);
+        styleBuf='';
+        inStyle=false;
+        if(cleaned.trim())out+=`<style>${cleaned}</style>`;
+      }
+      continue;
+    }
+    if(skipStack.length){
+      if(tag.closing){
+        const idx=skipStack.lastIndexOf(lower);
+        if(idx>=0)skipStack.length=idx;
+      }else if(!tag.selfClosing && skipStack[skipStack.length-1]===lower){
+        skipStack.push(lower);
+      }
+      continue;
+    }
+    if(SVG_BLOCKED_TAGS.has(lower)){
+      pushWarn(warnings,`已移除不安全的 SVG 标签 <${lower}>`);
+      if(!tag.closing && !tag.selfClosing)skipStack.push(lower);
+      continue;
+    }
+    if(lower==='style'){
+      if(!tag.closing && !tag.selfClosing){inStyle=true;styleBuf='';}
+      continue;
+    }
+    if(!SVG_ALLOWED_TAGS.has(lower)){
+      pushWarn(warnings,`已过滤不支持的 SVG 标签 <${lower}>`);
+      continue;
+    }
+    if(tag.closing){
+      out+=`</${tag.name}>`;
+      continue;
+    }
+    let attrsOut='';
+    let hasXmlns=false;
+    for(const [attrName,attrVal] of tag.attrs){
+      const al=attrName.toLowerCase();
+      if(al.startsWith('on') && al.length>2){
+        pushWarn(warnings,'已移除 SVG 事件处理器属性');
+        continue;
+      }
+      if(al==='srcdoc' || al==='formaction' || al==='ping' || al==='dynsrc' || al==='lowsrc'){
+        pushWarn(warnings,`已移除不安全的 SVG 属性 ${al}`);
+        continue;
+      }
+      if(!SVG_ALLOWED_ATTRS.has(al) && !al.startsWith('aria-') && !al.startsWith('data-'))continue;
+      const val=attrVal??'';
+      if(al==='xmlns'){
+        if(val.trim()==='http://www.w3.org/2000/svg'){
+          hasXmlns=true;
+          attrsOut+=` ${attrName}="http://www.w3.org/2000/svg"`;
+        }else pushWarn(warnings,'已移除非标准 SVG xmlns 属性');
+        continue;
+      }
+      if(al==='xmlns:xlink'){
+        if(val.trim()==='http://www.w3.org/1999/xlink'){
+          attrsOut+=` ${attrName}="http://www.w3.org/1999/xlink"`;
+        }else pushWarn(warnings,'已移除非标准 SVG xmlns:xlink 属性');
+        continue;
+      }
+      if(al==='href' || al==='xlink:href'){
+        const ok=lower==='image'
+          ? safeRasterDataUrl(val)
+          : ['use','textpath','lineargradient','radialgradient','pattern','filter','a'].includes(lower) && safeFragmentHref(val);
+        if(ok)attrsOut+=` ${attrName}="${escapeXmlAttr(decodeEntities(val).trim())}"`;
+        else pushWarn(warnings,'已移除不安全的 SVG 外部或脚本引用');
+        continue;
+      }
+      if(al==='style'){
+        const cleaned=sanitizeSvgCssFallback(decodeEntities(val),warnings).trim();
+        if(cleaned)attrsOut+=` ${attrName}="${escapeXmlAttr(cleaned)}"`;
+        continue;
+      }
+      const probe=schemeProbe(val);
+      if(probe.includes('javascript:') || probe.includes('vbscript:') || probe.includes('expression(')){
+        pushWarn(warnings,'已移除 SVG 属性中的脚本表达式');
+        continue;
+      }
+      const finalVal=probe.includes('url(')
+        ? sanitizeSvgCssFallback(decodeEntities(val),warnings)
+        : decodeEntities(val);
+      attrsOut+=` ${attrName}="${escapeXmlAttr(finalVal)}"`;
+    }
+    if(lower==='svg' && !hasXmlns)attrsOut+=' xmlns="http://www.w3.org/2000/svg"';
+    out+=`<${tag.name}${attrsOut}${tag.selfClosing?'/>':'>'}`;
+  }
+  return {svg:out.trim(),warnings};
+}
+
+type ParsedTag={name:string;closing:boolean;selfClosing:boolean;attrs:[string,string|undefined][];end:number};
+
+function parseTag(raw:string,start:number):ParsedTag|null{
+  if(raw[start]!=='<')return null;
+  let i=start+1;
+  const closing=raw[i]==='/';
+  if(closing)i++;
+  const nameStart=i;
+  while(i<raw.length && /[A-Za-z0-9_.:-]/.test(raw[i]))i++;
+  if(i===nameStart)return null;
+  const name=raw.slice(nameStart,i);
+  const attrs:[string,string|undefined][]=[];
+  let selfClosing=false;
+  while(i<raw.length){
+    while(i<raw.length && /\s/.test(raw[i]))i++;
+    if(i>=raw.length)break;
+    if(raw[i]==='>')return {name,closing,selfClosing,attrs,end:i+1};
+    if(raw[i]==='/' && raw[i+1]==='>'){selfClosing=true;return {name,closing,selfClosing,attrs,end:i+2};}
+    const aStart=i;
+    while(i<raw.length && !/[\s=>/]/.test(raw[i]))i++;
+    if(i===aStart){i++;continue;}
+    const attrName=raw.slice(aStart,i);
+    while(i<raw.length && /\s/.test(raw[i]))i++;
+    let attrVal:string|undefined;
+    if(raw[i]==='='){
+      i++;
+      while(i<raw.length && /\s/.test(raw[i]))i++;
+      if(raw[i]==='"' || raw[i]==="'"){
+        const q=raw[i++];
+        const vStart=i;
+        while(i<raw.length && raw[i]!==q)i++;
+        attrVal=raw.slice(vStart,i);
+        if(i<raw.length)i++;
+      }else{
+        const vStart=i;
+        while(i<raw.length && !/[\s>]/.test(raw[i]) && !(raw[i]==='/' && raw[i+1]==='>'))i++;
+        attrVal=raw.slice(vStart,i);
+      }
+    }
+    attrs.push([attrName,attrVal]);
+  }
+  return null;
+}
+
+function jsonForScriptTag(value:unknown):string{
+  return JSON.stringify(value)
+    .replace(/</g,'\\u003c')
+    .replace(/>/g,'\\u003e')
+    .replace(/&/g,'\\u0026')
+    .replace(/\u2028/g,'\\u2028')
+    .replace(/\u2029/g,'\\u2029');
+}
+
+function htmlPreamble(theme:CanvasTheme):string{
+  const dark=theme==='dark';
+  const bg=dark?'#141514':'#f6f5f1';
+  const fg=dark?'#ecebe6':'#1e201f';
+  const muted=dark?'#9a9e9a':'#5a605d';
+  const border=dark?'#2c302e':'#e3e2db';
+  return `<meta charset="utf-8">`
+    +`<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`
+    +`<meta http-equiv="Content-Security-Policy" content="${CANVAS_SANDBOX_CSP}">`
+    +`<style>:where(html,body){color-scheme:${theme};background:${bg};color:${fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}:where(*,*::before,*::after){box-sizing:inherit;}:where(hr){border:0;border-top:1px solid ${border};}:where(small){color:${muted};}</style>`
+    +`<script>(function(){var sent=0,lastErr=0,lastH=-1,resizeTimer=0;`
+    +`function post(o){try{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}catch(_){}}`
+    +`function trunc(s){s=String(s==null?'':s);return s.length>1800?s.slice(0,1800):s;}`
+    +`function emitErr(msg,line,col){var now=Date.now();if(sent>=20)return;if(sent>=5&&now-lastErr<100)return;sent++;lastErr=now;var p={type:'runtime_error',message:trunc(msg)};if(typeof line==='number'&&isFinite(line)&&line>0)p.line=Math.trunc(line);if(typeof col==='number'&&isFinite(col)&&col>0)p.col=Math.trunc(col);post(p);}`
+    +`window.addEventListener('error',function(e){emitErr(e&&(e.message||(e.error&&e.error.message))||'Script error',e&&e.lineno,e&&e.colno);});`
+    +`window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;emitErr(r&&r.message?r.message:String(r||'Unhandled promise rejection'));});`
+    +`var origErr=console&&console.error?console.error.bind(console):null;`
+    +`if(console){console.error=function(){try{var parts=[];for(var i=0;i<arguments.length;i++)parts.push(typeof arguments[i]==='string'?arguments[i]:String(arguments[i]));emitErr(parts.join(' '));}catch(_){}if(origErr)origErr.apply(console,arguments);};}`
+    +`document.addEventListener('click',function(e){var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var href=el.getAttribute('href');if(!href||href.charAt(0)==='#')return;e.preventDefault();post({type:'link_click',href:trunc(href)});},true);`
+    +`function reportHeight(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0&&h!==lastH){lastH=h;post({type:'resize',height:h});}}`
+    +`function onReady(){post({type:'ready'});reportHeight();if(typeof ResizeObserver==='function'&&document.body){try{new ResizeObserver(function(){if(resizeTimer)clearTimeout(resizeTimer);resizeTimer=setTimeout(reportHeight,80);}).observe(document.body);}catch(_){}}}`
+    +`if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',onReady);else onReady();`
+    +`window.addEventListener('load',reportHeight);})();</script>`;
+}
+
+function findRawTextClose(raw:string,start:number,closeTag:string):number{
+  const lower=raw.toLowerCase();
+  const needle=closeTag.toLowerCase();
+  let pos=start;
+  while(pos<raw.length){
+    const hit=lower.indexOf(needle,pos);
+    if(hit===-1)return raw.length;
+    const after=raw[hit+needle.length];
+    if(!after || after==='>' || /\s/.test(after)){
+      const gt=raw.indexOf('>',hit+needle.length);
+      return gt===-1?raw.length:gt+1;
+    }
+    pos=hit+needle.length;
+  }
+  return raw.length;
+}
+
+function wrapHtmlSandboxFallback(raw:string,theme:CanvasTheme):WrappedHtmlSandbox{
+  const warnings:string[]=[];
+  let cleaned='';
+  let headInsert=-1;
+  let htmlInsert=-1;
+  let i=0;
+  const n=raw.length;
+
+  while(i<n){
+    if(raw[i]!=='<'){
+      const next=raw.indexOf('<',i);
+      const end=next===-1?n:next;
+      cleaned+=raw.slice(i,end);
+      i=end;
+      continue;
+    }
+    if(raw.startsWith('<!--',i)){
+      const end=raw.indexOf('-->',i+4);
+      const stop=end===-1?n:end+3;
+      cleaned+=raw.slice(i,stop);
+      i=stop;
+      continue;
+    }
+    if(raw.startsWith('<!',i) || raw.startsWith('<?',i)){
+      const end=raw.indexOf('>',i+2);
+      const stop=end===-1?n:end+1;
+      cleaned+=raw.slice(i,stop);
+      i=stop;
+      continue;
+    }
+    const tag=parseTag(raw,i);
+    if(!tag){cleaned+='<';i++;continue;}
+    const lower=tag.name.toLowerCase();
+    const rawSlice=raw.slice(i,tag.end);
+    i=tag.end;
+    if(!tag.closing && lower==='base'){
+      pushWarn(warnings,'已移除 HTML 中的 <base> 标签');
+      continue;
+    }
+    if(!tag.closing && lower==='meta'){
+      const blocked=tag.attrs.some(([k,v])=>{
+        if(k.toLowerCase()!=='http-equiv')return false;
+        const eq=decodeEntities(v??'').trim().toLowerCase();
+        return eq==='refresh' || eq==='content-security-policy' || eq==='content-security-policy-report-only' || eq==='set-cookie';
+      });
+      if(blocked){
+        pushWarn(warnings,'已移除 HTML 中受限的 <meta http-equiv> 指令');
+        continue;
+      }
+    }
+    cleaned+=rawSlice;
+    if(!tag.closing && !tag.selfClosing){
+      if(lower==='head' && headInsert<0)headInsert=cleaned.length;
+      else if(lower==='html' && htmlInsert<0)htmlInsert=cleaned.length;
+      else if(lower==='script'){
+        const end=findRawTextClose(raw,i,'</script');
+        cleaned+=raw.slice(i,end);
+        i=end;
+      }else if(lower==='style'){
+        const end=findRawTextClose(raw,i,'</style');
+        cleaned+=raw.slice(i,end);
+        i=end;
+      }
+    }
+  }
+
+  const preamble=htmlPreamble(theme);
+  let html:string;
+  if(headInsert>=0)html=cleaned.slice(0,headInsert)+preamble+cleaned.slice(headInsert);
+  else if(htmlInsert>=0)html=cleaned.slice(0,htmlInsert)+`<head>${preamble}</head>`+cleaned.slice(htmlInsert);
+  else html=`<!doctype html><html lang="zh-CN" data-avalonz-theme="${theme}"><head>${preamble}</head><body>${cleaned}</body></html>`;
+  return {html,warnings};
+}
+
+function wrapMermaidSandboxFallback(source:string,theme:CanvasTheme,mermaidScript:string):WrappedMermaidSandbox{
+  const dark=theme==='dark';
+  const bg=dark?'#1f2221':'#ffffff';
+  const fg=dark?'#ecebe6':'#1e201f';
+  const errBg=dark?'#2d1c1b':'#fdf2f1';
+  const errFg=dark?'#e28479':'#a83b32';
+  const config={
+    startOnLoad:false,
+    securityLevel:'strict',
+    theme:dark?'dark':'base',
+    themeVariables:dark
+      ? {primaryColor:'#1d3133',primaryTextColor:'#ecebe6',primaryBorderColor:'#72b7bb',lineColor:'#9a9e9a',secondaryColor:'#262a28',tertiaryColor:'#191b1a',background:'#1f2221',mainBkg:'#1f2221',fontFamily:'system-ui, -apple-system, Segoe UI, Roboto, sans-serif'}
+      : {primaryColor:'#e3efef',primaryTextColor:'#1e201f',primaryBorderColor:'#2f6b70',lineColor:'#5a605d',secondaryColor:'#f0efe9',tertiaryColor:'#f6f5f1',background:'#ffffff',mainBkg:'#ffffff',fontFamily:'system-ui, -apple-system, Segoe UI, Roboto, sans-serif'}
+  };
+  const safeScript=mermaidScript.replace(/<\/script/gi,'<\\/script');
+  const html=`<!doctype html><html lang="zh-CN"><head>`
+    +`<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`
+    +`<meta http-equiv="Content-Security-Policy" content="${CANVAS_SANDBOX_CSP}">`
+    +`<style>html,body{color-scheme:${theme};background:${bg};color:${fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}#diagram{display:flex;justify-content:center;align-items:flex-start;min-height:48px;overflow:auto;}#diagram svg{max-width:100%;height:auto;}#error{display:none;padding:12px;border-radius:8px;background:${errBg};color:${errFg};font-size:13px;white-space:pre-wrap;word-break:break-word;}</style>`
+    +`</head><body><div id="diagram"></div><pre id="error"></pre>`
+    +`<script>${safeScript}</script>`
+    +`<script>(function(){var source=${jsonForScriptTag(source)};var config=${jsonForScriptTag(config)};`
+    +`function post(o){try{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}catch(_){}}`
+    +`function fail(msg){var text=String(msg||'Mermaid 渲染失败');if(text.length>1800)text=text.slice(0,1800);var el=document.getElementById('error');if(el){el.textContent=text;el.style.display='block';}post({type:'runtime_error',message:text});}`
+    +`async function run(){var lib=window.mermaid;if(!lib||typeof lib.render!=='function'){fail('离线 Mermaid 运行时未加载');return;}try{lib.initialize(config);var result=await lib.render('avalonz-mermaid-diagram',source);var svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');if(!svg){fail('Mermaid 未生成有效 SVG');return;}var host=document.getElementById('diagram');if(host)host.innerHTML=svg;post({type:'mermaid_svg',svg:svg});post({type:'ready'});var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)post({type:'resize',height:h});}catch(err){fail(err&&err.message?err.message:String(err));}}`
+    +`run();})();</script></body></html>`;
+  return {html};
+}
+
+function finiteNumber(v:unknown):number|null{
+  if(typeof v==='number')return Number.isFinite(v)?v:null;
+  if(typeof v==='string' && v.trim()){
+    const n=Number(v.trim());
+    return Number.isFinite(n)?n:null;
+  }
+  return null;
+}
+
+function nonEmptyLabel(v:unknown):string|null{
+  if(typeof v==='string'){const t=v.trim();return t||null;}
+  if(typeof v==='number' && Number.isFinite(v))return String(v);
+  if(typeof v==='boolean')return String(v);
+  return null;
+}
+
+function padDomain(minV:number,maxV:number,anchorZero:boolean):[number,number]{
+  let lo=minV,hi=maxV;
+  if(anchorZero){if(lo>0)lo=0;if(hi<0)hi=0;}
+  if(Math.abs(hi-lo)<1e-12){
+    const pad=lo===0?1:Math.abs(lo)*0.1;
+    return [lo-pad,hi+pad];
+  }
+  return [lo,hi];
+}
+
+function downsampleLttb<T>(points:[number,number,T][],threshold:number):T[]{
+  if(points.length<=threshold || threshold<3)return points.map(p=>p[2]);
+  const out:T[]=[points[0][2]];
+  const bucket=(points.length-2)/(threshold-2);
+  let a=0;
+  for(let i=0;i<threshold-2;i++){
+    const avgStart=Math.floor((i+1)*bucket)+1;
+    const avgEnd=Math.min(Math.floor((i+2)*bucket)+1,points.length);
+    let avgX=0,avgY=0,cnt=0;
+    for(let j=avgStart;j<avgEnd;j++){avgX+=points[j][0];avgY+=points[j][1];cnt++;}
+    if(cnt>0){avgX/=cnt;avgY/=cnt;}else{avgX=points[points.length-1][0];avgY=points[points.length-1][1];}
+    const rStart=Math.floor(i*bucket)+1;
+    const rEnd=Math.min(Math.floor((i+1)*bucket)+1,points.length-1);
+    const ax=points[a][0],ay=points[a][1];
+    let bestArea=-1,bestIdx=Math.min(rStart,points.length-1);
+    for(let j=rStart;j<rEnd;j++){
+      const area=Math.abs((ax-avgX)*(points[j][1]-ay)-(ax-points[j][0])*(avgY-ay))*0.5;
+      if(area>bestArea){bestArea=area;bestIdx=j;}
+    }
+    out.push(points[bestIdx][2]);
+    a=bestIdx;
+  }
+  out.push(points[points.length-1][2]);
+  return out;
+}
+
+function downsampleStride<T>(items:T[],threshold:number):T[]{
+  if(items.length<=threshold || threshold<2)return items.slice();
+  const out:T[]=[];
+  const last=items.length-1;
+  const step=last/(threshold-1);
+  for(let i=0;i<threshold;i++){
+    const idx=i+1===threshold?last:Math.min(Math.round(i*step),last);
+    out.push(items[idx]);
+  }
+  return out;
+}
+
+function hasSankeyCycle(nodeCount:number,links:NormalizedSankeyLink[]):boolean{
+  const indeg=new Array<number>(nodeCount).fill(0);
+  const adj:number[][]=Array.from({length:nodeCount},()=>[]);
+  for(const l of links){
+    if(l.source===l.target)return true;
+    adj[l.source].push(l.target);
+    indeg[l.target]++;
+  }
+  const q:number[]=[];
+  for(let i=0;i<nodeCount;i++)if(indeg[i]===0)q.push(i);
+  let visited=0;
+  for(let head=0;head<q.length;head++){
+    const u=q[head];
+    visited++;
+    for(const v of adj[u]){
+      if(--indeg[v]===0)q.push(v);
+    }
+  }
+  return visited!==nodeCount;
+}
+
+function prepareChartSpecFallback(rawJson:string):PreparedChartSpec{
+  const trimmed=rawJson.trim();
+  if(!trimmed)return {ok:false,error:'图表 JSON 内容为空'};
+  let parsed:unknown;
+  try{parsed=JSON.parse(trimmed);}catch(e){return {ok:false,error:`图表 JSON 解析失败: ${e instanceof Error?e.message:String(e)}`};}
+  if(!parsed || typeof parsed!=='object' || Array.isArray(parsed))return {ok:false,error:'图表规范顶层必须为 JSON 对象'};
+  const obj=parsed as Record<string,unknown>;
+  const rawType=nonEmptyLabel(obj.chartType)??nonEmptyLabel(obj.type);
+  if(!rawType)return {ok:false,error:'缺少图表类型字段 chartType'};
+  const chartType=rawType.toLowerCase() as ChartType;
+  if(!['bar','line','area','pie','sankey','treemap'].includes(chartType))return {ok:false,error:`不支持的图表类型: ${rawType}`};
+  if(!Array.isArray(obj.data))return {ok:false,error:'缺少数据数组字段 data'};
+
+  const options=obj.options && typeof obj.options==='object' && !Array.isArray(obj.options)
+    ? obj.options as Record<string,unknown>
+    : {};
+  const base:NormalizedChartSpec={
+    chartType,
+    ...(nonEmptyLabel(obj.title)?{title:nonEmptyLabel(obj.title)!}:{}),
+    ...(nonEmptyLabel(obj.subtitle)?{subtitle:nonEmptyLabel(obj.subtitle)!}:{}),
+    xScaleType:'none',
+    xCategories:[],
+    seriesNames:[],
+    data:[],
+    links:[],
+    options,
+    downsampled:false,
+    originalPointCount:0,
+    renderedPointCount:0,
+    droppedRows:0,
+    warnings:[]
+  };
+
+  if(chartType==='bar' || chartType==='line' || chartType==='area'){
+    const xField=nonEmptyLabel(obj.xField)??'x';
+    const yField=nonEmptyLabel(obj.yField)??nonEmptyLabel(obj.valueField)??'y';
+    const seriesField=nonEmptyLabel(obj.seriesField)??undefined;
+    const cleaned:{orig:number;xNum:number|null;yVal:number;series:string;row:Record<string,unknown>}[]=[];
+    let allXNum=true;
+    for(const item of obj.data){
+      if(!item || typeof item!=='object' || Array.isArray(item)){base.droppedRows++;continue;}
+      const row={...(item as Record<string,unknown>)};
+      const yVal=finiteNumber(row[yField]);
+      const xLabel=nonEmptyLabel(row[xField]);
+      if(yVal===null || xLabel===null){base.droppedRows++;continue;}
+      const xNum=finiteNumber(row[xField]);
+      if(xNum===null)allXNum=false;
+      row[yField]=yVal;
+      if(xNum!==null && chartType!=='bar')row[xField]=xNum;
+      cleaned.push({orig:cleaned.length,xNum,yVal,series:seriesField?(nonEmptyLabel(row[seriesField])??''):'',row});
+    }
+    if(!cleaned.length)return {ok:false,error:`图表缺少有效数据行（需包含字段 ${xField} 与数值字段 ${yField}）`};
+    const useLinear=allXNum && chartType!=='bar';
+    base.originalPointCount=cleaned.length;
+    const groups=new Map<string,typeof cleaned>();
+    for(const entry of cleaned){
+      const arr=groups.get(entry.series);
+      if(arr)arr.push(entry);else groups.set(entry.series,[entry]);
+    }
+    const kept:typeof cleaned=[];
+    for(const [seriesName,pts] of groups){
+      if(seriesField && seriesName)base.seriesNames.push(seriesName);
+      if(pts.length>CHART_DOWNSAMPLE_THRESHOLD){
+        base.downsampled=true;
+        if(useLinear){
+          kept.push(...downsampleLttb(pts.map((p,idx)=>[p.xNum??idx,p.yVal,p] as [number,number,typeof p]),CHART_DOWNSAMPLE_THRESHOLD));
+        }else{
+          kept.push(...downsampleStride(pts,CHART_DOWNSAMPLE_THRESHOLD));
+        }
+      }else kept.push(...pts);
+    }
+    kept.sort((a,b)=>a.orig-b.orig);
+    let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
+    const seenCats=new Set<string>();
+    for(const p of kept){
+      minY=Math.min(minY,p.yVal);maxY=Math.max(maxY,p.yVal);
+      if(useLinear && p.xNum!==null){minX=Math.min(minX,p.xNum);maxX=Math.max(maxX,p.xNum);}
+      else{
+        const c=nonEmptyLabel(p.row[xField]);
+        if(c && !seenCats.has(c)){seenCats.add(c);base.xCategories.push(c);}
+      }
+    }
+    base.xField=xField;base.yField=yField;
+    if(seriesField)base.seriesField=seriesField;
+    base.xScaleType=useLinear?'linear':(chartType==='bar'?'band':'point');
+    if(useLinear)base.xDomain=padDomain(minX,maxX,false);
+    base.yDomain=padDomain(minY,maxY,chartType==='bar' || chartType==='area');
+    base.data=kept.map(p=>p.row);
+    base.renderedPointCount=base.data.length;
+    if(base.downsampled)base.warnings.push(`单序列超过 ${CHART_DOWNSAMPLE_THRESHOLD} 点，已自动降采样为 ${base.renderedPointCount} 点展示`);
+    if(base.droppedRows>0)base.warnings.push(`已忽略 ${base.droppedRows} 条无效或非有限数值记录`);
+    return {ok:true,spec:base};
+  }
+
+  if(chartType==='pie'){
+    const labelField=nonEmptyLabel(obj.labelField)??nonEmptyLabel(obj.xField)??nonEmptyLabel(obj.seriesField)??'label';
+    const valueField=nonEmptyLabel(obj.valueField)??nonEmptyLabel(obj.yField)??'value';
+    for(const item of obj.data){
+      if(!item || typeof item!=='object' || Array.isArray(item)){base.droppedRows++;continue;}
+      const row={...(item as Record<string,unknown>)};
+      const label=nonEmptyLabel(row[labelField]);
+      const val=finiteNumber(row[valueField]);
+      if(!label || val===null || val<=0){base.droppedRows++;continue;}
+      row[labelField]=label;row[valueField]=val;
+      base.seriesNames.push(label);
+      base.data.push(row);
+    }
+    if(!base.data.length)return {ok:false,error:`饼图缺少有效正数数据行（需包含 ${labelField} 与正数值字段 ${valueField}）`};
+    base.labelField=labelField;base.valueField=valueField;
+    base.originalPointCount=base.data.length;base.renderedPointCount=base.data.length;
+    if(base.droppedRows>0)base.warnings.push(`已忽略 ${base.droppedRows} 条无效或非正数值扇区`);
+    return {ok:true,spec:base};
+  }
+
+  if(chartType==='sankey'){
+    const labelField=nonEmptyLabel(obj.labelField)??nonEmptyLabel(obj.idField)??'name';
+    const sourceField=nonEmptyLabel(obj.sourceField)??'source';
+    const targetField=nonEmptyLabel(obj.targetField)??'target';
+    const valueField=nonEmptyLabel(obj.valueField)??'value';
+    const nodeIndex=new Map<string,number>();
+    if(Array.isArray(obj.links)){
+      for(const item of obj.data){
+        if(!item || typeof item!=='object' || Array.isArray(item)){base.droppedRows++;continue;}
+        const row={...(item as Record<string,unknown>)};
+        const name=nonEmptyLabel(row[labelField])??nonEmptyLabel(row.id);
+        if(!name){base.droppedRows++;continue;}
+        const idx=base.data.length;
+        if(!nodeIndex.has(name))nodeIndex.set(name,idx);
+        const idVal=nonEmptyLabel(row.id);
+        if(idVal && !nodeIndex.has(idVal))nodeIndex.set(idVal,idx);
+        row[labelField]=name;
+        base.data.push(row);
+      }
+      const resolve=(raw:unknown):number|null=>{
+        if(typeof raw==='number' && Number.isInteger(raw) && raw>=0 && raw<base.data.length)return raw;
+        if(typeof raw==='string')return nodeIndex.get(raw.trim())??null;
+        return null;
+      };
+      for(const item of obj.links){
+        if(!item || typeof item!=='object' || Array.isArray(item)){base.droppedRows++;continue;}
+        const row=item as Record<string,unknown>;
+        const s=resolve(row[sourceField]),t=resolve(row[targetField]),v=finiteNumber(row[valueField]);
+        if(s===null || t===null || v===null || v<=0){base.droppedRows++;continue;}
+        base.links.push({source:s,target:t,value:v});
+      }
+    }else{
+      for(const item of obj.data){
+        if(!item || typeof item!=='object' || Array.isArray(item)){base.droppedRows++;continue;}
+        const row=item as Record<string,unknown>;
+        const sName=nonEmptyLabel(row[sourceField]),tName=nonEmptyLabel(row[targetField]),v=finiteNumber(row[valueField]);
+        if(!sName || !tName || v===null || v<=0){base.droppedRows++;continue;}
+        let s=nodeIndex.get(sName);
+        if(s===undefined){s=base.data.length;nodeIndex.set(sName,s);base.data.push({[labelField]:sName});}
+        let t=nodeIndex.get(tName);
+        if(t===undefined){t=base.data.length;nodeIndex.set(tName,t);base.data.push({[labelField]:tName});}
+        base.links.push({source:s,target:t,value:v});
+      }
+    }
+    if(!base.data.length || !base.links.length)return {ok:false,error:'桑基图缺少有效节点或正流量连线'};
+    if(hasSankeyCycle(base.data.length,base.links))return {ok:false,error:'桑基图连线存在环路，无法布局'};
+    base.labelField=labelField;base.valueField=valueField;
+    base.originalPointCount=base.links.length;base.renderedPointCount=base.links.length;
+    if(base.droppedRows>0)base.warnings.push(`已忽略 ${base.droppedRows} 条无效节点或连线记录`);
+    return {ok:true,spec:base};
+  }
+
+  const idField=nonEmptyLabel(obj.idField)??'id';
+  const parentField=nonEmptyLabel(obj.parentField)??'parent';
+  const valueField=nonEmptyLabel(obj.valueField)??'value';
+  const labelField=nonEmptyLabel(obj.labelField)??idField;
+  const seenIds=new Set<string>();
+  for(const item of obj.data){
+    if(!item || typeof item!=='object' || Array.isArray(item)){base.droppedRows++;continue;}
+    const row={...(item as Record<string,unknown>)};
+    const id=nonEmptyLabel(row[idField]);
+    if(!id || seenIds.has(id)){base.droppedRows++;continue;}
+    const val=row[valueField]!==undefined && row[valueField]!==null?finiteNumber(row[valueField]):null;
+    if(val!==null && val<0){base.droppedRows++;continue;}
+    seenIds.add(id);
+    row[idField]=id;
+    if(val!==null)row[valueField]=val;
+    if(row[labelField]===undefined)row[labelField]=id;
+    base.data.push(row);
+  }
+  if(!base.data.length)return {ok:false,error:`矩形树图缺少有效节点数据（需包含 ${idField} 字段）`};
+  base.idField=idField;base.parentField=parentField;base.valueField=valueField;base.labelField=labelField;
+  base.originalPointCount=base.data.length;base.renderedPointCount=base.data.length;
+  if(base.droppedRows>0)base.warnings.push(`已忽略 ${base.droppedRows} 条无效或重复 ID 的树节点`);
+  return {ok:true,spec:base};
+}
+
+function findUtf16MatchesFallback(content:string,query:string):Utf16Range[]{
+  if(!content || !query)return [];
+  const lowerContent=content.toLowerCase();
+  const lowerQuery=query.toLowerCase();
+  if(!lowerQuery)return [];
+  const out:Utf16Range[]=[];
+  let pos=0;
+  while(pos<=lowerContent.length-lowerQuery.length && out.length<MAX_MATCHES){
+    const hit=lowerContent.indexOf(lowerQuery,pos);
+    if(hit===-1)break;
+    out.push({start:hit,end:hit+lowerQuery.length});
+    pos=hit+lowerQuery.length;
+  }
+  return out;
+}
+
+export function sanitizeSvg(raw:string):SanitizedSvg{
+  const native=getNativeCanvasEngine();
+  if(native)return native.sanitizeSvg(raw);
+  return sanitizeSvgFallback(raw);
+}
+
+export function wrapHtmlSandbox(raw:string,theme:CanvasTheme='light'):WrappedHtmlSandbox{
+  const native=getNativeCanvasEngine();
+  if(native)return native.wrapHtmlSandbox(raw,theme);
+  return wrapHtmlSandboxFallback(raw,theme);
+}
+
+export function wrapMermaidSandbox(source:string,theme:CanvasTheme='light',mermaidScript=''):WrappedMermaidSandbox{
+  const native=getNativeCanvasEngine();
+  if(native)return native.wrapMermaidSandbox(source,theme,mermaidScript);
+  return wrapMermaidSandboxFallback(source,theme,mermaidScript);
+}
+
+export function prepareChartSpec(rawJson:string):PreparedChartSpec{
+  const native=getNativeCanvasEngine();
+  if(native){
+    const res=native.prepareChartSpec(rawJson);
+    return {
+      ok:!!res.ok && !!res.spec,
+      ...(res.error?{error:res.error}:{}),
+      ...(res.spec?{spec:res.spec as NormalizedChartSpec}:{})
+    };
+  }
+  return prepareChartSpecFallback(rawJson);
+}
+
+export function findUtf16Matches(content:string,query:string):Utf16Range[]{
+  if(!content || !query)return [];
+  const native=getNativeCanvasEngine();
+  if(native)return native.findUtf16Matches(content,query);
+  return findUtf16MatchesFallback(content,query);
+}

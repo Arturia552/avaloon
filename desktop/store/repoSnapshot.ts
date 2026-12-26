@@ -195,6 +195,7 @@ export function applyIngestedSnapshotDelta(
     const stateHash=response.stateHash??prev.stateHash;
     const cached=response.cached??prev.cached;
     const boardPostsTruncated=response.boardPostsTruncated??prev.boardPostsTruncated;
+    const canvases=response.canvases??prev.canvases;
     const pendingMemoryCount=response.pendingMemoryCount??prev.pendingMemoryCount;
     const activeMemoryCount=response.activeMemoryCount??prev.activeMemoryCount;
     return {
@@ -203,6 +204,7 @@ export function applyIngestedSnapshotDelta(
       ...(cached!==undefined?{cached}:{}),
       ...(boardPosts!==undefined?{boardPosts}:{}),
       ...(boardPostsTruncated!==undefined?{boardPostsTruncated}:{}),
+      ...(canvases!==undefined?{canvases}:{}),
       ...(pendingMemoryCount!==undefined?{pendingMemoryCount}:{}),
       ...(activeMemoryCount!==undefined?{activeMemoryCount}:{}),
       repo:response.repo??prev.repo,
@@ -262,6 +264,7 @@ export function applyRepoSnapshotResponse(prev:RepoSnapshot|undefined,response:R
       if(response.repo===undefined)next.repo=prev.repo;
       if(response.project===undefined)next.project=prev.project;
       if(response.spaces===undefined)next.spaces=prev.spaces;
+      if(response.canvases===undefined && prev.canvases!==undefined)next.canvases=prev.canvases;
     }
   }else{
     recordMessageCursor(next.messages,cursor);

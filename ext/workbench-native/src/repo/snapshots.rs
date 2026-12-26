@@ -11,6 +11,7 @@ struct SnapshotState<'a> {
     requirements: &'a [Value],
     spaces: &'a [Value],
     tasks: &'a [Value],
+    canvases: &'a [canvas::CanvasSummary],
     pending_memory_count: usize,
     active_memory_count: usize,
 }
@@ -258,12 +259,14 @@ pub(crate) fn snapshot_response(
         }
         viewmodel::attach_snapshot_views(&st.snapshot_views, db, root, seq, &mut requirements, &mut tasks)?;
         let spaces = query_spaces(db, st, root, None)?;
+        let canvases = canvas::list_canvases_for_root(db, root)?;
         let (pending_memory_count, active_memory_count) = snapshot_memory_counts(db, root)?;
         let state_hash = crate::state::json_hash(&SnapshotState {
             repo: &meta,
             requirements: &requirements,
             spaces: &spaces,
             tasks: &tasks,
+            canvases: &canvases,
             pending_memory_count,
             active_memory_count,
         })?;
@@ -354,6 +357,7 @@ pub(crate) fn snapshot_response(
                 response["tasks"] = Value::Array(tasks);
                 response["spaces"] = Value::Array(spaces);
                 response["requirements"] = json!(requirements);
+                response["canvases"] = serde_json::to_value(&canvases)?;
             }
             if truncated {
                 response["timelineTruncated"] = json!(true);
@@ -399,6 +403,7 @@ pub(crate) fn snapshot_response(
         response["spaces"] = Value::Array(spaces);
         response["timeline"] = Value::Array(timeline);
         response["boardPosts"] = Value::Array(board_posts);
+        response["canvases"] = serde_json::to_value(&canvases)?;
         if truncated {
             response["timelineTruncated"] = json!(true);
         }

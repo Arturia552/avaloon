@@ -378,7 +378,9 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
     const closeHiddenInspector=!!activeNextReq?.readOnly
       && !next.tasks.some(t=>t.requirement===activeRid)
       && !(next.boardPosts??[]).some(p=>p.requirement===activeRid)
-      && !!deps.activeInspector() && deps.activeInspector()?.kind!=='source';
+      && !!deps.activeInspector()
+      && deps.activeInspector()?.kind!=='source'
+      && deps.activeInspector()?.kind!=='canvas';
     batch(()=>{
       snapshots.set({...snapshots(),[root]:next});
       clearRepoError(root);

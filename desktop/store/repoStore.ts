@@ -3,6 +3,7 @@ import {defaultAgents,normalizeAgentConfig,storedSelection,type AgentConfig,type
 import type {ChatSkill} from '../../shared/skills';
 import {formatAccessError,type RequestFn} from '../../shared/request';
 import {createAgentOptionsCache} from './agentOptions';
+import {createCanvasStore,type CanvasStore} from './canvasStore';
 import {createComposerPredictConfigStore} from './composerPredictStore';
 import {askSourceQuestion,type CodeReference,type SourceSelection} from './diffReference';
 import {
@@ -33,6 +34,7 @@ import {
 export * from './repoTypes';
 export * from './repoSelectors';
 export * from './boardAttachments';
+export type {CanvasSaveInput,CanvasStore} from './canvasStore';
 export {applyRepoSnapshotResponse} from './repoSnapshot';
 export {MAX_CODE_REFS,type AddCodeRefResult};
 export {resolveMessagePreviewScope,messagePreviewCacheKey,type MessagePreviewScope};
@@ -767,11 +769,26 @@ export function createRepoStore(options:{
     loadAttachmentPreview:attachments.loadAttachmentPreview
   });
 
+  const canvas:CanvasStore=createCanvasStore({
+    request,
+    isClosed,
+    activeRepo,
+    requirement,
+    snapshot,
+    disconnected:isDisconnected,
+    patchStoredSnapshot:snapshotSync.patchStoredSnapshot,
+    refresh:snapshotSync.refresh,
+    notify
+  });
+  const sessionCanvases=canvas.snapshotCanvases;
+  const hasSessionCanvases=computed(()=>sessionCanvases().length>0);
+
   function dispose(){
     if(closed)return;
     closed=true;
     optionsLifetime.abort();
     predictConfig.dispose();
+    canvas.dispose();
     snapshotSync.dispose();
     draftsController.dispose();
     attachments.dispose();
@@ -806,8 +823,8 @@ export function createRepoStore(options:{
     sessionTasks,enabledSessionTasks,sessionTasksById,
     candidateCardState,setCandidateCardState,candidateReviewState,setCandidateReviewState,
     sessionHandedOff,reclaimSession:coordinatorActions.reclaimSession,
-    sessionReadOnly,setSessionReadOnly:coordinatorActions.setSessionReadOnly,sessionModeError,hasSessionTasks,hasSessionBoardPosts,canInspectTasks,
-    boardPosts:sessionBoardPosts,boardAttachments:attachments.boardAttachments,sessionAttention,
+    sessionReadOnly,setSessionReadOnly:coordinatorActions.setSessionReadOnly,sessionModeError,hasSessionTasks,hasSessionBoardPosts,hasSessionCanvases,canInspectTasks,
+    boardPosts:sessionBoardPosts,boardAttachments:attachments.boardAttachments,canvases:sessionCanvases,canvas,sessionAttention,
     status,setStatus,
     deliveryError,clearDeliveryError:()=>deliveryError.set(null),
     mobile,openNotification:nav.openNotification,pickStatus:attachments.pickStatus,cancelPick:attachments.cancelPick,readOnly,disconnected:isDisconnected,busy,discussing,agents,setAgents,editAgentOptions,
@@ -818,7 +835,7 @@ export function createRepoStore(options:{
     diffFilePickerOpen:nav.diffFilePickerOpen,setDiffFilePickerOpen:nav.setDiffFilePickerOpen,
     openWideDiff:nav.openWideDiff,closeWideDiff:nav.closeWideDiff,
     setCanDock:nav.setCanDock,
-    openInspector:nav.openInspector,closeInspector:nav.closeInspector,stepBackInspector:nav.stepBackInspector,toggleTasksInspector:nav.toggleTasksInspector,openBoardInspector:nav.openBoardInspector,toggleSourceInspector:nav.toggleSourceInspector,
+    openInspector:nav.openInspector,closeInspector:nav.closeInspector,stepBackInspector:nav.stepBackInspector,toggleTasksInspector:nav.toggleTasksInspector,openBoardInspector:nav.openBoardInspector,openCanvasInspector:nav.openCanvasInspector,toggleSourceInspector:nav.toggleSourceInspector,
     removeRepo:snapshotSync.removeRepo,toggleRepoExpanded:snapshotSync.toggleRepoExpanded,selectRequirement:nav.selectRequirement,startNewRequirement:nav.startNewRequirement,refresh:snapshotSync.refresh,refreshWorkspace:snapshotSync.refreshWorkspace,
     sendCoordinator:coordinatorActions.sendCoordinator,sendDiscussion:coordinatorActions.sendDiscussion,promoteQueuedMessage:coordinatorActions.promoteQueuedMessage,recallQueuedMessage:coordinatorActions.recallQueuedMessage,deleteQueuedMessage:coordinatorActions.deleteQueuedMessage,confirmDiscussion:coordinatorActions.confirmDiscussion,planDiscussion:coordinatorActions.planDiscussion,submitFindings:coordinatorActions.submitFindings,wakeTask:coordinatorActions.wakeTask,
     rollbackDirectTask:directOps.rollbackDirectTask,promoteDirectTasks:directOps.promoteDirectTasks,directRollbackConflict:directOps.directRollbackConflict,clearDirectRollbackConflict:directOps.clearDirectRollbackConflict,directPromoteError:directOps.directPromoteError,clearDirectPromoteError:directOps.clearDirectPromoteError,
