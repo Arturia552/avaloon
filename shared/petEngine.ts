@@ -274,7 +274,7 @@ class FallbackPetSimulation implements PetSimulationAdapter{
   private dragged=false;
   private dragX=0;
   private dragY=0;
-  private target:{x:number;y:number;landmarkId:string|null;pose:PetPose;ageMs:number;hopAttempts:number}|null=null;
+  private target:{x:number;y:number;landmarkId:string|null;pose:PetPose;ageMs:number;hopAttempts:number;dropFrom?:string}|null=null;
   private decisionMs=2400;
   private poseLockMs=0;
   private moodDecayMs=0;
@@ -628,7 +628,7 @@ class FallbackPetSimulation implements PetSimulationAdapter{
   }
 
   private isGrounded():boolean{
-    return this.perchedId!==null || Math.abs(this.y-this.floorY())<=1;
+    return this.perchedId!==null || (this.vy===0 && Math.abs(this.y-this.floorY())<=1);
   }
 
   private isSnapshotGrounded():boolean{
@@ -1144,11 +1144,9 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     }else if(this.target){
       this.target.ageMs+=dtMs;
       const dx=this.target.x-this.x,dy=this.target.y-this.y;
-      if(Math.abs(dx)<10 && Math.abs(dy)<12){
-        const impactVy=Math.max(this.vy,this.prevVy);
-        this.x=this.target.x;this.y=this.target.y;this.vx=0;this.vy=0;
+      if(Math.abs(dx)<2 && Math.abs(dy)<12 && this.isGrounded() && this.vy===0){
+        this.x=this.target.x;this.y=this.target.y;this.vx=0;
         this.perchedId=this.target.landmarkId;this.pose=this.target.pose;this.target=null;
-        this.injectLandingImpact(impactVy);
       }else if(this.target.ageMs>TARGET_TIMEOUT_MS){
         this.target=null;
         this.vx*=0.25;
@@ -1158,7 +1156,7 @@ class FallbackPetSimulation implements PetSimulationAdapter{
         const speed=Math.abs(dx)>220?168:92;
         const desired=Math.sign(dx)*Math.min(speed,Math.abs(dx)*4);
         this.vx+=(desired-this.vx)*Math.min(1,9*dt);
-        if(Math.abs(desired)>4)this.facing=desired>=0?1:-1;
+        if(Math.abs(dx)>6)this.facing=desired>=0?1:-1;
         if(dy<-20 && this.isGrounded() && Math.abs(dx)<240){
           if(this.target.hopAttempts>=MAX_TARGET_HOP_ATTEMPTS || -dy>MAX_JUMP_REACH_Y+18 || this.target.y<this.minY()+2){
             this.target=null;
@@ -1167,13 +1165,14 @@ class FallbackPetSimulation implements PetSimulationAdapter{
             this.decisionMs=2200+this.nextRand()*1800;
           }else{
             this.target.hopAttempts+=1;
+            delete this.target.dropFrom;
             this.perchedId=null;
             this.vy=-clamp(Math.sqrt(2*GRAVITY*(-dy+28)),240,MAX_JUMP_VY);
             this.pose='hop';
           }
-        }else if(dy>24 && this.perchedId && Math.abs(dx)<90){
+        }else if(dy>=12 && this.perchedId && Math.abs(dx)<90 && this.vy===0){
+          this.target.dropFrom=this.perchedId;
           this.perchedId=null;
-          this.vy=-80;
         }
       }
     }
@@ -1189,39 +1188,58 @@ class FallbackPetSimulation implements PetSimulationAdapter{
     if(!this.isGrounded())this.vy+=GRAVITY*dt;
     else{
       this.vx*=Math.pow(this.target || this.toy?0.92:0.8,dt*60);
-      if(Math.abs(this.vx)<3)this.vx=0;
+      if(!this.target && Math.abs(this.vx)<3)this.vx=0;
     }
     this.x+=this.vx*dt;this.y+=this.vy*dt;
 
-    if(this.vy>=0){
-      for(const lm of this.landmarks){
-        if(this.x>=lm.x+12 && this.x<=lm.x+lm.width-12 && prevY<=lm.y+6 && this.y>=lm.y){
-          const impactVy=Math.max(this.vy,this.prevVy);
-          this.y=lm.y;this.vy=0;this.perchedId=lm.id;this.depositPaw();
-          this.injectLandingImpact(impactVy);
-          break;
-        }
-      }
-    }
-    if(this.y>=this.floorY()){
-      const impactVy=Math.max(this.vy,this.prevVy);
-      if(impactVy>180)this.depositPaw();
-      this.y=this.floorY();this.vy=0;this.perchedId=null;
-      this.injectLandingImpact(impactVy);
-    }
+    this.resolveSurfaceCollisions(prevY);
     this.clampBounds();
 
     const moved=Math.abs(this.x-prevX);
-    if(this.isGrounded() && moved>0.25 && this.morph<0.45){
+    if(this.wasGrounded && this.isGrounded() && moved>0.25 && this.morph<0.45){
       this.walkDist+=moved;
       if(this.walkDist>=PAWPRINT_STEP_PX){this.walkDist=0;this.depositPaw();}
     }
     if(this.poseLockMs<=0){
       if(!this.isGrounded())this.pose=this.vy<0?'hop':'fall';
-      else if(Math.abs(this.vx)>125)this.pose='run';
-      else if(Math.abs(this.vx)>14)this.pose='walk';
+      else if(Math.abs(this.vx)>125 || (this.pose==='run' && Math.abs(this.vx)>110))this.pose='run';
+      else if(Math.abs(this.vx)>14 || (this.pose==='walk' && Math.abs(this.vx)>8))this.pose='walk';
       else if(this.perchedId)this.pose='perch';
       else if(this.pose!=='nap' && this.pose!=='peek')this.pose='idle';
+    }
+  }
+
+  private resolveSurfaceCollisions(prevY:number){
+    const floor=this.floorY();
+    if(this.perchedId){
+      const lm=this.landmarks.find(l=>l.id===this.perchedId);
+      if(lm && this.x>=lm.x+10 && this.x<=lm.x+lm.width-10 && Math.abs(this.y-lm.y)<=10 && this.vy>=0){
+        this.y=lm.y;this.vy=0;
+        return;
+      }
+      this.perchedId=null;
+    }
+    if(this.vy>=0){
+      let landed:PetLandmark|undefined;
+      for(const lm of this.landmarks){
+        if(lm.id===this.target?.dropFrom || lm.y>floor)continue;
+        if(this.x>=lm.x+12 && this.x<=lm.x+lm.width-12 && prevY<=lm.y+6 && this.y>=lm.y){
+          if(!landed || lm.y<landed.y)landed=lm;
+        }
+      }
+      if(landed){
+        const impactVy=Math.max(this.vy,this.prevVy);
+        this.y=landed.y;this.vy=0;this.perchedId=landed.id;
+        this.injectLandingImpact(impactVy);
+        if(!this.wasGrounded && impactVy>LANDING_MIN_VY)this.depositPaw();
+        return;
+      }
+    }
+    if(this.y>=floor){
+      const impactVy=Math.max(this.vy,this.prevVy);
+      if(this.vy>180)this.depositPaw();
+      this.y=floor;this.vy=0;this.perchedId=null;
+      this.injectLandingImpact(impactVy);
     }
   }
 

@@ -520,6 +520,7 @@ struct MoveTarget {
     arrive_pose: Pose,
     age_ms: f64,
     hop_attempts: u8,
+    drop_from: Option<String>,
 }
 
 impl MoveTarget {
@@ -531,6 +532,7 @@ impl MoveTarget {
             arrive_pose,
             age_ms: 0.0,
             hop_attempts: 0,
+            drop_from: None,
         }
     }
 }
@@ -1377,7 +1379,7 @@ impl PetSimulationEngine {
         } else {
             let damping = if self.target.is_some() || self.toy.is_some() { 0.92 } else { 0.80 };
             self.vx *= damping_pow(damping, dt);
-            if self.vx.abs() < 3.0 {
+            if self.target.is_none() && self.vx.abs() < 3.0 {
                 self.vx = 0.0;
             }
         }
@@ -1751,15 +1753,12 @@ impl PetSimulationEngine {
         let dx = goal.x - self.x;
         let dy = goal.y - self.y;
         let dist_x = dx.abs();
-        if dist_x < 10.0 && dy.abs() < 12.0 {
-            let impact_vy = self.vy.max(self.prev_vy);
+        if dist_x < 2.0 && dy.abs() < 12.0 && self.is_grounded() && self.vy == 0.0 {
             self.x = goal.x;
             self.y = goal.y;
             self.vx = 0.0;
-            self.vy = 0.0;
             self.perched_id = goal.landmark_id;
             self.pose = goal.arrive_pose;
-            self.register_landing_impact(impact_vy);
             return;
         }
         if goal.age_ms > TARGET_TIMEOUT_MS {
@@ -1781,7 +1780,7 @@ impl PetSimulationEngine {
         };
         let desired_vx = dx.signum() * speed.min(dist_x * 4.0);
         self.vx += (desired_vx - self.vx) * (9.0 * dt).min(1.0);
-        if desired_vx.abs() > 4.0 {
+        if dist_x > 6.0 {
             self.facing = if desired_vx >= 0.0 { 1.0 } else { -1.0 };
         }
         // Hop upward when the goal ledge sits higher than our current elevation.
@@ -1800,13 +1799,14 @@ impl PetSimulationEngine {
                 return;
             }
             goal.hop_attempts = goal.hop_attempts.saturating_add(1);
+            goal.drop_from = None;
             self.perched_id = None;
             let needed = (2.0 * GRAVITY * (-dy + 28.0)).sqrt().clamp(240.0, MAX_JUMP_VY);
             self.vy = -needed;
             self.pose = Pose::Hop;
-        } else if dy > 24.0 && self.perched_id.is_some() && dist_x < 90.0 {
-            self.perched_id = None;
-            self.vy = -80.0;
+        } else if dy >= 12.0 && self.perched_id.is_some() && dist_x < 90.0 && self.vy == 0.0 {
+            // Fall through the departure ledge without catching it again on the next step.
+            goal.drop_from = self.perched_id.take();
         }
         self.target = Some(goal);
     }
@@ -1828,7 +1828,11 @@ impl PetSimulationEngine {
 
         if self.vy >= 0.0 {
             let mut landed: Option<(String, f64)> = None;
+            let drop_from = self.target.as_ref().and_then(|goal| goal.drop_from.as_deref());
             for lm in &self.landmarks {
+                if drop_from == Some(lm.id.as_str()) || lm.y > floor {
+                    continue;
+                }
                 let left = lm.x + 12.0;
                 let right = lm.x + lm.width - 12.0;
                 if self.x >= left && self.x <= right && prev_y <= lm.y + 6.0 && self.y >= lm.y {
@@ -1844,7 +1848,9 @@ impl PetSimulationEngine {
                 self.vy = 0.0;
                 self.perched_id = Some(id);
                 self.register_landing_impact(impact_vy);
-                self.deposit_pawprint();
+                if !self.was_grounded && impact_vy > LANDING_MIN_VY {
+                    self.deposit_pawprint();
+                }
                 return;
             }
         }
@@ -1863,7 +1869,7 @@ impl PetSimulationEngine {
 
     fn update_locomotion_pose(&mut self, prev_x: f64) {
         let step_dx = (self.x - prev_x).abs();
-        if self.is_grounded() && step_dx > 0.25 && self.morph < 0.45 {
+        if self.was_grounded && self.is_grounded() && step_dx > 0.25 && self.morph < 0.45 {
             self.walk_distance += step_dx;
             if self.walk_distance >= PAWPRINT_STEP_PX {
                 self.walk_distance = 0.0;
@@ -1875,9 +1881,9 @@ impl PetSimulationEngine {
         }
         if !self.is_grounded() {
             self.pose = if self.vy < 0.0 { Pose::Hop } else { Pose::Fall };
-        } else if self.vx.abs() > 125.0 {
+        } else if self.vx.abs() > 125.0 || (self.pose == Pose::Run && self.vx.abs() > 110.0) {
             self.pose = Pose::Run;
-        } else if self.vx.abs() > 14.0 {
+        } else if self.vx.abs() > 14.0 || (self.pose == Pose::Walk && self.vx.abs() > 8.0) {
             self.pose = Pose::Walk;
         } else if self.perched_id.is_some() {
             self.pose = Pose::Perch;
@@ -2445,7 +2451,7 @@ impl PetSimulationEngine {
     }
 
     fn is_grounded(&self) -> bool {
-        self.perched_id.is_some() || (self.y - self.floor_y()).abs() <= 1.0
+        self.perched_id.is_some() || (self.vy == 0.0 && (self.y - self.floor_y()).abs() <= 1.0)
     }
 
     fn floor_y(&self) -> f64 {

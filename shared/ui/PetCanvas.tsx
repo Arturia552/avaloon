@@ -373,6 +373,11 @@ function createPixelPlayback(){
       washCooldown=12*PIXEL_CAT_FPS;
     }
 
+    // Keep the support pose through tiny downward corrections at a ledge.
+    if(next==='jump' && (action!=='jump' || index>=23) && vy>=0 && vy<=60){
+      next=action==='walk' || action==='run' || action==='perch'?action:'idle';
+    }
+
     const atRest=pose==='idle' || pose==='perch';
     const petted=mood==='affectionate' && (prev.mood!==mood || (vy<-60 && prev.vy>=0));
     const proud=mood==='proud' && prev.mood!==mood;
@@ -391,7 +396,12 @@ function createPixelPlayback(){
       Math.abs(frame.vx)<3 && distance<0.5;
     resting=calm?resting+ticks:0;
     washCooldown-=ticks;
-    const impact=(frame.landingImpact??0)>(prev.landingImpact??0)+.08;
+    const touchdown=!reset && grounded && prev.grounded!==true && (
+      frame.landingImpact===undefined
+        ? action==='jump' && prev.vy>60
+        : frame.landingImpact>(prev.landingImpact??0)+.08
+    );
+    const recovering=action==='jump' && index>=23;
     let cursor=action===next?index+ticks:0;
     if(next==='jump' || (next==='celebrate' && !grounded)){
       // Vertical velocity drives the pose only. Both windows already follow frame.y.
@@ -405,9 +415,9 @@ function createPixelPlayback(){
     }else if(next==='nap'){
       // Loop the breathing portion until the engine actually wakes the cat.
       if(cursor>=75)cursor-=32;
-    }else if(canTurn && (action==='jump' || (!reset && impact))){
-      const landing=action==='jump' && index>=23?index+ticks*(moving?3:1):23;
-      if(landing<PIXEL_CAT_FRAMES.jump){
+    }else if(canTurn && (touchdown || recovering)){
+      const landing=touchdown?23:index+ticks*(moving?3:1);
+      if(landing<(moving?27:PIXEL_CAT_FRAMES.jump)){
         next='jump';
         cursor=landing;
       }

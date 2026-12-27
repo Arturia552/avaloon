@@ -320,13 +320,39 @@ export function PetStageOverlay(p:PetStageOverlayProps){
     return {left,top};
   });
 
+  const giftPillSize=signal({width:108,height:28});
+  let giftSide:'right'|'left'|'center'='right';
   const giftPillPos=computed(()=>{
-    const f=p.store.frame();
-    const w=Math.max(300,stageWidth());
-    const pillW=108;
-    const left=Math.max(space.sm,Math.min(w-pillW-space.sm,f.x+24));
-    const top=Math.max(space.sm,f.y-64);
-    return {left,top};
+    const {x,y}=p.store.frame();
+    const {width,height}=giftPillSize();
+    const insets=isMobile?safeArea():null;
+    const kb=isMobile?Math.max(0,p.keyboardHeight?.()??keyboardFrame().height):0;
+    const minLeft=(insets?.left??0)+space.sm;
+    const maxLeft=stageWidth()-(insets?.right??0)-space.sm-width;
+    const minTop=(insets?.top??0)+space.sm;
+    const maxTop=stageHeight()-(insets?.bottom??0)-kb-space.sm-height;
+
+    // Allow for the tail on either side and a small buffer before switching back.
+    const offset=56+space.sm;
+    const rightX=x+offset;
+    const leftX=x-offset-width;
+    const rightBuffer=giftSide==='right'?0:space.md;
+    const leftBuffer=giftSide==='center'?space.sm:0;
+    if(rightX+rightBuffer<=maxLeft)giftSide='right';
+    else if(leftX-leftBuffer>=minLeft)giftSide='left';
+    else giftSide='center';
+
+    const left=giftSide==='right'?rightX:giftSide==='left'?leftX:x-width/2;
+    let top=y-64;
+    if(giftSide==='center'){
+      const above=y-PET_SPRITE_ANCHOR_Y-space.sm-height;
+      const below=y+6+space.sm;
+      top=above>=minTop || above-minTop>=maxTop-below?above:below;
+    }
+    return {
+      left:Math.max(minLeft,Math.min(maxLeft,left)),
+      top:Math.max(minTop,Math.min(maxTop,top))
+    };
   });
 
   const activeOrb=computed(()=>{
@@ -579,27 +605,33 @@ export function PetStageOverlay(p:PetStageOverlayProps){
       </If>
 
       <If when={p.store.unackedGiftCount()>0 && p.store.focusMode()==='active' && !p.store.bubble()}>
-        <Button testID="pet-gift-pill"
-          accessibilityLabel={`猫灵叼回了 ${p.store.unackedGiftCount()} 张新纸条`}
-          activeStyle={pressScale()}
-          onPress={()=>{hapticSelection();p.store.openInteraction('gifts');}}
-          class={'flex-row items-center gap-1.5 px-2.5 py-1 rounded-full '+focusRingClass}
-          style={{
-            position:'absolute',
-            left:giftPillPos().left,
-            top:giftPillPos().top,
-            backgroundColor:withAlpha(color.paper,0.92),
-            borderWidth:1,
-            borderColor:color.tintAccentBorder,
-            boxShadow:softShadow(),
-            ...pressTransition(true),
-            pointerEvents:'auto'
+        <View style={{position:'absolute',left:giftPillPos().left,top:giftPillPos().top,pointerEvents:'box-none'}}
+          onLayout={e=>{
+            const {width,height}=e.bounds.size;
+            const prev=untracked(giftPillSize);
+            if(width>0 && height>0 && (width!==prev.width || height!==prev.height)){
+              giftPillSize.set({width,height});
+            }
           }}>
-          <Glyph name="skill" size={12} tone="lead"/>
-          <Text class={`${typeClass.micro} font-semibold text-foreground`} style={typeScale.micro}>
-            {`纸条 ${p.store.unackedGiftCount()}`}
-          </Text>
-        </Button>
+          <Button testID="pet-gift-pill"
+            accessibilityLabel={`猫灵叼回了 ${p.store.unackedGiftCount()} 张新纸条`}
+            activeStyle={pressScale()}
+            onPress={()=>{hapticSelection();p.store.openInteraction('gifts');}}
+            class={'flex-row items-center gap-1.5 px-2.5 py-1 rounded-full '+focusRingClass}
+            style={{
+              backgroundColor:withAlpha(color.paper,0.92),
+              borderWidth:1,
+              borderColor:color.tintAccentBorder,
+              boxShadow:softShadow(),
+              ...pressTransition(true),
+              pointerEvents:'auto'
+            }}>
+            <Glyph name="skill" size={12} tone="lead"/>
+            <Text class={`${typeClass.micro} font-semibold text-foreground`} style={typeScale.micro}>
+              {`纸条 ${p.store.unackedGiftCount()}`}
+            </Text>
+          </Button>
+        </View>
       </If>
     </View>
   </If>;
