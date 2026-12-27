@@ -811,7 +811,10 @@ fn session_closed_for_tasks(r: &Value) -> bool {
 }
 
 fn board_escalation_eligible(r: &Value) -> bool {
-    r["plan"].is_null() && !task_analysis_paused(r) && !session_closed_for_tasks(r)
+    r["plan"].is_null()
+        && r["question"].is_null()
+        && !task_analysis_paused(r)
+        && !session_closed_for_tasks(r)
 }
 
 pub(crate) fn refresh_meta(st: &State, path: &str) -> Result<Value> {
@@ -990,6 +993,10 @@ fn analysis_session(
     }
     if kind.is_board_escalation() {
         ensure!(r["plan"].is_null(), "当前已有待确认计划，公告板升级分析已停止");
+        ensure!(
+            r["question"].is_null(),
+            "当前已有待用户回答的问题，公告板升级分析已停止"
+        );
         ensure!(
             !session_closed_for_tasks(&r),
             "当前会话已进入交付或清理流程，公告板升级分析已停止"

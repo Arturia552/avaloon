@@ -1534,7 +1534,13 @@ impl Analysis {
         }
         db.execute(
             "UPDATE sessions SET analyzing=0,analysis=NULL,analysis_started_at=NULL,goal=CASE WHEN goal IN ('','新仓库会话') THEN coalesce(nullif(?,''),goal) ELSE goal END,question=CASE WHEN ? THEN question ELSE ? END WHERE id=?",
-            params![d.title.trim(), (awaiting_merge_command(r) && matches!(d.intent, Intent::Reply)), question, s],
+            params![
+                d.title.trim(),
+                (awaiting_merge_command(r) || self.kind.is_board_escalation())
+                    && matches!(d.intent, Intent::Reply),
+                question,
+                s
+            ],
         )?;
         if insert_message {
             let discussion = d.discussion.as_ref().map(|round| {

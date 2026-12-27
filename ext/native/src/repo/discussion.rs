@@ -1277,22 +1277,22 @@ pub(super) fn next_pending_analysis_with_native_queue(
         }
     }
 
-    let pending_escalation = st.read(|db| {
+    let has_pending_escalation = st.read(|db| {
         db.query_row(
-            "SELECT e.id, e.event FROM timeline e
-             JOIN sessions s ON s.id = e.requirement
-             WHERE e.requirement = ?1 AND e.task IS NULL
-               AND s.analyzing = 0
-               AND json_extract(e.event, '$.kind') = 'board_escalation'
-               AND json_extract(e.event, '$.status') = 'queued'
-             ORDER BY e.id ASC LIMIT 1",
+            "SELECT EXISTS(
+                 SELECT 1 FROM timeline e
+                 JOIN sessions s ON s.id = e.requirement
+                 WHERE e.requirement = ?1 AND e.task IS NULL
+                   AND s.analyzing = 0
+                   AND json_extract(e.event, '$.kind') = 'board_escalation'
+                   AND json_extract(e.event, '$.status') = 'queued'
+             )",
             [s],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Value>(1)?)),
+            |r| r.get::<_, bool>(0),
         )
-        .optional()
         .map_err(anyhow::Error::from)
     })?;
-    if let Some((event_id, event)) = pending_escalation {
+    if has_pending_escalation {
         let runtime = process::runtime()?;
         let token = id();
         let started = st.write(root, |db| {
@@ -1300,14 +1300,46 @@ pub(super) fn next_pending_analysis_with_native_queue(
             if r["analyzing"] == 1 {
                 return Ok(None);
             }
-            let eligible = board_escalation_eligible(&r) && r["rev"] == event["rev"];
-            if !eligible {
-                db.execute(
-                    "UPDATE timeline SET event = json_set(event, '$.status', 'skipped') WHERE id = ?",
-                    [event_id],
-                )?;
+            let queued: Vec<(i64, Value)> = db
+                .prepare_cached(
+                    "SELECT id, event FROM timeline
+                     WHERE requirement = ?1 AND task IS NULL
+                       AND json_extract(event, '$.kind') = 'board_escalation'
+                       AND json_extract(event, '$.status') = 'queued'
+                     ORDER BY id ASC",
+                )?
+                .query_map([s], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Value>(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if queued.is_empty() {
                 return Ok(None);
             }
+            let selected = {
+                let mut skip_stmt = db.prepare_cached(
+                    "UPDATE timeline SET event = json_set(event, '$.status', 'skipped') WHERE id = ?",
+                )?;
+                if !board_escalation_eligible(&r) {
+                    for (event_id, _) in &queued {
+                        skip_stmt.execute([event_id])?;
+                    }
+                    None
+                } else {
+                    let mut chosen = None;
+                    for (event_id, event) in queued {
+                        if r["rev"] != event["rev"] {
+                            skip_stmt.execute([event_id])?;
+                            continue;
+                        }
+                        chosen = Some((event_id, event));
+                        break;
+                    }
+                    chosen
+                }
+            };
+            let Some((event_id, event)) = selected else {
+                return Ok(None);
+            };
             let trigger = event["trigger"]
                 .as_str()
                 .map(str::trim)
@@ -1333,9 +1365,9 @@ pub(super) fn next_pending_analysis_with_native_queue(
                  WHERE id=?2",
                 params![token, event_id],
             )?;
-            Ok(Some((source, trigger, post_id)))
+            Ok(Some((event_id, source, trigger, post_id)))
         })?;
-        if let Some((source, trigger, post_id)) = started {
+        if let Some((event_id, source, trigger, post_id)) = started {
             coordinator::analyze(
                 st,
                 &runtime,

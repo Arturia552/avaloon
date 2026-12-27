@@ -290,6 +290,29 @@ impl Analysis {
                     [event_id],
                 )?;
             }
+            if matches!(
+                *self.kind,
+                AnalysisKind::Normal | AnalysisKind::PlanFromDiscussion
+            ) && context["targetTask"]["id"].is_null()
+            {
+                let seen_post_id = coord.snapshot.board_latest_post_id().max(
+                    board::cursor(db, &s, board::COORDINATOR_CURSOR_ID)?
+                        .map_or(0, |c| c.last_read_post_id),
+                );
+                if seen_post_id > 0 {
+                    db.execute(
+                        "UPDATE timeline
+                         SET event = json_set(event, '$.status', 'skipped')
+                         WHERE requirement = ?1 AND task IS NULL
+                           AND json_extract(event, '$.kind') = 'board_escalation'
+                           AND json_extract(event, '$.status') = 'queued'
+                           AND json_extract(event, '$.trigger') = 'mention'
+                           AND json_extract(event, '$.postId') IS NOT NULL
+                           AND CAST(json_extract(event, '$.postId') AS INTEGER) <= ?2",
+                        params![s, seen_post_id],
+                    )?;
+                }
+            }
             let pending_target = st.consume_native_interrupt_target(&s, &self.cancel);
             if let Err(e) = usage::record_analysis(
                 db,

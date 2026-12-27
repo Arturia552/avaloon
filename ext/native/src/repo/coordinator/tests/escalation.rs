@@ -267,3 +267,415 @@ fn board_escalation_supports_intervene_task_change_clarify_and_forbids_merge() -
     })?;
     Ok(())
 }
+
+fn create_coordinator_mention_post(
+    db: &Connection,
+    session_id: &str,
+    rev: i64,
+    body: &str,
+) -> Result<i64> {
+    Ok(board::create_post(
+        db,
+        &board::BoardPostInput {
+            requirement: session_id.to_owned(),
+            rev: Some(rev),
+            author_kind: board::BoardAuthorKind::System,
+            author_task_id: None,
+            author_key: String::new(),
+            author_attempt: None,
+            kind: board::BoardPostKind::Handoff,
+            body: body.to_owned(),
+            mentions: vec![board::COORDINATOR_KEY.to_owned()],
+            reply_to: None,
+            supersedes: None,
+            pinned: false,
+        },
+        &board::BoardCircuitLimits::default(),
+    )?
+    .id)
+}
+
+#[test]
+fn board_escalation_suppressed_while_session_question_pending() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let calls = Arc::clone(&calls);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock = Some(Box::new(move |_, _, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("unexpected coordinator call while question is pending")
+        }));
+    }
+
+    let question = json!({
+        "mode": "single",
+        "prompt": "请选择方案",
+        "options": ["方案 A", "方案 B"],
+        "recommendedIndex": 0,
+        "recommendation": "更稳妥"
+    });
+    let post_id = st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,question)
+             VALUES('s_q_block',?,'待答问题拦截测试','running',1,'main','',?2)",
+            params![&root, question.to_string()],
+        )?;
+        create_coordinator_mention_post(db, "s_q_block", 1, "交接完成 @coordinator")
+    })?;
+
+    assert!(!enqueue_board_escalation(
+        &st,
+        &root,
+        "s_q_block",
+        "mention",
+        Some(post_id)
+    )?);
+    assert!(!enqueue_board_escalation(
+        &st,
+        &root,
+        "s_q_block",
+        "watchdog_l2",
+        None
+    )?);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    st.read(|db| {
+        let sess = crate::repo::session(db, "s_q_block")?;
+        assert_eq!(sess["analyzing"], 0);
+        assert_eq!(sess["question"]["prompt"], "请选择方案");
+        let escalation_count: i64 = db.query_row(
+            "SELECT count(*) FROM timeline
+             WHERE requirement = 's_q_block' AND task IS NULL
+               AND json_extract(event, '$.kind') = 'board_escalation'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(escalation_count, 0);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn queued_board_escalation_skipped_when_normal_turn_sets_question() -> Result<()> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let calls = Arc::clone(&calls);
+        let release_rx = Arc::clone(&release_rx);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock = Some(Box::new(move |_, _, _| {
+            let idx = calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(idx, 0, "queued escalation must not start after clarify");
+            ready_tx.send(()).expect("signal normal turn ready");
+            release_rx
+                .lock()
+                .expect("release lock poisoned")
+                .recv_timeout(WAIT)
+                .expect("wait for release signal");
+            Ok(json!({
+                "intent": "clarify",
+                "title": "请确认方案",
+                "message": "请先选择目标方案",
+                "question": {
+                    "mode": "single",
+                    "prompt": "请选择继续方式",
+                    "options": ["按方案 A 继续", "先暂停"],
+                    "recommendedIndex": 0,
+                    "recommendation": "改动更小"
+                },
+                "fullTest": false,
+                "reviewTests": false,
+                "tasks": [],
+                "fanOut": [],
+                "boardPosts": []
+            })
+            .to_string())
+        }));
+    }
+
+    let source = st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,analyzing,analysis)
+             VALUES('s_q_skip',?,'澄清后跳过升级测试','running',1,'main','',1,'tok-clarify')",
+            [&root],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,analysis_state)
+             VALUES('s_q_skip','user','请给方案选项','running')",
+            [],
+        )?;
+        Ok(db.last_insert_rowid())
+    })?;
+
+    let runtime = crate::process::runtime()?;
+    analyze(
+        &st,
+        &runtime,
+        "s_q_skip".into(),
+        root.clone(),
+        "tok-clarify".into(),
+        source,
+        AnalysisKind::Normal,
+    );
+
+    ready_rx
+        .recv_timeout(WAIT)
+        .expect("normal turn should reach mock provider");
+    let post_id = st.write(&root, |db| {
+        create_coordinator_mention_post(db, "s_q_skip", 1, "并行产物已更新 @coordinator")
+    })?;
+    assert!(enqueue_board_escalation(
+        &st,
+        &root,
+        "s_q_skip",
+        "mention",
+        Some(post_id)
+    )?);
+    st.read(|db| {
+        let status: String = db.query_row(
+            "SELECT json_extract(event, '$.status') FROM timeline
+             WHERE requirement = 's_q_skip' AND task IS NULL
+               AND json_extract(event, '$.kind') = 'board_escalation'
+               AND json_extract(event, '$.postId') = ?1",
+            [post_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(status, "queued");
+        Ok(())
+    })?;
+
+    release_tx.send(()).expect("release normal turn");
+    st.drain("s_q_skip");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let sess = crate::repo::session(db, "s_q_skip")?;
+        assert_eq!(sess["analyzing"], 0);
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        assert_eq!(sess["question"]["prompt"], "请选择继续方式");
+        let status: String = db.query_row(
+            "SELECT json_extract(event, '$.status') FROM timeline
+             WHERE requirement = 's_q_skip' AND task IS NULL
+               AND json_extract(event, '$.kind') = 'board_escalation'
+               AND json_extract(event, '$.postId') = ?1",
+            [post_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(status, "skipped");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn covered_mention_escalation_is_skipped_while_newer_mention_still_dequeues() -> Result<()> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_string_lossy().into_owned();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    let mut st = State::open(&tmp.path().join("state"))?;
+    {
+        let calls = Arc::clone(&calls);
+        let release_rx = Arc::clone(&release_rx);
+        Arc::get_mut(&mut st)
+            .expect("fresh state is unique")
+            .agent
+            .mock = Some(Box::new(move |_, invocation, _| {
+            let idx = calls.fetch_add(1, Ordering::SeqCst);
+            match idx {
+                0 => Ok(json!({
+                    "intent": "reply",
+                    "title": "正常轮次覆盖旧提及",
+                    "message": "已读取最新公告板并回复",
+                    "question": null,
+                    "fullTest": false,
+                    "reviewTests": false,
+                    "tasks": [],
+                    "fanOut": [],
+                    "boardPosts": []
+                })
+                .to_string()),
+                1 => {
+                    ready_tx.send(()).expect("signal second normal turn ready");
+                    release_rx
+                        .lock()
+                        .expect("release lock poisoned")
+                        .recv_timeout(WAIT)
+                        .expect("wait for release signal");
+                    Ok(json!({
+                        "intent": "reply",
+                        "title": "第二轮正常回复",
+                        "message": "第二轮结束前产生的新帖未包含在快照中",
+                        "question": null,
+                        "fullTest": false,
+                        "reviewTests": false,
+                        "tasks": [],
+                        "fanOut": [],
+                        "boardPosts": []
+                    })
+                    .to_string())
+                }
+                2 => {
+                    assert!(
+                        invocation.prompt.contains("新帖触发升级"),
+                        "dequeued escalation should inspect the newer post"
+                    );
+                    Ok(json!({
+                        "intent": "reply",
+                        "title": "处理新提及升级",
+                        "message": "已处理新公告板提及",
+                        "question": null,
+                        "fullTest": false,
+                        "reviewTests": false,
+                        "tasks": [],
+                        "fanOut": [],
+                        "boardPosts": []
+                    })
+                    .to_string())
+                }
+                other => anyhow::bail!("unexpected coordinator call #{other}"),
+            }
+        }));
+    }
+
+    let old_post_id = st.write(&root, |db| {
+        db.execute("INSERT INTO projects VALUES(?)", [&root])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,state,rev,branch,base,analyzing,analysis)
+             VALUES('s_cov',?,'覆盖旧提及测试','running',1,'main','',1,'tok-prev')",
+            [&root],
+        )?;
+        create_coordinator_mention_post(db, "s_cov", 1, "旧交接帖 @coordinator")
+    })?;
+    assert!(enqueue_board_escalation(
+        &st,
+        &root,
+        "s_cov",
+        "mention",
+        Some(old_post_id)
+    )?);
+    // Simulate previous turn ending without draining the queued escalation.
+    st.write(&root, |db| {
+        db.execute(
+            "UPDATE sessions SET analyzing=0, analysis=NULL WHERE id='s_cov'",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    run_scripted_turn(&st, &root, "s_cov", "tok-normal-1", "请继续说明")?;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    st.read(|db| {
+        let sess = crate::repo::session(db, "s_cov")?;
+        assert_eq!(sess["analyzing"], 0);
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        let old_status: String = db.query_row(
+            "SELECT json_extract(event, '$.status') FROM timeline
+             WHERE requirement = 's_cov' AND task IS NULL
+               AND json_extract(event, '$.kind') = 'board_escalation'
+               AND json_extract(event, '$.postId') = ?1",
+            [old_post_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(old_status, "skipped");
+        Ok(())
+    })?;
+
+    let source2 = st.write(&root, |db| {
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,analysis_state)
+             VALUES('s_cov','user','第二轮提问','running')",
+            [],
+        )?;
+        let src = db.last_insert_rowid();
+        db.execute(
+            "UPDATE sessions SET analyzing=1, analysis='tok-normal-2', error=NULL WHERE id='s_cov'",
+            [],
+        )?;
+        Ok(src)
+    })?;
+    let runtime = crate::process::runtime()?;
+    analyze(
+        &st,
+        &runtime,
+        "s_cov".into(),
+        root.clone(),
+        "tok-normal-2".into(),
+        source2,
+        AnalysisKind::Normal,
+    );
+
+    ready_rx
+        .recv_timeout(WAIT)
+        .expect("second normal turn should reach mock provider");
+    let new_post_id = st.write(&root, |db| {
+        create_coordinator_mention_post(db, "s_cov", 1, "新帖触发升级 @coordinator")
+    })?;
+    assert!(new_post_id > old_post_id);
+    assert!(enqueue_board_escalation(
+        &st,
+        &root,
+        "s_cov",
+        "mention",
+        Some(new_post_id)
+    )?);
+    release_tx.send(()).expect("release second normal turn");
+    st.drain("s_cov");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    st.read(|db| {
+        let sess = crate::repo::session(db, "s_cov")?;
+        assert_eq!(sess["analyzing"], 0);
+        assert!(sess["error"].is_null(), "{}", sess["error"]);
+        let new_status: String = db.query_row(
+            "SELECT json_extract(event, '$.status') FROM timeline
+             WHERE requirement = 's_cov' AND task IS NULL
+               AND json_extract(event, '$.kind') = 'board_escalation'
+               AND json_extract(event, '$.postId') = ?1",
+            [new_post_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(new_status, "completed");
+        Ok(())
+    })?;
+    Ok(())
+}
