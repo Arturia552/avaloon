@@ -19,6 +19,7 @@ export type PixelCatOptions={
   anchorY:number;
   facing:number;
   scale?:number;
+  dpr?:number;
   alpha?:number;
   dark?:boolean;
   useLift?:boolean;
@@ -550,7 +551,14 @@ export function createPixelCatRenderer(){
     }
 
     const {paths,top,pose:p}=cached;
-    const scale=max(1,round(opts.scale??2));
+    const hasDpr=typeof opts.dpr==='number' && Number.isFinite(opts.dpr) && opts.dpr>0;
+    const rawScale=typeof opts.scale==='number' && Number.isFinite(opts.scale) && opts.scale>0
+      ? opts.scale
+      : 1;
+    // Align scale and anchor to physical pixels when dpr is known so rows have no seams.
+    const scale=hasDpr?max(1,round(rawScale*opts.dpr!))/opts.dpr!:rawScale;
+    const anchorX=hasDpr?round(opts.anchorX*opts.dpr!)/opts.dpr!:round(opts.anchorX);
+    const anchorY=hasDpr?round(opts.anchorY*opts.dpr!)/opts.dpr!:round(opts.anchorY);
     const lift=opts.useLift===false?0:p.lift;
     const light=!opts.dark;
     const dot:Dot=(x,y,w,h,color)=>{
@@ -559,7 +567,7 @@ export function createPixelCatRenderer(){
     };
     cx.save();
     cx.globalAlpha=alpha;
-    cx.translate(round(opts.anchorX),round(opts.anchorY));
+    cx.translate(anchorX,anchorY);
     cx.scale(scale,scale);
     const showShadow=action!=='dragged' && !(action==='jump' && opts.useLift===false && p.lift>0);
     if(opts.shadow??showShadow)shadow(dot,round(lift),light);

@@ -50,9 +50,7 @@ import {
   withAlpha
 } from '../../shared/ui';
 import {
-  PET_SPRITE_ANCHOR_X,
-  PET_SPRITE_ANCHOR_Y,
-  PET_SPRITE_SIZE,
+  getPetSpriteMetrics,
   PetMiniAvatar,
   PetSprite,
   PetTrailCanvas
@@ -82,8 +80,6 @@ export type PetFloatingWindowProps={
 };
 
 const FALLBACK_WORK_AREA:Bounds={origin:{x:0,y:0},size:{width:1280,height:720}};
-const HITBOX_W=72;
-const HITBOX_H=70;
 const WISP_HIT_SIZE=24;
 const ORB_HIT_SIZE=36;
 const CARD_MAX_W=284;
@@ -255,7 +251,12 @@ export function returnPetToMainWindow(
   }
 }
 
-function computeMiniWhisperBounds(area:Bounds,catLocalX:number,catLocalY:number):Bounds{
+function computeMiniWhisperBounds(
+  area:Bounds,
+  catLocalX:number,
+  catLocalY:number,
+  offsetY=getPetSpriteMetrics({isMobile:false}).miniWhisperOffsetY
+):Bounds{
   const w=Math.min(MINI_WHISPER_W,Math.max(240,area.size.width-24));
   const h=Math.min(MINI_WHISPER_H,Math.max(200,area.size.height-24));
   const minX=area.origin.x+12;
@@ -265,7 +266,7 @@ function computeMiniWhisperBounds(area:Bounds,catLocalX:number,catLocalY:number)
   const catScreenX=area.origin.x+catLocalX;
   const catScreenY=area.origin.y+catLocalY;
   const preferredX=clamp(catScreenX-w*0.5,minX,maxX);
-  const aboveY=catScreenY-h-76;
+  const aboveY=catScreenY-h-offsetY;
   const preferredY=aboveY>=minY
     ? aboveY
     : clamp(catScreenY-h*0.5-24,minY,maxY);
@@ -279,12 +280,13 @@ function computeMiniWhisperBounds(area:Bounds,catLocalX:number,catLocalY:number)
 export function PetFloatingWindow(p:PetFloatingWindowProps){
   let overlayWin:WindowRef|undefined;
   let miniWhisperWin:WindowRef|undefined;
+  const spriteMetrics=computed(()=>getPetSpriteMetrics({isMobile:false}));
   const localDisplayId=signal<string|null>(null);
   const activeDisplayId=p.activeDisplayId??localDisplayId;
   const localMiniWhisperOpen=signal(false);
   const miniWhisperOpen=p.miniWhisperOpen??localMiniWhisperOpen;
   const miniWhisperInput=signal('');
-  const miniWhisperBounds=signal<Bounds>(computeMiniWhisperBounds(FALLBACK_WORK_AREA,960,640));
+  const miniWhisperBounds=signal<Bounds>(computeMiniWhisperBounds(FALLBACK_WORK_AREA,960,640,untracked(spriteMetrics).miniWhisperOffsetY));
   const dragging=signal(false);
   const orbDragging=signal(false);
   let dragStartX=0;
@@ -325,7 +327,7 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
     p.onDismissAttention?.();
     const area=untracked(workArea);
     const frame=untracked(p.store.frame);
-    miniWhisperBounds.set(computeMiniWhisperBounds(area,frame.x,frame.y));
+    miniWhisperBounds.set(computeMiniWhisperBounds(area,frame.x,frame.y,untracked(spriteMetrics).miniWhisperOffsetY));
     miniWhisperOpen.set(true);
   }
 
@@ -575,9 +577,10 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
   effect(()=>{
     if(!miniWhisperVisible())return;
     const area=workArea();
+    const offsetY=spriteMetrics().miniWhisperOffsetY;
     untracked(()=>{
       const frame=untracked(p.store.frame);
-      const bounds=computeMiniWhisperBounds(area,frame.x,frame.y);
+      const bounds=computeMiniWhisperBounds(area,frame.x,frame.y,offsetY);
       miniWhisperBounds.set(bounds);
       miniWhisperWin?.setBounds(bounds);
       miniWhisperWin?.set({capture:!untracked(p.store.hideInCapture)});
@@ -860,18 +863,20 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
 
   const cardPos=computed(()=>{
     const f=p.store.frame();
+    const m=spriteMetrics();
     const w=Math.max(320,workArea().size.width);
     const left=clamp(f.x-CARD_MAX_W*0.5,space.md,Math.max(space.md,w-CARD_MAX_W-space.md));
-    const top=Math.max(space.md,f.y-136);
+    const top=Math.max(space.md,f.y-m.floatingCardOffsetY);
     return {left,top};
   });
 
   const toyStopPos=computed(()=>{
     const f=p.store.frame();
+    const m=spriteMetrics();
     const w=Math.max(320,workArea().size.width);
     const pillW=88;
     const left=clamp(f.x-pillW*0.5,space.md,Math.max(space.md,w-pillW-space.md));
-    const top=Math.max(space.md,f.y-88);
+    const top=Math.max(space.md,f.y-m.toyStopOffsetY);
     return {left,top};
   });
 
@@ -978,14 +983,15 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
       <View accessible={false}
         style={{
           position:'absolute',
-          left:p.store.frame().x-PET_SPRITE_ANCHOR_X,
-          top:p.store.frame().y-PET_SPRITE_ANCHOR_Y,
-          width:PET_SPRITE_SIZE,
-          height:PET_SPRITE_SIZE,
+          left:p.store.frame().x-spriteMetrics().anchorX,
+          top:p.store.frame().y-spriteMetrics().anchorY,
+          width:spriteMetrics().size,
+          height:spriteMetrics().size,
           pointerEvents:'none'
         }}>
         <PetSprite
           frame={p.store.frame}
+          metrics={spriteMetrics}
           accessories={p.store.equippedAccessories}
           languageHint={()=>p.store.impression()?.languageHint??''}
           paused={()=>!windowOpen()}
@@ -1002,10 +1008,10 @@ export function PetFloatingWindow(p:PetFloatingWindowProps){
         {...panResponder.panHandlers}
         style={{
           position:'absolute',
-          left:p.store.frame().x-HITBOX_W*0.5,
-          top:p.store.frame().y-HITBOX_H+6,
-          width:HITBOX_W,
-          height:HITBOX_H,
+          left:p.store.frame().x-spriteMetrics().hitboxW*0.5,
+          top:p.store.frame().y-spriteMetrics().hitboxH+spriteMetrics().hitboxBottomOffset,
+          width:spriteMetrics().hitboxW,
+          height:spriteMetrics().hitboxH,
           pointerEvents:'auto'
         }}/>
 

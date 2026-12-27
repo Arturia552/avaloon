@@ -112,7 +112,7 @@ fn shade(uv: vec2f) -> vec4f {
 `;
 
 export type PetAuroraShaderProps={
-  size:number;
+  size:number|(()=>number);
   auraKind:()=>PetAuraKind;
   intensity:()=>number;
   morph:()=>number;
@@ -152,20 +152,25 @@ export function PetAuroraShader(p:PetAuroraShaderProps){
     darkVal.set(dark);
   });
 
+  const size=()=>{
+    const raw=typeof p.size==='function'?p.size():p.size;
+    return Number.isFinite(raw) && raw>0?raw:1;
+  };
   const isPaused=()=>Boolean(p.paused?.()) || lifecycle()!=='active' || reduceMotion() || !isMotionActive();
   const useGpuShader=()=>shadersAvailable() && !shaderFailed() && !reduceMotion();
 
   return <If when={useGpuShader()} else={
     <Canvas accessible={false}
-      style={{position:'absolute',left:0,top:0,width:p.size,height:p.size,pointerEvents:'none'}}
+      style={{position:'absolute',left:0,top:0,width:size(),height:size(),pointerEvents:'none'}}
       draw={cx=>{
         const alpha=Math.max(0,Math.min(1,p.intensity()));
         if(alpha<=0.02)return;
+        const s=size();
         const kind=p.auraKind();
-        const cxMid=p.size*0.5;
-        const cyMid=p.size*0.52;
+        const cxMid=s*0.5;
+        const cyMid=s*0.52;
         const baseColor=fallbackAuraColor(kind);
-        const radiusOuter=p.size*(0.32+p.morph()*0.1);
+        const radiusOuter=s*(0.32+p.morph()*0.1);
         cx.save();
         cx.beginPath();
         cx.arc(cxMid,cyMid,radiusOuter,0,Math.PI*2);
@@ -190,6 +195,6 @@ export function PetAuroraShader(p:PetAuroraShaderProps){
         dark_mode:darkVal
       }}
       onError={()=>{shaderFailed.set(true);}}
-      style={{position:'absolute',left:0,top:0,width:p.size,height:p.size,pointerEvents:'none'}}/>
+      style={{position:'absolute',left:0,top:0,width:size(),height:size(),pointerEvents:'none'}}/>
   </If>;
 }

@@ -43,9 +43,7 @@ import {
   withAlpha
 } from '../../shared/ui';
 import {
-  PET_SPRITE_ANCHOR_X,
-  PET_SPRITE_ANCHOR_Y,
-  PET_SPRITE_SIZE,
+  getPetSpriteMetrics,
   PetSprite,
   PetTrailCanvas
 } from '../../shared/ui/PetCanvas';
@@ -62,8 +60,6 @@ export type PetStageOverlayProps={
   onToggleEscape?:()=>void;
 };
 
-const HITBOX_W=72;
-const HITBOX_H=70;
 const WISP_HIT_SIZE=24;
 const ORB_HIT_SIZE=38;
 const BUBBLE_MAX_W=272;
@@ -129,6 +125,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
   const isSuspended=computed(()=>Boolean(p.suspended?.()));
   const active=computed(()=>p.store.visible() && !isSuspended());
   const isMobile=!platform.desktop;
+  const spriteMetrics=computed(()=>getPetSpriteMetrics({isMobile}));
 
   effect(()=>{
     const w=stageWidth();
@@ -313,10 +310,11 @@ export function PetStageOverlay(p:PetStageOverlayProps){
 
   const bubblePos=computed(()=>{
     const f=p.store.frame();
+    const m=spriteMetrics();
     const w=Math.max(300,stageWidth());
     const minTop=(isMobile?safeArea().top:0)+space.sm;
     const left=Math.max(space.sm,Math.min(w-BUBBLE_MAX_W-space.sm,f.x-BUBBLE_MAX_W*0.5));
-    const top=Math.max(minTop,f.y-126);
+    const top=Math.max(minTop,f.y-m.bubbleOffsetY);
     return {left,top};
   });
 
@@ -324,6 +322,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
   let giftSide:'right'|'left'|'center'='right';
   const giftPillPos=computed(()=>{
     const {x,y}=p.store.frame();
+    const m=spriteMetrics();
     const {width,height}=giftPillSize();
     const insets=isMobile?safeArea():null;
     const kb=isMobile?Math.max(0,p.keyboardHeight?.()??keyboardFrame().height):0;
@@ -333,7 +332,7 @@ export function PetStageOverlay(p:PetStageOverlayProps){
     const maxTop=stageHeight()-(insets?.bottom??0)-kb-space.sm-height;
 
     // Allow for the tail on either side and a small buffer before switching back.
-    const offset=56+space.sm;
+    const offset=m.sideClearance+space.sm;
     const rightX=x+offset;
     const leftX=x-offset-width;
     const rightBuffer=giftSide==='right'?0:space.md;
@@ -343,10 +342,10 @@ export function PetStageOverlay(p:PetStageOverlayProps){
     else giftSide='center';
 
     const left=giftSide==='right'?rightX:giftSide==='left'?leftX:x-width/2;
-    let top=y-64;
+    let top=y-m.giftPillOffsetY;
     if(giftSide==='center'){
-      const above=y-PET_SPRITE_ANCHOR_Y-space.sm-height;
-      const below=y+6+space.sm;
+      const above=y-m.visualHeight-space.sm-height;
+      const below=y+m.hitboxBottomOffset+space.sm;
       top=above>=minTop || above-minTop>=maxTop-below?above:below;
     }
     return {
@@ -416,14 +415,15 @@ export function PetStageOverlay(p:PetStageOverlayProps){
       <View accessible={false}
         style={{
           position:'absolute',
-          left:p.store.frame().x-PET_SPRITE_ANCHOR_X,
-          top:p.store.frame().y-PET_SPRITE_ANCHOR_Y,
-          width:PET_SPRITE_SIZE,
-          height:PET_SPRITE_SIZE,
+          left:p.store.frame().x-spriteMetrics().anchorX,
+          top:p.store.frame().y-spriteMetrics().anchorY,
+          width:spriteMetrics().size,
+          height:spriteMetrics().size,
           pointerEvents:'none'
         }}>
         <PetSprite
           frame={p.store.frame}
+          metrics={spriteMetrics}
           accessories={p.store.equippedAccessories}
           languageHint={()=>p.store.impression()?.languageHint??''}
           feedHover={feedHover}
@@ -448,10 +448,10 @@ export function PetStageOverlay(p:PetStageOverlayProps){
         {...panResponder.panHandlers}
         style={{
           position:'absolute',
-          left:p.store.frame().x-HITBOX_W*0.5,
-          top:p.store.frame().y-HITBOX_H+6,
-          width:HITBOX_W,
-          height:HITBOX_H,
+          left:p.store.frame().x-spriteMetrics().hitboxW*0.5,
+          top:p.store.frame().y-spriteMetrics().hitboxH+spriteMetrics().hitboxBottomOffset,
+          width:spriteMetrics().hitboxW,
+          height:spriteMetrics().hitboxH,
           pointerEvents:'auto'
         }}/>
 

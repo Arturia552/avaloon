@@ -3,8 +3,11 @@ import {
   Path2D,
   View,
   colorScheme,
+  computed,
   effect,
   lifecycle,
+  pixelRatio,
+  platform,
   reduceMotion,
   untracked,
   type CanvasRenderingContext2D
@@ -27,12 +30,97 @@ const starPath=new Path2D(iconDefs.skill.d);
 const headPoints=brandPaths.head.match(/\d+/g)!.map(Number);
 const TAU=Math.PI*2;
 
-export const PET_SPRITE_SIZE=152;
-export const PET_SPRITE_ANCHOR_X=PET_SPRITE_SIZE*0.5;
-export const PET_SPRITE_ANCHOR_Y=108;
-const PET_AURORA_SIZE=128;
-const PET_AURORA_LEFT=PET_SPRITE_ANCHOR_X-PET_AURORA_SIZE*0.5;
-const PET_AURORA_TOP=PET_SPRITE_ANCHOR_Y-PET_AURORA_SIZE*0.75;
+const MOBILE_TARGET_SCALE=1.05;
+const DESKTOP_TARGET_SCALE=1.3;
+const SPRITE_SOURCE_SIZE=76;
+const SPRITE_SOURCE_ANCHOR_Y=54;
+const AURORA_SOURCE_SIZE=64;
+const VISUAL_SOURCE_HEIGHT=42;
+const SIDE_CLEARANCE_SOURCE=28;
+
+export type PetSpriteMetrics={
+  scale:number;
+  dpr:number;
+  size:number;
+  anchorX:number;
+  anchorY:number;
+  auroraSize:number;
+  auroraLeft:number;
+  auroraTop:number;
+  hitboxW:number;
+  hitboxH:number;
+  hitboxBottomOffset:number;
+  visualHeight:number;
+  sideClearance:number;
+  bubbleOffsetY:number;
+  floatingCardOffsetY:number;
+  giftPillOffsetY:number;
+  toyStopOffsetY:number;
+  miniWhisperOffsetY:number;
+};
+
+function sanitizeDpr(raw?:number):number{
+  return typeof raw==='number' && Number.isFinite(raw) && raw>0?raw:1;
+}
+
+function readPixelRatio():number{
+  return typeof pixelRatio==='function'?sanitizeDpr(pixelRatio()):1;
+}
+
+export function resolvePetPixelScale(isMobile:boolean,dpr?:number):number{
+  const ratio=dpr===undefined?readPixelRatio():sanitizeDpr(dpr);
+  const target=isMobile?MOBILE_TARGET_SCALE:DESKTOP_TARGET_SCALE;
+  return Math.max(1,Math.round(target*ratio))/ratio;
+}
+
+export function getPetSpriteMetrics(opts?:{
+  isMobile?:boolean;
+  scale?:number;
+  dpr?:number;
+}):PetSpriteMetrics{
+  const isMobile=opts?.isMobile??!platform.desktop;
+  const dpr=opts?.dpr===undefined?readPixelRatio():sanitizeDpr(opts.dpr);
+  const rawScale=typeof opts?.scale==='number' && Number.isFinite(opts.scale) && opts.scale>0
+    ? opts.scale
+    : resolvePetPixelScale(isMobile,dpr);
+  const scale=Math.max(1,Math.round(rawScale*dpr))/dpr;
+  const size=Math.ceil(SPRITE_SOURCE_SIZE*scale);
+  const anchorX=size*0.5;
+  const anchorY=Math.round(SPRITE_SOURCE_ANCHOR_Y*scale);
+  const auroraSize=Math.round(AURORA_SOURCE_SIZE*scale);
+  const auroraLeft=anchorX-auroraSize*0.5;
+  const auroraTop=anchorY-auroraSize*0.75;
+  const hitboxW=Math.max(isMobile?48:44,Math.round(40*scale));
+  const hitboxH=Math.max(isMobile?46:44,Math.round(42*scale));
+  const hitboxBottomOffset=Math.max(4,Math.round(3*scale));
+  const visualHeight=Math.round(VISUAL_SOURCE_HEIGHT*scale);
+  const sideClearance=Math.round(SIDE_CLEARANCE_SOURCE*scale);
+  return {
+    scale,
+    dpr,
+    size,
+    anchorX,
+    anchorY,
+    auroraSize,
+    auroraLeft,
+    auroraTop,
+    hitboxW,
+    hitboxH,
+    hitboxBottomOffset,
+    visualHeight,
+    sideClearance,
+    bubbleOffsetY:visualHeight+44,
+    floatingCardOffsetY:visualHeight+52,
+    giftPillOffsetY:Math.round(34*scale),
+    toyStopOffsetY:visualHeight+8,
+    miniWhisperOffsetY:visualHeight+12
+  };
+}
+
+const DEFAULT_METRICS=getPetSpriteMetrics({isMobile:false,scale:1,dpr:1});
+export const PET_SPRITE_SIZE=DEFAULT_METRICS.size;
+export const PET_SPRITE_ANCHOR_X=DEFAULT_METRICS.anchorX;
+export const PET_SPRITE_ANCHOR_Y=DEFAULT_METRICS.anchorY;
 
 function canAnimate(allowBackground=false):boolean{
   return !reduceMotion() && (allowBackground || lifecycle()==='active') && isMotionActive();
@@ -315,10 +403,11 @@ export type PetSpriteProps={
   feedHover?:()=>boolean;
   paused?:()=>boolean;
   resetKey?:()=>string|number|null|undefined;
+  metrics?:()=>PetSpriteMetrics;
+  isMobile?:boolean;
   allowBackground?:boolean;
 };
 
-const PIXEL_SCALE=2;
 const TURN_FRAMES=PIXEL_CAT_FRAMES.turn/2;
 const STILL_FRAME:Record<PixelCatAction,number>={
   idle:0,perch:0,walk:4,run:2,turn:0,jump:16,wash:19,nap:47,celebrate:4,
@@ -350,8 +439,9 @@ function createPixelPlayback(){
   let resting=0;
   let washCooldown=12*PIXEL_CAT_FPS;
 
-  return (frame:PetFrameSnapshot,now:number,reduced:boolean)=>{
+  return (frame:PetFrameSnapshot,now:number,reduced:boolean,scale:number)=>{
     const {pose,mood,x,y,vy}=frame;
+    const pixelScale=scale>0?scale:1;
     const grounded=frame.grounded??(pose!=='hop' && pose!=='fall' && pose!=='dragged' && pose!=='orb');
     let next=pixelAction(frame,grounded);
     const facing=frame.facing<0?-1:1;
@@ -390,7 +480,7 @@ function createPixelPlayback(){
     // Mirror the first half of the turn clip. Reverse its progress on a quick second turn.
     if(!canTurn || pat>0)turn=TURN_FRAMES;
     else if(!reset && (prev.facing<0)!==(facing<0))turn=TURN_FRAMES-turn;
-    else turn=Math.min(TURN_FRAMES,turn+Math.max(ticks,distance*TURN_FRAMES/(16*PIXEL_SCALE)));
+    else turn=Math.min(TURN_FRAMES,turn+Math.max(ticks,distance*TURN_FRAMES/(16*pixelScale)));
 
     const calm=idle && atRest && mood==='calm' && !frame.toy && turn===TURN_FRAMES &&
       Math.abs(frame.vx)<3 && distance<0.5;
@@ -427,7 +517,7 @@ function createPixelPlayback(){
     }else if(moving){
       // The planted foot moves eight source pixels in eight walk or four run frames.
       const phase=action==='walk' || action==='run'?index/PIXEL_CAT_FRAMES[action]:0;
-      cursor=phase*PIXEL_CAT_FRAMES[next]+distance/(PIXEL_SCALE*(next==='run'?2:1));
+      cursor=phase*PIXEL_CAT_FRAMES[next]+distance/(pixelScale*(next==='run'?2:1));
     }else if(action==='nap' && idle && !pat && index>=17 && index+ticks<PIXEL_CAT_FRAMES.nap){
       next='nap';
       cursor=Math.max(75,index+ticks);
@@ -456,6 +546,7 @@ function createPixelPlayback(){
 
 export function PetSprite(p:PetSpriteProps){
   const drawCat=createPixelCatRenderer();
+  const metrics=computed(()=>p.metrics?p.metrics():getPetSpriteMetrics({isMobile:p.isMobile}));
   let playback=createPixelPlayback();
   let lastResetKey=untracked(()=>p.resetKey?.());
   effect(()=>{
@@ -468,18 +559,18 @@ export function PetSprite(p:PetSpriteProps){
   });
 
   return <View accessible={false}
-    style={{width:PET_SPRITE_SIZE,height:PET_SPRITE_SIZE,pointerEvents:'none'}}>
+    style={{width:metrics().size,height:metrics().size,pointerEvents:'none'}}>
     <View accessible={false}
       style={{
         position:'absolute',
-        left:PET_AURORA_LEFT,
-        top:PET_AURORA_TOP,
-        width:PET_AURORA_SIZE,
-        height:PET_AURORA_SIZE,
+        left:metrics().auroraLeft,
+        top:metrics().auroraTop,
+        width:metrics().auroraSize,
+        height:metrics().auroraSize,
         pointerEvents:'none'
       }}>
       <PetAuroraShader
-        size={PET_AURORA_SIZE}
+        size={()=>metrics().auroraSize}
         auraKind={()=>p.frame().auraKind}
         intensity={()=>p.feedHover?.()?Math.max(0.75,p.frame().auraIntensity):p.frame().auraIntensity}
         morph={()=>p.frame().morph}
@@ -487,9 +578,10 @@ export function PetSprite(p:PetSpriteProps){
     </View>
 
     <Canvas testID="pet-sprite-canvas" accessible={false}
-      style={{position:'absolute',left:0,top:0,width:PET_SPRITE_SIZE,height:PET_SPRITE_SIZE,pointerEvents:'none'}}
+      style={{position:'absolute',left:0,top:0,width:metrics().size,height:metrics().size,pointerEvents:'none'}}
       draw={cx=>{
         const frame=p.frame();
+        const m=metrics();
         const dark=colorScheme()==='dark';
         const reduced=Boolean(p.paused?.()) || !canAnimate(p.allowBackground);
         const mint=color.brandMint;
@@ -497,26 +589,27 @@ export function PetSprite(p:PetSpriteProps){
         const morph=Math.max(0,Math.min(1,frame.morph));
         const catAlpha=Math.max(0,Math.min(1,1-morph*1.45));
         const orbAlpha=Math.max(0,Math.min(1,(morph-0.32)/0.68));
-        const ax=PET_SPRITE_ANCHOR_X;
-        const ay=PET_SPRITE_ANCHOR_Y;
+        const ax=m.anchorX;
+        const ay=m.anchorY;
         const hoverFeed=Boolean(p.feedHover?.());
 
         if(hoverFeed){
           cx.save();
           cx.beginPath();
-          cx.arc(ax,ay-22,36,0,TAU);
+          cx.arc(ax,ay-11*m.scale,18*m.scale,0,TAU);
           cx.strokeStyle=withAlpha(mint,0.82);
-          cx.lineWidth=2;
+          cx.lineWidth=Math.max(1.5,m.scale);
           cx.setLineDash([5,4]);
           cx.stroke();
           cx.restore();
         }
 
         drawCat(cx,{
-          ...playback(frame,performance.now(),reduced),
+          ...playback(frame,performance.now(),reduced,m.scale),
           anchorX:ax,
           anchorY:ay,
-          scale:PIXEL_SCALE,
+          scale:m.scale,
+          dpr:m.dpr,
           dark,
           accessories:p.accessories?.(),
           languageHint:p.languageHint?.(),
@@ -526,7 +619,9 @@ export function PetSprite(p:PetSpriteProps){
         if(orbAlpha>0.02){
           cx.save();
           cx.globalAlpha=orbAlpha;
-          cx.translate(ax,ay-26);
+          cx.translate(ax,ay-13*m.scale);
+          const orbScale=Math.max(0.7,m.scale*0.5);
+          cx.scale(orbScale,orbScale);
           const spin=(Math.abs(frame.vx)*0.002+frame.morph)*1.2+(frame.wisps[0]?.phase??0)*0.3;
           drawAuroraWeave(cx,spin,mint,mintSec);
           cx.restore();
