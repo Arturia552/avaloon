@@ -7,25 +7,21 @@ fn candidate_on_dirty_tree_preserves_local_work() -> Result<()> {
     let root = Path::new(&h.root).to_owned();
     fs::write(root.join("base"), "local edit")?;
     h.discuss(decision("execute", json!([spec("new")])))?;
-    h.wait_state("artifact_ready")?;
+    let ready = h.wait_state("artifact_ready")?;
     assert!(h.action("merge", None).is_err());
-    h.action("apply", None)?;
-    let snap = h.wait_state("applied")?;
-    assert!(snap["spaces"].as_array().expect("spaces").is_empty());
-    assert_eq!(
-        git(&root, &["worktree", "list", "--porcelain"])?
-            .matches("worktree ")
-            .count(),
-        1
-    );
+    assert!(h.action("apply", None).is_err());
+    let snap = h.wait_state("artifact_ready")?;
+    let req = &snap["requirements"][0];
+    assert_eq!(req["candidate"], ready["requirements"][0]["candidate"]);
+    assert!(Path::new(field(req, "dir")?).join("new").is_file());
     assert_eq!(fs::read_to_string(root.join("base"))?, "local edit");
-    assert!(root.join("new").is_file());
+    assert!(!root.join("new").exists());
     assert_eq!(git(&root, &["rev-list", "--count", "HEAD"])?, "1");
     Ok(())
 }
 
 #[test]
-fn apply_preserves_the_index_and_rejects_conflicts_before_writing() -> Result<()> {
+fn apply_patch_preserves_the_index_and_rejects_conflicts_before_writing() -> Result<()> {
     let h = Repository::new()?;
     let root = Path::new(&h.root);
     let original = "one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n";
@@ -44,7 +40,8 @@ fn apply_preserves_the_index_and_rejects_conflicts_before_writing() -> Result<()
     let index = git(root, &["write-tree"])?;
     let dirty = original.replace("ten", "unstaged");
     fs::write(&path, &dirty)?;
-    crate::project::apply(root, &base, &sha)?;
+    let (patch, files) = crate::project::export_binary_patch(root, &base, &sha)?;
+    crate::project::apply_patch(root, &patch, Some(&files))?;
     assert_eq!(git(root, &["write-tree"])?, index);
     assert_eq!(
         fs::read_to_string(&path)?.replace("\r\n", "\n"),
@@ -52,7 +49,7 @@ fn apply_preserves_the_index_and_rejects_conflicts_before_writing() -> Result<()
     );
     let conflict = dirty.replace("one", "conflicting");
     fs::write(&path, &conflict)?;
-    assert!(crate::project::apply(root, &base, &sha).is_err());
+    assert!(crate::project::apply_patch(root, &patch, Some(&files)).is_err());
     assert_eq!(fs::read_to_string(&path)?, conflict);
     assert_eq!(git(root, &["write-tree"])?, index);
     Ok(())

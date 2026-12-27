@@ -974,7 +974,6 @@ pub fn request_response_with_conn(
                                 | "set-skip-verification"
                                 | "set-reviewer-enabled"
                                 | "set-reviewer-config"
-                                | "apply"
                                 | "rebase"
                                 | "resolve"
                                 | "diff"

@@ -321,17 +321,13 @@ export function parseDeliveryError(
   structured?:Pick<DeliveryError,'code'|'conflicts'|'detail'>
 ):ParsedDeliveryError{
   const clean=raw.replace(/^Error:\s*/,'').trim();
-  const actionLabel=action==='simplify'?'简化候选':action==='apply'?'应用到工作区':action==='test-and-merge'?'验证并合并':action==='skip-test-and-merge'?'跳过验证并合并':action==='merge'?'合并到分支':action==='rebase'?'基于最新提交重建':'处理冲突';
+  const actionLabel=action==='simplify'?'简化候选':action==='test-and-merge'?'验证并合并':action==='skip-test-and-merge'?'跳过验证并合并':action==='merge'?'合并到分支':action==='rebase'?'基于最新提交重建':'处理冲突';
   const info=extractStructuredDeliveryConflict(structured,clean);
   if(info){
     const conflicts=info.conflicts??[];
-    const title=action==='apply'
-      ? (conflicts.length>0
-          ? `无法应用到工作区：${conflicts.length} 个文件与本地改动冲突`
-          : '无法应用到工作区：补丁与当前本地改动冲突')
-      : (conflicts.length>0
-          ? `${actionLabel}失败：${conflicts.length} 个文件与本地改动冲突`
-          : `${actionLabel}失败：补丁与当前本地改动冲突`);
+    const title=conflicts.length>0
+      ? `${actionLabel}失败：${conflicts.length} 个文件与本地改动冲突`
+      : `${actionLabel}失败：补丁与当前本地改动冲突`;
     return {
       title,
       conflicts,
@@ -354,17 +350,6 @@ export function parseDeliveryError(
     if(m3){add(m3[1]);continue;}
     const m4=line.match(/^error:\s+(.+?):\s+(?:patch does not apply|already exists in working directory|does not exist in index)/i);
     if(m4){add(m4[1]);continue;}
-  }
-  const hasApplyConflict=conflicts.length>0 || /with conflicts|patch does not apply|patch failed|already exists in working directory/i.test(clean);
-  if(action==='apply' && hasApplyConflict){
-    return {
-      title:conflicts.length>0
-        ? `无法应用到工作区：${conflicts.length} 个文件与本地改动冲突`
-        : '无法应用到工作区：补丁与当前本地改动冲突',
-      conflicts,
-      hint:deliveryConflictHint,
-      detail:clean
-    };
   }
   const lines=clean.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
   const first=lines[0]||clean;
@@ -419,11 +404,16 @@ export function skipFullVerificationOf(
   return Boolean(req?.skipFullVerification??req?.skipVerification);
 }
 
-export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{primary:'merge'|'apply'|null;reason:string}{
+export function uncommittedChangesHint(repo:RepoInfo|null):string{
+  return repo?.changes.length?`工作区有 ${repo.changes.length} 项未提交改动。请先提交或搁置改动，刷新工作区后再合并。`:'';
+}
+
+export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{primary:'merge'|null;reason:string}{
   if(!req?.candidate || req.state!=='artifact_ready' || !repo)return {primary:null,reason:''};
-  if(!req.branch)return {primary:null,reason:'未关联目标分支，无法合并或应用到工作区'};
+  if(!req.branch)return {primary:null,reason:'未关联目标分支，无法合并'};
   if(repo.branch!==req.branch)return {primary:null,reason:'请切换到目标分支 '+req.branch};
-  if(repo.changes.length)return {primary:'apply',reason:'有 '+repo.changes.length+' 项未提交改动，可将候选应用到工作区'};
+  const hint=uncommittedChangesHint(repo);
+  if(hint)return {primary:null,reason:hint};
   if(repo.head===req.base)return {primary:'merge',reason:''};
   const skipFull=skipFullVerificationOf(req);
   const skipModule=skipModuleVerificationOf(req);

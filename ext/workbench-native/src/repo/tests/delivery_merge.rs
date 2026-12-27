@@ -1022,7 +1022,7 @@ fn deliver_locked_rejects_target_branch_rolled_back_during_verification() -> Res
         })?;
         let r = st.read(|db| session(db, sid))?;
 
-        let err = deliver_locked(&st, &root, sid, &r, false)
+        let err = deliver_locked(&st, &root, sid, &r)
             .expect_err("merge_target must reject target branch rolled back before sessions.base");
         assert!(
             err.to_string().contains("目标分支历史已改写"),

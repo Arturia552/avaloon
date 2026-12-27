@@ -20,7 +20,7 @@ import {
   optimisticConflictPattern,type RepoFederationBindings,type SnapshotCursor,type WorkItem
 } from './snapshotSync';
 
-const isDeliveryAction=(name:string)=>['merge','apply','rebase','resolve','simplify','test-and-merge','skip-test-and-merge'].includes(name);
+const isDeliveryAction=(name:string)=>['merge','rebase','resolve','simplify','test-and-merge','skip-test-and-merge'].includes(name);
 
 function sameBoardPostAttachments(a:BoardPost['attachments'],b:BoardPost['attachments']):boolean{
   if(a===b)return true;
@@ -256,13 +256,13 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         requirement:rid||undefined,
         rev:selected?.rev,
         ...(useExpectedRev?{expectedRev:snapReq!.rev}:{}),
-        ...(['merge','apply','simplify','test-and-merge','skip-test-and-merge','stop-review'].includes(actionName) && selected?.candidateReview
+        ...(['merge','simplify','test-and-merge','skip-test-and-merge','stop-review'].includes(actionName) && selected?.candidateReview
           ?{candidateVersion:selected.candidateReview.version}:{}),
         ...(actionName==='stop-analysis'?{analysis:selected?.analysis}:{}),
         ...(actionName==='skip-test-and-merge'?{candidate}:{}),
         ...(actionName==='test-and-merge'?{candidate:selected?.question?.mergeCandidate,command:text}:{}),
         ...(['simplify','review'].includes(actionName)?{candidate:selected?.candidate}:{}),
-        ...(['merge','apply'].includes(actionName) && (selected?.candidate || selected?.question?.mergeCandidate)?{candidate:selected?.candidate || selected?.question?.mergeCandidate}:{}),
+        ...(actionName==='merge' && (selected?.candidate || selected?.question?.mergeCandidate)?{candidate:selected?.candidate || selected?.question?.mergeCandidate}:{}),
         ...(['stop-task','retry','new-task-session'].includes(actionName)?{attempt:(task?(sessionTasksById().get(task)??snap?.tasks.find(row=>row.id===task)):undefined)?.current_attempt}:{}),
         ...(wireAgents?{agents:wireAgents}:{}),
         ...(rid && agentDraft?{expectedAgents:agentDraft.expectedAgents}:{}),
@@ -398,7 +398,6 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         deliveryError.set(null);
       });
       if(actionName==='merge' && next.requirements.some(r=>r.id===nextReq && r.state==='merged'))notify('已合并候选提交到目标分支','success');
-      else if(actionName==='apply')notify('已应用候选改动到工作区','success');
       else if(actionName==='rebase')notify('已开始基于目标分支最新提交重建候选');
       else if(actionName==='resolve')notify('已派发冲突解决任务');
     },message=>{

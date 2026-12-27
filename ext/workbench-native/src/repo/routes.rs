@@ -486,7 +486,7 @@ pub(crate) fn request_for(
         }
         if matches!(
             action,
-            "merge" | "apply" | "simplify" | "test-and-merge" | "skip-test-and-merge"
+            "merge" | "simplify" | "test-and-merge" | "skip-test-and-merge"
         ) && let Some(version) = b.get("candidateVersion")
         {
             let review = st.read(|db| review::current(db, &r))?;
@@ -865,7 +865,7 @@ pub(crate) fn request_for(
                 "候选已交付"
             );
         }
-        if matches!(action, "apply" | "merge") {
+        if action == "merge" {
             ensure!(
                 r["state"] == "artifact_ready" && r["plan"].is_null() && r["analyzing"] == 0,
                 "候选不可交付"
@@ -873,25 +873,15 @@ pub(crate) fn request_for(
             if let Some(candidate) = b.get("candidate") {
                 ensure!(candidate == &r["candidate"], "候选已更新，请重新确认");
             }
-            if action == "merge" {
-                let meta = refresh_meta(st, &root)?;
-                ensure!(meta["branch"] == r["branch"], "当前不是目标分支");
-                if !meta["changes"].as_array().is_some_and(Vec::is_empty) {
-                    let head = field(&meta, "head")?;
-                    let candidate = field(&r, "candidate")?;
-                    let included = st.read(|db| {
-                        delivery::delivered_commit_on_head(
-                            db,
-                            Path::new(&root),
-                            &s,
-                            head,
-                            candidate,
-                        )
-                    })?;
-                    ensure!(included.is_some(), "工作区有未提交改动");
-                }
-            } else {
-                deliver(st, &root, &s, &r, true)?;
+            let meta = refresh_meta(st, &root)?;
+            ensure!(meta["branch"] == r["branch"], "当前不是目标分支");
+            if !meta["changes"].as_array().is_some_and(Vec::is_empty) {
+                let head = field(&meta, "head")?;
+                let candidate = field(&r, "candidate")?;
+                let included = st.read(|db| {
+                    delivery::delivered_commit_on_head(db, Path::new(&root), &s, head, candidate)
+                })?;
+                ensure!(included.is_some(), "工作区有未提交改动");
             }
         }
     }
@@ -1749,10 +1739,6 @@ pub(crate) fn request_for(
                 }
             }
             "merge" => queued_delivery = Some(delivery::Checks::Standard(false)),
-            "apply" => {
-                db.execute("UPDATE sessions SET state='applied' WHERE id=?", [&s])?;
-                delivered = true;
-            }
             _ => bail!("未知仓库操作 {action}"),
         }
         if let Some((token, _, _)) = &analysis {

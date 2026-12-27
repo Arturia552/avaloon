@@ -15,7 +15,7 @@ pub const DELIVERY_CONFLICT_CODE: &str = "ERR_DELIVERY_CONFLICT";
 /// Single-line canonical marker prefix carrying serialized [`DeliveryConflictError`] JSON.
 pub const DELIVERY_CONFLICT_MARKER: &str = "[ERR_DELIVERY_CONFLICT] ";
 
-/// Structured conflict error returned by [`apply_patch`] and [`apply`].
+/// Structured conflict error returned by [`apply_patch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeliveryConflictError {
@@ -440,12 +440,6 @@ pub fn apply_patch(
     run_git_apply(root, &["apply", "--cached", "--3way", "-"], patch, &check)?;
     run_git_apply(root, &["apply", "--3way", "-"], patch, &current)?;
     Ok(affected_list.to_vec())
-}
-
-pub fn apply(root: &Path, base: &str, sha: &str) -> Result<()> {
-    let (patch, files) = export_binary_patch(root, base, sha)?;
-    apply_patch(root, &patch, Some(&files))?;
-    Ok(())
 }
 
 /// Applies a binary patch onto an isolated worktree's working tree and index using 3-way merge.
@@ -1069,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_reports_structured_deduplicated_conflicts_without_touching_tree() -> Result<()> {
+    fn apply_patch_reports_structured_deduplicated_conflicts_without_touching_tree() -> Result<()> {
         let dir = init_repo()?;
         let root = dir.path();
         let seed = "one\n2\n3\n4\n5\n";
@@ -1092,7 +1086,9 @@ mod tests {
         fs::write(root.join("b.txt"), &local_b)?;
         let tree_before = git(root, &["write-tree"])?;
 
-        let err = apply(root, &base, &sha).expect_err("conflicting apply should fail");
+        let (patch, files) = export_binary_patch(root, &base, &sha)?;
+        let err =
+            apply_patch(root, &patch, Some(&files)).expect_err("conflicting apply should fail");
         let conflict = err
             .downcast_ref::<DeliveryConflictError>()
             .expect("error should downcast to DeliveryConflictError");

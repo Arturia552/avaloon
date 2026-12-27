@@ -1115,26 +1115,24 @@ impl Delivery {
                 Ok(outcome) => {
                     let delivery = st.gate("delivery", &self.root);
                     let _lock = delivery.lock().expect("delivery lock poisoned");
-                    let attempt = (|| -> Result<Option<candidate::DeliveredCommit>> {
+                    let attempt = (|| -> Result<candidate::DeliveredCommit> {
                         if matches!(outcome, Outcome::AlreadyIncluded) {
                             let meta = refresh_meta(st, &self.root)?;
                             ensure!(meta["branch"] == r["branch"], "目标已变化，请重新交付");
                             let head = field(&meta, "head")?;
                             let candidate = field(&r, "candidate")?;
-                            let delivered = st
-                                .read(|db| {
-                                    delivered_commit_on_head(
-                                        db,
-                                        Path::new(&self.root),
-                                        &self.session,
-                                        head,
-                                        candidate,
-                                    )
-                                })?
-                                .context("目标已变化，请重新交付")?;
-                            Ok(Some(delivered))
+                            st.read(|db| {
+                                delivered_commit_on_head(
+                                    db,
+                                    Path::new(&self.root),
+                                    &self.session,
+                                    head,
+                                    candidate,
+                                )
+                            })?
+                            .context("目标已变化，请重新交付")
                         } else {
-                            deliver_locked(st, &self.root, &self.session, &r, false)
+                            deliver_locked(st, &self.root, &self.session, &r)
                         }
                     })();
                     match attempt {
@@ -1143,7 +1141,7 @@ impl Delivery {
                             "artifact_ready"
                         }
                         Ok(delivered) => {
-                            delivered_commit = delivered;
+                            delivered_commit = Some(delivered);
                             "merged"
                         }
                     }

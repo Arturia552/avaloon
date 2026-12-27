@@ -26,7 +26,7 @@ import {sameAnalysisSteps,sameTaskDelivery} from './store/repoSnapshot';
 import {createThreadListSource,type ThreadListSource} from './store/threadListSource';
 import {
   getMessageAttachments,getPlanTasks,getTaskSpec,hasCandidateConflict,hasDiscussionPlan,
-  isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,shouldShowCandidate,
+  isRequirementActive,isTaskActive,isTaskComplete,isTaskSleeping,requirementStateLabel,shouldShowCandidate,uncommittedChangesHint,
   type AnalysisGroup,type AnalysisStep,type CanvasSummary,type DiffSide,type DiscussionRound,type RepoMessage,type RepoMessageAttachment,type RepoSnapshot,type RepoStore,type Requirement,type TaskRow
 } from './store/repoStore';
 
@@ -664,7 +664,8 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       autoFocusRequest.set(0);
     }
   };
-  const mergeQuestionDisabled=()=>req()?.state==='planning';
+  const mergeQuestionHint=computed(()=>uncommittedChangesHint(r.repo()));
+  const mergeQuestionDisabled=()=>req()?.state==='planning' || !!mergeQuestionHint();
   const openCandidateDiff=(file?:string,line?:number,side?:DiffSide)=>p.compact()
     ? r.openInspector({kind:'diff',...(file?{file}:{}),...(line!==undefined?{line}:{}),...(side!==undefined?{side}:{})})
     : r.openWideDiff(file,undefined,line!==undefined || side!==undefined?{line,side}:undefined);
@@ -1227,6 +1228,14 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
                   picked.set({key:questionKey(),options});
                 }}/>
             }>
+              <If when={mergeQuestionHint()}>
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Text class={`flex-1 ${typeClass.caption} text-warning`} style={{minWidth:180}}>{mergeQuestionHint()}</Text>
+                  <Action variant="secondary" size="sm" compact centered touch={p.compact()} leadingIcon="refresh" label="刷新工作区"
+                    disabled={r.busy()} busy={r.actionBusy('refresh-workspace')} busyLabel="正在刷新工作区"
+                    onPress={()=>void r.refreshWorkspace()}/>
+                </View>
+              </If>
               <If when={!skipFullVerification()} else={
                 <View class={cardActionRow}>
                   <CoordinatorAction repo={r} action="merge" variant="primary" size={p.compact()?'lg':'md'} fullWidth={p.compact()} centered touch={p.compact()}

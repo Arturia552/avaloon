@@ -1005,20 +1005,12 @@ pub(super) struct DeliveredCommit {
     pub(super) sha: String,
 }
 
-pub(super) fn deliver(st: &State, root: &str, s: &str, r: &Value, apply: bool) -> Result<()> {
-    let lock = st.gate("delivery", root);
-    let _guard = lock.lock().expect("delivery lock poisoned");
-    deliver_locked(st, root, s, r, apply)?;
-    Ok(())
-}
-
 pub(super) fn deliver_locked(
     st: &State,
     root: &str,
     s: &str,
     r: &Value,
-    apply: bool,
-) -> Result<Option<DeliveredCommit>> {
+) -> Result<DeliveredCommit> {
     st.cancel(s, Some("candidate-review"));
     st.write(root, |db| {
         review::require_finished(db, r)?;
@@ -1026,19 +1018,7 @@ pub(super) fn deliver_locked(
             params![s,r["state"].as_str(),r["rev"].as_i64(),field(r,"base")?,field(r,"candidate")?])? == 1, "候选已更新");
         Ok(())
     })?;
-    let result = if apply {
-        (|| -> Result<Option<DeliveredCommit>> {
-            let meta = refresh_meta(st, root)?;
-            ensure!(
-                r["branch"] == meta["branch"] && !field(r, "branch")?.is_empty(),
-                "当前不是目标分支"
-            );
-            project::apply(Path::new(root), field(r, "base")?, field(r, "candidate")?)?;
-            Ok(None)
-        })()
-    } else {
-        merge_target(st, root, s, r).map(Some)
-    };
+    let result = merge_target(st, root, s, r);
     if result.is_err() {
         st.write(root, |db| {
             db.execute(
