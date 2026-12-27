@@ -39,7 +39,7 @@
   },
   "dependencies": {
     "workbench-native": {
-      "path": "ext/workbench-native"
+      "path": "ext/native"
     }
   },
   "icon": "desktop/icon-transparent.png"

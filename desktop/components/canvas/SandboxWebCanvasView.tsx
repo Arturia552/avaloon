@@ -3,11 +3,11 @@ import {
   type JSX,type WebViewRef
 } from 'nsh';
 import {
-  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,parseSandboxPostMessage,sanitizeSvg,wrapHtmlSandbox,wrapMermaidSandbox,
-  type CanvasViewportMode,type SandboxCanvasProps
+  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,canvasKindLabel,parseSandboxPostMessage,sanitizeSvg,
+  supportsViewportSwitch,wrapHtmlSandbox,wrapMermaidSandbox,wrapReactSandbox,wrapVueSandbox,
+  type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {bytesToBase64} from '../../../shared/chat';
-import {loadMermaidScript,peekMermaidScript} from '../../../shared/mermaidAsset';
 import {
   Action,AppScroll,AppTab,AppTabs,Spinner,Toolbar,
   captionClass,color,hapticSelection,headingClass,pushToast,radius,softShadow,space,tabular,typeClass
@@ -96,6 +96,8 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   let disposed=false;
   let webViewRef:WebViewRef|undefined;
   let lastReportedSvgKey='';
+  let lastReportedCompileErrKey='';
+  let lastDocTheme:CanvasTheme|null=null;
 
   const webViewAvailable=signal<boolean|null>(cachedWebViewAvailable);
   const localViewport=signal<CanvasViewportMode>(p.viewport??'desktop');
@@ -104,13 +106,17 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   const remounting=signal(false);
   const zoom=signal(1);
 
-  const renderSignature=computed(()=>`${p.kind}\0${p.canvasId}\0${p.version}\0${p.theme}\0${p.content}`);
+  const isAppKind=computed(()=>p.kind==='react' || p.kind==='vue');
+  const canSwitchViewport=computed(()=>supportsViewportSwitch(p.kind));
+  const isMobileViewport=computed(()=>canSwitchViewport() && viewport()==='mobile');
+  const renderSignature=computed(()=>isAppKind()
+    ? `${p.kind}\0${p.canvasId}\0${p.version}\0${p.content}`
+    : `${p.kind}\0${p.canvasId}\0${p.version}\0${p.theme}\0${p.content}`
+  );
   const effectiveReload=computed(()=>(p.reloadKey??0)+internalReload());
 
   const localMermaidCache=signal<{key:string;svg:string}|null>(null);
   const bypassCacheKey=signal<string|null>(null);
-  const mermaidScript=signal<string|null>(peekMermaidScript());
-  const mermaidScriptError=signal<string|null>(null);
   const svgImageFailed=signal(false);
   const naturalSvgSize=signal<{width:number;height:number}|null>(null);
 
@@ -179,39 +185,61 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     return sanitized.trim()?sanitized:null;
   });
 
-  const needsMermaidWebView=computed(()=>
-    p.kind==='mermaid' && !cachedMermaidSvg() && webViewAvailable()!==false
-  );
-
-  effect(()=>{
-    if(!needsMermaidWebView())return;
-    if(mermaidScript()!==null)return;
-    const ac=new AbortController();
-    mermaidScriptError.set(null);
-    void loadMermaidScript({signal:ac.signal})
-      .then(script=>{
-        if(disposed || ac.signal.aborted)return;
-        mermaidScript.set(script);
-      })
-      .catch(err=>{
-        if(disposed || ac.signal.aborted)return;
-        const msg=err instanceof Error && err.message?err.message:'离线 Mermaid 运行时加载失败';
-        mermaidScriptError.set(msg);
-        p.onRuntimeError?.(msg);
-      });
-    return ()=>{ac.abort();};
-  });
-
-  const sandboxDocument=computed<{html:string;warnings:string[]}|null>(()=>{
+  const sandboxDocument=computed<{ok:boolean;html:string;error:string|null;warnings:string[]}|null>(()=>{
+    void renderSignature();
     void effectiveReload();
     if(p.kind==='html'){
-      return wrapHtmlSandbox(p.content,p.theme);
+      lastDocTheme=p.theme;
+      const wrapped=wrapHtmlSandbox(p.content,p.theme);
+      return {ok:true,html:wrapped.html,error:null,warnings:wrapped.warnings};
     }
-    if(cachedMermaidSvg())return null;
-    const script=mermaidScript();
-    if(!script)return null;
-    const wrapped=wrapMermaidSandbox(p.content,p.theme,script);
-    return {html:wrapped.html,warnings:[]};
+    if(p.kind==='mermaid'){
+      if(cachedMermaidSvg())return null;
+      lastDocTheme=p.theme;
+      const wrapped=wrapMermaidSandbox(p.content,p.theme);
+      return {ok:true,html:wrapped.html,error:null,warnings:[]};
+    }
+    const initialTheme=untracked(()=>p.theme);
+    lastDocTheme=initialTheme;
+    const wrapped=p.kind==='react'
+      ? wrapReactSandbox(p.content,initialTheme)
+      : wrapVueSandbox(p.content,initialTheme);
+    return {
+      ok:wrapped.ok,
+      html:wrapped.html,
+      error:wrapped.ok?null:(wrapped.error?.trim() || `${canvasKindLabel(p.kind)} 编译失败`),
+      warnings:wrapped.warnings
+    };
+  });
+
+  const compileError=computed<string|null>(()=>sandboxDocument()?.error??null);
+
+  effect(()=>{
+    const err=compileError();
+    const key=err?`${renderSignature()}\0${effectiveReload()}\0${err}`:'';
+    if(!err){
+      lastReportedCompileErrKey='';
+      return;
+    }
+    loading.set(false);
+    if(key!==lastReportedCompileErrKey){
+      lastReportedCompileErrKey=key;
+      p.onRuntimeError?.(err);
+    }
+  });
+
+  function syncAppTheme(theme:CanvasTheme){
+    if(disposed || !webViewRef || !untracked(isAppKind))return;
+    try{
+      webViewRef.postMessage(JSON.stringify({type:'avalonz_theme',theme}));
+      lastDocTheme=theme;
+    }catch{}
+  }
+
+  effect(()=>{
+    const nextTheme=p.theme;
+    if(!isAppKind() || !webViewRef || nextTheme===lastDocTheme)return;
+    syncAppTheme(nextTheme);
   });
 
   function setViewport(next:CanvasViewportMode){
@@ -264,6 +292,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     switch(msg.type){
       case 'ready':
         loading.set(false);
+        if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
         return;
       case 'resize':
         return;
@@ -338,11 +367,47 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     return naturalSvgSize()??parseSvgIntrinsicSize(svg);
   });
 
+  function preparingLabel():string{
+    if(p.kind==='mermaid')return '正在准备 Mermaid 沙箱...';
+    if(p.kind==='react')return '正在编译 React 组件...';
+    if(p.kind==='vue')return '正在编译 Vue 组件...';
+    return '正在准备安全沙箱...';
+  }
+
+  function loadingLabel():string{
+    if(p.kind==='mermaid')return '正在渲染 Mermaid 图表...';
+    if(p.kind==='react')return '正在加载 React 运行时并渲染组件...';
+    if(p.kind==='vue')return '正在加载 Vue 运行时并渲染组件...';
+    return '正在加载沙箱页面...';
+  }
+
+  function SandboxWebView(opt:{incognito:boolean}):JSX.Element{
+    return <WebView
+      testID="canvas-sandbox-webview"
+      ref={node=>{webViewRef=node;}}
+      baseUrl={CANVAS_SANDBOX_ORIGIN}
+      html={sandboxDocument()!.html}
+      incognito={opt.incognito}
+      allowNavigation={CANVAS_SANDBOX_ALLOWED_HOSTS}
+      javaScriptEnabled={true}
+      scrollable={true}
+      accessibilityLabel={p.title+' 沙箱预览'}
+      style={{flex:1,width:'100%',minHeight:0}}
+      onMessage={handleMessage}
+      onLoad={()=>{
+        if(!disposed){
+          loading.set(false);
+          if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
+        }
+      }}
+      onError={handleWebViewError}/>;
+  }
+
   return <View testID="canvas-sandbox-root" class="flex-1 bg-background" style={{flexDirection:'column',minHeight:0,minWidth:0}}>
     <If when={!p.hideToolbar}>
       <View class="flex-row flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-border/70 bg-card" style={{minHeight:38,minWidth:0}}>
         <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0,flexShrink:1}}>
-          <If when={p.kind==='html'}>
+          <If when={canSwitchViewport()}>
             <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="沙箱视口切换">
               <AppTab label="桌面" icon="expand" selected={viewport()==='desktop'} onPress={()=>setViewport('desktop')}/>
               <AppTab label="手机" icon="remote" selected={viewport()==='mobile'} onPress={()=>setViewport('mobile')}/>
@@ -359,7 +424,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
             </Toolbar>
           </If>
           <If when={p.kind==='mermaid' && !cachedMermaidSvg()}>
-            <Text class={`${typeClass.caption} text-muted-foreground`}>离线 Mermaid 渲染中</Text>
+            <Text class={`${typeClass.caption} text-muted-foreground`}>Mermaid 渲染中</Text>
           </If>
         </View>
         <Toolbar axis="horizontal" accessibilityLabel="沙箱预览操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
@@ -397,56 +462,45 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     <If when={p.kind==='mermaid' && !!cachedSvgDataUrl() && !svgImageFailed()} else={
       <If when={webViewAvailable()===false} else={
         <If when={webViewError()} else={
-          <If when={p.kind==='mermaid' ? mermaidScriptError() : null} else={
+          <If when={compileError()} else={
             <If when={!remounting() && !!sandboxDocument()} else={
               <View class="flex-1 items-center justify-center gap-2 bg-background p-6"
                 style={{paddingBottom:space.xl+(p.bottomInset??0)}}>
                 <Spinner size={20} tone="primary"/>
                 <Text class={`${captionClass} text-muted-foreground`}>
-                  {p.kind==='mermaid'?'正在加载离线 Mermaid 运行时...':'正在准备安全沙箱...'}
+                  {preparingLabel()}
                 </Text>
               </View>
             }>
-              <View class={'flex-1 '+(p.kind==='html' && viewport()==='mobile'?'items-center bg-background p-4':'bg-card')}
-                style={{minHeight:0,minWidth:0,flexDirection:'column',paddingBottom:(p.kind==='html' && viewport()==='mobile'?space.lg:0)+(p.bottomInset??0)}}>
+              <View class={'flex-1 '+(isMobileViewport()?'items-center bg-background p-4':'bg-card')}
+                style={{minHeight:0,minWidth:0,flexDirection:'column',paddingBottom:(isMobileViewport()?space.lg:0)+(p.bottomInset??0)}}>
                 <View
-                  class={p.kind==='html' && viewport()==='mobile'?'flex-1 bg-card border border-border overflow-hidden':'flex-1'}
-                  style={p.kind==='html' && viewport()==='mobile'
+                  class={isMobileViewport()?'flex-1 bg-card border border-border overflow-hidden':'flex-1'}
+                  style={isMobileViewport()
                     ? {width:MOBILE_VIEWPORT_WIDTH,maxWidth:'100%',minHeight:0,borderRadius:radius.dialog,boxShadow:softShadow()}
                     : {width:'100%',minHeight:0,minWidth:0,flexDirection:'column'}}>
-                  <WebView
-                    testID="canvas-sandbox-webview"
-                    ref={node=>{webViewRef=node;}}
-                    baseUrl={CANVAS_SANDBOX_ORIGIN}
-                    html={sandboxDocument()!.html}
-                    incognito={true}
-                    allowNavigation={CANVAS_SANDBOX_ALLOWED_HOSTS}
-                    javaScriptEnabled={true}
-                    scrollable={true}
-                    accessibilityLabel={p.title+' 沙箱预览'}
-                    style={{flex:1,width:'100%',minHeight:0}}
-                    onMessage={handleMessage}
-                    onLoad={()=>{if(!disposed)loading.set(false);}}
-                    onError={handleWebViewError}/>
+                  <If when={p.kind==='html'} else={<SandboxWebView incognito={false}/>}>
+                    <SandboxWebView incognito={true}/>
+                  </If>
                 </View>
                 <If when={loading()}>
                   <View class="px-3 py-1 bg-sidebar border-t border-border/60 flex-row items-center gap-2">
                     <Spinner size={12} tone="primary"/>
                     <Text class={`${typeClass.micro} text-muted-foreground`}>
-                      {p.kind==='mermaid'?'正在离线渲染 Mermaid 图表...':'正在加载沙箱页面...'}
+                      {loadingLabel()}
                     </Text>
                   </View>
                 </If>
               </View>
             </If>
           }>
-            {err=><FallbackCard title="离线 Mermaid 运行时不可用" detail={err()}/>}
+            {err=><FallbackCard title={`${canvasKindLabel(p.kind)} 编译失败`} detail={err()}/>}
           </If>
         }>
           {err=><FallbackCard title="WebView 沙箱预览不可用" detail={err()}/>}
         </If>
       }>
-        <FallbackCard title="当前环境不支持 WebView 沙箱" detail="当前平台或构建配置未启用 WebView 能力，无法运行交互式 HTML 或离线 Mermaid 渲染，请切换至源码视图查看。" canReload={false}/>
+        <FallbackCard title="当前环境不支持 WebView 沙箱" detail="当前平台或构建配置未启用 WebView 能力，无法运行 HTML、React、Vue 或 Mermaid 沙箱预览，请切换至源码视图查看。" canReload={false}/>
       </If>
     }>
       <AppScroll testID="canvas-mermaid-svg-scroll" class="flex-1 bg-card"

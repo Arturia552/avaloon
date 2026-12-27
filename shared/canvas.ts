@@ -3,12 +3,13 @@ import {
   type NativeCanvasTheme,
   type NativeSanitizedSvg,
   type NativeUtf16Range,
+  type NativeWrappedAppSandbox,
   type NativeWrappedHtmlSandbox,
   type NativeWrappedMermaidSandbox
 } from './nativeEngines';
 
-export type CanvasKind='markdown'|'code'|'svg'|'chart'|'mermaid'|'html';
-export const CANVAS_KINDS:readonly CanvasKind[]=['markdown','code','svg','chart','mermaid','html'];
+export type CanvasKind='markdown'|'code'|'svg'|'chart'|'mermaid'|'html'|'react'|'vue';
+export const CANVAS_KINDS:readonly CanvasKind[]=['markdown','code','svg','chart','mermaid','html','react','vue'];
 export type CanvasAuthorKind='coordinator'|'native'|'worker'|'user';
 export type CanvasTheme=NativeCanvasTheme;
 export type CanvasActionKind='pin'|'unpin'|'archive'|'restore_archive'|'restore_version'|'delete';
@@ -24,6 +25,8 @@ export const CANVAS_POST_MESSAGE_MAX_BYTES=2048;
 export const CANVAS_SANDBOX_HOST='canvas.avalonz.invalid';
 export const CANVAS_SANDBOX_ORIGIN='https://canvas.avalonz.invalid/';
 export const CANVAS_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
+export const CANVAS_APP_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://esm.sh https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://esm.sh https://cdn.jsdelivr.net; img-src data: blob: https:; font-src data: https:; connect-src https://esm.sh https://cdn.jsdelivr.net; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
+const MERMAID_CDN_ESM_URL='https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs';
 
 export const CANVAS_ROUTES={
   list:'/canvas/list',
@@ -128,6 +131,7 @@ export type CanvasCacheSvgResponse={
 export type SanitizedSvg=NativeSanitizedSvg;
 export type WrappedHtmlSandbox=NativeWrappedHtmlSandbox;
 export type WrappedMermaidSandbox=NativeWrappedMermaidSandbox;
+export type WrappedAppSandbox=NativeWrappedAppSandbox;
 export type Utf16Range=NativeUtf16Range;
 
 export type NormalizedSankeyLink={
@@ -176,7 +180,7 @@ export type SandboxPostMessage=
   | {type:'mermaid_svg';svg:string};
 
 export type SandboxCanvasProps={
-  kind:'html'|'mermaid';
+  kind:'html'|'mermaid'|'react'|'vue';
   canvasId:string;
   slug:string;
   title:string;
@@ -196,6 +200,14 @@ export function isCanvasKind(value:unknown):value is CanvasKind{
   return typeof value==='string' && (CANVAS_KINDS as readonly string[]).includes(value);
 }
 
+export function isWebSandboxKind(kind:CanvasKind):kind is 'html'|'mermaid'|'react'|'vue'{
+  return kind==='html' || kind==='mermaid' || kind==='react' || kind==='vue';
+}
+
+export function supportsViewportSwitch(kind:CanvasKind):kind is 'html'|'react'|'vue'{
+  return kind==='html' || kind==='react' || kind==='vue';
+}
+
 export function canvasKindLabel(kind:CanvasKind):string{
   switch(kind){
     case 'markdown':return '文档';
@@ -204,6 +216,8 @@ export function canvasKindLabel(kind:CanvasKind):string{
     case 'chart':return '图表';
     case 'mermaid':return 'Mermaid';
     case 'html':return 'HTML';
+    case 'react':return 'React';
+    case 'vue':return 'Vue';
   }
 }
 
@@ -672,7 +686,7 @@ function wrapHtmlSandboxFallback(raw:string,theme:CanvasTheme):WrappedHtmlSandbo
   return {html,warnings};
 }
 
-function wrapMermaidSandboxFallback(source:string,theme:CanvasTheme,mermaidScript:string):WrappedMermaidSandbox{
+function wrapMermaidSandboxFallback(source:string,theme:CanvasTheme):WrappedMermaidSandbox{
   const dark=theme==='dark';
   const bg=dark?'#1f2221':'#ffffff';
   const fg=dark?'#ecebe6':'#1e201f';
@@ -686,18 +700,16 @@ function wrapMermaidSandboxFallback(source:string,theme:CanvasTheme,mermaidScrip
       ? {primaryColor:'#1d3133',primaryTextColor:'#ecebe6',primaryBorderColor:'#72b7bb',lineColor:'#9a9e9a',secondaryColor:'#262a28',tertiaryColor:'#191b1a',background:'#1f2221',mainBkg:'#1f2221',fontFamily:'system-ui, -apple-system, Segoe UI, Roboto, sans-serif'}
       : {primaryColor:'#e3efef',primaryTextColor:'#1e201f',primaryBorderColor:'#2f6b70',lineColor:'#5a605d',secondaryColor:'#f0efe9',tertiaryColor:'#f6f5f1',background:'#ffffff',mainBkg:'#ffffff',fontFamily:'system-ui, -apple-system, Segoe UI, Roboto, sans-serif'}
   };
-  const safeScript=mermaidScript.replace(/<\/script/gi,'<\\/script');
   const html=`<!doctype html><html lang="zh-CN"><head>`
     +`<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`
-    +`<meta http-equiv="Content-Security-Policy" content="${CANVAS_SANDBOX_CSP}">`
+    +`<meta http-equiv="Content-Security-Policy" content="${CANVAS_APP_SANDBOX_CSP}">`
     +`<style>html,body{color-scheme:${theme};background:${bg};color:${fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}#diagram{display:flex;justify-content:center;align-items:flex-start;min-height:48px;overflow:auto;}#diagram svg{max-width:100%;height:auto;}#error{display:none;padding:12px;border-radius:8px;background:${errBg};color:${errFg};font-size:13px;white-space:pre-wrap;word-break:break-word;}</style>`
     +`</head><body><div id="diagram"></div><pre id="error"></pre>`
-    +`<script>${safeScript}</script>`
-    +`<script>(function(){var source=${jsonForScriptTag(source)};var config=${jsonForScriptTag(config)};`
+    +`<script type="module">const source=${jsonForScriptTag(source)};const config=${jsonForScriptTag(config)};const cdnUrl=${jsonForScriptTag(MERMAID_CDN_ESM_URL)};`
     +`function post(o){try{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}catch(_){}}`
     +`function fail(msg){var text=String(msg||'Mermaid 渲染失败');if(text.length>1800)text=text.slice(0,1800);var el=document.getElementById('error');if(el){el.textContent=text;el.style.display='block';}post({type:'runtime_error',message:text});}`
-    +`async function run(){var lib=window.mermaid;if(!lib||typeof lib.render!=='function'){fail('离线 Mermaid 运行时未加载');return;}try{lib.initialize(config);var result=await lib.render('avalonz-mermaid-diagram',source);var svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');if(!svg){fail('Mermaid 未生成有效 SVG');return;}var host=document.getElementById('diagram');if(host)host.innerHTML=svg;post({type:'mermaid_svg',svg:svg});post({type:'ready'});var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)post({type:'resize',height:h});}catch(err){fail(err&&err.message?err.message:String(err));}}`
-    +`run();})();</script></body></html>`;
+    +`async function run(){try{const mod=await import(cdnUrl);const lib=mod&&(mod.default||mod);if(!lib||typeof lib.render!=='function'){fail('Mermaid 运行时未加载');return;}lib.initialize(config);const result=await lib.render('avalonz-mermaid-diagram',source);const svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');if(!svg){fail('Mermaid 未生成有效 SVG');return;}const host=document.getElementById('diagram');if(host)host.innerHTML=svg;post({type:'mermaid_svg',svg:svg});post({type:'ready'});const h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)post({type:'resize',height:h});}catch(err){fail(err&&err.message?err.message:String(err));}}`
+    +`run();</script></body></html>`;
   return {html};
 }
 
@@ -1005,10 +1017,52 @@ export function wrapHtmlSandbox(raw:string,theme:CanvasTheme='light'):WrappedHtm
   return wrapHtmlSandboxFallback(raw,theme);
 }
 
-export function wrapMermaidSandbox(source:string,theme:CanvasTheme='light',mermaidScript=''):WrappedMermaidSandbox{
+export function wrapMermaidSandbox(source:string,theme:CanvasTheme='light'):WrappedMermaidSandbox{
   const native=getNativeCanvasEngine();
-  if(native)return native.wrapMermaidSandbox(source,theme,mermaidScript);
-  return wrapMermaidSandboxFallback(source,theme,mermaidScript);
+  if(native)return native.wrapMermaidSandbox(source,theme);
+  return wrapMermaidSandboxFallback(source,theme);
+}
+
+const APP_SANDBOX_CACHE_LIMIT=16;
+const appSandboxCache=new Map<string,WrappedAppSandbox>();
+
+function wrapAppSandbox(kind:'react'|'vue',source:string,theme:CanvasTheme):WrappedAppSandbox{
+  const native=getNativeCanvasEngine();
+  const wrap=kind==='react'?native?.wrapReactSandbox:native?.wrapVueSandbox;
+  if(!native || typeof wrap!=='function'){
+    return {ok:false,html:'',error:'原生 OXC 编译引擎未就绪',warnings:[]};
+  }
+  const sourceKey=typeof native.sha256Hex==='function'
+    ? `${source.length}:${native.sha256Hex(source)}`
+    : source;
+  const key=`${kind}\0${theme}\0${sourceKey}`;
+  const cached=appSandboxCache.get(key);
+  if(cached){
+    appSandboxCache.delete(key);
+    appSandboxCache.set(key,cached);
+    return cached;
+  }
+  const raw=wrap.call(native,source,theme);
+  const result:WrappedAppSandbox={
+    ok:!!raw.ok,
+    html:typeof raw.html==='string'?raw.html:'',
+    ...(raw.error?{error:raw.error}:{}),
+    warnings:Array.isArray(raw.warnings)?raw.warnings:[]
+  };
+  appSandboxCache.set(key,result);
+  if(appSandboxCache.size>APP_SANDBOX_CACHE_LIMIT){
+    const oldest=appSandboxCache.keys().next().value;
+    if(oldest!==undefined)appSandboxCache.delete(oldest);
+  }
+  return result;
+}
+
+export function wrapReactSandbox(source:string,theme:CanvasTheme='light'):WrappedAppSandbox{
+  return wrapAppSandbox('react',source,theme);
+}
+
+export function wrapVueSandbox(source:string,theme:CanvasTheme='light'):WrappedAppSandbox{
+  return wrapAppSandbox('vue',source,theme);
 }
 
 export function prepareChartSpec(rawJson:string):PreparedChartSpec{

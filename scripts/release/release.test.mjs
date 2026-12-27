@@ -648,7 +648,7 @@ test('windows-signing.mjs matches Rust windows-update/v1 digest and drives signi
   const dir = await mkdtemp(join(tmpdir(), 'avalonz-win-sign-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // Cross-language fixture copied from ext/workbench-native/src/windows_update/signature.rs
+  // Cross-language fixture copied from ext/native/src/windows_update/signature.rs
   const rustFixturePath = join(dir, 'rust-fixture.exe');
   await writeFile(rustFixturePath, 'Avalonz installer fixture');
   await writeFile(

@@ -29,7 +29,7 @@
   },
   "dependencies": {
     "workbench-mobile-native": {
-      "path": "../ext/workbench-mobile-native"
+      "path": "../ext/mobile-native"
     }
   }
 }

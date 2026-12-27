@@ -8,9 +8,8 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 
 | 组件 | 入口与形态 | 职责 |
 | :--- | :--- | :--- |
-| Windows 桌面端 | `desktop/` + `ext/workbench-native` | 主工作台界面与进程内 Rust 原生扩展，负责本机与个人多 PC 联邦侧栏、代理 CLI 调度、SQLite（Schema 133）持久化、三档工作区与 Git worktree 管理、会话公告板与回环 MCP 服务（`board_mcp/`）、会话画布（`repo/canvas.rs`）、共生猫灵全栈引擎与 Win32 桌面传感器（`repo/pet.rs` / `pet_engine.rs` / `pet_desktop_sensor.rs`）、确定性团队 Watchdog（`repo/watchdog.rs`）、仓库级持久记忆（`repo/memory.rs` / `repo/memory_routes.rs`）、零域名局域网直连（Direct WS）、内置本地 Tunnel 入口（`127.0.0.1:8787`）与托管 `cloudflared`，以及个人多机连接池 `PeerPool` |
-| 手机原生工作台 | `mobile/` + `ext/workbench-mobile-native`（NSH 纯 TSX 原生应用） | Android / iOS 独立安装包，复用仓库工作台核心交互，支持单口令/扫码/局域网快速配对（自动识别设备类型）、多台个人 PC 切换、「原生对话」空闲切换、移动端检查器（`任务记录 / 公告板 / 代码改动 / 画布`）、非阻塞视觉证据与「仓库记忆」治理、共生猫灵原生 60fps 物理伴随与 `/pet/state` 离线缓存翻阅、全套个人远程操作（含次级菜单终端与跨机接力）、前台按需拉取（Pull）省电重连与 20 秒后台宽限本地通知、相册与文件分片上传、离线只读缓存 |
-| Web 预览模式 | `web/`（`nsh dev web --target web`） | 使用内存样例数据预览仓库工作台界面与交互 |
+| Windows 桌面端 | `desktop/` + `ext/native` | 主工作台界面与进程内 Rust 原生扩展，负责本机与个人多 PC 联邦侧栏、代理 CLI 调度、SQLite（Schema 133）持久化、三档工作区与 Git worktree 管理、会话公告板与回环 MCP 服务（`board_mcp/`）、会话画布（`repo/canvas.rs`）、共生猫灵全栈引擎与 Win32 桌面传感器（`repo/pet.rs` / `pet_engine.rs` / `pet_desktop_sensor.rs`）、确定性团队 Watchdog（`repo/watchdog.rs`）、仓库级持久记忆（`repo/memory.rs` / `repo/memory_routes.rs`）、零域名局域网直连（Direct WS）、内置本地 Tunnel 入口（`127.0.0.1:8787`）与托管 `cloudflared`，以及个人多机连接池 `PeerPool` |
+| 手机原生工作台 | `mobile/` + `ext/mobile-native`（NSH 纯 TSX 原生应用） | Android / iOS 独立安装包，复用仓库工作台核心交互，支持单口令/扫码/局域网快速配对（自动识别设备类型）、多台个人 PC 切换、「原生对话」空闲切换、移动端检查器（`任务记录 / 公告板 / 代码改动 / 画布`）、非阻塞视觉证据与「仓库记忆」治理、共生猫灵原生 60fps 物理伴随与 `/pet/state` 离线缓存翻阅、全套个人远程操作（含次级菜单终端与跨机接力）、前台按需拉取（Pull）省电重连与 20 秒后台宽限本地通知、相册与文件分片上传、离线只读缓存 |
 
 > 说明：旧版独立无状态中继服务目录 `relay/` 已移除；远程连接统一由桌面端零域名局域网直连（Direct WS）与桌面端内置本地 Tunnel 入口（`127.0.0.1:8787` + 托管 `cloudflared`）承载。Rust 原生核心按薄门面拆分职责子模块：`repo/board.rs`（`board/{types,posts,attachments,sleep,tests}.rs`）、`repo/memory.rs` + `repo/memory_routes.rs`、`repo/pet.rs`（`pet/{types,store,forage,brain}.rs`）、`repo/coordinator.rs`（`coordinator/{escalation,native,tests}.rs`）与 `board_mcp.rs`（`board_mcp/{http,tools,tests}.rs`），前端公告板附件、视觉证据、仓库记忆与共生猫灵均由独立组件与 Store 模块承载。
 
@@ -85,7 +84,7 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
   - 公告板附件持久化为 `board_post_files` 快照（句柄 `board-file:<id>`），`/attachments/preview` 原生支持预览与缩放。公告板图片在帖子卡片内以自适应媒体网格展示并支持灯箱浏览。
   - 当当前会话版本的公告板存在图片附件（例如子任务执行 UI 验证后通过 `board_post` `attachments` 附带的页面截图）时，会话区候选处理卡片（`CandidateCard`）自动渲染紧凑、非阻塞的「视觉证据」条（`CandidateVisualEvidence`）：展示缩略图画廊、张数与帖子计数及最新帖摘要，支持灯箱看大图、一键「查看 `#<id>` / 查看原帖」跳转公告板定位，以及一键「带图返修」将原帖说明与截图快照自动带入主输入栏派发协调员返修。整个视觉验收通道绝不阻塞验证或合并。
 - **Diff 检查器**：支持多文件统一补丁折叠视图与单文件对比切换，支持中日韩字词级行内高亮，桌面端支持宽屏并排审查改动（不设 PR 式行内批次同行评审或通过/退回审批流）。
-- **会话区候选处理卡片与非阻塞顾问式 AI 代码审查（`candidateReview`）**：候选处理卡片（`CandidateCard`）仅在会话区展示，桌面端、Web 端与移动端共用一致的折叠与就地展开交互。默认收起为精简摘要与主交付操作，点击「查看改动」仍打开检查器「代码改动」或宽屏差异界面；在卡片内按需展开可就地查看非阻塞顾问式 AI 审查建议（`CandidateReview`）、冲突文件清单、交付错误日志详情、工作区状态与「刷新工作区」、验证、简化改动及桌面端跨机操作。开启 AI 代码审查开关后，候选合成时后台自动执行内置 AI `candidateReview`；该审查为纯非阻塞顾问通道，候选验证通过后直接进入 `artifact_ready` 可交付态，绝不锁定会话、也不阻塞合并操作，用户可在会话区候选卡片内就地展开按需勾选任意建议并点击「提交所选问题」派发协调员返修，或直接执行交付。
+- **会话区候选处理卡片与非阻塞顾问式 AI 代码审查（`candidateReview`）**：候选处理卡片（`CandidateCard`）仅在会话区展示，桌面端与移动端共用一致的折叠与就地展开交互。默认收起为精简摘要与主交付操作，点击「查看改动」仍打开检查器「代码改动」或宽屏差异界面；在卡片内按需展开可就地查看非阻塞顾问式 AI 审查建议（`CandidateReview`）、冲突文件清单、交付错误日志详情、工作区状态与「刷新工作区」、验证、简化改动及桌面端跨机操作。开启 AI 代码审查开关后，候选合成时后台自动执行内置 AI `candidateReview`；该审查为纯非阻塞顾问通道，候选验证通过后直接进入 `artifact_ready` 可交付态，绝不锁定会话、也不阻塞合并操作，用户可在会话区候选卡片内就地展开按需勾选任意建议并点击「提交所选问题」派发协调员返修，或直接执行交付。
 - **统一 `"引用到对话"` 代码与帖子反馈**：在 Diff 检查器或检查器 `"源码"` 标签页中划选代码行范围（或点击修改块引用按钮），生成携带文件路径、行号范围与代码片段的 `"引用到对话"` 芯片（`codeRefs`）挂入主会话输入框；在「公告板」点击「引用到对话」也可将帖子正文与截图带入主输入框，附带修改意见或追问统一交由协调员处理。
 - **源码浏览与桌面端轻量直改（`Mod+S`）**：桌面端右侧检查器提供 `"源码"` 标签页，保持左侧对话常驻可见的同时并排查阅当前候选工作区或本地工作区文件；在非规划、运行、构建、交付或迁移态下可直接编辑并按 `Mod+S` 保存源码（存在候选 worktree 时自动生成修订提交并更新候选 SHA、失效旧验证记录并保持 `artifact_ready` 态供重新验证或合并；否则直接写入本地工作区）。
 - **合并到分支**：工作台在隔离 worktree 中生成候选提交。选择「合并到分支」后，同一仓库的同一目标分支按顺序验证和合并。轮到该候选时，工作台读取目标分支最新的 HEAD。
@@ -151,7 +150,7 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 - **省电 Pull 重连与 20 秒后台宽限本地通知**：移动端采用单活跃加密连接的省电拉取（Pull）重连架构，回到前台时快速恢复连接与增量快照（含公告板帖子、游标与仓库记忆待审计数）；切入系统后台时维持 20 秒宽限窗口，若期间出现计划待批、问题待答、候选就绪、Watchdog L3 暂停或执行异常，立即通过系统本地通知提醒（支持点击深链直达对应 PC 与会话现场），宽限期结束后主动挂起后台连接以降低待机电耗。
 - **手机相册与文件上传**：仓库对话输入框的附件按钮支持调用系统「从相册选择」或「选择文件」（无需额外存储权限），经分片加密上传至 PC 暂存目录并复核限额（单文件 8 MiB、单次最多 16 个、合计 32 MiB）后随消息发送；从「公告板」或「视觉证据」点击「引用到对话 / 带图返修」时也会自动转存关联图片到主对话输入栏。
 - **触控与系统适配**：自动适配顶部刘海与底部安全区（`safeArea`）、软键盘弹起高度补偿（`keyboardFrame`）、Android 返回手势逐级关闭弹窗/面板/抽屉（`BackHandler`）、放大触控热区及关键操作触觉反馈（`Haptics`）。
-- **多端隔离与离线只读缓存**：手机与 PC 各自独立保存草稿与阅读视角，互不干扰。手机按 PC 分别缓存最近访问的最多 **10 个** 仓库会话详情（快照含公告板帖子、代码改动与 `/pet/state` 共生猫灵状态共用 **4 MiB** 上限，其中原生缓存 `ext/workbench-mobile-native/src/cache.rs` 通过 `EntryKind::Pet` 按 `root` 隔离并同步维护全局回退键），在断网或 PC 离线显示「离线只读」时仍可查阅历史对话、任务记录、公告板帖子、已打开过的代码改动，以及猫灵档案、领地印象、纸条与手账，写操作与猫灵 AI/写入路由（`/pet/configure`、`/pet/interact`、`/pet/think`、`/pet/forage`、`/pet/whisper`、`/pet/feed`、`/pet/cancel`）自动保护并返回 `ERR_OFFLINE_UNCACHED`；恢复「已加密连接」后无感刷新。
+- **多端隔离与离线只读缓存**：手机与 PC 各自独立保存草稿与阅读视角，互不干扰。手机按 PC 分别缓存最近访问的最多 **10 个** 仓库会话详情（快照含公告板帖子、代码改动与 `/pet/state` 共生猫灵状态共用 **4 MiB** 上限，其中原生缓存 `ext/mobile-native/src/cache.rs` 通过 `EntryKind::Pet` 按 `root` 隔离并同步维护全局回退键），在断网或 PC 离线显示「离线只读」时仍可查阅历史对话、任务记录、公告板帖子、已打开过的代码改动，以及猫灵档案、领地印象、纸条与手账，写操作与猫灵 AI/写入路由（`/pet/configure`、`/pet/interact`、`/pet/think`、`/pet/forage`、`/pet/whisper`、`/pet/feed`、`/pet/cancel`）自动保护并返回 `ERR_OFFLINE_UNCACHED`；恢复「已加密连接」后无感刷新。
 
 ---
 
@@ -195,14 +194,12 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 ### 开发、验证与打包命令
 
 ```powershell
-# 桌面与 Web 预览开发
+# 桌面端开发
 nsh dev
-nsh dev web --target web
 
 # 全量检查与测试
 nsh check
 nsh test
-nsh check web
 npm ci --prefix mobile
 nsh check mobile
 nsh test mobile
@@ -218,11 +215,11 @@ nsh package --target ios --out dist/mobile mobile
 
 ## 8. Avalonz 共生猫灵（Phase 1 - Phase 3 完整能力）
 
-共生猫灵是面向 Windows 桌面端与移动端的本地优先只读研发伴灵（不侵入 `web/` 预览），以 60fps 原生 Rust 物理、零 Token 逗猫物理玩具与程序化矢量渲染承载多代理状态可视化，并由严格限流降级的轻量受控 AI 意识层提供多轮会话脉搏耳语、领地画像自动演化、全类型只读仓库寻宝与投喂灵感。
+共生猫灵是面向 Windows 桌面端与移动端的本地优先只读研发伴灵，以 60fps 原生 Rust 物理、零 Token 逗猫物理玩具与程序化矢量渲染承载多代理状态可视化，并由严格限流降级的轻量受控 AI 意识层提供多轮会话脉搏耳语、领地画像自动演化、全类型只读仓库寻宝与投喂灵感。
 
 ### 8.1 双层引擎、逗猫物理玩具、分身雷达与视觉表现
 
-- **60fps 跨端物理仿真与零 Token 逗猫玩具（`PetSimulationEngine`）**：核心状态机实现于 `ext/workbench-protocol/src/{pet,pet_nsh}.rs`，通过 `workbench-native`（桌面端）与 `workbench-mobile-native`（移动端）以原生类注册，并附 `shared/petEngine.ts` TS 回退。支持 13 种姿态（`idle`/`walk`/`run`/`hop`/`fall`/`perch`/`nap`/`stretch`/`bristle`/`celebrate`/`dragged`/`peek`/`orb`）、9 种情绪（`calm`/`curious`/`playful`/`focused`/`sleepy`/`proud`/`alert`/`grumpy`/`affectionate`）、6 节 Verlet 尾巴、18 枚渐隐墨迹猫爪印、12 枚公告板脉冲光点、最多 24 枚 Swarm Wisps 多代理分身，以及复用 `apply_signal`（`toy_start` / `toy_move` / `toy_toss` / `toy_stop`）并在 `FrameSnapshot` 暴露可选 `toy` 快照的零 Token 物理玩具：
+- **60fps 跨端物理仿真与零 Token 逗猫玩具（`PetSimulationEngine`）**：核心状态机实现于 `ext/protocol/src/{pet,pet_nsh}.rs`，通过 `workbench-native`（桌面端）与 `workbench-mobile-native`（移动端）以原生类注册，并附 `shared/petEngine.ts` TS 回退。支持 13 种姿态（`idle`/`walk`/`run`/`hop`/`fall`/`perch`/`nap`/`stretch`/`bristle`/`celebrate`/`dragged`/`peek`/`orb`）、9 种情绪（`calm`/`curious`/`playful`/`focused`/`sleepy`/`proud`/`alert`/`grumpy`/`affectionate`）、6 节 Verlet 尾巴、18 枚渐隐墨迹猫爪印、12 枚公告板脉冲光点、最多 24 枚 Swarm Wisps 多代理分身，以及复用 `apply_signal`（`toy_start` / `toy_move` / `toy_toss` / `toy_stop`）并在 `FrameSnapshot` 暴露可选 `toy` 快照的零 Token 物理玩具：
   - **极光激光点（`laser`）**：跟随鼠标或触控移动触发猫灵疾跑追扑、急停与微跃；Windows 悬浮态 60fps 主循环以 32ms 间隔采样 Win32 传感器并在相对光标位移 `> 1.5px`（`LASER_MOVE_THRESHOLD_PX`）时才经 `setPointer` 更新激光点与续期，光标静止后绝不重置 `ttl_ms`，超时期满自动收敛为 `None` 并自然停止高频轮询。
   - **星核毛线球（`orb`）**：具备 2D 重力（`760 px/s^2`）、壁面与控件顶缘弹跳（反弹系数 `0.72`）及地面摩擦阻尼，支持点击拍飞与拖拽抛掷；拖拽触发 `toy_move` 时清零 `vx`/`vy`、延长追拍冷却（`380ms`）并在 `220ms` 拖拽保持窗口内暂停重力积分以消除拖拽下坠抖动，松手 `toy_toss` 时立即恢复正常弹跳。
   - **防无限续期与避让区收敛**：仅用户主动 `toy_start`/`toy_move`/`toy_toss` 续期，猫灵自主拍球不续期 `ttl_ms`，无操作到达默认 18 秒（上限 45 秒）TTL 后自动收敛；玩具进入打字/检查器/弹窗等避让区、开启 `reduceMotion()` 或切换非 `active` 姿态时同步收敛。从互动抽屉启动玩具时会先 `closeInteraction()` 并由 `WorkbenchApp.tsx` 立即同步注销 `pet-sheet` 避让区（且异步测量回调二次校验抽屉开闭态）后再调用 `startToy(...)`，避免移动端 78% 抽屉或桌面端 420px 抽屉拦截落点。
@@ -232,7 +229,7 @@ nsh package --target ios --out dist/mobile mobile
 
 ### 8.2 路由、零迁移存储、会话脉搏、领地演化与全类型只读寻宝
 
-- **8 个 `/pet/*` 路由与 `pet` 主题广播（`ext/workbench-native/src/repo/pet.rs`）**：提供 `/pet/state`、`/pet/configure`、`/pet/interact`、`/pet/think`、`/pet/forage`、`/pet/whisper`、`/pet/feed` 与 `/pet/cancel` 八个 RPC，全部状态变更零迁移持久化至 Schema 133 的 `pet_config` / `pet_profile` / `pet_repo_impressions` / `pet_gifts` / `pet_diary` 五张表（Phase 2 与 Phase 3 均保持 Schema 133 零 SQLite 迁移）并广播 `pet` 变更主题。
+- **8 个 `/pet/*` 路由与 `pet` 主题广播（`ext/native/src/repo/pet.rs`）**：提供 `/pet/state`、`/pet/configure`、`/pet/interact`、`/pet/think`、`/pet/forage`、`/pet/whisper`、`/pet/feed` 与 `/pet/cancel` 八个 RPC，全部状态变更零迁移持久化至 Schema 133 的 `pet_config` / `pet_profile` / `pet_repo_impressions` / `pet_gifts` / `pet_diary` 五张表（Phase 2 与 Phase 3 均保持 Schema 133 零 SQLite 迁移）并广播 `pet` 变更主题。
 - **11 种零 Token 互动、内容管理与复盘里程碑（`/pet/interact`）**：在 `pet`、`poke`、`drag`、`mode`、`gift_ack`、`rename`（trim 后 1-24 字符且拒绝控制字符）、`equip`（校验已解锁并去重，支持空数组全部摘下，JSON 序列化写入既有 `pet_profile.active_accessory` 并向后兼容旧单字符串，响应同时返回 `equippedAccessories` 与首个元素回填的 `activeAccessory`）、`gift_delete`、`gifts_clear_acked`（按当前仓库或全局清理 `acked=1` 纸条）与 `diary_delete` 基础上，新增幂等动作 `diary_milestone`：接收 `milestoneKey`（如 `retro:<sessionId>`）、`text`、可选 `mood`（默认 `proud`）及 `root`/`requirement`，按 `milestoneKey` 生成确定性主键 `milestone:<16位hex>` 并以 `INSERT OR IGNORE` 写入 `pet_diary`（`source = 'system'`），仅首次写入时羁绊 `+2`、`diligence +0.01` 并广播 `pet` 主题，重复调用幂等返回 `created: false`；在 `RetrospectiveDialog` 完成复盘加载时自动静默写入复盘里程碑手账。改名、换装、切姿态与删除清理仍不误增羁绊或熟悉度。
 - **多轮耳语与受控只读会话脉搏（`POST /pet/whisper` & `repo/pet/brain.rs`）**：按 `profile.name` 动态构造系统提示词并在 `think`/`forage`/`whisper`/`feed` 中统一注入 `SceneContext`（仓库主语言 `languageHint`、当前活跃画布数 `canvasCount`、交付连胜 `winStreak`、连续失败/告警 `failStreak`、深夜时段 `isLateNight` 及已穿戴配饰）。`/pet/whisper` 扩展可选 `history`（最多保留最近 6 轮 / 12 条，单条截断，前端按 `${machineKey}::${root}::${requirement}` 内存隔离并支持一键清空），携带 `root` 与 `requirement` 时通过 `st.read_snapshot` 严格只读加载受控 `SessionPulse`（总长上限 **1,200 字符**：当前 `sessions` 目标/状态/错误、最多 8 条活跃/休眠/失败任务及 `board_cursors.sleep_reason`、最多 3 条最新置顶 `contract`/`decision` 或未决 `blocker`、最新 `session_capsules` 摘要），使猫灵能准确回答当前任务进展与卡点；`pet_slots` 独立并发槽位支持按 lane 或全局 `/pet/cancel` 取消；`pet:*` 用量独立记录并从会话复盘主耗时中隔离。
 - **领地印象自动演化（`POST /pet/forage` & `store.rs`）**：`PetForageAiOutput` 新增可选 `repoSummary`，首次寻宝（原 `summary` 为空）或仓库熟悉度跨过 `[5, 15, 30, 60]` 阈值时在既有单次寻宝推理中顺手凝练领地画像（零额外 LLM 调用）；降级、超时或返回空时基于仓库名、`languageHint` 与线索生成确定性摘要，经 `persist_forage_gift` -> `touch_impression_in` 写入既有 `pet_repo_impressions.summary`。
@@ -254,7 +251,7 @@ nsh package --target ios --out dist/mobile mobile
   - Win32 `PetDesktopSensor` 采用 `GetDpiForMonitor` 双轴 `(scale_x, scale_y)` 混 DPI 校准、过滤 DWM 隐藏窗（`DWMWA_CLOAKED`）并裁剪最大化溢出边框，同时在内存提供截断 64 字符的前景窗短标题（绝不落盘或外发），用于识别外部活跃窗与 Avalonz 独立画布窗（`isOwnProcess && title` 含 `"Avalonz 画布"`）。
   - 坐标转换职责完全收敛在 `PetFloatingWindow.tsx`：主屏与副屏统一按当前活跃显示器 `visibleBounds` 换算全局光标与前景窗局部坐标，支持 Win32 光标锁定拖拽跨屏（240ms 冷却）、边缘步行自动跨屏（320ms 驻留 + 2200ms 冷却）、光标与活跃外部/画布窗同屏持续 1600ms 后的防抖跨屏跟随、外部/独立画布窗顶缘停靠、托盘自动破壁守望与全屏应用自动隐身避让。
 - **跨 PC 会话接力无损合并（`handoff/transfer.rs` & `repo/pet.rs`）**：会话接力包附带可选 `petSnapshot`（兼容旧版无快照接力包），目标 PC 导入时按确定性无损规则合并：`bond`/`stage` 取较大值并补齐对应阶段配饰、`traits` 双端活跃取平滑均值、`accessories`/`quirks` 取去重并集、`name`/`mood`/`equippedAccessories` 按较新 `updated_at` 裁决且保留本机配额计数窗口、`impression` 绑定目标路径取较大熟悉度与较新摘要、`gifts` 按 `fingerprint`/`id` 去重并单调保留 `acked=1`（兼容新可读指纹与旧哈希）、`diary` 按 `id` 去重并重映射目标仓库路径。
-- **安卓端 `/pet/state` 离线只读翻阅（`ext/workbench-mobile-native/src/cache.rs` / `mobile/offlineCache.ts` / `mobile/Workspace.tsx`）**：原生离线缓存新增 `EntryKind::Pet`（落盘 `pet/` 子目录，放行 `is_cacheable_op` 自动缓存），按 `["pet", root]` 隔离并同步写全局 `"pet"` 回退键（跨仓未命中时回退读全局并将不匹配仓库的 `impression` 置 `null`、按 `root` 过滤 `gifts`）；移动端离线时可静默加载并完整翻阅猫灵档案、领地印象、纸条与手账，其余 `/pet/*` 写与 AI 路由离线继续返回 `ERR_OFFLINE_UNCACHED`。
+- **安卓端 `/pet/state` 离线只读翻阅（`ext/mobile-native/src/cache.rs` / `mobile/offlineCache.ts` / `mobile/Workspace.tsx`）**：原生离线缓存新增 `EntryKind::Pet`（落盘 `pet/` 子目录，放行 `is_cacheable_op` 自动缓存），按 `["pet", root]` 隔离并同步写全局 `"pet"` 回退键（跨仓未命中时回退读全局并将不匹配仓库的 `impression` 置 `null`、按 `root` 过滤 `gifts`）；移动端离线时可静默加载并完整翻阅猫灵档案、领地印象、纸条与手账，其余 `/pet/*` 写与 AI 路由离线继续返回 `ERR_OFFLINE_UNCACHED`。
 
 ### 8.5 只读安全与配额隐私红线
 
