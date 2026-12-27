@@ -678,7 +678,8 @@ const CANVAS_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS session_canvas
     coalesce((SELECT v.content FROM session_canvas_versions v WHERE v.canvas_id=c.id AND v.version=c.current_version AND v.content_encoding='plain'), '')
  FROM session_canvases c;"#;
 
-const CANVAS_MIGRATE_135_SQL: &str = r#"CREATE TABLE session_canvases_new(
+const CANVAS_MIGRATE_135_SQL: &str = r#"DROP TRIGGER IF EXISTS session_canvases_fts_vi;
+CREATE TABLE session_canvases_new(
     id TEXT PRIMARY KEY,
     root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
     requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -722,6 +723,16 @@ CREATE TRIGGER session_canvases_fts_au AFTER UPDATE OF requirement,title,slug,cu
         NEW.id,NEW.requirement,NEW.title,NEW.slug,
         coalesce((SELECT content FROM session_canvas_versions WHERE canvas_id=NEW.id AND version=NEW.current_version AND content_encoding='plain'), '')
     );
+END;
+CREATE TRIGGER session_canvases_fts_vi AFTER INSERT ON session_canvas_versions BEGIN
+    DELETE FROM session_canvases_fts
+    WHERE canvas_id=NEW.canvas_id
+      AND EXISTS(SELECT 1 FROM session_canvases WHERE id=NEW.canvas_id AND current_version=NEW.version);
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    SELECT c.id,c.requirement,c.title,c.slug,
+        CASE WHEN NEW.content_encoding='plain' THEN NEW.content ELSE '' END
+    FROM session_canvases c
+    WHERE c.id=NEW.canvas_id AND c.current_version=NEW.version;
 END;"#;
 
 fn missing_any_table(db: &Connection, tables: &[&str]) -> Result<bool> {
@@ -1280,10 +1291,10 @@ impl State {
                     if missing_any_table(&tx, &["session_canvases"])? {
                         tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
                     } else {
-                        tx.execute_batch(CANVAS_MIGRATE_135_SQL)?;
                         if missing_any_table(&tx, CANVAS_TABLES_133)? {
                             tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
                         }
+                        tx.execute_batch(CANVAS_MIGRATE_135_SQL)?;
                     }
                 }
                 ensure!(
@@ -3826,5 +3837,306 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
 
         let reopened = State::open(dir.path())?;
         reopened.read(assert_fk_clean)
+    }
+
+    #[test]
+    fn schema_upgrades_133_and_134_to_135_preserves_canvases_and_fts_triggers() -> Result<()> {
+        let fresh_dir = tempfile::tempdir()?;
+        let fresh_st = State::open(fresh_dir.path())?;
+
+        let canvas_objects = |conn: &Connection, kind: &str| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_schema
+                 WHERE type = ?1
+                   AND name LIKE 'session_canvas%'
+                   AND sql IS NOT NULL
+                 ORDER BY name",
+            )?;
+            let names = stmt
+                .query_map([kind], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(names)
+        };
+        let canvas_triggers_sql = |conn: &Connection| -> Result<Vec<(String, String)>> {
+            let mut stmt = conn.prepare(
+                "SELECT name, sql FROM sqlite_schema
+                 WHERE type = 'trigger'
+                   AND name LIKE 'session_canvases_fts_%'
+                   AND sql IS NOT NULL
+                 ORDER BY name",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let name: String = r.get(0)?;
+                    let sql: String = r.get(1)?;
+                    Ok((name, sql.split_whitespace().collect::<Vec<_>>().join(" ")))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+
+        for initial_version in [133_i64, 134_i64] {
+            let dir = tempfile::tempdir()?;
+            drop(State::open(dir.path())?);
+            let db_path = dir.path().join("workbench.sqlite");
+            let db = Connection::open(&db_path)?;
+            db.pragma_update(None, "foreign_keys", true)?;
+            db.execute_batch(
+                r#"DROP TRIGGER session_canvases_fts_vi;
+                 DROP TABLE session_canvas_render_cache;
+                 DROP TABLE session_canvas_versions;
+                 DROP TABLE session_canvases;
+                 DELETE FROM session_canvases_fts;
+                 CREATE TABLE session_canvases(
+                     id TEXT PRIMARY KEY,
+                     root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+                     requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                     slug TEXT NOT NULL CHECK(length(slug)>0),
+                     title TEXT NOT NULL CHECK(length(title)>0),
+                     kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html')),
+                     language TEXT,
+                     current_version INTEGER NOT NULL DEFAULT 1 CHECK(current_version>=1),
+                     pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+                     archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+                     created_by_kind TEXT NOT NULL CHECK(created_by_kind IN ('coordinator','native','worker','user')),
+                     created_by_key TEXT NOT NULL CHECK(length(created_by_key)>0),
+                     source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     UNIQUE(requirement,slug)
+                 ) STRICT;
+                 CREATE INDEX session_canvases_session ON session_canvases(requirement,archived,pinned DESC,updated_at DESC);
+                 CREATE INDEX session_canvases_root ON session_canvases(root,requirement,updated_at DESC);
+                 CREATE TABLE session_canvas_versions(
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     canvas_id TEXT NOT NULL REFERENCES session_canvases(id) ON DELETE CASCADE,
+                     version INTEGER NOT NULL CHECK(version>=1),
+                     content TEXT NOT NULL,
+                     content_encoding TEXT NOT NULL DEFAULT 'plain' CHECK(content_encoding IN ('plain','deflate_base64')),
+                     content_sha256 TEXT NOT NULL CHECK(length(content_sha256)>0),
+                     change_note TEXT,
+                     author_kind TEXT NOT NULL CHECK(author_kind IN ('coordinator','native','worker','user')),
+                     author_key TEXT NOT NULL CHECK(length(author_key)>0),
+                     author_attempt TEXT,
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(canvas_id,version)
+                 ) STRICT;
+                 CREATE INDEX session_canvas_versions_canvas ON session_canvas_versions(canvas_id,version DESC);
+                 CREATE TABLE session_canvas_render_cache(
+                     cache_key TEXT PRIMARY KEY,
+                     canvas_id TEXT NOT NULL REFERENCES session_canvases(id) ON DELETE CASCADE,
+                     version INTEGER NOT NULL CHECK(version>=1),
+                     theme TEXT NOT NULL CHECK(theme IN ('light','dark')),
+                     svg TEXT NOT NULL CHECK(length(svg)>0),
+                     updated_at INTEGER NOT NULL
+                 ) STRICT;
+                 CREATE INDEX session_canvas_render_cache_canvas ON session_canvas_render_cache(canvas_id,version,theme);
+                 CREATE TRIGGER session_canvases_fts_ai AFTER INSERT ON session_canvases BEGIN
+                     INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+                     VALUES(NEW.id,NEW.requirement,NEW.title,NEW.slug,'');
+                 END;
+                 CREATE TRIGGER session_canvases_fts_ad AFTER DELETE ON session_canvases BEGIN
+                     DELETE FROM session_canvases_fts WHERE canvas_id=OLD.id;
+                 END;
+                 CREATE TRIGGER session_canvases_fts_au AFTER UPDATE OF requirement,title,slug,current_version ON session_canvases BEGIN
+                     DELETE FROM session_canvases_fts WHERE canvas_id=OLD.id;
+                     INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+                     VALUES(
+                         NEW.id,NEW.requirement,NEW.title,NEW.slug,
+                         coalesce((SELECT content FROM session_canvas_versions WHERE canvas_id=NEW.id AND version=NEW.current_version AND content_encoding='plain'), '')
+                     );
+                 END;
+                 CREATE TRIGGER session_canvases_fts_vi AFTER INSERT ON session_canvas_versions BEGIN
+                     DELETE FROM session_canvases_fts
+                     WHERE canvas_id=NEW.canvas_id
+                       AND EXISTS(SELECT 1 FROM session_canvases WHERE id=NEW.canvas_id AND current_version=NEW.version);
+                     INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+                     SELECT c.id,c.requirement,c.title,c.slug,
+                         CASE WHEN NEW.content_encoding='plain' THEN NEW.content ELSE '' END
+                     FROM session_canvases c
+                     WHERE c.id=NEW.canvas_id AND c.current_version=NEW.version;
+                 END;
+                 INSERT INTO projects(root) VALUES('/repo135');
+                 INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+                   VALUES('s135', '/repo135', 'canvas 135 migration', 'draft', 0, 'main', 'base1');
+                 INSERT INTO session_canvases(
+                     id, root, requirement, slug, title, kind, language, current_version,
+                     pinned, archived, created_by_kind, created_by_key, source_message_id, created_at, updated_at
+                 ) VALUES(
+                     'c-legacy', '/repo135', 's135', 'legacy-doc', '旧版画布', 'markdown', NULL, 1,
+                     0, 0, 'user', 'user', NULL, 1000, 1000
+                 );
+                 INSERT INTO session_canvas_versions(
+                     canvas_id, version, content, content_encoding, content_sha256,
+                     change_note, author_kind, author_key, author_attempt, created_at
+                 ) VALUES(
+                     'c-legacy', 1, 'CanvasMigrateLegacyToken135', 'plain', 'sha-legacy',
+                     NULL, 'user', 'user', NULL, 1000
+                 );
+                 INSERT INTO session_canvas_render_cache(cache_key, canvas_id, version, theme, svg, updated_at)
+                   VALUES('ck-legacy', 'c-legacy', 1, 'light', '<svg/>', 1000);"#,
+            )?;
+            if initial_version == 133 {
+                db.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            db.pragma_update(None, "user_version", initial_version)?;
+            drop(db);
+
+            let st = State::open(dir.path())?;
+            st.write_silent(|db| {
+                let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                assert_eq!(ver, SCHEMA);
+                assert_fk_clean(db)?;
+
+                fresh_st.read(|fresh_db| {
+                    for obj_type in ["table", "index", "trigger"] {
+                        assert_eq!(
+                            canvas_objects(db, obj_type)?,
+                            canvas_objects(fresh_db, obj_type)?,
+                            "canvas {obj_type} mismatch after {initial_version}->135"
+                        );
+                    }
+                    assert_eq!(
+                        canvas_triggers_sql(db)?,
+                        canvas_triggers_sql(fresh_db)?,
+                        "canvas trigger SQL mismatch after {initial_version}->135"
+                    );
+                    Ok(())
+                })?;
+
+                // Existing canvas, version, render cache, and FTS entry survived rebuild.
+                let cache_cnt: i64 = db.query_row(
+                    "SELECT count(*) FROM session_canvas_render_cache WHERE cache_key='ck-legacy'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(cache_cnt, 1);
+                let legacy_fts: i64 = db.query_row(
+                    "SELECT count(*) FROM session_canvases_fts WHERE canvas_id='c-legacy' AND session_canvases_fts MATCH '\"CanvasMigrateLegacyToken135\"'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(legacy_fts, 1);
+
+                // New react and vue kinds are accepted and session_canvases_fts_vi indexes their versions.
+                for (id, slug, kind, token) in [
+                    ("c-react", "demo-react", "react", "ReactCanvasToken135"),
+                    ("c-vue", "demo-vue", "vue", "VueCanvasToken135"),
+                ] {
+                    db.execute(
+                        "INSERT INTO session_canvases(
+                            id, root, requirement, slug, title, kind, language, current_version,
+                            pinned, archived, created_by_kind, created_by_key, source_message_id, created_at, updated_at
+                         ) VALUES(?1, '/repo135', 's135', ?2, ?2, ?3, NULL, 1, 0, 0, 'user', 'user', NULL, 2000, 2000)",
+                        params![id, slug, kind],
+                    )?;
+                    db.execute(
+                        "INSERT INTO session_canvas_versions(
+                            canvas_id, version, content, content_encoding, content_sha256,
+                            change_note, author_kind, author_key, author_attempt, created_at
+                         ) VALUES(?1, 1, ?2, 'plain', 'sha-new', NULL, 'user', 'user', NULL, 2000)",
+                        params![id, token],
+                    )?;
+                    let hits: i64 = db.query_row(
+                        "SELECT count(*) FROM session_canvases_fts WHERE canvas_id=?1 AND session_canvases_fts MATCH ?2",
+                        params![id, format!("\"{token}\"")],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(hits, 1, "expected FTS trigger indexing for {kind} canvas");
+                }
+                assert_fk_clean(db)?;
+                Ok(())
+            })?;
+            drop(st);
+
+            // Idempotency check: repeating the upgrade from initial_version preserves all rows without duplicating FTS.
+            let db = Connection::open(&db_path)?;
+            db.pragma_update(None, "user_version", initial_version)?;
+            drop(db);
+
+            let reopened = State::open(dir.path())?;
+            reopened.read(|db| {
+                let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                assert_eq!(ver, SCHEMA);
+                assert_fk_clean(db)?;
+                let total_canvases: i64 =
+                    db.query_row("SELECT count(*) FROM session_canvases", [], |r| r.get(0))?;
+                let total_fts: i64 = db.query_row(
+                    "SELECT count(*) FROM session_canvases_fts",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!((total_canvases, total_fts), (3, 3));
+                Ok(())
+            })?;
+        }
+
+        // Partial schema-134 DB with legacy session_canvases but missing sibling canvas tables.
+        let partial_dir = tempfile::tempdir()?;
+        drop(State::open(partial_dir.path())?);
+        let partial_path = partial_dir.path().join("workbench.sqlite");
+        let db = Connection::open(&partial_path)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.execute_batch(
+            r#"DROP TRIGGER session_canvases_fts_vi;
+             DROP TABLE session_canvas_render_cache;
+             DROP TABLE session_canvas_versions;
+             DROP TABLE session_canvases_fts;
+             DROP TABLE session_canvases;
+             CREATE TABLE session_canvases(
+                 id TEXT PRIMARY KEY,
+                 root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+                 requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 slug TEXT NOT NULL CHECK(length(slug)>0),
+                 title TEXT NOT NULL CHECK(length(title)>0),
+                 kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html')),
+                 language TEXT,
+                 current_version INTEGER NOT NULL DEFAULT 1 CHECK(current_version>=1),
+                 pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+                 archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+                 created_by_kind TEXT NOT NULL CHECK(created_by_kind IN ('coordinator','native','worker','user')),
+                 created_by_key TEXT NOT NULL CHECK(length(created_by_key)>0),
+                 source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 UNIQUE(requirement,slug)
+             ) STRICT;"#,
+        )?;
+        db.pragma_update(None, "user_version", 134)?;
+        drop(db);
+
+        let partial_st = State::open(partial_dir.path())?;
+        partial_st.write_silent(|db| {
+            let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA);
+            assert_fk_clean(db)?;
+            fresh_st.read(|fresh_db| {
+                for obj_type in ["table", "index", "trigger"] {
+                    assert_eq!(
+                        canvas_objects(db, obj_type)?,
+                        canvas_objects(fresh_db, obj_type)?,
+                        "partial 134->135 canvas {obj_type} mismatch"
+                    );
+                }
+                assert_eq!(canvas_triggers_sql(db)?, canvas_triggers_sql(fresh_db)?);
+                Ok(())
+            })?;
+            db.execute("INSERT INTO projects(root) VALUES('/repo-partial')", [])?;
+            db.execute(
+                "INSERT INTO sessions(id, root, goal, state, rev, branch, base)
+                 VALUES('s-partial', '/repo-partial', 'partial 134', 'draft', 0, 'main', 'base1')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO session_canvases(
+                    id, root, requirement, slug, title, kind, language, current_version,
+                    pinned, archived, created_by_kind, created_by_key, source_message_id, created_at, updated_at
+                 ) VALUES('c-partial', '/repo-partial', 's-partial', 'p-react', 'p', 'react', NULL, 1, 0, 0, 'user', 'user', NULL, 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
     }
 }
