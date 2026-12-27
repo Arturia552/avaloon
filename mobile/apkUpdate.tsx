@@ -1,9 +1,10 @@
 import {appInfo,batch,cleanup,computed,effect,openUrl,signal,Storage,Text,View} from 'nsh';
+import type {TextViewCodeBlock} from 'nsh/base';
 import {MobileNative,TextEngine,type ApkRelease} from 'workbench-mobile-native';
 import {
-  APP_SHEET_DETENTS,Action,AppProgress,AppScroll,AppSheet,AppSheetHeader,StatusDot,StatusHint,TextView,
+  APP_SHEET_DETENTS,Action,AndroidCodeBlock,AppProgress,AppScroll,AppSheet,AppSheetHeader,StatusDot,StatusHint,TextView,
   captionClass,chatType,codeFont,color,createRetainedValue,hapticNotify,hapticSelection,headingClass,
-  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,tabular,typeClass,typeScale,
+  layoutSpace,mobileMinimalCardSurface,mobileTouchSize,pushToast,radius,space,tabular,typeClass,typeScale,usesAndroidPlainCodeBlock,
   type SemanticTone,type TextViewStyles
 } from '../shared/ui';
 import {formatAccessError,isAbortError} from '../shared/request';
@@ -155,6 +156,8 @@ function ReleaseNotes(p:{notes?:string|null}){
       <Text class={captionClass}>更新说明</Text>
       <TextView selectable markdown={body()} options={markdownOptions}
         styles={releaseNotesMarkdownStyles()}
+        renderCodeBlock={usesAndroidPlainCodeBlock()?(block:TextViewCodeBlock)=>
+          <AndroidCodeBlock block={block} small bordered/>:undefined}
         codeBlockScrollbar={false} tableScrollbar={false}
         onLinkPress={e=>{void openReleaseLink(e.url);}}/>
     </View>

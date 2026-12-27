@@ -1,10 +1,10 @@
 import {cleanup,computed,effect,linkedSignal,openUrl,platform,signal,Text,untracked,View} from 'nsh';
-import type {TextViewLinkPressEvent,TextViewRef} from 'nsh/base';
+import type {TextViewCodeBlock,TextViewLinkPressEvent,TextViewRef} from 'nsh/base';
 import {findUtf16Matches} from '../../../shared/canvas';
 import {formatAccessError} from '../../../shared/request';
 import {
-  Action,AppInput,AppScroll,Glyph,IconButton,TextView,
-  captionClass,chatType,color,mono,pushToast,radius,space,tabular,typeClass,typeScale,
+  Action,AndroidCodeBlock,AppInput,AppScroll,Glyph,IconButton,TextView,
+  captionClass,chatType,color,mono,pushToast,radius,space,tabular,typeClass,typeScale,usesAndroidPlainCodeBlock,
   type TextViewStyles
 } from '../../../shared/ui';
 
@@ -139,7 +139,9 @@ export function MarkdownCanvasView(p:MarkdownCanvasViewProps){
         document={parsedDoc()}
         selectable
         links="report"
-        codeBlockActions={CODE_BLOCK_ACTIONS}
+        renderCodeBlock={usesAndroidPlainCodeBlock()?(block:TextViewCodeBlock)=>
+          <AndroidCodeBlock block={block} small={p.compact}/>:undefined}
+        codeBlockActions={usesAndroidPlainCodeBlock()?undefined:CODE_BLOCK_ACTIONS}
         codeBlockScrollbar={platform.desktop}
         tableScrollbar={platform.desktop}
         searchMatches={matches()}

@@ -53,6 +53,7 @@ const NATIVE_RECALL_HINT: &str = "提示：以上为结构化交接胶囊；如�
 const NATIVE_READONLY_SYSTEM_PROMPT: &str = "\
 当前处于自动对话通道，请直接用自然语言清晰作答。\n\
 严格约束：严禁修改工作区任何文件，严禁执行写入、暂存、提交、切换分支或更改环境状态的命令；仅可只读查阅仓库、记忆与历史上下文，或通过画布工具（canvas_list / canvas_read / canvas_upsert）读写会话画布（支持 markdown/code/svg/chart/mermaid/html/react/vue 八类）。\n\
+当已通过 canvas_upsert 将大段内容（如 SVG/HTML/React/Vue/Mermaid/长代码）写入画布时，回复正文只需简明概述设计要点并引导查看画布，除非用户明确要求，不要在正文重复粘贴完整源码。\n\
 若用户诉求实际需要修改代码、修 Bug、规划或执行开发任务，请先给出分析思路并提示用户明确下达修改/执行指令（下一轮将自动切入任务编排）。";
 
 fn is_image_attachment(attachment: &Value) -> bool {
