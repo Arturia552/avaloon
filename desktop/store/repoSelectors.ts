@@ -3,7 +3,7 @@ import {errorCode,formatAccessError} from '../../shared/request';
 import {isTaskWorkspace,taskWorkspace,type TaskSpec} from '../../shared/tasks';
 import type {
   BoardAuthorKind,BoardPost,BoardPostAttachment,BoardPostKind,DeliveryError,ParsedDeliveryError,RepoInfo,RepoMessage,
-  RepoMessageAttachment,RepoSnapshot,Requirement,StoreNoticeTone,TaskRow
+  RepoMessageAttachment,RepoSnapshot,Requirement,StoreNoticeTone,TaskRow,WorkspaceChangeEntry,WorkspaceChangeStatus
 } from './repoTypes';
 
 export const reqStateLabels:Record<string,string>={
@@ -404,8 +404,176 @@ export function skipFullVerificationOf(
   return Boolean(req?.skipFullVerification??req?.skipVerification);
 }
 
+const PLACEHOLDER_SESSION_GOALS=new Set(['新仓库会话','未命名会话']);
+const PORCELAIN_PREFIX_RE=/^[ MTADRCU?!]{2} /;
+
+function normalizeWorkspacePath(raw:string):string{
+  return raw.trim().replace(/\\/g,'/').replace(/^\.\//,'');
+}
+
+function trimTrailingSlashes(path:string):string{
+  return path.replace(/\/+$/,'');
+}
+
+function workspacePathMatchesScope(filePath:string,scopePath:string):boolean{
+  const file=trimTrailingSlashes(normalizeWorkspacePath(filePath));
+  const scope=trimTrailingSlashes(normalizeWorkspacePath(scopePath));
+  if(!file)return false;
+  if(!scope || scope==='.')return true;
+  return file===scope || file.startsWith(scope+'/') || scope.startsWith(file+'/');
+}
+
+function normalizeWorkspaceChangeStatus(raw:string):WorkspaceChangeStatus{
+  const trimmed=raw.trim();
+  if(!trimmed)return 'M';
+  if(raw==='??' || trimmed==='?')return '?';
+  if(raw.includes('U') || raw==='AA' || raw==='DD')return 'U';
+  if(raw.includes('R'))return 'R';
+  if(raw.includes('C'))return 'C';
+  if(raw.includes('A'))return 'A';
+  if(raw.includes('D'))return 'D';
+  return 'M';
+}
+
+export function parseWorkspaceChanges(repo:RepoInfo|null|undefined):WorkspaceChangeEntry[]{
+  if(!repo)return [];
+  const entries:WorkspaceChangeEntry[]=[];
+  const seen=new Set<string>();
+  const pushEntry=(entry:WorkspaceChangeEntry)=>{
+    const path=entry.path.replace(/\\/g,'/').trim();
+    if(!path || seen.has(path))return;
+    seen.add(path);
+    const orig=entry.origPath?entry.origPath.replace(/\\/g,'/').trim():null;
+    entries.push({
+      status:normalizeWorkspaceChangeStatus(entry.status),
+      ...(entry.staged!==undefined?{staged:entry.staged}:{}),
+      ...(entry.unstaged!==undefined?{unstaged:entry.unstaged}:{}),
+      path,
+      origPath:orig || null
+    });
+  };
+
+  if(Array.isArray(repo.changeEntries) && (repo.changeEntries.length>0 || repo.changes.length===0)){
+    for(const item of repo.changeEntries){
+      if(!item || typeof item.path!=='string')continue;
+      pushEntry({
+        status:normalizeWorkspaceChangeStatus(typeof item.status==='string'?item.status:'M'),
+        ...(typeof item.staged==='boolean'?{staged:item.staged}:{}),
+        ...(typeof item.unstaged==='boolean'?{unstaged:item.unstaged}:{}),
+        path:item.path,
+        origPath:typeof item.origPath==='string'?item.origPath:null
+      });
+    }
+    return entries;
+  }
+
+  const rawList=Array.isArray(repo.changes)?repo.changes:[];
+  for(let i=0;i<rawList.length;i++){
+    const raw=rawList[i];
+    if(typeof raw!=='string' || !raw)continue;
+    if(raw.length>=4 && PORCELAIN_PREFIX_RE.test(raw)){
+      const xy=raw.slice(0,2);
+      const rest=raw.slice(3).replace(/\\/g,'/').trim();
+      if(!rest)continue;
+      let path=rest;
+      let origPath:string|null=null;
+      if(xy.includes('R') || xy.includes('C')){
+        const arrow=rest.indexOf(' -> ');
+        if(arrow>0){
+          origPath=rest.slice(0,arrow).trim() || null;
+          path=rest.slice(arrow+4).trim();
+        }else if(i+1<rawList.length && typeof rawList[i+1]==='string' && rawList[i+1] && !PORCELAIN_PREFIX_RE.test(rawList[i+1])){
+          origPath=rawList[++i].replace(/\\/g,'/').trim() || null;
+        }
+      }
+      const untracked=xy==='??';
+      pushEntry({
+        status:normalizeWorkspaceChangeStatus(xy),
+        staged:!untracked && xy[0]!==' ' && xy[0]!=='!',
+        unstaged:untracked || (xy[1]!==' ' && xy[1]!=='!'),
+        path,
+        origPath
+      });
+    }else{
+      pushEntry({status:'M',staged:false,unstaged:true,path:raw,origPath:null});
+    }
+  }
+  return entries;
+}
+
+export function matchWorkspacePaths(
+  entries:readonly WorkspaceChangeEntry[],
+  scopePaths:readonly string[]
+):string[]{
+  const scopes=scopePaths.map(normalizeWorkspacePath).filter(Boolean);
+  if(!entries.length || !scopes.length)return [];
+  const matched:string[]=[];
+  for(const entry of entries){
+    const hit=scopes.some(scope=>
+      workspacePathMatchesScope(entry.path,scope)
+      || (!!entry.origPath && workspacePathMatchesScope(entry.origPath,scope))
+    );
+    if(hit)matched.push(entry.path);
+  }
+  return matched;
+}
+
+export function defaultWorkspaceCommitMessage(
+  req:Pick<Requirement,'goal'>|null|undefined,
+  tasks:readonly TaskRow[]|null|undefined,
+  repo:RepoInfo|null|undefined,
+  selectedPaths?:readonly string[]
+):string{
+  const entries=parseWorkspaceChanges(repo);
+  const targetPaths=selectedPaths && selectedPaths.length>0
+    ? selectedPaths.map(normalizeWorkspacePath).filter(Boolean)
+    : entries.flatMap(entry=>entry.origPath?[entry.path,entry.origPath]:[entry.path]);
+
+  const directMatches=(tasks??[])
+    .map((task,index)=>({task,index}))
+    .filter(({task})=>{
+      if(!task.enabled || task.state!=='artifact_ready')return false;
+      const spec=getTaskSpec(task);
+      if(taskWorkspace(spec.workspace)!=='direct')return false;
+      if(task.view?.directSafety?.rolledBack)return false;
+      if(!targetPaths.length)return true;
+      const taskScopes=[
+        ...(task.view?.directSafety?.paths??[]),
+        ...(task.view?.changedFiles??[]).map(f=>f.repoPath || f.path),
+        ...spec.paths
+      ].map(normalizeWorkspacePath).filter(Boolean);
+      if(!taskScopes.length)return false;
+      return targetPaths.some(dirty=>taskScopes.some(scope=>workspacePathMatchesScope(dirty,scope)));
+    })
+    .sort((a,b)=>{
+      const endDiff=(b.task.view?.endedAt??0)-(a.task.view?.endedAt??0);
+      if(endDiff!==0)return endDiff;
+      if(b.task.ordinal!==a.task.ordinal)return b.task.ordinal-a.task.ordinal;
+      return b.index-a.index;
+    });
+
+  const seenTitles=new Set<string>();
+  const titles:string[]=[];
+  for(const {task} of directMatches){
+    const title=getTaskSpec(task).title.trim();
+    if(title && !seenTitles.has(title)){
+      seenTitles.add(title);
+      titles.push(title);
+    }
+  }
+  if(titles.length===1)return titles[0];
+  if(titles.length>1){
+    const goal=req?.goal?.trim()??'';
+    const header=goal && !PLACEHOLDER_SESSION_GOALS.has(goal)?goal:titles[0];
+    return `${header}\n\n${titles.map(title=>`- ${title}`).join('\n')}`;
+  }
+  const goal=req?.goal?.trim()??'';
+  return goal && !PLACEHOLDER_SESSION_GOALS.has(goal)?goal:'';
+}
+
 export function uncommittedChangesHint(repo:RepoInfo|null):string{
-  return repo?.changes.length?`工作区有 ${repo.changes.length} 项未提交改动。请先提交或搁置改动，刷新工作区后再合并。`:'';
+  const count=parseWorkspaceChanges(repo).length;
+  return count?`工作区有 ${count} 项未提交改动。可直接提交本地改动，或处理后刷新工作区再合并。`:'';
 }
 
 export function deliveryGuidance(req:Requirement|undefined,repo:RepoInfo|null):{primary:'merge'|null;reason:string}{

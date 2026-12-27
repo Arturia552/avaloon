@@ -25,7 +25,42 @@ export type FederationBindings={
   onSessionTransferred?:()=>void;
 };
 
-export type RepoInfo={root:string;branch:string;head:string;changes:string[]};
+export type WorkspaceChangeStatus='M'|'A'|'D'|'R'|'C'|'U'|'?';
+export type WorkspaceChangeEntry={
+  status:WorkspaceChangeStatus;
+  staged?:boolean;
+  unstaged?:boolean;
+  path:string;
+  origPath?:string|null;
+};
+export type CommitWorkspaceDialogState={
+  root:string;
+  requirement?:string;
+  initialPaths?:string[];
+  initialMessage?:string;
+  allowMergeCandidate?:boolean;
+};
+export type OpenCommitWorkspaceOptions={
+  root?:string;
+  requirement?:string;
+  initialPaths?:string[];
+  initialMessage?:string;
+  allowMergeCandidate?:boolean;
+};
+export type CommitWorkspaceInput={
+  root?:string;
+  requirement?:string;
+  message:string;
+  paths?:string[];
+  mergeAfterCommit?:boolean;
+};
+export type RepoInfo={
+  root:string;
+  branch:string;
+  head:string;
+  changes:string[];
+  changeEntries?:Array<Omit<WorkspaceChangeEntry,'status'> & {status:string}>;
+};
 export type Space={
   id:string;dir:string;status:string;requirement?:string;goal?:string;task?:string|null;
   active?:number|boolean;idle?:number|boolean;info?:string;

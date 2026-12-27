@@ -48,6 +48,7 @@ pub(crate) mod verification;
 pub(crate) mod viewmodel;
 pub(crate) mod watchdog;
 mod worker;
+mod workspace_commit;
 mod worktrees;
 
 #[cfg(test)]

@@ -135,6 +135,8 @@ export function createRepoStore(options:{
     return isRequirementHandedOff(req);
   });
   const readOnly=computed(()=>!!options.readOnly?.() || networkOffline() || sessionHandedOff());
+  const repoReadOnly=(root=activeRepo())=>
+    !!options.readOnly?.() || networkOffline() || (!!root && root===activeRepo() && sessionHandedOff());
   const isDisconnected=computed(()=>networkOffline() || disconnected());
   const predictConfig=createComposerPredictConfigStore({
     request,
@@ -165,6 +167,7 @@ export function createRepoStore(options:{
   const working=signal<WorkItem[]>([]);
   const acceptedStops=new Set<string>();
   const actionBusy=(action:string,root=activeRepo(),id=requirement(),task?:string)=>working().some(item=>sameWork(item,{action,root,id,task}));
+  const repoBusy=(root=activeRepo())=>!!root && working().some(item=>item.root===root);
   const currentBusy=computed(()=>readOnly() || working().some(item=>item.root===activeRepo() && item.id===requirement()));
   const busy=(root?:string,id?:string)=>root===undefined && id===undefined
     ? currentBusy()
@@ -202,6 +205,19 @@ export function createRepoStore(options:{
   async function runAction(item:WorkItem,fn:()=>Promise<void>,onError=(message:string)=>setStatus(message)){
     const control=isControlAction(item.action);
     if(options.readOnly?.() || working().some(w=>sameWork(w,item)) || (!control && busy(item.root,item.id)))return false;
+    working.set([...working(),item]);
+    try{
+      await fn();
+      return true;
+    }catch(e){
+      onError(formatAccessError(e));
+      return false;
+    }finally{
+      working.set(working().filter(w=>w!==item));
+    }
+  }
+  async function runRepoAction(item:WorkItem,fn:()=>Promise<void>,onError=(message:string)=>setStatus(message)){
+    if(!item.root || isDisconnected() || repoReadOnly(item.root) || repoBusy(item.root) || working().some(w=>sameWork(w,item)))return false;
     working.set([...working(),item]);
     try{
       await fn();
@@ -633,28 +649,6 @@ export function createRepoStore(options:{
     pruneMessagePreviews:attachments.pruneMessagePreviews
   });
 
-  const directOps=createDirectOpsController({
-    isClosed,
-    notify,
-    confirm:options.confirm,
-    activeRepo,
-    requirement,
-    snapshots,
-    selectedRequirement,
-    enabledSessionTasks,
-    sessionTasksById,
-    readOnly,
-    isDisconnected,
-    draftKey:draftsController.draftKey,
-    getNavigation:nav.getNavigation,
-    setStatus,
-    runAction,
-    snapshotCursor:snapshotSync.snapshotCursor,
-    requestCoordinatorSnapshot:snapshotSync.requestCoordinatorSnapshot,
-    storeSnapshot:snapshotSync.storeSnapshot,
-    refresh:snapshotSync.refresh
-  });
-
   const coordinatorActions=createCoordinatorActionsController({
     request,
     mobile,
@@ -719,6 +713,33 @@ export function createRepoStore(options:{
     loadAttachmentPreview:attachments.loadAttachmentPreview
   });
 
+  const directOps=createDirectOpsController({
+    isClosed,
+    notify,
+    confirm:options.confirm,
+    activeRepo,
+    requirement,
+    snapshots,
+    selectedRequirement,
+    enabledSessionTasks,
+    sessionTasksById,
+    readOnly,
+    repoReadOnly,
+    repoBusy,
+    isDisconnected,
+    draftKey:draftsController.draftKey,
+    getNavigation:nav.getNavigation,
+    setStatus,
+    clearDeliveryError:()=>deliveryError.set(null),
+    mergeCandidate:()=>coordinatorActions.sendCoordinator('merge',''),
+    runAction,
+    runRepoAction,
+    snapshotCursor:snapshotSync.snapshotCursor,
+    requestCoordinatorSnapshot:snapshotSync.requestCoordinatorSnapshot,
+    storeSnapshot:snapshotSync.storeSnapshot,
+    refresh:snapshotSync.refresh
+  });
+
   const canvas:CanvasStore=createCanvasStore({
     request,
     isClosed,
@@ -777,7 +798,7 @@ export function createRepoStore(options:{
     boardPosts:sessionBoardPosts,boardAttachments:attachments.boardAttachments,canvases:sessionCanvases,canvas,sessionAttention,
     status,setStatus,
     deliveryError,clearDeliveryError:()=>deliveryError.set(null),
-    mobile,openNotification:nav.openNotification,pickStatus:attachments.pickStatus,cancelPick:attachments.cancelPick,readOnly,disconnected:isDisconnected,busy,discussing,agents,setAgents,editAgentOptions,
+    mobile,openNotification:nav.openNotification,pickStatus:attachments.pickStatus,cancelPick:attachments.cancelPick,readOnly,repoReadOnly,disconnected:isDisconnected,busy,repoBusy,discussing,agents,setAgents,editAgentOptions,
     addRepoOpen:snapshotSync.addRepoOpen,setAddRepoOpen:snapshotSync.setAddRepoOpen,
     addRepoPath:snapshotSync.addRepoPath,setAddRepoPath:snapshotSync.setAddRepoPath,
     actionBusy,repoLoading:snapshotSync.repoLoading,repoError:snapshotSync.repoError,adding:snapshotSync.adding,addRepoError:snapshotSync.addRepoError,addRepoLoading:snapshotSync.addRepoLoading,openAddRepoDialog:snapshotSync.openAddRepoDialog,submitAddRepo:snapshotSync.submitAddRepo,pickAndOpenRepo:snapshotSync.pickAndOpenRepo,
@@ -789,6 +810,7 @@ export function createRepoStore(options:{
     removeRepo:snapshotSync.removeRepo,toggleRepoExpanded:snapshotSync.toggleRepoExpanded,selectRequirement:nav.selectRequirement,startNewRequirement:nav.startNewRequirement,refresh:snapshotSync.refresh,refreshWorkspace:snapshotSync.refreshWorkspace,
     sendCoordinator:coordinatorActions.sendCoordinator,sendDiscussion:coordinatorActions.sendDiscussion,promoteQueuedMessage:coordinatorActions.promoteQueuedMessage,recallQueuedMessage:coordinatorActions.recallQueuedMessage,deleteQueuedMessage:coordinatorActions.deleteQueuedMessage,confirmDiscussion:coordinatorActions.confirmDiscussion,planDiscussion:coordinatorActions.planDiscussion,submitFindings:coordinatorActions.submitFindings,wakeTask:coordinatorActions.wakeTask,
     rollbackDirectTask:directOps.rollbackDirectTask,promoteDirectTasks:directOps.promoteDirectTasks,directRollbackConflict:directOps.directRollbackConflict,clearDirectRollbackConflict:directOps.clearDirectRollbackConflict,directPromoteError:directOps.directPromoteError,clearDirectPromoteError:directOps.clearDirectPromoteError,
+    commitWorkspaceDialog:directOps.commitWorkspaceDialog,commitWorkspaceError:directOps.commitWorkspaceError,clearCommitWorkspaceError:directOps.clearCommitWorkspaceError,commitWorkspaceMode:directOps.commitWorkspaceMode,openCommitWorkspaceDialog:directOps.openCommitWorkspaceDialog,closeCommitWorkspaceDialog:directOps.closeCommitWorkspaceDialog,commitWorkspace:directOps.commitWorkspace,
     setSkipVerification:coordinatorActions.setSkipVerification,reviewerEnabled,setReviewerEnabled:coordinatorActions.setReviewerEnabled,reviewerConfig,setReviewerConfig:coordinatorActions.setReviewerConfig,manage:coordinatorActions.manage,diff:coordinatorActions.diff,reveal:coordinatorActions.reveal,removeWorktree:coordinatorActions.removeWorktree,pruneWorktrees:coordinatorActions.pruneWorktrees,
     canAppendDraftText:draftsController.canAppendDraftText,appendDraftText:draftsController.appendDraftText,
     draftKey:draftsController.draftKey,draftValue:draftsController.draftValue,setDraftValue:draftsController.setDraftValue,fillDraft:draftsController.fillDraft,focusComposer:draftsController.focusComposer,blurComposer:draftsController.blurComposer,insertComposerNewline:draftsController.insertComposerNewline,bindComposer:draftsController.bindComposer,unbindComposer:draftsController.unbindComposer,

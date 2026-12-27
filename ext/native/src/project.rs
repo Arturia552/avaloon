@@ -65,26 +65,72 @@ impl fmt::Display for DeliveryConflictError {
 
 impl std::error::Error for DeliveryConflictError {}
 
-fn git_process(root: &Path, args: &[&str]) -> Command {
+fn base_git_command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .args([
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "user.name=Avalonz",
-            "-c",
-            "user.email=workbench@localhost",
-        ])
-        .args(args);
+    cmd.current_dir(root);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
     cmd
+}
+
+fn git_process(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = base_git_command(root);
+    cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=Avalonz",
+        "-c",
+        "user.email=workbench@localhost",
+    ])
+    .args(args);
+    cmd
+}
+
+fn git_config_nonempty(root: &Path, key: &str) -> bool {
+    base_git_command(root)
+        .args(["config", "--get", key])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        })
+}
+
+fn run_git_command(mut cmd: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    let mut p = cmd
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let out = std::thread::scope(|scope| -> Result<_> {
+        let writer = input.map(|bytes| {
+            let mut w = p.stdin.take().expect("git stdin piped");
+            scope.spawn(move || w.write_all(bytes))
+        });
+        let output = p.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            process::command_failure(output.status, &output.stdout, &output.stderr)
+        );
+        if let Some(w) = writer {
+            w.join().expect("git input writer panicked")?
+        }
+        Ok(output)
+    })?;
+    Ok(out.stdout)
 }
 
 pub async fn git_cancellable_async(
@@ -131,36 +177,49 @@ fn git_command(
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
-    let mut p = cmd
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let out = std::thread::scope(|scope| -> Result<_> {
-        let writer = input.map(|bytes| {
-            let mut w = p.stdin.take().expect("git stdin piped");
-            scope.spawn(move || w.write_all(bytes))
-        });
-        let output = p.wait_with_output()?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            process::command_failure(output.status, &output.stdout, &output.stderr)
-        );
-        if let Some(w) = writer {
-            w.join().expect("git input writer panicked")?
-        }
-        Ok(output)
-    })?;
-    Ok(out.stdout)
+    run_git_command(cmd, input)
 }
 
-fn git_bytes(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    git_command(root, args, input, None)
+pub(crate) fn git_bytes_with_index(
+    root: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    index: Option<&Path>,
+) -> Result<Vec<u8>> {
+    git_command(root, args, input, index)
+}
+
+pub(crate) fn git_bytes(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    git_bytes_with_index(root, args, input, None)
+}
+
+/// Runs a Git command preserving configured `user.name`/`user.email`, falling back to Avalonz
+/// defaults only when unset, with optional UTF-8 stdin payload and `GIT_INDEX_FILE` override.
+pub(crate) fn git_user_bytes_with_index(
+    root: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    index: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let mut cmd = base_git_command(root);
+    cmd.args(["-c", "core.quotepath=false", "-c", "commit.gpgsign=false"]);
+    if !git_config_nonempty(root, "user.name") {
+        cmd.args(["-c", "user.name=Avalonz"]);
+    }
+    if !git_config_nonempty(root, "user.email") {
+        cmd.args(["-c", "user.email=workbench@localhost"]);
+    }
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    cmd.args(args);
+    run_git_command(cmd, input)
+}
+
+/// Runs a Git command preserving configured `user.name`/`user.email`, falling back to Avalonz
+/// defaults only when unset, with optional UTF-8 stdin payload (e.g. `git commit -F -`).
+pub(crate) fn git_user_bytes(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    git_user_bytes_with_index(root, args, input, None)
 }
 
 pub fn export_binary_patch(root: &Path, base: &str, sha: &str) -> Result<(Vec<u8>, Vec<String>)> {
@@ -1042,14 +1101,103 @@ pub fn restore_paths_from_tree(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceChangeEntry {
+    pub status: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub path: String,
+    pub orig_path: Option<String>,
+}
+
+fn normalize_porcelain_status(x: char, y: char) -> (&'static str, bool, bool) {
+    if x == '?' && y == '?' {
+        return ("?", false, true);
+    }
+    if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+        return ("U", true, true);
+    }
+    let staged = x != ' ';
+    let unstaged = y != ' ';
+    let status = if x == 'R' || y == 'R' {
+        "R"
+    } else if x == 'C' || y == 'C' {
+        "C"
+    } else if y == 'D' || x == 'D' {
+        "D"
+    } else if x == 'A' || y == 'A' {
+        "A"
+    } else {
+        "M"
+    };
+    (status, staged, unstaged)
+}
+
+pub(crate) fn parse_porcelain_v1_z(raw: &[u8]) -> (Vec<String>, Vec<WorkspaceChangeEntry>) {
+    let mut parts = raw.split(|&b| b == 0);
+    let mut changes = Vec::new();
+    let mut entries = Vec::new();
+    while let Some(rec) = parts.next() {
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let x = rec[0] as char;
+        let y = rec[1] as char;
+        if x == '!' && y == '!' {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&rec[3..]).replace('\\', "/");
+        if path.is_empty() {
+            continue;
+        }
+        let has_orig = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
+        let orig_path = if has_orig {
+            parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).replace('\\', "/"))
+        } else {
+            None
+        };
+        let legacy = match &orig_path {
+            Some(orig) => format!("{x}{y} {orig} -> {path}"),
+            None => format!("{x}{y} {path}"),
+        };
+        let (status, staged, unstaged) = normalize_porcelain_status(x, y);
+        changes.push(legacy);
+        entries.push(WorkspaceChangeEntry {
+            status: status.to_owned(),
+            staged,
+            unstaged,
+            path,
+            orig_path,
+        });
+    }
+    (changes, entries)
+}
+
+pub(crate) fn status_porcelain_entries(
+    root: &Path,
+) -> Result<(Vec<String>, Vec<WorkspaceChangeEntry>)> {
+    let raw = git_bytes(root, &["status", "--porcelain=v1", "-z"], None)?;
+    Ok(parse_porcelain_v1_z(&raw))
+}
+
 pub fn inspect(root: &Path) -> Result<Value> {
     ensure!(root.is_absolute(), "请选择绝对路径");
     let root = git(root, &["rev-parse", "--show-toplevel"])?;
     let path = Path::new(&root);
     let head = git(path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
-    Ok(
-        json!({"root":root,"commonDir":git(path,&["rev-parse","--path-format=absolute","--git-common-dir"])?,"branch":git(path,&["branch","--show-current"])?,"head":head,"changes":git(path,&["status","--porcelain=v1","-z"])?.split('\0').filter(|s|!s.is_empty()).collect::<Vec<_>>()}),
-    )
+    let (changes, change_entries) = status_porcelain_entries(path)?;
+    Ok(json!({
+        "root": root,
+        "commonDir": git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?,
+        "branch": git(path, &["branch", "--show-current"])?,
+        "head": head,
+        "changes": changes,
+        "changeEntries": change_entries,
+    }))
 }
 
 #[cfg(test)]

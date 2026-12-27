@@ -7,7 +7,7 @@ import {
   space,spring,tabular,typeClass,withAlpha,type SemanticTone
 } from '../../shared/ui';
 import {
-  candidateReviewLabel,deliveryGuidance,hasCandidateConflict,parseDeliveryError,reqStateLabels,
+  candidateReviewLabel,deliveryGuidance,hasCandidateConflict,parseDeliveryError,parseWorkspaceChanges,reqStateLabels,
   type AutoResolvedConflicts,type DiffSide,type RepoStore
 } from '../store/repoStore';
 import {CandidateActions,cardActionRow,CoordinatorAction} from './CoordinatorAction';
@@ -80,6 +80,7 @@ type CollapsedNotice={
   expandLabel?:string;
   expandVariant?:'tonal'|'chip';
   stopReview?:boolean;
+  commitWorkspace?:boolean;
 };
 
 export function CandidateCard(p:CandidateCardProps){
@@ -110,8 +111,19 @@ export function CandidateCard(p:CandidateCardProps){
   const verifyFailed=computed(()=>req()?.state==='failed' && !!req()?.candidate);
   const isDeliveryInterrupted=computed(()=>execution()==='delivery_interrupted' || req()?.state==='delivery_interrupted');
   const guidance=computed(()=>deliveryGuidance(req(),r.repo()));
+  const dirtyWorkspaceCount=computed(()=>parseWorkspaceChanges(r.repo()).length);
+  const canCommitWorkspace=computed(()=>
+    req()?.state==='artifact_ready'
+    && !!req()?.candidate
+    && !!req()?.branch
+    && r.repo()?.branch===req()?.branch
+    && dirtyWorkspaceCount()>0
+    && !r.readOnly()
+    && !r.disconnected()
+  );
   const canRefreshWorkspace=computed(()=>req()?.state==='artifact_ready' && !!req()?.candidate);
   const refreshBusy=()=>r.actionBusy('refresh-workspace');
+  const commitBusy=()=>r.actionBusy('commit-workspace');
   const isCleanReadyRefresh=computed(()=>canRefreshWorkspace() && !guidance().reason);
   const activeDeliveryErr=computed(()=>{
     const err=r.deliveryError();
@@ -179,6 +191,9 @@ export function CandidateCard(p:CandidateCardProps){
     }
     const guide=guidance().reason;
     if(guide){
+      if(canCommitWorkspace()){
+        return {tone:'warning',text:guide,commitWorkspace:true};
+      }
       return {tone:'warning',text:guide,expandLabel:'展开处理'};
     }
     const reqErr=settledReqError();
@@ -424,12 +439,20 @@ export function CandidateCard(p:CandidateCardProps){
                 </Text>
               </View>
               <If when={notice().stopReview} else={
-                <If when={notice().expandLabel}>{label=>
-                  <View style={{flexShrink:0}}>
-                    <Action variant={notice().expandVariant??(notice().tone==='muted'?'chip':'tonal')} size="sm" compact centered touch={touch()}
-                      label={label()} onPress={()=>setDetailsExpanded(true)}/>
+                <If when={notice().commitWorkspace} else={
+                  <If when={notice().expandLabel}>{label=>
+                    <View style={{flexShrink:0}}>
+                      <Action variant={notice().expandVariant??(notice().tone==='muted'?'chip':'tonal')} size="sm" compact centered touch={touch()}
+                        label={label()} onPress={()=>setDetailsExpanded(true)}/>
+                    </View>
+                  }</If>
+                }>
+                  <View testID="candidate-collapsed-commit-workspace" style={{flexShrink:0}}>
+                    <Action variant="tonal" size="sm" compact centered touch={touch()}
+                      label="提交改动" disabled={r.busy()} busy={commitBusy()} busyLabel="提交中"
+                      onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:true})}/>
                   </View>
-                }</If>
+                </If>
               }>
                 <View style={{flexShrink:0}}>
                   <CoordinatorAction repo={r} action="stop-review" variant="danger-chip" size="sm" compact centered touch={touch()}
@@ -481,11 +504,23 @@ export function CandidateCard(p:CandidateCardProps){
                     {guidance().reason}
                   </Text>
                 </View>
-                <If when={canRefreshWorkspace()}>
-                  <Action variant="secondary" size="sm" compact centered touch={touch()}
-                    leadingIcon="refresh" label="刷新工作区"
-                    disabled={r.busy()} busy={refreshBusy()} busyLabel="正在刷新工作区"
-                    onPress={()=>void r.refreshWorkspace()}/>
+                <If when={canCommitWorkspace() || canRefreshWorkspace()}>
+                  <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0}}>
+                    <If when={canCommitWorkspace()}>
+                      <View testID="candidate-commit-workspace">
+                        <Action variant="primary" size="sm" compact centered touch={touch()}
+                          leadingIcon="check" label="提交本地改动"
+                          disabled={r.busy()} busy={commitBusy()} busyLabel="正在提交改动"
+                          onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:true})}/>
+                      </View>
+                    </If>
+                    <If when={canRefreshWorkspace()}>
+                      <Action variant="secondary" size="sm" compact centered touch={touch()}
+                        leadingIcon="refresh" label="刷新工作区"
+                        disabled={r.busy()} busy={refreshBusy()} busyLabel="正在刷新工作区"
+                        onPress={()=>void r.refreshWorkspace()}/>
+                    </If>
+                  </View>
                 </If>
               </View>
             </If>

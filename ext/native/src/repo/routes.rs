@@ -227,11 +227,31 @@ pub(crate) fn request_for(
             serde_json::from_str::<Value>(field(&old, "request")?)? == *b,
             "请求标识冲突"
         );
+        let replay_meta = if action == "commit-workspace" {
+            Some(refresh_meta(st, &root)?)
+        } else {
+            None
+        };
         let mut next = snapshot_response(st, &root, b, device.is_some())?;
         next["requirement"] = old["owner"].clone();
         if action == "submit-findings" {
             next["submission"] = json!("alreadySubmitted");
         }
+        if let Some(meta) = replay_meta {
+            workspace_commit::attach_replay_fields(&mut next, &root, &meta);
+        }
+        return Ok(next);
+    }
+    if action == "commit-workspace" {
+        drop(guard);
+        let outcome = workspace_commit::commit_workspace(st, &root, rid, b, request_id)?;
+        let mut next = snapshot_response(st, &root, b, device.is_some())?;
+        next["requirement"] = json!(rid);
+        next["commit"] = json!(outcome.commit);
+        next["shortCommit"] = json!(outcome.short_commit);
+        next["branch"] = json!(outcome.branch);
+        next["committedPaths"] = json!(outcome.committed_paths);
+        next["remainingChanges"] = json!(outcome.remaining_changes);
         return Ok(next);
     }
     if matches!(action, "remove-worktree" | "prune-worktrees") {

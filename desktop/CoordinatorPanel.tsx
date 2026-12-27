@@ -1231,9 +1231,19 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               <If when={mergeQuestionHint()}>
                 <View class="flex-row flex-wrap items-center gap-2">
                   <Text class={`flex-1 ${typeClass.caption} text-warning`} style={{minWidth:180}}>{mergeQuestionHint()}</Text>
-                  <Action variant="secondary" size="sm" compact centered touch={p.compact()} leadingIcon="refresh" label="刷新工作区"
-                    disabled={r.busy()} busy={r.actionBusy('refresh-workspace')} busyLabel="正在刷新工作区"
-                    onPress={()=>void r.refreshWorkspace()}/>
+                  <View class="flex-row flex-wrap items-center gap-2" style={{flexShrink:0}}>
+                    <If when={!r.readOnly() && !r.disconnected() && !!r.repo()?.branch}>
+                      <View testID="merge-question-commit-workspace">
+                        <Action variant="tonal" size="sm" compact centered touch={p.compact()}
+                          leadingIcon="check" label="提交本地改动"
+                          disabled={r.busy()} busy={r.actionBusy('commit-workspace')} busyLabel="正在提交改动"
+                          onPress={()=>r.openCommitWorkspaceDialog({allowMergeCandidate:false})}/>
+                      </View>
+                    </If>
+                    <Action variant="secondary" size="sm" compact centered touch={p.compact()} leadingIcon="refresh" label="刷新工作区"
+                      disabled={r.busy()} busy={r.actionBusy('refresh-workspace')} busyLabel="正在刷新工作区"
+                      onPress={()=>void r.refreshWorkspace()}/>
+                  </View>
                 </View>
               </If>
               <If when={!skipFullVerification()} else={

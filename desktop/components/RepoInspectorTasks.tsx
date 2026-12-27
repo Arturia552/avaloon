@@ -16,7 +16,7 @@ import {
 } from '../../shared/ui';
 import {
   canPromoteDirectTask,canRollbackDirectTask,canWakeSleepingTask,formatBoardMentionKey,getTaskSpec,
-  isTaskActive,isTaskComplete,isTaskSleeping,taskSummary,
+  isTaskActive,isTaskComplete,isTaskSleeping,matchWorkspacePaths,parseWorkspaceChanges,taskSummary,
   type RepoStore,type TaskChangedFile,type TaskCommand,type TaskContextUsage,type TaskRow
 } from '../store/repoStore';
 import {
@@ -1208,6 +1208,29 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   };
   const workspaceMode=computed(()=>taskWorkspace(spec().workspace));
   const directSafety=()=>view()?.directSafety??null;
+  const dirtyEntries=computed(()=>parseWorkspaceChanges(r.repo()));
+  const taskDirtyPaths=computed(()=>{
+    const safety=directSafety();
+    const actualScopes=[
+      ...(safety?.paths??[]),
+      ...changedFiles().map(f=>f.repoPath || f.path)
+    ].filter(Boolean);
+    const scopes=actualScopes.length>0
+      ? actualScopes
+      : (safety && safety.changedCount>0?spec().paths:[]);
+    return matchWorkspacePaths(dirtyEntries(),scopes);
+  });
+  const canCommitDirect=computed(()=>{
+    const safety=directSafety();
+    return !!t().enabled
+      && isTaskComplete(t().state)
+      && !r.readOnly()
+      && !r.disconnected()
+      && !!safety
+      && !safety.rolledBack
+      && safety.changedCount>0
+      && taskDirtyPaths().length>0;
+  });
   const canRollbackDirect=computed(()=>!r.readOnly() && canRollbackDirectTask(t(),r.selectedRequirement()));
   const canPromoteDirect=computed(()=>!r.readOnly() && canPromoteDirectTask(t(),r.selectedRequirement()));
   const directConflict=computed(()=>r.directRollbackConflict(t().id));
@@ -1359,7 +1382,9 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
                   ? '直改改动已应用至隔离候选工作区并进入验证/审查。如需清理主工作区以便快速合并，仍可回滚直改。'
                   : '直改改动已应用至隔离候选工作区并进入验证/审查流程。')
                 : safety().changedCount>0
-                  ? '可按任务路径范围一键回滚至执行前快照（保留其余未提交改动），或转入隔离候选工作区执行验证与 AI 审查。'
+                  ? (canCommitDirect()
+                    ? '可直接提交主工作区改动、按任务路径范围一键回滚至执行前快照（保留其余未提交改动），或转入隔离候选工作区执行验证与 AI 审查。'
+                    : '可按任务路径范围一键回滚至执行前快照（保留其余未提交改动），或转入隔离候选工作区执行验证与 AI 审查。')
                   : '本次直改任务未产生可回滚或转正的文件改动。'}
           </Text>
           <If when={(safety().paths?.length??0)>0}>
@@ -1367,8 +1392,25 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
               {safety().paths!.slice(0,4).join('、')+(safety().paths!.length>4?` 等 ${safety().paths!.length} 个路径`:'')}
             </Text>
           </If>
-          <If when={canPromoteDirect() || canRollbackDirect()}>
+          <If when={canCommitDirect() || canPromoteDirect() || canRollbackDirect()}>
             <View class="flex-row flex-wrap items-center gap-2 pt-1">
+              <If when={canCommitDirect()}>
+                <View testID="task-detail-commit-direct">
+                  <Action variant={canPromoteDirect()?'tonal':'primary'} size="sm" compact touch={compact()} label="提交改动"
+                    disabled={r.busy() || r.repoBusy()}
+                    busy={r.actionBusy('commit-workspace')}
+                    busyLabel="提交中"
+                    onPress={()=>{
+                      const matched=taskDirtyPaths();
+                      if(!matched.length)return;
+                      hapticImpact('light');
+                      r.openCommitWorkspaceDialog({
+                        initialMessage:spec().title.trim() || undefined,
+                        initialPaths:matched
+                      });
+                    }}/>
+                </View>
+              </If>
               <If when={canPromoteDirect()}>
                 <View testID="task-detail-promote-direct">
                   <Action variant="primary" size="sm" compact touch={compact()} label="转入候选"

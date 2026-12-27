@@ -6,6 +6,7 @@ import {
   type DirectRollbackConflict
 } from '../repoSelectors';
 import type {
+  CommitWorkspaceDialogState,CommitWorkspaceInput,OpenCommitWorkspaceOptions,
   RepoSnapshot,RepoSnapshotResponse,Requirement,StoreConfirmFn,StoreNotifyFn,TaskRow
 } from '../repoTypes';
 import {optimisticConflictPattern,type SnapshotCursor,type WorkItem} from './snapshotSync';
@@ -16,6 +17,16 @@ export type DirectPromoteErrorState={
   title:string;
   conflicts:string[];
   detail:string;
+};
+
+export type CommitWorkspaceMode=''|'commit'|'commit-and-merge';
+
+type CommitWorkspaceResponse=RepoSnapshotResponse & {
+  commit?:string;
+  shortCommit?:string;
+  branch?:string;
+  committedPaths?:string[];
+  remainingChanges?:number;
 };
 
 export type DirectOpsDeps={
@@ -29,11 +40,16 @@ export type DirectOpsDeps={
   enabledSessionTasks:()=>TaskRow[];
   sessionTasksById:()=>ReadonlyMap<string,TaskRow>;
   readOnly:()=>boolean;
+  repoReadOnly:(root?:string)=>boolean;
+  repoBusy:(root?:string)=>boolean;
   isDisconnected:()=>boolean;
   draftKey:()=>string;
   getNavigation:()=>number;
   setStatus:(v:string)=>void;
+  clearDeliveryError:()=>void;
+  mergeCandidate:()=>Promise<boolean>;
   runAction:(item:WorkItem,fn:()=>Promise<void>,onError?:(message:string)=>void)=>Promise<boolean>;
+  runRepoAction:(item:WorkItem,fn:()=>Promise<void>,onError?:(message:string)=>void)=>Promise<boolean>;
   snapshotCursor:(snap:RepoSnapshot|undefined,root?:string)=>SnapshotCursor;
   requestCoordinatorSnapshot:<R extends RepoSnapshotResponse>(
     root:string,body:object,base?:RepoSnapshot,route?:string
@@ -45,13 +61,43 @@ export type DirectOpsDeps={
 export function createDirectOpsController(deps:DirectOpsDeps){
   const {
     isClosed,notify,activeRepo,requirement,snapshots,selectedRequirement,
-    enabledSessionTasks,sessionTasksById,readOnly,isDisconnected,
-    draftKey,getNavigation,setStatus,runAction,snapshotCursor,requestCoordinatorSnapshot,
+    enabledSessionTasks,sessionTasksById,readOnly,repoReadOnly,repoBusy,isDisconnected,
+    draftKey,getNavigation,setStatus,clearDeliveryError,mergeCandidate,runAction,runRepoAction,snapshotCursor,requestCoordinatorSnapshot,
     storeSnapshot,refresh
   }=deps;
 
   const directRollbackConflicts=signal<Record<string,DirectRollbackConflict & {taskId:string}>>({});
   const directPromoteErrors=signal<Record<string,DirectPromoteErrorState>>({});
+  const commitWorkspaceDialog=signal<CommitWorkspaceDialogState|null>(null);
+  const commitWorkspaceError=signal('');
+  const commitWorkspaceMode=signal<CommitWorkspaceMode>('');
+  function clearCommitWorkspaceError(){
+    if(untracked(commitWorkspaceError))commitWorkspaceError.set('');
+  }
+  function openCommitWorkspaceDialog(opts?:OpenCommitWorkspaceOptions){
+    const root=opts?.root?.trim() || activeRepo();
+    if(!root || isDisconnected() || repoReadOnly(root))return;
+    const reqId=opts?.requirement!==undefined
+      ? opts.requirement
+      : (root===activeRepo()?requirement():'');
+    batch(()=>{
+      commitWorkspaceError.set('');
+      commitWorkspaceDialog.set({
+        root,
+        ...(reqId?{requirement:reqId}:{}),
+        ...(opts?.initialPaths!==undefined?{initialPaths:opts.initialPaths}:{}),
+        ...(opts?.initialMessage!==undefined?{initialMessage:opts.initialMessage}:{}),
+        ...(opts?.allowMergeCandidate!==undefined?{allowMergeCandidate:opts.allowMergeCandidate}:{})
+      });
+    });
+  }
+  function closeCommitWorkspaceDialog(){
+    if(untracked(commitWorkspaceMode))return;
+    batch(()=>{
+      commitWorkspaceDialog.set(null);
+      commitWorkspaceError.set('');
+    });
+  }
   const directConflictKey=(root:string,rid:string,taskId:string)=>`${root}\0${rid}\0${taskId}`;
   const directRollbackConflict=(taskId:string,root=activeRepo(),rid=requirement())=>
     directRollbackConflicts()[directConflictKey(root,rid,taskId)]??null;
@@ -286,12 +332,118 @@ export function createDirectOpsController(deps:DirectOpsDeps){
     );
   }
 
+  async function commitWorkspace(input:CommitWorkspaceInput):Promise<boolean>{
+    const targetRoot=input.root?.trim() || untracked(commitWorkspaceDialog)?.root || activeRepo();
+    const targetRid=input.requirement!==undefined
+      ? input.requirement.trim()
+      : (untracked(commitWorkspaceDialog)?.requirement ?? (targetRoot===activeRepo()?requirement():''));
+    if(!targetRoot || isDisconnected() || repoReadOnly(targetRoot))return false;
+    const message=input.message.replace(/\r\n/g,'\n').trim();
+    if(!message){
+      commitWorkspaceError.set('请输入提交说明');
+      return false;
+    }
+    if(repoBusy(targetRoot)){
+      if(!untracked(commitWorkspaceMode)){
+        commitWorkspaceError.set('当前仓库有其他操作正在进行，请稍后重试');
+      }
+      return false;
+    }
+    const wirePaths=Array.isArray(input.paths) && input.paths.length>0
+      ? [...new Set(input.paths.map(p=>p.replace(/\\/g,'/').trim()).filter(Boolean))]
+      : undefined;
+    const mode:CommitWorkspaceMode=input.mergeAfterCommit?'commit-and-merge':'commit';
+    const key=draftKey(),visit=getNavigation();
+    const mergeBox:{trigger:boolean}={trigger:false};
+    const ok=await runRepoAction(
+      {action:'commit-workspace',root:targetRoot,id:targetRid},
+      async()=>{
+        batch(()=>{
+          commitWorkspaceError.set('');
+          commitWorkspaceMode.set(mode);
+        });
+        const prev=snapshots()[targetRoot];
+        const cursor=snapshotCursor(prev,targetRoot);
+        try{
+          const {response,snapshot:next}=await requestCoordinatorSnapshot<CommitWorkspaceResponse>(
+            targetRoot,
+            {
+              root:targetRoot,
+              ...(targetRid?{requirement:targetRid}:{}),
+              action:'commit-workspace',
+              message,
+              ...(wirePaths?.length?{paths:wirePaths}:{}),
+              id:newId(),
+              ...cursor
+            },
+            prev
+          );
+          const remaining=typeof response.remainingChanges==='number'
+            ? response.remainingChanges
+            : next.repo.changes.length;
+          const latestReq=targetRid?next.requirements.find(item=>item.id===targetRid):undefined;
+          const latestExec=latestReq?(latestReq.executionState??latestReq.state):'';
+          const canTriggerMerge=Boolean(input.mergeAfterCommit)
+            && remaining===0
+            && targetRoot===activeRepo()
+            && !!targetRid
+            && targetRid===requirement()
+            && latestReq?.state==='artifact_ready'
+            && latestExec==='artifact_ready'
+            && !!latestReq.candidate
+            && !!latestReq.branch
+            && next.repo.branch===latestReq.branch;
+          mergeBox.trigger=canTriggerMerge;
+          batch(()=>{
+            storeSnapshot(targetRoot,next);
+            clearDeliveryError();
+            commitWorkspaceError.set('');
+            commitWorkspaceDialog.set(null);
+            if(visit===getNavigation() && activeRepo()===targetRoot && requirement()===targetRid)setStatus('');
+          });
+          const shortSha=response.shortCommit || response.commit?.slice(0,12) || '';
+          const suffix=shortSha?` (${shortSha})`:'';
+          notify(
+            canTriggerMerge
+              ? `已提交主工作区改动${suffix}，正在合并候选`
+              : `已提交主工作区改动${suffix}`,
+            'success'
+          );
+        }catch(err){
+          const errText=formatAccessError(err);
+          commitWorkspaceError.set(errText);
+          if(optimisticConflictPattern.test(errText))void refresh(targetRoot);
+          throw err;
+        }finally{
+          commitWorkspaceMode.set('');
+        }
+      },
+      errMessage=>{
+        if(!untracked(commitWorkspaceDialog)){
+          if(key===draftKey())setStatus(errMessage);
+          else notify(errMessage,'danger');
+        }
+      }
+    );
+    if(ok && mergeBox.trigger && !isClosed()){
+      await mergeCandidate();
+    }
+    return ok;
+  }
+
   return {
     directRollbackConflict,
     clearDirectRollbackConflict,
     directPromoteError,
     clearDirectPromoteError,
     rollbackDirectTask,
-    promoteDirectTasks
+    promoteDirectTasks,
+    commitWorkspaceDialog,
+    commitWorkspaceError,
+    clearCommitWorkspaceError,
+    commitWorkspaceMode,
+    openCommitWorkspaceDialog,
+    closeCommitWorkspaceDialog,
+    commitWorkspace
   };
 }

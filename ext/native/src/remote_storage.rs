@@ -978,6 +978,7 @@ pub fn request_response_with_conn(
                                 | "resolve"
                                 | "diff"
                                 | "wake-task"
+                                | "commit-workspace"
                                 | "rollback-direct-task"
                                 | "promote-direct"
                                 | "promote-queued"

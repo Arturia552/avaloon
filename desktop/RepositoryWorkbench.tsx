@@ -17,7 +17,7 @@ import {ToolbarTitle} from './components/ToolbarTitle';
 import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
 import {RepositoryLoadState} from './components/RepositoryLoadState';
 import {
-  isDisconnectErrorMessage,isRequirementActive,repoBasename,
+  isDisconnectErrorMessage,isRequirementActive,parseWorkspaceChanges,repoBasename,
   type BoardPost,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
 } from './store/repoStore';
 import type {PetStore} from './store/petStore';
@@ -269,6 +269,7 @@ export function RepositoryWorkbench(p:{
 }){
   const r=p.repo;
   const repo=()=>r.repo();
+  const localChangeCount=computed(()=>parseWorkspaceChanges(repo()).length);
   const req=()=>r.selectedRequirement();
   const rid=()=>r.requirement();
   const canTerminal=computed(()=>platform.os!=='web' && !!repo() && r.peerRole()==='owner');
@@ -1104,10 +1105,27 @@ export function RepositoryWorkbench(p:{
                     </Text>
                   </View>}
                 </If>
-                <If when={repo()!.changes.length>0}>
-                  <Text class={captionClass} style={{...chatType.meta,...tabular,flexShrink:0}}>
-                    {'· '+repo()!.changes.length+(p.compact()?' 项改动':' 项本地改动')}
-                  </Text>
+                <If when={localChangeCount()>0}>
+                  <If when={!r.readOnly() && !r.disconnected()} else={
+                    <Text class={captionClass} style={{...chatType.meta,...tabular,flexShrink:0}}>
+                      {'· '+localChangeCount()+(p.compact()?' 项改动':' 项本地改动')}
+                    </Text>
+                  }>
+                    <Button testID="header-commit-workspace"
+                      accessibilityLabel={'提交主工作区 '+localChangeCount()+' 项本地改动'}
+                      accessibilityHint="打开主工作区提交弹窗"
+                      tooltip={tooltip('提交主工作区本地改动')}
+                      hitSlop={p.compact()?{top:8,bottom:8,left:4,right:4}:undefined}
+                      onPress={()=>r.openCommitWorkspaceDialog()}
+                      class={'flex-row items-center gap-1 px-1.5 rounded bg-warning/12 hover:bg-warning/20 active:bg-warning/25 '+focusRingClass}
+                      activeStyle={pressScale()}
+                      style={{flexShrink:0,minHeight:20,...pressTransition()}}>
+                      <StatusDot tone="warning"/>
+                      <Text class={`${typeClass.micro} font-medium text-warning`} style={{...tabular,numberOfLines:1}}>
+                        {localChangeCount()+(p.compact()?' 项改动':' 项本地改动 · 提交')}
+                      </Text>
+                    </Button>
+                  </If>
                 </If>
                 <If when={!p.compact()}>
                   <If when={sessionActivity()!=='static' || req()?.state==='paused'}>

@@ -247,10 +247,11 @@ fn find_enabled_task_by_ref(db: &Connection, s: &str, task_ref: &str) -> Result<
     .context("任务不存在或已停用")
 }
 
-fn ensure_no_conflicting_running_direct(
+pub(super) fn ensure_no_conflicting_running_direct_for(
     db: &Connection,
     root: &str,
     target_paths: &[String],
+    action_label: &str,
 ) -> Result<()> {
     let active = rows(
         db,
@@ -275,10 +276,18 @@ fn ensure_no_conflicting_running_direct(
             .unwrap_or_default();
         ensure!(
             !worker::direct_paths_conflict(&paths, target_paths),
-            "当前有运行中的直改任务占用相关文件，请等待其完成后再回滚"
+            "当前有运行中的直改任务占用相关文件，请等待其完成后再{action_label}"
         );
     }
     Ok(())
+}
+
+fn ensure_no_conflicting_running_direct(
+    db: &Connection,
+    root: &str,
+    target_paths: &[String],
+) -> Result<()> {
+    ensure_no_conflicting_running_direct_for(db, root, target_paths, "回滚")
 }
 
 pub(super) fn rollback_direct_task(

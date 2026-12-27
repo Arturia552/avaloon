@@ -1052,7 +1052,7 @@ export function WorkbenchApp(p:{
   const mobileAgentSheetOpen=mobileComposerSheets.agentSheetOpen;
   const mobileOptionsSheetOpen=mobileComposerSheets.optionsSheetOpen;
   const mobileStageDepth=mobile?createMobileStageDepth():undefined;
-  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || pet.interactionOpen() || mobileComposerSheets.anyOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!peerStore?.handoffDialog();
+  const otherModalOpen=()=>confirmAlertOpen() || !!authModal() || searchOpen() || !!settingsTab() || !!retroTarget() || !!memoryDialog() || pet.interactionOpen() || mobileComposerSheets.anyOpen() || activeStore().addRepoOpen() || !!activeStore().workspacesRepo() || !!activeStore().commitWorkspaceDialog() || !!peerStore?.handoffDialog();
   // The handoff item uses session visibility even while its menu is open.
   const sessionVisible=computed(()=>!otherModalOpen() && !(drawer() && compact()) && !terminalOpen());
   const mobileMoreOpen=linkedSignal(()=>{
@@ -1204,6 +1204,7 @@ export function WorkbenchApp(p:{
       else if(peerStore?.handoffDialog())peerStore.closeHandoffDialog();
       else if(cur.addRepoOpen())cur.setAddRepoOpen(false);
       else if(cur.workspacesRepo())cur.closeWorkspaces();
+      else if(cur.commitWorkspaceDialog())cur.closeCommitWorkspaceDialog();
       else if(settingsTab())closeSettings();
       else if(drawer())drawer.set(false);
       else if(terminalOpen())terminalOpen.set(false);
@@ -1238,6 +1239,7 @@ export function WorkbenchApp(p:{
         peerStore?.closeHandoffDialog();
         cur.setAddRepoOpen(false);
         cur.closeWorkspaces();
+        cur.closeCommitWorkspaceDialog();
         cur.closeInspector();
       });
     },

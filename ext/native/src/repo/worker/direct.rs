@@ -782,7 +782,10 @@ pub(super) async fn finalize_direct_attempt(
                 &json!({"kind": "summary", "text": summary}),
             )?;
             Ok(())
-        })
+        })?;
+        let _ = refresh_meta(&st, &root);
+        st.notify(&root);
+        Ok(())
     })
     .await
     .context("记录直改任务快照任务异常退出")?
