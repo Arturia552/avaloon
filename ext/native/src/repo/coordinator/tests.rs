@@ -1,38 +1,10 @@
-use super::{
-    native::{NATIVE_COMPACT_HISTORY_TOTAL_CHARS, build_native_fallback_prompt},
-    *,
-};
+use super::*;
 use crate::state::one;
 
 mod capsule_rebuild;
 mod escalation;
 mod native_context;
 mod native_interrupt;
-
-fn labeled(head: &str, fill: char, tail: &str, total_chars: usize) -> String {
-    let used = head.chars().count() + tail.chars().count();
-    let pad = total_chars.saturating_sub(used);
-    let mut out = String::with_capacity(head.len() + tail.len() + pad * fill.len_utf8());
-    out.push_str(head);
-    for _ in 0..pad {
-        out.push(fill);
-    }
-    out.push_str(tail);
-    out
-}
-
-struct CaptureBoardHook {
-    events: Arc<std::sync::Mutex<Vec<board::BoardEvent>>>,
-}
-
-impl board::BoardEventHook for CaptureBoardHook {
-    fn on_board_event(&self, _st: &Arc<State>, event: board::BoardEvent) {
-        self.events
-            .lock()
-            .expect("board events lock poisoned")
-            .push(event);
-    }
-}
 
 fn run_scripted_turn(
     st: &Arc<State>,

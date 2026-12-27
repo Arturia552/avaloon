@@ -186,17 +186,6 @@ fn review_decision(intent: &str) -> Value {
             "boardPosts": [],
             "tasks": []
         }),
-        "reply" => json!({
-            "intent": "reply",
-            "title": "",
-            "message": "该问题无需返修",
-            "question": null,
-            "fullTest": false,
-            "reviewTests": false,
-            "cancelTasks": [],
-            "boardPosts": [],
-            "tasks": []
-        }),
         other => unreachable!("unsupported review decision intent {other}"),
     }
 }

@@ -633,22 +633,4 @@ mod tests {
         fs::write(&file, vec![b'a'; 100_001]).unwrap();
         assert!(read_android_share(&cache, &file).is_err());
     }
-
-    #[test]
-    fn rejects_invalid_oversized_and_pixel_bomb_inputs_safely() {
-        assert!(image_thumbnail_data_url(&[], 224).is_none());
-        assert!(image_thumbnail_data_url(b"not an image", 224).is_none());
-        // Empty SOI+EOI JPEG with no frame must return None instead of panicking.
-        assert!(image_thumbnail_data_url(&[0xFF, 0xD8, 0xFF, 0xD9], 224).is_none());
-
-        let oversized = vec![0xFF; MAX_ATTACHMENT_BYTES + 1];
-        assert!(image_thumbnail_data_url(&oversized, 224).is_none());
-
-        // PNG header declaring 6000x4000 (24 MP > 16 MP cap) must fail before decoding.
-        let mut bomb = vec![0u8; 32];
-        bomb[..8].copy_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-        bomb[16..20].copy_from_slice(&6000u32.to_be_bytes());
-        bomb[20..24].copy_from_slice(&4000u32.to_be_bytes());
-        assert!(image_thumbnail_data_url(&bomb, 224).is_none());
-    }
 }

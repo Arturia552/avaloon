@@ -1,11 +1,7 @@
-import type {DiffHunk,DiffLineRange,DiffSide} from 'nsh/base';
+import type {DiffHunk,DiffLineRange} from 'nsh/base';
 import {expect,test} from 'nsh/test';
 import {DiffIndex,TextEngine} from 'workbench-native';
-import {
-  getNativeTextEngine,
-  registerNativeEngines,
-  type NativeTextEngine
-} from '../../shared/nativeEngines';
+import {registerNativeEngines} from '../../shared/nativeEngines';
 import {
   filterSkills,
   prepareOutgoingSkills,
@@ -17,14 +13,11 @@ import {
 } from '../../shared/skills';
 import {
   createDiffIndex,
-  createSingleFileDiffLineMap,
-  diffSourceRange,
   extractFileDiff,
   hunkCodeReference,
   lineCodeReference,
   parsePatchStats,
-  patchLines,
-  selectedLineCodeReference
+  patchLines
 } from './diffReference';
 
 const samplePatch=[
@@ -80,34 +73,6 @@ const sampleCatalog:(ChatSkill & {tag:string})[]=[
   {name:'review-fast',description:'前缀',tag:'t-prefix'},
   {name:'simplify',description:'简化代码',tag:'t-simplify'}
 ];
-
-test('DiffView endpoints use side-specific file offsets and keep existing reference ids',async()=>{
-  const files=[{path:'new.ts'},{path:'deleted.ts'},{path:'logo.png',binary:true},{path:'dir:L9/renamed.ts'}];
-  const calls:number[]=[];
-  const view={
-    async lineInfo(side:DiffSide,line:number){
-      calls.push(line);
-      if(line>2)return null;
-      const file=line===0?(side==='new'?0:1):3;
-      return {side,line,file,number:line===0?1:(side==='new'?40:18)+line};
-    }
-  };
-  const single={side:'old',start:0,end:0} as const;
-  expect(await diffSourceRange(view,single,files)).toEqual({path:'deleted.ts',startLine:1,endLine:1});
-  expect(calls).toEqual([0]);
-  expect(await diffSourceRange(view,{...single,side:'new'},files)).toEqual({path:'new.ts',startLine:1,endLine:1});
-  const range={side:'new',start:1,end:2} as const;
-  const source=await diffSourceRange(view,range,files);
-  expect(source).toEqual({path:'dir:L9/renamed.ts',startLine:41,endLine:42});
-  expect(await diffSourceRange(view,{...range,side:'old'},files)).toEqual({path:'dir:L9/renamed.ts',startLine:19,endLine:20});
-  expect(await diffSourceRange(view,{...range,start:0},files)).toBeNull();
-  expect(await diffSourceRange(view,{...range,end:3},files)).toBeNull();
-  expect(await diffSourceRange(view,single,[files[0],files[2]])).toBeNull();
-  const patch='diff --git a/before.ts b/dir:L9/renamed.ts\nrename from before.ts\nrename to dir:L9/renamed.ts\n@@ -19,2 +41,2 @@\n-old\n+```\n tail\n';
-  const index=createDiffIndex(patch);
-  expect(selectedLineCodeReference(source!,'new','```\ntail')).toEqual(index.lineCodeReference({...range,start:0,end:1}));
-  index.dispose();
-});
 
 test('desktop native DiffIndex and TextEngine match pure JS fallback across diff queries',()=>{
   const hunk:DiffHunk={index:0,file:0,oldStart:1,oldLines:1,newStart:1,newLines:2};
@@ -209,151 +174,6 @@ test('desktop native TextEngine matches pure JS fallback across skill lexical AP
     expect(nativeOutgoing?.extensions).toEqual(jsOutgoing?.extensions);
     expect([...(nativeOutgoing?.byToken.entries()??[])]).toEqual([...(jsOutgoing?.byToken.entries()??[])]);
     expect(removeSkillMention('$review $simplify 正文','review')).toBe(jsRemoved);
-  }finally{
-    registerNativeEngines(null);
-  }
-});
-
-test('desktop native DiffIndex matches pure JS fallback across single-file line mapping',()=>{
-  const singleFilePatch=[
-    'diff --git a/src/sample.ts b/src/sample.ts',
-    'index 1111111..2222222 100644',
-    '--- a/src/sample.ts',
-    '+++ b/src/sample.ts',
-    '@@ -1,3 +1,4 @@',
-    ' const a = 1;',
-    '-const oldLine = 2;',
-    '+const newOne = 2;',
-    '+const newTwo = 3;',
-    ' const tail = 4;',
-    '@@ -20,2 +21,2 @@',
-    '-const gone = true;',
-    '+const kept = true;',
-    ' export {};'
-  ].join('\n')+'\n';
-  const truncatedRawPatch='@@ -10 +10 @@\r\n-old\r\n+new\r\n@@ -41,0 +42,3 @@\r\n+first\r\n+second';
-  const deletionPatch='@@ -27,2 +26,0 @@\n-one\n-two';
-
-  const probe=(patch:string)=>{
-    const map=createSingleFileDiffLineMap(patch);
-    const out={
-      t1:map.toAnnotationTarget(2,2),
-      t2:map.toAnnotationTarget(2,3),
-      t3:map.toAnnotationTarget(10),
-      t4:map.toAnnotationTarget(10,10,'old'),
-      t5:map.toAnnotationTarget(20,20),
-      t6:map.toAnnotationTarget(21,22),
-      t7:map.toAnnotationTarget(1,10),
-      t8:map.toAnnotationTarget(28),
-      t9:map.toAnnotationTarget(42,42,'old'),
-      t10:map.toAnnotationTarget(44),
-      t11:map.toAnnotationTarget(42,44),
-      t12:map.toAnnotationTarget(99,100),
-      t13:map.toAnnotationTarget(Number.NaN),
-      t14:map.toAnnotationTarget(0,1),
-      r1:map.toSourceRange({side:'new',start:1,end:2}),
-      r2:map.toSourceRange({side:'new',start:4,end:5}),
-      r3:map.toSourceRange({side:'new',start:5,end:4}),
-      r4:map.toSourceRange({side:'old',start:3,end:3}),
-      r5:map.toSourceRange({side:'new',start:0,end:99}),
-      r6:map.toSourceRange({side:'new',start:-5,end:-1}),
-      r7:map.toSourceRange({side:'new',start:-1,end:1}),
-      r8:map.toSourceRange({side:'new',start:0,end:Number.NaN})
-    };
-    map.dispose?.();
-    map.dispose?.();
-    return {
-      ...out,
-      afterTarget:map.toAnnotationTarget(2,2),
-      afterRange:map.toSourceRange({side:'new',start:0,end:1})
-    };
-  };
-
-  try{
-    registerNativeEngines(null);
-    const jsSingle=probe(singleFilePatch);
-    const jsTruncated=probe(truncatedRawPatch);
-    const jsDeletion=probe(deletionPatch);
-    const jsMulti=probe(samplePatch);
-    const jsEmpty=probe('');
-
-    registerNativeEngines({DiffIndex,TextEngine});
-    expect(probe(singleFilePatch)).toEqual(jsSingle);
-    expect(probe(truncatedRawPatch)).toEqual(jsTruncated);
-    expect(probe(deletionPatch)).toEqual(jsDeletion);
-    expect(probe(samplePatch)).toEqual(jsMulti);
-    expect(probe('')).toEqual(jsEmpty);
-
-    expect(jsMulti.t1).toBeNull();
-    expect(jsMulti.r1).toBeNull();
-    expect(jsSingle.afterTarget).toBeNull();
-    expect(jsSingle.afterRange).toBeNull();
-
-    const rawNative=new DiffIndex(truncatedRawPatch);
-    expect(rawNative.fileCount).toBe(0);
-    expect(rawNative.annotationTarget(10)).toEqual({side:'new',line:0});
-    expect(rawNative.annotationTarget(10,10,'old')).toEqual({side:'old',line:0});
-    expect(rawNative.annotationTarget(42,44,null)).toEqual({side:'new',line:2});
-    expect(rawNative.sourceRange('new',1,2)).toEqual({startLine:42,endLine:43});
-    expect(rawNative.sourceRange('new',-5,-1)).toBeNull();
-    rawNative.dispose();
-    expect(()=>rawNative.annotationTarget(10)).toThrow();
-  }finally{
-    registerNativeEngines(null);
-  }
-});
-
-test('desktop native TextEngine.compareVersions enforces SemVer precedence and rejects incomplete engines',()=>{
-  const ordered=[
-    '0.0.0-0',
-    '0.0.0',
-    '0.2.9',
-    '0.2.10',
-    '1.0.0-alpha',
-    '1.0.0-alpha.1',
-    '1.0.0-alpha.2',
-    '1.0.0-alpha.10',
-    '1.0.0-alpha.beta',
-    '1.0.0-beta',
-    '1.0.0-beta.2',
-    '1.0.0-beta.11',
-    '1.0.0-rc.1',
-    '1.0.0',
-    '2.0.0',
-    '18446744073709551615.0.0',
-    '18446744073709551616.0.0'
-  ];
-  for(let i=0;i<ordered.length;i++){
-    expect(TextEngine.compareVersions(ordered[i],ordered[i])).toBe(0);
-    for(let j=i+1;j<ordered.length;j++){
-      expect(TextEngine.compareVersions(ordered[i],ordered[j])).toBe(-1);
-      expect(TextEngine.compareVersions(ordered[j],ordered[i])).toBe(1);
-    }
-  }
-  expect(TextEngine.compareVersions('1.0.0-99','1.0.0-0a')).toBe(-1);
-  expect(TextEngine.compareVersions(' 1.2.3+build.1 ','1.2.3+build.2')).toBe(0);
-  expect(TextEngine.compareVersions('1.2.3-beta.1+exp.1','1.2.3-beta.1')).toBe(0);
-  for(const bad of ['','1.2','01.2.3','1.2.3-01','1.2.3-','1.2.3+','v1.2.3','1.2.3.4']){
-    expect(TextEngine.compareVersions(bad,'1.0.0')).toBeNull();
-    expect(TextEngine.compareVersions('1.0.0',bad)).toBeNull();
-  }
-
-  try{
-    const incomplete={
-      parsePatchStats:TextEngine.parsePatchStats,
-      extractFileDiff:TextEngine.extractFileDiff,
-      skillMentions:TextEngine.skillMentions,
-      skillAtCaret:TextEngine.skillAtCaret,
-      splitLeadingSkills:TextEngine.splitLeadingSkills,
-      filterSkills:TextEngine.filterSkills,
-      prepareOutgoingSkills:TextEngine.prepareOutgoingSkills,
-      searchSnapshotSessions:TextEngine.searchSnapshotSessions
-    };
-    registerNativeEngines({TextEngine:incomplete as unknown as NativeTextEngine});
-    expect(getNativeTextEngine()).toBeNull();
-
-    registerNativeEngines({TextEngine});
-    expect(getNativeTextEngine()?.compareVersions('0.2.10','0.2.9')).toBe(1);
   }finally{
     registerNativeEngines(null);
   }

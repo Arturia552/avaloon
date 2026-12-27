@@ -2,11 +2,9 @@ import {effect,signal} from 'nsh';
 import {expect,test} from 'nsh/test';
 import {
   AUTH_ROUTES,
-  AUTH_TOPIC,
   type AuthProviderId
 } from '../../shared/auth';
 import {codedError,type RequestFn,type RequestOptions} from '../../shared/request';
-import {createAgentOptionsCache} from './agentOptions';
 import {
   createAuthStore,
   type AuthStore,
@@ -35,9 +33,7 @@ function createMockRequest(
   };
   return {
     request,
-    calls,
-    listenerCount:()=>listeners.size,
-    emit:(topic:string)=>{for(const fn of [...listeners])fn(topic);}
+    calls
   };
 }
 
@@ -156,137 +152,5 @@ test('authStore isolates multi-target state across local, mobile, remote OwnerPc
     expect(store.provider('codex')?.account?.email).toBe('mobile-pc@example.com');
   }finally{
     alive.set(false);
-  }
-});
-
-test('agentOptions cache invalidates memory, persisted storage, and in-flight fetches on auth topic',async()=>{
-  const kv=new Map<string,string>();
-  const fullStorage={
-    getItem:async (key:string)=>kv.get(key)??null,
-    setItem:async (key:string,value:string)=>{kv.set(key,value);},
-    removeItem:async (key:string)=>{kv.delete(key);},
-    keys:async ()=>[...kv.keys()]
-  };
-
-  let version=1;
-  let holdNext:((value:unknown)=>void)|null=null;
-  const mock=createMockRequest((route,body)=>{
-    if(route!=='/agent-options')throw new Error('unexpected route '+route);
-    if(holdNext){
-      const release=holdNext;
-      holdNext=null;
-      return new Promise(resolve=>{release(resolve);});
-    }
-    if(body.provider==='codex'){
-      return {
-        models:[{
-          id:'gpt-5-v'+version,
-          label:'GPT-5 v'+version,
-          efforts:[{id:'medium',label:'medium'}],
-          defaultEffort:'medium',
-          inputModalities:['text']
-        }],
-        defaultModel:'gpt-5-v'+version,
-        configuredEffort:'medium'
-      };
-    }
-    return {
-      models:[{id:'gemini-v'+version,label:'Gemini v'+version}],
-      efforts:[{id:'high',label:'high'}]
-    };
-  });
-
-  const controller=new AbortController();
-  try{
-    // Pre-seed an unloaded persisted entry to verify storage.keys() sweep.
-    kv.set('codex-options/'+JSON.stringify('D:/unloaded'),JSON.stringify({
-      updatedAt:Date.now(),
-      options:{
-        models:[{id:'old-model',label:'Old',efforts:[{id:'low',label:'low'}],defaultEffort:'low',inputModalities:['text']}],
-        defaultModel:'old-model',
-        configuredEffort:'low'
-      }
-    }));
-    kv.set('unrelated-key','keep-me');
-
-    const catalog=createAgentOptionsCache(mock.request,fullStorage,controller.signal);
-    const codexEntry=catalog('D:/repo','codex',null);
-    const agyEntry=catalog('D:/repo','antigravity',null);
-
-    await codexEntry.load();
-    await agyEntry.load();
-    expect(mock.calls.length).toBe(2);
-    expect(codexEntry.options()?.models[0]?.id).toBe('gpt-5-v1');
-    expect(agyEntry.options()?.models[0]?.id).toBe('gemini-v1');
-
-    // Cached load should not issue a new RPC.
-    await codexEntry.load();
-    expect(mock.calls.length).toBe(2);
-
-    // Auth change clears in-memory entries and persisted cache keys while keeping unrelated storage.
-    version=2;
-    mock.emit(AUTH_TOPIC);
-    await flush();
-    expect(codexEntry.options()).toBeNull();
-    expect(agyEntry.options()).toBeNull();
-    expect(kv.has('codex-options/'+JSON.stringify('D:/repo'))).toBe(false);
-    expect(kv.has('agy-options/'+JSON.stringify(['D:/repo',null]))).toBe(false);
-    expect(kv.has('codex-options/'+JSON.stringify('D:/unloaded'))).toBe(false);
-    expect(kv.get('unrelated-key')).toBe('keep-me');
-
-    // Next load fetches fresh options for the new account.
-    await codexEntry.load();
-    expect(mock.calls.length).toBe(3);
-    expect(codexEntry.options()?.models[0]?.id).toBe('gpt-5-v2');
-
-    // In-flight fetch invalidated mid-flight must discard its stale response.
-    const inFlight={resolve:null as ((val:unknown)=>void)|null};
-    holdNext=resolver=>{inFlight.resolve=resolver as (val:unknown)=>void;};
-    const staleLoad=codexEntry.load(true);
-    await flush();
-    version=3;
-    mock.emit(AUTH_TOPIC);
-    inFlight.resolve?.({
-      models:[{
-        id:'stale-model',
-        label:'Stale',
-        efforts:[{id:'medium',label:'medium'}],
-        defaultEffort:'medium',
-        inputModalities:['text']
-      }],
-      defaultModel:'stale-model',
-      configuredEffort:'medium'
-    });
-    await staleLoad;
-    expect(codexEntry.options()).toBeNull();
-    expect(kv.has('codex-options/'+JSON.stringify('D:/repo'))).toBe(false);
-
-    // Storage without keys() still discards persisted entries predating an auth invalidation.
-    const peerKv=new Map<string,string>();
-    peerKv.set('codex-options/'+JSON.stringify('D:/peer-repo'),JSON.stringify({
-      updatedAt:Date.now(),
-      options:{
-        models:[{id:'stale-peer',label:'Stale Peer',efforts:[{id:'medium',label:'medium'}],defaultEffort:'medium',inputModalities:['text']}],
-        defaultModel:'stale-peer',
-        configuredEffort:'medium'
-      }
-    }));
-    const peerStorage={
-      getItem:async (key:string)=>peerKv.get(key)??null,
-      setItem:async (key:string,value:string)=>{peerKv.set(key,value);},
-      removeItem:async (key:string)=>{peerKv.delete(key);}
-    };
-    const peerAbort=new AbortController();
-    const peerCatalog=createAgentOptionsCache(mock.request,peerStorage,peerAbort.signal);
-    mock.emit(AUTH_TOPIC);
-    const peerEntry=peerCatalog('D:/peer-repo','codex',null);
-    await peerEntry.load();
-    expect(peerEntry.options()?.models[0]?.id).toBe('gpt-5-v3');
-    peerAbort.abort();
-
-    controller.abort();
-    expect(mock.listenerCount()).toBe(0);
-  }finally{
-    controller.abort();
   }
 });

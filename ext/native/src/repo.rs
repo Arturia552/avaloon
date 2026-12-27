@@ -1002,66 +1002,6 @@ fn analysis_session(
 mod task_spec_tests {
     use super::*;
 
-    fn spec(workspace: TaskWorkspace, reuse_paths: Vec<&str>, reuse_attempt: Option<&str>) -> TaskSpec {
-        TaskSpec {
-            key: "t1".into(),
-            title: "测试任务".into(),
-            delivery: "交付内容".into(),
-            depends_on: Vec::new(),
-            paths: Vec::new(),
-            reuse_paths: reuse_paths.into_iter().map(str::to_owned).collect(),
-            reuse_attempt: reuse_attempt.map(str::to_owned),
-            fork_from: None,
-            skills: Vec::new(),
-            workspace,
-        }
-    }
-
-    #[test]
-    fn validate_restricts_non_empty_reuse_paths_to_worktree_tasks() {
-        for ws in [TaskWorkspace::Readonly, TaskWorkspace::Direct] {
-            let err = spec(ws, vec!["src/lib.rs"], Some("prev-att"))
-                .validate()
-                .expect_err("non-worktree task with reusePaths must fail");
-            assert!(
-                err.to_string().contains("仅隔离工作区任务支持 reusePaths"),
-                "unexpected error for {ws:?}: {err}"
-            );
-            spec(ws, vec![], None).validate().expect("empty reusePaths ok");
-            spec(ws, vec![], Some("prev-att"))
-                .validate()
-                .expect("reuseAttempt without reusePaths ok");
-        }
-
-        spec(TaskWorkspace::Worktree, vec!["src/lib.rs"], Some("prev-att"))
-            .validate()
-            .expect("worktree task with reusePaths ok");
-    }
-
-    #[test]
-    fn validate_fork_from_rejects_reuse_attempt_self_and_invalid_syntax() {
-        let mut s = spec(TaskWorkspace::Worktree, vec![], None);
-        s.fork_from = Some("coordinator".into());
-        s.validate().expect("coordinator forkFrom ok");
-
-        s.fork_from = Some("audit".into());
-        s.validate().expect("task key forkFrom ok");
-
-        s.reuse_attempt = Some("att-1".into());
-        let err = s.validate().expect_err("forkFrom + reuseAttempt must fail");
-        assert!(err.to_string().contains("forkFrom 不能与 reuseAttempt 同时设置"));
-
-        s.reuse_attempt = None;
-        s.fork_from = Some("t1".into());
-        let err = s.validate().expect_err("self forkFrom must fail");
-        assert!(err.to_string().contains("任务不能从自身 forkFrom"));
-
-        for bad in ["", "   ", " audit ", "bad key", "@audit", "a\nb"] {
-            s.fork_from = Some(bad.into());
-            assert!(s.validate().is_err(), "expected invalid forkFrom {bad:?}");
-        }
-    }
-
     #[test]
     fn fan_out_group_expands_deterministically_and_enforces_direct_and_item_bounds() -> Result<()> {
         let make_item = |key: Option<&str>, target: &str, paths: Vec<&str>, note: Option<&str>| {

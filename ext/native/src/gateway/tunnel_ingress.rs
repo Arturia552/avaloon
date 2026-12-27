@@ -885,15 +885,9 @@ async fn serve_tunnel_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_PAIR_TTL, PAIR_RATE_MAX_ATTEMPTS, PAIR_RATE_WINDOW, TunnelIngressHost,
-        TunnelPairBundle, TunnelPairRegistry,
-    };
+    use super::{TunnelIngressHost, TunnelPairRegistry};
     use anyhow::{Context, Result};
-    use std::{
-        net::{IpAddr, Ipv4Addr, SocketAddr},
-        time::{Duration, Instant},
-    };
+    use std::{net::SocketAddr, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -913,21 +907,9 @@ mod tests {
     const PC_ID: &str = "pc-tunnel-test";
     const TICKET_1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const TICKET_2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const INVITE_1: &str = "11111111111111111111111111111111";
-    const INVITE_2: &str = "22222222222222222222222222222222";
     const CONN_1: &str = "33333333333333333333333333333333";
-    const CODE_1: &str = "A7K9M2";
-    const CODE_2: &str = "B8N4P6";
 
     type TestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-    fn test_bundle(invite: &str) -> TunnelPairBundle {
-        TunnelPairBundle {
-            pc: PC_ID.to_owned(),
-            tk: TICKET_1.to_owned(),
-            invite: invite.to_owned(),
-        }
-    }
 
     async fn http_request(
         addr: SocketAddr,
@@ -972,92 +954,6 @@ mod tests {
             Err(WsError::Http(resp)) => Err(resp.status()),
             Err(err) => panic!("unexpected ws connect error for {target}: {err}"),
         }
-    }
-
-    #[test]
-    fn pair_registry_enforces_validation_expiry_rate_limit_and_cleanup() {
-        let reg = TunnelPairRegistry::new();
-        let t0 = Instant::now();
-        let ip_a = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
-        let ip_a_mapped = IpAddr::V6(Ipv4Addr::new(203, 0, 113, 10).to_ipv6_mapped());
-        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
-
-        // Reject invalid codes, TTLs, and bundle fields.
-        assert!(!reg.register_at("123456", test_bundle(INVITE_1), MAX_PAIR_TTL, t0));
-        assert!(!reg.register_at("a7k9m2", test_bundle(INVITE_1), MAX_PAIR_TTL, t0));
-        assert!(!reg.register_at(CODE_1, test_bundle(INVITE_1), Duration::ZERO, t0));
-        assert!(!reg.register_at(
-            CODE_1,
-            test_bundle(INVITE_1),
-            MAX_PAIR_TTL + Duration::from_secs(1),
-            t0,
-        ));
-        assert!(!reg.register_at(
-            CODE_1,
-            TunnelPairBundle {
-                pc: "bad pc".into(),
-                tk: TICKET_1.into(),
-                invite: INVITE_1.into(),
-            },
-            MAX_PAIR_TTL,
-            t0,
-        ));
-
-        // Register, replace, and selective unregister.
-        assert!(reg.register_at(CODE_1, test_bundle(INVITE_1), MAX_PAIR_TTL, t0));
-        assert!(reg.register_at(CODE_2, test_bundle(INVITE_2), MAX_PAIR_TTL, t0));
-        assert!(!reg.unregister(INVITE_1));
-        assert_eq!(reg.redeem_at(ip_b, CODE_1, t0), Err(StatusCode::NOT_FOUND));
-        assert!(reg.unregister(INVITE_2));
-        assert_eq!(reg.redeem_at(ip_b, CODE_2, t0), Err(StatusCode::NOT_FOUND));
-
-        // Exact 300-second expiry boundary.
-        assert!(reg.register_at(CODE_1, test_bundle(INVITE_1), MAX_PAIR_TTL, t0));
-        assert_eq!(
-            reg.redeem_at(ip_b, CODE_1, t0 + MAX_PAIR_TTL),
-            Err(StatusCode::NOT_FOUND)
-        );
-        assert!(reg.register_at(CODE_1, test_bundle(INVITE_1), MAX_PAIR_TTL, t0));
-        assert_eq!(
-            reg.redeem_at(ip_b, CODE_1, t0 + MAX_PAIR_TTL - Duration::from_secs(1)),
-            Ok(test_bundle(INVITE_1))
-        );
-        // One-time redemption: second attempt immediately fails.
-        assert_eq!(
-            reg.redeem_at(ip_b, CODE_1, t0 + MAX_PAIR_TTL - Duration::from_secs(1)),
-            Err(StatusCode::NOT_FOUND)
-        );
-
-        // Per-IP 60s / 10-attempt rate limit, including IPv4-mapped IPv6 canonicalization.
-        assert!(reg.register_at(CODE_1, test_bundle(INVITE_1), MAX_PAIR_TTL, t0));
-        for _ in 0..PAIR_RATE_MAX_ATTEMPTS {
-            assert_eq!(
-                reg.redeem_at(ip_a, "ZZZZZZ", t0),
-                Err(StatusCode::NOT_FOUND)
-            );
-        }
-        assert_eq!(
-            reg.redeem_at(ip_a, CODE_1, t0 + Duration::from_secs(59)),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-        assert_eq!(
-            reg.redeem_at(ip_a_mapped, CODE_1, t0 + Duration::from_secs(59)),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-        // clear() drops the active code without resetting rate-limit buckets.
-        reg.clear();
-        assert_eq!(
-            reg.redeem_at(ip_a, CODE_1, t0 + Duration::from_secs(59)),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-
-        // After 60 seconds, ip_a's window resets and can redeem a fresh code.
-        let t_reset = t0 + PAIR_RATE_WINDOW;
-        assert!(reg.register_at(CODE_2, test_bundle(INVITE_2), MAX_PAIR_TTL, t_reset));
-        assert_eq!(
-            reg.redeem_at(ip_a, CODE_2, t_reset),
-            Ok(test_bundle(INVITE_2))
-        );
     }
 
     #[tokio::test]

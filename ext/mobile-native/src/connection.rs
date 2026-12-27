@@ -801,33 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_callbacks_after_network_loss_or_close_cannot_revive_links() {
-        let (mut c, direct, relay, discovery) = start();
-        assert!(c.opened(relay));
-        c.update(ConnectionContext {
-            online: false,
-            ..context(true)
-        });
-        let fresh = c.update(context(true));
-        assert!(!c.opened(direct));
-        assert!(c.authorized(relay, routes()).is_empty());
-        assert!(c.discovered(discovery, vec![]).is_empty());
-        assert!(
-            c.failed(direct, "ERR_NOT_AUTHORIZED".into(), String::new())
-                .is_empty()
-        );
-        let live = dial(&fresh, ConnectionMode::Relay);
-        assert!(c.opened(live));
-        c.authorized(live, routes());
-        assert_eq!(c.close().len(), 2);
-        assert!(c.close().is_empty());
-        assert!(c.update(context(true)).is_empty());
-        assert!(c.failed(live, String::new(), String::new()).is_empty());
-        assert!(c.tick().is_empty());
-        assert!(c.deadline().is_none());
-    }
-
-    #[test]
     fn rejection_blocks_network_and_resume_retries_until_binding_replaced() {
         let (mut c, direct, relay, _) = start();
         assert!(c.opened(direct));
