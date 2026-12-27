@@ -170,6 +170,53 @@ fn auto_resolved_conflicts_by_root(
     Ok(grouped)
 }
 
+fn pending_user_message_targets_by_root(
+    db: &Connection,
+    root: &str,
+) -> Result<HashMap<String, Vec<Option<String>>>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT m.requirement, m.target_task_id
+         FROM messages m
+         JOIN sessions s ON s.id = m.requirement
+         WHERE s.root = ?1
+           AND m.role = 'user'
+           AND m.analysis_state IN ('queued', 'running')",
+    )?;
+    let mut grouped: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    for item in stmt.query_map([root], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })? {
+        let (rid, target) = item?;
+        grouped.entry(rid).or_default().push(target);
+    }
+    Ok(grouped)
+}
+
+fn question_has_pending_answer(
+    question: &Value,
+    pending_targets: Option<&[Option<String>]>,
+    queued: &[native_queue::QueuedNativeMessage],
+) -> bool {
+    if !question.is_object() || !question["mergeCandidate"].is_null() {
+        return false;
+    }
+    let question_target = question["targetTaskId"]
+        .as_str()
+        .filter(|target| !target.is_empty());
+    let matches_target = |target: Option<&str>| {
+        target
+            .filter(|id| !id.is_empty())
+            .is_none_or(|id| Some(id) == question_target)
+    };
+    pending_targets.is_some_and(|targets| {
+        targets
+            .iter()
+            .any(|target| matches_target(target.as_deref()))
+    }) || queued
+        .iter()
+        .any(|msg| matches_target(msg.target_task_id.as_deref()))
+}
+
 pub(crate) fn snapshot_response(
     st: &State,
     root: &str,
@@ -210,6 +257,7 @@ pub(crate) fn snapshot_response(
         )?;
         let mut auto_resolved_map = auto_resolved_conflicts_by_root(db, root)?;
         let mut queued_by_session = native_queue::list_for_root(db, root)?;
+        let pending_user_targets = pending_user_message_targets_by_root(db, root)?;
         for r in &mut requirements {
             let rid = field(r, "id")?.to_owned();
             let review = review::current(db, r)?;
@@ -223,6 +271,13 @@ pub(crate) fn snapshot_response(
             r["skipFullVerification"] = json!(skip_full);
             r["skipVerification"] = json!(skip_module && skip_full);
             let queued = queued_by_session.remove(&rid).unwrap_or_default();
+            if question_has_pending_answer(
+                &r["question"],
+                pending_user_targets.get(&rid).map(Vec::as_slice),
+                &queued,
+            ) {
+                r["question"] = Value::Null;
+            }
             r["queuedMessages"] = serde_json::to_value(queued)?;
             let native_live = r["analysis"]
                 .as_str()

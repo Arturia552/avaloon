@@ -1106,7 +1106,11 @@ pub(super) fn route_task_message(
         .unwrap_or_default();
     sources.push(source);
     match decision.intent {
-        Intent::Reply => {}
+        Intent::Reply => {
+            if answered_question && question["mergeCandidate"].is_null() {
+                db.execute("UPDATE sessions SET question=NULL WHERE id=?", [s])?;
+            }
+        }
         Intent::Clarify => {
             let mut question = json!(decision.question);
             question["targetTaskId"] = json!(target);

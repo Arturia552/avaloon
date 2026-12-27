@@ -420,6 +420,11 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
   });
   const picked=signal({key:'',options:[] as number[]});
   const {activeQuestion,questionKey}=r;
+  effect(()=>{
+    if(!activeQuestion() && untracked(picked).options.length){
+      picked.set({key:'',options:[]});
+    }
+  });
   const selected=()=>activeQuestion() && picked().key===questionKey()?picked().options:[];
   const selectedOptions=()=>{
     const opts=activeQuestion()?.options;

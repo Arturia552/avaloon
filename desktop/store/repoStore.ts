@@ -510,9 +510,21 @@ export function createRepoStore(options:{
     return JSON.stringify([currentDraftKey(),source,q.targetTaskId,q.rev,q.prompt,q.mode,q.options,q.recommendedIndex,q.recommendation]);
   });
   const activeQuestion=computed(()=>{
-    const q=selectedRequirement()?.question??null;
+    const req=selectedRequirement();
+    const q=req?.question??null;
     if(!q || q.mergeCandidate)return q;
-    return discussing() || answeredQuestions()[currentDraftKey()]===questionKey()?null:q;
+    if(discussing() || answeredQuestions()[currentDraftKey()]===questionKey())return null;
+    const target=q.targetTaskId || null;
+    const matchesTarget=(taskId?:string|null)=>!taskId || taskId===target;
+    if(savedMessages().some(m=>
+      m.role==='user'
+      && (m.analysisState==='queued' || m.analysisState==='running')
+      && matchesTarget(m.targetTaskId)
+    ))return null;
+    if((req?.queuedMessages??EMPTY_QUEUED_MESSAGES).some(m=>matchesTarget(m.targetTaskId))){
+      return null;
+    }
+    return q;
   });
 
   // Assemble domain controllers
