@@ -610,24 +610,29 @@ impl Pick {
                     .all(|p| paths.iter().any(|f| f == p)),
                 "变基提交破坏了自动合并结果"
             );
-            let mut files = vec![
-                "--no-replace-objects",
-                "--literal-pathspecs",
-                "ls-tree",
-                "-rz",
-                tree,
-                "--",
-            ];
-            files.extend(paths.iter().map(String::as_str));
-            let entries = git_cancellable(dir, &files, cancel)?;
-            let mut entries = entries.split_terminator('\0');
-            for path in &paths {
-                let entry = entries.next().context("变基提交删除了冲突文件")?;
+            let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let resolved = tree_blob_entries(dir, tree, &path_refs, cancel)?;
+            for (name, meta) in &resolved {
                 ensure!(
-                    (entry.starts_with("100644 blob ") || entry.starts_with("100755 blob "))
-                        && entry.split_once('\t').is_some_and(|(_, name)| name == path),
-                    "冲突文件索引异常: {path}"
+                    (meta.starts_with("100644 blob ") || meta.starts_with("100755 blob "))
+                        && paths.iter().any(|p| p == name),
+                    "冲突文件索引异常: {name}"
                 );
+            }
+            let missing: Vec<&str> = paths
+                .iter()
+                .map(String::as_str)
+                .filter(|p| !resolved.contains_key(*p))
+                .collect();
+            if !missing.is_empty() {
+                let ours = tree_blob_entries(dir, before, &missing, cancel)?;
+                let theirs = tree_blob_entries(dir, &self.sha, &missing, cancel)?;
+                for path in missing {
+                    ensure!(
+                        !ours.contains_key(path) || !theirs.contains_key(path),
+                        "变基提交删除了冲突文件"
+                    );
+                }
             }
             let mut args = vec![
                 "--no-replace-objects",
@@ -1445,6 +1450,7 @@ impl Resolver<'_> {
 
         let mut unfinished = None;
         let mut add = vec!["--literal-pathspecs", "add", "--"];
+        let mut remove = vec!["--literal-pathspecs", "rm", "-f", "--"];
         for (path, stages) in &end.index.conflicts {
             ensure!(
                 expected.conflicts.get(path) == Some(stages),
@@ -1455,10 +1461,17 @@ impl Resolver<'_> {
                 ensure!(merge.candidate.is_some(), "冲突文件尚未解决: {path}");
                 unfinished = Some(path);
             }
-            add.push(path);
+            if end.files[path].is_some() {
+                add.push(path);
+            } else {
+                remove.push(path);
+            }
         }
-        if !end.index.conflicts.is_empty() {
+        if add.len() > 3 {
             git(&add)?;
+        }
+        if remove.len() > 4 {
+            git(&remove)?;
         }
         let index = Index::read(dir, paths, cancel)?;
         ensure!(index.conflicts.is_empty(), "索引仍有未解决的冲突");
@@ -1560,21 +1573,24 @@ impl Resolver<'_> {
         let git = |args: &[&str]| git_cancellable(dir, args, cancel);
         let mut single_side = Vec::new();
         for path in paths {
-            let result = index
-                .resolved
-                .get(path)
-                .with_context(|| format!("冲突文件被删除: {path}"))?;
+            let result = index.resolved.get(path);
             let [base, ours, theirs] = &expected.conflicts[path];
+            if result.is_none() {
+                ensure!(
+                    ours.is_none() || theirs.is_none(),
+                    "冲突文件被删除: {path}"
+                );
+            }
             if ours != theirs {
                 ensure!(
-                    Some(result) != base.as_ref(),
+                    result != base.as_ref(),
                     "冲突文件被还原到共同基线: {path}"
                 );
-                if (Some(result) == ours.as_ref() && theirs != base)
-                    || (Some(result) == theirs.as_ref() && ours != base)
+                if (result == ours.as_ref() && theirs != base)
+                    || (result == theirs.as_ref() && ours != base)
                 {
                     ensure!(
-                        base.is_some() && ours.is_some() && theirs.is_some(),
+                        base.is_some() && (ours.is_some() || theirs.is_some()),
                         "整份单侧覆盖会丢失另一方成果: {path}"
                     );
                     single_side.push(path.as_str());
@@ -1689,6 +1705,32 @@ impl Resolver<'_> {
 enum MergeEventMode {
     WithProgress,
     UsageOnly,
+}
+
+fn tree_blob_entries(
+    dir: &Path,
+    rev: &str,
+    paths: &[&str],
+    cancel: &Cancellation,
+) -> Result<BTreeMap<String, String>> {
+    let mut args = vec![
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "ls-tree",
+        "-rz",
+        rev,
+        "--",
+    ];
+    args.extend_from_slice(paths);
+    let raw = git_cancellable(dir, &args, cancel)?;
+    let mut entries = BTreeMap::new();
+    for entry in raw.split_terminator('\0') {
+        let (meta, name) = entry
+            .split_once('\t')
+            .with_context(|| format!("冲突文件索引异常: {entry}"))?;
+        entries.insert(name.to_owned(), meta.to_owned());
+    }
+    Ok(entries)
 }
 
 fn check_unchanged<T: PartialEq>(
