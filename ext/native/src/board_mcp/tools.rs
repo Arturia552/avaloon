@@ -193,7 +193,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         }
     })];
 
-    if record.can_post() {
+    if record.post_author().is_some() {
         let kinds = if record.can_post_decision() {
             json!(all_kinds)
         } else {
@@ -357,7 +357,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         }
     }));
 
-    if record.can_propose_memory() {
+    if record.memory_author().is_some() {
         let description = if record.worker_task_id().is_some() {
             format!(
                 "Propose a persistent repository-level memory for user approval (status='proposed'; worker quota: max {} per attempt, {} per task in this session, capped at {} pending proposals per repository).",
@@ -599,7 +599,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         }
     }));
 
-    if record.can_write_canvas() {
+    if record.canvas_author().is_some() {
         tools.push(json!({
             "name": "canvas_upsert",
             "description": format!(
@@ -1174,7 +1174,7 @@ fn resolve_attachment_root(st: &Arc<State>, record: &BoardTokenSpec) -> Result<P
 }
 
 fn exec_board_post(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
-    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
+    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.post_author()
     else {
         return Ok(tool_err("当前令牌无公告板发帖权限"));
     };
@@ -1294,7 +1294,7 @@ fn exec_memory_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) 
 }
 
 fn exec_memory_propose(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) -> Result<Value> {
-    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.author_fields()
+    let Some((author_kind, author_task_id, author_key, author_attempt)) = record.memory_author()
     else {
         return Ok(tool_err(
             "当前令牌无提议仓库记忆权限（仅协调员和 worker 可调用 memory_propose）",

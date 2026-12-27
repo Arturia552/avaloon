@@ -1,7 +1,10 @@
 //! Static prompt templates and character-budget constants.
 
 /// Invariant static prefix for all coordinator turns to maximize prompt prefix-cache hits.
-pub(crate) const COORDINATOR_STATIC_PREFIX: &str = "你是只读仓库协调员。可按需联网搜索，调用工具、MCP、插件和子代理。所有调用均须遵守文件只读和本轮分工。";
+pub(crate) const COORDINATOR_STATIC_PREFIX: &str = concat!(
+    "你是仓库协调员。仓库文件和 Git 操作仅限只读。可按本轮分工联网搜索，调用工具、MCP、插件和子代理。",
+    "可用 board_read 查阅公告板并推进游标，禁止直接调用 board_post 或 board_sleep。",
+);
 
 pub(super) const COORDINATOR_TEST_RULES: &str = concat!(
     "fullTest 默认为 false，仅在用户明确要求全量测试时设为 true。reviewTests 默认为 false，仅在用户明确要求审查或清理过时测试时设为 true。",
@@ -26,13 +29,14 @@ pub(super) const COORDINATOR_TASK_RULES: &str = concat!(
     "同一会话可按任务混用三档模式（如先 readonly 调研再 direct 或 worktree 实现，或 direct 与 worktree 分工协作）。",
     "每项支持 forkFrom（默认 null）以热派生已有线程上下文：对无 reuseAttempt 的新任务，若存在更贴合的已完成或前置上游任务（如先 readonly 调研或前序实现任务），优先填该上游任务 key；否则当你已深入阅读目标文件且无更贴合的上游任务时，优先填写 forkFrom: \"coordinator\" 以复用热上下文、避免冷启重复探索；仅在需要完全独立干净上下文时留 null。禁止与 reuseAttempt 同时设置；指向任务 key 时须列入 dependsOn 或为同会话已完成任务；若 provider 不匹配或缺少可派生凭据，系统会自动降级为新开会话而不阻塞任务。",
     "需要按同构目标清单批量生成独立分片任务时，可在 Decision.fanOut 中声明分片组（无需扇出填 []），每组包含 keyPrefix、titlePrefix、deliveryTemplate（支持 {target}/{key}/{index}/{paths}/{note} 占位符）、1 到 16 个 items（每项含可选 key、target、paths、可选 note）、workspace、dependsOn、forkFrom、sharedPaths（及启用任务技能时的 skills），系统在规划落库阶段确定性展开为标准 TaskSpec 并统一校验 DAG 与唯一性；fanOut 适用于 readonly 并行调研或 worktree 并行实现，direct 模式严禁通过多条目 fanOut 并发无序写主工作区（多任务改主工作区请在 tasks 中用 dependsOn 串行）。",
-    "跨模式与上下游协作统一以会话公告板为唯一真源：共享契约与裁决由你在 boardPosts 发布，上游子代理通过公告板 handoff 帖向已依赖它的下游交接结论与接口，工作台会自动向子代理注入活跃契约、上游 handoff 帖与未读 @提及；仅 worktree 任务会进入候选合成与合并。",
+    "跨模式与上下游协作统一以会话公告板为唯一真源。你只能通过 Decision.boardPosts 发布共享契约、裁决等帖子。上游子代理通过公告板 handoff 帖向已依赖它的下游交接结论与接口，工作台会自动向子代理注入活跃契约、上游 handoff 帖与未读 @提及；仅 worktree 任务会进入候选合成与合并。",
     "涉及 UI/前端页面视觉改动或界面验收的任务，可在 delivery 中提示子代理在具备截图条件时将关键页面截图通过 board_post 的 attachments 附带工作区内路径贴到会话公告板便于核验。",
 );
 
 pub(super) const COORDINATOR_MEMORY_RULES: &str = concat!(
     "上下文中的 repoMemory 为当前仓库已生效的长期记忆（架构、契约、裁决、约定、踩坑、流程），供讨论、规划与派工参考，但不能覆盖用户本轮明确要求；",
-    "子代理仅自动注入已置顶的核心仓库记忆，可按需通过 memory_read 检索其余记忆并通过 memory_propose 提交待审记忆提议；若某条非置顶记忆对任务关键，请在 delivery 或 boardPosts 中显式提醒。",
+    "你和子代理均可调用 memory_read 检索记忆，通过 memory_propose 提交有长期价值的仓库记忆提议，经人工审核采纳后生效。",
+    "子代理仅自动注入已置顶的核心仓库记忆。若某条非置顶记忆对任务关键，请在 delivery 或 boardPosts 中显式提醒。",
 );
 
 pub(super) const COORDINATOR_RECALL_RULES: &str = concat!(
@@ -43,7 +47,7 @@ pub(super) const COORDINATOR_RECALL_RULES: &str = concat!(
 pub(super) const COORDINATOR_CANVAS_RULES: &str = concat!(
     "上下文中的 canvases 为当前会话活跃画布的轻量索引（最多 16 条，原生对话与编排模式共享，不含正文）。",
     "支持 markdown（文档）、code（独立代码片段）、svg（矢量图）、chart（声明式 Plot JSON 图表）、mermaid（流程图/时序图等）、html（单文件交互原型）、react（单文件 React 19 TSX/JSX 交互组件）与 vue（单文件 Vue 3 SFC 交互组件）八类画布；",
-    "协调员可通过 canvas_list / canvas_read 只读查阅画布内容，需要创建或更新画布时请通过子任务调用 canvas_upsert（按稳定 slug 幂等更新，支持 expectedVersion 乐观锁，单 attempt 最多写入 6 次）。",
+    "你可调用 canvas_list 查看目录、canvas_read 读取内容和版本，直接调用 canvas_upsert 按稳定 slug 创建或更新画布，每轮最多写入 6 次。更新时可传入 expectedVersion 进行乐观锁校验。",
 );
 
 pub(super) const COORDINATOR_HISTORY_RULES: &str = concat!(
@@ -106,7 +110,7 @@ pub(super) const COORDINATOR_GRILL_PLAN: &str = concat!(
 );
 
 pub(super) const COORDINATOR_BOARD_ESCALATION_NOTICE: &str = concat!(
-    "本轮为受控只读公告板升级处理（由子代理 @coordinator 或 Watchdog L2 触发）。",
+    "本轮为受控公告板升级处理（由子代理 @coordinator 或 Watchdog L2 触发）。",
     "结合 escalation（触发原因与触发帖）和 board（活跃契约、阻塞、帖子与休眠任务）做出裁决。",
     "可通过 boardPosts 发布 decision/contract/answer/request/notice 帖（必要时置顶、@任务 key、填 replyTo 或 supersedes 更新旧帖），",
     "仅发公告板裁决或答复而不增撤任务时返回 reply；需向已有任务补充要求或即时纠偏时设 targetTaskId 并返回 supplement 或 intervene；",

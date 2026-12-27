@@ -512,7 +512,7 @@ impl Analysis {
             )
             .with_thread(initial_thread.as_deref());
 
-            let mut board_spec = BoardTokenSpec::coordinator_readonly(&self.root, &self.session)
+            let mut board_spec = BoardTokenSpec::orchestrator(&self.root, &self.session)
                 .with_limits(self.st.board_limits());
             if let Some(rev) = board_rev {
                 board_spec = board_spec.with_rev(rev);

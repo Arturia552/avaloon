@@ -112,12 +112,18 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
     assert!(rules.contains("direct 模式严禁通过多条目 fanOut"));
     assert!(rules.contains("混用"));
     assert!(rules.contains("dependsOn"));
-    assert!(rules.contains("boardPosts"));
+    assert!(rules.contains("仓库文件和 Git 操作仅限只读"));
+    assert!(rules.contains("只能通过 Decision.boardPosts"));
+    assert!(rules.contains("禁止直接调用 board_post 或 board_sleep"));
     assert!(rules.contains("会话公告板"));
     assert!(rules.contains("attachments"));
     assert!(rules.contains("repoMemory"));
-    assert!(rules.contains("memory_read"));
-    assert!(rules.contains("memory_propose"));
+    assert!(rules.contains("你和子代理均可调用 memory_read"));
+    assert!(rules.contains("通过 memory_propose 提交"));
+    assert!(rules.contains("经人工审核采纳后生效"));
+    assert!(rules.contains("直接调用 canvas_upsert 按稳定 slug 创建或更新画布"));
+    assert!(rules.contains("每轮最多写入 6 次"));
+    assert!(rules.contains("expectedVersion"));
     assert!(rules.contains("context_search"));
     assert!(rules.contains("context_read"));
     assert!(rules.contains("sessionCapsule"));
@@ -144,7 +150,7 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
     let esc_model =
         coordinator_model_context(&esc_input, None, context::ContextWindow::default());
     let esc_sections = coordinator_sections(&esc_input, &esc_model);
-    assert!(esc_sections.prefix_and_skills.contains("受控只读公告板升级处理"));
+    assert!(esc_sections.prefix_and_skills.contains("受控公告板升级处理"));
     assert!(esc_sections.prefix_and_skills.contains("严禁返回 merge"));
 }
 

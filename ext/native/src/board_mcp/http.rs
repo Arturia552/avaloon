@@ -102,8 +102,8 @@ impl fmt::Debug for BoardMcpEndpoint {
 pub(crate) enum BoardPrincipal {
     /// Session coordinator: reads/posts any kind (including `decision` and `pinned`), reads/proposes memory, cannot sleep.
     Coordinator,
-    /// Read-only session coordinator: reads and advances the coordinator cursor, reads memory and context recall, cannot post, propose memory, or sleep.
-    CoordinatorReadonly,
+    /// Orchestration coordinator: publishes through Decision.boardPosts, can write canvases and propose memory.
+    Orchestrator,
     /// Worker attempt bound to its task identity and one of the three [`TaskWorkspace`] tiers.
     Worker {
         task_id: String,
@@ -116,6 +116,8 @@ pub(crate) enum BoardPrincipal {
     /// Read-only observer (such as candidate review or verification assessment): may only call `board_read` (without advancing cursors), `memory_read`, `context_search`, `context_read`, `canvas_list`, and `canvas_read`.
     Observer { actor_key: String },
 }
+
+type AuthorFields<'a> = (BoardAuthorKind, Option<&'a str>, &'a str, Option<&'a str>);
 
 /// Registration payload used by [`State::register_board_token`] to issue a scoped Bearer token.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,17 +142,14 @@ impl BoardTokenSpec {
         }
     }
 
-    /// Creates a read-only coordinator-scoped board token spec that retains coordinator cursor tracking while disabling write tools.
+    /// Creates a coordinator token without direct board posting privileges.
     #[must_use]
-    pub(crate) fn coordinator_readonly(
-        root: impl Into<String>,
-        requirement: impl Into<String>,
-    ) -> Self {
+    pub(crate) fn orchestrator(root: impl Into<String>, requirement: impl Into<String>) -> Self {
         Self {
             root: root.into(),
             requirement: requirement.into(),
             rev: None,
-            principal: BoardPrincipal::CoordinatorReadonly,
+            principal: BoardPrincipal::Orchestrator,
             limits: BoardCircuitLimits::default(),
         }
     }
@@ -231,7 +230,7 @@ impl BoardTokenSpec {
         }
         match &self.principal {
             BoardPrincipal::Coordinator
-            | BoardPrincipal::CoordinatorReadonly
+            | BoardPrincipal::Orchestrator
             | BoardPrincipal::NativeChat => {}
             BoardPrincipal::Worker {
                 task_id,
@@ -252,16 +251,12 @@ impl BoardTokenSpec {
 
     pub(super) fn cursor_task_id(&self) -> Option<&str> {
         match &self.principal {
-            BoardPrincipal::Coordinator | BoardPrincipal::CoordinatorReadonly => {
+            BoardPrincipal::Coordinator | BoardPrincipal::Orchestrator => {
                 Some(COORDINATOR_CURSOR_ID)
             }
             BoardPrincipal::Worker { task_id, .. } => Some(task_id.as_str()),
             BoardPrincipal::NativeChat | BoardPrincipal::Observer { .. } => None,
         }
-    }
-
-    pub(super) fn can_post(&self) -> bool {
-        self.author_fields().is_some()
     }
 
     pub(super) fn can_pin(&self) -> bool {
@@ -276,22 +271,9 @@ impl BoardTokenSpec {
         self.worker_task_id().is_some()
     }
 
-    pub(super) fn can_propose_memory(&self) -> bool {
-        self.author_fields().is_some()
-    }
-
-    pub(super) fn can_write_canvas(&self) -> bool {
-        matches!(
-            self.principal,
-            BoardPrincipal::Coordinator
-                | BoardPrincipal::Worker { .. }
-                | BoardPrincipal::NativeChat
-        )
-    }
-
     pub(super) fn canvas_author(&self) -> Option<(CanvasAuthorKind, &str, Option<&str>)> {
         match &self.principal {
-            BoardPrincipal::Coordinator => {
+            BoardPrincipal::Coordinator | BoardPrincipal::Orchestrator => {
                 Some((CanvasAuthorKind::Coordinator, COORDINATOR_KEY, None))
             }
             BoardPrincipal::Worker {
@@ -302,7 +284,7 @@ impl BoardTokenSpec {
                 Some(attempt.as_str()),
             )),
             BoardPrincipal::NativeChat => Some((CanvasAuthorKind::Native, "native", None)),
-            BoardPrincipal::CoordinatorReadonly | BoardPrincipal::Observer { .. } => None,
+            BoardPrincipal::Observer { .. } => None,
         }
     }
 
@@ -323,19 +305,32 @@ impl BoardTokenSpec {
         match &self.principal {
             BoardPrincipal::Worker { task_id, .. } => Some(task_id.as_str()),
             BoardPrincipal::Coordinator
-            | BoardPrincipal::CoordinatorReadonly
+            | BoardPrincipal::Orchestrator
             | BoardPrincipal::NativeChat
             | BoardPrincipal::Observer { .. } => None,
         }
     }
 
-    pub(super) fn author_fields(
-        &self,
-    ) -> Option<(BoardAuthorKind, Option<&str>, &str, Option<&str>)> {
+    pub(super) fn post_author(&self) -> Option<AuthorFields<'_>> {
         match &self.principal {
             BoardPrincipal::Coordinator => {
                 Some((BoardAuthorKind::Coordinator, None, COORDINATOR_KEY, None))
             }
+            _ => self.worker_author(),
+        }
+    }
+
+    pub(super) fn memory_author(&self) -> Option<AuthorFields<'_>> {
+        match &self.principal {
+            BoardPrincipal::Coordinator | BoardPrincipal::Orchestrator => {
+                Some((BoardAuthorKind::Coordinator, None, COORDINATOR_KEY, None))
+            }
+            _ => self.worker_author(),
+        }
+    }
+
+    fn worker_author(&self) -> Option<AuthorFields<'_>> {
+        match &self.principal {
             BoardPrincipal::Worker {
                 task_id,
                 task_key,
@@ -347,9 +342,7 @@ impl BoardTokenSpec {
                 task_key.as_str(),
                 Some(attempt.as_str()),
             )),
-            BoardPrincipal::CoordinatorReadonly
-            | BoardPrincipal::NativeChat
-            | BoardPrincipal::Observer { .. } => None,
+            _ => None,
         }
     }
 
@@ -359,8 +352,8 @@ impl BoardTokenSpec {
                 "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose, context search/read, canvas list/read/upsert enabled).",
                 self.requirement
             ),
-            BoardPrincipal::CoordinatorReadonly => format!(
-                "Session board MCP for session {} as read-only coordinator (board_read, memory_read, context_search, context_read, canvas_list, and canvas_read only).",
+            BoardPrincipal::Orchestrator => format!(
+                "Session board MCP for session {} as orchestration coordinator (board_read with cursor tracking, memory_read, memory_propose for user approval, context_search, context_read, canvas_list, canvas_read, canvas_upsert). Publish posts only through Decision.boardPosts.",
                 self.requirement
             ),
             BoardPrincipal::Worker {

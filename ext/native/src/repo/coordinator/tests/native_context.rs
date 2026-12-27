@@ -394,7 +394,6 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
             observed_recalls.lock().unwrap().push(content);
 
             if is_coord {
-                // Read-only coordinator token must reject board_post and canvas_upsert.
                 let (status, post_resp) = mcp_post_sync(
                     ep,
                     &json!({
@@ -405,7 +404,7 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
                             "name": "board_post",
                             "arguments": {
                                 "kind": "notice",
-                                "body": "只读协调员禁止通过 MCP 发帖"
+                                "body": "编排协调员禁止通过 MCP 发帖"
                             }
                         }
                     }),
@@ -476,10 +475,12 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
         vec![
             "board_read",
             "memory_read",
+            "memory_propose",
             "context_search",
             "context_read",
             "canvas_list",
-            "canvas_read"
+            "canvas_read",
+            "canvas_upsert"
         ]
     );
 

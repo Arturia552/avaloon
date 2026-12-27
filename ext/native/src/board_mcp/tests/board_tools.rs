@@ -403,7 +403,7 @@ async fn mcp_tools_roundtrip_permissions_three_workspaces_and_hooks() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor() -> Result<()> {
+async fn mcp_orchestrator_scopes_writes_and_advances_coordinator_cursor() -> Result<()> {
     let (_dir, st) = setup_board_state()?;
     let (p1_id, p2_id, mem_id) = st.write_silent(|db| {
         let p1 = board::create_post(
@@ -416,7 +416,7 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
                 author_key: "coordinator".into(),
                 author_attempt: None,
                 kind: BoardPostKind::Contract,
-                body: "Readonly coordinator contract #1".into(),
+                body: "Coordinator contract #1".into(),
                 mentions: Vec::new(),
                 reply_to: None,
                 supersedes: None,
@@ -447,7 +447,7 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
             "/repo",
             &CreateRepoMemoryInput {
                 kind: RepoMemoryKind::Architecture,
-                title: "Readonly coordinator memory".into(),
+                title: "Coordinator memory".into(),
                 body: "Accessible through memory_read and context_search".into(),
                 tags: vec!["coord".into()],
                 pinned: true,
@@ -462,15 +462,13 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
         Ok((p1.id, p2.id, mem.id))
     })?;
 
-    let (coord_ro_ep, _g_ro) = st.register_board_token(
-        BoardTokenSpec::coordinator_readonly("/repo", "s1").with_rev(3),
-    )?;
+    let (coord_ep, _guard) =
+        st.register_board_token(BoardTokenSpec::orchestrator("/repo", "s1").with_rev(3))?;
     let (obs_ep, _g_obs) =
         st.register_board_token(BoardTokenSpec::observer("/repo", "s1", "reviewer"))?;
 
-    // initialize advertises read-only coordinator instructions.
     let (status, init_res) = mcp_post(
-        &coord_ro_ep,
+        &coord_ep,
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -481,43 +479,38 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
     )
     .await?;
     assert_eq!(status, 200);
-    assert!(
-        init_res["result"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("read-only coordinator")
-    );
+    let instructions = init_res["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("memory_propose"));
+    assert!(instructions.contains("canvas_upsert"));
+    assert!(instructions.contains("Decision.boardPosts"));
 
-    // tools/list exposes only read-only tools, while retaining advanceCursor on board_read.
-    let (_, ro_tools_res) = mcp_post(
-        &coord_ro_ep,
+    let (_, tools_res) = mcp_post(
+        &coord_ep,
         None,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     )
     .await?;
-    let ro_tools = ro_tools_res["result"]["tools"].as_array().unwrap();
-    let ro_names: Vec<&str> = ro_tools
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
+    let tools = tools_res["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert_eq!(
-        ro_names,
+        names,
         vec![
             "board_read",
             "memory_read",
+            "memory_propose",
             "context_search",
             "context_read",
             "canvas_list",
-            "canvas_read"
+            "canvas_read",
+            "canvas_upsert"
         ]
     );
-    let ro_board_read = &ro_tools[0];
     assert!(
-        ro_board_read["inputSchema"]["properties"]
+        tools[0]["inputSchema"]["properties"]
             .as_object()
             .unwrap()
             .contains_key("advanceCursor"),
-        "coordinator_readonly must retain advanceCursor in board_read schema"
+        "orchestrator must retain advanceCursor in board_read schema"
     );
 
     let (_, obs_tools_res) = mcp_post(
@@ -534,7 +527,6 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
         "observer must not expose advanceCursor"
     );
 
-    // Direct tools/call to write/sleep tools are rejected and leave DB state untouched.
     for (id, name, args) in [
         (
             10,
@@ -548,13 +540,12 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
         ),
         (
             12,
-            "memory_propose",
-            json!({"kind": "decision", "title": "illegal proposal", "body": "denied"}),
+            "board_sleep",
+            json!({"reason": "illegal sleep", "afterPostId": p2_id}),
         ),
-        (13, "board_sleep", json!({"reason": "illegal sleep"})),
     ] {
         let (_, denied) = mcp_post(
-            &coord_ro_ep,
+            &coord_ep,
             None,
             &json!({
                 "jsonrpc": "2.0",
@@ -567,6 +558,48 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
         assert_eq!(denied["result"]["isError"], true, "tool={name} must fail");
     }
 
+    let (_, proposed) = mcp_post(
+        &coord_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose",
+                "arguments": {"kind": "decision", "title": "Board protocol", "body": "Use Decision.boardPosts."}
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(proposed["result"]["isError"], false, "{proposed}");
+    let proposal = &proposed["result"]["structuredContent"]["memory"];
+    assert_eq!(proposal["status"], "proposed");
+    assert_eq!(proposal["authorKind"], "coordinator");
+    assert_eq!(proposal["sourceSessionId"], "s1");
+
+    let (_, saved) = mcp_post(
+        &coord_ep,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "canvas_upsert",
+                "arguments": {"slug": "plan", "kind": "markdown", "title": "Plan", "content": "# Plan"}
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(saved["result"]["isError"], false, "{saved}");
+    let canvas = &saved["result"]["structuredContent"];
+    assert_eq!(canvas["versions"][0]["authorKind"], "coordinator");
+    assert_eq!(canvas["versions"][0]["authorKey"], "coordinator");
+    assert_eq!(canvas["version"], 1);
+    assert_eq!(canvas["writeCount"], 1);
+    assert_eq!(canvas["maxWritesPerTurn"], 6);
+
     let (post_count, pending_mem_count) = st.read_snapshot(|db| {
         Ok((
             board::list_all_posts(db, "s1")?.len(),
@@ -574,11 +607,10 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
         ))
     })?;
     assert_eq!(post_count, 2);
-    assert_eq!(pending_mem_count, 0);
+    assert_eq!(pending_mem_count, 1);
 
-    // memory_read, context_search, and context_read all succeed under coordinator_readonly.
     let (_, mem_res) = mcp_post(
-        &coord_ro_ep,
+        &coord_ep,
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -592,7 +624,7 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
     assert_eq!(mem_res["result"]["structuredContent"]["count"], 1);
 
     let (_, search_res) = mcp_post(
-        &coord_ro_ep,
+        &coord_ep,
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -612,7 +644,7 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
     );
 
     let (_, ctx_read_res) = mcp_post(
-        &coord_ro_ep,
+        &coord_ep,
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -629,7 +661,7 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
 
     // Incremental board_read advances COORDINATOR_CURSOR_ID monotonically.
     let (_, read1) = mcp_post(
-        &coord_ro_ep,
+        &coord_ep,
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -680,7 +712,7 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
     })?;
 
     let (_, peek_read) = mcp_post(
-        &coord_ro_ep,
+        &coord_ep,
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -705,7 +737,7 @@ async fn mcp_coordinator_readonly_denies_writes_and_advances_coordinator_cursor(
 
     // Subsequent default incremental read returns post #3 and advances COORDINATOR_CURSOR_ID to p3_id.
     let (_, read2) = mcp_post(
-        &coord_ro_ep,
+        &coord_ep,
         None,
         &json!({
             "jsonrpc": "2.0",
