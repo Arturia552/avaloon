@@ -4,8 +4,8 @@ import {
 } from 'nsh';
 import {isAvailable as desktopAvailable,Window} from 'nsh/desktop';
 import {
-  canvasKindLabel,
-  type CanvasKind,type CanvasTheme,type CanvasViewportMode
+  canvasKindLabel,isWebSandboxKind,supportsViewportSwitch,
+  type CanvasKind,type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {
   Action,AppScroll,AppTab,AppTabs,TitleBar,Toolbar,
@@ -41,7 +41,8 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
   const viewport=signal<CanvasViewportMode>('desktop');
   const reloadKey=signal(0);
   const resolvedTheme=computed<CanvasTheme>(()=>p.theme??(colorScheme()==='dark'?'dark':'light'));
-  const isSandboxKind=computed(()=>p.kind==='html' || p.kind==='mermaid');
+  const isSandboxKind=computed(()=>isWebSandboxKind(p.kind));
+  const hasViewportSwitch=computed(()=>supportsViewportSwitch(p.kind));
   const windowTitle=computed(()=>`${p.title} (v${p.version}) - Avalonz 画布`);
 
   if(!canOpenStandaloneCanvasWindow()){
@@ -78,7 +79,7 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
               <Text class={`${typeClass.micro} text-muted-foreground`} style={tabular}>v{p.version}</Text>
             </View>
             <Toolbar axis="horizontal" accessibilityLabel="独立预览窗口操作" class="flex-row items-center gap-1.5" style={{flexShrink:0}}>
-              <If when={p.kind==='html'}>
+              <If when={hasViewportSwitch()}>
                 <AppTabs variant="segmented" compact orientation="horizontal" accessibilityLabel="独立窗口视口切换">
                   <AppTab label="桌面" icon="expand" selected={viewport()==='desktop'} onPress={()=>{hapticSelection();viewport.set('desktop');}}/>
                   <AppTab label="手机" icon="remote" selected={viewport()==='mobile'} onPress={()=>{hapticSelection();viewport.set('mobile');}}/>
@@ -113,7 +114,7 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
                 </AppScroll>
               }>
                 <SandboxWebCanvasView
-                  kind={p.kind==='mermaid'?'mermaid':'html'}
+                  kind={p.kind as SandboxCanvasProps['kind']}
                   canvasId={p.canvasId}
                   slug={p.slug}
                   title={p.title}
@@ -123,7 +124,7 @@ export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Elemen
                   theme={resolvedTheme()}
                   viewport={viewport()}
                   reloadKey={reloadKey()}
-                  hideToolbar={p.kind==='html'}
+                  hideToolbar={hasViewportSwitch()}
                   onViewportChange={v=>viewport.set(v)}
                   onRuntimeError={p.onRuntimeError}
                   onLinkClick={p.onLinkClick}

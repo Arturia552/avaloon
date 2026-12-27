@@ -2,6 +2,8 @@ import {batch,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,signal,
 import {DiffView} from 'nsh/base';
 import {
   canvasKindLabel,
+  isWebSandboxKind,
+  supportsViewportSwitch,
   type CanvasDetail,
   type CanvasKind,
   type CanvasSummary,
@@ -43,6 +45,8 @@ function defaultExtension(kind:CanvasKind,language?:string|null):string{
     case 'chart':return 'json';
     case 'mermaid':return 'mmd';
     case 'html':return 'html';
+    case 'react':return 'tsx';
+    case 'vue':return 'vue';
     case 'code':{
       const lang=(language??'').trim().toLowerCase();
       if(lang && /^[a-z0-9]+$/.test(lang))return lang;
@@ -58,6 +62,8 @@ function sourceLanguageFor(detail:CanvasDetail):string{
     case 'chart':return 'json';
     case 'mermaid':return 'text';
     case 'html':return 'html';
+    case 'react':return 'tsx';
+    case 'vue':return 'html';
     case 'code':return detail.language?.trim() || 'text';
   }
 }
@@ -359,7 +365,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   }
 
   function renderSandboxSlot(d:CanvasDetail){
-    if((d.kind!=='html' && d.kind!=='mermaid') || !p.renderSandbox)return null;
+    if(!isWebSandboxKind(d.kind) || !p.renderSandbox)return null;
     return p.renderSandbox({
       kind:d.kind,
       canvasId:d.id,
@@ -447,7 +453,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     const s=selectedSummary();
     if(s){
       void r.canvas.loadDetail(s.id,{version:selectedVersion() || s.currentVersion,theme:activeThemeArg(),force:true});
-      if(s.kind==='html' || s.kind==='mermaid'){
+      if(isWebSandboxKind(s.kind)){
         runtimeError.set('');
         reloadKey.set(reloadKey()+1);
       }
@@ -611,8 +617,8 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                 <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
               </AppTabs>
 
-              <If when={!isPhone() && mode()==='preview' && summary().kind==='html'}>
-                <AppTabs variant="segmented" compact accessibilityLabel="HTML 预览视口">
+              <If when={!isPhone() && mode()==='preview' && supportsViewportSwitch(summary().kind)}>
+                <AppTabs variant="segmented" compact accessibilityLabel="沙箱预览视口">
                   <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
                   <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
                 </AppTabs>
@@ -633,8 +639,8 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                   <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
                 </AppTabs>
 
-                <If when={!isPhone() && mode()==='preview' && summary().kind==='html'}>
-                  <AppTabs variant="segmented" compact accessibilityLabel="HTML 预览视口">
+                <If when={!isPhone() && mode()==='preview' && supportsViewportSwitch(summary().kind)}>
+                  <AppTabs variant="segmented" compact accessibilityLabel="沙箱预览视口">
                     <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
                     <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
                   </AppTabs>
@@ -680,7 +686,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         <Glyph name="panelRight" size={24} tone="muted"/>
         <Text class={`${typeClass.heading} text-foreground text-center`}>当前会话尚无画布产物</Text>
         <Text class={`${captionClass} text-center`} style={{maxWidth:340}}>
-          原生对话、协调员与子任务通过画布工具生成的文档、代码、SVG、图表、Mermaid 与 HTML 原型会集中显示在此处，支持版本切换与对比。
+          原生对话、协调员与子任务通过画布工具生成的文档、代码、SVG、图表、Mermaid、HTML、React 与 Vue 产物会集中显示在此处，支持版本切换与对比。
         </Text>
       </View>
     }>
@@ -737,33 +743,52 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                   onSwitchToSource={()=>mode.set('source')}
                   onReportError={msg=>repairErrorInChat(msg)}/>
               </If>
-              <If when={loaded().kind==='html' || loaded().kind==='mermaid'}>
-                <If when={!!p.renderSandbox} else={
-                  <SandboxWebCanvasView
-                    kind={loaded().kind==='mermaid'?'mermaid':'html'}
-                    canvasId={loaded().id}
-                    slug={loaded().slug}
-                    title={loaded().title}
-                    version={loaded().version}
-                    content={loaded().content}
-                    renderedSvg={loaded().renderedSvg??null}
-                    theme={theme()}
-                    viewport={effectiveViewport()}
-                    reloadKey={reloadKey()}
-                    bottomInset={bottomPad()}
-                    hideToolbar={loaded().kind==='html'}
-                    onViewportChange={v=>viewport.set(v)}
-                    onReload={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}
-                    onRuntimeError={handleSandboxRuntimeError}
-                    onLinkClick={handleSandboxLinkClick}
-                    onMermaidSvg={svg=>{
-                      const cur=loaded();
-                      void r.canvas.cacheMermaidSvg(cur.id,cur.version,theme(),svg);
-                    }}
-                    onSwitchToSource={()=>mode.set('source')}/>
+              <If when={isWebSandboxKind(loaded().kind)}>
+                <If when={standaloneOpen() && !!standaloneDetail()} else={
+                  <If when={!!p.renderSandbox} else={
+                    <SandboxWebCanvasView
+                      kind={loaded().kind as SandboxCanvasProps['kind']}
+                      canvasId={loaded().id}
+                      slug={loaded().slug}
+                      title={loaded().title}
+                      version={loaded().version}
+                      content={loaded().content}
+                      renderedSvg={loaded().renderedSvg??null}
+                      theme={theme()}
+                      viewport={effectiveViewport()}
+                      reloadKey={reloadKey()}
+                      bottomInset={bottomPad()}
+                      hideToolbar={supportsViewportSwitch(loaded().kind)}
+                      onViewportChange={v=>viewport.set(v)}
+                      onReload={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}
+                      onRuntimeError={handleSandboxRuntimeError}
+                      onLinkClick={handleSandboxLinkClick}
+                      onMermaidSvg={svg=>{
+                        const cur=loaded();
+                        void r.canvas.cacheMermaidSvg(cur.id,cur.version,theme(),svg);
+                      }}
+                      onSwitchToSource={()=>mode.set('source')}/>
+                  }>
+                    <View class="flex-1" style={{minWidth:0,minHeight:0}}>
+                      {()=>renderSandboxSlot(loaded())}
+                    </View>
+                  </If>
                 }>
-                  <View class="flex-1" style={{minWidth:0,minHeight:0}}>
-                    {()=>renderSandboxSlot(loaded())}
+                  <View testID="canvas-standalone-paused" class="flex-1 items-center justify-center p-6 bg-background"
+                    style={{minHeight:180,paddingBottom:space.xl+bottomPad()}}>
+                    <View class="w-full bg-card border border-border rounded-[12px] p-5 gap-3 items-center" style={{maxWidth:380}}>
+                      <Glyph name="expand" size={22} tone="muted"/>
+                      <Text class={`${typeClass.heading} text-foreground text-center`}>已在独立窗口中预览</Text>
+                      <Text class={`${captionClass} text-muted-foreground text-center`}>
+                        为避免重复挂载 WebView，当前画布正在独立窗口中预览，关闭独立窗口后将自动恢复此处展示。
+                      </Text>
+                      <View class="flex-row items-center gap-2" style={{flexWrap:'wrap'}}>
+                        <Action size="sm" variant="primary" icon="close" label="关闭独立窗口并恢复"
+                          onPress={()=>{hapticSelection();standaloneOpen.set(false);}}/>
+                        <Action size="sm" variant="secondary" icon="fileCode" label="查看源码"
+                          onPress={()=>{hapticSelection();mode.set('source');}}/>
+                      </View>
+                    </View>
                   </View>
                 </If>
               </If>
@@ -853,7 +878,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           void r.canvas.cacheMermaidSvg(cur.id,cur.version,theme(),svg);
         }}
         onQuoteToChat={r.readOnly()?undefined:()=>{standaloneOpen.set(false);quoteCanvasToChat();}}
-        renderBody={d().kind==='html' || d().kind==='mermaid'?undefined:()=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
+        renderBody={isWebSandboxKind(d().kind)?undefined:()=><View class="flex-1" style={{minWidth:0,minHeight:0}}>
           {()=>renderNativeStandaloneBody(d())}
         </View>}/>}
     </If>

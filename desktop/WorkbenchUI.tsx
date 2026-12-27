@@ -45,7 +45,24 @@ function canvasKindIcon(kind:CanvasKind):SymbolName{
     case 'chart':return 'retro';
     case 'mermaid':return 'tree';
     case 'html':return 'panelRight';
+    case 'react':return 'skill';
+    case 'vue':return 'system';
   }
+}
+
+function isPreviewableReactComponent(code:string):boolean{
+  const hasJsx=/<[A-Za-z][A-Za-z0-9._-]*[\s/>]|<>/.test(code);
+  if(!hasJsx)return false;
+  return /\bexport\s+default\b/.test(code)
+    || /\bexport\s+(?:async\s+)?function\s+[A-Z][A-Za-z0-9_]*\s*\(/.test(code)
+    || /\bexport\s+const\s+[A-Z][A-Za-z0-9_]*\s*(?::[^=]+)?=\s*(?:\(|async\s*\(|(?:React\.)?(?:memo|forwardRef)\b)/.test(code);
+}
+
+function inferReactComponentName(code:string):string{
+  const m=code.match(/\bexport\s+(?:default\s+)?(?:async\s+)?function\s+([A-Z][A-Za-z0-9_]{0,63})\s*\(/)
+    ?? code.match(/\bexport\s+const\s+([A-Z][A-Za-z0-9_]{0,63})\s*(?::[^=]+)?=/)
+    ?? code.match(/\bexport\s+default\s+([A-Z][A-Za-z0-9_]{0,63})\b/);
+  return m?.[1]??'';
 }
 
 function hashSnippetHex(raw:string):string{
@@ -74,6 +91,13 @@ export function inferCanvasFromCodeBlock(block:TextViewCodeBlock):{
   if(rawLang==='mermaid' || rawLang==='mmd'){
     kind='mermaid';
     language=undefined;
+  }else if(rawLang==='vue'){
+    kind='vue';
+    language=undefined;
+  }else if(rawLang==='react' || ((rawLang==='tsx' || rawLang==='jsx') && isPreviewableReactComponent(trimmed))){
+    kind='react';
+    language=undefined;
+    inferredTitle=inferReactComponentName(trimmed);
   }else if(rawLang==='html' || rawLang==='htm'){
     kind='html';
     language=undefined;
