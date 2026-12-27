@@ -108,6 +108,9 @@ impl ContextSnapshot {
     }
 }
 
+pub(crate) const CROSS_TASK_FORK_MAX_TOKENS: u64 = 150_000;
+pub(crate) const CROSS_TASK_FORK_MAX_RATIO_PERCENT: u64 = 50;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ContextWindow {
     pub size: u64,
@@ -134,6 +137,21 @@ impl ContextWindow {
         }
         let ceiling = ((u128::from(self.size) * 92) / 100) as u64;
         self.used < ceiling
+    }
+
+    /// Returns whether the parent context exceeds the cross-task hot-fork ceiling
+    /// (`used >= 150_000` or `used / size >= 50%`). Fails open when `used == 0`.
+    #[must_use]
+    pub(crate) fn exceeds_cross_task_fork_limit(self) -> bool {
+        if self.used == 0 {
+            return false;
+        }
+        if self.used >= CROSS_TASK_FORK_MAX_TOKENS {
+            return true;
+        }
+        self.size > 0
+            && u128::from(self.used) * 100
+                >= u128::from(self.size) * u128::from(CROSS_TASK_FORK_MAX_RATIO_PERCENT)
     }
 }
 

@@ -958,6 +958,99 @@ pub(super) async fn maybe_run_proactive_rollover(
     prompt_state: &mut ActivePromptState,
     cancel: &Cancellation,
 ) -> Result<()> {
+    if let fork::TaskSessionPlan::Fork {
+        run,
+        cross_task: Some(origin),
+        ..
+    } = active_session_plan
+    {
+        let window = run_context_window(run);
+        let current_chars = prompt_state.prompt.chars().count() as u64;
+        let exceeds_fork_limit = window.exceeds_cross_task_fork_limit();
+        let exceeds_rebuild = window.should_rebuild(current_chars);
+        if !exceeds_fork_limit && !exceeds_rebuild {
+            return Ok(());
+        }
+        let parent_thread = run["thread"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let fallback = fork::CrossTaskForkFallback {
+            from: origin.from.clone(),
+            source_kind: origin.source_kind,
+            reason: "parent_context_too_large",
+            worker_provider: provider.to_owned(),
+            source_provider: run["provider"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
+            source_task_id: origin.source_task_id.clone(),
+            source_attempt: origin.source_attempt.clone(),
+            detail: fork::format_parent_context_too_large_detail(
+                &origin.source_label,
+                window,
+                (!exceeds_fork_limit).then_some(current_chars),
+            ),
+        };
+        let fallback_stage = match spec.workspace {
+            TaskWorkspace::Readonly => "降级新开只读分析",
+            TaskWorkspace::Direct => "降级新开主工作区执行",
+            TaskWorkspace::Worktree => "降级新开会话编写",
+        };
+        let (recorded_old, orphaned_agy) = {
+            let st = Arc::clone(st);
+            let root = root.to_owned();
+            let s = s.to_owned();
+            let tid = tid.to_owned();
+            let attempt = attempt.to_owned();
+            tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>)> {
+                st.write(&root, |db| {
+                    let (old_thread, orphaned_agy) = clear_attempt_task_run(db, &attempt)?;
+                    fork::log_cross_task_fork_fallback(db, &s, &tid, &attempt, &fallback)?;
+                    lifecycle::set_task_stage(db, &s, &tid, &attempt, fallback_stage)?;
+                    Ok((old_thread, orphaned_agy))
+                })
+            })
+            .await
+            .context("记录跨任务热派生体量降级事件任务异常退出")??
+        };
+        if let Some(agy_thread) = orphaned_agy {
+            st.agent.clean_agy_conversations(&[agy_thread]);
+        }
+        if provider == "codex" {
+            if let Some(th) = parent_thread {
+                abandoned_codex_threads.insert(th);
+            }
+            if let Some(th) = recorded_old {
+                abandoned_codex_threads.insert(th);
+            }
+        }
+        *active_session_plan = fork::TaskSessionPlan::New;
+        *is_fresh = true;
+        *resuming = false;
+        let rebuilt = rebuild_fresh_prompt_bundle(
+            st,
+            root,
+            s,
+            tid,
+            attempt,
+            dir,
+            image_dir.join("fork-fallback-proactive"),
+            spec,
+            provider,
+            nsh_restrictions,
+            has_handoff_from,
+            allowed_user_skills,
+            repair,
+            crate::prompts::WorkerBudgetMode::Normal,
+            "",
+            "重建降级新会话提示词任务异常退出",
+        )
+        .await?;
+        prompt_state.apply_rebuilt(rebuilt);
+        return Ok(());
+    }
+
     let proactive_rollover = match active_session_plan {
         fork::TaskSessionPlan::Resume(run) => {
             let window = run_context_window(run);
@@ -966,14 +1059,22 @@ pub(super) async fn maybe_run_proactive_rollover(
                 .should_rebuild(current_chars)
                 .then(|| (window, run.clone(), false))
         }
-        fork::TaskSessionPlan::Fork { run, .. } => {
+        fork::TaskSessionPlan::Fork {
+            run,
+            cross_task: None,
+            ..
+        } => {
             let window = run_context_window(run);
             let current_chars = prompt_state.prompt.chars().count() as u64;
             window
                 .should_rebuild(current_chars)
                 .then(|| (window, run.clone(), true))
         }
-        fork::TaskSessionPlan::New => None,
+        fork::TaskSessionPlan::Fork {
+            cross_task: Some(_),
+            ..
+        }
+        | fork::TaskSessionPlan::New => None,
     };
     let Some((window, prev_run, was_fork)) = proactive_rollover else {
         return Ok(());

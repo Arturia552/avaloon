@@ -66,6 +66,38 @@ pub(super) fn log_cross_task_fork_fallback(
     log(db, s, Some(tid), Some(attempt), &event)
 }
 
+pub(super) fn format_parent_context_too_large_detail(
+    source_label: &str,
+    window: crate::prompts::context::ContextWindow,
+    added_prompt_chars: Option<u64>,
+) -> String {
+    if let Some(current_chars) = added_prompt_chars
+        && window.size > 0
+    {
+        return format!(
+            "{source_label}上下文已用 {}/{} tokens（叠加当前提示词约 {} 字符后达到 75% 重建阈值），已降级为新开会话",
+            window.used, window.size, current_chars
+        );
+    }
+    if window.size > 0 {
+        let ratio_percent = (u128::from(window.used) * 100) / u128::from(window.size);
+        format!(
+            "{source_label}上下文已用 {}/{} tokens（约 {}%，触发跨任务热派生上限 {} tokens / {}%），已降级为新开会话",
+            window.used,
+            window.size,
+            ratio_percent,
+            crate::prompts::context::CROSS_TASK_FORK_MAX_TOKENS,
+            crate::prompts::context::CROSS_TASK_FORK_MAX_RATIO_PERCENT,
+        )
+    } else {
+        format!(
+            "{source_label}上下文已用 {} tokens（窗口上限未知，触发跨任务热派生上限 {} tokens），已降级为新开会话",
+            window.used,
+            crate::prompts::context::CROSS_TASK_FORK_MAX_TOKENS,
+        )
+    }
+}
+
 pub(super) fn resolve_cross_task_fork(
     db: &Connection,
     s: &str,
@@ -177,6 +209,19 @@ pub(super) fn resolve_cross_task_fork(
         }
         let usage = coordinator::storage::load_usage(db, s, &saved.provider, &saved.thread)?
             .unwrap_or_default();
+        let used = usage["used"].as_u64().unwrap_or(0);
+        let size = usage["size"].as_u64().unwrap_or(0);
+        let window = crate::prompts::context::ContextWindow { size, used };
+        if window.exceeds_cross_task_fork_limit() {
+            return make_fallback(
+                "coordinator",
+                "parent_context_too_large",
+                Some(saved.provider),
+                None,
+                None,
+                format_parent_context_too_large_detail("协调员会话", window, None),
+            );
+        }
         let codex_usage_str: Option<String> = if cli == process::Cli::Codex {
             db.query_row(
                 "SELECT e.event->>'$.threadTotal'
@@ -195,10 +240,10 @@ pub(super) fn resolve_cross_task_fork(
         } else {
             None
         };
-        let last_context_usage = if usage["size"].as_u64().unwrap_or(0) > 0 {
+        let last_context_usage = if size > 0 || used > 0 {
             json!({
-                "used": usage["used"].as_u64().unwrap_or(0),
-                "size": usage["size"].as_u64().unwrap_or(0),
+                "used": used,
+                "size": size,
             })
         } else {
             Value::Null
@@ -347,16 +392,27 @@ pub(super) fn resolve_cross_task_fork(
             format!("上游任务 {fork_target} 缺少 Antigravity 回复 messageId，已降级为新开会话"),
         );
     }
-    let source_workspace = match upstream["workspace"].as_str() {
-        Some("readonly") => TaskWorkspace::Readonly,
-        Some("direct") => TaskWorkspace::Direct,
-        _ => TaskWorkspace::Worktree,
-    };
     let title = upstream["title"].as_str().unwrap_or("").trim();
     let source_label = if !title.is_empty() && title != fork_target {
         format!("上游任务 {fork_target}（{title}）")
     } else {
         format!("上游任务 {fork_target}")
+    };
+    let window = super::rollover::run_context_window(&run);
+    if window.exceeds_cross_task_fork_limit() {
+        return make_fallback(
+            "task",
+            "parent_context_too_large",
+            Some(source_provider),
+            Some(upstream_id),
+            Some(upstream_attempt),
+            format_parent_context_too_large_detail(&source_label, window, None),
+        );
+    }
+    let source_workspace = match upstream["workspace"].as_str() {
+        Some("readonly") => TaskWorkspace::Readonly,
+        Some("direct") => TaskWorkspace::Direct,
+        _ => TaskWorkspace::Worktree,
     };
     Ok(CrossTaskForkResolution::Fork {
         run,

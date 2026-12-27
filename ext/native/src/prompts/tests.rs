@@ -103,12 +103,21 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
     assert!(rules.contains("readonly 与 direct 均不得指定非空 reusePaths"));
     assert!(rules.contains("reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话"));
     assert!(rules.contains("forkFrom"));
-    assert!(rules.contains("forkFrom: \"coordinator\""));
-    assert!(rules.contains("避免冷启重复探索"));
+    assert!(rules.contains("每项 forkFrom 默认填 null（新开线程）"));
+    assert!(rules.contains("不鼓励使用 forkFrom: \"coordinator\""));
+    assert!(rules.contains(
+        "独立功能开发、多并行子任务、fanOut 分片组、经大量方案讨论的会话及上下文已很大的上游统一填 forkFrom: null"
+    ));
+    assert!(rules.contains("压低冷启动重读成本"));
+    assert!(rules.contains("Decision.boardPosts（contract 或置顶 decision 帖）"));
+    assert!(rules.contains("父线程上下文超限"));
+    assert!(!rules.contains("优先填写 forkFrom: \"coordinator\""));
+    assert!(!rules.contains("避免冷启重复探索"));
     assert!(rules.contains("禁止与 reuseAttempt 同时设置"));
     assert!(rules.contains("Decision.fanOut"));
     assert!(rules.contains("keyPrefix"));
     assert!(rules.contains("deliveryTemplate"));
+    assert!(rules.contains("forkFrom（分片组统一填 null）"));
     assert!(rules.contains("direct 模式严禁通过多条目 fanOut"));
     assert!(rules.contains("混用"));
     assert!(rules.contains("dependsOn"));
@@ -142,6 +151,25 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
     assert!(delta_sections.prefix_and_skills.contains("sessionCapsule 变更时整体替换"));
     assert!(delta_sections.prefix_and_skills.contains("observations 按 id 增量更新"));
     assert!(delta_sections.prefix_and_skills.contains("removedObservationIds"));
+
+    let history_context = json!({
+        "session": {"id": "s", "candidate": null, "question": null, "plan": null},
+        "messages": [{"id": 1, "role": "user", "content": "先排查再修复"}],
+        "tasks": [],
+        "omittedTasks": 1
+    });
+    let history_input = CoordinatorPrompt {
+        context: &history_context,
+        ..input.clone()
+    };
+    let history_model =
+        coordinator_model_context(&history_input, None, context::ContextWindow::default());
+    let history_sections = coordinator_sections(&history_input, &history_model);
+    let history_rules = &history_sections.prefix_and_skills;
+    assert!(history_rules.contains("forkFrom 默认填 null，仅在紧接针对性已完成或前置上游任务"));
+    assert!(history_rules.contains("不鼓励填 \"coordinator\""));
+    assert!(history_rules.contains("二者不得同时设置"));
+    assert!(!history_rules.contains("forkFrom 用于从其他已完成任务或 \"coordinator\" 热派生上下文"));
 
     let esc_input = CoordinatorPrompt {
         mode: CoordinatorMode::BoardEscalation,

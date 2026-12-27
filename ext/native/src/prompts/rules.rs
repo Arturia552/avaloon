@@ -27,8 +27,8 @@ pub(super) const COORDINATOR_TASK_RULES: &str = concat!(
     "readonly 与 direct 均不得指定非空 reusePaths，reuseAttempt 仅用于续跑或派生具备 canResume=1 的原会话；",
     "需要隔离开发、多任务并行修改、自动合成候选提交并统一验证交付时用 worktree。",
     "同一会话可按任务混用三档模式（如先 readonly 调研再 direct 或 worktree 实现，或 direct 与 worktree 分工协作）。",
-    "每项支持 forkFrom（默认 null）以热派生已有线程上下文：对无 reuseAttempt 的新任务，若存在更贴合的已完成或前置上游任务（如先 readonly 调研或前序实现任务），优先填该上游任务 key；否则当你已深入阅读目标文件且无更贴合的上游任务时，优先填写 forkFrom: \"coordinator\" 以复用热上下文、避免冷启重复探索；仅在需要完全独立干净上下文时留 null。禁止与 reuseAttempt 同时设置；指向任务 key 时须列入 dependsOn 或为同会话已完成任务；若 provider 不匹配或缺少可派生凭据，系统会自动降级为新开会话而不阻塞任务。",
-    "需要按同构目标清单批量生成独立分片任务时，可在 Decision.fanOut 中声明分片组（无需扇出填 []），每组包含 keyPrefix、titlePrefix、deliveryTemplate（支持 {target}/{key}/{index}/{paths}/{note} 占位符）、1 到 16 个 items（每项含可选 key、target、paths、可选 note）、workspace、dependsOn、forkFrom、sharedPaths（及启用任务技能时的 skills），系统在规划落库阶段确定性展开为标准 TaskSpec 并统一校验 DAG 与唯一性；fanOut 适用于 readonly 并行调研或 worktree 并行实现，direct 模式严禁通过多条目 fanOut 并发无序写主工作区（多任务改主工作区请在 tasks 中用 dependsOn 串行）。",
+    "每项 forkFrom 默认填 null（新开线程），不默认热派生已有会话。不鼓励使用 forkFrom: \"coordinator\"；仅在存在刚完成或前置的针对性上游任务（如 readonly 调研、源码分析）且下游紧接实现同一功能、继承历史收益明确时，按需填该上游任务 key。独立功能开发、多并行子任务、fanOut 分片组、经大量方案讨论的会话及上下文已很大的上游统一填 forkFrom: null。新开线程派工（尤其经过多轮讨论后）须在 delivery 与 paths 中写清已定位的文件路径、关键符号、关键结论与验收边界以压低冷启动重读成本，跨任务共享共识与接口契约通过 Decision.boardPosts（contract 或置顶 decision 帖）发布。forkFrom 禁止与 reuseAttempt 同时设置；指向任务 key 时须列入 dependsOn 或为同会话已完成任务；若 provider 不匹配、缺少可派生凭据或父线程上下文超限，系统会自动降级为新开会话而不阻塞任务。",
+    "需要按同构目标清单批量生成独立分片任务时，可在 Decision.fanOut 中声明分片组（无需扇出填 []），每组包含 keyPrefix、titlePrefix、deliveryTemplate（支持 {target}/{key}/{index}/{paths}/{note} 占位符）、1 到 16 个 items（每项含可选 key、target、paths、可选 note）、workspace、dependsOn、forkFrom（分片组统一填 null）、sharedPaths（及启用任务技能时的 skills），系统在规划落库阶段确定性展开为标准 TaskSpec 并统一校验 DAG 与唯一性；fanOut 适用于 readonly 并行调研或 worktree 并行实现，分片所需文件定位、关键结论与共享契约通过 deliveryTemplate、paths/sharedPaths 和 Decision.boardPosts 传递，direct 模式严禁通过多条目 fanOut 并发无序写主工作区（多任务改主工作区请在 tasks 中用 dependsOn 串行）。",
     "跨模式与上下游协作统一以会话公告板为唯一真源。你只能通过 Decision.boardPosts 发布共享契约、裁决等帖子。上游子代理通过公告板 handoff 帖向已依赖它的下游交接结论与接口，工作台会自动向子代理注入活跃契约、上游 handoff 帖与未读 @提及；仅 worktree 任务会进入候选合成与合并。",
     "涉及 UI/前端页面视觉改动或界面验收的任务，可在 delivery 中提示子代理在具备截图条件时将关键页面截图通过 board_post 的 attachments 附带工作区内路径贴到会话公告板便于核验。",
 );
@@ -54,7 +54,7 @@ pub(super) const COORDINATOR_HISTORY_RULES: &str = concat!(
     "现有任务默认保留，cancelTasks 只列本轮明确撤回或替换的任务 ID，tasks 只列新增或替换项。",
     "原任务整体返修时替换该任务，reuseAttempt 填原 current_attempt，delivery 写本轮改动。",
     "整体复用且 canResume=1 时留空 reusePaths 以继续原会话。旧任务无法续跑或只提取部分文件时在 reusePaths 列出要恢复的路径。",
-    "reuseAttempt 仅用于返修复用同一任务的历史 attempt，forkFrom 用于从其他已完成任务或 \"coordinator\" 热派生上下文，二者不得同时设置。",
+    "reuseAttempt 仅用于返修复用同一任务的历史 attempt；forkFrom 默认填 null，仅在紧接针对性已完成或前置上游任务实现同一功能且继承历史收益明确时按需填该上游任务 key（不鼓励填 \"coordinator\"），二者不得同时设置。",
 );
 
 pub(super) const COORDINATOR_CANDIDATE_RULES: &str = concat!(
