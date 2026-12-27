@@ -892,22 +892,23 @@ fn prepare_attachments(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?)
             })?;
-            let ext = Path::new(field(attachment, "name")?)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("txt");
-            let path = dir.join(id).with_extension(if mime.starts_with("image/") {
-                ext
-            } else {
-                "txt"
-            });
             if mime.starts_with("image/") {
+                let ext = Path::new(field(attachment, "name")?)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("txt");
+                let path = dir.join(id).with_extension(ext);
                 fs::write(&path, STANDARD.decode(content)?)?;
                 images.push(path.to_string_lossy().into_owned());
+                attachment["path"] = json!(path);
+            } else if crate::uploads::is_media_mime(&mime) {
+                let path = crate::uploads::disk_blob_path(st, &content)?;
+                attachment["path"] = json!(path);
             } else {
+                let path = dir.join(id).with_extension("txt");
                 fs::write(&path, content)?;
+                attachment["path"] = json!(path);
             }
-            attachment["path"] = json!(path);
             continue;
         }
         let path = Path::new(field(attachment, "path")?);

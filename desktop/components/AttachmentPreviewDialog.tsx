@@ -1,19 +1,21 @@
 import {
-  Animated,batch,cleanup,computed,createAnimatedValue,effect,Image,keymap,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,View,windowSize,
+  Animated,batch,cleanup,computed,createAnimatedValue,effect,Image,keymap,linkedSignal,reduceMotion,safeArea,signal,Text,untracked,Video,View,windowSize,
   type CompositeAnimation,type GestureResponderEvent,type PressEvent
 } from 'nsh';
-import {Button,Dialog} from 'nsh/base';
+import {Button,Dialog,Slider} from 'nsh/base';
 import {
   canonicalAttachmentPath,messagePreviewCacheKey,resolveMessagePreviewScope,
   type MessagePreviewScope,type RepoStore
 } from '../store/repoStore';
+import {
+  createDialogMediaController,isMediaPreviewRequest,previewItemScope,
+  type AudioPlaybackController,type DialogMediaController,type OpenPreviewFn,type PreviewImage,type PreviewItemKind,type PreviewRequest
+} from '../store/mediaPlayback';
 import {isInlineImageDataUrl,isRelativePathLike} from '../markdownLinks';
 import {releasePreviewUrl} from '../../shared/chat';
-import {Action,AppDialog,Glyph,Spinner,StatusHint,captionClass,chatType,color,dialogStyles,focusRingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,space,spring,tabular,typeScale,withAlpha} from '../../shared/ui';
+import {Action,AppDialog,Glyph,Spinner,StatusHint,captionClass,chatType,color,dialogStyles,focusRingClass,layoutSpace,mobileTouchSize,pressScale,pressTransition,space,spring,tabular,typeClass,typeScale,withAlpha} from '../../shared/ui';
 
-export type PreviewImage={name:string;path:string;thumbnail?:string;root?:string;requirement?:string};
-export type PreviewRequest={images:PreviewImage[];initialIndex:number};
-export type OpenPreviewFn=(images:PreviewImage[],initialIndex:number)=>void;
+export type {OpenPreviewFn,PreviewImage,PreviewItemKind,PreviewRequest};
 
 const MIN_SCALE=1;
 const MAX_SCALE=4;
@@ -25,12 +27,7 @@ const DRAG_SLOP=8;
 const PAGE_GAP=space.lg;
 
 function previewImageScope(img:PreviewImage|null|undefined):MessagePreviewScope|undefined{
-  if(!img)return undefined;
-  if(!img.root && img.requirement===undefined)return undefined;
-  return {
-    ...(img.root?{root:img.root}:{}),
-    ...(img.requirement!==undefined?{requirement:img.requirement}:{})
-  };
+  return previewItemScope(img);
 }
 
 export function resolveThumbnail(repo:RepoStore,img:PreviewImage|null|undefined):string|undefined{
@@ -1028,14 +1025,400 @@ function MobileImagePreviewDialog(p:{
   </Dialog>;
 }
 
-/** Platform-adaptive full-resolution attachment image preview modal (desktop dialog, mobile pinch-zoom gallery). */
+function MediaVideoStage(p:{
+  ctrl:DialogMediaController;
+  mobile:boolean;
+}){
+  const ctrl=p.ctrl;
+  const retryTouch=()=>p.mobile;
+  return <View class="w-full h-full items-center justify-center relative"
+    style={{backgroundColor:color.mediaBackdrop,overflow:'hidden'}}>
+    <If when={ctrl.videoUrl()}>
+      {url=><Video
+        testID="preview-dialog-video"
+        src={url()}
+        controls
+        onLoadStart={ctrl.onVideoLoadStart}
+        onLoad={ctrl.onVideoLoad}
+        onBuffer={ctrl.onVideoBuffer}
+        onError={ctrl.onVideoError}
+        style={{width:'100%',height:'100%'}}
+      />}
+    </If>
+    <If when={ctrl.videoStatus()==='loading'}>
+      <View testID="media-video-loading" class="items-center justify-center gap-2 px-4 py-3 rounded-xl"
+        style={{backgroundColor:color.mediaOverlaySurface,borderWidth:1,borderColor:color.mediaOverlayBorder}}>
+        <Spinner size={24} intensity="strong" tone="overlay"/>
+        <Text style={{color:color.mediaOverlayInk,...typeScale.label,fontWeight:400}}>视频加载中...</Text>
+      </View>
+    </If>
+    <If when={ctrl.videoStatus()==='ready' && ctrl.videoBuffering()}>
+      <View class="flex-row items-center gap-2 px-3 py-1 rounded-full"
+        style={{
+          position:'absolute',
+          top:space.md,
+          right:space.md,
+          backgroundColor:color.mediaOverlaySurface,
+          borderWidth:1,
+          borderColor:color.mediaOverlayBorder,
+          pointerEvents:'none'
+        }}>
+        <Spinner size={12} tone="overlay"/>
+        <Text style={{color:color.mediaOverlayInk,...typeScale.caption}}>缓冲中...</Text>
+      </View>
+    </If>
+    <If when={ctrl.videoStatus()==='error' || ctrl.videoStatus()==='unavailable'}>
+      <View testID="media-video-fallback" class="items-center justify-center gap-3 px-5 py-4 rounded-[14px]"
+        style={{
+          maxWidth:360,
+          backgroundColor:color.mediaOverlaySurface,
+          borderWidth:1,
+          borderColor:color.mediaOverlayBorder
+        }}>
+        <Glyph name="video" size={32} tone="overlay-muted" animate={false}/>
+        <Text accessibilityLiveRegion="polite"
+          style={{color:color.mediaOverlayInk,...typeScale.label,fontWeight:400,textAlign:'center'}}>
+          {ctrl.videoError()}
+        </Text>
+        <If when={ctrl.videoStatus()==='error'}>
+          <Action variant="tonal" size="sm" centered touch={retryTouch()} label="重试" onPress={ctrl.retryVideo}/>
+        </If>
+      </View>
+    </If>
+  </View>;
+}
+
+function MediaAudioStage(p:{
+  ctrl:DialogMediaController;
+  audio:AudioPlaybackController;
+  mobile:boolean;
+}){
+  const audio=p.audio;
+  const showSpinner=()=>audio.isLoading() || audio.isBuffering();
+  const playSize=()=>p.mobile?52:44;
+
+  return <View testID="preview-dialog-audio"
+    class={p.mobile?'w-full rounded-[20px] p-5 gap-4':'w-full rounded-[12px] bg-card border border-border p-5 gap-4'}
+    style={p.mobile
+      ? {
+        maxWidth:420,
+        backgroundColor:color.mediaOverlaySurface,
+        borderWidth:1,
+        borderColor:color.mediaOverlayBorder
+      }
+      : {maxWidth:540}}>
+    <View class="flex-row items-center gap-3" style={{minWidth:0}}>
+      <View class="items-center justify-center rounded-[14px]"
+        style={{
+          width:52,
+          height:52,
+          flexShrink:0,
+          backgroundColor:p.mobile?color.mediaOverlayControl:color.actionSoft
+        }}>
+        <Glyph name="audio" size={24} tone={p.mobile?'overlay':'action-soft'} animate={false}/>
+      </View>
+      <View class="flex-1 gap-1" style={{minWidth:0}}>
+        <Text
+          class={p.mobile?'':`${typeClass.heading} text-foreground`}
+          style={{
+            ...(p.mobile?{color:color.mediaOverlayInk,...typeScale.heading}:{}),
+            minWidth:0,
+            numberOfLines:2,
+            textOverflow:'ellipsis'
+          }}>
+          {p.ctrl.title()}
+        </Text>
+        <If when={p.ctrl.audioSubtitle()}>
+          <Text
+            class={p.mobile?'':captionClass}
+            style={{
+              ...(p.mobile?{color:color.mediaOverlayMuted,...typeScale.caption}:{}),
+              ...tabular,
+              minWidth:0,
+              numberOfLines:1,
+              textOverflow:'ellipsis'
+            }}>
+            {p.ctrl.audioSubtitle()}
+          </Text>
+        </If>
+      </View>
+    </View>
+
+    <View class="gap-1">
+      <Slider
+        testID="preview-dialog-audio-slider"
+        value={audio.sliderValue()}
+        min={0}
+        max={audio.sliderMax()}
+        step={0}
+        disabled={!audio.canSeek()}
+        accessibilityLabel={'调整音频进度 '+p.ctrl.title()}
+        onChange={e=>audio.onSeekChange(e.value)}
+        onChangeEnd={e=>audio.onSeekEnd(e.value)}
+        class="w-full"
+        trackClass={p.mobile?'h-8 justify-center':'h-6 justify-center'}
+        indicatorClass={p.mobile?'h-1.5 rounded-full':'h-1.5 rounded-full bg-muted-foreground/20'}
+        indicatorStyle={p.mobile?{backgroundColor:withAlpha(color.mediaOverlayInk,0.22)}:undefined}
+        rangeClass="rounded-full bg-primary"
+        thumbClass={'rounded-full '+(p.mobile?'w-4 h-4 ':'w-3.5 h-3.5 bg-primary ')+'disabled:opacity-0 '+focusRingClass}
+        thumbStyle={p.mobile?{backgroundColor:color.mediaOverlayInk}:undefined}
+      />
+      <View class="flex-row items-center justify-between">
+        <Text style={{color:p.mobile?color.mediaOverlayMuted:color.muted,...typeScale.caption,...tabular}}>
+          {audio.elapsedLabel()}
+        </Text>
+        <Text style={{color:p.mobile?color.mediaOverlayMuted:color.muted,...typeScale.caption,...tabular}}>
+          {audio.durationLabel()}
+        </Text>
+      </View>
+    </View>
+
+    <View class="items-center justify-center">
+      <Button
+        testID="preview-dialog-audio-toggle"
+        accessibilityLabel={audio.toggleAccessibilityLabel()}
+        busy={audio.isLoading()}
+        onPress={audio.togglePlay}
+        class={'items-center justify-center rounded-full bg-action hover:bg-action-hover active:bg-action-active '+focusRingClass}
+        activeStyle={pressScale(true)}
+        style={{
+          width:playSize(),
+          height:playSize(),
+          ...pressTransition(true)
+        }}>
+        <If when={showSpinner()} else={
+          <Glyph name={audio.toggleIcon()} size={p.mobile?20:18} tone="action" animate={false}/>
+        }>
+          <Spinner size={p.mobile?20:18} tone="action"/>
+        </If>
+      </Button>
+    </View>
+
+    <If when={audio.isError() || audio.isUnavailable()}>
+      <View testID="media-audio-fallback" class="flex-row flex-wrap items-center justify-center gap-2 pt-1">
+        <Text accessibilityLiveRegion="polite"
+          style={{
+            color:p.mobile
+              ? color.mediaOverlayInk
+              : audio.isError()?color.error:color.muted,
+            ...typeScale.caption,
+            textAlign:'center'
+          }}>
+          {audio.errorMessage()}
+        </Text>
+        <If when={audio.isError()}>
+          <Action variant={p.mobile?'tonal':'ghost'} size="sm" centered touch={p.mobile} label="重试" onPress={audio.retry}/>
+        </If>
+      </View>
+    </If>
+  </View>;
+}
+
+function DesktopMediaPreviewDialog(p:{
+  ctrl:DialogMediaController;
+  onClose:()=>void;
+}){
+  const ctrl=p.ctrl;
+  const videoWidth=()=>Math.min(860,Math.max(320,windowSize().width-80));
+  const videoHeight=()=>Math.min(520,Math.max(220,windowSize().height*0.72-80));
+  const audioCardWidth=()=>Math.min(580,Math.max(320,windowSize().width-80));
+
+  return <AppDialog open={ctrl.isOpen()} testID="desktop-media-preview"
+    accessibilityLabel={ctrl.title()} padding={space.xl}
+    onOpenChange={e=>{if(!e.open)p.onClose();}}
+    cardStyle={{
+      maxWidth:ctrl.isVideo()?Math.min(920,windowSize().width-40):Math.min(620,windowSize().width-40),
+      maxHeight:'88%',
+      overflow:'hidden',
+      flexDirection:'column'
+    }}>
+    <If when={ctrl.isOpen()}>
+      <>
+        <View style={dialogStyles.header}>
+          <If when={ctrl.hasMultiple()}>
+            <View testID="desktop-media-counter" class="shrink-0 px-2 py-0.5 rounded-md bg-muted/80">
+              <Text class="text-muted-foreground" style={{...typeScale.caption,fontWeight:600,...tabular}}>
+                {ctrl.counterLabel()}
+              </Text>
+            </View>
+          </If>
+          <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
+            <View style={{flexShrink:0}}>
+              <Glyph name={ctrl.isVideo()?'video':'audio'} size={16} tone="muted" animate={false}/>
+            </View>
+            <Text role="header" accessibilityLevel={2} class="flex-1 text-foreground"
+              style={{...dialogStyles.title,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+              {ctrl.title()}
+            </Text>
+            <If when={ctrl.metaLabel()}>
+              <Text class={captionClass} style={{...tabular,flexShrink:0}}>
+                {ctrl.metaLabel()}
+              </Text>
+            </If>
+          </View>
+          <If when={ctrl.hasMultiple()}>
+            <View class="shrink-0 flex-row items-center gap-1">
+              <Action variant="ghost" centered touch={false} icon="back" label="上一个"
+                disabled={!ctrl.canPrev()} onPress={()=>ctrl.step(-1)}/>
+              <Action variant="ghost" centered touch={false} icon="chevronRight" label="下一个"
+                disabled={!ctrl.canNext()} onPress={()=>ctrl.step(1)}/>
+            </View>
+          </If>
+          <Action variant="ghost" centered touch={false} icon="close" label="关闭预览" onPress={p.onClose}/>
+        </View>
+        <View class="py-4 items-center justify-center bg-secondary/40" style={{...dialogStyles.body,flexShrink:1}}>
+          <If when={ctrl.isVideo()} else={
+            <View class="items-center justify-center" style={{width:audioCardWidth(),maxWidth:'100%'}}>
+              <MediaAudioStage ctrl={ctrl} audio={ctrl.audio} mobile={false}/>
+            </View>
+          }>
+            <View class="rounded-[10px] overflow-hidden" style={{width:videoWidth(),maxWidth:'100%',height:videoHeight(),flexShrink:1}}>
+              <MediaVideoStage ctrl={ctrl} mobile={false}/>
+            </View>
+          </If>
+        </View>
+      </>
+    </If>
+  </AppDialog>;
+}
+
+function MobileMediaPreviewDialog(p:{
+  ctrl:DialogMediaController;
+  onClose:()=>void;
+}){
+  const ctrl=p.ctrl;
+  const touchButtonSize=()=>mobileTouchSize()??44;
+
+  return <Dialog open={ctrl.isOpen()} testID="mobile-media-preview" presentation="fullScreen"
+    animation={reduceMotion()?'none':'fade'} closeOnEscape closeOnBackdropPress={false} closeOnSwipe={false}
+    statusBar={{foreground:'light',animated:!reduceMotion()}}
+    android={{statusBarTranslucent:true}}
+    accessibilityLabel={ctrl.title()}
+    onOpenChange={e=>{if(!e.open)p.onClose();}}
+    style={{width:'100%',height:'100%',backgroundColor:color.mediaBackdrop}}>
+    <If when={ctrl.isOpen()}>
+      <View class="flex-1 w-full h-full" style={{flexDirection:'column',backgroundColor:color.mediaBackdrop}}>
+        <View testID="mobile-media-topbar"
+          style={{
+            paddingTop:safeArea().top+space.sm,
+            paddingLeft:safeArea().left+space.md,
+            paddingRight:safeArea().right+space.md,
+            paddingBottom:space.sm,
+            flexShrink:0
+          }}>
+          <View class="flex-row items-center gap-3" style={{minWidth:0}}>
+            <Button accessibilityLabel="关闭预览" onPress={p.onClose}
+              class={'items-center justify-center rounded-full '+focusRingClass}
+              activeStyle={pressScale(true)}
+              style={{
+                width:touchButtonSize(),height:touchButtonSize(),flexShrink:0,
+                backgroundColor:color.mediaOverlayControl,
+                ...pressTransition(true)
+              }}>
+              <Glyph name="close" size={20} tone="overlay" animate={false}/>
+            </Button>
+            <View class="flex-1" style={{minWidth:0}}>
+              <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+                <If when={ctrl.hasMultiple()}>
+                  <View testID="mobile-media-counter" class="px-2 py-0.5 rounded-full"
+                    style={{backgroundColor:color.mediaOverlayControl,flexShrink:0}}>
+                    <Text style={{color:color.mediaOverlayInk,...typeScale.caption,fontWeight:600,...tabular}}>
+                      {ctrl.counterLabel()}
+                    </Text>
+                  </View>
+                </If>
+                <Text style={{
+                  color:color.mediaOverlayInk,...chatType.role,
+                  flex:1,minWidth:0,numberOfLines:1,textOverflow:'ellipsis'
+                }}>
+                  {ctrl.title()}
+                </Text>
+              </View>
+              <If when={ctrl.metaLabel()}>
+                <Text style={{color:color.mediaOverlayMuted,...typeScale.caption,...tabular,numberOfLines:1,textOverflow:'ellipsis'}}>
+                  {ctrl.metaLabel()}
+                </Text>
+              </If>
+            </View>
+            <If when={ctrl.hasMultiple()}>
+              <View class="flex-row items-center gap-1" style={{flexShrink:0}}>
+                <Button accessibilityLabel="上一个" disabled={!ctrl.canPrev()} onPress={()=>ctrl.step(-1)}
+                  class={'items-center justify-center rounded-full disabled:opacity-35 '+focusRingClass}
+                  activeStyle={pressScale(true)}
+                  style={{
+                    width:touchButtonSize(),height:touchButtonSize(),
+                    backgroundColor:color.mediaOverlayControl,
+                    ...pressTransition(true)
+                  }}>
+                  <Glyph name="back" size={18} tone="overlay" animate={false}/>
+                </Button>
+                <Button accessibilityLabel="下一个" disabled={!ctrl.canNext()} onPress={()=>ctrl.step(1)}
+                  class={'items-center justify-center rounded-full disabled:opacity-35 '+focusRingClass}
+                  activeStyle={pressScale(true)}
+                  style={{
+                    width:touchButtonSize(),height:touchButtonSize(),
+                    backgroundColor:color.mediaOverlayControl,
+                    ...pressTransition(true)
+                  }}>
+                  <Glyph name="chevronRight" size={18} tone="overlay" animate={false}/>
+                </Button>
+              </View>
+            </If>
+          </View>
+        </View>
+
+        <View class="flex-1 w-full items-center justify-center"
+          style={{
+            minHeight:0,
+            paddingLeft:safeArea().left+(ctrl.isAudio()?space.lg:0),
+            paddingRight:safeArea().right+(ctrl.isAudio()?space.lg:0),
+            paddingBottom:safeArea().bottom+space.md
+          }}>
+          <If when={ctrl.isVideo()} else={
+            <MediaAudioStage ctrl={ctrl} audio={ctrl.audio} mobile/>
+          }>
+            <MediaVideoStage ctrl={ctrl} mobile/>
+          </If>
+        </View>
+      </View>
+    </If>
+  </Dialog>;
+}
+
+function MediaAttachmentPreviewDialog(p:{
+  request:()=>PreviewRequest|null;
+  repo:RepoStore;
+  onClose:()=>void;
+}){
+  const ctrl=createDialogMediaController({
+    repo:()=>p.repo,
+    request:p.request,
+    onClose:p.onClose
+  });
+  if(p.repo.mobile){
+    return <MobileMediaPreviewDialog ctrl={ctrl} onClose={p.onClose}/>;
+  }
+  return <DesktopMediaPreviewDialog ctrl={ctrl} onClose={p.onClose}/>;
+}
+
+/** Platform-adaptive attachment preview modal supporting image lightbox and video/audio playback. */
 export function AttachmentPreviewDialog(p:{
   request:()=>PreviewRequest|null;
   repo:RepoStore;
   onClose:()=>void;
 }){
-  if(p.repo.mobile){
-    return <MobileImagePreviewDialog request={p.request} repo={p.repo} onClose={p.onClose}/>;
-  }
-  return <DesktopAttachmentPreviewDialog request={p.request} repo={p.repo} onClose={p.onClose}/>;
+  const imageRequest=computed(()=>{
+    const req=p.request();
+    return isMediaPreviewRequest(req)?null:req;
+  });
+  const mediaRequest=computed(()=>{
+    const req=p.request();
+    return isMediaPreviewRequest(req)?req:null;
+  });
+  return <>
+    {p.repo.mobile
+      ? <MobileImagePreviewDialog request={imageRequest} repo={p.repo} onClose={p.onClose}/>
+      : <DesktopAttachmentPreviewDialog request={imageRequest} repo={p.repo} onClose={p.onClose}/>}
+    <MediaAttachmentPreviewDialog request={mediaRequest} repo={p.repo} onClose={p.onClose}/>
+  </>;
 }

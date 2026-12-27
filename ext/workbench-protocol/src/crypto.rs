@@ -50,8 +50,8 @@ pub fn encode_binary_rpc_response(id: &str, payload: &[u8]) -> Result<Vec<u8>> {
     let total = 2usize
         .checked_add(id.len())
         .and_then(|n| n.checked_add(payload.len()))
-        .ok_or_else(|| anyhow!("业务消息超过 12 MiB"))?;
-    ensure!(total <= STREAM_BYTES, "业务消息超过 12 MiB");
+        .ok_or_else(|| anyhow!("业务消息超过 56 MiB"))?;
+    ensure!(total <= STREAM_BYTES, "业务消息超过 56 MiB");
     let mut plaintext = Vec::with_capacity(total);
     plaintext.push(BINARY_RPC_TAG);
     plaintext.push(id.len() as u8);
@@ -68,7 +68,7 @@ pub fn encode_binary_rpc_response(id: &str, payload: &[u8]) -> Result<Vec<u8>> {
 pub fn encode_binary_json(value: &Value, caps: TransportCaps) -> Result<Vec<u8>> {
     ensure!(value.is_object(), "业务消息格式或长度无效");
     let raw = serde_json::to_vec(value)?;
-    ensure!(raw.len() <= STREAM_BYTES, "业务消息超过 12 MiB");
+    ensure!(raw.len() <= STREAM_BYTES, "业务消息超过 56 MiB");
     let (flags, body) = if caps.deflate
         && let Some(compressed) = compress_raw_deflate(&raw)?
     {
@@ -78,8 +78,8 @@ pub fn encode_binary_json(value: &Value, caps: TransportCaps) -> Result<Vec<u8>>
     };
     let total = 2usize
         .checked_add(body.len())
-        .ok_or_else(|| anyhow!("业务消息超过 12 MiB"))?;
-    ensure!(total <= STREAM_BYTES, "业务消息超过 12 MiB");
+        .ok_or_else(|| anyhow!("业务消息超过 56 MiB"))?;
+    ensure!(total <= STREAM_BYTES, "业务消息超过 56 MiB");
     let mut plaintext = Vec::with_capacity(total);
     plaintext.push(BINARY_JSON_TAG);
     plaintext.push(flags);
@@ -103,8 +103,8 @@ pub fn encode_binary_rpc_request(id: &str, meta: &Value, payload: &[u8]) -> Resu
         .and_then(|n| n.checked_add(2))
         .and_then(|n| n.checked_add(meta_bytes.len()))
         .and_then(|n| n.checked_add(payload.len()))
-        .ok_or_else(|| anyhow!("业务消息超过 12 MiB"))?;
-    ensure!(total <= STREAM_BYTES, "业务消息超过 12 MiB");
+        .ok_or_else(|| anyhow!("业务消息超过 56 MiB"))?;
+    ensure!(total <= STREAM_BYTES, "业务消息超过 56 MiB");
     let mut plaintext = Vec::with_capacity(total);
     plaintext.push(BINARY_RPC_REQ_TAG);
     plaintext.push(id.len() as u8);
@@ -147,7 +147,7 @@ pub fn decode_binary_payload(plaintext: &[u8], caps: TransportCaps) -> Result<Bi
                 let decompressed = decompress_raw_deflate(body)?;
                 serde_json::from_slice(&decompressed)?
             } else {
-                ensure!(body.len() <= STREAM_BYTES, "业务消息超过 12 MiB");
+                ensure!(body.len() <= STREAM_BYTES, "业务消息超过 56 MiB");
                 serde_json::from_slice(body)?
             };
             ensure!(value.is_object(), "业务消息格式或长度无效");

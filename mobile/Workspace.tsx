@@ -20,7 +20,7 @@ import {
   type TimerHooks,type WorkspaceClientEvent,type WorkspaceClientLike,type WorkspaceContext
 } from './remoteClient';
 import {TextShareBar,type TextShares} from './TextShares';
-import {attachmentHandle,coordinatorAttachment,pickUploads} from './attachments';
+import {attachmentHandle,buildMobileMediaRequestBody,coordinatorAttachment,pickUploads} from './attachments';
 import {mobileUploadPrefix,releasePreviewUrl,repoFilePrefix} from '../shared/chat';
 import type {ActiveRoute,Binding,Identity} from './session';
 
@@ -625,10 +625,12 @@ export function createWorkspaceConnection(options:{
         ? {handle:attachmentHandle(path),...scope,binary:true}
         : {path:canonicalAttachmentPath(path),...scope,binary:true};
     }
+    if(route==='/attachments/media')body=buildMobileMediaRequestBody(body,canonicalAttachmentPath);
     const fields=body as {attachments?:string[];action?:string};
     if(fields.attachments?.length && route==='/coordinator')
       body={...body,attachments:fields.attachments.map(coordinatorAttachment)};
-    const requestOptions=route==='/attachments/preview'
+    const isMediaRoute=route==='/attachments/media';
+    const requestOptions=(route==='/attachments/preview' || isMediaRoute)
       ? {
         ...reqOptions,
         signal:AbortSignal.any(
@@ -640,7 +642,8 @@ export function createWorkspaceConnection(options:{
       : reqOptions;
     let value:T;
     try{
-      value=await session.request<T>(route,body,requestOptions);
+      const pendingReq=session.request<T>(route,body,requestOptions);
+      value=await (isMediaRoute?trackTransfer(pendingReq):pendingReq);
     }catch(err){
       reqOptions?.signal?.throwIfAborted();
       if(connection!==activeConn || closed || activeConn.signal.aborted)throw codedError('连接已切换','ERR_SESSION_CLOSED');

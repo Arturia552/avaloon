@@ -1733,6 +1733,9 @@ const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestO
     if(saved)return {mime:saved.mime,dataUrl:'data:'+saved.mime+';base64,'+saved.data} as T;
     return {mime:'image/png',dataUrl:''} as T;
   }
+  if(route==='/attachments/media'){
+    return {mime:'',url:'',name:'',bytes:0} as T;
+  }
   if(route==='/retrospective'){
     const root=body.root||sampleRepoRoot;
     const snap=repoSnapshots.get(root)??repoSnapshots.get(sampleRepoRoot)!;

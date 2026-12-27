@@ -47,6 +47,7 @@ type WsSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(crate) const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const MEDIA_RPC_TIMEOUT: Duration = Duration::from_secs(180);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

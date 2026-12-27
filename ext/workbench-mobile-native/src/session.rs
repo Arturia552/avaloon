@@ -518,10 +518,10 @@ impl ClientSessionInner {
             return Ok(None);
         }
         self.state.authorized_channel(&self.auth)?;
-        if bytes.len() > crate::MAX_ATTACHMENT_BYTES {
+        if bytes.len() > crate::max_attachment_bytes_for(&name, &mime) {
             return Err(js_err_code(
                 "ERR_INVALID_ARGUMENT",
-                "单个附件不能超过 8 MB，请重新选择",
+                crate::attachment_size_limit_error(&name, &mime),
             ));
         }
         let meta = json!({ "route": "/attachments/upload", "name": name, "mime": mime });

@@ -2,8 +2,8 @@ import {batch,untracked,type Signal} from 'nsh';
 import {defaultAgents,normalizeAgentConfig,type AgentConfig,type AgentSelection,type SessionAgents} from '../../../shared/agents';
 import {
   canonicalRepoFilePath,draftAttachmentBytes,draftAttachmentName,formatMobileUploadPath,
-  formatRepoFileDraftPath,isDraftImageAttachment,isImageFilename,isReusableRepoFile,
-  mobileUploadPrefix,newId,parseMobileUploadRef
+  formatRepoFileDraftPath,isDraftAudioAttachment,isDraftImageAttachment,isDraftVideoAttachment,
+  isImageFilename,isReusableRepoFile,mediaMimeForFilename,mobileUploadPrefix,newId,parseMobileUploadRef
 } from '../../../shared/chat';
 import {formatAccessError,type CandidateReviewTarget,type RequestFn} from '../../../shared/request';
 import {canonicalAttachmentPath,isBoardFilePath} from '../boardAttachments';
@@ -293,7 +293,13 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
         const parsedAttachments:RepoMessageAttachment[]=(attachments??[]).map(path=>{
           const name=draftAttachmentName(path);
           const bytes=draftAttachmentBytes(path);
-          const mime=isDraftImageAttachment(path) && !isImageFilename(name)?'image/*':undefined;
+          const mime=isDraftImageAttachment(path) && !isImageFilename(name)
+            ? 'image/*'
+            : isDraftVideoAttachment(path)
+              ? (mediaMimeForFilename(name) ?? 'video/*')
+              : isDraftAudioAttachment(path)
+                ? (mediaMimeForFilename(name) ?? 'audio/*')
+                : undefined;
           return {
             path,
             name,

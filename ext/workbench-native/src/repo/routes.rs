@@ -234,9 +234,46 @@ pub(crate) fn request_for(
         ensure!(failed.is_empty(), "工作区清理失败：\n{}", failed.join("\n"));
         return snapshot_response(st, &root, b, device.is_some());
     }
+    struct MediaBlobCleanupGuard<'a> {
+        st: &'a State,
+        blobs: Vec<String>,
+        disarmed: bool,
+    }
+    impl<'a> MediaBlobCleanupGuard<'a> {
+        fn new(st: &'a State) -> Self {
+            Self {
+                st,
+                blobs: Vec::new(),
+                disarmed: false,
+            }
+        }
+        fn track(&mut self, content: String) {
+            if crate::uploads::parse_disk_blob_name(&content).is_some() {
+                self.blobs.push(content);
+            }
+        }
+        fn disarm(&mut self) {
+            self.disarmed = true;
+        }
+    }
+    impl Drop for MediaBlobCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                for blob in &self.blobs {
+                    crate::uploads::remove_disk_blob(self.st, blob);
+                }
+            }
+        }
+    }
     enum DesktopAttachment<'a> {
         RepoFile(&'a str),
         LocalImage {
+            path: &'a Path,
+            content: String,
+            mime: String,
+            bytes: i64,
+        },
+        LocalMedia {
             path: &'a Path,
             content: String,
             mime: String,
@@ -247,6 +284,7 @@ pub(crate) fn request_for(
             bytes: i64,
         },
     }
+    let mut media_blob_guard = MediaBlobCleanupGuard::new(st);
     let mut desktop_attachments = Vec::new();
     if action == "discuss"
         && device.is_none()
@@ -258,11 +296,14 @@ pub(crate) fn request_for(
             "最多 16 个附件"
         );
         let mut local_total: i64 = 0;
+        let mut has_media = false;
+        let mut has_repo_file = false;
         for item in items {
             let raw = item.as_str().context("附件路径无效")?;
             if let Some(fid) = raw.strip_prefix(crate::uploads::REPO_FILE_PREFIX) {
                 ensure!(!fid.is_empty(), "复用附件标识无效");
                 ensure!(!rid.is_empty(), "复用附件仅限当前会话");
+                has_repo_file = true;
                 desktop_attachments.push(DesktopAttachment::RepoFile(fid));
                 continue;
             }
@@ -273,8 +314,8 @@ pub(crate) fn request_for(
                 let file_bytes = i64::try_from(meta.len())?;
                 local_total = local_total.saturating_add(file_bytes);
                 ensure!(
-                    local_total <= crate::uploads::MAX_TOTAL_BYTES,
-                    "附件合计超过 32 MiB"
+                    local_total <= crate::uploads::MAX_MEDIA_TOTAL_BYTES,
+                    "附件合计超过 128 MiB"
                 );
                 if path.is_absolute() && meta.len() <= 8 * 1024 * 1024 {
                     let data = files::read_attachment(path)?;
@@ -293,6 +334,29 @@ pub(crate) fn request_for(
                         bytes: file_bytes,
                     });
                 }
+            } else if files::media_mime(path).is_some() {
+                has_media = true;
+                let meta = fs::metadata(path)
+                    .with_context(|| format!("无法读取音视频 {}", path.display()))?;
+                ensure!(meta.is_file(), "附件不是普通文件");
+                ensure!(
+                    meta.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES as u64,
+                    "媒体附件超过 50 MiB"
+                );
+                let file_bytes = i64::try_from(meta.len())?;
+                local_total = local_total.saturating_add(file_bytes);
+                ensure!(
+                    local_total <= crate::uploads::MAX_MEDIA_TOTAL_BYTES,
+                    "附件合计超过 128 MiB"
+                );
+                let (content, mime, bytes) = crate::uploads::persist_media_from_file(st, path, path)?;
+                media_blob_guard.track(content.clone());
+                desktop_attachments.push(DesktopAttachment::LocalMedia {
+                    path,
+                    content,
+                    mime,
+                    bytes,
+                });
             } else {
                 let file_bytes = match fs::metadata(path) {
                     Ok(meta) if meta.is_file() => i64::try_from(meta.len())?,
@@ -300,14 +364,20 @@ pub(crate) fn request_for(
                 };
                 local_total = local_total.saturating_add(file_bytes);
                 ensure!(
-                    local_total <= crate::uploads::MAX_TOTAL_BYTES,
-                    "附件合计超过 32 MiB"
+                    local_total <= crate::uploads::MAX_MEDIA_TOTAL_BYTES,
+                    "附件合计超过 128 MiB"
                 );
                 desktop_attachments.push(DesktopAttachment::LocalPath {
                     path,
                     bytes: file_bytes,
                 });
             }
+        }
+        if !has_repo_file {
+            ensure!(
+                local_total <= crate::uploads::max_total_bytes(has_media),
+                crate::uploads::total_limit_error(has_media)
+            );
         }
     }
     ensure!(!rid.is_empty() || action == "discuss", "请先选择会话");
@@ -939,6 +1009,7 @@ pub(crate) fn request_for(
                         } else {
                             if let Some(handle) = file.handle.clone() {
                                 consumed.push(handle);
+                                media_blob_guard.track(file.content.clone());
                             }
                             queued_attachments.push(
                                 native_queue::QueuedAttachmentInput::Stored(
@@ -949,14 +1020,19 @@ pub(crate) fn request_for(
                     }
                 } else {
                     let mut total: i64 = 0;
+                    let mut has_media = false;
                     for attachment in desktop_attachments {
                         match attachment {
                             DesktopAttachment::RepoFile(fid) => {
-                                let file = crate::uploads::load_reused_file(db, &root, &s, fid)?;
+                                let file =
+                                    crate::uploads::load_reused_file_with_state(db, st, &root, &s, fid)?;
+                                if crate::uploads::is_media_mime(&file.mime) {
+                                    has_media = true;
+                                }
                                 total = total.saturating_add(file.bytes);
                                 ensure!(
-                                    total <= crate::uploads::MAX_TOTAL_BYTES,
-                                    "附件合计超过 32 MiB"
+                                    total <= crate::uploads::MAX_MEDIA_TOTAL_BYTES,
+                                    "附件合计超过 128 MiB"
                                 );
                                 queued_attachments.push(
                                     native_queue::QueuedAttachmentInput::ReusedRepoFile {
@@ -975,8 +1051,36 @@ pub(crate) fn request_for(
                             } => {
                                 total = total.saturating_add(bytes);
                                 ensure!(
-                                    total <= crate::uploads::MAX_TOTAL_BYTES,
-                                    "附件合计超过 32 MiB"
+                                    total <= crate::uploads::MAX_MEDIA_TOTAL_BYTES,
+                                    "附件合计超过 128 MiB"
+                                );
+                                let name = path
+                                    .file_name()
+                                    .unwrap_or(path.as_os_str())
+                                    .to_string_lossy()
+                                    .into_owned();
+                                queued_attachments.push(
+                                    native_queue::QueuedAttachmentInput::Stored(
+                                        native_queue::QueuedFileInput {
+                                            name,
+                                            mime,
+                                            content,
+                                            bytes,
+                                        },
+                                    ),
+                                );
+                            }
+                            DesktopAttachment::LocalMedia {
+                                path,
+                                content,
+                                mime,
+                                bytes,
+                            } => {
+                                has_media = true;
+                                total = total.saturating_add(bytes);
+                                ensure!(
+                                    total <= crate::uploads::MAX_MEDIA_TOTAL_BYTES,
+                                    "附件合计超过 128 MiB"
                                 );
                                 let name = path
                                     .file_name()
@@ -997,8 +1101,8 @@ pub(crate) fn request_for(
                             DesktopAttachment::LocalPath { path, bytes } => {
                                 total = total.saturating_add(bytes);
                                 ensure!(
-                                    total <= crate::uploads::MAX_TOTAL_BYTES,
-                                    "附件合计超过 32 MiB"
+                                    total <= crate::uploads::MAX_MEDIA_TOTAL_BYTES,
+                                    "附件合计超过 128 MiB"
                                 );
                                 let raw_path = path.to_string_lossy().into_owned();
                                 let name = path
@@ -1021,6 +1125,10 @@ pub(crate) fn request_for(
                             }
                         }
                     }
+                    ensure!(
+                        total <= crate::uploads::max_total_bytes(has_media),
+                        crate::uploads::total_limit_error(has_media)
+                    );
                 }
                 ensure!(
                     !text.trim().is_empty() || !queued_attachments.is_empty(),
@@ -1606,6 +1714,7 @@ pub(crate) fn request_for(
         }
         Ok(())
     })?;
+    media_blob_guard.disarm();
     if let Some(delivery) = pending_delivery {
         delivery.start();
     }

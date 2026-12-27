@@ -111,8 +111,8 @@ pub const DEFLATE_THRESHOLD: usize = 256;
 /// Maximum plaintext size of an unchunked message and size of each chunk payload.
 pub const CHUNK_BYTES: usize = 256 * 1024;
 /// Maximum number of chunks in a single stream.
-pub const MAX_CHUNKS: usize = 48;
-/// Maximum assembled byte length of a chunked stream (12 MiB).
+pub const MAX_CHUNKS: usize = 224;
+/// Maximum assembled byte length of a chunked stream (56 MiB).
 pub const STREAM_BYTES: usize = MAX_CHUNKS * CHUNK_BYTES;
 /// Inactivity timeout for an incomplete chunked stream in seconds.
 pub const CHUNK_TIMEOUT_SECS: u64 = 30;
@@ -254,7 +254,7 @@ pub fn compress_raw_deflate(plaintext: &[u8]) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// Decompresses raw deflate bytes, enforcing a strict output cap of `<= STREAM_BYTES` (12 MiB)
+/// Decompresses raw deflate bytes, enforcing a strict output cap of `<= STREAM_BYTES` (56 MiB)
 /// via [`Read::take`] to guard against compression bombs.
 ///
 /// # Errors
@@ -278,7 +278,7 @@ pub fn decompress_raw_deflate(compressed: &[u8]) -> Result<Vec<u8>> {
 pub fn encode_text_json(value: &Value, caps: TransportCaps) -> Result<Vec<u8>> {
     ensure!(value.is_object(), "业务消息格式或长度无效");
     let raw = serde_json::to_vec(value)?;
-    ensure!(raw.len() <= STREAM_BYTES, "业务消息超过 12 MiB");
+    ensure!(raw.len() <= STREAM_BYTES, "业务消息超过 56 MiB");
     if caps.deflate
         && let Some(compressed) = compress_raw_deflate(&raw)?
         && compressed.len() + 1 < raw.len()
@@ -299,7 +299,7 @@ pub fn encode_text_json(value: &Value, caps: TransportCaps) -> Result<Vec<u8>> {
 pub fn decode_text_json(bytes: &[u8], caps: TransportCaps) -> Result<Value> {
     let message: Value = match bytes.first().copied() {
         Some(TEXT_JSON_PREFIX) => {
-            ensure!(bytes.len() <= STREAM_BYTES, "业务消息超过 12 MiB");
+            ensure!(bytes.len() <= STREAM_BYTES, "业务消息超过 56 MiB");
             serde_json::from_slice(bytes)?
         }
         Some(TEXT_DEFLATE_PREFIX) => {

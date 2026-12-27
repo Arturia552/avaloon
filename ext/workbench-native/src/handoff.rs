@@ -24,5 +24,5 @@ pub use transfer::{OfflinePeerTransport, PeerTransport};
 #[allow(unused_imports)]
 pub(crate) use transfer::{
     decode_payload_bytes, default_gateway_route, handle_binary_upload, handle_route,
-    negotiate_repo, receive_patch, receive_session, transfer_session_async,
+    negotiate_repo, receive_media, receive_patch, receive_session, transfer_session_async,
 };

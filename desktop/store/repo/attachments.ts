@@ -14,7 +14,15 @@ import type {
 } from '../repoTypes';
 
 export type MessagePreviewScope={root?:string;requirement?:string};
+export type MediaPlaybackOptions=MessagePreviewScope & {force?:boolean};
+export type MediaPlaybackResult={
+  mime:string;
+  url:string;
+  name?:string;
+  bytes?:number;
+};
 
+const MAX_MEDIA_PLAYBACK_CACHE=32;
 const SCOPED_RELATIVE_PREVIEW_PREFIX='rel-preview\0';
 
 function isScopedRelativePreviewKey(key:string):boolean{
@@ -114,6 +122,7 @@ export function createAttachmentsController(deps:AttachmentsDeps){
   const messagePathsByRoot=new Map<string,Map<string,number>>();
   const messagePathRootCounts=new Map<string,number>();
   const fullPreviewReleases=new Set<()=>void>();
+  const mediaPlaybackCache=new Map<string,MediaPlaybackResult>();
 
   function clearMessagePreviewErrors(){
     if(Object.keys(untracked(messagePreviewErrors)).length)messagePreviewErrors.set({});
@@ -123,6 +132,9 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     for(const key of Object.keys(untracked(messagePreviews)))if(isScopedRelativePreviewKey(key))relEvicted.add(key);
     for(const key of untracked(messagePreviewReads))if(isScopedRelativePreviewKey(key))relEvicted.add(key);
     for(const key of Object.keys(untracked(messagePreviewErrors)))if(isScopedRelativePreviewKey(key))relEvicted.add(key);
+    for(const key of Array.from(mediaPlaybackCache.keys())){
+      if(isScopedRelativePreviewKey(key))mediaPlaybackCache.delete(key);
+    }
     if(relEvicted.size)evictMessagePreviews(relEvicted);
     if(Object.keys(untracked(messagePreviewErrors)).length)messagePreviewErrors.set({});
   }
@@ -276,6 +288,10 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     for(const key of Object.keys(untracked(messagePreviews)))collect(key);
     for(const key of untracked(messagePreviewReads))collect(key);
     for(const key of Object.keys(untracked(messagePreviewErrors)))collect(key);
+    for(const key of Array.from(mediaPlaybackCache.keys())){
+      const parsed=parseScopedRelativePreviewKey(key);
+      if(parsed && removed.has(parsed.normRoot))mediaPlaybackCache.delete(key);
+    }
     evictMessagePreviews(evicted);
   }
   function evictScopedMessagePreviewsForRequirements(root:string,removedReqIds:readonly string[]){
@@ -290,6 +306,12 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     for(const key of Object.keys(untracked(messagePreviews)))collect(key);
     for(const key of untracked(messagePreviewReads))collect(key);
     for(const key of Object.keys(untracked(messagePreviewErrors)))collect(key);
+    for(const key of Array.from(mediaPlaybackCache.keys())){
+      const parsed=parseScopedRelativePreviewKey(key);
+      if(parsed && parsed.normRoot===normRoot && parsed.normReq && removed.has(parsed.normReq)){
+        mediaPlaybackCache.delete(key);
+      }
+    }
     evictMessagePreviews(evicted);
   }
   function pruneMessagePreviews(){
@@ -409,6 +431,9 @@ export function createAttachmentsController(deps:AttachmentsDeps){
   }
   function removeAttachment(filePath:string){
     const key=draftKey();
+    const canonical=canonicalAttachmentPath(filePath);
+    mediaPlaybackCache.delete(filePath);
+    mediaPlaybackCache.delete(canonical);
     deps.bumpFillDraftSeq();
     batch(()=>{
       draftFiles.set({...draftFiles(),[key]:(draftFiles()[key]??[]).filter(p=>p!==filePath)});
@@ -644,6 +669,56 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     }
     return dataUrl || null;
   }
+  async function loadMediaPlayback(
+    filePath:string,
+    signal?:AbortSignal,
+    options?:MediaPlaybackOptions
+  ):Promise<MediaPlaybackResult|null>{
+    if(isClosed() || signal?.aborted || !filePath)return null;
+    if(isHttpUrl(filePath))return null;
+    const requestPath=canonicalAttachmentPath(filePath);
+    if(!requestPath)return null;
+    const scope=previewScope(options);
+    const cacheKey=filePath.startsWith(mobileUploadPrefix)
+      ? filePath
+      : isReusableRepoFile(filePath)
+        ? requestPath
+        : messagePreviewCacheKey(requestPath,scope);
+    if(options?.force){
+      mediaPlaybackCache.delete(cacheKey);
+    }else{
+      const cached=mediaPlaybackCache.get(cacheKey);
+      if(cached){
+        mediaPlaybackCache.delete(cacheKey);
+        mediaPlaybackCache.set(cacheKey,cached);
+        return cached;
+      }
+    }
+    const reqSignal=signal?AbortSignal.any([signal,optionsLifetimeSignal]):optionsLifetimeSignal;
+    let res:MediaPlaybackResult|undefined;
+    try{
+      res=await request<MediaPlaybackResult>('/attachments/media',{path:requestPath,...scope},{signal:reqSignal});
+    }catch(err){
+      if(isClosed() || reqSignal.aborted)return null;
+      throw err;
+    }
+    if(isClosed() || reqSignal.aborted)return null;
+    const url=typeof res?.url==='string'?res.url.trim():'';
+    if(!url)return null;
+    const resolved:MediaPlaybackResult={
+      mime:typeof res?.mime==='string'?res.mime:'',
+      url,
+      ...(typeof res?.name==='string' && res.name?{name:res.name}:{}),
+      ...(typeof res?.bytes==='number' && Number.isFinite(res.bytes) && res.bytes>=0?{bytes:res.bytes}:{})
+    };
+    mediaPlaybackCache.delete(cacheKey);
+    mediaPlaybackCache.set(cacheKey,resolved);
+    if(mediaPlaybackCache.size>MAX_MEDIA_PLAYBACK_CACHE){
+      const oldest=mediaPlaybackCache.keys().next().value;
+      if(oldest!==undefined)mediaPlaybackCache.delete(oldest);
+    }
+    return resolved;
+  }
 
   const boardAttachments=createBoardAttachmentController({
     request,
@@ -683,6 +758,7 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     Object.values(untracked(messagePreviews)).forEach(releasePreviewUrl);
     for(const release of Array.from(fullPreviewReleases))release();
     fullPreviewReleases.clear();
+    mediaPlaybackCache.clear();
   }
 
   return {
@@ -711,6 +787,7 @@ export function createAttachmentsController(deps:AttachmentsDeps){
     messageAttachments,
     loadMessagePreview,
     loadFullImagePreview,
+    loadMediaPlayback,
     boardAttachments,
     messagePreviewKey:(path:string,scope?:MessagePreviewScope)=>resolvePreviewKey(path,scope,true),
     messagePreview:(path:string,scope?:MessagePreviewScope)=>messagePreviews()[resolvePreviewKey(path,scope,true)],

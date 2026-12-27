@@ -1,8 +1,14 @@
 import {computed,effect,Image,inputModality,linkedSignal,signal,Text,untracked,View,type ViewRef,type ViewStyle} from 'nsh';
-import {isImageFilename} from '../../shared/chat';
-import {Glyph,Spinner,color,focusRingClass,pressScale,pressTransition,softShadow,space,tabular,typeClass,typeScale} from '../../shared/ui';
-import type {RepoMessage,RepoMessageAttachment,RepoStore} from '../store/repoStore';
-import type {OpenPreviewFn,PreviewImage} from './AttachmentPreviewDialog';
+import {Button,Slider} from 'nsh/base';
+import {Action,Glyph,Spinner,color,focusRingClass,mobileTouchSize,pressScale,pressTransition,softShadow,space,tabular,typeClass,typeScale} from '../../shared/ui';
+import type {MessagePreviewScope,RepoMessage,RepoMessageAttachment,RepoStore} from '../store/repoStore';
+import {
+  buildMessageImagePreviewRequest,buildMessageMediaModels,buildMessageMediaPreviewRequest,
+  createAudioPlaybackController,isMessageImageAttachment,partitionMessageAttachments,
+  type MessageMediaCardModel,type OpenPreviewFn
+} from '../store/mediaPlayback';
+
+export {isMessageImageAttachment,partitionMessageAttachments};
 
 export const MEDIA_GRID_OUTER_RADIUS=12;
 export const MEDIA_GRID_INNER_RADIUS=3;
@@ -42,23 +48,6 @@ function makeCorners(tl:boolean,tr:boolean,bl:boolean,br:boolean):TileCornerRadi
     borderBottomLeftRadius:bl?MEDIA_GRID_OUTER_RADIUS:MEDIA_GRID_INNER_RADIUS,
     borderBottomRightRadius:br?MEDIA_GRID_OUTER_RADIUS:MEDIA_GRID_INNER_RADIUS
   };
-}
-
-export function isMessageImageAttachment(item:Pick<RepoMessageAttachment,'name'|'mime'>):boolean{
-  return isImageFilename(item.name) || !!item.mime?.startsWith('image/');
-}
-
-export function partitionMessageAttachments(items:readonly RepoMessageAttachment[]):{
-  images:RepoMessageAttachment[];
-  files:RepoMessageAttachment[];
-}{
-  const images:RepoMessageAttachment[]=[];
-  const files:RepoMessageAttachment[]=[];
-  for(const item of items){
-    if(isMessageImageAttachment(item))images.push(item);
-    else files.push(item);
-  }
-  return {images,files};
 }
 
 export function mediaTileBorderColor(_scheme?:'light'|'dark'):string{
@@ -436,7 +425,203 @@ function MediaTile(p:{
   </View>;
 }
 
-/** Renders a message's image grid and non-image file pills with progressive preview loading. */
+function MessageVideoCard(p:{
+  model:()=>MessageMediaCardModel;
+  messageKey:()=>string;
+  outgoing:()=>boolean;
+  compact:()=>boolean;
+  maxWidth:()=>number;
+  onPress:(index:number)=>void;
+  onLongPress?:()=>void;
+}){
+  const cardId=()=>p.messageKey()?p.messageKey()+'-'+p.model().index:String(p.model().index);
+  const cardWidth=()=>{
+    const avail=Math.max(1,Math.floor(p.maxWidth()));
+    const cap=p.outgoing()?(p.compact()?236:256):(p.compact()?268:296);
+    return Math.min(avail,cap);
+  };
+  const posterHeight=()=>p.compact()?112:124;
+
+  return <View
+    role="button"
+    focusable
+    testID={'message-video-card-'+cardId()}
+    accessibilityLabel={p.model().accessibilityLabel}
+    onPress={()=>p.onPress(p.model().index)}
+    onLongPress={p.onLongPress}
+    class={'overflow-hidden '+focusRingClass}
+    activeStyle={pressScale()}
+    style={{
+      width:cardWidth(),
+      maxWidth:'100%',
+      borderRadius:MEDIA_GRID_OUTER_RADIUS,
+      borderWidth:1,
+      borderColor:p.outgoing()?color.codeBlockBorder:mediaTileBorderColor(),
+      backgroundColor:p.outgoing()?color.codeBlockSurface:color.source,
+      boxShadow:softShadow(),
+      ...pressTransition()
+    }}>
+    <View class="w-full items-center justify-center relative"
+      style={{height:posterHeight(),backgroundColor:color.mediaBackdrop}}>
+      <View class="flex-row items-center gap-1 px-2 py-0.5 rounded-full"
+        style={{
+          position:'absolute',
+          top:space.sm,
+          left:space.sm,
+          backgroundColor:color.mediaOverlayControl,
+          pointerEvents:'none'
+        }}>
+        <Glyph name="video" size={12} tone="overlay" animate={false}/>
+        <Text style={{color:color.mediaOverlayInk,...typeScale.micro,fontWeight:600,...tabular}}>
+          {p.model().extLabel}
+        </Text>
+      </View>
+      <View class="items-center justify-center rounded-full"
+        style={{
+          width:44,
+          height:44,
+          backgroundColor:color.mediaOverlayControl,
+          borderWidth:1,
+          borderColor:color.mediaOverlayBorder,
+          pointerEvents:'none'
+        }}>
+        <Glyph name="play" size={18} tone="overlay" animate={false}/>
+      </View>
+    </View>
+    <View class="flex-row items-center gap-2 px-3 py-2" style={{minWidth:0}}>
+      <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
+        style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+        {p.model().name}
+      </Text>
+      <If when={p.model().metaLabel}>
+        <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0}}>
+          {p.model().metaLabel}
+        </Text>
+      </If>
+    </View>
+  </View>;
+}
+
+function MessageAudioCard(p:{
+  model:()=>MessageMediaCardModel;
+  messageKey:()=>string;
+  repo:RepoStore;
+  scope:()=>MessagePreviewScope|undefined;
+  outgoing:()=>boolean;
+  compact:()=>boolean;
+  maxWidth:()=>number;
+  onLongPress?:()=>void;
+}){
+  const ctrl=createAudioPlaybackController({
+    repo:()=>p.repo,
+    path:()=>p.model().item.path,
+    name:()=>p.model().name,
+    scope:p.scope
+  });
+  const cardId=()=>p.messageKey()?p.messageKey()+'-'+p.model().index:String(p.model().index);
+  const cardWidth=()=>{
+    const avail=Math.max(1,Math.floor(p.maxWidth()));
+    const cap=p.outgoing()?(p.compact()?264:296):(p.compact()?292:328);
+    return Math.min(avail,cap);
+  };
+  const btnSize=()=>p.compact()?36:32;
+  const toggleHitSlop=()=>{
+    const touch=mobileTouchSize();
+    if(!touch)return {top:3,bottom:3,left:3,right:3};
+    const pad=Math.max(4,Math.ceil((touch-btnSize())/2));
+    return {top:pad,bottom:pad,left:pad,right:pad};
+  };
+  const showSpinner=()=>ctrl.isLoading() || ctrl.isBuffering();
+
+  return <View
+    testID={'message-audio-card-'+cardId()}
+    onLongPress={p.onLongPress}
+    style={{
+      width:cardWidth(),
+      maxWidth:'100%',
+      minWidth:0,
+      paddingHorizontal:space.md,
+      paddingVertical:space.sm,
+      gap:space.xs,
+      borderRadius:MEDIA_GRID_OUTER_RADIUS,
+      borderWidth:1,
+      borderColor:p.outgoing()?color.codeBlockBorder:mediaTileBorderColor(),
+      backgroundColor:p.outgoing()?color.codeBlockSurface:color.source
+    }}>
+    <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+      <Button
+        testID={'message-audio-toggle-'+cardId()}
+        accessibilityLabel={ctrl.toggleAccessibilityLabel()}
+        busy={ctrl.isLoading()}
+        hitSlop={toggleHitSlop()}
+        onPress={ctrl.togglePlay}
+        class={'items-center justify-center rounded-full '+focusRingClass}
+        classList={{
+          'bg-action hover:bg-action-hover active:bg-action-active':ctrl.isPlaying(),
+          'bg-action-soft hover:bg-action-soft-hover active:bg-action-soft-active':!ctrl.isPlaying()
+        }}
+        activeStyle={pressScale(true)}
+        style={{width:btnSize(),height:btnSize(),flexShrink:0,...pressTransition(true)}}>
+        <If when={showSpinner()} else={
+          <Glyph name={ctrl.toggleIcon()} size={14} tone={ctrl.isPlaying()?'action':'action-soft'} animate={false}/>
+        }>
+          <Spinner size={14} tone={ctrl.isPlaying()?'action':'action-soft'}/>
+        </If>
+      </Button>
+      <View class="flex-1" style={{minWidth:0}}>
+        <View class="flex-row items-center gap-1" style={{minWidth:0}}>
+          <View style={{flexShrink:0}}>
+            <Glyph name="audio" size={12} tone="muted" animate={false}/>
+          </View>
+          <Text class={`flex-1 ${typeClass.caption} font-medium text-foreground`}
+            style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {p.model().name}
+          </Text>
+        </View>
+        <View class="flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+          <Text class={`${typeClass.micro} text-muted-foreground`}
+            style={{...tabular,minWidth:0,flexShrink:1,numberOfLines:1,textOverflow:'ellipsis'}}>
+            {ctrl.statusCaption() || p.model().metaLabel}
+          </Text>
+          <Text class={`${typeClass.micro} text-muted-foreground`} style={{...tabular,flexShrink:0}}>
+            {ctrl.timeLabel()}
+          </Text>
+        </View>
+      </View>
+    </View>
+    <Slider
+      testID={'message-audio-slider-'+cardId()}
+      value={ctrl.sliderValue()}
+      min={0}
+      max={ctrl.sliderMax()}
+      step={0}
+      disabled={!ctrl.canSeek()}
+      accessibilityLabel={'调整音频进度 '+p.model().name}
+      onChange={e=>ctrl.onSeekChange(e.value)}
+      onChangeEnd={e=>ctrl.onSeekEnd(e.value)}
+      class="w-full"
+      trackClass={p.compact()?'h-7 justify-center':'h-5 justify-center'}
+      indicatorClass="h-1 rounded-full bg-muted-foreground/20"
+      rangeClass="rounded-full bg-primary"
+      thumbClass={'rounded-full bg-primary '+(p.compact()?'w-3.5 h-3.5 ':'w-3 h-3 ')+'disabled:opacity-0 '+focusRingClass}
+    />
+    <If when={ctrl.isError() || ctrl.isUnavailable()}>
+      <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+        <Text
+          accessibilityLiveRegion="polite"
+          class={`flex-1 ${typeClass.micro} ${ctrl.isError()?'text-destructive':'text-muted-foreground'}`}
+          style={{minWidth:0}}>
+          {ctrl.errorMessage()}
+        </Text>
+        <If when={ctrl.isError()}>
+          <Action variant="ghost" size="sm" compact centered touch={p.compact()} label="重试" onPress={ctrl.retry}/>
+        </If>
+      </View>
+    </If>
+  </View>;
+}
+
+/** Renders a message's image grid, video cards, inline audio players, and non-media file pills. */
 export function MessageAttachments(p:{
   repo:RepoStore;
   message:()=>RepoMessage;
@@ -449,7 +634,13 @@ export function MessageAttachments(p:{
   const attachments=computed(()=>p.repo.messageAttachments(p.message()));
   const partitioned=computed(()=>partitionMessageAttachments(attachments()));
   const images=computed(()=>partitioned().images);
+  const videoModels=computed(()=>buildMessageMediaModels(partitioned().videos,'video'));
+  const audioModels=computed(()=>buildMessageMediaModels(partitioned().audios,'audio'));
   const fileEntries=computed(()=>partitioned().files.map((item,index)=>({key:tileKey(item.path,index),item})));
+  const messageScope=computed<MessagePreviewScope|undefined>(()=>{
+    const req=p.message().requirement;
+    return req?{requirement:req}:undefined;
+  });
 
   const gridLayout=computed(()=>computeMediaGridLayout(images(),p.availableWidth(),{
     compact:p.compact(),
@@ -462,20 +653,17 @@ export function MessageAttachments(p:{
   const messageKey=()=>String(p.message().id??p.message().clientId??'');
   const idSuffix=()=>messageKey()?'-'+messageKey():'';
   const hasBody=()=>!!p.message().content;
-  const hasAttachments=()=>images().length>0 || fileEntries().length>0;
+  const hasAttachments=()=>images().length>0 || videoModels().length>0 || audioModels().length>0 || fileEntries().length>0;
   const topGap=()=>hasBody()?(p.outgoing()?space.sm:space.xs):0;
 
   function openMessageImagePreview(index:number){
-    const list=images();
-    if(index<0 || index>=list.length)return;
-    const msgPreviews=p.repo.messagePreviews();
-    const draftPreviews=p.repo.imagePreviews();
-    const previewImages:PreviewImage[]=list.map(a=>({
-      name:a.name,
-      path:a.path,
-      thumbnail:msgPreviews[a.path]??draftPreviews[a.path]
-    }));
-    p.onPreview(previewImages,index);
+    const req=buildMessageImagePreviewRequest(images(),index,p.repo.messagePreviews(),p.repo.imagePreviews());
+    if(req)p.onPreview(req.images,req.initialIndex);
+  }
+
+  function openMessageVideoPreview(index:number){
+    const req=buildMessageMediaPreviewRequest(partitioned().videos,index,'video',messageScope());
+    if(req)p.onPreview(req.images,req.initialIndex);
   }
 
   return <If when={hasAttachments()}>
@@ -582,6 +770,52 @@ export function MessageAttachments(p:{
             </If>
           </View>;
         }}
+      </If>
+      <If when={videoModels().length>0}>
+        <View
+          testID={'message-video-attachments'+idSuffix()}
+          class="flex-row flex-wrap items-start gap-2"
+          style={{
+            alignSelf:p.outgoing()?'flex-end':'flex-start',
+            justifyContent:p.outgoing()?'flex-end':'flex-start',
+            maxWidth:'100%',
+            minWidth:0
+          }}>
+          <Each of={videoModels()} key={entry=>entry.key}>{entry=>
+            <MessageVideoCard
+              model={entry}
+              messageKey={messageKey}
+              outgoing={p.outgoing}
+              compact={p.compact}
+              maxWidth={p.availableWidth}
+              onPress={openMessageVideoPreview}
+              onLongPress={p.onLongPress}
+            />
+          }</Each>
+        </View>
+      </If>
+      <If when={audioModels().length>0}>
+        <View
+          testID={'message-audio-attachments'+idSuffix()}
+          style={{
+            alignSelf:p.outgoing()?'flex-end':'flex-start',
+            gap:space.sm,
+            maxWidth:'100%',
+            minWidth:0
+          }}>
+          <Each of={audioModels()} key={entry=>entry.key}>{entry=>
+            <MessageAudioCard
+              model={entry}
+              messageKey={messageKey}
+              repo={p.repo}
+              scope={messageScope}
+              outgoing={p.outgoing}
+              compact={p.compact}
+              maxWidth={p.availableWidth}
+              onLongPress={p.onLongPress}
+            />
+          }</Each>
+        </View>
       </If>
       <If when={fileEntries().length>0}>
         <View

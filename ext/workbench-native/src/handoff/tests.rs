@@ -84,7 +84,7 @@ fn export_and_receive_session_preserve_message_timing_fields_and_nulls() -> Resu
         Ok(())
     })?;
 
-    let (pkg, _, _) = export_session_package(&st_a, &root_a, "s-timing")?;
+    let pkg = export_session_package(&st_a, &root_a, "s-timing")?.package;
     assert!(!pkg.to_string().contains("outbound-thread"));
     assert!(!pkg.to_string().contains("local-turn"));
     let exported = pkg["messages"].as_array().unwrap();
@@ -353,7 +353,7 @@ fn handoff_exports_and_restores_board_post_files_and_merges_active_repo_memories
         Ok(())
     })?;
 
-    let (pkg, _, _) = export_session_package(&st_a, &root_a, "s-handoff")?;
+    let pkg = export_session_package(&st_a, &root_a, "s-handoff")?.package;
     assert_eq!(pkg["boardPostFiles"].as_array().unwrap().len(), 2);
     let exported_memories = pkg["repoMemories"].as_array().unwrap();
     assert_eq!(exported_memories.len(), 4);
@@ -790,7 +790,7 @@ fn handoff_exports_and_restores_capsule_observations_with_remapping_and_legacy_c
         Ok((11_i64, 12_i64, p1.id, p2.id, tl_verify))
     })?;
 
-    let (pkg, _, _) = export_session_package(&st_a, &root_a, rid)?;
+    let pkg = export_session_package(&st_a, &root_a, rid)?.package;
     assert_eq!(pkg["sessionCapsule"]["version"], 2);
     assert_eq!(pkg["sessionCapsule"]["source"], "prefixed_handoff");
     // Only active observations (5) are exported; superseded p1 observation is excluded.

@@ -6,10 +6,48 @@ export function recommendationForOption(question:ChoiceQuestion,index:number){
 }
 
 export function isImageFilename(name:string){return /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(name);}
+export function isAudioFilename(name:string){return /\.(?:mp3|wav|m4a|aac|ogg|opus|flac)$/i.test(name);}
+export function isVideoFilename(name:string){return /\.(?:mp4|m4v|webm|mov|mkv)$/i.test(name);}
+export function isMediaFilename(name:string){return isAudioFilename(name) || isVideoFilename(name);}
+
+export type MediaKind='audio'|'video';
+
+const MEDIA_MIME_BY_EXT:Record<string,string>={
+  mp3:'audio/mpeg',
+  wav:'audio/wav',
+  m4a:'audio/mp4',
+  aac:'audio/aac',
+  ogg:'audio/ogg',
+  opus:'audio/opus',
+  flac:'audio/flac',
+  mp4:'video/mp4',
+  m4v:'video/mp4',
+  webm:'video/webm',
+  mov:'video/quicktime',
+  mkv:'video/x-matroska'
+};
+
+export function mediaMimeForFilename(name:string):string|undefined{
+  const dot=name.lastIndexOf('.');
+  if(dot<0 || dot===name.length-1)return undefined;
+  return MEDIA_MIME_BY_EXT[name.slice(dot+1).toLowerCase()];
+}
+
+export function mediaKindFor(name:string,mime?:string|null):MediaKind|null{
+  const lowerMime=mime?.trim().toLowerCase()??'';
+  if(lowerMime.startsWith('video/'))return 'video';
+  if(lowerMime.startsWith('audio/'))return 'audio';
+  if(isVideoFilename(name))return 'video';
+  if(isAudioFilename(name))return 'audio';
+  return null;
+}
+
 export const mobileUploadPrefix='mobile-upload/';
 export const repoFilePrefix='repo-file:';
 export const ATTACHMENT_MAX_FILE_BYTES=8*1024*1024;
 export const ATTACHMENT_MAX_TOTAL_BYTES=32*1024*1024;
+export const ATTACHMENT_MAX_MEDIA_FILE_BYTES=50*1024*1024;
+export const ATTACHMENT_MAX_MEDIA_TOTAL_BYTES=128*1024*1024;
 export const ATTACHMENT_MAX_FILES=16;
 
 export type ParsedMobileUploadRef={
@@ -52,6 +90,8 @@ export type ParsedRepoFileRef={
   bytes:number;
   name:string;
   isImage:boolean;
+  isAudio:boolean;
+  isVideo:boolean;
   legacy:boolean;
 };
 
@@ -60,11 +100,11 @@ export function parseRepoFileRef(path:string):ParsedRepoFileRef|null{
   const rest=path.slice(repoFilePrefix.length);
   if(!rest)return null;
   if(rest.startsWith('legacy/') || rest.startsWith('legacy:')){
-    return {id:rest,canonicalPath:path,bytes:0,name:path,isImage:false,legacy:true};
+    return {id:rest,canonicalPath:path,bytes:0,name:path,isImage:false,isAudio:false,isVideo:false,legacy:true};
   }
   const firstSlash=rest.indexOf('/');
   if(firstSlash<0){
-    return {id:rest,canonicalPath:repoFilePrefix+rest,bytes:0,name:repoFilePrefix+rest,isImage:false,legacy:false};
+    return {id:rest,canonicalPath:repoFilePrefix+rest,bytes:0,name:repoFilePrefix+rest,isImage:false,isAudio:false,isVideo:false,legacy:false};
   }
   const id=rest.slice(0,firstSlash);
   if(!id)return null;
@@ -72,19 +112,33 @@ export function parseRepoFileRef(path:string):ParsedRepoFileRef|null{
   const secondSlash=afterId.indexOf('/');
   if(secondSlash<0){
     const fallbackName=afterId || (repoFilePrefix+id);
-    return {id,canonicalPath:repoFilePrefix+id,bytes:0,name:fallbackName,isImage:isImageFilename(fallbackName),legacy:false};
+    return {
+      id,
+      canonicalPath:repoFilePrefix+id,
+      bytes:0,
+      name:fallbackName,
+      isImage:isImageFilename(fallbackName),
+      isAudio:isAudioFilename(fallbackName),
+      isVideo:isVideoFilename(fallbackName),
+      legacy:false
+    };
   }
   const sizeToken=afterId.slice(0,secondSlash);
   const imgFlag=sizeToken.endsWith(':img');
-  const rawBytes=Number(imgFlag?sizeToken.slice(0,-4):sizeToken);
+  const audFlag=sizeToken.endsWith(':aud');
+  const vidFlag=sizeToken.endsWith(':vid');
+  const rawBytes=Number((imgFlag || audFlag || vidFlag)?sizeToken.slice(0,-4):sizeToken);
   const bytes=Number.isFinite(rawBytes) && rawBytes>=0?Math.floor(rawBytes):0;
   const name=afterId.slice(secondSlash+1) || (repoFilePrefix+id);
+  const hasExplicitTag=imgFlag || audFlag || vidFlag;
   return {
     id,
     canonicalPath:repoFilePrefix+id,
     bytes,
     name,
-    isImage:imgFlag || isImageFilename(name),
+    isImage:imgFlag || (!hasExplicitTag && isImageFilename(name)),
+    isAudio:audFlag || (!hasExplicitTag && isAudioFilename(name)),
+    isVideo:vidFlag || (!hasExplicitTag && isVideoFilename(name)),
     legacy:false
   };
 }
@@ -104,8 +158,20 @@ export function formatRepoFileDraftPath(path:string,name:string,bytes?:number,mi
   if(!parsed || parsed.legacy)return path;
   const cleaned=(name.split(/[\\/]/).pop() || name).trim() || parsed.id;
   const safeBytes=typeof bytes==='number' && Number.isFinite(bytes) && bytes>=0?Math.floor(bytes):parsed.bytes;
-  const needImgFlag=!!mime?.startsWith('image/') && !isImageFilename(cleaned);
-  return repoFilePrefix+parsed.id+'/'+safeBytes+(needImgFlag?':img':'')+'/'+cleaned;
+  const lowerMime=mime?.trim().toLowerCase()??'';
+  let tag='';
+  if(lowerMime.startsWith('image/')){
+    if(!isImageFilename(cleaned))tag=':img';
+  }else if(lowerMime.startsWith('audio/')){
+    if(!isAudioFilename(cleaned))tag=':aud';
+  }else if(lowerMime.startsWith('video/')){
+    if(!isVideoFilename(cleaned))tag=':vid';
+  }else if(!lowerMime){
+    if(parsed.isImage && !isImageFilename(cleaned))tag=':img';
+    else if(parsed.isAudio && !isAudioFilename(cleaned))tag=':aud';
+    else if(parsed.isVideo && !isVideoFilename(cleaned))tag=':vid';
+  }
+  return repoFilePrefix+parsed.id+'/'+safeBytes+tag+'/'+cleaned;
 }
 
 export function draftAttachmentName(path:string):string{
@@ -141,26 +207,41 @@ export function remainingAttachmentSlots(attached:readonly string[]):number{
   return Math.max(0,ATTACHMENT_MAX_FILES-attached.length);
 }
 
-export type AttachmentQuotaError='count'|'file_size'|'total_size';
+export type AttachmentQuotaItem=number|{size:number;name?:string;mime?:string;media?:boolean};
+export type AttachmentQuotaError='count'|'file_size'|'media_file_size'|'total_size'|'media_total_size';
 
 export function checkAttachmentBatchQuota(
   attached:readonly string[],
-  incomingSizes:readonly number[]
+  incoming:readonly AttachmentQuotaItem[]
 ):AttachmentQuotaError|null{
-  if(incomingSizes.length>remainingAttachmentSlots(attached))return 'count';
+  if(incoming.length>remainingAttachmentSlots(attached))return 'count';
+  let hasMedia=attached.some(isDraftMediaAttachment);
   let incomingTotal=0;
-  for(const size of incomingSizes){
-    if(!Number.isFinite(size) || size<0 || size>ATTACHMENT_MAX_FILE_BYTES)return 'file_size';
+  for(const item of incoming){
+    const size=typeof item==='number'?item:item.size;
+    const isMedia=typeof item==='number'
+      ? false
+      : (item.media ?? (mediaKindFor(item.name??'',item.mime)!==null));
+    if(isMedia)hasMedia=true;
+    const maxSingle=isMedia?ATTACHMENT_MAX_MEDIA_FILE_BYTES:ATTACHMENT_MAX_FILE_BYTES;
+    if(!Number.isFinite(size) || size<0 || size>maxSingle){
+      return isMedia?'media_file_size':'file_size';
+    }
     incomingTotal+=size;
   }
   const previous=attachedBytes(attached);
-  if(!Number.isFinite(previous) || previous+incomingTotal>ATTACHMENT_MAX_TOTAL_BYTES)return 'total_size';
+  const maxTotal=hasMedia?ATTACHMENT_MAX_MEDIA_TOTAL_BYTES:ATTACHMENT_MAX_TOTAL_BYTES;
+  if(!Number.isFinite(previous) || previous+incomingTotal>maxTotal){
+    return hasMedia?'media_total_size':'total_size';
+  }
   return null;
 }
 
 export function attachmentQuotaErrorMessage(error:AttachmentQuotaError):string{
   if(error==='count')return `最多支持添加 ${ATTACHMENT_MAX_FILES} 个附件，请先移除部分附件`;
   if(error==='file_size')return `单个附件不能超过 ${ATTACHMENT_MAX_FILE_BYTES/(1024*1024)} MB`;
+  if(error==='media_file_size')return `单个音视频附件不能超过 ${ATTACHMENT_MAX_MEDIA_FILE_BYTES/(1024*1024)} MB`;
+  if(error==='media_total_size')return `附件总大小不能超过 ${ATTACHMENT_MAX_MEDIA_TOTAL_BYTES/(1024*1024)} MB，请减少附件后重试`;
   return `附件总大小不能超过 ${ATTACHMENT_MAX_TOTAL_BYTES/(1024*1024)} MB，请减少附件后重试`;
 }
 
@@ -170,6 +251,37 @@ export function isDraftImageAttachment(path:string):boolean{
     if(parsed && !parsed.legacy)return parsed.isImage;
   }
   return isImageFilename(draftAttachmentName(path));
+}
+
+export function isDraftAudioAttachment(path:string):boolean{
+  if(path.startsWith(repoFilePrefix)){
+    const parsed=parseRepoFileRef(path);
+    if(parsed && !parsed.legacy)return parsed.isAudio;
+  }
+  return isAudioFilename(draftAttachmentName(path));
+}
+
+export function isDraftVideoAttachment(path:string):boolean{
+  if(path.startsWith(repoFilePrefix)){
+    const parsed=parseRepoFileRef(path);
+    if(parsed && !parsed.legacy)return parsed.isVideo;
+  }
+  return isVideoFilename(draftAttachmentName(path));
+}
+
+export function isDraftMediaAttachment(path:string):boolean{
+  return isDraftAudioAttachment(path) || isDraftVideoAttachment(path);
+}
+
+export function formatAttachmentBytes(bytes:number):string{
+  if(!Number.isFinite(bytes) || bytes<0)return '';
+  if(bytes<1024)return `${Math.floor(bytes)} B`;
+  if(bytes<1024*1024){
+    const kb=bytes/1024;
+    return `${kb<10?kb.toFixed(1).replace(/\.0$/,''):Math.round(kb)} KB`;
+  }
+  const mb=bytes/(1024*1024);
+  return `${mb>=100?Math.round(mb):mb.toFixed(1).replace(/\.0$/,'')} MB`;
 }
 
 export function releasePreviewUrl(uri:string|null|undefined){

@@ -105,14 +105,17 @@ fn register_current_host_runtime() {
     }
 }
 
-fn service(dir: Option<PathBuf>) -> Result<Arc<State>> {
+fn service(dir: Option<PathBuf>, cache: Option<PathBuf>) -> Result<Arc<State>> {
     if let Some(s) = SERVICE.get() {
+        s.configure_nsh_dirs(dir, cache);
         return Ok(s.clone());
     }
     let _guard = INIT.lock().expect("initialization lock poisoned");
     if let Some(s) = SERVICE.get() {
+        s.configure_nsh_dirs(dir, cache);
         return Ok(s.clone());
     }
+    let nsh_dir = dir.clone();
     let path = match std::env::var_os("WORKBENCH_STATE")
         .map(PathBuf::from)
         .or(dir)
@@ -125,6 +128,7 @@ fn service(dir: Option<PathBuf>) -> Result<Arc<State>> {
         }
     };
     let s = State::open(&path)?;
+    s.configure_nsh_dirs(nsh_dir, cache);
     s.set_peer_transport(Arc::new(GatewayPeerTransport));
     register_current_host_runtime();
     crate::gateway::start(s.clone());
@@ -460,13 +464,15 @@ fn anyhow_error(e: anyhow::Error) -> JsError {
 }
 
 async fn bridge_state() -> Result<Arc<State>, JsError> {
+    let dir = data_dir();
+    let cache = nsh_core::cache_dir();
     if let Some(st) = SERVICE.get() {
+        st.configure_nsh_dirs(dir, cache);
         register_current_host_runtime();
         return Ok(st.clone());
     }
-    let dir = data_dir();
     register_current_host_runtime();
-    blocking(move || service(dir))
+    blocking(move || service(dir, cache))
         .await
         .map_err(error)?
         .map_err(anyhow_error)
@@ -934,9 +940,10 @@ impl Workbench {
     /// Saves pasted image bytes on the blocking pool and returns a JS value directly.
     pub async fn paste_image_value(bytes: Vec<u8>, max_dimension: u32) -> Result<Value, JsError> {
         let dir = data_dir();
+        let cache = nsh_core::cache_dir();
         register_current_host_runtime();
         blocking(move || -> Result<Value> {
-            let st = service(dir)?;
+            let st = service(dir, cache)?;
             files::save_bytes(&st, &bytes, max_dimension)
         })
         .await
@@ -954,8 +961,9 @@ impl Workbench {
             return Ok(None);
         }
         let dir = data_dir();
+        let cache = nsh_core::cache_dir();
         register_current_host_runtime();
-        blocking(move || save_picked_image_with(blob, max_dimension, || service(dir)))
+        blocking(move || save_picked_image_with(blob, max_dimension, || service(dir, cache)))
             .await
             .map_err(error)?
             .map_err(anyhow_error)
@@ -1081,9 +1089,10 @@ impl Workbench {
     /// Reads aggregate progress after a pushed change.
     pub async fn activity() -> Result<Activity, JsError> {
         let dir = data_dir();
+        let cache = nsh_core::cache_dir();
         register_current_host_runtime();
         blocking(move || -> Result<Activity> {
-            let st = service(dir)?;
+            let st = service(dir, cache)?;
             let active = st.active() as u32;
             st.read_snapshot(|db| {
                 Ok(db.query_row(

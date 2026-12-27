@@ -76,7 +76,12 @@ impl PeerPool {
             bail!("远端 PC 当前离线");
         }
 
-        match time::timeout(RPC_TIMEOUT, reply_rx).await {
+        let rpc_timeout = if route == "/attachments/media" {
+            MEDIA_RPC_TIMEOUT
+        } else {
+            RPC_TIMEOUT
+        };
+        match time::timeout(rpc_timeout, reply_rx).await {
             Ok(Ok(Ok(val))) => {
                 if !self.is_shutdown()
                     && let Some(key) = cache_key
@@ -144,6 +149,14 @@ impl PeerPool {
             .context("未找到已配对的远端 PC")?;
         let call_id = random_hex(16)?;
         let (reply_tx, reply_rx) = oneshot::channel();
+        let upload_timeout = if bytes.len() > crate::uploads::MAX_FILE_BYTES
+            || route == "/attachments/upload"
+            || route.starts_with("/handoff/")
+        {
+            MEDIA_RPC_TIMEOUT
+        } else {
+            RPC_TIMEOUT
+        };
         sender
             .send(WorkerCall::BinaryUpload {
                 id: call_id,
@@ -154,7 +167,7 @@ impl PeerPool {
             })
             .await
             .map_err(|_| anyhow!("远端 PC 当前离线"))?;
-        time::timeout(RPC_TIMEOUT, reply_rx)
+        time::timeout(upload_timeout, reply_rx)
             .await
             .context("远端 PC 上传超时")?
             .context("远端 PC 连接已关闭")?
@@ -187,7 +200,8 @@ impl PeerPool {
         let prepared = tokio::task::spawn_blocking(move || -> Result<Vec<PreparedUpload>> {
             use base64::Engine as _;
             let mut out = Vec::with_capacity(path_strings.len());
-            let mut total_bytes = 0usize;
+            let mut total_bytes: i64 = 0;
+            let mut has_media = false;
             for p_str in path_strings {
                 if p_str.is_empty() {
                     continue;
@@ -196,24 +210,54 @@ impl PeerPool {
                 let meta = std::fs::metadata(&path)
                     .with_context(|| format!("无法读取本地文件 {}", path.display()))?;
                 ensure!(meta.is_file(), "不是普通文件: {}", path.display());
-                ensure!(
-                    meta.len() <= 8 * 1024 * 1024,
-                    "单个附件超过 8 MiB: {}",
-                    path.display()
-                );
-                let bytes = std::fs::read(&path)
-                    .with_context(|| format!("读取文件失败 {}", path.display()))?;
-                total_bytes = total_bytes.saturating_add(bytes.len());
-                ensure!(total_bytes <= 32 * 1024 * 1024, "单次附件总大小超过 32 MiB");
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .filter(|n| !n.is_empty())
                     .context("文件名无效")?
                     .to_owned();
-                let mime = crate::files::image_mime(std::path::Path::new(&name))
-                    .unwrap_or("text/plain")
-                    .to_owned();
+                let name_path = std::path::Path::new(&name);
+                let is_media = crate::files::media_mime(name_path).is_some();
+                let max_single = if is_media {
+                    crate::uploads::MAX_MEDIA_FILE_BYTES
+                } else {
+                    crate::uploads::MAX_FILE_BYTES
+                };
+                ensure!(
+                    meta.len() <= max_single as u64,
+                    "{}: {}",
+                    if is_media {
+                        "单个媒体附件超过 50 MiB"
+                    } else {
+                        "单个附件超过 8 MiB"
+                    },
+                    path.display()
+                );
+                let mime = if is_media {
+                    has_media = true;
+                    crate::files::validate_media_file(&path, name_path)?.to_owned()
+                } else {
+                    crate::files::image_mime(name_path)
+                        .unwrap_or("text/plain")
+                        .to_owned()
+                };
+                let bytes = std::fs::read(&path)
+                    .with_context(|| format!("读取文件失败 {}", path.display()))?;
+                ensure!(
+                    bytes.len() <= max_single,
+                    "{}: {}",
+                    if is_media {
+                        "单个媒体附件超过 50 MiB"
+                    } else {
+                        "单个附件超过 8 MiB"
+                    },
+                    path.display()
+                );
+                total_bytes = total_bytes.saturating_add(i64::try_from(bytes.len())?);
+                ensure!(
+                    total_bytes <= crate::uploads::MAX_MEDIA_TOTAL_BYTES,
+                    "单次附件总大小超过 128 MiB"
+                );
                 let data_url = mime.starts_with("image/").then(|| {
                     format!(
                         "data:{mime};base64,{}",
@@ -227,6 +271,14 @@ impl PeerPool {
                     data_url,
                 });
             }
+            ensure!(
+                total_bytes <= crate::uploads::max_total_bytes(has_media),
+                if has_media {
+                    "单次附件总大小超过 128 MiB"
+                } else {
+                    "单次附件总大小超过 32 MiB"
+                }
+            );
             Ok(out)
         })
         .await??;

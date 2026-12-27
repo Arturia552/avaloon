@@ -320,7 +320,7 @@ impl ClientInboundQueue {
 
 enum ClientDecodedInbound {
     Json(Value),
-    BinaryRpcResponse { id: String, binary_base64: String },
+    BinaryRpcResponse { id: String, payload: Vec<u8> },
 }
 
 enum ClientInboundStage1 {
@@ -455,7 +455,7 @@ fn run_client_inbound_stage1(
                 BinaryInboundStage1::Decoded(BinaryPayload::RpcResponse { id, payload }) => Ok(
                     ClientInboundStage1::Decoded(ClientDecodedInbound::BinaryRpcResponse {
                         id,
-                        binary_base64: base64_encode(&payload),
+                        payload,
                     }),
                 ),
                 BinaryInboundStage1::Decoded(BinaryPayload::RpcRequest { .. }) => {
@@ -1244,10 +1244,7 @@ async fn drive_active_link(
                                         id,
                                         payload,
                                     }) => Ok(ClientInboundStage1::Decoded(
-                                        ClientDecodedInbound::BinaryRpcResponse {
-                                            id,
-                                            binary_base64: base64_encode(&payload),
-                                        },
+                                        ClientDecodedInbound::BinaryRpcResponse { id, payload },
                                     )),
                                     BinaryInboundStage1::Decoded(BinaryPayload::RpcRequest { .. }) => {
                                         bail!("无效业务响应")
@@ -1514,10 +1511,7 @@ async fn apply_client_inbound_stage1(
                             match payload {
                                 BinaryPayload::Json(msg) => Ok(ClientDecodedInbound::Json(msg)),
                                 BinaryPayload::RpcResponse { id, payload } => {
-                                    Ok(ClientDecodedInbound::BinaryRpcResponse {
-                                        id,
-                                        binary_base64: base64_encode(&payload),
-                                    })
+                                    Ok(ClientDecodedInbound::BinaryRpcResponse { id, payload })
                                 }
                                 BinaryPayload::RpcRequest { .. } => bail!("无效业务响应"),
                             }
@@ -1570,11 +1564,48 @@ async fn apply_client_decoded_inbound(
             )
             .await;
         }
-        ClientDecodedInbound::BinaryRpcResponse { id, binary_base64 } => {
+        ClientDecodedInbound::BinaryRpcResponse { id, payload } => {
             if let Some(done) = in_flight.remove(&id) {
-                let _ = done.reply.send(Ok(json!({
-                    "binaryBase64": binary_base64,
-                })));
+                let is_media = matches!(
+                    &done.payload,
+                    PendingRequestPayload::Json { route, .. } if route == "/attachments/media"
+                );
+                if is_media {
+                    let st = Arc::clone(st);
+                    let reply = done.reply;
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || -> Result<Value> {
+                            let (mime, raw_bytes) = crate::files::unpack_binary_media(&payload)?;
+                            let (_, url) =
+                                crate::files::cache_media_preview_bytes(&st, mime, raw_bytes)?;
+                            Ok(json!({
+                                "mime": mime,
+                                "bytes": i64::try_from(raw_bytes.len())?,
+                                "url": url,
+                            }))
+                        })
+                        .await
+                        .map_err(|e| anyhow!("写入媒体预览缓存任务异常: {e}"))
+                        .and_then(|inner| inner);
+                        let _ = reply.send(res);
+                    });
+                } else {
+                    let reply = done.reply;
+                    if chunks::should_offload_bytes(payload.len()) {
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                json!({ "binaryBase64": base64_encode(&payload) })
+                            })
+                            .await
+                            .map_err(|e| anyhow!("编码二进制响应任务异常: {e}"));
+                            let _ = reply.send(res);
+                        });
+                    } else {
+                        let _ = reply.send(Ok(json!({
+                            "binaryBase64": base64_encode(&payload),
+                        })));
+                    }
+                }
             }
         }
     }

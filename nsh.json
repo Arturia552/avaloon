@@ -16,6 +16,13 @@
       ]
     },
     "notifications": true,
+    "fs": {
+      "read": [
+        "${dataDir}/media-files",
+        "${dataDir}/uploaded-files",
+        "${cacheDir}/media-preview"
+      ]
+    },
     "audio": true,
     "clipboard": true,
     "picker": true,

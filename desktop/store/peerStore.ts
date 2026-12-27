@@ -1,8 +1,9 @@
 import {batch,cleanup,computed,Picker,signal,Storage,untracked} from 'nsh';
 import {
-  ATTACHMENT_MAX_FILE_BYTES,attachmentQuotaErrorMessage,base64ToBytes,bytesToBase64,canonicalRepoFilePath,
-  checkAttachmentBatchQuota,formatMobileUploadPath,isImageFilename,isReusableRepoFile,mobileUploadHandle,
-  mobileUploadPrefix,remainingAttachmentSlots,repoFilePrefix,sniffImageFormat
+  ATTACHMENT_MAX_FILE_BYTES,ATTACHMENT_MAX_MEDIA_FILE_BYTES,attachmentQuotaErrorMessage,base64ToBytes,
+  bytesToBase64,canonicalRepoFilePath,checkAttachmentBatchQuota,formatMobileUploadPath,isImageFilename,
+  isReusableRepoFile,mediaKindFor,mediaMimeForFilename,mobileUploadHandle,mobileUploadPrefix,
+  remainingAttachmentSlots,repoFilePrefix,sniffImageFormat
 } from '../../shared/chat';
 import type {
   HandoffTargetOptions,HandoffTransferResponse,PeerLinkMode,PeerRole,PeersListResponse,RemotePeerSummary
@@ -181,10 +182,21 @@ export function createScopedPeerRequest(peerId:string,baseRequest:RequestFn):Req
       const attached=(body as {attached?:string[]}).attached??[];
       const remaining=remainingAttachmentSlots(attached);
       if(remaining<=0)throw new RequestRejected(attachmentQuotaErrorMessage('count'));
-      const picked=await Picker.pickFiles({multiple:true,limit:remaining,maxSize:ATTACHMENT_MAX_FILE_BYTES});
+      const picked=await Picker.pickFiles({multiple:true,limit:remaining,maxSize:ATTACHMENT_MAX_MEDIA_FILE_BYTES});
       options?.signal?.throwIfAborted();
-      const files=picked.map(item=>item?.file).filter((file):file is NonNullable<typeof file>=>!!file);
-      const quotaError=checkAttachmentBatchQuota(attached,files.map(file=>file.size));
+      const files:NonNullable<(typeof picked)[number]['file']>[]=[];
+      for(const item of picked){
+        if(!item)continue;
+        if(!item.file){
+          const isMedia=mediaKindFor(item.name,item.type)!==null;
+          throw new RequestRejected(attachmentQuotaErrorMessage(isMedia?'media_file_size':'file_size'));
+        }
+        files.push(item.file);
+      }
+      const quotaError=checkAttachmentBatchQuota(
+        attached,
+        files.map(file=>({size:file.size,name:file.name,mime:file.type}))
+      );
       if(quotaError)throw new RequestRejected(attachmentQuotaErrorMessage(quotaError));
       const paths:string[]=[];
       const previews:Record<string,string>={};
@@ -193,7 +205,7 @@ export function createScopedPeerRequest(peerId:string,baseRequest:RequestFn):Req
         options?.onUploadProgress?.(idx+1,files.length);
         const bytes=new Uint8Array(await file.arrayBuffer());
         options?.signal?.throwIfAborted();
-        const mime=file.type || (isImageFilename(file.name)?'image/png':'text/plain');
+        const mime=file.type || mediaMimeForFilename(file.name) || (isImageFilename(file.name)?'image/png':'text/plain');
         const isImage=(mime.startsWith('image/') || isImageFilename(file.name)) && bytes.length>0;
         const [uploaded,thumb]=await Promise.all([
           uploadBytes<{handle:string}>('/attachments/upload',{name:file.name,mime},bytes,options),
@@ -249,6 +261,24 @@ export function createScopedPeerRequest(peerId:string,baseRequest:RequestFn):Req
         ...(requirement?{requirement}:{})
       };
       if(pathValue?.startsWith(mobileUploadPrefix)){
+        nextBody={handle:remoteUploadHandle(pathValue),...scope};
+      }else if(pathValue?.startsWith(repoFilePrefix)){
+        nextBody={path:canonicalRepoFilePath(pathValue),...scope};
+      }else if(pathValue){
+        nextBody={path:canonicalAttachmentPath(pathValue),...scope};
+      }
+    }else if(route==='/attachments/media'){
+      const {path:pathValue,handle,binary,root,requirement}=body as {
+        path?:string;handle?:string;binary?:boolean;root?:string;requirement?:string;
+      };
+      const scope={
+        binary:binary??true,
+        ...(root?{root}:{}),
+        ...(requirement?{requirement}:{})
+      };
+      if(handle){
+        nextBody={handle,...scope};
+      }else if(pathValue?.startsWith(mobileUploadPrefix)){
         nextBody={handle:remoteUploadHandle(pathValue),...scope};
       }else if(pathValue?.startsWith(repoFilePrefix)){
         nextBody={path:canonicalRepoFilePath(pathValue),...scope};

@@ -914,10 +914,23 @@ pub fn request_response_with_conn(
         let dispatched = bridge::dispatch_with_conn(st, route, &body, Some(device.id), conn_id)?;
         return Ok(Response::Json(dispatched));
     }
-    let (grant, upload_image, preview_local_file) = st.read_snapshot(|db| {
+    enum RemoteMediaSource {
+        StagedFile {
+            name: String,
+            mime: String,
+            path: std::path::PathBuf,
+        },
+        RepoDiskBlob {
+            name: String,
+            mime: String,
+            content: String,
+        },
+    }
+    let (grant, upload_image, preview_local_file, remote_media) = st.read_snapshot(|db| {
         let grant = authorize_grant(db, device)?;
         ensure!(body.is_object(), "请求格式无效");
         let mut preview_local = None;
+        let mut remote_media = None;
         match route {
             "/projects" => {}
             "/agent-options" => {
@@ -1133,20 +1146,108 @@ pub fn request_response_with_conn(
                 if body.get("handle").is_some() {
                     let img =
                         crate::uploads::read_image(db, st, device.id, field(&body, "handle")?)?;
-                    return Ok((grant, Some(img), None));
+                    return Ok((grant, Some(img), None, None));
                 }
                 if let AuthorizedPreview::LocalFile(local) = authorized_preview_path(db, st, &body)?
                 {
                     preview_local = Some(local);
                 }
             }
+            "/attachments/media" => {
+                ensure!(
+                    binary && body["binary"] == true,
+                    "远端媒体播放需要二进制传输通道"
+                );
+                if let Some(handle) = crate::files::optional_non_empty_str(&body, "handle")? {
+                    let (name, mime, _size, path) =
+                        crate::uploads::read_media(db, st, device.id, handle)?;
+                    return Ok((
+                        grant,
+                        None,
+                        None,
+                        Some(RemoteMediaSource::StagedFile { name, mime, path }),
+                    ));
+                }
+                let raw_path = field(&body, "path")?;
+                let Some(fid) = raw_path.strip_prefix(crate::uploads::REPO_FILE_PREFIX) else {
+                    bail!("远端禁止读取任意本地媒体路径");
+                };
+                ensure!(!fid.is_empty(), "仓库附件标识无效");
+                let req_root = match crate::files::optional_non_empty_str(&body, "root")? {
+                    Some(r) => Some(authorized_root(db, r)?),
+                    None => None,
+                };
+                let req_session = crate::files::optional_non_empty_str(&body, "requirement")?;
+                if let (Some(r), Some(sid)) = (req_root.as_deref(), req_session) {
+                    authorize_session(db, r, sid)?;
+                }
+                let (name, mime, content, file_root, file_session): (
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                ) = if let Some(row) = db
+                    .query_row(
+                        "SELECT f.name, f.mime, f.content, s.root, s.id
+                         FROM message_files f
+                         JOIN messages m ON m.id = f.message
+                         JOIN sessions s ON s.id = m.requirement
+                         JOIN listed_projects USING(root)
+                         WHERE f.id = ?",
+                        [fid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .optional()?
+                {
+                    row
+                } else {
+                    db.query_row(
+                        "SELECT qf.name, qf.mime, qf.content, s.root, s.id
+                         FROM native_queued_files qf
+                         JOIN sessions s ON s.id = qf.requirement
+                         JOIN listed_projects USING(root)
+                         WHERE qf.id = ?",
+                        [fid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    )
+                    .context("无权读取仓库媒体附件")?
+                };
+                if let Some(r) = req_root.as_deref() {
+                    ensure!(file_root == r, "无权读取仓库媒体附件");
+                }
+                if let Some(sid) = req_session {
+                    ensure!(file_session == sid, "无权读取仓库媒体附件");
+                }
+                ensure!(crate::uploads::is_media_mime(&mime), "文件不是音视频");
+                remote_media = Some(RemoteMediaSource::RepoDiskBlob {
+                    name,
+                    mime,
+                    content,
+                });
+            }
             _ => bail!("此操作仅限桌面"),
         }
-        Ok((grant, None, preview_local))
+        Ok((grant, None, preview_local, remote_media))
     })?;
 
     if let Some((mime, bytes)) = upload_image {
         return crate::files::image_response(&mime, &bytes, &body, binary);
+    }
+    if let Some(source) = remote_media {
+        return match source {
+            RemoteMediaSource::StagedFile { name, mime, path } => {
+                crate::files::media_file_response(st, &path, &name, &mime, &body, true)
+            }
+            RemoteMediaSource::RepoDiskBlob {
+                name,
+                mime,
+                content,
+            } => {
+                let disk_path = crate::uploads::disk_blob_path(st, &content)?;
+                crate::files::media_file_response(st, &disk_path, &name, &mime, &body, true)
+            }
+        };
     }
     if route.starts_with("/apk/") {
         if binary && route == "/apk/chunk" && body["binary"] == true {

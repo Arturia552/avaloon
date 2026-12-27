@@ -33,8 +33,8 @@ use url::Url;
 use workbench_protocol::AuthMode;
 
 pub(crate) const MAX_DIRECT_PEERS: usize = 32;
-pub(super) const DIRECT_OUTBOUND_QUEUE_LIMIT: usize = 256;
-pub(super) const DIRECT_OUTBOUND_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const DIRECT_OUTBOUND_QUEUE_LIMIT: usize = 512;
+pub(super) const DIRECT_OUTBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DIRECT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) enum DirectInbound {

@@ -1,5 +1,5 @@
 import {SourceFiles,Workbench,type Operation} from 'workbench-native';
-import {bytesToBase64} from '../shared/chat';
+import {bytesToBase64,canonicalRepoFilePath} from '../shared/chat';
 import {errorCode,RequestRejected,type ImageThumbnailResult,type PastedImageResponse,type RequestFn,type RequestOptions} from '../shared/request';
 import {isTerminalStreamEvent} from '../shared/terminal';
 
@@ -113,13 +113,20 @@ export const desktopRequest:RequestFn=async <T>(route:string,body:object,options
       return {value:{}};
     }
     if(op)return invokeOperation(op,body);
+    let payload=body;
+    if(route==='/attachments/media'){
+      const fields=body as {path?:string};
+      if(typeof fields.path==='string' && fields.path.startsWith('repo-file:')){
+        payload={...body,path:canonicalRepoFilePath(fields.path)};
+      }
+    }
     if(preferValueBridge(valueWorkbench.routeValue,'routeValue',Workbench.route,'route') && valueWorkbench.routeValue){
-      return {value:await valueWorkbench.routeValue(route,body)};
+      return {value:await valueWorkbench.routeValue(route,payload)};
     }
     if(typeof Workbench.route==='function'){
-      return {raw:await Workbench.route(route,JSON.stringify(body))};
+      return {raw:await Workbench.route(route,JSON.stringify(payload))};
     }
-    return invokeOperation(route as Operation,body);
+    return invokeOperation(route as Operation,payload);
   },options);
 };
 desktopRequest.subscribe=listener=>Workbench.on('change',listener);

@@ -78,6 +78,44 @@ fn attachment_display_name(item: &Value) -> Option<&str> {
         })
 }
 
+fn format_attachment_entry(item: &Value) -> Option<String> {
+    let path = item["path"].as_str()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let mime = item["mime"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| files::is_media_mime(m))
+        .or_else(|| files::media_mime(Path::new(path)));
+    if let Some(mime) = mime {
+        let label = if mime.starts_with("video/") {
+            "视频"
+        } else {
+            "音频"
+        };
+        let name = item["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        return Some(match name {
+            Some(name) => format!("{path} ({label}: {name}, {mime})"),
+            None => format!("{path} ({label}: {mime})"),
+        });
+    }
+    Some(path.to_owned())
+}
+
+fn collect_non_image_attachments(message: &Value) -> Vec<String> {
+    message["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| !is_image_attachment(item))
+        .filter_map(format_attachment_entry)
+        .collect()
+}
+
 fn format_native_user_message(content: &str, text_attachments: &[String]) -> String {
     if text_attachments.is_empty() {
         return content.to_owned();
@@ -360,13 +398,7 @@ fn prepare_native_turn_message(
     })?;
     let image_dir = tempfile::tempdir()?;
     let images = prepare_attachments(st, &mut current_message, image_dir.path(), true)?;
-    let text_attachments: Vec<String> = current_message["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| !is_image_attachment(item))
-        .filter_map(|item| item["path"].as_str().map(str::to_owned))
-        .collect();
+    let text_attachments = collect_non_image_attachments(&current_message);
     let prompt = format_native_user_message(
         current_message["content"].as_str().unwrap_or(""),
         &text_attachments,
@@ -1732,13 +1764,7 @@ impl Analysis {
         })?;
         let image_dir = tempfile::tempdir()?;
         let images = prepare_attachments(st, &mut current_message, image_dir.path(), true)?;
-        let text_attachments: Vec<String> = current_message["attachments"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| !is_image_attachment(item))
-            .filter_map(|item| item["path"].as_str().map(str::to_owned))
-            .collect();
+        let text_attachments = collect_non_image_attachments(&current_message);
         let current_prompt = format_native_user_message(
             current_message["content"].as_str().unwrap_or(""),
             &text_attachments,

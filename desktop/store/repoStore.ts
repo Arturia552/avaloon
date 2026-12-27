@@ -16,7 +16,7 @@ import type {
 } from './repoTypes';
 import {
   createAttachmentsController,messagePreviewCacheKey,resolveMessagePreviewScope,
-  type MessagePreviewScope
+  type MediaPlaybackOptions,type MediaPlaybackResult,type MessagePreviewScope
 } from './repo/attachments';
 import {createCoordinatorActionsController} from './repo/coordinatorActions';
 import {createDirectOpsController} from './repo/directOps';
@@ -37,7 +37,7 @@ export * from './boardAttachments';
 export type {CanvasSaveInput,CanvasStore} from './canvasStore';
 export {applyRepoSnapshotResponse} from './repoSnapshot';
 export {MAX_CODE_REFS,type AddCodeRefResult};
-export {resolveMessagePreviewScope,messagePreviewCacheKey,type MessagePreviewScope};
+export {resolveMessagePreviewScope,messagePreviewCacheKey,type MessagePreviewScope,type MediaPlaybackOptions,type MediaPlaybackResult};
 export {isDisconnectErrorMessage,isDisconnectError,type RepoFederationBindings};
 
 export type CandidateCardUiState={detailsExpanded:boolean;deliveryDetailError:DeliveryError|null};
@@ -798,7 +798,7 @@ export function createRepoStore(options:{
     skills,skillsLoading,skillsError,skillsStale,loadSkills,
     draftAttachments:draftsController.draftAttachments,attachPaths:attachments.attachPaths,removeAttachment:attachments.removeAttachment,imagePreviews:attachments.imagePreviews,messagePreviews:attachments.messagePreviews,messageAttachments:attachments.messageAttachments,
     messagePreviewKey:attachments.messagePreviewKey,messagePreview:attachments.messagePreview,previewLoading:attachments.previewLoading,messagePreviewLoading:attachments.messagePreviewLoading,messagePreviewError:attachments.messagePreviewError,
-    pasting:attachments.pasting,picking:attachments.picking,composerError,setComposerError,pasteFromEvent:attachments.pasteFromEvent,pickFiles:attachments.pickFiles,loadAttachmentPreview:attachments.loadAttachmentPreview,loadMessagePreview:attachments.loadMessagePreview,loadFullImagePreview:attachments.loadFullImagePreview,
+    pasting:attachments.pasting,picking:attachments.picking,composerError,setComposerError,pasteFromEvent:attachments.pasteFromEvent,pickFiles:attachments.pickFiles,loadAttachmentPreview:attachments.loadAttachmentPreview,loadMessagePreview:attachments.loadMessagePreview,loadFullImagePreview:attachments.loadFullImagePreview,loadMediaPlayback:attachments.loadMediaPlayback,
     dispose
   };
 }

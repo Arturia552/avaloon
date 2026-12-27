@@ -268,7 +268,7 @@ pub(crate) enum EncodedOutbound {
 }
 
 pub(crate) fn stage_plaintext_outbound(bytes: Vec<u8>, mode: WireMode) -> Result<EncodedOutbound> {
-    ensure!(bytes.len() <= STREAM_BYTES, "业务消息超过 12 MiB");
+    ensure!(bytes.len() <= STREAM_BYTES, "业务消息超过 56 MiB");
     if bytes.len() <= CHUNK_BYTES {
         Ok(EncodedOutbound::Single(SinglePlaintext { mode, bytes }))
     } else {

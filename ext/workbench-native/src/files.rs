@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     fs,
-    io::{BufRead, BufReader, Cursor, Seek},
+    io::{BufRead, BufReader, Cursor, Read, Seek, Write},
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 /// Entry kind returned by [`SourceFiles::list`].
@@ -254,6 +255,145 @@ pub fn image_mime(p: &Path) -> Option<&'static str> {
             _ => return None,
         },
     )
+}
+pub fn audio_mime(p: &Path) -> Option<&'static str> {
+    Some(
+        match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "m4a" => "audio/mp4",
+            "aac" => "audio/aac",
+            "ogg" => "audio/ogg",
+            "opus" => "audio/opus",
+            "flac" => "audio/flac",
+            _ => return None,
+        },
+    )
+}
+pub fn video_mime(p: &Path) -> Option<&'static str> {
+    Some(
+        match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "mp4" | "m4v" => "video/mp4",
+            "webm" => "video/webm",
+            "mov" => "video/quicktime",
+            "mkv" => "video/x-matroska",
+            _ => return None,
+        },
+    )
+}
+pub fn media_mime(p: &Path) -> Option<&'static str> {
+    audio_mime(p).or_else(|| video_mime(p))
+}
+pub fn media_ext_for_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some("m4a"),
+        "audio/aac" | "audio/x-aac" => Some("aac"),
+        "audio/ogg" => Some("ogg"),
+        "audio/opus" => Some("opus"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-matroska" | "video/matroska" => Some("mkv"),
+        _ => None,
+    }
+}
+pub(crate) fn is_media_mime(mime: &str) -> bool {
+    mime.starts_with("audio/") || mime.starts_with("video/")
+}
+pub(crate) fn canonical_media_ext(path: &Path, mime: &str) -> &'static str {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "mp3" => return "mp3",
+            "wav" => return "wav",
+            "m4a" => return "m4a",
+            "aac" => return "aac",
+            "ogg" => return "ogg",
+            "opus" => return "opus",
+            "flac" => return "flac",
+            "mp4" => return "mp4",
+            "m4v" => return "m4v",
+            "webm" => return "webm",
+            "mov" => return "mov",
+            "mkv" => return "mkv",
+            _ => {}
+        }
+    }
+    media_ext_for_mime(mime).unwrap_or("bin")
+}
+fn has_iso_bmff_ftyp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    box_size == 1 || box_size >= 12
+}
+fn has_mpeg_audio_header(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"ID3") {
+        return true;
+    }
+    let trimmed = bytes
+        .iter()
+        .position(|&b| b != 0)
+        .filter(|&offset| offset <= 64)
+        .map_or(bytes, |offset| &bytes[offset..]);
+    trimmed.len() >= 2
+        && trimmed[0] == 0xFF
+        && (trimmed[1] & 0xE0) == 0xE0
+        && (trimmed[1] & 0x18) != 0x08
+        && (trimmed[1] & 0x06) != 0x00
+}
+pub fn validate_media_header(bytes: &[u8], name: &Path) -> Result<&'static str> {
+    let mime = media_mime(name).with_context(|| format!("不支持的音视频格式 {}", name.display()))?;
+    ensure!(!bytes.is_empty(), "附件内容为空");
+    let valid = match mime {
+        "audio/mpeg" => has_mpeg_audio_header(bytes),
+        "audio/wav" => {
+            bytes.len() >= 12
+                && (&bytes[0..4] == b"RIFF" || &bytes[0..4] == b"RF64")
+                && &bytes[8..12] == b"WAVE"
+        }
+        "audio/mp4" | "video/mp4" => has_iso_bmff_ftyp(bytes),
+        "video/quicktime" => {
+            bytes.len() >= 8
+                && matches!(
+                    &bytes[4..8],
+                    b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot"
+                )
+        }
+        "audio/aac" => {
+            bytes.starts_with(b"ID3")
+                || bytes.starts_with(b"ADIF")
+                || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0)
+                || (bytes.len() >= 2 && bytes[0] == 0x56 && (bytes[1] & 0xE0) == 0xE0)
+        }
+        "audio/ogg" | "audio/opus" => bytes.len() >= 4 && &bytes[0..4] == b"OggS",
+        "audio/flac" => bytes.len() >= 4 && &bytes[0..4] == b"fLaC",
+        "video/webm" | "video/x-matroska" => {
+            bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3]
+        }
+        _ => false,
+    };
+    ensure!(valid, "附件类型与内容不符");
+    Ok(mime)
+}
+pub fn validate_media_file(path: &Path, name: &Path) -> Result<&'static str> {
+    let mut file =
+        fs::File::open(path).with_context(|| format!("无法读取音视频 {}", name.display()))?;
+    let mut header = [0u8; 64];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        let n = file
+            .read(&mut header[read_total..])
+            .with_context(|| format!("无法读取音视频 {}", name.display()))?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    validate_media_header(&header[..read_total], name)
 }
 pub fn validate_image(reader: impl BufRead + Seek, name: &Path) -> Result<()> {
     let reader = image::ImageReader::new(reader)
@@ -536,6 +676,304 @@ pub(crate) fn pack_binary_image(mime: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(bytes);
     Ok(out)
 }
+pub(crate) fn pack_binary_media(mime: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(is_media_mime(mime), "文件不是音视频");
+    let mime_bytes = mime.as_bytes();
+    let len = u8::try_from(mime_bytes.len()).context("附件类型无效")?;
+    let mut out = Vec::with_capacity(1 + mime_bytes.len() + bytes.len());
+    out.push(len);
+    out.extend_from_slice(mime_bytes);
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+#[allow(dead_code)]
+pub(crate) fn unpack_binary_media(payload: &[u8]) -> Result<(&str, &[u8])> {
+    let (&mime_len, rest) = payload.split_first().context("媒体载荷格式无效")?;
+    let mime_len = usize::from(mime_len);
+    ensure!(
+        mime_len > 0 && rest.len() >= mime_len,
+        "媒体载荷类型头无效"
+    );
+    let (mime_bytes, bytes) = rest.split_at(mime_len);
+    let mime = std::str::from_utf8(mime_bytes).context("媒体类型编码无效")?;
+    ensure!(is_media_mime(mime), "文件不是音视频");
+    Ok((mime, bytes))
+}
+
+const MEDIA_PREVIEW_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const MEDIA_PREVIEW_CACHE_MAX_FILES: usize = 32;
+
+pub(crate) fn path_to_file_url(path: &Path) -> Result<String> {
+    let resolved = canonicalize_local_path(path).or_else(|_| std::path::absolute(path))?;
+    #[cfg(windows)]
+    let normalized = {
+        let raw = resolved.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\")
+            && !stripped.starts_with(r"UNC\")
+        {
+            PathBuf::from(stripped)
+        } else {
+            resolved
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = resolved;
+    url::Url::from_file_path(&normalized)
+        .map(String::from)
+        .map_err(|()| anyhow::anyhow!("无法构造媒体文件 URL"))
+}
+
+fn prune_media_preview_cache(cache_dir: &Path, keep: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let keep_name = keep.file_name().map(std::ffi::OsStr::to_os_string);
+    let mut keep_bytes = fs::metadata(keep).map_or(0, |meta| meta.len());
+    let mut keep_seen = false;
+    let mut candidates: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if keep_name.as_ref().is_some_and(|k| k == &name) {
+            keep_bytes = meta.len();
+            keep_seen = true;
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        candidates.push((entry.path(), meta.len(), modified));
+    }
+    candidates.sort_by_key(|(_, _, modified)| *modified);
+    let mut total_bytes = keep_bytes
+        .saturating_add(candidates.iter().map(|(_, len, _)| *len).sum::<u64>());
+    let mut total_files = usize::from(keep_seen).saturating_add(candidates.len());
+    for (path, len, _) in candidates {
+        if total_bytes <= MEDIA_PREVIEW_CACHE_MAX_BYTES
+            && total_files <= MEDIA_PREVIEW_CACHE_MAX_FILES
+        {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            total_files = total_files.saturating_sub(1);
+        }
+    }
+}
+
+fn is_directly_playable_media_path(st: &State, path: &Path) -> bool {
+    if media_mime(path).is_none() {
+        return false;
+    }
+    let Ok(real) = canonicalize_local_path(path) else {
+        return false;
+    };
+    let media_root = st
+        .nsh_data_dir()
+        .unwrap_or_else(|| st.dir.clone())
+        .join(crate::uploads::MEDIA_DIR);
+    let cache_root = st.media_preview_cache_dir();
+    for base in [media_root, cache_root] {
+        if let Ok(canon_base) = canonicalize_local_path(&base)
+            && canonical_path_within(&canon_base, &real)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn stage_media_preview_file(st: &State, src: &Path, ext: &str) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    let meta = fs::metadata(src).with_context(|| format!("无法读取音视频 {}", src.display()))?;
+    ensure!(meta.is_file(), "目标不是普通文件");
+    let len = meta.len();
+    ensure!(
+        len <= crate::uploads::MAX_MEDIA_FILE_BYTES as u64,
+        "媒体附件超过 50 MiB"
+    );
+    let canonical_src = canonicalize_local_path(src).unwrap_or_else(|_| src.to_path_buf());
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_src.to_string_lossy().as_bytes());
+    hasher.update(len.to_le_bytes());
+    hasher.update(modified_nanos.to_le_bytes());
+    let key = hex::encode(&hasher.finalize()[..16]);
+
+    let cache_dir = st.media_preview_cache_dir();
+    fs::create_dir_all(&cache_dir)?;
+    let target = cache_dir.join(format!("{key}.{ext}"));
+    if let Ok(existing) = fs::symlink_metadata(&target)
+        && !existing.file_type().is_symlink()
+        && existing.is_file()
+        && existing.len() == len
+    {
+        return Ok(target);
+    }
+
+    if fs::hard_link(src, &target).is_err() {
+        let mut src_file = fs::File::open(src)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&cache_dir)?;
+        std::io::copy(&mut src_file, &mut temp)?;
+        match temp.persist_noclobber(&target) {
+            Ok(_) => {}
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.error.into()),
+        }
+    }
+    prune_media_preview_cache(&cache_dir, &target);
+    Ok(target)
+}
+
+/// Persists downloaded remote media bytes into `<cache_dir>/media-preview/` with LRU eviction
+/// and returns both the cached path and its `file:///` playback URL.
+#[allow(dead_code)]
+pub(crate) fn cache_media_preview_bytes(
+    st: &State,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+
+    ensure!(is_media_mime(mime), "文件不是音视频");
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES,
+        "媒体附件超过 50 MiB"
+    );
+    let ext = media_ext_for_mime(mime).context("不支持的音视频类型")?;
+    let digest = Sha256::digest(bytes);
+    let key = hex::encode(&digest[..16]);
+    let cache_dir = st.media_preview_cache_dir();
+    fs::create_dir_all(&cache_dir)?;
+    let target = cache_dir.join(format!("{key}.{ext}"));
+    let expected_len = u64::try_from(bytes.len())?;
+    let already_cached = fs::symlink_metadata(&target)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file() && meta.len() == expected_len);
+    if already_cached {
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&target) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    } else {
+        let mut temp = tempfile::NamedTempFile::new_in(&cache_dir)?;
+        temp.write_all(bytes)?;
+        match temp.persist_noclobber(&target) {
+            Ok(_) => {}
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.error.into()),
+        }
+    }
+    prune_media_preview_cache(&cache_dir, &target);
+    let url = path_to_file_url(&target)?;
+    Ok((target, url))
+}
+
+pub(crate) fn media_file_response(
+    st: &State,
+    file_path: &Path,
+    name: &str,
+    mime: &str,
+    b: &Value,
+    binary: bool,
+) -> Result<crate::remote_storage::Response> {
+    ensure!(is_media_mime(mime), "文件不是音视频");
+    let meta = fs::metadata(file_path)
+        .with_context(|| format!("无法读取音视频 {}", file_path.display()))?;
+    ensure!(meta.is_file(), "目标不是普通文件");
+    ensure!(
+        meta.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES as u64,
+        "媒体附件超过 50 MiB"
+    );
+    if binary && b["binary"] == true {
+        let bytes = fs::read(file_path)?;
+        ensure!(
+            bytes.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES,
+            "媒体附件超过 50 MiB"
+        );
+        return Ok(crate::remote_storage::Response::Binary(pack_binary_media(
+            mime, &bytes,
+        )?));
+    }
+    let ext = canonical_media_ext(Path::new(name), mime);
+    let playable = if is_directly_playable_media_path(st, file_path) {
+        file_path.to_path_buf()
+    } else {
+        stage_media_preview_file(st, file_path, ext)?
+    };
+    let url = path_to_file_url(&playable)?;
+    Ok(crate::remote_storage::Response::Json(json!({
+        "mime": mime,
+        "name": name,
+        "bytes": i64::try_from(meta.len())?,
+        "url": url,
+    })))
+}
+
+/// Serves a local audio/video file as a playable `file:///` JSON response or binary payload.
+pub(crate) fn media_local_file(
+    st: &State,
+    p: &Path,
+    b: &Value,
+    binary: bool,
+) -> Result<crate::remote_storage::Response> {
+    ensure!(!path_has_git_dir_component(p), "禁止访问 .git 内部文件");
+    let mime = validate_media_file(p, p)?;
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("media");
+    media_file_response(st, p, name, mime, b, binary)
+}
+
+/// Resolves a `repo-file:<id>` or local desktop media path for `/attachments/media`.
+pub(crate) fn media_response(
+    st: &State,
+    b: &Value,
+    binary: bool,
+) -> Result<crate::remote_storage::Response> {
+    let path = field(b, "path")?;
+    if let Some(id) = path.strip_prefix(crate::uploads::REPO_FILE_PREFIX) {
+        let (name, mime, content): (String, String, String) = st.read_snapshot(|db| {
+            if let Some(row) = db
+                .query_row(
+                    "SELECT name,mime,content FROM message_files WHERE id=?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+            {
+                return Ok(row);
+            }
+            db.query_row(
+                "SELECT name,mime,content FROM native_queued_files WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .context("媒体附件不存在")
+        })?;
+        ensure!(is_media_mime(&mime), "文件不是音视频");
+        let disk_path = crate::uploads::disk_blob_path(st, &content)?;
+        return media_file_response(st, &disk_path, &name, &mime, b, binary);
+    }
+    let root = optional_non_empty_str(b, "root")?;
+    let requirement = optional_non_empty_str(b, "requirement")?;
+    let resolved = resolve_local_path(st, path, root, requirement)?;
+    media_local_file(st, &resolved, b, binary)
+}
 pub(crate) fn image_response(
     mime: &str,
     bytes: &[u8],
@@ -595,10 +1033,11 @@ impl LocalOpenAction {
     }
 }
 
-/// Passive document and image suffixes safe to hand directly to the OS default viewer.
+/// Passive document, image, and media suffixes safe to hand directly to the OS default viewer.
 const PASSIVE_LOCAL_OPEN_EXTENSIONS: &[&str] = &[
     "md", "markdown", "txt", "log", "pdf", "csv", "json", "yaml", "yml", "toml", "xml", "svg",
-    "png", "jpg", "jpeg", "webp", "gif", "bmp",
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac",
+    "mp4", "m4v", "webm", "mov", "mkv",
 ];
 
 /// Directory bundle extensions (such as macOS `.app`) that execute when opened directly.
@@ -1496,22 +1935,30 @@ pub(crate) fn check_attachments(st: &State, b: &Value) -> Result<Value> {
             let mut found_repo = std::collections::HashSet::with_capacity(repo_ids.len());
             if !repo_ids.is_empty() {
                 let mut stmt = db.prepare(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM message_files f
-                        JOIN messages m ON m.id = f.message
-                        JOIN sessions s ON s.id = m.requirement
-                        WHERE f.id = ?
-                          AND (? IS NULL OR s.root = ?)
-                          AND (? IS NULL OR m.requirement = ?)
-                    )",
+                    "SELECT f.content FROM message_files f
+                     JOIN messages m ON m.id = f.message
+                     JOIN sessions s ON s.id = m.requirement
+                     WHERE f.id = ?
+                       AND (? IS NULL OR s.root = ?)
+                       AND (? IS NULL OR m.requirement = ?)",
                 )?;
                 for fid in repo_ids {
-                    let exists: bool = stmt.query_row(
+                    match stmt.query_row(
                         rusqlite::params![fid, root, root, requirement, requirement],
-                        |r| r.get(0),
-                    )?;
-                    if exists {
-                        found_repo.insert(fid.to_owned());
+                        |r| r.get::<_, String>(0),
+                    ) {
+                        Ok(content) => {
+                            let ok = if crate::uploads::parse_disk_blob_name(&content).is_some() {
+                                crate::uploads::disk_blob_path(st, &content).is_ok()
+                            } else {
+                                true
+                            };
+                            if ok {
+                                found_repo.insert(fid.to_owned());
+                            }
+                        }
+                        Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                        Err(err) => return Err(err.into()),
                     }
                 }
             }
@@ -1581,6 +2028,12 @@ pub fn attachment(st: &State, route: &str, b: &Value) -> Result<Value> {
             crate::remote_storage::Response::Json(value) => Ok(value),
             crate::remote_storage::Response::Binary(_) => {
                 unreachable!("local image preview returns JSON")
+            }
+        },
+        "/attachments/media" => match media_response(st, b, false)? {
+            crate::remote_storage::Response::Json(value) => Ok(value),
+            crate::remote_storage::Response::Binary(_) => {
+                unreachable!("local media response returns JSON")
             }
         },
         _ => anyhow::bail!("未知附件操作 {route}"),

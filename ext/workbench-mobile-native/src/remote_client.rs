@@ -19,11 +19,14 @@ use nsh_core::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
@@ -48,6 +51,9 @@ use workbench_protocol::{
 type WsSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const MEDIA_RPC_TIMEOUT: Duration = Duration::from_secs(180);
+const MEDIA_PREVIEW_CACHE_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const MEDIA_PREVIEW_CACHE_MAX_FILES: usize = 32;
 const LAN_PAIR_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const LAN_AUTH_TIMEOUT: Duration = Duration::from_millis(2_500);
 const PAIRING_SILENCE_TIMEOUT: Duration = Duration::from_secs(DISCONNECT_SECS);
@@ -435,6 +441,145 @@ impl Ret for RpcReplyValue {
             }
         }
     }
+}
+
+fn rpc_timeout_for(route: &str, payload_bytes: usize) -> Duration {
+    if route == "/attachments/media"
+        || route == "/attachments/upload"
+        || payload_bytes > crate::MAX_ATTACHMENT_BYTES
+    {
+        MEDIA_RPC_TIMEOUT
+    } else {
+        DEFAULT_RPC_TIMEOUT
+    }
+}
+
+fn media_path_to_file_url(path: &Path) -> Result<String, JsError> {
+    let resolved = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .map_err(|e| js_err(format!("解析媒体缓存路径失败: {e}")))?;
+    #[cfg(windows)]
+    let normalized = {
+        let raw = resolved.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\")
+            && !stripped.starts_with(r"UNC\")
+        {
+            PathBuf::from(stripped)
+        } else {
+            resolved
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = resolved;
+    url::Url::from_file_path(&normalized)
+        .map(String::from)
+        .map_err(|()| js_err("无法构造媒体文件 URL"))
+}
+
+fn prune_media_preview_cache(cache_dir: &Path, keep: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let keep_name = keep.file_name().map(std::ffi::OsStr::to_os_string);
+    let mut keep_bytes = fs::metadata(keep).map_or(0, |meta| meta.len());
+    let mut keep_seen = false;
+    let mut candidates: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if keep_name.as_ref().is_some_and(|k| k == &name) {
+            keep_bytes = meta.len();
+            keep_seen = true;
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        candidates.push((entry.path(), meta.len(), modified));
+    }
+    candidates.sort_by_key(|(_, _, modified)| *modified);
+    let mut total_bytes = keep_bytes
+        .saturating_add(candidates.iter().map(|(_, len, _)| *len).sum::<u64>());
+    let mut total_files = usize::from(keep_seen).saturating_add(candidates.len());
+    for (path, len, _) in candidates {
+        if total_bytes <= MEDIA_PREVIEW_CACHE_MAX_BYTES
+            && total_files <= MEDIA_PREVIEW_CACHE_MAX_FILES
+        {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            total_files = total_files.saturating_sub(1);
+        }
+    }
+}
+
+fn persist_binary_media_preview(cache_dir: &Path, payload: &[u8]) -> Result<Value, JsError> {
+    if payload.len() < 2 {
+        return Err(js_err_code("ERR_INVALID_ARGUMENT", "媒体数据无效"));
+    }
+    let mime_len = usize::from(payload[0]);
+    if mime_len == 0 || 1 + mime_len > payload.len() {
+        return Err(js_err_code("ERR_INVALID_ARGUMENT", "媒体数据无效"));
+    }
+    let mime = std::str::from_utf8(&payload[1..1 + mime_len])
+        .map_err(|_| js_err_code("ERR_INVALID_ARGUMENT", "媒体数据无效"))?;
+    let ext = crate::media_ext_for_mime(mime)
+        .ok_or_else(|| js_err_code("ERR_INVALID_ARGUMENT", "文件不是音视频"))?;
+    let raw_bytes = &payload[1 + mime_len..];
+    if raw_bytes.is_empty() || raw_bytes.len() > crate::MAX_MEDIA_ATTACHMENT_BYTES {
+        return Err(js_err_code("ERR_INVALID_ARGUMENT", "媒体附件大小无效"));
+    }
+    let full_hex = workbench_protocol::sha256_hex(raw_bytes);
+    let key = &full_hex[..32];
+    fs::create_dir_all(cache_dir)
+        .map_err(|e| js_err_code("ERR_STORAGE_UNAVAILABLE", format!("创建媒体缓存目录失败: {e}")))?;
+    let target = cache_dir.join(format!("{key}.{ext}"));
+    let expected_len = u64::try_from(raw_bytes.len())
+        .map_err(|_| js_err_code("ERR_INVALID_ARGUMENT", "媒体附件大小无效"))?;
+    let already_cached = fs::symlink_metadata(&target).is_ok_and(|meta| {
+        !meta.file_type().is_symlink() && meta.is_file() && meta.len() == expected_len
+    });
+    if already_cached {
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&target) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    } else {
+        let mut temp = tempfile::NamedTempFile::new_in(cache_dir).map_err(|e| {
+            js_err_code("ERR_STORAGE_UNAVAILABLE", format!("写入媒体缓存失败: {e}"))
+        })?;
+        temp.write_all(raw_bytes).map_err(|e| {
+            js_err_code("ERR_STORAGE_UNAVAILABLE", format!("写入媒体缓存失败: {e}"))
+        })?;
+        match temp.persist_noclobber(&target) {
+            Ok(_) => {}
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(js_err_code(
+                    "ERR_STORAGE_UNAVAILABLE",
+                    format!("保存媒体缓存失败: {}", err.error),
+                ));
+            }
+        }
+    }
+    prune_media_preview_cache(cache_dir, &target);
+    let url = media_path_to_file_url(&target)?;
+    let bytes = i64::try_from(raw_bytes.len())
+        .map_err(|_| js_err_code("ERR_INVALID_ARGUMENT", "媒体附件大小无效"))?;
+    Ok(json!({
+        "mime": mime,
+        "bytes": bytes,
+        "url": url,
+    }))
 }
 
 fn parse_binary_image_preview(payload: Vec<u8>) -> Result<RpcReplyValue, JsError> {
@@ -879,6 +1024,7 @@ struct InFlightRpc {
 struct WorkspaceActor {
     rt: tokio::runtime::Handle,
     policy: DialPolicy,
+    media_cache_dir: PathBuf,
     device_id: String,
     seed_hex: String,
     binding: RemoteBinding,
@@ -903,6 +1049,7 @@ impl WorkspaceActor {
     fn new(
         rt: tokio::runtime::Handle,
         policy: DialPolicy,
+        media_cache_dir: PathBuf,
         config: WorkspaceClientConfig,
         cache: Option<Arc<AsyncMutex<CacheInner>>>,
         event_tx: mpsc::UnboundedSender<RemoteEvent>,
@@ -916,6 +1063,7 @@ impl WorkspaceActor {
         let mut actor = Self {
             rt,
             policy,
+            media_cache_dir,
             device_id: config.device_id,
             seed_hex: config.seed_hex,
             binding: config.binding,
@@ -1079,13 +1227,14 @@ impl WorkspaceActor {
                     let _ = reply.send(Err(js_err_code("ERR_SESSION_CLOSED", "连接已断开")));
                     return;
                 }
+                let timeout = rpc_timeout_for(&route, 0);
                 self.in_flight.insert(
                     id,
                     InFlightRpc {
                         route,
                         params,
                         slot: RpcReplySlot::General(reply),
-                        deadline: Instant::now() + DEFAULT_RPC_TIMEOUT,
+                        deadline: Instant::now() + timeout,
                     },
                 );
                 self.sync_busy();
@@ -1105,6 +1254,18 @@ impl WorkspaceActor {
                     let _ = reply.send(Err(js_err_code("ERR_OFFLINE_UNCACHED", "离线只读")));
                     return;
                 };
+                if route == "/attachments/upload" {
+                    let name = meta.get("name").and_then(Value::as_str).unwrap_or("");
+                    let mime = meta.get("mime").and_then(Value::as_str).unwrap_or("");
+                    if bytes.len() > crate::max_attachment_bytes_for(name, mime) {
+                        let _ = reply.send(Err(js_err_code(
+                            "ERR_INVALID_ARGUMENT",
+                            crate::attachment_size_limit_error(name, mime),
+                        )));
+                        return;
+                    }
+                }
+                let timeout = rpc_timeout_for(&route, bytes.len());
                 if link
                     .cmd_tx
                     .send(LinkCmd::SendBinaryRpc {
@@ -1124,7 +1285,7 @@ impl WorkspaceActor {
                         route,
                         params: Value::Null,
                         slot: RpcReplySlot::General(reply),
-                        deadline: Instant::now() + DEFAULT_RPC_TIMEOUT,
+                        deadline: Instant::now() + timeout,
                     },
                 );
                 self.sync_busy();
@@ -1148,13 +1309,14 @@ impl WorkspaceActor {
                     let _ = reply.send(Ok(None));
                     return;
                 }
-                if bytes.len() > crate::MAX_ATTACHMENT_BYTES {
+                if bytes.len() > crate::max_attachment_bytes_for(&name, &mime) {
                     let _ = reply.send(Err(js_err_code(
                         "ERR_INVALID_ARGUMENT",
-                        "单个附件不能超过 8 MB，请重新选择",
+                        crate::attachment_size_limit_error(&name, &mime),
                     )));
                     return;
                 }
+                let timeout = rpc_timeout_for("/attachments/upload", bytes.len());
                 if link
                     .cmd_tx
                     .send(LinkCmd::SendFileUpload {
@@ -1174,7 +1336,7 @@ impl WorkspaceActor {
                         route: "/attachments/upload".to_owned(),
                         params: Value::Null,
                         slot: RpcReplySlot::FileUpload(reply),
-                        deadline: Instant::now() + DEFAULT_RPC_TIMEOUT,
+                        deadline: Instant::now() + timeout,
                     },
                 );
                 self.sync_busy();
@@ -1409,6 +1571,19 @@ impl WorkspaceActor {
                 if let Some(bytes) = binary_result {
                     if rpc.route == "/attachments/preview" {
                         let _ = tx.send(parse_binary_image_preview(bytes));
+                    } else if rpc.route == "/attachments/media" {
+                        let cache_dir = self.media_cache_dir.clone();
+                        let rt = self.rt.clone();
+                        rt.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                persist_binary_media_preview(&cache_dir, &bytes)
+                            })
+                            .await
+                            .map_err(|e| js_err(format!("写入媒体缓存失败: {e}")))
+                            .and_then(|inner| inner)
+                            .map(RpcReplyValue::Json);
+                            let _ = tx.send(res);
+                        });
                     } else {
                         let _ = tx.send(Ok(RpcReplyValue::Binary(bytes)));
                     }
@@ -2715,9 +2890,18 @@ impl NativeRemoteClient {
     ) -> Self {
         let rt = shared_runtime_handle();
         let policy = DialPolicy::from_system(&sys);
+        let media_cache_dir = crate::resolve_media_preview_cache_dir(&sys);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let actor = WorkspaceActor::new(rt.clone(), policy, config, cache, event_tx, cmd_rx);
+        let actor = WorkspaceActor::new(
+            rt.clone(),
+            policy,
+            media_cache_dir,
+            config,
+            cache,
+            event_tx,
+            cmd_rx,
+        );
         rt.spawn(actor.run());
         Self {
             handle: Arc::new(ClientHandle {

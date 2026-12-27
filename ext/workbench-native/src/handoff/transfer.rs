@@ -230,11 +230,289 @@ fn negotiate(st: &State, b: &Value) -> Result<Value> {
     )
 }
 
+struct HandoffMediaBlobGuard<'a> {
+    st: &'a State,
+    blobs: Vec<String>,
+    disarmed: bool,
+}
+
+impl<'a> HandoffMediaBlobGuard<'a> {
+    fn new(st: &'a State) -> Self {
+        Self {
+            st,
+            blobs: Vec::new(),
+            disarmed: false,
+        }
+    }
+
+    fn track(&mut self, pointer: String) {
+        if crate::uploads::parse_disk_blob_name(&pointer).is_some()
+            && !self.blobs.contains(&pointer)
+        {
+            self.blobs.push(pointer);
+        }
+    }
+
+    fn track_package_refs(&mut self, pkg: &Value) {
+        for key in ["messageFiles", "nativeQueuedFiles"] {
+            for entry in pkg.get(key).and_then(Value::as_array).into_iter().flatten() {
+                if entry["storage"].as_str() == Some("disk-blob-ref")
+                    && let Some(pointer) = entry["blob"].as_str()
+                {
+                    self.track(pointer.to_owned());
+                }
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for HandoffMediaBlobGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            for blob in &self.blobs {
+                let referenced = self
+                    .st
+                    .read_snapshot(|db| {
+                        Ok(db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM message_files WHERE content = ?1)
+                             OR EXISTS(SELECT 1 FROM native_queued_files WHERE content = ?1)",
+                            [blob],
+                            |r| r.get::<_, bool>(0),
+                        )?)
+                    })
+                    .unwrap_or(true);
+                if !referenced {
+                    crate::uploads::remove_disk_blob(self.st, blob);
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct PreparedMediaUpload {
+    pub token: String,
+    pub name: String,
+    pub mime: String,
+    pub source_path: PathBuf,
+}
+
+pub(super) struct ExportedSessionPackage {
+    pub package: Value,
+    pub wants: Vec<String>,
+    pub prev_state: String,
+    pub media_uploads: Vec<PreparedMediaUpload>,
+}
+
+#[derive(Default)]
+struct MediaUploadCollector {
+    uploads: Vec<PreparedMediaUpload>,
+    token_by_source: HashMap<PathBuf, String>,
+}
+
+impl MediaUploadCollector {
+    fn register(&mut self, source_path: PathBuf, name: String, mime: String) -> String {
+        let dedup_key = crate::files::canonicalize_local_path(&source_path)
+            .unwrap_or_else(|_| source_path.clone());
+        if let Some(existing) = self.token_by_source.get(&dedup_key) {
+            return existing.clone();
+        }
+        let token = format!("media-{}", self.uploads.len() + 1);
+        self.token_by_source.insert(dedup_key, token.clone());
+        self.uploads.push(PreparedMediaUpload {
+            token: token.clone(),
+            name,
+            mime,
+            source_path,
+        });
+        token
+    }
+}
+
+fn export_stored_file_entry(
+    st: &State,
+    file_id: &Value,
+    index_key: &str,
+    idx: usize,
+    name: &str,
+    mime: &str,
+    content: &str,
+    media_uploads: &mut MediaUploadCollector,
+) -> Option<Value> {
+    if crate::uploads::parse_disk_blob_name(content).is_some() {
+        let path = crate::uploads::disk_blob_path(st, content).ok()?;
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > crate::uploads::MAX_MEDIA_FILE_BYTES as u64
+        {
+            return None;
+        }
+        let verified_mime = crate::files::validate_media_file(&path, Path::new(name))
+            .or_else(|_| crate::files::validate_media_file(&path, &path))
+            .ok()?;
+        let upload_name = if crate::files::media_mime(Path::new(name)) == Some(verified_mime) {
+            name.to_owned()
+        } else {
+            let ext = crate::files::canonical_media_ext(&path, verified_mime);
+            format!("media.{ext}")
+        };
+        let token = media_uploads.register(path, upload_name, verified_mime.to_owned());
+        let entry_mime = if crate::uploads::is_media_mime(mime) {
+            mime
+        } else {
+            verified_mime
+        };
+        return Some(json!({
+            "id": file_id,
+            index_key: idx,
+            "name": name,
+            "mime": entry_mime,
+            "storage": "handoff-media",
+            "mediaToken": token,
+        }));
+    }
+    Some(json!({
+        "id": file_id,
+        index_key: idx,
+        "name": name,
+        "mime": mime,
+        "content": content,
+    }))
+}
+
+fn prepare_local_media_file(path_obj: &Path) -> Option<(String, i64)> {
+    let meta = fs::metadata(path_obj).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > crate::uploads::MAX_MEDIA_FILE_BYTES as u64
+    {
+        return None;
+    }
+    let verified_mime = crate::files::validate_media_file(path_obj, path_obj).ok()?;
+    let byte_len = i64::try_from(meta.len()).ok()?;
+    Some((verified_mime.to_owned(), byte_len))
+}
+
+fn read_prepared_media_bytes(item: &PreparedMediaUpload) -> Result<Vec<u8>> {
+    let meta = fs::metadata(&item.source_path)
+        .with_context(|| format!("无法读取待迁移媒体文件 {}", item.name))?;
+    ensure!(meta.is_file(), "待迁移媒体不是普通文件: {}", item.name);
+    ensure!(
+        meta.len() > 0 && meta.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES as u64,
+        "待迁移媒体大小超出限制: {}",
+        item.name
+    );
+    let bytes = fs::read(&item.source_path)
+        .with_context(|| format!("读取待迁移媒体失败 {}", item.name))?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES,
+        "待迁移媒体大小超出限制: {}",
+        item.name
+    );
+    Ok(bytes)
+}
+
+fn parse_receive_media_response(resp: &Value, name: &str) -> Result<String> {
+    ensure!(resp["ok"] == true, "目标电脑未确认接收媒体附件: {name}");
+    let blob = field(resp, "blob")?;
+    ensure!(
+        crate::uploads::parse_disk_blob_name(blob).is_some(),
+        "目标电脑返回的媒体存储标识无效: {name}"
+    );
+    Ok(blob.to_owned())
+}
+
+fn apply_uploaded_media_refs(
+    package: &mut Value,
+    uploaded: &HashMap<String, String>,
+) -> Result<()> {
+    for key in ["messageFiles", "nativeQueuedFiles"] {
+        let Some(entries) = package.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entry in entries {
+            if entry["storage"].as_str() != Some("handoff-media") {
+                continue;
+            }
+            let token = entry["mediaToken"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("迁移媒体条目缺少 mediaToken")?;
+            let blob = uploaded
+                .get(token)
+                .with_context(|| format!("缺少已上传媒体映射: {token}"))?;
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("storage".into(), json!("disk-blob-ref"));
+                obj.insert("blob".into(), json!(blob));
+                obj.remove("mediaToken");
+                obj.remove("content");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn materialize_imported_file_content(
+    st: &State,
+    entry: &Value,
+    name: &str,
+    mime: &str,
+    blob_guard: &mut HandoffMediaBlobGuard<'_>,
+) -> Result<Option<String>> {
+    match entry["storage"].as_str() {
+        Some("disk-blob-ref") => {
+            let pointer = entry["blob"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("迁移媒体附件缺少 blob 引用")?;
+            ensure!(
+                crate::uploads::parse_disk_blob_name(pointer).is_some(),
+                "迁移媒体附件存储标识无效"
+            );
+            let _ = crate::uploads::disk_blob_path(st, pointer)
+                .with_context(|| format!("迁移媒体附件不存在: {name}"))?;
+            blob_guard.track(pointer.to_owned());
+            return Ok(Some(pointer.to_owned()));
+        }
+        Some("handoff-media") => {
+            bail!("迁移媒体附件尚未完成上传: {name}");
+        }
+        Some("disk-blob") => {
+            let raw_content = entry["content"].as_str().unwrap_or("");
+            let bytes = STANDARD
+                .decode(raw_content)
+                .context("迁移媒体附件解码失败")?;
+            let (pointer, _, _) =
+                crate::uploads::persist_media_bytes(st, &bytes, Path::new(name))?;
+            blob_guard.track(pointer.clone());
+            return Ok(Some(pointer));
+        }
+        _ => {}
+    }
+    let raw_content = entry["content"].as_str().unwrap_or("");
+    if crate::uploads::parse_disk_blob_name(raw_content).is_some() {
+        return Ok(crate::uploads::disk_blob_path(st, raw_content)
+            .ok()
+            .map(|_| raw_content.to_owned()));
+    }
+    if crate::uploads::is_media_mime(mime) && !raw_content.is_empty() {
+        let bytes = STANDARD
+            .decode(raw_content)
+            .context("迁移媒体附件解码失败")?;
+        let (pointer, _, _) = crate::uploads::persist_media_bytes(st, &bytes, Path::new(name))?;
+        blob_guard.track(pointer.clone());
+        return Ok(Some(pointer));
+    }
+    Ok(Some(raw_content.to_owned()))
+}
+
 pub(super) fn export_session_package(
     st: &State,
     root: &str,
     requirement: &str,
-) -> Result<(Value, Vec<String>, String)> {
+) -> Result<ExportedSessionPackage> {
     st.read(|db| {
         let r = repo::session(db, requirement)?;
         ensure!(r["root"] == root, "会话不属于此仓库");
@@ -272,18 +550,23 @@ pub(super) fn export_session_package(
              WHERE m.requirement=? ORDER BY m.id ASC, mf.rowid ASC",
             [requirement],
         )?;
+        let mut media_uploads = MediaUploadCollector::default();
         let mut message_files = Vec::with_capacity(all_files.len());
         for f in all_files {
             if let Some(mid) = f["message"].as_i64()
                 && let Some(&msg_idx) = msg_id_to_idx.get(&mid)
+                && let Some(entry) = export_stored_file_entry(
+                    st,
+                    &f["id"],
+                    "messageIndex",
+                    msg_idx,
+                    f["name"].as_str().unwrap_or("attachment"),
+                    f["mime"].as_str().unwrap_or(""),
+                    f["content"].as_str().unwrap_or(""),
+                    &mut media_uploads,
+                )
             {
-                message_files.push(json!({
-                    "id": f["id"],
-                    "messageIndex": msg_idx,
-                    "name": f["name"],
-                    "mime": f["mime"],
-                    "content": f["content"],
-                }));
+                message_files.push(entry);
             }
         }
         for (msg_idx, msg) in messages.iter_mut().enumerate() {
@@ -300,10 +583,50 @@ pub(super) fn export_session_package(
                         continue;
                     }
                     let path_obj = Path::new(&p);
-                    if path_obj.is_absolute()
-                        && path_obj.is_file()
-                        && let Ok((encoded, mime, _)) = crate::files::content(path_obj)
-                    {
+                    if !path_obj.is_absolute() || !path_obj.is_file() {
+                        continue;
+                    }
+                    if crate::files::media_mime(path_obj).is_some() {
+                        if let Some((mime, byte_len)) = prepare_local_media_file(path_obj) {
+                            let fid = id();
+                            let name = item["name"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    path_obj
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| "attachment".into());
+                            let upload_name = if crate::files::media_mime(Path::new(&name))
+                                == Some(mime.as_str())
+                            {
+                                name.clone()
+                            } else {
+                                let ext = crate::files::canonical_media_ext(path_obj, &mime);
+                                format!("media.{ext}")
+                            };
+                            let token = media_uploads.register(
+                                path_obj.to_path_buf(),
+                                upload_name,
+                                mime.clone(),
+                            );
+                            message_files.push(json!({
+                                "id": fid,
+                                "messageIndex": msg_idx,
+                                "name": name,
+                                "mime": mime,
+                                "storage": "handoff-media",
+                                "mediaToken": token,
+                            }));
+                            item["path"] = json!(format!("repo-file:{fid}"));
+                            item["mime"] = json!(mime);
+                            item["bytes"] = json!(byte_len);
+                            rewritten = true;
+                        }
+                    } else if let Ok((encoded, mime, _)) = crate::files::content(path_obj) {
                         let fid = id();
                         let name = item["name"]
                             .as_str()
@@ -348,14 +671,18 @@ pub(super) fn export_session_package(
         for f in all_queued_files {
             if let Some(qid) = f["queue_id"].as_i64()
                 && let Some(&queue_idx) = queue_id_to_idx.get(&qid)
+                && let Some(entry) = export_stored_file_entry(
+                    st,
+                    &f["id"],
+                    "queueIndex",
+                    queue_idx,
+                    f["name"].as_str().unwrap_or("attachment"),
+                    f["mime"].as_str().unwrap_or(""),
+                    f["content"].as_str().unwrap_or(""),
+                    &mut media_uploads,
+                )
             {
-                native_queued_files.push(json!({
-                    "id": f["id"],
-                    "queueIndex": queue_idx,
-                    "name": f["name"],
-                    "mime": f["mime"],
-                    "content": f["content"],
-                }));
+                native_queued_files.push(entry);
             }
         }
         for (queue_idx, queued) in native_queued_messages.iter_mut().enumerate() {
@@ -372,10 +699,51 @@ pub(super) fn export_session_package(
                         continue;
                     }
                     let path_obj = Path::new(&p);
-                    if path_obj.is_absolute()
-                        && path_obj.is_file()
-                        && let Ok((encoded, mime, _)) = crate::files::content(path_obj)
-                    {
+                    if !path_obj.is_absolute() || !path_obj.is_file() {
+                        continue;
+                    }
+                    if crate::files::media_mime(path_obj).is_some() {
+                        if let Some((stored_mime, byte_len)) = prepare_local_media_file(path_obj) {
+                            let fid = id();
+                            let name = item["name"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    path_obj
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| "attachment".into());
+                            let upload_name = if crate::files::media_mime(Path::new(&name))
+                                == Some(stored_mime.as_str())
+                            {
+                                name.clone()
+                            } else {
+                                let ext =
+                                    crate::files::canonical_media_ext(path_obj, &stored_mime);
+                                format!("media.{ext}")
+                            };
+                            let token = media_uploads.register(
+                                path_obj.to_path_buf(),
+                                upload_name,
+                                stored_mime.clone(),
+                            );
+                            native_queued_files.push(json!({
+                                "id": fid,
+                                "queueIndex": queue_idx,
+                                "name": name,
+                                "mime": stored_mime,
+                                "storage": "handoff-media",
+                                "mediaToken": token,
+                            }));
+                            item["path"] = json!(format!("repo-file:{fid}"));
+                            item["mime"] = json!(stored_mime);
+                            item["bytes"] = json!(byte_len);
+                            rewritten = true;
+                        }
+                    } else if let Ok((encoded, mime, _)) = crate::files::content(path_obj) {
                         let fid = id();
                         let name = item["name"]
                             .as_str()
@@ -507,7 +875,12 @@ pub(super) fn export_session_package(
             "canvases": canvases,
             "petSnapshot": pet_snapshot,
         });
-        Ok((pkg, wants, prev_state))
+        Ok(ExportedSessionPackage {
+            package: pkg,
+            wants,
+            prev_state,
+            media_uploads: media_uploads.uploads,
+        })
     })
 }
 
@@ -550,6 +923,7 @@ struct PreparedTransfer {
     package: Value,
     wants: Vec<String>,
     prev_state: String,
+    media_uploads: Vec<PreparedMediaUpload>,
     repo_ident: RepoIdentity,
     preferred_root: Option<String>,
 }
@@ -576,7 +950,12 @@ fn prepare_transfer_session(st: &Arc<State>, req: TransferRequest) -> Result<Pre
     let gate = st.gate("session", &req.requirement);
     let _guard = gate.lock().expect("session lock poisoned");
 
-    let (package, wants, prev_state) = export_session_package(st, &root, &req.requirement)?;
+    let ExportedSessionPackage {
+        package,
+        wants,
+        prev_state,
+        media_uploads,
+    } = export_session_package(st, &root, &req.requirement)?;
     let repo_ident = refresh_repo_identity(st, Path::new(&root))?;
     let override_root: Option<String> = st.read(|db| {
         Ok(db
@@ -607,6 +986,7 @@ fn prepare_transfer_session(st: &Arc<State>, req: TransferRequest) -> Result<Pre
         package,
         wants,
         prev_state,
+        media_uploads,
         repo_ident,
         preferred_root: req.explicit_target_root.or(override_root),
     })
@@ -748,6 +1128,35 @@ pub(crate) async fn transfer_session_async(st: &Arc<State>, b: &Value) -> Result
             .await?;
         let (target_root, peer_haves) = parse_negotiate_response(&neg)?;
 
+        let media_uploads = std::mem::take(&mut prepared.media_uploads);
+        if !media_uploads.is_empty() {
+            let mut uploaded_blobs = HashMap::with_capacity(media_uploads.len());
+            for item in media_uploads {
+                let media_meta = json!({
+                    "name": item.name,
+                    "mime": item.mime,
+                });
+                let media_name = item.name.clone();
+                let token = item.token.clone();
+                let raw_bytes =
+                    tokio::task::spawn_blocking(move || read_prepared_media_bytes(&item))
+                        .await
+                        .context("读取待迁移媒体线程异常退出")??;
+                let resp = transport
+                    .peer_upload_async(
+                        st,
+                        &prepared.target_pc_id,
+                        "/handoff/receive-media",
+                        media_meta,
+                        raw_bytes,
+                    )
+                    .await?;
+                let blob = parse_receive_media_response(&resp, &media_name)?;
+                uploaded_blobs.insert(token, blob);
+            }
+            apply_uploaded_media_refs(&mut prepared.package, &uploaded_blobs)?;
+        }
+
         let bundle_root = PathBuf::from(&prepared.root);
         let bundle_wants = prepared.wants.clone();
         let bundle_bytes = tokio::task::spawn_blocking(move || {
@@ -804,6 +1213,27 @@ fn transfer_session(st: &Arc<State>, b: &Value) -> Result<Value> {
             negotiate_body(&prepared),
         )?;
         let (target_root, peer_haves) = parse_negotiate_response(&neg)?;
+        let media_uploads = std::mem::take(&mut prepared.media_uploads);
+        if !media_uploads.is_empty() {
+            let mut uploaded_blobs = HashMap::with_capacity(media_uploads.len());
+            for item in media_uploads {
+                let media_meta = json!({
+                    "name": item.name,
+                    "mime": item.mime,
+                });
+                let raw_bytes = read_prepared_media_bytes(&item)?;
+                let resp = transport.peer_upload(
+                    st,
+                    &prepared.target_pc_id,
+                    "/handoff/receive-media",
+                    media_meta,
+                    raw_bytes,
+                )?;
+                let blob = parse_receive_media_response(&resp, &item.name)?;
+                uploaded_blobs.insert(item.token, blob);
+            }
+            apply_uploaded_media_refs(&mut prepared.package, &uploaded_blobs)?;
+        }
         let bundle_bytes =
             create_incremental_bundle(Path::new(&prepared.root), &prepared.wants, &peer_haves)?;
         let meta = receive_session_meta(&mut prepared, &target_root);
@@ -827,6 +1257,58 @@ fn transfer_session(st: &Arc<State>, b: &Value) -> Result<Value> {
     }
 }
 
+pub(crate) fn receive_media(
+    st: &Arc<State>,
+    meta: &Value,
+    raw_media: Option<Vec<u8>>,
+) -> Result<Value> {
+    let name = field(meta, "name")?.trim();
+    ensure!(
+        !name.is_empty() && name.len() <= 255 && !name.chars().any(char::is_control),
+        "媒体文件名无效"
+    );
+    let declared_mime = match meta.get("mime") {
+        None | Some(Value::Null) => "",
+        Some(v) => v.as_str().context("媒体类型无效")?.trim(),
+    };
+    ensure!(
+        declared_mime.len() <= 255 && !declared_mime.chars().any(char::is_control),
+        "媒体类型无效"
+    );
+    if !declared_mime.is_empty() {
+        ensure!(
+            crate::uploads::is_media_mime(declared_mime),
+            "不支持的媒体类型: {declared_mime}"
+        );
+    }
+    let media_bytes = decode_payload_bytes(meta, raw_media, "mediaBase64")?;
+    ensure!(!media_bytes.is_empty(), "媒体附件内容为空");
+    ensure!(
+        media_bytes.len() <= crate::uploads::MAX_MEDIA_FILE_BYTES,
+        "媒体附件超过 50 MiB"
+    );
+    let validation_name = if crate::files::media_mime(Path::new(name)).is_some() {
+        PathBuf::from(name)
+    } else if let Some(ext) = crate::files::media_ext_for_mime(declared_mime) {
+        PathBuf::from(format!("media.{ext}"))
+    } else {
+        bail!("不支持的媒体文件扩展名: {name}");
+    };
+    let verified_mime = crate::files::validate_media_header(&media_bytes, &validation_name)?;
+    ensure!(
+        declared_mime.is_empty() || declared_mime == verified_mime,
+        "媒体类型与内容不符"
+    );
+    let (pointer, stored_mime, bytes) =
+        crate::uploads::persist_media_bytes(st, &media_bytes, &validation_name)?;
+    Ok(json!({
+        "ok": true,
+        "blob": pointer,
+        "mime": stored_mime,
+        "bytes": bytes,
+    }))
+}
+
 pub(crate) fn receive_session(
     st: &Arc<State>,
     meta: &Value,
@@ -839,6 +1321,8 @@ pub(crate) fn receive_session(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let pkg = meta.get("package").context("缺少迁移会话数据包")?;
+    let mut media_blob_guard = HandoffMediaBlobGuard::new(st);
+    media_blob_guard.track_package_refs(pkg);
     let sess = pkg.get("session").context("缺少迁移会话记录")?;
     let requirement = field(sess, "id")?;
     let branch = sess["branch"].as_str().unwrap_or("main");
@@ -1084,13 +1568,23 @@ pub(crate) fn receive_session(
                 if let Some(idx) = mf["messageIndex"].as_u64().map(|n| n as usize)
                     && let Some(&new_mid) = inserted_msg_ids.get(idx)
                 {
-                    stmt.execute(params![
-                        field(mf, "id")?,
-                        new_mid,
-                        mf["name"].as_str().unwrap_or("file"),
-                        mf["mime"].as_str().unwrap_or(""),
-                        mf["content"].as_str().unwrap_or(""),
-                    ])?;
+                    let name = mf["name"].as_str().unwrap_or("file");
+                    let mime = mf["mime"].as_str().unwrap_or("");
+                    if let Some(stored_content) = materialize_imported_file_content(
+                        st,
+                        mf,
+                        name,
+                        mime,
+                        &mut media_blob_guard,
+                    )? {
+                        stmt.execute(params![
+                            field(mf, "id")?,
+                            new_mid,
+                            name,
+                            mime,
+                            stored_content,
+                        ])?;
+                    }
                 }
             }
         }
@@ -1143,14 +1637,24 @@ pub(crate) fn receive_session(
                 if let Some(idx) = qf["queueIndex"].as_u64().map(|n| n as usize)
                     && let Some(&new_qid) = inserted_queue_ids.get(idx)
                 {
-                    stmt.execute(params![
-                        field(qf, "id")?,
-                        new_qid,
-                        requirement,
-                        qf["name"].as_str().unwrap_or("file"),
-                        qf["mime"].as_str().unwrap_or(""),
-                        qf["content"].as_str().unwrap_or(""),
-                    ])?;
+                    let name = qf["name"].as_str().unwrap_or("file");
+                    let mime = qf["mime"].as_str().unwrap_or("");
+                    if let Some(stored_content) = materialize_imported_file_content(
+                        st,
+                        qf,
+                        name,
+                        mime,
+                        &mut media_blob_guard,
+                    )? {
+                        stmt.execute(params![
+                            field(qf, "id")?,
+                            new_qid,
+                            requirement,
+                            name,
+                            mime,
+                            stored_content,
+                        ])?;
+                    }
                 }
             }
         }
@@ -1486,6 +1990,7 @@ pub(crate) fn receive_session(
         )?;
         repo::coordinator::storage::reset_for_handoff(db, requirement)
     })?;
+    media_blob_guard.disarm();
     repo::coordinator::cleanup(st, removed);
     st.auth_cache.invalidate_listed_projects();
 
@@ -1742,6 +2247,7 @@ pub(crate) fn handle_route(
         "/handoff/map-repo" => map_repo(st, b),
         "/handoff/negotiate" => negotiate(st, b),
         "/handoff/transfer" | "/handoff/remote-trigger" => transfer_session(st, b),
+        "/handoff/receive-media" => receive_media(st, b, None),
         "/handoff/receive-session" => receive_session(st, b, None),
         "/handoff/reclaim" => reclaim_session(st, b, device.is_some()),
         "/handoff/send-patch" => send_patch(st, b),
@@ -1757,6 +2263,7 @@ pub(crate) fn handle_binary_upload(
     bytes: Vec<u8>,
 ) -> Result<Value> {
     match route {
+        "/handoff/receive-media" => receive_media(st, meta, Some(bytes)),
         "/handoff/receive-session" => receive_session(st, meta, Some(bytes)),
         "/handoff/receive-patch" => receive_patch(st, meta, Some(bytes)),
         _ => bail!("不支持的跨机二进制路由 {route}"),

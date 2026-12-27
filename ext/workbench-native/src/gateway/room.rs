@@ -33,13 +33,13 @@ pub(super) const MAX_ROOM_PEERS: usize = 32;
 /// Maximum distinct topics retained per background peer before collapsing to `"*"`.
 pub(super) const MAX_DEFERRED_TOPICS: usize = 16;
 /// Soft backpressure watermark on per-peer queued inbound frames before pausing socket reads.
-pub(super) const PENDING_INBOUND_PAUSE_FRAMES: usize = 64;
+pub(super) const PENDING_INBOUND_PAUSE_FRAMES: usize = 96;
 /// Soft backpressure watermark on per-peer queued inbound bytes before pausing socket reads.
-pub(super) const PENDING_INBOUND_PAUSE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const PENDING_INBOUND_PAUSE_BYTES: usize = 16 * 1024 * 1024;
 /// Hard per-peer limit on queued inbound frames before disconnecting the peer.
-pub(super) const PENDING_INBOUND_MAX_FRAMES: usize = 128;
+pub(super) const PENDING_INBOUND_MAX_FRAMES: usize = 256;
 /// Hard per-peer limit on queued inbound bytes before disconnecting the peer.
-pub(super) const PENDING_INBOUND_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const PENDING_INBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct PreparedPair {
     pub(super) token: String,

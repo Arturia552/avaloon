@@ -16,11 +16,172 @@ use std::{
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const STAGING: &str = "uploaded-files";
 const RECALLED_STAGING: &str = "recalled-files";
+pub(crate) const MEDIA_DIR: &str = "media-files";
+pub(crate) const DISK_BLOB_PREFIX: &str = "disk-blob:";
 pub(crate) const MAX_FILE_BYTES: usize = FILE_LIMIT;
+pub(crate) const MAX_MEDIA_FILE_BYTES: usize = 50 * 1024 * 1024;
 pub(crate) const MAX_ATTACHMENTS: usize = 16;
 pub(crate) const MAX_TOTAL_BYTES: i64 = 32 * 1024 * 1024;
+pub(crate) const MAX_MEDIA_TOTAL_BYTES: i64 = 128 * 1024 * 1024;
 pub(crate) const REPO_FILE_PREFIX: &str = "repo-file:";
 pub(crate) const MOBILE_UPLOAD_PREFIX: &str = "mobile-upload/";
+
+pub(crate) fn is_media_mime(mime: &str) -> bool {
+    files::is_media_mime(mime)
+}
+
+pub(crate) fn max_single_file_bytes_for_mime(mime: &str) -> usize {
+    if is_media_mime(mime) {
+        MAX_MEDIA_FILE_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
+pub(crate) fn max_total_bytes(has_media: bool) -> i64 {
+    if has_media {
+        MAX_MEDIA_TOTAL_BYTES
+    } else {
+        MAX_TOTAL_BYTES
+    }
+}
+
+pub(crate) fn total_limit_error(has_media: bool) -> &'static str {
+    if has_media {
+        "附件合计超过 128 MiB"
+    } else {
+        "附件合计超过 32 MiB"
+    }
+}
+
+pub(crate) fn single_limit_error(mime: &str) -> &'static str {
+    if is_media_mime(mime) {
+        "媒体附件超过 50 MiB"
+    } else {
+        "附件超过 8 MiB"
+    }
+}
+
+pub(crate) fn parse_disk_blob_name(content: &str) -> Option<&str> {
+    let name = content.strip_prefix(DISK_BLOB_PREFIX)?;
+    if name.is_empty() || name.len() > 140 || name.contains(['/', '\\']) || name.contains("..") {
+        return None;
+    }
+    let (stem, ext) = name.split_once('.')?;
+    if stem.is_empty()
+        || stem.len() > 128
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    if !(2..=5).contains(&ext.len())
+        || !ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(name)
+}
+
+pub(crate) fn disk_blob_path(st: &State, content: &str) -> Result<PathBuf> {
+    let name = parse_disk_blob_name(content).context("媒体存储标识无效")?;
+    let media_dir = st.dir.join(MEDIA_DIR);
+    let path = media_dir.join(name);
+    let meta = fs::symlink_metadata(&path).context("媒体文件不存在")?;
+    ensure!(!meta.file_type().is_symlink() && meta.is_file(), "媒体文件无效");
+    let canon_dir = files::canonicalize_local_path(&media_dir)?;
+    let canon_path = files::canonicalize_local_path(&path)?;
+    ensure!(
+        files::canonical_path_within(&canon_dir, &canon_path),
+        "媒体路径越界"
+    );
+    Ok(path)
+}
+
+pub(crate) fn persist_media_from_file(
+    st: &State,
+    src: &Path,
+    name: &Path,
+) -> Result<(String, String, i64)> {
+    let meta = fs::metadata(src).with_context(|| format!("无法读取音视频 {}", src.display()))?;
+    ensure!(meta.is_file(), "附件不是普通文件");
+    let size = meta.len();
+    ensure!(size > 0, "附件内容为空");
+    ensure!(size <= MAX_MEDIA_FILE_BYTES as u64, "媒体附件超过 50 MiB");
+    let mime = files::validate_media_file(src, name)?;
+    let ext = files::canonical_media_ext(name, mime);
+    let media_dir = st.dir.join(MEDIA_DIR);
+    fs::create_dir_all(&media_dir)?;
+    let mut src_file = fs::File::open(src)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&media_dir)?;
+    let copied = std::io::copy(&mut src_file, &mut temp)?;
+    ensure!(
+        copied > 0 && copied <= MAX_MEDIA_FILE_BYTES as u64,
+        "媒体附件超过 50 MiB"
+    );
+    let file_name = format!("{}.{ext}", id());
+    temp.persist_noclobber(media_dir.join(&file_name))?;
+    Ok((
+        format!("{DISK_BLOB_PREFIX}{file_name}"),
+        mime.to_owned(),
+        i64::try_from(copied)?,
+    ))
+}
+
+pub(crate) fn persist_media_bytes(
+    st: &State,
+    bytes: &[u8],
+    name: &Path,
+) -> Result<(String, String, i64)> {
+    ensure!(!bytes.is_empty(), "附件内容为空");
+    ensure!(bytes.len() <= MAX_MEDIA_FILE_BYTES, "媒体附件超过 50 MiB");
+    let mime = files::validate_media_header(bytes, name)?;
+    let ext = files::canonical_media_ext(name, mime);
+    let media_dir = st.dir.join(MEDIA_DIR);
+    fs::create_dir_all(&media_dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&media_dir)?;
+    temp.write_all(bytes)?;
+    let file_name = format!("{}.{ext}", id());
+    temp.persist_noclobber(media_dir.join(&file_name))?;
+    Ok((
+        format!("{DISK_BLOB_PREFIX}{file_name}"),
+        mime.to_owned(),
+        i64::try_from(bytes.len())?,
+    ))
+}
+
+pub(crate) fn remove_disk_blob(st: &State, content: &str) {
+    if let Some(name) = parse_disk_blob_name(content) {
+        let _ = fs::remove_file(st.dir.join(MEDIA_DIR).join(name));
+    }
+}
+
+fn declared_media_mime_matches(declared: &str, expected: &str) -> bool {
+    let trimmed = declared.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("application/octet-stream") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == expected {
+        return true;
+    }
+    match expected {
+        "audio/mpeg" => matches!(lower.as_str(), "audio/mp3" | "audio/x-mpeg"),
+        "audio/wav" => matches!(lower.as_str(), "audio/x-wav" | "audio/wave" | "audio/vnd.wave"),
+        "audio/mp4" => matches!(lower.as_str(), "audio/x-m4a" | "audio/m4a"),
+        "audio/aac" => matches!(lower.as_str(), "audio/x-aac" | "audio/aacp"),
+        "audio/ogg" => matches!(lower.as_str(), "application/ogg"),
+        "audio/opus" => matches!(lower.as_str(), "audio/ogg" | "application/ogg"),
+        "audio/flac" => matches!(lower.as_str(), "audio/x-flac"),
+        "video/mp4" => matches!(lower.as_str(), "video/x-m4v"),
+        "video/quicktime" => matches!(lower.as_str(), "video/mp4"),
+        "video/x-matroska" => matches!(lower.as_str(), "video/matroska"),
+        _ => false,
+    }
+}
 
 pub(crate) fn upload_bytes(
     st: &State,
@@ -42,8 +203,13 @@ pub(crate) fn upload_bytes(
         "附件类型无效"
     );
     let len = bytes.len();
-    ensure!(len <= FILE_LIMIT, "附件超过 8 MiB");
     let path_name = Path::new(name);
+    let expected_media_mime = files::media_mime(path_name);
+    if expected_media_mime.is_some() {
+        ensure!(len <= MAX_MEDIA_FILE_BYTES, "媒体附件超过 50 MiB");
+    } else {
+        ensure!(len <= FILE_LIMIT, "附件超过 8 MiB");
+    }
     let dir = st.dir.join(STAGING);
     fs::create_dir_all(&dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -59,8 +225,19 @@ pub(crate) fn upload_bytes(
         );
         files::validate_image(std::io::Cursor::new(&bytes), path_name)?;
         image_mime
+    } else if let Some(media_mime) = expected_media_mime {
+        ensure!(
+            declared_media_mime_matches(declared, media_mime),
+            "附件类型与内容不符"
+        );
+        files::validate_media_header(&bytes, path_name)?
     } else {
-        ensure!(!declared.starts_with("image/"), "附件类型与内容不符");
+        ensure!(
+            !declared.starts_with("image/")
+                && !declared.starts_with("audio/")
+                && !declared.starts_with("video/"),
+            "附件类型与内容不符"
+        );
         let (content, _, _) = files::decode(path_name, bytes)?;
         ensure!(!content.contains('\0'), "附件类型与内容不符");
         if declared.is_empty() {
@@ -90,7 +267,19 @@ pub(crate) fn upload(st: &State, device: &str, body: &Value) -> Result<Value> {
     let name = field(body, "name")?;
     let declared = field(body, "mime")?;
     let data = field(body, "data")?;
-    ensure!(data.len() <= FILE_LIMIT.div_ceil(3) * 4, "附件超过 8 MiB");
+    let max_bytes = if files::media_mime(Path::new(name)).is_some() {
+        MAX_MEDIA_FILE_BYTES
+    } else {
+        FILE_LIMIT
+    };
+    ensure!(
+        data.len() <= max_bytes.div_ceil(3) * 4,
+        if max_bytes == MAX_MEDIA_FILE_BYTES {
+            "媒体附件超过 50 MiB"
+        } else {
+            "附件超过 8 MiB"
+        }
+    );
     let bytes = STANDARD.decode(data)?;
     upload_bytes(st, device, name, declared, bytes)
 }
@@ -131,6 +320,17 @@ pub(crate) fn message_file_bytes(mime: &str, content: &str) -> Result<i64> {
     Ok(i64::try_from(len)?)
 }
 
+pub(crate) fn message_file_bytes_with_state(st: &State, mime: &str, content: &str) -> Result<i64> {
+    if parse_disk_blob_name(content).is_some() || is_media_mime(mime) {
+        let path = disk_blob_path(st, content)?;
+        let len = fs::metadata(&path)
+            .with_context(|| format!("无法读取媒体附件 {}", path.display()))?
+            .len();
+        return Ok(i64::try_from(len)?);
+    }
+    message_file_bytes(mime, content)
+}
+
 #[allow(dead_code)]
 pub(crate) fn decode_stored_file_bytes(mime: &str, content: &str) -> Result<Vec<u8>> {
     if mime.starts_with("image/") {
@@ -138,6 +338,24 @@ pub(crate) fn decode_stored_file_bytes(mime: &str, content: &str) -> Result<Vec<
     } else {
         Ok(content.as_bytes().to_vec())
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn decode_stored_file_bytes_with_state(
+    st: &State,
+    mime: &str,
+    content: &str,
+) -> Result<Vec<u8>> {
+    if parse_disk_blob_name(content).is_some() || is_media_mime(mime) {
+        let path = disk_blob_path(st, content)?;
+        let meta = fs::metadata(&path)?;
+        ensure!(
+            meta.len() <= MAX_MEDIA_FILE_BYTES as u64,
+            "媒体附件超过 50 MiB"
+        );
+        return fs::read(&path).context("读取存储媒体附件失败");
+    }
+    decode_stored_file_bytes(mime, content)
 }
 
 #[allow(dead_code)]
@@ -181,6 +399,12 @@ fn sanitize_recalled_leaf(name: &str, mime: &str) -> String {
     if mime.starts_with("image/") && files::image_mime(Path::new(&cleaned)).is_none() {
         cleaned.push('.');
         cleaned.push_str(image_ext_for_mime(mime));
+    } else if is_media_mime(mime)
+        && files::media_mime(Path::new(&cleaned)).is_none()
+        && let Some(ext) = files::media_ext_for_mime(mime)
+    {
+        cleaned.push('.');
+        cleaned.push_str(ext);
     }
     const MAX_LEAF_BYTES: usize = 128;
     if cleaned.len() > MAX_LEAF_BYTES {
@@ -223,7 +447,8 @@ pub(crate) fn stage_recalled_upload(
     mime: &str,
     bytes: &[u8],
 ) -> Result<StagedRecalledUpload> {
-    ensure!(bytes.len() <= FILE_LIMIT, "附件超过 8 MiB");
+    let max_bytes = max_single_file_bytes_for_mime(mime);
+    ensure!(bytes.len() <= max_bytes, single_limit_error(mime));
     let effective_mime = if mime.trim().is_empty() {
         "text/plain"
     } else {
@@ -263,6 +488,53 @@ pub(crate) fn stage_recalled_upload(
 }
 
 #[allow(dead_code)]
+pub(crate) fn stage_recalled_media_from_blob(
+    db: &Connection,
+    st: &State,
+    device: &str,
+    name: &str,
+    mime: &str,
+    blob_path: &Path,
+) -> Result<(StagedRecalledUpload, i64)> {
+    ensure!(is_media_mime(mime), "文件不是音视频");
+    let meta = fs::metadata(blob_path)?;
+    ensure!(meta.is_file(), "媒体文件无效");
+    let size = meta.len();
+    ensure!(size <= MAX_MEDIA_FILE_BYTES as u64, "媒体附件超过 50 MiB");
+    let effective_mime = mime.trim();
+    ensure!(
+        effective_mime.len() <= 255 && !effective_mime.chars().any(char::is_control),
+        "附件类型无效"
+    );
+    let safe_name = sanitize_recalled_leaf(name, effective_mime);
+    let dir = st.dir.join(STAGING);
+    fs::create_dir_all(&dir)?;
+    let mut src_file = fs::File::open(blob_path)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    let copied = std::io::copy(&mut src_file, &mut temp)?;
+    ensure!(copied <= MAX_MEDIA_FILE_BYTES as u64, "媒体附件超过 50 MiB");
+    let handle = id();
+    let disk_path = dir.join(&handle);
+    temp.persist_noclobber(&disk_path)?;
+    let byte_len = i64::try_from(copied)?;
+    if let Err(err) = db.execute(
+        "INSERT INTO uploads(handle,device,name,mime,bytes,created_at) VALUES(?,?,?,?,?,?)",
+        params![handle, device, safe_name, effective_mime, byte_len, now()],
+    ) {
+        let _ = fs::remove_file(&disk_path);
+        return Err(err.into());
+    }
+    Ok((
+        StagedRecalledUpload {
+            handle,
+            name: safe_name,
+            disk_path,
+        },
+        byte_len,
+    ))
+}
+
+#[allow(dead_code)]
 pub(crate) struct MaterializedRecalledFile {
     pub file_path: PathBuf,
     pub parent_dir: PathBuf,
@@ -275,7 +547,8 @@ pub(crate) fn materialize_recalled_file(
     mime: &str,
     bytes: &[u8],
 ) -> Result<MaterializedRecalledFile> {
-    ensure!(bytes.len() <= FILE_LIMIT, "附件超过 8 MiB");
+    let max_bytes = max_single_file_bytes_for_mime(mime);
+    ensure!(bytes.len() <= max_bytes, single_limit_error(mime));
     let safe_name = sanitize_recalled_leaf(name, mime);
     let parent_dir = st.dir.join(RECALLED_STAGING).join(id());
     fs::create_dir_all(&parent_dir)?;
@@ -290,6 +563,39 @@ pub(crate) fn materialize_recalled_file(
     })
 }
 
+#[allow(dead_code)]
+pub(crate) fn materialize_recalled_media_from_blob(
+    st: &State,
+    name: &str,
+    mime: &str,
+    blob_path: &Path,
+) -> Result<(MaterializedRecalledFile, i64)> {
+    ensure!(is_media_mime(mime), "文件不是音视频");
+    let meta = fs::metadata(blob_path)?;
+    ensure!(meta.is_file(), "媒体文件无效");
+    let size = meta.len();
+    ensure!(size <= MAX_MEDIA_FILE_BYTES as u64, "媒体附件超过 50 MiB");
+    let safe_name = sanitize_recalled_leaf(name, mime);
+    let parent_dir = st.dir.join(RECALLED_STAGING).join(id());
+    fs::create_dir_all(&parent_dir)?;
+    let file_path = parent_dir.join(&safe_name);
+    let copied = match fs::copy(blob_path, &file_path) {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&parent_dir);
+            return Err(err.into());
+        }
+    };
+    Ok((
+        MaterializedRecalledFile {
+            file_path,
+            parent_dir,
+        },
+        i64::try_from(copied)?,
+    ))
+}
+
+#[allow(dead_code)]
 pub(crate) fn load_reused_file(
     db: &Connection,
     root: &str,
@@ -318,6 +624,35 @@ pub(crate) fn load_reused_file(
     })
 }
 
+pub(crate) fn load_reused_file_with_state(
+    db: &Connection,
+    st: &State,
+    root: &str,
+    requirement: &str,
+    fid: &str,
+) -> Result<Upload> {
+    ensure!(!fid.is_empty(), "复用附件标识无效");
+    let (name, mime, content): (String, String, String) = db
+        .query_row(
+            "SELECT f.name, f.mime, f.content
+             FROM message_files f
+             JOIN messages m ON m.id = f.message
+             JOIN sessions s ON s.id = m.requirement
+             WHERE f.id = ? AND m.requirement = ? AND s.root = ?",
+            params![fid, requirement, root],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .context("复用附件不存在或无权访问")?;
+    let bytes = message_file_bytes_with_state(st, &mime, &content)?;
+    Ok(Upload {
+        handle: None,
+        name,
+        content,
+        mime,
+        bytes,
+    })
+}
+
 pub(crate) fn read_image(
     db: &Connection,
     st: &State,
@@ -337,6 +672,26 @@ pub(crate) fn read_image(
     Ok((mime, bytes))
 }
 
+pub(crate) fn read_media(
+    db: &Connection,
+    st: &State,
+    device: &str,
+    handle: &str,
+) -> Result<(String, String, i64, PathBuf)> {
+    let (name, mime, size): (String, String, i64) = db
+        .query_row(
+            "SELECT name,mime,bytes FROM uploads WHERE handle=? AND device=?",
+            [handle, device],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .context("上传句柄无效")?;
+    ensure!(is_media_mime(&mime), "文件不是音视频");
+    let path = st.dir.join(STAGING).join(handle);
+    let meta = fs::metadata(&path).context("暂存媒体不存在")?;
+    ensure!(meta.is_file() && meta.len() as i64 == size, "暂存附件不完整");
+    Ok((name, mime, size, path))
+}
+
 // The caller owns the message transaction. A rollback restores every claimed handle.
 pub(crate) fn claim(
     db: &Connection,
@@ -352,35 +707,71 @@ pub(crate) fn claim(
     let handles = handles.as_array().context("附件句柄列表无效")?;
     ensure!(handles.len() <= MAX_ATTACHMENTS, "最多 16 个附件");
     let mut total: i64 = 0;
+    let mut has_media = false;
     let mut result = Vec::with_capacity(handles.len());
-    for handle in handles {
-        let handle = handle.as_str().context("上传句柄无效")?;
-        if let Some(fid) = handle.strip_prefix(REPO_FILE_PREFIX) {
-            let reused = load_reused_file(db, root, requirement, fid)?;
-            total = total.saturating_add(reused.bytes);
-            ensure!(total <= MAX_TOTAL_BYTES, "附件合计超过 32 MiB");
-            result.push(reused);
-            continue;
+    let mut created_blobs: Vec<String> = Vec::new();
+    let claim_result: Result<()> = (|| {
+        for handle in handles {
+            let handle = handle.as_str().context("上传句柄无效")?;
+            if let Some(fid) = handle.strip_prefix(REPO_FILE_PREFIX) {
+                let reused = load_reused_file_with_state(db, st, root, requirement, fid)?;
+                if is_media_mime(&reused.mime) {
+                    has_media = true;
+                }
+                total = total.saturating_add(reused.bytes);
+                ensure!(total <= MAX_MEDIA_TOTAL_BYTES, "附件合计超过 128 MiB");
+                result.push(reused);
+                continue;
+            }
+            let (name, mime, size): (String, String, i64) = db
+                .query_row(
+                    "DELETE FROM uploads WHERE handle=? AND device=? RETURNING name,mime,bytes",
+                    [handle, device],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .context("上传句柄无效")?;
+            if is_media_mime(&mime) {
+                has_media = true;
+                total = total.saturating_add(size);
+                ensure!(total <= MAX_MEDIA_TOTAL_BYTES, "附件合计超过 128 MiB");
+                let staged_path = st.dir.join(STAGING).join(handle);
+                let (content, verified_mime, copied) =
+                    persist_media_from_file(st, &staged_path, Path::new(&name))?;
+                if copied != size {
+                    remove_disk_blob(st, &content);
+                    anyhow::bail!("暂存附件不完整");
+                }
+                created_blobs.push(content.clone());
+                result.push(Upload {
+                    handle: Some(handle.to_owned()),
+                    name,
+                    content,
+                    mime: verified_mime,
+                    bytes: size,
+                });
+            } else {
+                total = total.saturating_add(size);
+                ensure!(total <= MAX_MEDIA_TOTAL_BYTES, "附件合计超过 128 MiB");
+                let data = fs::read(st.dir.join(STAGING).join(handle))?;
+                ensure!(data.len() as i64 == size, "暂存附件不完整");
+                let (content, _, _) = files::decode(Path::new(&name), data)?;
+                result.push(Upload {
+                    handle: Some(handle.to_owned()),
+                    name,
+                    content,
+                    mime,
+                    bytes: size,
+                });
+            }
         }
-        let (name, mime, size): (String, String, i64) = db
-            .query_row(
-                "DELETE FROM uploads WHERE handle=? AND device=? RETURNING name,mime,bytes",
-                [handle, device],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .context("上传句柄无效")?;
-        total = total.saturating_add(size);
-        ensure!(total <= MAX_TOTAL_BYTES, "附件合计超过 32 MiB");
-        let data = fs::read(st.dir.join(STAGING).join(handle))?;
-        ensure!(data.len() as i64 == size, "暂存附件不完整");
-        let (content, _, _) = files::decode(Path::new(&name), data)?;
-        result.push(Upload {
-            handle: Some(handle.to_owned()),
-            name,
-            content,
-            mime,
-            bytes: size,
-        });
+        ensure!(total <= max_total_bytes(has_media), total_limit_error(has_media));
+        Ok(())
+    })();
+    if let Err(err) = claim_result {
+        for blob in &created_blobs {
+            remove_disk_blob(st, blob);
+        }
+        return Err(err);
     }
     Ok(result)
 }
@@ -543,6 +934,55 @@ fn sweep_recalled_dir(dir: &Path, ttl: Duration) -> Result<()> {
     Ok(())
 }
 
+fn sweep_media_dir(db: &Connection, dir: &Path, ttl: Duration) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let file_type = match entry.file_type() {
+            Ok(ty) => ty,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+            Ok(modified) => modified,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if !is_expired(modified, ttl) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let pointer = format!("{DISK_BLOB_PREFIX}{name_str}");
+        if parse_disk_blob_name(&pointer).is_none() {
+            continue;
+        }
+        let referenced: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_files WHERE content = ?1)
+                 OR EXISTS(SELECT 1 FROM native_queued_files WHERE content = ?1)",
+            [&pointer],
+            |r| r.get(0),
+        )?;
+        if !referenced {
+            remove_file_ignoring_not_found(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn sweep(db: &Connection, dir: &Path) -> Result<()> {
     let ttl = Duration::from_secs(24 * 3600);
     let cutoff = now() - ttl.as_millis() as i64;
@@ -555,5 +995,6 @@ pub(crate) fn sweep(db: &Connection, dir: &Path) -> Result<()> {
     }
     sweep_staging_dir(db, &dir.join(STAGING), ttl)?;
     sweep_recalled_dir(&dir.join(RECALLED_STAGING), ttl)?;
+    sweep_media_dir(db, &dir.join(MEDIA_DIR), ttl)?;
     Ok(())
 }

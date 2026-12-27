@@ -8,7 +8,8 @@ import {
 } from '../shared/ui';
 import {CoordinatorPanel,createComposerDrop,requirementStateTone,requirementStatusLabel} from './CoordinatorPanel';
 import {RepoComposer} from './components/RepoComposer';
-import {AttachmentPreviewDialog,type PreviewImage,type PreviewRequest} from './components/AttachmentPreviewDialog';
+import {AttachmentPreviewDialog} from './components/AttachmentPreviewDialog';
+import {createWorkbenchPreviewState} from './store/mediaPlayback';
 import {RepoInspector} from './components/RepoInspector';
 import {requirementActivity} from './components/inspectorShared';
 import {RepoTerminal} from './components/RepoTerminal';
@@ -455,25 +456,11 @@ export function RepositoryWorkbench(p:{
     return Math.max(space.xl,Math.floor((columnWidth()-936)/2));
   };
   const titleGutter=()=>p.compact() && !inConversation()?space.sm:gutter();
-  const previewRequest=linkedSignal<PreviewRequest|null>(()=>{
-    void r.activeRepo();
-    void rid();
-    return null;
+  const {request:previewRequest,openPreview,closePreview}=createWorkbenchPreviewState({
+    activeRepo:r.activeRepo,
+    requirement:rid,
+    onMobilePreviewChange:p.onMobilePreviewChange
   });
-  function openPreview(images:PreviewImage[],initialIndex:number){
-    if(!images.length)return;
-    const clamped=Math.max(0,Math.min(images.length-1,Math.trunc(initialIndex || 0)));
-    batch(()=>{
-      previewRequest.set({images:images.slice(),initialIndex:clamped});
-      p.onMobilePreviewChange?.(true);
-    });
-  }
-  function closePreview(){
-    batch(()=>{
-      previewRequest.set(null);
-      p.onMobilePreviewChange?.(false);
-    });
-  }
   const stageDepth=r.mobile?(p.mobileStageDepth??createMobileStageDepth()):undefined;
   const rightDrawerProgress=signal(0);
   function toggleInspector(){

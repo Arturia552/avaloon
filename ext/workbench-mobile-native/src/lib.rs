@@ -59,8 +59,69 @@ impl JsValue for PickedBlob {
     }
 }
 
-/// Single-file limit for picked attachments and thumbnail generation.
+/// Single-file limit for picked non-media attachments and thumbnail generation (8 MiB).
 const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Single-file limit for picked audio/video media attachments (50 MiB).
+pub(crate) const MAX_MEDIA_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+
+pub(crate) fn media_ext_for_mime(mime: &str) -> Option<&'static str> {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    match base.to_ascii_lowercase().as_str() {
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some("m4a"),
+        "audio/aac" | "audio/x-aac" => Some("aac"),
+        "audio/ogg" => Some("ogg"),
+        "audio/opus" => Some("opus"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
+        "video/mp4" | "video/x-m4v" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-matroska" => Some("mkv"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_media_filename(name: &str) -> bool {
+    let Some(ext) = Path::new(name).extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3"
+            | "wav"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "mov"
+            | "mkv"
+    )
+}
+
+pub(crate) fn is_media_attachment(name: &str, mime: &str) -> bool {
+    media_ext_for_mime(mime).is_some() || is_media_filename(name)
+}
+
+pub(crate) fn max_attachment_bytes_for(name: &str, mime: &str) -> usize {
+    if is_media_attachment(name, mime) {
+        MAX_MEDIA_ATTACHMENT_BYTES
+    } else {
+        MAX_ATTACHMENT_BYTES
+    }
+}
+
+pub(crate) fn attachment_size_limit_error(name: &str, mime: &str) -> &'static str {
+    if is_media_attachment(name, mime) {
+        "单个媒体附件不能超过 50 MB，请重新选择"
+    } else {
+        "单个附件不能超过 8 MB，请重新选择"
+    }
+}
 /// Maximum accepted pixel count before allocating a decoded pixel buffer (16 MP).
 const MAX_THUMBNAIL_INPUT_PIXELS: u64 = 16_000_000;
 /// Maximum accepted width or height in pixels for thumbnail decoding.
@@ -273,6 +334,14 @@ pub(crate) fn resolve_cache_roots(sys: &System) -> Result<CacheRoots, JsError> {
         });
     }
     CacheRoots::from_dirs(cache_dir, data_dir)
+}
+
+/// Resolves `<cache_dir>/media-preview` on the JS engine thread for native media playback caching.
+pub(crate) fn resolve_media_preview_cache_dir(sys: &System) -> PathBuf {
+    resolve_cache_roots(sys)
+        .map(|roots| roots.primary)
+        .unwrap_or_else(|_| headless_cache_dir())
+        .join("media-preview")
 }
 
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {

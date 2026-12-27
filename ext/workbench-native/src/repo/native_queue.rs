@@ -1,10 +1,13 @@
 //! SQLite-backed pending queue storage and attachment migration for native direct and orchestration conversations.
 
 use crate::{
+    files,
     repo::{timeline::log, viewmodel},
     state::{State, id, now},
-    uploads::{self, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_TOTAL_BYTES, REPO_FILE_PREFIX, Upload},
+    uploads::{self, MAX_ATTACHMENTS, MAX_MEDIA_TOTAL_BYTES, REPO_FILE_PREFIX, Upload},
 };
+#[cfg(test)]
+use crate::uploads::MAX_FILE_BYTES;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -252,23 +255,38 @@ pub(crate) fn enqueue(db: &Connection, input: &EnqueueInput) -> Result<QueuedNat
         "请输入消息"
     );
 
-    let max_single = i64::try_from(MAX_FILE_BYTES)?;
     let mut total_bytes: i64 = 0;
+    let mut has_media = false;
     for attachment in &input.attachments {
         let size = match attachment {
             QueuedAttachmentInput::Stored(file) => {
                 ensure!(!file.name.trim().is_empty(), "附件名称无效");
                 ensure!(file.bytes >= 0, "附件大小无效");
-                ensure!(file.bytes <= max_single, "附件超过 8 MiB");
+                let max_single =
+                    i64::try_from(uploads::max_single_file_bytes_for_mime(&file.mime))?;
+                ensure!(
+                    file.bytes <= max_single,
+                    uploads::single_limit_error(&file.mime)
+                );
+                if uploads::is_media_mime(&file.mime) {
+                    has_media = true;
+                }
                 file.bytes
             }
             QueuedAttachmentInput::ReusedRepoFile {
-                fid, name, bytes, ..
+                fid,
+                name,
+                mime,
+                bytes,
             } => {
                 ensure!(!fid.trim().is_empty(), "复用附件标识无效");
                 ensure!(!name.trim().is_empty(), "附件名称无效");
                 ensure!(*bytes >= 0, "附件大小无效");
-                ensure!(*bytes <= max_single, "附件超过 8 MiB");
+                let max_single = i64::try_from(uploads::max_single_file_bytes_for_mime(mime))?;
+                ensure!(*bytes <= max_single, uploads::single_limit_error(mime));
+                if uploads::is_media_mime(mime) {
+                    has_media = true;
+                }
                 let exists = db
                     .prepare_cached(
                         "SELECT 1 FROM message_files f
@@ -280,17 +298,30 @@ pub(crate) fn enqueue(db: &Connection, input: &EnqueueInput) -> Result<QueuedNat
                 *bytes
             }
             QueuedAttachmentInput::LocalPath {
-                path, name, bytes, ..
+                path,
+                name,
+                mime,
+                bytes,
             } => {
                 ensure!(!path.trim().is_empty() && !name.trim().is_empty(), "附件路径无效");
                 let size = bytes.unwrap_or(0);
                 ensure!(size >= 0, "附件大小无效");
+                if mime.as_deref().is_some_and(uploads::is_media_mime)
+                    || files::media_mime(std::path::Path::new(path)).is_some()
+                    || files::media_mime(std::path::Path::new(name)).is_some()
+                {
+                    has_media = true;
+                }
                 size
             }
         };
         total_bytes = total_bytes.saturating_add(size);
-        ensure!(total_bytes <= MAX_TOTAL_BYTES, "附件合计超过 32 MiB");
+        ensure!(total_bytes <= MAX_MEDIA_TOTAL_BYTES, "附件合计超过 128 MiB");
     }
+    ensure!(
+        total_bytes <= uploads::max_total_bytes(has_media),
+        uploads::total_limit_error(has_media)
+    );
 
     let created_at = now();
     db.execute(
@@ -700,33 +731,71 @@ pub(crate) fn recall(
             continue;
         };
 
-        let raw_bytes = uploads::decode_stored_file_bytes(&stored.mime, &stored.content)?;
-        let byte_len = i64::try_from(raw_bytes.len())?;
         let mime = (!stored.mime.is_empty()).then(|| stored.mime.clone());
-        let path = match device {
-            Some(device_id) => {
-                let staged = uploads::stage_recalled_upload(
-                    db,
-                    st,
-                    device_id,
-                    &stored.name,
-                    &stored.mime,
-                    &raw_bytes,
-                )?;
-                guard.files.push(staged.disk_path);
-                uploads::format_mobile_upload_path(&staged.handle, byte_len, &staged.name)
+        let (path, byte_len) = if uploads::parse_disk_blob_name(&stored.content).is_some()
+            || uploads::is_media_mime(&stored.mime)
+        {
+            let blob_path = uploads::disk_blob_path(st, &stored.content)?;
+            match device {
+                Some(device_id) => {
+                    let (staged, byte_len) = uploads::stage_recalled_media_from_blob(
+                        db,
+                        st,
+                        device_id,
+                        &stored.name,
+                        &stored.mime,
+                        &blob_path,
+                    )?;
+                    guard.files.push(staged.disk_path);
+                    (
+                        uploads::format_mobile_upload_path(&staged.handle, byte_len, &staged.name),
+                        byte_len,
+                    )
+                }
+                None => {
+                    let (materialized, byte_len) = uploads::materialize_recalled_media_from_blob(
+                        st,
+                        &stored.name,
+                        &stored.mime,
+                        &blob_path,
+                    )?;
+                    guard.files.push(materialized.file_path.clone());
+                    guard.dirs.push(materialized.parent_dir);
+                    (
+                        materialized.file_path.to_string_lossy().into_owned(),
+                        byte_len,
+                    )
+                }
             }
-            None => {
-                let materialized = uploads::materialize_recalled_file(
-                    st,
-                    &stored.name,
-                    &stored.mime,
-                    &raw_bytes,
-                )?;
-                guard.files.push(materialized.file_path.clone());
-                guard.dirs.push(materialized.parent_dir);
-                materialized.file_path.to_string_lossy().into_owned()
-            }
+        } else {
+            let raw_bytes = uploads::decode_stored_file_bytes(&stored.mime, &stored.content)?;
+            let byte_len = i64::try_from(raw_bytes.len())?;
+            let path = match device {
+                Some(device_id) => {
+                    let staged = uploads::stage_recalled_upload(
+                        db,
+                        st,
+                        device_id,
+                        &stored.name,
+                        &stored.mime,
+                        &raw_bytes,
+                    )?;
+                    guard.files.push(staged.disk_path);
+                    uploads::format_mobile_upload_path(&staged.handle, byte_len, &staged.name)
+                }
+                None => {
+                    let materialized = uploads::materialize_recalled_file(
+                        st,
+                        &stored.name,
+                        &stored.mime,
+                        &raw_bytes,
+                    )?;
+                    guard.files.push(materialized.file_path.clone());
+                    guard.dirs.push(materialized.parent_dir);
+                    materialized.file_path.to_string_lossy().into_owned()
+                }
+            };
+            (path, byte_len)
         };
         recalled_attachments.push(QueuedAttachmentMeta {
             name: stored.name,

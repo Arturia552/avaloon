@@ -357,6 +357,7 @@ impl ChunkReceiver {
             bytes: Vec::with_capacity(CHUNK_BYTES.saturating_mul(total.min(4))),
             expires: now + Duration::from_secs(CHUNK_TIMEOUT_SECS),
         });
+        stream.expires = now + Duration::from_secs(CHUNK_TIMEOUT_SECS);
         stream.bytes.extend_from_slice(raw);
         if !last {
             return Ok(None);
@@ -577,7 +578,7 @@ pub fn encrypt_host_binary_frames(
     conn: &str,
     plaintext: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
-    ensure!(plaintext.len() <= STREAM_BYTES, "业务消息超过 12 MiB");
+    ensure!(plaintext.len() <= STREAM_BYTES, "业务消息超过 56 MiB");
     if plaintext.len() <= CHUNK_BYTES {
         return Ok(vec![channel.encrypt_binary_frame(conn, plaintext)?]);
     }
@@ -651,7 +652,7 @@ pub fn seal_client_binary_frames(
     conn: &str,
     plaintext: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
-    ensure!(plaintext.len() <= STREAM_BYTES, "业务消息超过 12 MiB");
+    ensure!(plaintext.len() <= STREAM_BYTES, "业务消息超过 56 MiB");
     if plaintext.len() <= CHUNK_BYTES {
         return Ok(vec![channel.seal_binary_frame(conn, plaintext)?]);
     }
@@ -1063,7 +1064,7 @@ impl OutboundScheduler {
         priority: PriorityClass,
         plaintext: Vec<u8>,
     ) -> Result<Option<String>> {
-        ensure!(plaintext.len() <= STREAM_BYTES, "业务消息超过 12 MiB");
+        ensure!(plaintext.len() <= STREAM_BYTES, "业务消息超过 56 MiB");
         if plaintext.len() <= CHUNK_BYTES {
             self.enqueue_single(priority, SinglePlaintext::Binary(plaintext));
             return Ok(None);

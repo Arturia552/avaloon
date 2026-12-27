@@ -456,6 +456,8 @@ pub struct State {
     pub(crate) agent: crate::process::Agent,
     pub(crate) antigravity_quota: Arc<crate::quota::AntigravityCache>,
     pub(crate) dir: PathBuf,
+    nsh_data_dir: Mutex<Option<PathBuf>>,
+    media_cache_dir: Mutex<Option<PathBuf>>,
     pub(crate) db: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
     pub(crate) snapshot_views: crate::repo::viewmodel::SnapshotCache,
@@ -1357,6 +1359,8 @@ impl State {
             watchdog: crate::repo::watchdog::Watchdog::new(),
             antigravity_quota,
             dir,
+            nsh_data_dir: Mutex::new(None),
+            media_cache_dir: Mutex::new(None),
             db: Mutex::new(db),
             readers: Mutex::default(),
             snapshot_views: Default::default(),
@@ -1430,6 +1434,46 @@ impl State {
     }
     pub fn notify(&self, topic: &str) {
         let _ = self.events.send(topic.to_owned());
+    }
+    /// Records host NSH directories captured on the JS engine thread for media read/cache routing.
+    pub(crate) fn configure_nsh_dirs(
+        &self,
+        data_dir: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+    ) {
+        if let Some(dir) = data_dir {
+            let mut slot = self
+                .nsh_data_dir
+                .lock()
+                .expect("nsh data dir lock poisoned");
+            if slot.is_none() {
+                *slot = Some(dir);
+            }
+        }
+        if let Some(dir) = cache_dir {
+            let mut slot = self
+                .media_cache_dir
+                .lock()
+                .expect("media cache dir lock poisoned");
+            if slot.is_none() {
+                *slot = Some(dir.join("media-preview"));
+            }
+        }
+    }
+    /// Returns the host NSH `${dataDir}` captured on the JS thread, when available.
+    pub(crate) fn nsh_data_dir(&self) -> Option<PathBuf> {
+        self.nsh_data_dir
+            .lock()
+            .expect("nsh data dir lock poisoned")
+            .clone()
+    }
+    /// Returns the bounded `${cacheDir}/media-preview` directory (or `<state.dir>/media-preview` in headless tests).
+    pub(crate) fn media_preview_cache_dir(&self) -> PathBuf {
+        self.media_cache_dir
+            .lock()
+            .expect("media cache dir lock poisoned")
+            .clone()
+            .unwrap_or_else(|| self.dir.join("media-preview"))
     }
     /// Returns the active peer-to-peer RPC transport configured on this state.
     pub fn peer_transport(&self) -> Arc<dyn crate::handoff::PeerTransport> {

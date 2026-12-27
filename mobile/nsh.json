@@ -17,7 +17,7 @@
   },
   "capabilities": {
     "application": true,
-    "fs": {"read": ["${homeDir}/Documents/Inbox", "${homeDir}/tmp/dev.workbench.mobile-Inbox", "${homeDir}/tmp/dev.workbench.mobile-inbox"]},
+    "fs": {"read": ["${homeDir}/Documents/Inbox", "${homeDir}/tmp/dev.workbench.mobile-Inbox", "${homeDir}/tmp/dev.workbench.mobile-inbox", "${cacheDir}/media-preview"]},
     "notifications": true,
     "audio": true,
     "clipboard": true,
