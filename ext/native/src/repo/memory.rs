@@ -37,8 +37,39 @@ pub const DEFAULT_CONTEXT_MAX_CHARS: usize = 6_000;
 pub const DEFAULT_WORKER_PINNED_MAX_ITEMS: usize = 12;
 /// Default character budget for worker pinned memories via [`pinned_memories_for_worker`].
 pub const DEFAULT_WORKER_PINNED_MAX_CHARS: usize = 2_400;
+/// Default cap on relevant non-pinned active memories auto-injected alongside pinned memories.
+pub const DEFAULT_RELEVANT_NON_PINNED_LIMIT: usize = 5;
 /// Per-item body cap applied inside context projection slices.
 pub const MAX_MEMORY_ITEM_CHARS: usize = 1_200;
+
+const MAX_RECALL_KEYWORDS: usize = 16;
+const MAX_RECALL_TOKEN_CHARS: usize = 64;
+const MAX_RECALL_TEXT_SCAN_CHARS: usize = 4_000;
+
+/// Query signals used to recall relevant non-pinned active repository memories.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryRecallQuery<'a> {
+    pub texts: Vec<&'a str>,
+    pub paths: Vec<&'a str>,
+}
+
+impl<'a> MemoryRecallQuery<'a> {
+    /// Adds a non-empty natural-language or structured text signal.
+    pub fn push_text(&mut self, text: &'a str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.texts.push(trimmed);
+        }
+    }
+
+    /// Adds a non-empty repository-relative or absolute path signal.
+    pub fn push_path(&mut self, path: &'a str) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            self.paths.push(trimmed);
+        }
+    }
+}
 
 const MEMORY_COLUMNS: &str = "id, root, kind, status, title, body, tags, pinned, \
     source_session_id, source_post_id, supersedes_id, author_kind, author_key, \
@@ -1350,16 +1381,7 @@ pub fn active_memories_for_context(
     Ok(project_context_slice(rows, max_items, max_chars))
 }
 
-/// Returns pinned active repository memories trimmed to `(max_items, max_chars)` for worker prompts.
-///
-/// # Errors
-/// Returns an error if the SQLite query fails.
-pub fn pinned_memories_for_worker(
-    db: &Connection,
-    root: &str,
-    max_items: usize,
-    max_chars: usize,
-) -> Result<MemoryContextSlice> {
+fn load_pinned_active_memories(db: &Connection, root: &str) -> Result<Vec<RepoMemory>> {
     let mut stmt = db.prepare_cached(&format!(
         "SELECT {MEMORY_COLUMNS}
          FROM repo_memories
@@ -1369,7 +1391,1401 @@ pub fn pinned_memories_for_worker(
     let rows = stmt
         .query_map([root], row_to_memory)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Returns pinned active repository memories trimmed to `(max_items, max_chars)` for worker prompts.
+///
+/// # Errors
+/// Returns an error if the SQLite query fails.
+#[allow(dead_code)]
+pub fn pinned_memories_for_worker(
+    db: &Connection,
+    root: &str,
+    max_items: usize,
+    max_chars: usize,
+) -> Result<MemoryContextSlice> {
+    let rows = load_pinned_active_memories(db, root)?;
     Ok(project_context_slice(rows, max_items, max_chars))
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+fn is_cjk_split_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '吗' | '呢' | '吧' | '呀' | '啊' | '哦' | '嗯' | '嘛'
+            | '请' | '帮' | '我' | '你' | '他' | '她' | '它' | '们'
+            | '在' | '把' | '被' | '给' | '和' | '与' | '及' | '或'
+            | '是' | '这' | '那' | '也' | '都' | '但' | '而' | '却' | '若'
+    )
+}
+
+fn is_generic_path_dir(lower: &str) -> bool {
+    matches!(
+        lower,
+        "" | "."
+            | ".."
+            | "src"
+            | "ext"
+            | "repo"
+            | "app"
+            | "apps"
+            | "pkg"
+            | "pkgs"
+            | "packages"
+            | "lib"
+            | "libs"
+            | "bin"
+            | "dist"
+            | "build"
+            | "out"
+            | "target"
+            | "node_modules"
+            | "test"
+            | "tests"
+            | "shared"
+            | "common"
+            | "internal"
+            | "core"
+            | "native"
+            | "ui"
+            | "components"
+            | "docs"
+            | "scripts"
+    )
+}
+
+fn is_generic_file_stem(lower: &str) -> bool {
+    matches!(
+        lower,
+        "" | "mod"
+            | "lib"
+            | "main"
+            | "index"
+            | "app"
+            | "test"
+            | "tests"
+            | "unit"
+            | "spec"
+            | "types"
+            | "utils"
+            | "util"
+            | "helper"
+            | "helpers"
+            | "common"
+            | "shared"
+            | "config"
+            | "readme"
+            | "cargo"
+            | "package"
+            | "tsconfig"
+    )
+}
+
+fn is_code_file_extension(lower: &str) -> bool {
+    matches!(
+        lower,
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mts"
+            | "cts"
+            | "mjs"
+            | "cjs"
+            | "json"
+            | "toml"
+            | "sql"
+            | "md"
+            | "py"
+            | "go"
+            | "kt"
+            | "java"
+            | "xml"
+            | "css"
+            | "scss"
+            | "html"
+            | "vue"
+            | "yaml"
+            | "yml"
+            | "sh"
+            | "ps1"
+    )
+}
+
+fn is_ascii_stopword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "in" | "on"
+            | "to"
+            | "of"
+            | "at"
+            | "by"
+            | "is"
+            | "it"
+            | "as"
+            | "or"
+            | "an"
+            | "be"
+            | "do"
+            | "go"
+            | "if"
+            | "no"
+            | "so"
+            | "up"
+            | "we"
+            | "he"
+            | "my"
+            | "us"
+            | "id"
+            | "the"
+            | "and"
+            | "for"
+            | "are"
+            | "but"
+            | "not"
+            | "you"
+            | "all"
+            | "can"
+            | "had"
+            | "her"
+            | "was"
+            | "one"
+            | "our"
+            | "out"
+            | "has"
+            | "have"
+            | "with"
+            | "this"
+            | "that"
+            | "from"
+            | "they"
+            | "will"
+            | "what"
+            | "when"
+            | "make"
+            | "like"
+            | "time"
+            | "just"
+            | "know"
+            | "take"
+            | "into"
+            | "your"
+            | "some"
+            | "them"
+            | "than"
+            | "then"
+            | "only"
+            | "also"
+            | "back"
+            | "after"
+            | "use"
+            | "two"
+            | "how"
+            | "work"
+            | "first"
+            | "well"
+            | "even"
+            | "want"
+            | "because"
+            | "these"
+            | "give"
+            | "most"
+            | "true"
+            | "false"
+            | "null"
+            | "none"
+            | "pub"
+            | "fn"
+            | "let"
+            | "mut"
+            | "const"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "mod"
+            | "crate"
+            | "self"
+            | "super"
+            | "return"
+            | "async"
+            | "await"
+            | "todo"
+            | "fix"
+            | "add"
+            | "update"
+            | "remove"
+            | "delete"
+            | "check"
+            | "test"
+            | "tests"
+            | "file"
+            | "files"
+            | "code"
+            | "path"
+            | "paths"
+            | "task"
+            | "tasks"
+            | "src"
+            | "ext"
+            | "lib"
+            | "main"
+            | "repo"
+            | "data"
+            | "type"
+            | "types"
+            | "value"
+            | "values"
+            | "item"
+            | "items"
+            | "name"
+            | "text"
+            | "body"
+            | "line"
+            | "lines"
+            | "list"
+            | "mode"
+            | "kind"
+            | "info"
+            | "note"
+            | "step"
+            | "part"
+            | "case"
+            | "base"
+            | "root"
+            | "default"
+            | "common"
+            | "shared"
+            | "normal"
+            | "simple"
+            | "basic"
+            | "other"
+            | "current"
+            | "existing"
+            | "change"
+            | "changes"
+            | "changed"
+            | "json"
+            | "rust"
+            | "serde"
+            | "string"
+            | "option"
+            | "result"
+            | "error"
+            | "errors"
+            | "status"
+            | "state"
+            | "active"
+            | "config"
+            | "version"
+            | "format"
+            | "build"
+            | "run"
+            | "call"
+            | "calls"
+            | "read"
+            | "write"
+            | "load"
+            | "save"
+            | "keep"
+            | "skip"
+            | "pass"
+            | "fail"
+            | "failed"
+            | "field"
+            | "fields"
+            | "method"
+            | "function"
+            | "module"
+            | "object"
+            | "array"
+            | "index"
+            | "count"
+            | "limit"
+            | "size"
+            | "length"
+            | "order"
+            | "sort"
+            | "filter"
+            | "match"
+            | "query"
+            | "search"
+            | "input"
+            | "output"
+            | "param"
+            | "params"
+            | "args"
+            | "flag"
+            | "flags"
+            | "rule"
+            | "rules"
+            | "plan"
+            | "scope"
+            | "level"
+            | "stage"
+            | "phase"
+            | "round"
+            | "turn"
+            | "start"
+            | "stop"
+            | "done"
+            | "ready"
+            | "valid"
+            | "invalid"
+            | "empty"
+            | "clean"
+            | "fresh"
+            | "local"
+            | "auto"
+            | "manual"
+            | "direct"
+            | "context"
+            | "history"
+            | "system"
+            | "component"
+            | "components"
+            | "service"
+            | "services"
+            | "tool"
+            | "tools"
+            | "setting"
+            | "settings"
+            | "options"
+            | "compat"
+            | "compatible"
+            | "compatibility"
+            | "constraint"
+            | "constraints"
+            | "contract"
+            | "contracts"
+            | "spec"
+            | "convention"
+            | "standard"
+            | "interface"
+            | "logic"
+            | "behavior"
+            | "semantic"
+            | "semantics"
+            | "runtime"
+            | "core"
+            | "native"
+            | "generic"
+            | "general"
+            | "global"
+            | "model"
+            | "models"
+            | "agent"
+            | "agents"
+            | "message"
+            | "messages"
+            | "record"
+            | "records"
+            | "log"
+            | "logs"
+            | "results"
+            | "summary"
+            | "issue"
+            | "issues"
+            | "problem"
+            | "bug"
+            | "verify"
+            | "validate"
+            | "support"
+            | "handle"
+            | "handler"
+            | "doc"
+            | "docs"
+            | "dir"
+            | "dirs"
+            | "folder"
+            | "public"
+            | "private"
+            | "internal"
+            | "export"
+            | "import"
+            | "delivery"
+            | "split"
+            | "refactor"
+    )
+}
+
+fn is_cjk_stopword(seg: &str) -> bool {
+    matches!(
+        seg,
+        "问题"
+            | "进行"
+            | "处理"
+            | "修改"
+            | "修复"
+            | "实现"
+            | "支持"
+            | "检查"
+            | "确认"
+            | "查看"
+            | "使用"
+            | "需要"
+            | "可以"
+            | "应该"
+            | "避免"
+            | "确保"
+            | "保持"
+            | "相关"
+            | "当前"
+            | "本次"
+            | "本轮"
+            | "任务"
+            | "代码"
+            | "文件"
+            | "内容"
+            | "信息"
+            | "说明"
+            | "方式"
+            | "部分"
+            | "情况"
+            | "结果"
+            | "要求"
+            | "需求"
+            | "方案"
+            | "计划"
+            | "执行"
+            | "开始"
+            | "继续"
+            | "完成"
+            | "一下"
+            | "一个"
+            | "一些"
+            | "没有"
+            | "不是"
+            | "以及"
+            | "或者"
+            | "如果"
+            | "但是"
+            | "因为"
+            | "所以"
+            | "关于"
+            | "对于"
+            | "通过"
+            | "根据"
+            | "按照"
+            | "已经"
+            | "正在"
+            | "不会"
+            | "不能"
+            | "不要"
+            | "提问"
+            | "回答"
+            | "回复"
+            | "调研"
+            | "排查"
+            | "只读"
+            | "改造"
+            | "优化"
+            | "分析"
+            | "验证"
+            | "测试"
+            | "更新"
+            | "删除"
+            | "新增"
+            | "补充"
+            | "解决"
+            | "调整"
+            | "重构"
+            | "清理"
+            | "核对"
+            | "如何"
+            | "怎么"
+            | "是否"
+            | "什么"
+            | "哪些"
+            | "哪里"
+            | "所有"
+            | "全部"
+            | "其他"
+            | "其余"
+            | "默认"
+            | "直接"
+            | "自动"
+            | "手动"
+            | "必须"
+            | "禁止"
+            | "允许"
+            | "同时"
+            | "分别"
+            | "然后"
+            | "最后"
+            | "首先"
+            | "另外"
+            | "功能"
+            | "逻辑"
+            | "时候"
+            | "机制"
+            | "策略"
+            | "约束"
+            | "契约"
+            | "接口"
+            | "模块"
+            | "规范"
+            | "约定"
+            | "流程"
+            | "规则"
+            | "边界"
+            | "兼容"
+            | "兼容性"
+            | "架构"
+            | "设计"
+            | "结构"
+            | "能力"
+            | "系统"
+            | "框架"
+            | "组件"
+            | "服务"
+            | "工具"
+            | "环境"
+            | "配置"
+            | "参数"
+            | "字段"
+            | "属性"
+            | "类型"
+            | "数据"
+            | "状态"
+            | "状态机"
+            | "行为"
+            | "语义"
+            | "上下文"
+            | "历史"
+            | "版本"
+            | "变更"
+            | "改动"
+            | "调用"
+            | "运行"
+            | "触发"
+            | "管理"
+            | "控制"
+            | "维护"
+            | "保护"
+            | "保证"
+            | "保障"
+            | "保留"
+            | "防止"
+            | "限制"
+            | "上限"
+            | "阈值"
+            | "预算"
+            | "统一"
+            | "通用"
+            | "标准"
+            | "完整"
+            | "最小"
+            | "有效"
+            | "无效"
+            | "失效"
+            | "活跃"
+            | "生效"
+            | "已有"
+            | "既有"
+            | "现有"
+            | "原有"
+            | "移除"
+            | "覆盖"
+            | "替换"
+            | "替代"
+            | "刷新"
+            | "恢复"
+            | "重建"
+            | "结束"
+            | "失败"
+            | "成功"
+            | "报错"
+            | "错误"
+            | "异常"
+            | "缺陷"
+            | "风险"
+            | "影响"
+            | "原因"
+            | "理由"
+            | "结论"
+            | "摘要"
+            | "总结"
+            | "描述"
+            | "文案"
+            | "注释"
+            | "文档"
+            | "记录"
+            | "日志"
+            | "路径"
+            | "目录"
+            | "符号"
+            | "名称"
+            | "标识"
+            | "编号"
+            | "标题"
+            | "正文"
+            | "条目"
+            | "列表"
+            | "集合"
+            | "映射"
+            | "对象"
+            | "数组"
+            | "字符串"
+            | "字符"
+            | "单测"
+            | "用例"
+            | "断言"
+            | "审查"
+            | "讨论"
+            | "规划"
+            | "派工"
+            | "交付"
+            | "验收"
+            | "场景"
+            | "条件"
+            | "方法"
+            | "步骤"
+            | "阶段"
+            | "轮次"
+            | "长期"
+            | "临时"
+            | "主要"
+            | "核心"
+            | "关键"
+            | "重要"
+            | "普通"
+            | "基本"
+            | "简单"
+            | "复杂"
+            | "严格"
+            | "明确"
+            | "具体"
+            | "实际"
+            | "真实"
+            | "可靠"
+            | "正确"
+            | "准确"
+            | "重复"
+            | "多余"
+            | "无关"
+            | "超过"
+            | "至少"
+            | "最多"
+            | "不变"
+            | "变化"
+            | "切换"
+            | "返回"
+            | "输出"
+            | "输入"
+            | "读取"
+            | "写入"
+            | "加载"
+            | "保存"
+            | "显示"
+            | "展示"
+            | "介绍"
+            | "拆分"
+            | "破坏"
+            | "工程"
+    )
+}
+
+const CJK_FILLER_PREFIXES: &[&str] = &[
+    "为什么",
+    "上下文",
+    "解释下",
+    "检查",
+    "查看",
+    "修改",
+    "修复",
+    "实现",
+    "改造",
+    "优化",
+    "排查",
+    "分析",
+    "验证",
+    "测试",
+    "更新",
+    "删除",
+    "新增",
+    "补充",
+    "支持",
+    "处理",
+    "解决",
+    "调整",
+    "重构",
+    "清理",
+    "确认",
+    "核对",
+    "了解",
+    "解释",
+    "介绍",
+    "讲讲",
+    "说说",
+    "看看",
+    "请问",
+    "需要",
+    "如何",
+    "怎么",
+    "什么",
+    "哪些",
+    "是否",
+    "能否",
+    "可以",
+    "应该",
+    "必须",
+    "正在",
+    "已经",
+    "关于",
+    "对于",
+    "针对",
+    "围绕",
+    "基于",
+    "通过",
+    "根据",
+    "按照",
+    "涉及",
+    "包含",
+    "包括",
+    "使用",
+    "采用",
+    "启用",
+    "禁用",
+    "关闭",
+    "开启",
+    "改为",
+    "改成",
+    "换成",
+    "拆成",
+    "分成",
+    "变成",
+    "作为",
+    "用来",
+    "用于",
+    "没有",
+    "不要",
+    "不能",
+    "不会",
+    "避免",
+    "防止",
+    "禁止",
+    "允许",
+    "确保",
+    "一下",
+    "一个",
+    "一些",
+    "这个",
+    "那个",
+    "这些",
+    "那些",
+    "这种",
+    "哪种",
+    "所有",
+    "全部",
+    "本次",
+    "本轮",
+    "整个",
+    "相关",
+    "其他",
+    "其余",
+    "普通",
+    "默认",
+    "直接",
+    "手动",
+    "拆分",
+    "长期",
+    "关键",
+    "核心",
+    "保留",
+    "保证",
+    "保持",
+    "当前",
+    "已有",
+    "既有",
+    "历史",
+    "自动",
+];
+
+const CJK_FILLER_SUFFIXES: &[&str] = &[
+    "兼容性",
+    "怎么做",
+    "怎么写",
+    "怎么用",
+    "怎么改",
+    "如何做",
+    "是什么",
+    "问题",
+    "功能",
+    "逻辑",
+    "机制",
+    "策略",
+    "规范",
+    "契约",
+    "约束",
+    "边界",
+    "流程",
+    "规则",
+    "接口",
+    "模块",
+    "结构",
+    "兼容",
+    "相关",
+    "一下",
+    "当前",
+    "怎么",
+    "如何",
+    "方案",
+    "需求",
+    "任务",
+    "内容",
+    "信息",
+    "代码",
+    "文件",
+    "部分",
+    "情况",
+    "方式",
+    "时候",
+    "保留",
+    "关键",
+];
+
+fn is_specific_ascii_ident(token: &str) -> bool {
+    if token.len() < 3 {
+        return false;
+    }
+    if token.contains('_') || token.contains('-') {
+        return true;
+    }
+    let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+    let has_alpha = token.bytes().any(|b| b.is_ascii_alphabetic());
+    if has_alpha && has_digit {
+        return true;
+    }
+    token
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+}
+
+struct KeywordBuckets {
+    path_primary: Vec<crate::repo::context_recall::RecallKeyword>,
+    path_secondary: Vec<crate::repo::context_recall::RecallKeyword>,
+    ident_primary: Vec<crate::repo::context_recall::RecallKeyword>,
+    ident_secondary: Vec<crate::repo::context_recall::RecallKeyword>,
+    cjk_primary: Vec<crate::repo::context_recall::RecallKeyword>,
+    cjk_windows: Vec<crate::repo::context_recall::RecallKeyword>,
+    short_terms: Vec<crate::repo::context_recall::RecallKeyword>,
+}
+
+impl KeywordBuckets {
+    fn new() -> Self {
+        Self {
+            path_primary: Vec::new(),
+            path_secondary: Vec::new(),
+            ident_primary: Vec::new(),
+            ident_secondary: Vec::new(),
+            cjk_primary: Vec::new(),
+            cjk_windows: Vec::new(),
+            short_terms: Vec::new(),
+        }
+    }
+
+    fn kw(text: String, specific: bool, group: String) -> crate::repo::context_recall::RecallKeyword {
+        crate::repo::context_recall::RecallKeyword {
+            text,
+            specific,
+            group,
+        }
+    }
+
+    fn push_identifier_subparts(&mut self, token: &str, group: &str) {
+        for raw_part in token.split(['_', '-']) {
+            let mut start = 0usize;
+            let bytes = raw_part.as_bytes();
+            let mut pieces = Vec::new();
+            for i in 1..bytes.len() {
+                let prev = bytes[i - 1];
+                let curr = bytes[i];
+                let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+                let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                    || (prev.is_ascii_uppercase() && curr.is_ascii_uppercase() && next_lower);
+                if boundary {
+                    pieces.push(&raw_part[start..i]);
+                    start = i;
+                }
+            }
+            if start < raw_part.len() {
+                pieces.push(&raw_part[start..]);
+            }
+            for piece in pieces {
+                if piece.len() < 3
+                    || piece.len() > MAX_RECALL_TOKEN_CHARS
+                    || piece.eq_ignore_ascii_case(token)
+                    || !piece.bytes().any(|b| b.is_ascii_alphabetic())
+                {
+                    continue;
+                }
+                let lower = piece.to_ascii_lowercase();
+                if !is_ascii_stopword(&lower) {
+                    self.ident_secondary.push(Self::kw(
+                        piece.to_owned(),
+                        false,
+                        group.to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn push_ascii_ident(&mut self, raw: &str) {
+        let token = raw.trim_matches(['.', ':', '/', '\\', '-', '_']);
+        let len = token.len();
+        if !(2..=MAX_RECALL_TOKEN_CHARS).contains(&len)
+            || !token.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            return;
+        }
+        let lower = token.to_ascii_lowercase();
+        if is_ascii_stopword(&lower) {
+            return;
+        }
+        if len == 2 {
+            self.short_terms
+                .push(Self::kw(token.to_owned(), false, lower));
+            return;
+        }
+        let specific = is_specific_ascii_ident(token);
+        self.ident_primary
+            .push(Self::kw(token.to_owned(), specific, lower.clone()));
+        if token.contains('_')
+            || token.contains('-')
+            || token.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            self.push_identifier_subparts(token, &lower);
+        }
+    }
+
+    fn push_path(&mut self, raw: &str) {
+        let normalized = raw
+            .trim()
+            .trim_matches(['"', '\'', '`', '(', ')', '[', ']', ',', ';'])
+            .replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let segments: Vec<&str> = trimmed
+            .split('/')
+            .map(str::trim)
+            .filter(|seg| {
+                !seg.is_empty()
+                    && !seg.ends_with(':')
+                    && seg.chars().count() <= MAX_RECALL_TOKEN_CHARS
+                    && seg.chars().any(char::is_alphanumeric)
+            })
+            .collect();
+        let Some(&last) = segments.last() else {
+            return;
+        };
+
+        let mut distinctive_dirs = Vec::new();
+        for &dir in segments[..segments.len().saturating_sub(1)].iter().rev() {
+            let lower = dir.to_ascii_lowercase();
+            if dir.chars().count() >= 2 && !is_generic_path_dir(&lower) && !is_ascii_stopword(&lower)
+            {
+                distinctive_dirs.push(dir);
+                if distinctive_dirs.len() >= 2 {
+                    break;
+                }
+            }
+        }
+
+        if let Some((stem, ext)) = last.rsplit_once('.')
+            && !stem.is_empty()
+            && !ext.is_empty()
+        {
+            let stem_lower = stem.to_ascii_lowercase();
+            let stem_chars = stem.chars().count();
+            if !is_generic_file_stem(&stem_lower) {
+                self.path_primary
+                    .push(Self::kw(last.to_owned(), true, stem_lower.clone()));
+                if stem_chars >= 3 && !is_ascii_stopword(&stem_lower) {
+                    let stem_specific = is_specific_ascii_ident(stem);
+                    self.path_secondary.push(Self::kw(
+                        stem.to_owned(),
+                        stem_specific,
+                        stem_lower.clone(),
+                    ));
+                    self.push_identifier_subparts(stem, &stem_lower);
+                } else if stem_chars == 2 && !is_ascii_stopword(&stem_lower) {
+                    self.short_terms
+                        .push(Self::kw(stem.to_owned(), false, stem_lower));
+                }
+            } else if let Some(&parent) = distinctive_dirs.first() {
+                let parent_lower = parent.to_ascii_lowercase();
+                self.path_primary.push(Self::kw(
+                    format!("{parent}/{last}"),
+                    true,
+                    parent_lower.clone(),
+                ));
+                if parent.chars().count() >= 3 {
+                    self.path_secondary.push(Self::kw(
+                        parent.to_owned(),
+                        is_specific_ascii_ident(parent),
+                        parent_lower,
+                    ));
+                }
+            }
+        } else {
+            let last_lower = last.to_ascii_lowercase();
+            let last_chars = last.chars().count();
+            if !is_generic_path_dir(&last_lower) && !is_ascii_stopword(&last_lower) {
+                if last_chars >= 3 {
+                    self.path_primary.push(Self::kw(
+                        last.to_owned(),
+                        is_specific_ascii_ident(last),
+                        last_lower.clone(),
+                    ));
+                    self.push_identifier_subparts(last, &last_lower);
+                } else if last_chars == 2 {
+                    self.short_terms
+                        .push(Self::kw(last.to_owned(), false, last_lower));
+                }
+            }
+        }
+
+        for dir in distinctive_dirs {
+            let dir_lower = dir.to_ascii_lowercase();
+            let dir_chars = dir.chars().count();
+            if dir_chars >= 3 {
+                self.path_secondary.push(Self::kw(
+                    dir.to_owned(),
+                    is_specific_ascii_ident(dir),
+                    dir_lower,
+                ));
+            } else if dir_chars == 2 {
+                self.short_terms
+                    .push(Self::kw(dir.to_owned(), false, dir_lower));
+            }
+        }
+    }
+
+    fn push_cjk_run(&mut self, run: &str) {
+        for raw_seg in run.split(is_cjk_split_char) {
+            let mut seg = raw_seg;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                let char_len = seg.chars().count();
+                if char_len < 4 {
+                    break;
+                }
+                for &prefix in CJK_FILLER_PREFIXES {
+                    if let Some(rest) = seg.strip_prefix(prefix)
+                        && rest.chars().count() >= 2
+                    {
+                        seg = rest;
+                        changed = true;
+                        break;
+                    }
+                }
+                let char_len = seg.chars().count();
+                if char_len < 4 {
+                    break;
+                }
+                for &suffix in CJK_FILLER_SUFFIXES {
+                    if let Some(rest) = seg.strip_suffix(suffix)
+                        && rest.chars().count() >= 2
+                    {
+                        seg = rest;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+
+            let chars: Vec<char> = seg.chars().collect();
+            let n = chars.len();
+            if n < 2 || is_cjk_stopword(seg) {
+                continue;
+            }
+            let group = seg.to_owned();
+            if n == 2 {
+                self.short_terms.push(Self::kw(group.clone(), false, group));
+            } else if n <= 4 {
+                self.cjk_primary.push(Self::kw(group.clone(), true, group));
+            } else {
+                if n <= 6 {
+                    self.cjk_primary
+                        .push(Self::kw(group.clone(), true, group.clone()));
+                }
+                let step = if n <= 7 { 1 } else { 2 };
+                let mut emitted = 0usize;
+                let mut idx = 0usize;
+                while idx + 3 <= n && emitted < 4 {
+                    let window: String = chars[idx..idx + 3].iter().collect();
+                    if !is_cjk_stopword(&window) {
+                        self.cjk_windows
+                            .push(Self::kw(window, false, group.clone()));
+                        emitted += 1;
+                    }
+                    idx += step;
+                }
+                let tail: String = chars[n - 3..n].iter().collect();
+                if !is_cjk_stopword(&tail) {
+                    self.cjk_windows.push(Self::kw(tail, false, group));
+                }
+            }
+        }
+    }
+
+    fn push_text(&mut self, raw: &str) {
+        let mut scanned_chars = 0usize;
+        let mut iter = raw.char_indices().peekable();
+        while let Some((start, ch)) = iter.next() {
+            scanned_chars += 1;
+            if scanned_chars > MAX_RECALL_TEXT_SCAN_CHARS {
+                break;
+            }
+            if is_cjk_char(ch) {
+                let mut end = start + ch.len_utf8();
+                while let Some(&(next_idx, next_ch)) = iter.peek() {
+                    if !is_cjk_char(next_ch) || scanned_chars >= MAX_RECALL_TEXT_SCAN_CHARS {
+                        break;
+                    }
+                    iter.next();
+                    scanned_chars += 1;
+                    end = next_idx + next_ch.len_utf8();
+                }
+                self.push_cjk_run(&raw[start..end]);
+            } else if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '/' | '\\') {
+                let mut end = start + ch.len_utf8();
+                while let Some(&(next_idx, next_ch)) = iter.peek() {
+                    if !(next_ch.is_ascii_alphanumeric()
+                        || matches!(next_ch, '_' | '-' | '.' | '/' | '\\' | ':'))
+                        || scanned_chars >= MAX_RECALL_TEXT_SCAN_CHARS
+                    {
+                        break;
+                    }
+                    iter.next();
+                    scanned_chars += 1;
+                    end = next_idx + next_ch.len_utf8();
+                }
+                let token = raw[start..end].trim_matches(['.', ':', '-', '_']);
+                let lower = token.to_ascii_lowercase();
+                if lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("file://")
+                    || lower.starts_with("conversation://")
+                {
+                    continue;
+                }
+                if token.contains('/') || token.contains('\\') {
+                    self.push_path(token);
+                } else if let Some((_, ext)) = token.rsplit_once('.')
+                    && !token.contains("::")
+                    && is_code_file_extension(&ext.to_ascii_lowercase())
+                {
+                    self.push_path(token);
+                } else if token.contains("::") || token.contains('.') {
+                    for part in token.split(|c| c == ':' || c == '.') {
+                        self.push_ascii_ident(part);
+                    }
+                } else {
+                    self.push_ascii_ident(token);
+                }
+            }
+        }
+    }
+
+    fn finalize(self) -> Vec<crate::repo::context_recall::RecallKeyword> {
+        let mut out = Vec::with_capacity(MAX_RECALL_KEYWORDS);
+        let mut seen = HashSet::with_capacity(MAX_RECALL_KEYWORDS * 2);
+
+        let mut take_up_to = |source: &[crate::repo::context_recall::RecallKeyword], quota: usize| {
+            let mut added = 0usize;
+            for item in source {
+                if out.len() >= MAX_RECALL_KEYWORDS || added >= quota {
+                    break;
+                }
+                let key = item.text.to_lowercase();
+                if seen.insert(key) {
+                    out.push(item.clone());
+                    added += 1;
+                }
+            }
+        };
+
+        // Pass 1: balanced quotas across paths, identifiers, CJK phrases, and short terms.
+        take_up_to(&self.path_primary, 6);
+        take_up_to(&self.ident_primary, 6);
+        take_up_to(&self.cjk_primary, 6);
+        take_up_to(&self.cjk_windows, 4);
+        take_up_to(&self.short_terms, 4);
+
+        // Pass 2: backfill remaining budget from any unused candidates in priority order.
+        for source in [
+            &self.path_primary,
+            &self.ident_primary,
+            &self.cjk_primary,
+            &self.path_secondary,
+            &self.ident_secondary,
+            &self.cjk_windows,
+            &self.short_terms,
+        ] {
+            take_up_to(source, MAX_RECALL_KEYWORDS);
+        }
+
+        out
+    }
+}
+
+fn extract_recall_keywords(
+    query: &MemoryRecallQuery<'_>,
+) -> Vec<crate::repo::context_recall::RecallKeyword> {
+    let mut buckets = KeywordBuckets::new();
+    for path in &query.paths {
+        buckets.push_path(path);
+    }
+    for text in &query.texts {
+        buckets.push_text(text);
+    }
+    buckets.finalize()
+}
+
+fn load_active_non_pinned_by_ids(
+    db: &Connection,
+    root: &str,
+    ordered_ids: &[String],
+) -> Result<Vec<RepoMemory>> {
+    if ordered_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sql = format!(
+        "SELECT {MEMORY_COLUMNS}
+         FROM repo_memories
+         WHERE root = ? AND status = 'active' AND pinned = 0 AND id IN ("
+    );
+    let mut values: Vec<SqlValue> = Vec::with_capacity(ordered_ids.len() + 1);
+    values.push(SqlValue::Text(root.to_owned()));
+    for (idx, mem_id) in ordered_ids.iter().enumerate() {
+        if idx > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+        values.push(SqlValue::Text(mem_id.clone()));
+    }
+    sql.push(')');
+
+    let mut stmt = db.prepare(&sql)?;
+    let mut by_id: HashMap<String, RepoMemory> = stmt
+        .query_map(params_from_iter(values), row_to_memory)?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|mem| (mem.id.clone(), mem))
+        .collect();
+
+    let mut ordered = Vec::with_capacity(by_id.len());
+    for mem_id in ordered_ids {
+        if let Some(mem) = by_id.remove(mem_id) {
+            ordered.push(mem);
+        }
+    }
+    Ok(ordered)
+}
+
+fn recall_memories_for_prompt(
+    db: &Connection,
+    root: &str,
+    query: &MemoryRecallQuery<'_>,
+    max_relevant_non_pinned: usize,
+    max_items: usize,
+    max_chars: usize,
+) -> Result<MemoryContextSlice> {
+    let mut combined = load_pinned_active_memories(db, root)?;
+
+    let keywords = extract_recall_keywords(query);
+    if !keywords.is_empty() && max_relevant_non_pinned > 0 {
+        let relevant_ids = crate::repo::context_recall::recall_relevant_non_pinned_memory_ids(
+            db,
+            root,
+            &keywords,
+            max_relevant_non_pinned,
+        )?;
+        let mut seen: HashSet<String> = combined.iter().map(|m| m.id.clone()).collect();
+        for mem in load_active_non_pinned_by_ids(db, root, &relevant_ids)? {
+            if seen.insert(mem.id.clone()) {
+                combined.push(mem);
+            }
+        }
+    }
+
+    Ok(project_context_slice(combined, max_items, max_chars))
+}
+
+/// Returns pinned active repository memories plus up to [`DEFAULT_RELEVANT_NON_PINNED_LIMIT`] (5)
+/// query-relevant non-pinned active memories trimmed to `(max_items, max_chars)` with pinned
+/// entries prioritized first.
+///
+/// # Errors
+/// Returns an error if SQLite queries fail.
+pub fn relevant_memories_for_context(
+    db: &Connection,
+    root: &str,
+    query: &MemoryRecallQuery<'_>,
+    max_items: usize,
+    max_chars: usize,
+) -> Result<MemoryContextSlice> {
+    recall_memories_for_prompt(
+        db,
+        root,
+        query,
+        DEFAULT_RELEVANT_NON_PINNED_LIMIT,
+        max_items,
+        max_chars,
+    )
+}
+
+/// Returns pinned active repository memories plus up to [`DEFAULT_RELEVANT_NON_PINNED_LIMIT`] (5)
+/// task-relevant non-pinned active memories trimmed to `(max_items, max_chars)` for worker prompts.
+///
+/// # Errors
+/// Returns an error if SQLite queries fail.
+pub fn relevant_memories_for_worker(
+    db: &Connection,
+    root: &str,
+    query: &MemoryRecallQuery<'_>,
+    max_items: usize,
+    max_chars: usize,
+) -> Result<MemoryContextSlice> {
+    recall_memories_for_prompt(
+        db,
+        root,
+        query,
+        DEFAULT_RELEVANT_NON_PINNED_LIMIT,
+        max_items,
+        max_chars,
+    )
+}
+
+/// Returns the set of all currently `active` repository memory IDs in `root`.
+///
+/// # Errors
+/// Returns an error if the SQLite query fails.
+pub(crate) fn active_memory_ids(db: &Connection, root: &str) -> Result<HashSet<String>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id FROM repo_memories WHERE root = ?1 AND status = 'active'",
+    )?;
+    let rows = stmt
+        .query_map([root], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
 }
 
 /// Exports repository memories in deterministic Markdown grouped by [`RepoMemoryKind`].

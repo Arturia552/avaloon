@@ -6,7 +6,16 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct NativeContextSnapshot {
+    #[serde(default)]
+    repo_memory: BTreeMap<String, String>,
+}
 
 pub(crate) const NATIVE_DIRECT_PROTOCOL_VERSION: i64 = -1;
 /// Prompt-cache TTL threshold (5 minutes) beyond which a warm thread's provider prefix cache
@@ -37,6 +46,8 @@ pub(super) struct Session {
     pub auto_title: Option<String>,
     pub model_override: bool,
     pub effort_override: bool,
+    pub native_repo_memories: BTreeMap<String, String>,
+    pub native_repo_memory_tracked: bool,
 }
 
 struct CommittedSessionMeta {
@@ -58,6 +69,18 @@ impl Session {
         let updated_at = usage.get("updatedAt").and_then(Value::as_i64);
         let model_override = usage["modelOverride"] == true;
         let effort_override = usage["effortOverride"] == true;
+        let (native_repo_memories, native_repo_memory_tracked) =
+            if saved.protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION {
+                let tracked = saved
+                    .context_snapshot
+                    .as_object()
+                    .is_some_and(|obj| obj.contains_key("repoMemory"));
+                let parsed = serde_json::from_value::<NativeContextSnapshot>(saved.context_snapshot)
+                    .unwrap_or_default();
+                (parsed.repo_memory, tracked)
+            } else {
+                (BTreeMap::new(), false)
+            };
         Ok(Self {
             thread: Some(saved.thread),
             last_message_id: saved.last_message_id.max(0),
@@ -69,6 +92,8 @@ impl Session {
             auto_title,
             model_override,
             effort_override,
+            native_repo_memories,
+            native_repo_memory_tracked,
         })
     }
 
@@ -277,6 +302,9 @@ impl Session {
         last_message_id: i64,
         lead: &AgentConfig,
     ) -> Result<()> {
+        let snapshot = serde_json::to_value(NativeContextSnapshot {
+            repo_memory: self.native_repo_memories.clone(),
+        })?;
         if let Some(meta) = self.commit_state_fields(
             db,
             session_id,
@@ -284,13 +312,14 @@ impl Session {
             last_message_id,
             lead,
             NATIVE_DIRECT_PROTOCOL_VERSION,
-            json!({}),
+            snapshot,
         )? {
             self.last_message_id = last_message_id;
             self.updated_at = Some(meta.updated_at);
             self.session_model = meta.session_model;
             self.model_override = meta.model_override;
             self.effort_override = meta.effort_override;
+            self.native_repo_memory_tracked = true;
         }
         Ok(())
     }

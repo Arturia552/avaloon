@@ -204,6 +204,8 @@ impl Budget {
                 0
             } else if escalation {
                 share(10)
+            } else if available <= 12_000 {
+                share(if targeted { 10 } else { 16 })
             } else {
                 share(if targeted { 12 } else { 20 })
             },
@@ -242,7 +244,7 @@ impl Budget {
                     crate::repo::capsule::NORMAL_CAPSULE_MAX_CHARS,
                 )
             },
-            observations: share(12).clamp(600, OBSERVATIONS_CONTEXT_MAX_CHARS),
+            observations: share(14).clamp(800, OBSERVATIONS_CONTEXT_MAX_CHARS),
             handoff: share(6).min(super::HANDOFF_MAX_CHARS),
         }
     }
@@ -380,10 +382,19 @@ fn capsule_watermarks(payload: &Value) -> crate::repo::capsule::CapsuleWatermark
     .clamped()
 }
 
-fn cap_capsule_list(capsule: &mut Value, field: &str, max_count: usize, max_item_chars: usize) {
+const CAPSULE_OMISSION_RECALL_HINT: &str =
+    "部分胶囊条目因预算省略，可调用 context_search / context_read 回查";
+
+fn cap_capsule_list(
+    capsule: &mut Value,
+    field: &str,
+    max_count: usize,
+    max_item_chars: usize,
+) -> usize {
     let Some(Value::Array(items)) = capsule.get_mut(field) else {
-        return;
+        return 0;
     };
+    let dropped = items.len().saturating_sub(max_count);
     items.truncate(max_count);
     for item in items.iter_mut() {
         if let Value::String(text) = item {
@@ -393,18 +404,109 @@ fn cap_capsule_list(capsule: &mut Value, field: &str, max_count: usize, max_item
             }
         }
     }
+    dropped
 }
 
-fn pop_capsule_list_item(capsule: &mut Value, min_keep: usize) -> bool {
-    for field in ["progress", "decisions", "openItems", "pitfalls", "constraints"] {
-        if let Some(Value::Array(items)) = capsule.get_mut(field)
+fn remove_empty_capsule_list(capsule: &mut Value, field: &str) {
+    if capsule
+        .get(field)
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && let Some(obj) = capsule.as_object_mut()
+    {
+        obj.remove(field);
+    }
+}
+
+fn pop_capsule_list_item_from(
+    capsule: &mut Value,
+    fields: &[&str],
+    min_keep: usize,
+) -> Option<&'static str> {
+    for &field in fields {
+        let popped = if let Some(Value::Array(items)) = capsule.get_mut(field)
             && items.len() > min_keep
         {
             items.pop();
-            return true;
+            Some(items.is_empty())
+        } else {
+            None
+        };
+        if let Some(became_empty) = popped {
+            if became_empty {
+                remove_empty_capsule_list(capsule, field);
+            }
+            return Some(match field {
+                "progress" => "progress",
+                "openItems" => "openItems",
+                "pitfalls" => "pitfalls",
+                "decisions" => "decisions",
+                _ => "constraints",
+            });
         }
     }
-    false
+    None
+}
+
+fn pop_capsule_list_item(capsule: &mut Value, min_keep: usize) -> Option<&'static str> {
+    pop_capsule_list_item_from(
+        capsule,
+        &["progress", "openItems", "pitfalls", "decisions", "constraints"],
+        min_keep,
+    )
+}
+
+fn attach_capsule_omission_metadata(
+    capsule: &mut Value,
+    mut omitted_total: usize,
+    omitted_key: usize,
+    max_chars: usize,
+) {
+    if omitted_total == 0 {
+        return;
+    }
+    let write_meta = |cap: &mut Value, total: usize, key: usize, with_hint: bool| {
+        if let Some(obj) = cap.as_object_mut() {
+            obj.insert("omittedCount".into(), json!(total));
+            if key > 0 {
+                obj.insert("omittedKeyCount".into(), json!(key));
+            } else {
+                obj.remove("omittedKeyCount");
+            }
+            if with_hint {
+                obj.insert("recallHint".into(), json!(CAPSULE_OMISSION_RECALL_HINT));
+            } else {
+                obj.remove("recallHint");
+            }
+        }
+    };
+    write_meta(capsule, omitted_total, omitted_key, true);
+    let low_value = ["progress", "openItems", "pitfalls"];
+    while chars(capsule) > max_chars
+        && pop_capsule_list_item_from(capsule, &low_value, 1).is_some()
+    {
+        omitted_total += 1;
+        write_meta(capsule, omitted_total, omitted_key, true);
+    }
+    while chars(capsule) > max_chars
+        && pop_capsule_list_item_from(capsule, &low_value, 0).is_some()
+    {
+        omitted_total += 1;
+        write_meta(capsule, omitted_total, omitted_key, true);
+    }
+    if chars(capsule) > max_chars {
+        write_meta(capsule, omitted_total, omitted_key, false);
+    }
+    if chars(capsule) > max_chars {
+        if let Some(obj) = capsule.as_object_mut() {
+            obj.remove("omittedKeyCount");
+        }
+        if chars(capsule) > max_chars
+            && let Some(obj) = capsule.as_object_mut()
+        {
+            obj.remove("omittedCount");
+        }
+    }
 }
 
 fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
@@ -417,27 +519,82 @@ fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
     } else {
         (300, 240, 12, 10)
     };
+    let mut omitted_total = 0usize;
+    let mut omitted_key = 0usize;
+
+    // Phase 1: trim goal and low-value progress/openItems/pitfalls first, preserving constraints & decisions.
     cap_field(capsule, "goal", t1_goal);
     for (field, cap) in [
-        ("decisions", t1_std),
-        ("constraints", t1_std),
         ("progress", t1_std),
-        ("pitfalls", t1_minor),
         ("openItems", t1_minor),
+        ("pitfalls", t1_minor),
     ] {
-        cap_capsule_list(capsule, field, cap, t1_item);
+        omitted_total += cap_capsule_list(capsule, field, cap, t1_item);
     }
     if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
         return;
     }
 
+    // Phase 2: aggressively tighten and prune low-value buckets before touching constraints/decisions.
     let (t2_goal, t2_item) = if compact { (120, 90) } else { (200, 140) };
     cap_field(capsule, "goal", t2_goal);
-    for field in ["decisions", "constraints", "progress", "pitfalls", "openItems"] {
+    for field in ["progress", "openItems", "pitfalls"] {
         cap_capsule_list(capsule, field, usize::MAX, t2_item);
     }
-    while chars(capsule) > max_chars && pop_capsule_list_item(capsule, 1) {}
+    let low_value = ["progress", "openItems", "pitfalls"];
+    while chars(capsule) > max_chars && pop_capsule_list_item_from(capsule, &low_value, 1).is_some()
+    {
+        omitted_total += 1;
+    }
+    while chars(capsule) > max_chars && pop_capsule_list_item_from(capsule, &low_value, 0).is_some()
+    {
+        omitted_total += 1;
+    }
     if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+        return;
+    }
+
+    // Phase 3: constraints and decisions alone exceed budget; prune decisions before constraints.
+    let dropped_decisions = cap_capsule_list(capsule, "decisions", t1_std, t1_item);
+    omitted_total += dropped_decisions;
+    omitted_key += dropped_decisions;
+    if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+        return;
+    }
+    cap_capsule_list(capsule, "decisions", usize::MAX, t2_item);
+    let decisions_only = ["decisions"];
+    while chars(capsule) > max_chars
+        && pop_capsule_list_item_from(capsule, &decisions_only, 1).is_some()
+    {
+        omitted_total += 1;
+        omitted_key += 1;
+    }
+    if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+        return;
+    }
+    let dropped_constraints = cap_capsule_list(capsule, "constraints", t1_std, t1_item);
+    omitted_total += dropped_constraints;
+    omitted_key += dropped_constraints;
+    if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+        return;
+    }
+    cap_capsule_list(capsule, "constraints", usize::MAX, t2_item);
+    while chars(capsule) > max_chars {
+        let Some(field) = pop_capsule_list_item(capsule, 1) else {
+            break;
+        };
+        omitted_total += 1;
+        if matches!(field, "decisions" | "constraints") {
+            omitted_key += 1;
+        }
+    }
+    if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
         return;
     }
 
@@ -446,11 +603,20 @@ fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
         for field in ["decisions", "constraints", "progress", "pitfalls", "openItems"] {
             cap_capsule_list(capsule, field, usize::MAX, item_cap);
         }
-        while chars(capsule) > max_chars && pop_capsule_list_item(capsule, 0) {}
+        while chars(capsule) > max_chars {
+            let Some(field) = pop_capsule_list_item(capsule, 0) else {
+                break;
+            };
+            omitted_total += 1;
+            if matches!(field, "decisions" | "constraints") {
+                omitted_key += 1;
+            }
+        }
         if chars(capsule) <= max_chars {
-            return;
+            break;
         }
     }
+    attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
 }
 
 fn project_session_capsule(
@@ -488,10 +654,14 @@ fn project_session_capsule(
 }
 
 fn observation_priority_rank(item: &Value) -> u8 {
-    match item["priority"].as_str() {
-        Some("high") => 0,
-        Some("low") => 2,
-        _ => 1,
+    let priority = item["priority"].as_str();
+    let kind = item["kind"].as_str();
+    match (priority, kind) {
+        (Some("high"), Some("constraint")) => 0,
+        (Some("high"), Some("decision")) => 1,
+        (Some("high"), _) | (_, Some("constraint")) => 2,
+        (Some("low"), _) | (_, Some("progress")) => 4,
+        _ => 3,
     }
 }
 
@@ -527,13 +697,22 @@ fn project_observations(
     inlined_post_ids: &HashSet<i64>,
 ) {
     let mut present = HashSet::new();
-    let per_item = crate::repo::capsule::MAX_OBSERVATION_CHARS.min((budget.observations / 3).max(160));
+    let normal_per_item =
+        crate::repo::capsule::MAX_OBSERVATION_CHARS.min((budget.observations / 3).max(160));
+    let protected_per_item = crate::repo::capsule::MAX_OBSERVATION_CHARS
+        .min(budget.observations.saturating_sub(140).max(normal_per_item));
+    let mut omitted_observations = 0usize;
     if let Some(Value::Array(items)) = model.get_mut("observations") {
         items.retain(|item| !observation_duplicates_inlined_board_post(item, inlined_post_ids));
         for item in items.iter_mut() {
             if let Some(id) = item["id"].as_i64() {
                 present.insert(id);
             }
+            let per_item = if observation_priority_rank(item) <= 1 {
+                protected_per_item
+            } else {
+                normal_per_item
+            };
             cap_field(item, "content", per_item);
         }
         items.retain(|item| {
@@ -552,6 +731,7 @@ fn project_observations(
         ranked.retain(|(_, item)| {
             let cost = chars(item) + 1;
             if cost > remaining {
+                omitted_observations += 1;
                 return false;
             }
             remaining -= cost;
@@ -564,6 +744,9 @@ fn project_observations(
                 next.observations.insert(id, digest(item));
             }
         }
+    }
+    if omitted_observations > 0 {
+        model["omittedObservations"] = json!(omitted_observations);
     }
     let removed: Vec<Value> = next
         .observations
@@ -911,6 +1094,18 @@ fn project_repo_memory(
     let repo_memory = model
         .get_mut("repoMemory")
         .expect("repoMemory object checked");
+    let active_ids: Option<HashSet<String>> = repo_memory
+        .as_object_mut()
+        .and_then(|fields| fields.remove("__activeIds"))
+        .and_then(|value| match value {
+            Value::Array(arr) => Some(
+                arr.into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            _ => None,
+        });
+
     let total = budget.repo_memory;
     // Derive per-memory body cap from the stable total budget so unchanged entries
     // keep identical digests across incremental turns.
@@ -947,25 +1142,54 @@ fn project_repo_memory(
         }
     }
 
-    let removed: Vec<Value> = next
-        .repo_memory
-        .items
-        .extract_if(.., |id, _| !present.contains(id))
-        .map(|(id, _)| Value::String(id))
-        .collect();
-    if !removed.is_empty() {
+    let removed: Vec<Value> = match &active_ids {
+        Some(active) => next
+            .repo_memory
+            .items
+            .extract_if(.., |id, _| !active.contains(id))
+            .map(|(id, _)| Value::String(id))
+            .collect(),
+        None => next
+            .repo_memory
+            .items
+            .extract_if(.., |id, _| !present.contains(id))
+            .map(|(id, _)| Value::String(id))
+            .collect(),
+    };
+    let has_removed = !removed.is_empty();
+    if has_removed {
         repo_memory["removedIds"] = Value::Array(removed);
     }
 
+    let has_items = repo_memory
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
     let total_matching = repo_memory["totalMatching"]
         .as_u64()
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(input_count)
         .max(input_count);
-    let omitted_count = total_matching.saturating_sub(next.repo_memory.items.len());
-    let total_changed = !incremental || total_matching != next.repo_memory.total_matching;
-    let omitted_changed = !incremental || omitted_count != next.repo_memory.omitted_count;
-    next.repo_memory.total_matching = total_matching;
+    let covered_count = present
+        .iter()
+        .filter(|id| next.repo_memory.items.contains_key(id.as_str()))
+        .count();
+    let omitted_count = total_matching.saturating_sub(covered_count);
+    let total_changed = if active_ids.is_some() {
+        (!incremental && total_matching > 0)
+            || ((has_items || has_removed) && total_matching != next.repo_memory.total_matching)
+    } else {
+        !incremental || total_matching != next.repo_memory.total_matching
+    };
+    let omitted_changed = if active_ids.is_some() {
+        (!incremental && omitted_count > 0)
+            || (incremental && omitted_count != next.repo_memory.omitted_count)
+    } else {
+        !incremental || omitted_count != next.repo_memory.omitted_count
+    };
+    if total_changed {
+        next.repo_memory.total_matching = total_matching;
+    }
     next.repo_memory.omitted_count = omitted_count;
 
     if let Some(fields) = repo_memory.as_object_mut() {
@@ -986,10 +1210,9 @@ fn project_repo_memory(
         });
     }
 
-    if incremental
-        && model["repoMemory"]
-            .as_object()
-            .is_some_and(serde_json::Map::is_empty)
+    if model["repoMemory"]
+        .as_object()
+        .is_some_and(serde_json::Map::is_empty)
         && let Some(fields) = model.as_object_mut()
     {
         fields.remove("repoMemory");

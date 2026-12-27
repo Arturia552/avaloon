@@ -763,14 +763,20 @@ pub(super) fn build_coordinator_context(
     if !active_observations.is_empty() {
         let inlined_post_ids =
             collect_inlined_board_post_ids(context.get("board"), trigger_post.as_ref());
+        let superseded_post_ids = capsule::load_superseded_board_post_ids(db, s)?;
         let observations: Vec<Value> = active_observations
             .iter()
             .filter(|obs| {
-                !crate::prompts::context::is_inlined_board_post_observation(
-                    obs.source_type.as_str(),
-                    obs.source_ref.as_deref(),
-                    &inlined_post_ids,
-                )
+                let is_superseded_post =
+                    obs.source_type == capsule::ObservationSourceType::BoardPost
+                        && capsule::parse_board_post_ref_id(obs.source_ref.as_deref())
+                            .is_some_and(|pid| superseded_post_ids.contains(&pid));
+                !is_superseded_post
+                    && !crate::prompts::context::is_inlined_board_post_observation(
+                        obs.source_type.as_str(),
+                        obs.source_ref.as_deref(),
+                        &inlined_post_ids,
+                    )
             })
             .map(compact_observation)
             .collect();

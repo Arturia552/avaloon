@@ -126,8 +126,24 @@ fn format_bounded_diff_stat(raw_stat: &str, max_chars: usize) -> String {
     out
 }
 
+fn capsule_constraint_keys(capsule: &repo::capsule::SessionCapsule) -> HashSet<String> {
+    capsule
+        .constraints
+        .iter()
+        .chain(&capsule.decisions)
+        .map(|raw| {
+            raw.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn format_worker_observations(
     observations: &mut [repo::capsule::SessionObservation],
+    capsule_keys: &HashSet<String>,
     max_chars: usize,
 ) -> String {
     const HEADING: &str = "胶囊后活跃观察：\n";
@@ -136,24 +152,42 @@ fn format_worker_observations(
         return String::new();
     }
     observations.sort_by(|a, b| {
-        a.priority
-            .rank()
-            .cmp(&b.priority.rank())
+        repo::capsule::observation_retention_rank(a)
+            .cmp(&repo::capsule::observation_retention_rank(b))
             .then_with(|| b.id.cmp(&a.id))
     });
     let body_budget = max_chars - heading_chars;
     let mut out = String::from(HEADING);
     let mut used = 0usize;
     let mut count = 0usize;
-    for obs in observations.iter().take(MAX_HYDRATION_OBSERVATIONS) {
+    let mut omitted = 0usize;
+    let mut seen = capsule_keys.clone();
+    for obs in observations.iter() {
+        let normalized = obs
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if normalized.is_empty() || !seen.insert(normalized.to_lowercase()) {
+            continue;
+        }
+        if count >= MAX_HYDRATION_OBSERVATIONS {
+            omitted += 1;
+            continue;
+        }
         let prefix = format!("- [{}] ", obs.kind.as_str());
         let prefix_chars = prefix.chars().count();
         let remaining = body_budget.saturating_sub(used);
         if remaining <= prefix_chars + 1 {
-            break;
+            omitted += 1;
+            continue;
         }
-        let full_text =
-            single_line_hydration_text(&obs.content, WORKER_HYDRATION_OBSERVATION_ITEM_CHARS);
+        let item_cap = if repo::capsule::is_protected_observation(obs) {
+            repo::capsule::MAX_OBSERVATION_CHARS
+        } else {
+            WORKER_HYDRATION_OBSERVATION_ITEM_CHARS
+        };
+        let full_text = single_line_hydration_text(&obs.content, item_cap);
         if full_text.is_empty() {
             continue;
         }
@@ -163,12 +197,14 @@ fn format_worker_observations(
         } else if count == 0 || allowed_text_chars >= 40 {
             truncate_exact_chars(&full_text, allowed_text_chars)
         } else {
-            break;
+            omitted += 1;
+            continue;
         };
         let line = format!("{prefix}{text}\n");
         let cost = line.chars().count();
         if used + cost > body_budget {
-            break;
+            omitted += 1;
+            continue;
         }
         out.push_str(&line);
         used += cost;
@@ -176,6 +212,12 @@ fn format_worker_observations(
     }
     if count == 0 {
         return String::new();
+    }
+    if omitted > 0 {
+        let note = format!("（另有 {omitted} 条活跃观察因预算省略）\n");
+        if used + note.chars().count() <= body_budget {
+            out.push_str(&note);
+        }
     }
     debug_assert!(out.chars().count() <= max_chars);
     out
@@ -352,6 +394,7 @@ fn render_worker_capsule_hydration(
     };
     remaining = remaining.saturating_sub(diff_section.chars().count());
 
+    let capsule_keys = capsule_constraint_keys(capsule);
     let msg_preview = format_worker_messages(
         messages,
         remaining.min(WORKER_HYDRATION_MESSAGES_MAX_CHARS),
@@ -361,8 +404,21 @@ fn render_worker_capsule_hydration(
     let has_obs = active_observations
         .iter()
         .any(|obs| !obs.content.trim().is_empty());
+    let has_protected_obs = active_observations.iter().any(|obs| {
+        repo::capsule::is_protected_observation(obs) && {
+            let norm = obs
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            !norm.is_empty() && !capsule_keys.contains(&norm)
+        }
+    });
 
-    let obs_budget = if has_obs && msg_preview_chars > 0 {
+    let obs_budget = if has_protected_obs {
+        remaining.min(WORKER_HYDRATION_OBSERVATIONS_MAX_CHARS)
+    } else if has_obs && msg_preview_chars > 0 {
         let msg_reserve =
             msg_preview_chars.min((remaining * 2 / 5).min(WORKER_HYDRATION_MESSAGES_MAX_CHARS));
         remaining
@@ -373,7 +429,7 @@ fn render_worker_capsule_hydration(
     } else {
         0
     };
-    let obs_section = format_worker_observations(active_observations, obs_budget);
+    let obs_section = format_worker_observations(active_observations, &capsule_keys, obs_budget);
     remaining = remaining.saturating_sub(obs_section.chars().count());
 
     let msg_budget = remaining.min(WORKER_HYDRATION_MESSAGES_MAX_CHARS);
@@ -760,17 +816,42 @@ fn build_hydration_prompt_section(
 
         let mut covered_post_ids = HashSet::new();
         if !active_observations.is_empty() {
+            let mut seen_obs = capsule_constraint_keys(&capsule_rec.capsule);
             active_observations.sort_by(|a, b| {
-                a.priority
-                    .rank()
-                    .cmp(&b.priority.rank())
+                repo::capsule::observation_retention_rank(a)
+                    .cmp(&repo::capsule::observation_retention_rank(b))
                     .then_with(|| b.id.cmp(&a.id))
             });
             let mut lines = Vec::new();
             let mut total_chars = 0usize;
-            for obs in active_observations.iter().take(MAX_HYDRATION_OBSERVATIONS) {
-                let text =
-                    single_line_hydration_text(&obs.content, MAX_HYDRATION_OBSERVATION_ITEM_CHARS);
+            let mut omitted_obs = 0usize;
+            for obs in &active_observations {
+                let norm = obs
+                    .content
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if norm.is_empty() {
+                    continue;
+                }
+                if !seen_obs.insert(norm.to_lowercase()) {
+                    if obs.source_type == repo::capsule::ObservationSourceType::BoardPost
+                        && let Some(pid) = parse_board_post_ref_id(obs.source_ref.as_deref())
+                    {
+                        covered_post_ids.insert(pid);
+                    }
+                    continue;
+                }
+                if lines.len() >= MAX_HYDRATION_OBSERVATIONS {
+                    omitted_obs += 1;
+                    continue;
+                }
+                let item_cap = if repo::capsule::is_protected_observation(obs) {
+                    repo::capsule::MAX_OBSERVATION_CHARS
+                } else {
+                    MAX_HYDRATION_OBSERVATION_ITEM_CHARS
+                };
+                let text = single_line_hydration_text(&obs.content, item_cap);
                 if text.is_empty() {
                     continue;
                 }
@@ -778,7 +859,8 @@ fn build_hydration_prompt_section(
                 let cost = line.chars().count();
                 if !lines.is_empty() && total_chars + cost > MAX_HYDRATION_OBSERVATIONS_TOTAL_CHARS
                 {
-                    break;
+                    omitted_obs += 1;
+                    continue;
                 }
                 total_chars += cost;
                 lines.push(line);
@@ -792,6 +874,9 @@ fn build_hydration_prompt_section(
                 out.push_str("胶囊后活跃观察：\n");
                 for line in lines {
                     out.push_str(&line);
+                }
+                if omitted_obs > 0 {
+                    out.push_str(&format!("（另有 {omitted_obs} 条活跃观察因预算省略）\n"));
                 }
             }
         }

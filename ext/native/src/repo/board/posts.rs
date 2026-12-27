@@ -314,22 +314,32 @@ fn bounded_body_excerpt(body: &str) -> &str {
 }
 
 fn record_board_post_observation(db: &Connection, post: &BoardPost) {
-    if let Some(superseded_id) = post.supersedes
-        && let Err(err) = db.execute(
+    if let Some(superseded_id) = post.supersedes {
+        if let Err(err) = db.execute(
             "DELETE FROM session_observations
              WHERE requirement = ?1
                AND source_type = 'board_post'
                AND source_ref = ?2
                AND superseded_by_capsule_version IS NULL",
             params![&post.requirement, format!("post:{superseded_id}")],
-        )
-    {
-        log::warn!(
-            "清理被替代公告板观察条目失败 (session={}, post={}, supersedes={}): {err:#}",
-            post.requirement,
-            post.id,
-            superseded_id
-        );
+        ) {
+            log::warn!(
+                "清理被替代公告板观察条目失败 (session={}, post={}, supersedes={}): {err:#}",
+                post.requirement,
+                post.id,
+                superseded_id
+            );
+        }
+        if let Err(err) =
+            crate::repo::capsule::prune_superseded_from_persisted_capsule(db, &post.requirement)
+        {
+            log::warn!(
+                "清理胶囊中被替代公告板约束失败 (session={}, post={}, supersedes={}): {err:#}",
+                post.requirement,
+                post.id,
+                superseded_id
+            );
+        }
     }
 
     let (kind, priority) = match post.kind {

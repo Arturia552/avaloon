@@ -1263,6 +1263,292 @@ fn search_memories(
     Ok(())
 }
 
+/// Extracted recall keyword with specificity and concept-group metadata for relevance gating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecallKeyword {
+    pub(crate) text: String,
+    pub(crate) specific: bool,
+    pub(crate) group: String,
+}
+
+fn is_internal_memory_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "auto-distilled" | "auto-delivery" | "verification-recovery"
+    ) || tag_lower.starts_with("fp:")
+}
+
+fn contains_ascii_word(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let last_start = h.len() - n.len();
+    for start in 0..=last_start {
+        let end = start + n.len();
+        if !h[start..end].eq_ignore_ascii_case(n) {
+            continue;
+        }
+        let left_ok = start == 0
+            || !h[start - 1].is_ascii_alphanumeric()
+            || (h[start - 1].is_ascii_lowercase() && h[start].is_ascii_uppercase())
+            || (h[start - 1].is_ascii_uppercase()
+                && h[start].is_ascii_uppercase()
+                && h.get(start + 1).is_some_and(u8::is_ascii_lowercase));
+        if !left_ok {
+            continue;
+        }
+        let right_ok = end == h.len()
+            || !h[end].is_ascii_alphanumeric()
+            || (h[end - 1].is_ascii_lowercase() && h[end].is_ascii_uppercase())
+            || (h[end - 1].is_ascii_uppercase()
+                && h[end].is_ascii_uppercase()
+                && h.get(end + 1).is_some_and(u8::is_ascii_lowercase))
+            || (matches!(h[end], b's' | b'S')
+                && (end + 1 == h.len() || !h[end + 1].is_ascii_alphanumeric()));
+        if right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_keyword(haystack: &str, haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    if needle_lower.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        contains_ascii_word(haystack, needle_lower)
+    } else {
+        haystack_lower.contains(needle_lower)
+    }
+}
+
+fn evaluate_memory_evidence(
+    title: &str,
+    body: &str,
+    tags: &[String],
+    keywords: &[RecallKeyword],
+    total_query_concepts: usize,
+) -> Option<usize> {
+    if keywords.is_empty() || total_query_concepts == 0 {
+        return None;
+    }
+    let title_lower = title.to_lowercase();
+    let body_lower = body.to_lowercase();
+    let semantic_tags: Vec<(&str, String)> = tags
+        .iter()
+        .filter_map(|tag| {
+            let lower = tag.to_lowercase();
+            (!is_internal_memory_tag(&lower)).then_some((tag.as_str(), lower))
+        })
+        .collect();
+
+    let mut title_or_tag_groups: HashSet<&str> = HashSet::new();
+    let mut all_groups: HashSet<&str> = HashSet::new();
+    let mut specific_groups: HashSet<&str> = HashSet::new();
+    let mut has_specific_title_or_tag = false;
+    let mut score = 0usize;
+
+    for kw in keywords {
+        let term = kw.text.to_lowercase();
+        let in_title = contains_keyword(title, &title_lower, &term);
+        let in_tags = semantic_tags
+            .iter()
+            .any(|(raw, lower)| lower == &term || contains_keyword(raw, lower, &term));
+        let in_body = contains_keyword(body, &body_lower, &term);
+        if !(in_title || in_tags || in_body) {
+            continue;
+        }
+        let is_new_group = all_groups.insert(kw.group.as_str());
+        if kw.specific {
+            specific_groups.insert(kw.group.as_str());
+        }
+        if in_title || in_tags {
+            let is_new_header = title_or_tag_groups.insert(kw.group.as_str());
+            if kw.specific {
+                has_specific_title_or_tag = true;
+            }
+            if is_new_header {
+                score += if in_title { 3 } else { 2 };
+            }
+        } else if is_new_group {
+            score += 1;
+        }
+    }
+
+    let title_or_tag_hits = title_or_tag_groups.len();
+    let total_hits = all_groups.len();
+    let specific_hits = specific_groups.len();
+
+    // Require clear relevance evidence: a single broad keyword hit never triggers auto-injection,
+    // and body-only matches require strong multi-concept specific corroboration.
+    let qualified = (title_or_tag_hits >= 1 && total_hits >= 2)
+        || has_specific_title_or_tag
+        || specific_hits >= 3
+        || (total_hits >= 2 && specific_hits >= 2 && total_hits == total_query_concepts);
+
+    qualified.then_some(score.max(1))
+}
+
+/// Recalls up to `limit` relevant active non-pinned memory IDs for `root` using the existing
+/// `repo_memories_fts` BM25 trigram index with automatic short-term fallback and strict
+/// relevance-evidence gating (allowing zero recall when no candidate qualifies).
+///
+/// # Errors
+/// Returns an error if SQLite queries fail.
+pub(crate) fn recall_relevant_non_pinned_memory_ids(
+    db: &Connection,
+    root: &str,
+    keywords: &[RecallKeyword],
+    limit: usize,
+) -> Result<Vec<String>> {
+    if root.trim().is_empty() || keywords.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut seen_terms = HashSet::with_capacity(keywords.len());
+    let mut fts_phrases = Vec::new();
+    let mut sql_short_terms_lower = Vec::new();
+    let mut rust_short_terms_lower = Vec::new();
+    let mut unique_groups = HashSet::with_capacity(keywords.len());
+
+    for kw in keywords {
+        let token = kw.text.trim();
+        if token.is_empty() || token.contains('\0') {
+            continue;
+        }
+        unique_groups.insert(kw.group.as_str());
+        let lower = token.to_lowercase();
+        if !seen_terms.insert(lower.clone()) {
+            continue;
+        }
+        if is_fts_trigram_phrase(token) {
+            fts_phrases.push(fts_escape_phrase(token));
+        } else if token.is_ascii() {
+            sql_short_terms_lower.push(lower);
+        } else {
+            rust_short_terms_lower.push(lower);
+        }
+    }
+
+    let total_query_concepts = unique_groups.len();
+    if total_query_concepts == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut matched_ids = Vec::with_capacity(limit);
+    let mut evaluated_ids = HashSet::with_capacity(limit * 4);
+    let candidate_limit = limit.saturating_mul(6).clamp(20, 60);
+
+    if !fts_phrases.is_empty() {
+        let fts_expr = fts_phrases.join(" OR ");
+        let mut stmt = db.prepare_cached(
+            "SELECT m.id, m.title, m.body, m.tags
+             FROM repo_memories_fts
+             JOIN repo_memories m ON m.id = repo_memories_fts.memory_id
+             WHERE repo_memories_fts MATCH ?1
+               AND repo_memories_fts.root = ?2
+               AND m.root = ?3
+               AND m.status = 'active'
+               AND m.pinned = 0
+             ORDER BY bm25(repo_memories_fts, 0.0, 0.0, 2.0, 1.0, 1.5) ASC,
+                      m.updated_at DESC,
+                      m.created_at DESC,
+                      m.id ASC
+             LIMIT ?4",
+        )?;
+        let mut rows = stmt.query(params![fts_expr, root, root, candidate_limit as i64])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if !evaluated_ids.insert(id.clone()) {
+                continue;
+            }
+            let title: String = row.get(1)?;
+            let body: String = row.get(2)?;
+            let tags_raw: String = row.get(3)?;
+            let parsed_tags = parse_tags_json(&tags_raw);
+            if evaluate_memory_evidence(&title, &body, &parsed_tags, keywords, total_query_concepts)
+                .is_some()
+            {
+                matched_ids.push(id);
+                if matched_ids.len() >= limit {
+                    return Ok(matched_ids);
+                }
+            }
+        }
+    }
+
+    if matched_ids.len() < limit
+        && (!sql_short_terms_lower.is_empty() || !rust_short_terms_lower.is_empty())
+    {
+        let mut sql = String::from(
+            "SELECT id, title, body, tags, updated_at, created_at
+             FROM repo_memories
+             WHERE root = ? AND status = 'active' AND pinned = 0",
+        );
+        let mut values: Vec<SqlValue> = vec![SqlValue::Text(root.to_owned())];
+        if rust_short_terms_lower.is_empty() {
+            sql.push_str(" AND (");
+            for (idx, term) in sql_short_terms_lower.iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(" OR ");
+                }
+                sql.push_str(
+                    "(instr(lower(title), ?) > 0 \
+                      OR instr(lower(body), ?) > 0 \
+                      OR EXISTS(SELECT 1 FROM json_each(tags) jt WHERE instr(lower(jt.value), ?) > 0))",
+                );
+                values.push(SqlValue::Text(term.clone()));
+                values.push(SqlValue::Text(term.clone()));
+                values.push(SqlValue::Text(term.clone()));
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY updated_at DESC, created_at DESC, id ASC");
+
+        let mut candidates: Vec<(usize, i64, i64, String)> = Vec::new();
+        let mut stmt = db.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(values))?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if !evaluated_ids.insert(id.clone()) {
+                continue;
+            }
+            let title: String = row.get(1)?;
+            let body: String = row.get(2)?;
+            let tags_raw: String = row.get(3)?;
+            let updated_at: i64 = row.get(4)?;
+            let created_at: i64 = row.get(5)?;
+            let parsed_tags = parse_tags_json(&tags_raw);
+            if let Some(score) = evaluate_memory_evidence(
+                &title,
+                &body,
+                &parsed_tags,
+                keywords,
+                total_query_concepts,
+            ) {
+                candidates.push((score, updated_at, created_at, id));
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        for (_, _, _, id) in candidates {
+            matched_ids.push(id);
+            if matched_ids.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    Ok(matched_ids)
+}
+
 fn search_canvases(
     db: &Connection,
     scope: RecallScope<'_>,

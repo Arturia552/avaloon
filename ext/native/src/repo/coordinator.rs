@@ -358,23 +358,87 @@ fn build_coordinator_canvases_context(
     )))
 }
 
-fn build_coordinator_repo_memory_context(db: &Connection, root: &str) -> Result<Option<Value>> {
-    let slice = memory::active_memories_for_context(
+fn collect_coordinator_memory_query<'a>(context: &'a Value) -> memory::MemoryRecallQuery<'a> {
+    let mut query = memory::MemoryRecallQuery::default();
+    if let Some(messages) = context["messages"].as_array() {
+        let current = messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .or_else(|| messages.last());
+        if let Some(content) = current.and_then(|m| m["content"].as_str()) {
+            query.push_text(content);
+        }
+    }
+    if let Some(body) = context
+        .pointer("/escalation/post/body")
+        .and_then(Value::as_str)
+    {
+        query.push_text(body);
+    }
+    let mut push_task_def = |def: &'a Value| {
+        if let Some(title) = def["title"].as_str() {
+            query.push_text(title);
+        }
+        if let Some(paths) = def["paths"].as_array() {
+            for path in paths.iter().filter_map(Value::as_str) {
+                query.push_path(path);
+            }
+        }
+    };
+    if let Some(target_def) = context.pointer("/targetTask/definition")
+        && target_def.is_object()
+    {
+        push_task_def(target_def);
+    }
+    let mut has_active_tasks = false;
+    if let Some(tasks) = context["tasks"].as_array() {
+        for task in tasks {
+            has_active_tasks = true;
+            if task["definition"].is_object() {
+                push_task_def(&task["definition"]);
+            }
+        }
+    }
+    if !has_active_tasks
+        && let Some(plan_tasks) = context
+            .pointer("/session/plan/tasks")
+            .and_then(Value::as_array)
+    {
+        for task in plan_tasks {
+            push_task_def(task);
+        }
+    }
+    query
+}
+
+fn build_coordinator_repo_memory_context(
+    db: &Connection,
+    root: &str,
+    context: &Value,
+) -> Result<Option<Value>> {
+    let active_ids = memory::active_memory_ids(db, root)?;
+    if active_ids.is_empty() {
+        return Ok(None);
+    }
+    let query = collect_coordinator_memory_query(context);
+    let slice = memory::relevant_memories_for_context(
         db,
         root,
+        &query,
         memory::DEFAULT_CONTEXT_MAX_ITEMS,
         memory::DEFAULT_CONTEXT_MAX_CHARS,
     )?;
-    if slice.is_empty() {
-        return Ok(None);
-    }
     let items: Vec<Value> = slice.items.iter().map(compact_repo_memory_item).collect();
+    let mut active_id_list: Vec<String> = active_ids.into_iter().collect();
+    active_id_list.sort();
     let mut map = serde_json::Map::new();
     map.insert("items".into(), Value::Array(items));
     map.insert("totalMatching".into(), json!(slice.total_matching));
     if slice.omitted_count > 0 {
         map.insert("omittedCount".into(), json!(slice.omitted_count));
     }
+    map.insert("__activeIds".into(), json!(active_id_list));
     Ok(Some(Value::Object(map)))
 }
 
@@ -769,52 +833,56 @@ impl Analysis {
                             .unwrap_or_else(|| "未命名会话".to_owned());
                     }
                     cap.watermarks = prev_wm.max_with(hot_watermarks);
-                    if let Some(latest) = prev.as_ref()
-                        && latest.version > seen_capsule_version
-                    {
-                        capsule::merge_capsule_preserving_newer(&mut cap, latest);
-                    }
+                    let (final_cap, absorbed_ids) = capsule::finalize_extracted_capsule(
+                        db,
+                        &blocking.session,
+                        cap,
+                        prev.as_ref(),
+                        seen_capsule_version,
+                        &seen_obs_ids,
+                        capsule::CapsuleBudgetMode::Normal,
+                    )?;
                     let saved = capsule::save_capsule(
                         db,
                         &blocking.session,
                         capsule::CapsuleSource::PrefixedHandoff,
-                        &cap,
+                        &final_cap,
                     )?;
-                    if !seen_obs_ids.is_empty() {
+                    if !absorbed_ids.is_empty() {
                         capsule::supersede_observations_by_ids(
                             db,
                             &blocking.session,
-                            &seen_obs_ids,
+                            &absorbed_ids,
                             saved.version,
                         )?;
                     }
                 } else {
-                    let active_obs_ids: Vec<i64> =
-                        capsule::load_active_observations(db, &blocking.session)?
-                            .into_iter()
-                            .map(|o| o.id)
-                            .collect();
-                    let mut cap = capsule::synthesize_deterministic_capsule(
-                        db,
-                        &blocking.session,
-                        capsule::CapsuleBudgetMode::Normal,
-                    )?;
+                    let raw_prev = capsule::load_capsule_raw(db, &blocking.session)?;
+                    let (mut cap, absorbed_ids) =
+                        capsule::synthesize_deterministic_capsule_with_absorbed(
+                            db,
+                            &blocking.session,
+                            capsule::CapsuleBudgetMode::Normal,
+                        )?;
                     // Deterministic fallback does not summarize ordinary conversation or non-signal
                     // posts, so watermarks must stay pinned to the previously persisted boundary.
                     cap.watermarks = prev_wm.clamped();
-                    let saved = capsule::save_capsule(
-                        db,
-                        &blocking.session,
-                        capsule::CapsuleSource::Deterministic,
-                        &cap,
-                    )?;
-                    if !active_obs_ids.is_empty() {
-                        capsule::supersede_observations_by_ids(
+                    let unchanged = raw_prev.as_ref().is_some_and(|p| p.capsule == cap);
+                    if !unchanged || !absorbed_ids.is_empty() {
+                        let saved = capsule::save_capsule(
                             db,
                             &blocking.session,
-                            &active_obs_ids,
-                            saved.version,
+                            capsule::CapsuleSource::Deterministic,
+                            &cap,
                         )?;
+                        if !absorbed_ids.is_empty() {
+                            capsule::supersede_observations_by_ids(
+                                db,
+                                &blocking.session,
+                                &absorbed_ids,
+                                saved.version,
+                            )?;
+                        }
                     }
                 }
                 let mut rollover_event = json!({
@@ -870,16 +938,12 @@ impl Analysis {
                 // Preserve any persisted capsule in DB so Recovery::Compact renders it compactly
                 // in memory without downgrading PrefixedHandoff or Reflector capsules on disk.
                 if capsule::load_capsule(db, &blocking.session)?.is_none() {
-                    let active_obs_ids: Vec<i64> =
-                        capsule::load_active_observations(db, &blocking.session)?
-                            .into_iter()
-                            .map(|o| o.id)
-                            .collect();
-                    let mut cap = capsule::synthesize_deterministic_capsule(
-                        db,
-                        &blocking.session,
-                        capsule::CapsuleBudgetMode::Compact,
-                    )?;
+                    let (mut cap, absorbed_ids) =
+                        capsule::synthesize_deterministic_capsule_with_absorbed(
+                            db,
+                            &blocking.session,
+                            capsule::CapsuleBudgetMode::Compact,
+                        )?;
                     cap.watermarks = capsule::CapsuleWatermarks::default();
                     let saved = capsule::save_capsule(
                         db,
@@ -887,14 +951,16 @@ impl Analysis {
                         capsule::CapsuleSource::Deterministic,
                         &cap,
                     )?;
-                    if !active_obs_ids.is_empty() {
+                    if !absorbed_ids.is_empty() {
                         capsule::supersede_observations_by_ids(
                             db,
                             &blocking.session,
-                            &active_obs_ids,
+                            &absorbed_ids,
                             saved.version,
                         )?;
                     }
+                } else {
+                    let _ = capsule::prune_superseded_from_persisted_capsule(db, &blocking.session);
                 }
                 let mut rollover_event = json!({
                     "kind": "coordinator_context_rollover",
@@ -950,7 +1016,9 @@ impl Analysis {
                 .as_str()
                 .is_some_and(|pc| !pc.is_empty());
             let mut context = build_coordinator_context(db, s, &r, source, &self.kind)?;
-            if let Some(repo_memory) = build_coordinator_repo_memory_context(db, &self.root)? {
+            if let Some(repo_memory) =
+                build_coordinator_repo_memory_context(db, &self.root, &context)?
+            {
                 context["repoMemory"] = repo_memory;
             }
             if let Some(canvases) = build_coordinator_canvases_context(db, s)? {

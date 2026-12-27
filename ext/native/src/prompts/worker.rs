@@ -16,7 +16,8 @@ use super::{
         WORKER_COMPACT_PRIOR_MESSAGE_MAX_CHARS, WORKER_COMPACT_PRIOR_TOTAL_CHARS,
         WORKER_COMPACT_ROLLOVER_MAX_CHARS, WORKER_COMPACT_SOURCE_CONTENT_MAX_CHARS,
         WORKER_COMPACT_TASK_INPUT_MAX_CHARS, WORKER_CROSS_TASK_FORK_MAX_CHARS,
-        WORKER_FORK_FANOUT_PROTOCOL, WORKER_MEMORY_PROTOCOL, WORKER_NSH_CONSTRAINTS,
+        WORKER_FORK_FANOUT_PROTOCOL, WORKER_MEMORY_DISTILL_RULES, WORKER_MEMORY_PROTOCOL,
+        WORKER_NSH_CONSTRAINTS,
         WORKER_ROLLOVER_MAX_CHARS, WORKER_ROLLOVER_RECALL_HINT, WORKER_TEST_SCOPE_RULE,
         WORKER_VERIFICATION,
     },
@@ -269,7 +270,7 @@ fn format_worker_pinned_memories(
         return String::new();
     }
     let mut out = String::from(
-        "仓库核心记忆（仅注入已置顶的生效记忆，仅作只读上下文，如需查阅更多仓库记忆可调用 memory_read）：\n",
+        "仓库核心记忆（自动注入已置顶及最多 5 条与当前任务相关的生效记忆，仅作只读上下文，如需查阅更多仓库记忆可调用 memory_read）：\n",
     );
     let mut extra_omitted = 0usize;
     match budget_mode {
@@ -302,7 +303,7 @@ fn format_worker_pinned_memories(
     if omitted > 0 {
         let _ = writeln!(
             out,
-            "（另有 {omitted} 条已置顶仓库记忆因预算省略，可调用 memory_read 查看）"
+            "（另有 {omitted} 条相关或已置顶仓库记忆因预算省略，可调用 memory_read 查看）"
         );
     }
     out
@@ -803,6 +804,7 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
                  {WORKER_MEMORY_PROTOCOL}\n\
                  {WORKER_CANVAS_PROTOCOL}\n\
                  {WORKER_FORK_FANOUT_PROTOCOL}\n\
+                 {WORKER_MEMORY_DISTILL_RULES}\n\
                  遇到阻塞先完成可独立推进的部分，说明阻塞原因和所需条件。交付前逐项核对 delivery。"
             );
             let rules = format!(
@@ -827,6 +829,7 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
                  {WORKER_MEMORY_PROTOCOL}\n\
                  {WORKER_CANVAS_PROTOCOL}\n\
                  {WORKER_FORK_FANOUT_PROTOCOL}\n\
+                 {WORKER_MEMORY_DISTILL_RULES}\n\
                  遇到阻塞先完成可独立推进的部分，说明阻塞原因和所需条件。交付前逐项核对 delivery。"
             );
             let rules = format!(
@@ -856,6 +859,7 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
                  {WORKER_MEMORY_PROTOCOL}\n\
                  {WORKER_CANVAS_PROTOCOL}\n\
                  {WORKER_FORK_FANOUT_PROTOCOL}\n\
+                 {WORKER_MEMORY_DISTILL_RULES}\n\
                  遇到阻塞先完成可独立推进的部分，说明阻塞原因和所需条件。交付前逐项核对 delivery。"
             );
             let rules = format!(

@@ -5,8 +5,10 @@
 //! 1. Verification recovery (`artifact_ready` after `>= 2` failures or `>= 1` `verification_repair`):
 //!    distills at most 1 [`RepoMemoryKind::Pitfall`] proposal.
 //! 2. Delivery completion (`merged` / `applied`):
-//!    distills at most 2 high-value [`RepoMemoryKind::Contract`] / [`RepoMemoryKind::Decision`]
-//!    proposals from pinned, non-superseded session board posts.
+//!    distills at most 2 concise, reusable repository memory proposals from optional
+//!    `### 长期记忆提炼` blocks embedded in pinned `contract` / `decision` posts,
+//!    non-superseded worker `handoff` posts, or completed task summaries, skipping
+//!    ephemeral task assignments and raw un-distilled board post dumps.
 
 use crate::{
     project::git,
@@ -43,11 +45,16 @@ pub(crate) const MAX_DELIVERY_PROPOSALS: usize = 2;
 
 const AUTO_TITLE_MAX_CHARS: usize = 96;
 const AUTO_BODY_MAX_CHARS: usize = 2_400;
+const AUTO_DELIVERY_BODY_MAX_CHARS: usize = 460;
+const AUTO_DELIVERY_BODY_MIN_NON_WS_CHARS: usize = 30;
+const AUTO_DELIVERY_FIELD_MIN_ALNUM_CHARS: usize = 6;
+const AUTO_DELIVERY_WHEN_MAX_CHARS: usize = 130;
+const AUTO_DELIVERY_ACTION_MAX_CHARS: usize = 180;
+const AUTO_DELIVERY_REASON_MAX_CHARS: usize = 130;
 const MAX_DISTILLED_CASES: usize = 4;
 const MAX_DISTILLED_DIAGNOSTICS: usize = 4;
 const MAX_DISTILLED_REPAIR_SUMMARIES: usize = 3;
 const MAX_DISTILLED_PATHS: usize = 12;
-const SUBSTANTIVE_BOARD_POST_MIN_CHARS: usize = 24;
 
 const TAG_AUTO_DISTILLED: &str = "auto-distilled";
 const TAG_VERIFICATION_RECOVERY: &str = "verification-recovery";
@@ -104,46 +111,94 @@ impl DistilledDiagnostic {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryCandidateSource {
+    PinnedBoardPost {
+        post_id: i64,
+        rev: i64,
+        author_kind: BoardAuthorKind,
+        kind: BoardPostKind,
+    },
+    WorkerHandoffPost {
+        post_id: i64,
+        rev: i64,
+    },
+    TaskSummary {
+        timeline_id: i64,
+    },
+}
+
 #[derive(Debug, Clone)]
-struct PinnedBoardCandidate {
-    id: i64,
-    rev: i64,
-    author_kind: BoardAuthorKind,
-    kind: BoardPostKind,
+struct DeliveryCandidate {
+    source: DeliveryCandidateSource,
+    raw_text: String,
+}
+
+impl DeliveryCandidate {
+    fn sort_key(&self) -> (u8, u8, std::cmp::Reverse<i64>, std::cmp::Reverse<i64>) {
+        match self.source {
+            DeliveryCandidateSource::PinnedBoardPost {
+                post_id,
+                rev,
+                author_kind,
+                ..
+            } => {
+                let author_rank = match author_kind {
+                    BoardAuthorKind::Coordinator | BoardAuthorKind::User => 0,
+                    BoardAuthorKind::Worker => 1,
+                    BoardAuthorKind::System => 2,
+                };
+                (
+                    0,
+                    author_rank,
+                    std::cmp::Reverse(rev),
+                    std::cmp::Reverse(post_id),
+                )
+            }
+            DeliveryCandidateSource::WorkerHandoffPost { post_id, rev } => {
+                (1, 0, std::cmp::Reverse(rev), std::cmp::Reverse(post_id))
+            }
+            DeliveryCandidateSource::TaskSummary { timeline_id } => {
+                (2, 0, std::cmp::Reverse(0), std::cmp::Reverse(timeline_id))
+            }
+        }
+    }
+
+    fn source_post_id(&self) -> Option<i64> {
+        match self.source {
+            DeliveryCandidateSource::PinnedBoardPost { post_id, .. }
+            | DeliveryCandidateSource::WorkerHandoffPost { post_id, .. } => Some(post_id),
+            DeliveryCandidateSource::TaskSummary { .. } => None,
+        }
+    }
+
+    fn default_memory_kind(&self) -> RepoMemoryKind {
+        match self.source {
+            DeliveryCandidateSource::PinnedBoardPost { kind, .. } => {
+                RepoMemoryKind::from_board_post_kind(kind)
+            }
+            DeliveryCandidateSource::WorkerHandoffPost { .. } => {
+                RepoMemoryKind::from_board_post_kind(BoardPostKind::Handoff)
+            }
+            DeliveryCandidateSource::TaskSummary { .. } => RepoMemoryKind::Convention,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DistilledDeliveryMemory {
+    kind: RepoMemoryKind,
+    title: String,
     body: String,
 }
 
-impl PinnedBoardCandidate {
-    fn sort_key(
-        &self,
-    ) -> (
-        u8,
-        bool,
-        std::cmp::Reverse<i64>,
-        std::cmp::Reverse<usize>,
-        std::cmp::Reverse<i64>,
-    ) {
-        let author_rank = match self.author_kind {
-            BoardAuthorKind::Coordinator | BoardAuthorKind::User => 0,
-            BoardAuthorKind::Worker => 1,
-            BoardAuthorKind::System => 2,
-        };
-        let trimmed = self.body.trim();
-        let non_ws_chars = trimmed.chars().filter(|c| !c.is_whitespace()).count();
-        let not_substantive = non_ws_chars < SUBSTANTIVE_BOARD_POST_MIN_CHARS;
-        let has_structure = trimmed.lines().any(|line| {
-            let l = line.trim_start();
-            l.starts_with('#') || l.starts_with("- ") || l.starts_with("* ") || l.starts_with("1.")
-        });
-        let richness = non_ws_chars.min(600) + if has_structure { 100 } else { 0 };
-        (
-            author_rank,
-            not_substantive,
-            std::cmp::Reverse(self.rev),
-            std::cmp::Reverse(richness),
-            std::cmp::Reverse(self.id),
-        )
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DistillField {
+    Title,
+    Kind,
+    AppliesWhen,
+    Action,
+    Reason,
 }
 
 struct DeduplicationIndex {
@@ -966,43 +1021,448 @@ pub(crate) fn distill_verification_recovery(
     Ok(outcome)
 }
 
-fn derive_board_post_title(post: &PinnedBoardCandidate) -> String {
-    let kind_label = match post.kind {
-        BoardPostKind::Contract => "契约",
-        BoardPostKind::Decision => "裁决",
-        _ => "共识",
-    };
-    let fallback = format!("会话{kind_label} #{}", post.id);
-    let clean = strip_ansi_and_control(&post.body);
-    let candidate = clean
-        .lines()
-        .map(str::trim)
-        .find_map(|line| {
-            let stripped = line
-                .trim_start_matches(['#', '-', '*', '>', ' ', '\t'])
-                .trim_end_matches(['*', '#', ' ', '\t'])
-                .trim();
-            (!stripped.is_empty()).then_some(stripped)
-        })
-        .unwrap_or("");
-    if candidate.is_empty() {
-        return fallback;
-    }
-    let single = sanitize_single_line(candidate);
-    let bounded = truncate_chars(&single, AUTO_TITLE_MAX_CHARS.min(MAX_TITLE_CHARS));
-    memory::validate_title(&bounded).unwrap_or(fallback)
+fn is_markdown_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && trimmed[hashes..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
 }
 
-fn format_board_post_body(raw: &str) -> Option<String> {
-    let cleaned = strip_ansi_and_control(raw)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+fn is_section_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    matches!(trimmed, "---" | "***" | "___" | "---COMMIT---" | "---CORRECTIONS---")
+        || (trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-'))
+        || (trimmed.len() >= 3 && trimmed.chars().all(|c| c == '*'))
+}
+
+fn is_distill_heading(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let body = if is_markdown_heading(trimmed) {
+        trimmed.trim_start_matches('#').trim()
+    } else if let Some(inner) = trimmed
+        .strip_prefix("**")
+        .and_then(|s| s.strip_suffix("**"))
+    {
+        inner.trim()
+    } else if let Some(inner) = trimmed
+        .strip_prefix('【')
+        .and_then(|s| s.strip_suffix('】'))
+    {
+        inner.trim()
+    } else {
+        return false;
+    };
+    let cleaned = body
+        .trim_end_matches(['#', '*', ':', '：', ' '])
+        .trim()
+        .trim_end_matches("（可选）")
+        .trim_end_matches("(可选)")
+        .trim();
+    matches!(cleaned, "长期记忆提炼" | "长期记忆摘要")
+}
+
+fn is_fence_delimiter(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// Extracts the first non-empty optional `### 长期记忆提炼` section verbatim (outside code fences).
+pub(super) fn extract_distill_section(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut in_fence = false;
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        if is_fence_delimiter(line) {
+            in_fence = !in_fence;
+            idx += 1;
+            continue;
+        }
+        if !in_fence && is_distill_heading(line) {
+            let start = idx;
+            idx += 1;
+            let mut block_in_fence = false;
+            let mut has_body = false;
+            while idx < lines.len() {
+                let current = lines[idx];
+                if is_fence_delimiter(current) {
+                    block_in_fence = !block_in_fence;
+                    has_body = true;
+                    idx += 1;
+                    continue;
+                }
+                if !block_in_fence && (is_markdown_heading(current) || is_section_separator(current))
+                {
+                    break;
+                }
+                if !current.trim().is_empty() {
+                    has_body = true;
+                }
+                idx += 1;
+            }
+            if has_body {
+                let section = lines[start..idx].join("\n").trim().to_owned();
+                if !section.is_empty() {
+                    return Some(section);
+                }
+            }
+            continue;
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn strip_list_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        return rest.trim_start();
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let after = &trimmed[digits..];
+        if let Some(rest) = after
+            .strip_prefix(". ")
+            .or_else(|| after.strip_prefix(") "))
+            .or_else(|| after.strip_prefix("、"))
+        {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn parse_distill_field_line(line: &str) -> Option<(DistillField, &str)> {
+    let stripped = strip_list_prefix(line);
+    let colon_pos = stripped.find(['：', ':'])?;
+    let raw_key = stripped[..colon_pos].trim();
+    if raw_key.is_empty() || raw_key.chars().count() > 16 {
         return None;
     }
-    let bounded = truncate_chars(trimmed, AUTO_BODY_MAX_CHARS.min(MAX_BODY_CHARS));
+    let key = raw_key
+        .trim_matches(['*', '`', '【', '】', '[', ']'])
+        .trim()
+        .to_ascii_lowercase();
+    let field = match key.as_str() {
+        "标题" | "主题" | "title" => DistillField::Title,
+        "类别" | "类型" | "kind" => DistillField::Kind,
+        "适用场景" | "适用条件" | "适用范围" | "场景" | "触发条件" | "何时适用" | "when" => {
+            DistillField::AppliesWhen
+        }
+        "做法" | "建议做法" | "应该怎么做" | "处理方式" | "规范" | "约束" | "解法"
+        | "解决方案" | "action" | "how" => DistillField::Action,
+        "原因" | "理由" | "为什么" | "为什么这么做" | "依据" | "why" | "reason" => {
+            DistillField::Reason
+        }
+        _ => return None,
+    };
+    let rest = stripped[colon_pos..].trim_start_matches(['：', ':']);
+    let value = rest.trim_start_matches('*').trim();
+    Some((field, value))
+}
+
+fn parse_memory_kind_hint(raw: &str) -> Option<RepoMemoryKind> {
+    let cleaned = sanitize_single_line(raw);
+    let token = cleaned
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | '（' | '/' | '|' | ',' | '，'))
+        .next()
+        .unwrap_or("")
+        .trim_matches(['`', '*', '"', '\''])
+        .to_ascii_lowercase();
+    match token.as_str() {
+        "architecture" | "架构" => Some(RepoMemoryKind::Architecture),
+        "contract" | "契约" => Some(RepoMemoryKind::Contract),
+        "decision" | "裁决" => Some(RepoMemoryKind::Decision),
+        "convention" | "约定" => Some(RepoMemoryKind::Convention),
+        "pitfall" | "踩坑" => Some(RepoMemoryKind::Pitfall),
+        "workflow" | "流程" => Some(RepoMemoryKind::Workflow),
+        _ => None,
+    }
+}
+
+fn is_substantive_field(value: &str) -> bool {
+    let trimmed = value
+        .trim()
+        .trim_matches(['。', '.', '；', ';', '，', ',', '（', '）', '(', ')'])
+        .trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "无" | "暂无"
+            | "略"
+            | "同上"
+            | "见上文"
+            | "见正文"
+            | "待补充"
+            | "未知"
+            | "不适用"
+            | "none"
+            | "null"
+            | "n/a"
+            | "na"
+            | "tbd"
+            | "todo"
+    ) {
+        return false;
+    }
+    trimmed.chars().filter(|c| c.is_alphanumeric()).count() >= AUTO_DELIVERY_FIELD_MIN_ALNUM_CHARS
+}
+
+fn has_board_task_mentions(text: &str) -> bool {
+    let mut keys = HashSet::new();
+    for (at_idx, _) in text.match_indices('@') {
+        let prev = text[..at_idx].chars().next_back();
+        if prev.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '/')) {
+            continue;
+        }
+        let rest = &text[at_idx + 1..];
+        let key_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count();
+        if !(2..=32).contains(&key_len) {
+            continue;
+        }
+        let next = rest[key_len..].chars().next();
+        // Skip scoped packages like `@vueuse/core` or domain tokens like `@foo.bar`.
+        if next.is_some_and(|ch| matches!(ch, '/' | '.')) {
+            continue;
+        }
+        let key = rest[..key_len].to_ascii_lowercase();
+        if matches!(key.as_str(), "coordinator" | "all" | "lead") {
+            return true;
+        }
+        keys.insert(key);
+        if keys.len() >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_path_list_dump(text: &str) -> bool {
+    static REL_PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:[a-zA-Z0-9_.-]+/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8}")
+            .expect("valid relative path regex")
+    });
+    let mut count = 0usize;
+    let mut path_chars = 0usize;
+    for m in REL_PATH.find_iter(text) {
+        count += 1;
+        path_chars += m.as_str().chars().count();
+    }
+    if count >= 5 {
+        return true;
+    }
+    let total_non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
+    count >= 3 && total_non_ws > 0 && path_chars * 100 / total_non_ws > 40
+}
+
+fn is_ephemeral_or_noisy(text: &str) -> bool {
+    const EPHEMERAL_PHRASES: &[&str] = &[
+        "任务分工",
+        "分工边界",
+        "任务拆分",
+        "并行子任务",
+        "共享文件归属",
+        "函数归属",
+        "主责任务",
+        "待确认计划",
+        "本轮任务",
+        "本轮派工",
+        "本轮改动",
+        "本次会话",
+        "仅当前会话",
+        "仅对当前会话有效",
+        "当前会话有效",
+        "临时路径清单",
+        "任务编号",
+        "进展汇报",
+        "进度汇报",
+        "阶段进展",
+        "已完成本轮",
+        "已完成全部",
+        "交接给下游",
+        "下一步由",
+        "请下游",
+    ];
+    static TASK_SLOT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:^|[\s(（,，:：/、])(?:wave\s*\d+(?:$|[^a-zA-Z0-9_])|任务\s*(?:[a-z](?:$|[^a-zA-Z0-9_])|#?\d+)|task\s*#?\d+(?:$|[^a-zA-Z0-9_])|分片\s*\d+)",
+        )
+        .expect("valid task slot regex")
+    });
+
+    if has_board_task_mentions(text) || is_path_list_dump(text) {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    if EPHEMERAL_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    TASK_SLOT_RE.is_match(text)
+}
+
+fn derive_fallback_title(raw_text: &str, action: &str, source: DeliveryCandidateSource) -> String {
+    let clean = strip_ansi_and_control(raw_text);
+    let heading = clean
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !is_distill_heading(line))
+        .map(|line| {
+            line.trim_start_matches(['#', '-', '*', '>', ' ', '\t'])
+                .trim_end_matches(['*', '#', ' ', '\t'])
+                .trim()
+        })
+        .filter(|s| !s.is_empty() && !is_ephemeral_or_noisy(s));
+    if let Some(candidate) = heading {
+        let bounded = truncate_chars(
+            &sanitize_single_line(candidate),
+            AUTO_TITLE_MAX_CHARS.min(MAX_TITLE_CHARS),
+        );
+        if let Ok(valid) = memory::validate_title(&bounded) {
+            return valid;
+        }
+    }
+    let from_action = truncate_chars(&sanitize_single_line(action), 60);
+    if let Ok(valid) = memory::validate_title(&from_action) {
+        return valid;
+    }
+    match source {
+        DeliveryCandidateSource::PinnedBoardPost { post_id, kind, .. } => {
+            let label = match kind {
+                BoardPostKind::Contract => "契约",
+                BoardPostKind::Decision => "裁决",
+                _ => "共识",
+            };
+            format!("会话{label} #{post_id}")
+        }
+        DeliveryCandidateSource::WorkerHandoffPost { post_id, .. } => {
+            format!("任务交接经验 #{post_id}")
+        }
+        DeliveryCandidateSource::TaskSummary { .. } => "交付提炼记忆".to_owned(),
+    }
+}
+
+fn format_distilled_body(when: &str, action: &str, reason: &str) -> Option<String> {
+    let raw = format!("适用场景：{when}\n建议做法：{action}\n原因：{reason}");
+    let bounded = if raw.chars().count() <= AUTO_DELIVERY_BODY_MAX_CHARS {
+        raw
+    } else {
+        let w = truncate_chars(when, AUTO_DELIVERY_WHEN_MAX_CHARS);
+        let a = truncate_chars(action, AUTO_DELIVERY_ACTION_MAX_CHARS);
+        let r = truncate_chars(reason, AUTO_DELIVERY_REASON_MAX_CHARS);
+        let fitted = format!("适用场景：{w}\n建议做法：{a}\n原因：{r}");
+        truncate_chars(&fitted, AUTO_DELIVERY_BODY_MAX_CHARS.min(MAX_BODY_CHARS))
+    };
+    let non_ws = bounded.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws < AUTO_DELIVERY_BODY_MIN_NON_WS_CHARS {
+        return None;
+    }
     memory::validate_body(&bounded).ok()
+}
+
+fn distill_delivery_candidate(candidate: &DeliveryCandidate) -> Option<DistilledDeliveryMemory> {
+    let section = extract_distill_section(&candidate.raw_text)?;
+    let mut title = String::new();
+    let mut kind_hint = String::new();
+    let mut when = String::new();
+    let mut action = String::new();
+    let mut reason = String::new();
+    let mut current_field: Option<DistillField> = None;
+    let mut in_fence = false;
+
+    for line in section.lines().skip(1) {
+        if is_fence_delimiter(line) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((field, value)) = parse_distill_field_line(trimmed) {
+            current_field = Some(field);
+            let slot = match field {
+                DistillField::Title => &mut title,
+                DistillField::Kind => &mut kind_hint,
+                DistillField::AppliesWhen => &mut when,
+                DistillField::Action => &mut action,
+                DistillField::Reason => &mut reason,
+            };
+            if !value.is_empty() {
+                if !slot.is_empty() {
+                    slot.push(' ');
+                }
+                slot.push_str(value);
+            }
+        } else if let Some(field) = current_field {
+            let continuation = strip_list_prefix(trimmed);
+            if !continuation.is_empty() {
+                let slot = match field {
+                    DistillField::Title => &mut title,
+                    DistillField::Kind => &mut kind_hint,
+                    DistillField::AppliesWhen => &mut when,
+                    DistillField::Action => &mut action,
+                    DistillField::Reason => &mut reason,
+                };
+                if !slot.is_empty() {
+                    slot.push(' ');
+                }
+                slot.push_str(continuation);
+            }
+        }
+    }
+
+    let when = sanitize_single_line(&when);
+    let action = sanitize_single_line(&action);
+    let reason = sanitize_single_line(&reason);
+    if !is_substantive_field(&when)
+        || !is_substantive_field(&action)
+        || !is_substantive_field(&reason)
+    {
+        return None;
+    }
+
+    let title_clean = sanitize_single_line(&title);
+    let resolved_title = if !title_clean.is_empty() {
+        let bounded = truncate_chars(&title_clean, AUTO_TITLE_MAX_CHARS.min(MAX_TITLE_CHARS));
+        memory::validate_title(&bounded).ok()?
+    } else {
+        derive_fallback_title(&candidate.raw_text, &action, candidate.source)
+    };
+
+    let combined = format!("{resolved_title}\n{when}\n{action}\n{reason}");
+    if is_ephemeral_or_noisy(&combined) {
+        return None;
+    }
+
+    let body = format_distilled_body(&when, &action, &reason)?;
+    let kind = parse_memory_kind_hint(&kind_hint).unwrap_or_else(|| candidate.default_memory_kind());
+
+    Some(DistilledDeliveryMemory {
+        kind,
+        title: resolved_title,
+        body,
+    })
 }
 
 fn existing_session_auto_delivery_count(
@@ -1023,11 +1483,13 @@ fn existing_session_auto_delivery_count(
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
-fn load_pinned_delivery_candidates(
+fn load_delivery_candidates(
     db: &Connection,
     requirement: &str,
-) -> Result<Vec<PinnedBoardCandidate>> {
-    let mut stmt = db.prepare_cached(
+) -> Result<Vec<DeliveryCandidate>> {
+    let mut candidates = Vec::new();
+
+    let mut pinned_stmt = db.prepare_cached(
         "SELECT p.id, p.rev, p.author_kind, p.kind, p.body
          FROM board_posts p
          WHERE p.requirement = ?1
@@ -1039,10 +1501,9 @@ fn load_pinned_delivery_candidates(
            )
          ORDER BY p.id ASC",
     )?;
-    let mut rows = stmt.query([requirement])?;
-    let mut candidates = Vec::new();
+    let mut rows = pinned_stmt.query([requirement])?;
     while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
+        let post_id: i64 = row.get(0)?;
         let rev: i64 = row.get(1)?;
         let author_raw: String = row.get(2)?;
         let kind_raw: String = row.get(3)?;
@@ -1053,20 +1514,90 @@ fn load_pinned_delivery_candidates(
         let Ok(kind) = BoardPostKind::from_str(&kind_raw) else {
             continue;
         };
-        candidates.push(PinnedBoardCandidate {
-            id,
-            rev,
-            author_kind,
-            kind,
-            body,
+        candidates.push(DeliveryCandidate {
+            source: DeliveryCandidateSource::PinnedBoardPost {
+                post_id,
+                rev,
+                author_kind,
+                kind,
+            },
+            raw_text: body,
         });
     }
-    candidates.sort_by_key(PinnedBoardCandidate::sort_key);
+
+    let mut handoff_stmt = db.prepare_cached(
+        "SELECT p.id, p.rev, p.body
+         FROM board_posts p
+         WHERE p.requirement = ?1
+           AND p.kind = 'handoff'
+           AND NOT EXISTS(
+               SELECT 1 FROM board_posts newer
+               WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+           )
+           AND (
+               p.author_task_id IS NULL
+               OR EXISTS(
+                   SELECT 1 FROM tasks t
+                   WHERE t.id = p.author_task_id
+                     AND t.requirement = p.requirement
+                     AND t.enabled = 1
+               )
+           )
+         ORDER BY p.id ASC",
+    )?;
+    let mut handoff_rows = handoff_stmt.query([requirement])?;
+    while let Some(row) = handoff_rows.next()? {
+        let post_id: i64 = row.get(0)?;
+        let rev: i64 = row.get(1)?;
+        let body: String = row.get(2)?;
+        candidates.push(DeliveryCandidate {
+            source: DeliveryCandidateSource::WorkerHandoffPost { post_id, rev },
+            raw_text: body,
+        });
+    }
+
+    let mut summary_stmt = db.prepare_cached(
+        "SELECT e.id, json_extract(e.event, '$.text')
+         FROM tasks t
+         JOIN timeline e ON e.id = (
+             SELECT latest.id
+             FROM timeline latest
+             WHERE latest.requirement = t.requirement
+               AND latest.task = t.id
+               AND json_valid(latest.event)
+               AND json_extract(latest.event, '$.kind') = 'summary'
+             ORDER BY latest.id DESC
+             LIMIT 1
+         )
+         WHERE t.requirement = ?1
+           AND t.enabled = 1
+           AND t.state IN ('artifact_ready', 'merged', 'applied')
+           AND json_type(e.event, '$.text') = 'text'
+         ORDER BY e.id DESC",
+    )?;
+    let mut summary_rows = summary_stmt.query([requirement])?;
+    while let Some(row) = summary_rows.next()? {
+        let timeline_id: i64 = row.get(0)?;
+        let summary: String = row.get(1)?;
+        if summary.trim().is_empty() {
+            continue;
+        }
+        candidates.push(DeliveryCandidate {
+            source: DeliveryCandidateSource::TaskSummary { timeline_id },
+            raw_text: summary,
+        });
+    }
+
+    candidates.sort_by_key(DeliveryCandidate::sort_key);
     Ok(candidates)
 }
 
-/// Distills at most [`MAX_DELIVERY_PROPOSALS`] (2) high-value pending memories from pinned,
-/// non-superseded `contract` / `decision` session board posts after delivery succeeds.
+/// Distills at most [`MAX_DELIVERY_PROPOSALS`] (2) concise, reusable pending memories from
+/// optional `### 长期记忆提炼` blocks embedded in pinned `contract` / `decision` posts,
+/// non-superseded worker `handoff` posts, or completed task summaries after delivery succeeds.
+///
+/// Conservatively skips candidates lacking a reliable semantic summary or containing ephemeral
+/// task-assignment / progress noise without ever copying raw long board post bodies.
 ///
 /// # Errors
 /// Returns an error if SQLite queries or `memory::propose_memory` fail.
@@ -1094,14 +1625,20 @@ pub(crate) fn distill_delivery_completion(
         return Ok(outcome);
     }
 
-    let candidates = load_pinned_delivery_candidates(db, requirement)?;
-    if candidates.is_empty() {
+    let candidates = load_delivery_candidates(db, requirement)?;
+    let mut distilled = Vec::new();
+    for candidate in &candidates {
+        if let Some(parsed) = distill_delivery_candidate(candidate) {
+            distilled.push((candidate.source_post_id(), parsed));
+        }
+    }
+    if distilled.is_empty() {
         outcome.skipped_threshold = true;
         return Ok(outcome);
     }
 
     let mut dedup = DeduplicationIndex::load(db, root)?;
-    for post in candidates {
+    for (source_post_id, item) in distilled {
         if outcome.proposed.len() >= remaining_budget {
             break;
         }
@@ -1109,17 +1646,12 @@ pub(crate) fn distill_delivery_completion(
             outcome.skipped_high_water = true;
             break;
         }
-        let Some(body) = format_board_post_body(&post.body) else {
-            continue;
-        };
-        let kind = RepoMemoryKind::from_board_post_kind(post.kind);
-        let title = derive_board_post_title(&post);
         let fp_tag = format!(
             "{TAG_FP_PREFIX}{}",
-            board_post_source_fingerprint(kind, &body)
+            board_post_source_fingerprint(item.kind, &item.body)
         );
 
-        if dedup.is_duplicate(kind, &title, &body, Some(post.id), &fp_tag) {
+        if dedup.is_duplicate(item.kind, &item.title, &item.body, source_post_id, &fp_tag) {
             outcome.skipped_duplicates += 1;
             continue;
         }
@@ -1128,16 +1660,16 @@ pub(crate) fn distill_delivery_completion(
             db,
             root,
             &ProposeRepoMemoryInput {
-                kind,
-                title,
-                body,
+                kind: item.kind,
+                title: item.title,
+                body: item.body,
                 tags: vec![
                     TAG_AUTO_DISTILLED.to_owned(),
                     TAG_AUTO_DELIVERY.to_owned(),
                     fp_tag,
                 ],
                 source_session_id: Some(requirement.to_owned()),
-                source_post_id: Some(post.id),
+                source_post_id,
                 supersedes_id: None,
                 author_kind: BoardAuthorKind::System,
                 author_key: board::SYSTEM_KEY.to_owned(),
@@ -1272,7 +1804,9 @@ fn run_delivery_auto_distill(
         if existing_session_auto_delivery_count(db, root, requirement)? >= MAX_DELIVERY_PROPOSALS {
             return Ok(false);
         }
-        Ok(!load_pinned_delivery_candidates(db, requirement)?.is_empty())
+        Ok(load_delivery_candidates(db, requirement)?
+            .iter()
+            .any(|candidate| distill_delivery_candidate(candidate).is_some()))
     }) {
         Ok(flag) => flag,
         Err(err) => {
@@ -1506,6 +2040,32 @@ mod tests {
                 true,
                 None,
             )?;
+            // Raw pinned contract without an explicit semantic distillation block -> conservatively skipped.
+            let raw_only_contract = post_board(
+                db,
+                "s2",
+                2,
+                BoardAuthorKind::Coordinator,
+                None,
+                "coordinator",
+                BoardPostKind::Contract,
+                "## 纯正文未提炼契约\n- 本轮长篇背景说明，未提供结构化长期记忆提炼块，应当保守跳过避免复制大段正文。",
+                true,
+                None,
+            )?;
+            // One-off task split even with a distill heading -> filtered as ephemeral noise.
+            let task_split_contract = post_board(
+                db,
+                "s2",
+                2,
+                BoardAuthorKind::Coordinator,
+                None,
+                "coordinator",
+                BoardPostKind::Contract,
+                "## Wave 1 任务分工边界 (@task-a @task-b)\n### 长期记忆提炼\n- 标题：Wave 1 任务分工边界\n- 适用场景：本轮并行子任务拆分与共享文件归属\n- 做法：任务 A 修改 memory.rs，任务 B 修改 capsule.rs\n- 原因：避免本轮并行开发产生合并冲突",
+                true,
+                None,
+            )?;
             // Superseded pinned contract -> ignored; replacement is eligible.
             let old_contract = post_board(
                 db,
@@ -1515,7 +2075,7 @@ mod tests {
                 None,
                 "coordinator",
                 BoardPostKind::Contract,
-                "## 旧版协议契约\n已被替代的旧版约束说明内容。",
+                "## 旧版协议契约\n### 长期记忆提炼\n- 标题：旧版协议契约\n- 适用场景：旧版协议迭代时\n- 做法：使用旧版字段格式\n- 原因：历史兼容需要",
                 true,
                 None,
             )?;
@@ -1527,7 +2087,7 @@ mod tests {
                 None,
                 "coordinator",
                 BoardPostKind::Contract,
-                "## 保持 Schema 132 不变\n- 严禁修改 state.rs 的 SCHEMA 版本号\n- 全部能力复用既有表与 FTS5 索引",
+                "## 保持 Schema 版本与既有表复用\n大段会话内讨论细节不直接入库。\n\n### 长期记忆提炼\n- 标题：自动记忆提炼复用既有表与索引\n- 类别：contract\n- 适用场景：改造仓库记忆或上下文压缩链路时\n- 做法：复用现有 repo_memories 与 FTS5 索引表，不新增数据库表且不修改 schema 版本号\n- 原因：避免跨版本迁移风险和额外存储维护成本，保证既有快照与回查接口零破坏兼容",
                 true,
                 Some(old_contract.id),
             )?;
@@ -1539,7 +2099,7 @@ mod tests {
                 None,
                 "coordinator",
                 BoardPostKind::Decision,
-                "## 记忆写入通过既有 propose_memory\n- 不破坏公开签名\n- 待审高水位达到 48 时静默跳过",
+                "## 记忆写入通过既有 propose_memory\n\n### 长期记忆提炼\n- 标题：自动提炼必须走 propose_memory 与待审高水位控制\n- 类别：decision\n- 适用场景：在生命周期钩子中自动沉淀仓库记忆提议时\n- 做法：统一通过 memory::propose_memory 写入 proposed 状态，并在待审高水位达到 48 时静默跳过\n- 原因：保证人工审核把关与来源校验一致，同时避免自动化流程刷屏占满仓库待审配额",
                 true,
                 None,
             )?;
@@ -1564,7 +2124,7 @@ mod tests {
                 None,
                 "coordinator",
                 BoardPostKind::Decision,
-                "## 早期临时裁决\n这是一个较早版本的裁决，排序应落后于 rev 2 的两条核心契约与裁决。",
+                "## 早期稳定决策\n### 长期记忆提炼\n- 标题：早期稳定工程约定\n- 适用场景：编写异步任务钩子时\n- 做法：错误仅记录日志不中断主流程\n- 原因：排序应落后于 rev 2 的两条核心契约与裁决",
                 true,
                 None,
             )?;
@@ -1579,11 +2139,27 @@ mod tests {
             assert!(post_ids.contains(&active_contract.id));
             assert!(post_ids.contains(&decision_a.id));
             assert!(!post_ids.contains(&old_contract.id));
+            assert!(!post_ids.contains(&raw_only_contract.id));
+            assert!(!post_ids.contains(&task_split_contract.id));
             for mem in &first.proposed {
                 assert_eq!(mem.status, RepoMemoryStatus::Proposed);
                 assert!(!mem.pinned);
                 assert_eq!(mem.author_kind, BoardAuthorKind::System);
                 assert_eq!(mem.source_session_id.as_deref(), Some("s2"));
+                assert!(mem.body.contains("适用场景："), "body={}", mem.body);
+                assert!(mem.body.contains("建议做法："), "body={}", mem.body);
+                assert!(mem.body.contains("原因："), "body={}", mem.body);
+                assert!(
+                    !mem.body.contains("大段会话内讨论细节不直接入库"),
+                    "body={}",
+                    mem.body
+                );
+                assert!(
+                    mem.body.chars().count() <= AUTO_DELIVERY_BODY_MAX_CHARS,
+                    "body len={}",
+                    mem.body.chars().count()
+                );
+                assert!(mem.tags.iter().any(|t| t == TAG_AUTO_DISTILLED));
                 assert!(mem.tags.iter().any(|t| t == TAG_AUTO_DELIVERY));
                 assert!(mem.tags.iter().any(|t| t.starts_with(TAG_FP_PREFIX)));
             }

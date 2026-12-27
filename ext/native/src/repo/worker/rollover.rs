@@ -266,7 +266,7 @@ fn load_attempt_activity_bullets(
     task: &str,
     attempt: &str,
     item_cap: usize,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(u8, String)>> {
     let mut events = rows(
         db,
         "SELECT event AS 'event:json' FROM timeline
@@ -279,7 +279,7 @@ fn load_attempt_activity_bullets(
     let mut bullets = Vec::new();
     for row in events {
         let ev = &row["event"];
-        let line = match ev["kind"].as_str() {
+        let (priority, line) = match ev["kind"].as_str() {
             Some("command") => {
                 let cmd = ev["command"].as_str().unwrap_or("").trim();
                 if cmd.is_empty() {
@@ -294,9 +294,9 @@ fn load_attempt_activity_bullets(
                 };
                 let err = ev["error"].as_str().map(str::trim).unwrap_or("");
                 if err.is_empty() {
-                    format!("命令 `{cmd}` ({status})")
+                    (2u8, format!("命令 `{cmd}` ({status})"))
                 } else {
-                    format!("命令 `{cmd}` ({status}): {err}")
+                    (0u8, format!("命令 `{cmd}` ({status}): {err}"))
                 }
             }
             Some("files") => {
@@ -315,7 +315,7 @@ fn load_attempt_activity_bullets(
                 if names.is_empty() {
                     continue;
                 }
-                format!("记录文件变更：{}", names.join(", "))
+                (1u8, format!("记录文件变更：{}", names.join(", ")))
             }
             Some("error") => {
                 let text = ev["error"]
@@ -326,31 +326,187 @@ fn load_attempt_activity_bullets(
                 if text.is_empty() {
                     continue;
                 }
-                format!("错误：{text}")
+                (0u8, format!("错误：{text}"))
             }
             Some(kind @ ("plan" | "commentary" | "partial_answer" | "final_answer")) => {
                 let text = ev["text"].as_str().map(str::trim).unwrap_or("");
                 if text.is_empty() {
                     continue;
                 }
-                let label = match kind {
-                    "plan" => "计划",
-                    "final_answer" => "阶段结论",
-                    _ => "进展",
+                let (rank, label) = match kind {
+                    "plan" => (2u8, "计划"),
+                    "final_answer" => (1u8, "阶段结论"),
+                    _ => (3u8, "进展"),
                 };
-                format!("{label}：{text}")
+                (rank, format!("{label}：{text}"))
             }
             _ => continue,
         };
         let (clipped, _) = crate::prompts::truncate_chars_counted(&line, item_cap);
-        bullets.push(format!("- {clipped}"));
+        bullets.push((priority, format!("- {clipped}")));
     }
     Ok(bullets)
 }
 
+fn load_worker_rollover_constraints(
+    db: &Connection,
+    s: &str,
+    tid: &str,
+) -> Result<Vec<String>> {
+    let protected = capsule::load_valid_protected_observations(db, s)?;
+    if protected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let already_in_board: HashSet<i64> = board::worker_board_context(db, s, tid)
+        .map(|ctx| {
+            ctx.active_contracts
+                .iter()
+                .chain(&ctx.pinned_posts)
+                .chain(&ctx.upstream_handoffs)
+                .chain(&ctx.unread_mentions)
+                .map(|p| p.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut ordered = protected;
+    ordered.sort_by(|a, b| {
+        capsule::observation_retention_rank(a)
+            .cmp(&capsule::observation_retention_rank(b))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    for obs in ordered {
+        if obs.source_type == capsule::ObservationSourceType::BoardPost
+            && capsule::parse_board_post_ref_id(obs.source_ref.as_deref())
+                .is_some_and(|pid| already_in_board.contains(&pid))
+        {
+            continue;
+        }
+        let clean: String = obs.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() || !seen.insert(clean.to_lowercase()) {
+            continue;
+        }
+        items.push(clean);
+    }
+    Ok(items)
+}
+
+fn format_priority_rollover_section(
+    heading: &str,
+    lines: &[String],
+    budget: usize,
+    omission_label: Option<&str>,
+) -> String {
+    if lines.is_empty() || budget == 0 {
+        return String::new();
+    }
+    let heading_chars = heading.chars().count() + 1;
+    if budget <= heading_chars + 8 {
+        return String::new();
+    }
+    let mut out = format!("{heading}\n");
+    let mut used = heading_chars;
+    let mut kept = 0usize;
+    let mut omitted = 0usize;
+    for line in lines {
+        let remaining = budget.saturating_sub(used);
+        if remaining <= 4 {
+            omitted += 1;
+            continue;
+        }
+        let cost = line.chars().count() + 1;
+        if cost <= remaining {
+            out.push_str(line);
+            out.push('\n');
+            used += cost;
+            kept += 1;
+        } else if kept == 0 || remaining >= 48 {
+            let (clipped, clipped_len) =
+                crate::prompts::truncate_chars_counted(line, remaining - 1);
+            if clipped_len == 0 {
+                omitted += 1;
+                continue;
+            }
+            out.push_str(&clipped);
+            out.push('\n');
+            used += clipped_len + 1;
+            kept += 1;
+        } else {
+            omitted += 1;
+        }
+    }
+    if kept == 0 {
+        return String::new();
+    }
+    if omitted > 0
+        && let Some(label) = omission_label
+    {
+        let note = format!("（另有 {omitted} 条{label}因预算省略）\n");
+        if used + note.chars().count() <= budget {
+            out.push_str(&note);
+        }
+    }
+    out
+}
+
+fn format_prioritized_worker_handoff_summary(
+    summary: &crate::prompts::WorkerHandoffSummary,
+    max_chars: usize,
+) -> String {
+    let raw = crate::prompts::format_worker_handoff_summary(summary, usize::MAX);
+    if raw.chars().count() <= max_chars {
+        return raw;
+    }
+    // Preserve key findings, pitfalls, and remaining steps ahead of completed-work details.
+    let mut out = String::new();
+    let mut remaining = max_chars;
+    let main = summary.summary.trim();
+    if !main.is_empty() && remaining > 24 {
+        let prefix = "阶段进展：";
+        let cap = (remaining.min(360)).saturating_sub(prefix.chars().count() + 1);
+        let (clipped, len) = crate::prompts::truncate_chars_counted(main, cap);
+        if len > 0 {
+            let line = format!("{prefix}{clipped}\n");
+            remaining = remaining.saturating_sub(line.chars().count());
+            out.push_str(&line);
+        }
+    }
+    let sections: [(&str, &[String], Option<&str>); 4] = [
+        ("关键结论与约束：", &summary.key_findings, Some("关键结论与约束")),
+        ("已知踩坑或阻塞：", &summary.pitfalls, Some("踩坑或阻塞")),
+        ("剩余待办：", &summary.remaining, Some("待办")),
+        ("已完成：", &summary.completed, Some("已完成项")),
+    ];
+    for (heading, items, omit_label) in sections {
+        let cleaned: Vec<String> = items
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("- {s}"))
+            .collect();
+        if cleaned.is_empty() || remaining == 0 {
+            continue;
+        }
+        let block = format_priority_rollover_section(heading, &cleaned, remaining, omit_label);
+        if !block.is_empty() {
+            remaining = remaining.saturating_sub(block.chars().count());
+            out.push_str(&block);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        crate::prompts::format_worker_handoff_summary(summary, max_chars)
+    } else {
+        crate::prompts::truncate_chars_counted(trimmed, max_chars)
+            .0
+            .into_owned()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "synthesizes deterministic rollover summary from task timeline summaries, activity events, optional parent fallback, and delivered mentions"
+    reason = "synthesizes deterministic rollover summary from key constraints, delivered mentions, task timeline summaries, and activity events"
 )]
 pub(super) fn build_deterministic_worker_summary(
     db: &Connection,
@@ -364,55 +520,33 @@ pub(super) fn build_deterministic_worker_summary(
     include_delivered_mentions: bool,
     budget_mode: crate::prompts::WorkerBudgetMode,
 ) -> Result<String> {
-    use std::fmt::Write as _;
-    let (summary_cap, item_cap, total_cap) = match budget_mode {
-        crate::prompts::WorkerBudgetMode::Normal => (1_200, 220, 2_500),
-        crate::prompts::WorkerBudgetMode::Compact => (550, 140, 1_100),
+    let (constraints_cap, summary_cap, item_cap, total_cap) = match budget_mode {
+        crate::prompts::WorkerBudgetMode::Normal => (900, 1_200, 220, 2_500),
+        crate::prompts::WorkerBudgetMode::Compact => (450, 550, 140, 1_100),
     };
     let mut out = String::new();
+    let mut remaining = total_cap;
 
-    let mut latest_summary = match source_attempt {
-        Some(att) => lifecycle::latest_attempt_summary(db, s, source_task, att)?,
-        None => None,
-    };
-    if latest_summary.is_none()
-        && let Some((fb_task, fb_att)) = fallback_source
-    {
-        latest_summary = lifecycle::latest_attempt_summary(db, s, fb_task, fb_att)?;
-    }
-    if latest_summary.is_none() {
-        latest_summary = latest_task_summary(db, s, source_task)?;
-    }
-    if latest_summary.is_none()
-        && let Some((fb_task, _)) = fallback_source
-        && fb_task != source_task
-    {
-        latest_summary = latest_task_summary(db, s, fb_task)?;
-    }
-    if let Some(summary) = latest_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        let (clipped, _) = crate::prompts::truncate_head_tail_counted(summary, summary_cap);
-        let _ = writeln!(out, "前序摘要：\n{clipped}");
+    // 1. Highest priority: still-valid non-board-duplicated high-priority session constraints/decisions.
+    let key_constraints: Vec<String> = load_worker_rollover_constraints(db, s, tid)?
+        .into_iter()
+        .map(|text| format!("- {text}"))
+        .collect();
+    if !key_constraints.is_empty() {
+        let block = format_priority_rollover_section(
+            "关键约束与裁决（优先保留）：",
+            &key_constraints,
+            constraints_cap.min(remaining),
+            Some("关键约束"),
+        );
+        if !block.is_empty() {
+            remaining = remaining.saturating_sub(block.chars().count());
+            out.push_str(&block);
+        }
     }
 
-    let mut bullets = match source_attempt {
-        Some(att) => load_attempt_activity_bullets(db, s, source_task, att, item_cap)?,
-        None => Vec::new(),
-    };
-    if bullets.is_empty()
-        && let Some((fb_task, fb_att)) = fallback_source
-        && (Some(fb_att) != source_attempt || fb_task != source_task)
-    {
-        bullets = load_attempt_activity_bullets(db, s, fb_task, fb_att, item_cap)?;
-    }
-    if !bullets.is_empty() {
-        let _ = writeln!(out, "近期执行轨迹：\n{}", bullets.join("\n"));
-    }
-
-    if include_delivered_mentions {
+    // 2. Second priority: delivered live board mentions from the interrupted round.
+    if include_delivered_mentions && remaining > 32 {
         let delivered_watermark = lifecycle::board_delivery_watermark(db, s, tid)?;
         if delivered_watermark > attempt_start_board_watermark {
             let normalized_key = board::normalize_key(task_key)
@@ -469,11 +603,105 @@ pub(super) fn build_deterministic_worker_summary(
                 ));
             }
             if !carried.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "本轮此前已投递的公告板提及（新线程须继续落实）：\n{}",
-                    carried.join("\n")
+                let block = format_priority_rollover_section(
+                    "本轮此前已投递的公告板提及（新线程须继续落实）：",
+                    &carried,
+                    remaining,
+                    Some("公告板提及"),
                 );
+                if !block.is_empty() {
+                    remaining = remaining.saturating_sub(block.chars().count());
+                    out.push_str(&block);
+                }
+            }
+        }
+    }
+
+    // 3. Third priority: prior attempt or task summary.
+    let mut latest_summary = match source_attempt {
+        Some(att) => lifecycle::latest_attempt_summary(db, s, source_task, att)?,
+        None => None,
+    };
+    if latest_summary.is_none()
+        && let Some((fb_task, fb_att)) = fallback_source
+    {
+        latest_summary = lifecycle::latest_attempt_summary(db, s, fb_task, fb_att)?;
+    }
+    if latest_summary.is_none() {
+        latest_summary = latest_task_summary(db, s, source_task)?;
+    }
+    if latest_summary.is_none()
+        && let Some((fb_task, _)) = fallback_source
+        && fb_task != source_task
+    {
+        latest_summary = latest_task_summary(db, s, fb_task)?;
+    }
+    if remaining > 24
+        && let Some(summary) = latest_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    {
+        let heading = "前序摘要：\n";
+        let cap = summary_cap
+            .min(remaining.saturating_sub(heading.chars().count() + 1));
+        if cap > 0 {
+            let (clipped, _) = crate::prompts::truncate_head_tail_counted(summary, cap);
+            let block = format!("{heading}{clipped}\n");
+            remaining = remaining.saturating_sub(block.chars().count());
+            out.push_str(&block);
+        }
+    }
+
+    // 4. Lowest priority: recent activity bullets (errors/files/final answers ahead of routine commentary).
+    if remaining > 24 {
+        let mut bullets = match source_attempt {
+            Some(att) => load_attempt_activity_bullets(db, s, source_task, att, item_cap)?,
+            None => Vec::new(),
+        };
+        if bullets.is_empty()
+            && let Some((fb_task, fb_att)) = fallback_source
+            && (Some(fb_att) != source_attempt || fb_task != source_task)
+        {
+            bullets = load_attempt_activity_bullets(db, s, fb_task, fb_att, item_cap)?;
+        }
+        if !bullets.is_empty() {
+            let mut indexed: Vec<(usize, u8, String)> = bullets
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (rank, line))| (idx, rank, line))
+                .collect();
+            indexed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+            let heading = "近期执行轨迹：";
+            let heading_chars = heading.chars().count() + 1;
+            if remaining > heading_chars + 16 {
+                let mut avail = remaining - heading_chars;
+                let mut chosen: Vec<(usize, String)> = Vec::new();
+                let mut omitted = 0usize;
+                for (idx, _, line) in indexed {
+                    let cost = line.chars().count() + 1;
+                    if cost <= avail {
+                        avail -= cost;
+                        chosen.push((idx, line));
+                    } else {
+                        omitted += 1;
+                    }
+                }
+                if !chosen.is_empty() {
+                    chosen.sort_unstable_by_key(|(idx, _)| *idx);
+                    out.push_str(heading);
+                    out.push('\n');
+                    for (_, line) in chosen {
+                        out.push_str(&line);
+                        out.push('\n');
+                    }
+                    if omitted > 0 {
+                        let note = format!("（另有 {omitted} 条过程轨迹因预算省略）\n");
+                        if note.chars().count() <= avail {
+                            out.push_str(&note);
+                        }
+                    }
+                }
             }
         }
     }
@@ -482,11 +710,9 @@ pub(super) fn build_deterministic_worker_summary(
     if trimmed.is_empty() {
         Ok("暂无前序文字摘要，请结合当前工作区状态、公告板上下文与任务定义直接续作。".to_owned())
     } else {
-        Ok(
-            crate::prompts::truncate_head_tail_counted(trimmed, total_cap)
-                .0
-                .into_owned(),
-        )
+        Ok(crate::prompts::truncate_chars_counted(trimmed, total_cap)
+            .0
+            .into_owned())
     }
 }
 
@@ -856,9 +1082,43 @@ pub(super) fn build_worker_prompt_bundle(
     };
     let (mut board_context, pinned_memories, active_canvases) = st.read(|db| {
         let board_context = board::worker_board_context(db, s, tid)?;
-        let pinned_memories = memory::pinned_memories_for_worker(
+        let mut memory_query = memory::MemoryRecallQuery::default();
+        memory_query.push_text(&spec.title);
+        memory_query.push_text(&spec.delivery);
+        for path in &spec.paths {
+            memory_query.push_path(path);
+        }
+        if let Some(content) = message["content"].as_str() {
+            memory_query.push_text(content);
+        }
+        if let Some(inputs) = message["taskInputs"].as_array() {
+            for input in inputs {
+                if let Some(content) = input["content"].as_str() {
+                    memory_query.push_text(content);
+                }
+                if let Some(instruction) = input["instruction"].as_str() {
+                    memory_query.push_text(instruction);
+                }
+            }
+        }
+        if let Some(repair_obj) = message.get("verificationRepair").filter(|v| v.is_object()) {
+            for key in ["reason", "command", "failedCommand", "firstFailedCase"] {
+                if let Some(text) = repair_obj[key].as_str() {
+                    memory_query.push_text(text);
+                }
+            }
+            if let Some(diags) = repair_obj["diagnostics"].as_array() {
+                for diag in diags {
+                    if let Some(file) = diag["file"].as_str() {
+                        memory_query.push_path(file);
+                    }
+                }
+            }
+        }
+        let pinned_memories = memory::relevant_memories_for_worker(
             db,
             root,
+            &memory_query,
             memory::DEFAULT_WORKER_PINNED_MAX_ITEMS,
             memory::DEFAULT_WORKER_PINNED_MAX_CHARS,
         )?;
@@ -1190,8 +1450,32 @@ pub(super) async fn maybe_run_proactive_rollover(
         cancel,
     )
     .await?;
-    let handoff_summary = if let Some(ref extracted) = extracted_summary {
-        crate::prompts::format_worker_handoff_summary(extracted, 2_500)
+    let handoff_summary = if let Some(mut extracted) = extracted_summary.clone() {
+        let extra_constraints = {
+            let st = Arc::clone(st);
+            let s = s.to_owned();
+            let tid = tid.to_owned();
+            tokio::task::spawn_blocking(move || {
+                st.read(|db| load_worker_rollover_constraints(db, &s, &tid))
+            })
+            .await
+            .context("读取交接关键约束任务异常退出")??
+        };
+        if !extra_constraints.is_empty() {
+            let mut merged = Vec::with_capacity(extra_constraints.len() + extracted.key_findings.len());
+            let mut seen = HashSet::new();
+            for item in extra_constraints
+                .into_iter()
+                .chain(extracted.key_findings.into_iter())
+            {
+                let clean: String = item.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                    merged.push(clean);
+                }
+            }
+            extracted.key_findings = merged;
+        }
+        format_prioritized_worker_handoff_summary(&extracted, 2_500)
     } else {
         let st = Arc::clone(st);
         let s = s.to_owned();

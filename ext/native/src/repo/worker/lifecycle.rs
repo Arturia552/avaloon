@@ -631,6 +631,38 @@ fn record_attempt_summary_observation_if_no_handoff(
     Ok(())
 }
 
+fn truncate_summary_preserving_distill(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let truncated = crate::prompts::truncate_head_tail_counted(text, max_chars).0;
+    let Some(distill_section) = memory_auto::extract_distill_section(text) else {
+        return truncated.into_owned();
+    };
+    if truncated.contains(distill_section.as_str()) {
+        return truncated.into_owned();
+    }
+    let section_chars = distill_section.chars().count();
+    if section_chars >= max_chars {
+        return crate::prompts::truncate_chars_counted(&distill_section, max_chars)
+            .0
+            .into_owned();
+    }
+    let separator = "\n\n";
+    let prefix_budget = max_chars.saturating_sub(section_chars + separator.len());
+    if prefix_budget == 0 {
+        return distill_section;
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let without_section = normalized.replacen(distill_section.as_str(), "", 1);
+    let body_src = without_section.trim();
+    if body_src.is_empty() {
+        return distill_section;
+    }
+    let (prefix, _) = crate::prompts::truncate_head_tail_counted(body_src, prefix_budget);
+    format!("{}{separator}{distill_section}", prefix.trim_end())
+}
+
 fn auto_handoff_body(
     db: &Connection,
     s: &str,
@@ -640,11 +672,10 @@ fn auto_handoff_body(
 ) -> Result<String> {
     let summary = latest_attempt_summary(db, s, task, attempt)?;
     if let Some(text) = summary.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        return Ok(
-            crate::prompts::truncate_head_tail_counted(text, board::MAX_POST_BODY_CHARS)
-                .0
-                .into_owned(),
-        );
+        return Ok(truncate_summary_preserving_distill(
+            text,
+            board::MAX_POST_BODY_CHARS,
+        ));
     }
     let (plan_key, title): (String, Option<String>) = db.query_row(
         "SELECT plan_key, definition->>'$.title' FROM tasks WHERE id = ?1 AND requirement = ?2",

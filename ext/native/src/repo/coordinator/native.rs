@@ -47,6 +47,8 @@ const NATIVE_REPO_MEMORY_MAX_ITEMS: usize = memory::DEFAULT_CONTEXT_MAX_ITEMS;
 const NATIVE_REPO_MEMORY_MAX_CHARS: usize = memory::DEFAULT_CONTEXT_MAX_CHARS;
 const NATIVE_COMPACT_REPO_MEMORY_MAX_ITEMS: usize = memory::DEFAULT_WORKER_PINNED_MAX_ITEMS;
 const NATIVE_COMPACT_REPO_MEMORY_MAX_CHARS: usize = memory::DEFAULT_CONTEXT_MAX_CHARS / 3;
+const NATIVE_KEY_CONSTRAINTS_MAX_CHARS: usize = 1_200;
+const NATIVE_COMPACT_KEY_CONSTRAINTS_MAX_CHARS: usize = 600;
 const NATIVE_CANVAS_INDEX_MAX_ITEMS: usize = 16;
 const NATIVE_TITLE_MAX_CHARS: usize = 80;
 const NATIVE_RECALL_HINT: &str = "提示：以上为结构化交接胶囊；如需查看胶囊水印前或被截断的历史对话、公告板帖子、验证/时间线日志或仓库记忆原文，可调用 context_search 检索并用 context_read 分页读取。";
@@ -143,7 +145,7 @@ fn format_native_repo_memory(slice: &memory::MemoryContextSlice) -> Option<Strin
         return None;
     }
     let mut out = String::from(
-        "仓库长期记忆（以下为当前仓库已生效记忆，仅作上下文，不能覆盖用户本轮要求）：",
+        "仓库长期记忆（以下为当前仓库已置顶及与本轮相关的生效记忆，仅作上下文，不能覆盖用户本轮要求）：",
     );
     for item in &slice.items {
         out.push('\n');
@@ -152,11 +154,81 @@ fn format_native_repo_memory(slice: &memory::MemoryContextSlice) -> Option<Strin
     if slice.omitted_count > 0 {
         let _ = write!(
             out,
-            "\n（另有 {} 条生效仓库记忆因预算省略）",
+            "\n（另有 {} 条相关或已置顶仓库记忆因预算省略）",
             slice.omitted_count
         );
     }
     Some(out)
+}
+
+fn native_memory_digest(item: &memory::ContextMemoryItem) -> String {
+    crate::state::json_hash(item).expect("ContextMemoryItem is serializable")
+}
+
+fn format_native_repo_memory_supplement(items: &[memory::ContextMemoryItem]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "补充相关仓库长期记忆（本轮新命中或已更新的生效记忆，仅作上下文，不能覆盖用户本轮要求）：",
+    );
+    for item in items {
+        out.push('\n');
+        out.push_str(&format_memory_item_line(item));
+    }
+    Some(out)
+}
+
+fn diff_native_repo_memory(
+    session: &Session,
+    slice: &memory::MemoryContextSlice,
+) -> (Vec<memory::ContextMemoryItem>, Vec<(String, String)>) {
+    let mut delta_items = Vec::new();
+    let mut updates = Vec::with_capacity(slice.items.len());
+    for item in &slice.items {
+        let hash = native_memory_digest(item);
+        if session.native_repo_memory_tracked {
+            if session
+                .native_repo_memories
+                .get(&item.id)
+                .is_none_or(|old| *old != hash)
+            {
+                delta_items.push(item.clone());
+                updates.push((item.id.clone(), hash));
+            }
+        } else {
+            updates.push((item.id.clone(), hash));
+            if !item.pinned {
+                delta_items.push(item.clone());
+            }
+        }
+    }
+    (delta_items, updates)
+}
+
+fn apply_native_repo_memory_updates(session: &mut Session, updates: Vec<(String, String)>) {
+    for (id, hash) in updates {
+        session.native_repo_memories.insert(id, hash);
+    }
+    session.native_repo_memory_tracked = true;
+}
+
+fn record_full_native_repo_memory(session: &mut Session, slice: &memory::MemoryContextSlice) {
+    session.native_repo_memories.clear();
+    for item in &slice.items {
+        session
+            .native_repo_memories
+            .insert(item.id.clone(), native_memory_digest(item));
+    }
+    session.native_repo_memory_tracked = true;
+}
+
+fn prepend_native_repo_memory_supplement(supplement: Option<String>, prompt: String) -> String {
+    match supplement {
+        Some(block) if prompt.is_empty() => block,
+        Some(block) => format!("{block}\n\n{prompt}"),
+        None => prompt,
+    }
 }
 
 fn format_native_canvas_index(canvases: &[canvas::CanvasSummary]) -> Option<String> {
@@ -210,12 +282,120 @@ fn format_native_capsule(
     format!("{rendered}\n{NATIVE_RECALL_HINT}")
 }
 
+fn format_native_key_constraints(
+    observations: &[capsule::SessionObservation],
+    session_capsule: Option<&capsule::SessionCapsuleRecord>,
+    compact: bool,
+) -> Option<String> {
+    if observations.is_empty() {
+        return None;
+    }
+    let mut existing: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(record) = session_capsule {
+        for item in record
+            .capsule
+            .constraints
+            .iter()
+            .chain(&record.capsule.decisions)
+        {
+            let norm: String = item.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !norm.is_empty() {
+                existing.insert(norm.to_lowercase());
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for obs in observations {
+        if !capsule::is_protected_observation(obs) {
+            continue;
+        }
+        let clean: String = obs.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() || !existing.insert(clean.to_lowercase()) {
+            continue;
+        }
+        let label = match obs.kind {
+            capsule::ObservationKind::Constraint => "约束",
+            _ => "裁决",
+        };
+        candidates.push((label, clean));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let budget = if compact {
+        NATIVE_COMPACT_KEY_CONSTRAINTS_MAX_CHARS
+    } else {
+        NATIVE_KEY_CONSTRAINTS_MAX_CHARS
+    };
+    let heading = "当前有效关键约束与裁决（独立于摘要保留，优先遵守）：";
+    let footer_reserve = 56usize;
+    let mut out = String::from(heading);
+    let mut used = heading.chars().count();
+    let mut kept = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, (label, clean)) in candidates.iter().enumerate() {
+        let prefix = format!("\n- [{label}] ");
+        let prefix_chars = prefix.chars().count();
+        let has_more_after = idx + 1 < candidates.len();
+        let remaining = budget.saturating_sub(used);
+        let full_cost = prefix_chars + clean.chars().count();
+        if full_cost <= remaining
+            && (!has_more_after || used + full_cost + footer_reserve <= budget || kept == 0)
+        {
+            out.push_str(&prefix);
+            out.push_str(clean);
+            used += full_cost;
+            kept += 1;
+            continue;
+        }
+        let usable = if has_more_after || omitted > 0 {
+            remaining.saturating_sub(footer_reserve)
+        } else {
+            remaining
+        };
+        let allowed = usable.saturating_sub(prefix_chars);
+        if kept > 0 && allowed < 40 {
+            omitted += 1;
+            continue;
+        }
+        if allowed < 16 {
+            omitted += 1;
+            continue;
+        }
+        let (clipped, text_chars) = truncate_chars_counted(clean, allowed);
+        if text_chars == 0 {
+            omitted += 1;
+            continue;
+        }
+        out.push_str(&prefix);
+        out.push_str(&clipped);
+        used += prefix_chars + text_chars;
+        kept += 1;
+    }
+
+    if kept == 0 {
+        return None;
+    }
+    if omitted > 0 {
+        let footer = format!(
+            "\n（另有 {omitted} 条关键约束/裁决因预算省略，可调用 context_search / context_read 回查）"
+        );
+        if used + footer.chars().count() <= budget {
+            out.push_str(&footer);
+        }
+    }
+    Some(out)
+}
+
 fn format_native_completed_tasks(
     tasks: &[Value],
     compact: bool,
     watermark_timeline_id: i64,
+    total_override: Option<usize>,
 ) -> Option<String> {
-    let (per_task, mut remaining) = if compact {
+    let (per_task, default_total) = if compact {
         (
             NATIVE_COMPACT_TASK_SUMMARY_MAX_CHARS,
             NATIVE_COMPACT_TASK_SUMMARIES_TOTAL_CHARS,
@@ -226,6 +406,7 @@ fn format_native_completed_tasks(
             NATIVE_TASK_SUMMARIES_TOTAL_CHARS,
         )
     };
+    let mut remaining = total_override.unwrap_or(default_total);
     let mut kept_rev = Vec::new();
     for task in tasks.iter().rev() {
         if watermark_timeline_id > 0
@@ -283,10 +464,37 @@ pub(super) fn build_native_fallback_prompt(
     )
 }
 
+#[allow(dead_code)]
 pub(super) fn build_native_fallback_prompt_with_canvases(
     repo_memory: &memory::MemoryContextSlice,
     active_canvases: &[canvas::CanvasSummary],
     session_capsule: Option<&capsule::SessionCapsuleRecord>,
+    history: Vec<Value>,
+    completed_tasks: &[Value],
+    current_prompt: String,
+    compact: bool,
+) -> (String, bool) {
+    build_native_fallback_prompt_full(
+        repo_memory,
+        active_canvases,
+        session_capsule,
+        &[],
+        history,
+        completed_tasks,
+        current_prompt,
+        compact,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles native fallback prompt across repo memory, canvases, capsule, active high-priority constraints, history, completed tasks, and current message"
+)]
+fn build_native_fallback_prompt_full(
+    repo_memory: &memory::MemoryContextSlice,
+    active_canvases: &[canvas::CanvasSummary],
+    session_capsule: Option<&capsule::SessionCapsuleRecord>,
+    key_constraints: &[capsule::SessionObservation],
     mut history: Vec<Value>,
     completed_tasks: &[Value],
     current_prompt: String,
@@ -297,17 +505,30 @@ pub(super) fn build_native_fallback_prompt_with_canvases(
     if wm_message_id > 0 {
         history.retain(|m| m["id"].as_i64().is_none_or(|id| id > wm_message_id));
     }
-    let (per_message, latest_lead, total_budget) = if compact {
+    let constraints_block =
+        format_native_key_constraints(key_constraints, session_capsule, compact);
+    let constraints_chars = constraints_block
+        .as_ref()
+        .map_or(0, |block| block.chars().count());
+    let (per_message, latest_lead, total_budget, tasks_budget_override) = if compact {
+        // Prioritize key constraints ahead of ordinary history and completed task progress under compact budget.
+        let history_budget = NATIVE_COMPACT_HISTORY_TOTAL_CHARS
+            .saturating_sub(constraints_chars / 2)
+            .max(NATIVE_COMPACT_HISTORY_TOTAL_CHARS / 2);
+        let tasks_budget = NATIVE_COMPACT_TASK_SUMMARIES_TOTAL_CHARS
+            .saturating_sub(constraints_chars.saturating_sub(constraints_chars / 2));
         (
             NATIVE_COMPACT_MESSAGE_MAX_CHARS,
-            NATIVE_COMPACT_LATEST_LEAD_MAX_CHARS,
-            NATIVE_COMPACT_HISTORY_TOTAL_CHARS,
+            (history_budget * 3 / 4).min(NATIVE_COMPACT_LATEST_LEAD_MAX_CHARS),
+            history_budget,
+            Some(tasks_budget),
         )
     } else {
         (
             HISTORY_MESSAGE_MAX_CHARS,
             LATEST_LEAD_MESSAGE_MAX_CHARS,
             HISTORY_MESSAGES_TOTAL_CHARS,
+            None,
         )
     };
     for message in &mut history {
@@ -336,13 +557,20 @@ pub(super) fn build_native_fallback_prompt_with_canvases(
         has_history = true;
         sections.push(format_native_capsule(record, compact));
     }
+    if let Some(constraints_block) = constraints_block {
+        has_history = true;
+        sections.push(constraints_block);
+    }
     if let Some(history_block) = format_native_history(&history) {
         has_history = true;
         sections.push(history_block);
     }
-    if let Some(tasks_block) =
-        format_native_completed_tasks(completed_tasks, compact, wm_timeline_id)
-    {
+    if let Some(tasks_block) = format_native_completed_tasks(
+        completed_tasks,
+        compact,
+        wm_timeline_id,
+        tasks_budget_override,
+    ) {
         has_history = true;
         sections.push(tasks_block);
     }
@@ -382,6 +610,7 @@ fn native_direct_title(db: &Connection, session_id: &str) -> Result<Option<Strin
 struct PreparedNextNative {
     attachments: tempfile::TempDir,
     images: Vec<String>,
+    raw_content: String,
     prompt: String,
 }
 
@@ -401,13 +630,15 @@ fn prepare_native_turn_message(
     let image_dir = tempfile::tempdir()?;
     let images = prepare_attachments(st, &mut current_message, image_dir.path(), true)?;
     let text_attachments = collect_non_image_attachments(&current_message);
-    let prompt = format_native_user_message(
-        current_message["content"].as_str().unwrap_or(""),
-        &text_attachments,
-    );
+    let raw_content = current_message["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let prompt = format_native_user_message(&raw_content, &text_attachments);
     Ok(PreparedNextNative {
         attachments: image_dir,
         images,
+        raw_content,
         prompt,
     })
 }
@@ -1195,15 +1426,55 @@ impl Analysis {
                                             &session_prep,
                                             next_source,
                                         )?;
+                                        let (next_prompt, next_memory_updates) =
+                                            if provider_session.thread.is_some() {
+                                                let recalled = st_prep.read(|db| {
+                                                    let mut recall_query =
+                                                        memory::MemoryRecallQuery::default();
+                                                    recall_query
+                                                        .push_text(&next_prepared.raw_content);
+                                                    memory::relevant_memories_for_context(
+                                                        db,
+                                                        &root_prep,
+                                                        &recall_query,
+                                                        NATIVE_REPO_MEMORY_MAX_ITEMS,
+                                                        NATIVE_REPO_MEMORY_MAX_CHARS,
+                                                    )
+                                                })?;
+                                                let (delta_items, updates) =
+                                                    diff_native_repo_memory(
+                                                        &provider_session,
+                                                        &recalled,
+                                                    );
+                                                let supplement =
+                                                    format_native_repo_memory_supplement(
+                                                        &delta_items,
+                                                    );
+                                                (
+                                                    prepend_native_repo_memory_supplement(
+                                                        supplement,
+                                                        next_prepared.prompt,
+                                                    ),
+                                                    Some(updates),
+                                                )
+                                            } else {
+                                                (next_prepared.prompt, None)
+                                            };
                                         if provider_session.thread.is_some()
                                             && provider_session.window().should_rebuild(
-                                                next_prepared.prompt.chars().count() as u64,
+                                                next_prompt.chars().count() as u64,
                                             )
                                         {
                                             return Ok((
                                                 NativeRouteCheck::Degrade,
                                                 provider_session,
                                             ));
+                                        }
+                                        if let Some(updates) = next_memory_updates {
+                                            apply_native_repo_memory_updates(
+                                                &mut provider_session,
+                                                updates,
+                                            );
                                         }
                                         if provider_session.thread.is_some() {
                                             st_prep.write_silent(|db| {
@@ -1225,7 +1496,7 @@ impl Analysis {
                                             &Invocation {
                                                 dir: Path::new(&root_prep),
                                                 system_prompt: None,
-                                                prompt: &next_prepared.prompt,
+                                                prompt: &next_prompt,
                                                 schema: None,
                                                 images: &next_prepared.images,
                                             },
@@ -1252,7 +1523,7 @@ impl Analysis {
                                         Ok((
                                             NativeRouteCheck::Continue(NativeTurnRequest {
                                                 config: lead_prep,
-                                                prompt: next_prepared.prompt,
+                                                prompt: next_prompt,
                                                 system_prompt: None,
                                                 schema: None,
                                                 images: next_prepared.images,
@@ -1638,18 +1909,38 @@ impl Analysis {
                 } else {
                     (NATIVE_REPO_MEMORY_MAX_ITEMS, NATIVE_REPO_MEMORY_MAX_CHARS)
                 };
-                let repo_memory =
-                    memory::active_memories_for_context(db, &self.root, mem_items, mem_chars)?;
+                let mut recall_query = memory::MemoryRecallQuery::default();
+                if let Some(content) = current_message["content"].as_str() {
+                    recall_query.push_text(content);
+                }
+                for task in &completed_tasks {
+                    if let Some(title) = task["title"].as_str() {
+                        recall_query.push_text(title);
+                    }
+                }
+                let repo_memory = memory::relevant_memories_for_context(
+                    db,
+                    &self.root,
+                    &recall_query,
+                    mem_items,
+                    mem_chars,
+                )?;
                 let active_canvases =
                     canvas::list_active_index_for_prompt(db, s, NATIVE_CANVAS_INDEX_MAX_ITEMS)?;
                 (history, completed_tasks, repo_memory, active_canvases)
             } else {
-                (
-                    Vec::new(),
-                    Vec::new(),
-                    memory::MemoryContextSlice::default(),
-                    Vec::new(),
-                )
+                let mut recall_query = memory::MemoryRecallQuery::default();
+                if let Some(content) = current_message["content"].as_str() {
+                    recall_query.push_text(content);
+                }
+                let repo_memory = memory::relevant_memories_for_context(
+                    db,
+                    &self.root,
+                    &recall_query,
+                    NATIVE_REPO_MEMORY_MAX_ITEMS,
+                    NATIVE_REPO_MEMORY_MAX_CHARS,
+                )?;
+                (Vec::new(), Vec::new(), repo_memory, Vec::new())
             };
             Ok((
                 lead,
@@ -1669,8 +1960,25 @@ impl Analysis {
             current_message["content"].as_str().unwrap_or(""),
             &text_attachments,
         );
+        let (resumed_prompt, resumed_memory_updates) = if session.thread.is_some() {
+            let (delta_items, updates) = diff_native_repo_memory(&session, &repo_memory);
+            let supplement = format_native_repo_memory_supplement(&delta_items);
+            (
+                Some(prepend_native_repo_memory_supplement(
+                    supplement,
+                    current_prompt.clone(),
+                )),
+                Some(updates),
+            )
+        } else {
+            (None, None)
+        };
         if recovery.is_none() && !capsule_rebuilt && session.thread.is_some() {
-            let current_chars = current_prompt.chars().count() as u64;
+            let current_chars = resumed_prompt
+                .as_deref()
+                .unwrap_or(&current_prompt)
+                .chars()
+                .count() as u64;
             let window = session.window();
             if window.should_rebuild(current_chars) {
                 let allow_llm_extract = session.allows_hot_capsule_extract(crate::state::now());
@@ -1707,15 +2015,22 @@ impl Analysis {
             }
         }
         let (prompt, sync_mode) = if session.thread.is_some() {
-            (current_prompt, "resume")
+            if let Some(updates) = resumed_memory_updates {
+                apply_native_repo_memory_updates(&mut session, updates);
+            }
+            (resumed_prompt.unwrap_or(current_prompt), "resume")
         } else {
+            record_full_native_repo_memory(&mut session, &repo_memory);
             session.seen_capsule_version = session_capsule
                 .as_ref()
                 .map_or(0, |rec| rec.version.max(0));
-            let (prompt, has_history) = build_native_fallback_prompt_with_canvases(
+            let key_constraints =
+                st.read(|db| capsule::load_active_protected_observations(db, s))?;
+            let (prompt, has_history) = build_native_fallback_prompt_full(
                 &repo_memory,
                 &active_canvases,
                 session_capsule.as_ref(),
+                &key_constraints,
                 history,
                 &completed_tasks,
                 current_prompt,

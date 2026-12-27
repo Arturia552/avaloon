@@ -34,9 +34,9 @@ pub(super) const COORDINATOR_TASK_RULES: &str = concat!(
 );
 
 pub(super) const COORDINATOR_MEMORY_RULES: &str = concat!(
-    "上下文中的 repoMemory 为当前仓库已生效的长期记忆（架构、契约、裁决、约定、踩坑、流程），供讨论、规划与派工参考，但不能覆盖用户本轮明确要求；",
+    "上下文中的 repoMemory 为当前仓库已置顶及与当前任务相关的生效长期记忆（架构、契约、裁决、约定、踩坑、流程），供讨论、规划与派工参考，但不能覆盖用户本轮明确要求；",
     "你和子代理均可调用 memory_read 检索记忆，通过 memory_propose 提交有长期价值的仓库记忆提议，经人工审核采纳后生效。",
-    "子代理仅自动注入已置顶的核心仓库记忆。若某条非置顶记忆对任务关键，请在 delivery 或 boardPosts 中显式提醒。",
+    "子代理会自动注入已置顶及最多 5 条与任务相关的生效仓库记忆；若某条未命中的非置顶记忆对任务关键，请在 delivery 或 boardPosts 中显式提醒。",
 );
 
 pub(super) const COORDINATOR_RECALL_RULES: &str = concat!(
@@ -128,7 +128,7 @@ pub(super) const WORKER_BOARD_PROTOCOL: &str = concat!(
 
 pub(super) const WORKER_MEMORY_PROTOCOL: &str = concat!(
     "仓库长期记忆与无损回查协议：",
-    "提示词仅自动注入当前仓库已置顶的核心记忆；如需查阅其余架构、契约、裁决、约定、踩坑或流程记忆，请调用 memory_read 按类别、标签或关键词按需检索；",
+    "提示词会自动注入当前仓库已置顶及最多 5 条与当前任务相关的生效记忆；如需查阅其余架构、契约、裁决、约定、踩坑或流程记忆，请调用 memory_read 按类别、标签或关键词按需检索；",
     "当你在任务中发现值得跨会话长期沉淀的稳定结论（如架构不变量、模块契约、高频踩坑或团队约定）时，可调用 memory_propose 提交待审记忆提议供用户审核；一次性任务进展与当前会话交接仍发会话公告板 handoff/status 帖，避免重复或低价值提议。",
     "如需回查被截断或更早的历史对话、公告板帖、验证/时间线日志、当前会话胶囊或仓库记忆原文，可调用 context_search 检索并用 context_read 按字符分页无损读取。",
 );
@@ -256,3 +256,15 @@ pub(super) const COORDINATOR_INCREMENTAL_NOTICE: &str = concat!(
 
 pub(super) const REVIEW_BOARD_CONTEXT_MAX_CHARS: usize = 4_000;
 pub(super) const REVIEW_BOARD_MCP_HOST_RULE: &str = "\n- 只读 MCP 与契约边界：当前已接入只读 workbench_board MCP（仅允许调用 board_read、memory_read、context_search、context_read、canvas_list、canvas_read，禁止任何写入操作），可按需查阅完整会话公告板、仓库长期记忆、会话画布与历史上下文；勿将已置顶或生效的契约、裁决与仓库记忆中明确约定的设计取舍误报为缺陷，但若候选改动违背既定契约或存在真实代码缺陷则应按严重程度如实报告。";
+
+pub(super) const COORDINATOR_MEMORY_DISTILL_RULES: &str = concat!(
+    "交付语义记忆提炼（可选）：当通过 Decision.boardPosts 发布置顶且具有跨会话长期价值的 contract/decision 帖（架构不变量、稳定接口契约、可复用工程约定、真实踩坑及解法）时，",
+    "可在正文末尾附带一段约 200-400 字的 `### 长期记忆提炼` 块，逐行写清 `- 标题：`、可选 `- 类别：`（architecture/contract/decision/convention/pitfall/workflow）、`- 适用场景：`、`- 做法：`、`- 原因：`供交付完成后自动生成待审记忆；",
+    "纯任务分工、临时路径清单、任务编号、进度汇报或仅当前会话有效的操作要求不要附带该块，无法确认长期价值或原因时直接省略，严禁编造原因。",
+);
+
+pub(super) const WORKER_MEMORY_DISTILL_RULES: &str = concat!(
+    "交付语义记忆提炼（可选）：仅当本任务沉淀出值得跨会话长期复用的稳定工程知识（架构不变量、稳定接口契约、可复用工程约定、真实踩坑及解法，且未通过 memory_propose 重复提交）时，",
+    "可在 handoff 帖或最终执行摘要末尾附带一段约 200-400 字的 `### 长期记忆提炼` 块（含 `- 标题：`、可选 `- 类别：`、`- 适用场景：`、`- 做法：`、`- 原因：`），供交付完成后自动生成待审记忆；",
+    "一次性任务分工、临时路径清单、任务编号、进度汇报或仅当前会话有效的要求不要附带该块，无法确认原因时直接省略，严禁编造原因。",
+);

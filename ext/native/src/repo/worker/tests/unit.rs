@@ -90,7 +90,7 @@ mod memory_tests {
                 &root,
                 &memory::CreateRepoMemoryInput {
                     kind: memory::RepoMemoryKind::Convention,
-                    title: "普通生效记忆".into(),
+                    title: "无关打包配置".into(),
                     body: "UNPINNED_ACTIVE_MUST_NOT_BE_INJECTED".into(),
                     tags: vec![],
                     pinned: false,

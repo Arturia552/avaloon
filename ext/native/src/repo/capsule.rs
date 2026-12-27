@@ -514,11 +514,275 @@ pub fn current_watermarks(db: &Connection, requirement: &str) -> Result<CapsuleW
     .clamped())
 }
 
-/// Loads the persisted [`SessionCapsuleRecord`] for `requirement`, if present.
+/// Returns whether `obs` is a high-priority constraint or key decision that must be preserved
+/// independently of model summaries across compaction rounds.
+#[must_use]
+pub fn is_protected_observation(obs: &SessionObservation) -> bool {
+    obs.priority == ObservationPriority::High
+        && matches!(
+            obs.kind,
+            ObservationKind::Constraint | ObservationKind::Decision
+        )
+}
+
+/// Numeric retention rank for ordering observations under tight prompt or compaction budgets
+/// (smaller values are retained first).
+#[must_use]
+pub fn observation_retention_rank(obs: &SessionObservation) -> u8 {
+    match (obs.priority, obs.kind) {
+        (ObservationPriority::High, ObservationKind::Constraint) => 0,
+        (ObservationPriority::High, ObservationKind::Decision) => 1,
+        (ObservationPriority::High, _) | (ObservationPriority::Normal, ObservationKind::Constraint) => {
+            2
+        }
+        (
+            ObservationPriority::Normal,
+            ObservationKind::Decision
+            | ObservationKind::Fact
+            | ObservationKind::Pitfall
+            | ObservationKind::OpenItem,
+        ) => 3,
+        (ObservationPriority::Normal, ObservationKind::Progress)
+        | (ObservationPriority::Low, _) => 4,
+    }
+}
+
+pub(crate) fn parse_board_post_ref_id(raw: Option<&str>) -> Option<i64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for prefix in ["post:", "board_post:", "board:", "post#", "board#"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let digits_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_end == 0 {
+                continue;
+            }
+            let suffix = &rest[digits_end..];
+            if !suffix.is_empty() && !suffix.starts_with([':', '/', '#']) {
+                continue;
+            }
+            if let Ok(parsed) = rest[..digits_end].parse::<i64>() {
+                return Some(parsed);
+            }
+        }
+    }
+    trimmed.parse::<i64>().ok()
+}
+
+fn leading_board_post_id(line: &str) -> Option<i64> {
+    let trimmed = line.trim_start();
+    for prefix in ["[board#", "board#", "post:", "post#"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let digits_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_end == 0 {
+                continue;
+            }
+            let suffix = &rest[digits_end..];
+            if suffix.is_empty()
+                || suffix.starts_with(|c: char| c.is_whitespace() || matches!(c, ']' | ':' | '/'))
+            {
+                if let Ok(parsed) = rest[..digits_end].parse::<i64>() {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn insert_body_variants(target: &mut HashSet<String>, raw: &str) {
+    let normalized = normalize_single_line(raw);
+    if normalized.is_empty() {
+        return;
+    }
+    target.insert(normalized.to_lowercase());
+    for cap in [220usize, MAX_OBSERVATION_CHARS] {
+        let truncated = truncate_utf8_chars(&normalized, cap);
+        if !truncated.is_empty() {
+            target.insert(truncated.to_lowercase());
+        }
+    }
+}
+
+struct SupersededRefs {
+    post_ids: HashSet<i64>,
+    stale_texts: HashSet<String>,
+}
+
+impl SupersededRefs {
+    fn load(db: &Connection, requirement: &str) -> Result<Self> {
+        let mut post_ids = HashSet::new();
+        let mut raw_stale_texts = HashSet::new();
+
+        let mut post_stmt = db.prepare_cached(
+            "SELECT p.id, p.body
+             FROM board_posts p
+             WHERE p.requirement = ?1
+               AND EXISTS(
+                   SELECT 1 FROM board_posts newer
+                   WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+               )",
+        )?;
+        let superseded_posts = post_stmt
+            .query_map([requirement], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (pid, body) in superseded_posts {
+            post_ids.insert(pid);
+            insert_body_variants(&mut raw_stale_texts, &body);
+        }
+
+        let mut obs_stmt = db.prepare_cached(
+            "SELECT o.content
+             FROM session_observations o
+             WHERE o.requirement = ?1
+               AND o.source_ref IS NOT NULL
+               AND EXISTS(
+                   SELECT 1 FROM session_observations newer
+                   WHERE newer.requirement = o.requirement
+                     AND newer.source_type = o.source_type
+                     AND newer.source_ref = o.source_ref
+                     AND newer.id > o.id
+               )",
+        )?;
+        let replaced_obs = obs_stmt
+            .query_map([requirement], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for content in replaced_obs {
+            insert_body_variants(&mut raw_stale_texts, &content);
+        }
+
+        if raw_stale_texts.is_empty() {
+            return Ok(Self {
+                post_ids,
+                stale_texts: HashSet::new(),
+            });
+        }
+
+        // Preserve any text that is still present in a non-superseded board post or latest
+        // source-ref observation so identical replacement wording is never pruned.
+        let mut live_texts = HashSet::new();
+        let mut active_post_stmt = db.prepare_cached(
+            "SELECT p.body
+             FROM board_posts p
+             WHERE p.requirement = ?1
+               AND NOT EXISTS(
+                   SELECT 1 FROM board_posts newer
+                   WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+               )",
+        )?;
+        for body in active_post_stmt
+            .query_map([requirement], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        {
+            insert_body_variants(&mut live_texts, &body);
+        }
+
+        let mut latest_obs_stmt = db.prepare_cached(
+            "SELECT o.content
+             FROM session_observations o
+             WHERE o.requirement = ?1
+               AND (
+                   o.source_ref IS NULL
+                   OR o.id = (
+                       SELECT MAX(o2.id)
+                       FROM session_observations o2
+                       WHERE o2.requirement = o.requirement
+                         AND o2.source_type = o.source_type
+                         AND o2.source_ref = o.source_ref
+                   )
+               )",
+        )?;
+        for content in latest_obs_stmt
+            .query_map([requirement], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        {
+            insert_body_variants(&mut live_texts, &content);
+        }
+
+        raw_stale_texts.retain(|text| !live_texts.contains(text));
+        Ok(Self {
+            post_ids,
+            stale_texts: raw_stale_texts,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.post_ids.is_empty() && self.stale_texts.is_empty()
+    }
+
+    fn is_observation_superseded(&self, obs: &SessionObservation) -> bool {
+        obs.source_type == ObservationSourceType::BoardPost
+            && parse_board_post_ref_id(obs.source_ref.as_deref())
+                .is_some_and(|pid| self.post_ids.contains(&pid))
+    }
+
+    fn is_capsule_line_superseded(&self, line: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if let Some(pid) = leading_board_post_id(line) {
+            return self.post_ids.contains(&pid);
+        }
+        if self.stale_texts.is_empty() {
+            return false;
+        }
+        let key = normalize_single_line(line).to_lowercase();
+        !key.is_empty() && self.stale_texts.contains(&key)
+    }
+
+    fn prune_capsule(&self, capsule: &mut SessionCapsule) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for bucket in [
+            &mut capsule.decisions,
+            &mut capsule.constraints,
+            &mut capsule.progress,
+            &mut capsule.pitfalls,
+            &mut capsule.open_items,
+        ] {
+            let before = bucket.len();
+            bucket.retain(|item| !self.is_capsule_line_superseded(item));
+            if bucket.len() != before {
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// Returns all `board_posts.id` values in `requirement` that have been explicitly superseded by
+/// a newer post (`newer.supersedes = p.id`).
 ///
 /// # Errors
-/// Returns an error if the SQLite query or JSON deserialization fails.
-pub fn load_capsule(db: &Connection, requirement: &str) -> Result<Option<SessionCapsuleRecord>> {
+/// Returns an error if the SQLite query fails.
+pub(crate) fn load_superseded_board_post_ids(
+    db: &Connection,
+    requirement: &str,
+) -> Result<HashSet<i64>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT p.id
+         FROM board_posts p
+         WHERE p.requirement = ?1
+           AND EXISTS(
+               SELECT 1 FROM board_posts newer
+               WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+           )",
+    )?;
+    let ids = stmt
+        .query_map([requirement], |r| r.get(0))?
+        .collect::<rusqlite::Result<HashSet<i64>>>()?;
+    Ok(ids)
+}
+
+pub(crate) fn load_capsule_raw(
+    db: &Connection,
+    requirement: &str,
+) -> Result<Option<SessionCapsuleRecord>> {
     if requirement.trim().is_empty() {
         return Ok(None);
     }
@@ -554,6 +818,113 @@ pub fn load_capsule(db: &Connection, requirement: &str) -> Result<Option<Session
         })
         .optional()?;
     Ok(row)
+}
+
+/// Loads the persisted [`SessionCapsuleRecord`] for `requirement`, excluding any items whose
+/// source board post or observation reference has been explicitly superseded.
+///
+/// # Errors
+/// Returns an error if the SQLite query or JSON deserialization fails.
+pub fn load_capsule(db: &Connection, requirement: &str) -> Result<Option<SessionCapsuleRecord>> {
+    let Some(mut rec) = load_capsule_raw(db, requirement)? else {
+        return Ok(None);
+    };
+    let superseded = SupersededRefs::load(db, requirement)?;
+    superseded.prune_capsule(&mut rec.capsule);
+    Ok(Some(rec))
+}
+
+/// Prunes explicitly superseded board-post or observation-ref items from the persisted
+/// `session_capsules` row in place without advancing `version` or altering watermarks.
+///
+/// # Errors
+/// Returns an error if SQLite queries or updates fail.
+pub(crate) fn prune_superseded_from_persisted_capsule(
+    db: &Connection,
+    requirement: &str,
+) -> Result<bool> {
+    let Some(mut rec) = load_capsule_raw(db, requirement)? else {
+        return Ok(false);
+    };
+    let superseded = SupersededRefs::load(db, requirement)?;
+    if !superseded.prune_capsule(&mut rec.capsule) {
+        return Ok(false);
+    }
+    let capsule_json = serde_json::to_string(&rec.capsule)?;
+    db.execute(
+        "UPDATE session_capsules
+         SET capsule = ?1, updated_at = ?2
+         WHERE requirement = ?3",
+        params![capsule_json, now(), requirement],
+    )?;
+    Ok(true)
+}
+
+/// Loads all still-valid high-priority `Constraint` and `Decision` observations for `requirement`
+/// (both active and previously absorbed), ordered newest-first, excluding explicitly superseded
+/// board posts and replaced `(source_type, source_ref)` entries.
+///
+/// # Errors
+/// Returns an error if SQLite queries fail.
+pub(crate) fn load_valid_protected_observations(
+    db: &Connection,
+    requirement: &str,
+) -> Result<Vec<SessionObservation>> {
+    let superseded = SupersededRefs::load(db, requirement)?;
+    load_valid_protected_observations_with_refs(db, requirement, &superseded)
+}
+
+fn load_valid_protected_observations_with_refs(
+    db: &Connection,
+    requirement: &str,
+    superseded: &SupersededRefs,
+) -> Result<Vec<SessionObservation>> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {OBSERVATION_COLUMNS}
+         FROM session_observations o
+         WHERE o.requirement = ?1
+           AND o.priority = 'high'
+           AND o.kind IN ('constraint', 'decision')
+           AND (
+               o.source_ref IS NULL
+               OR o.id = (
+                   SELECT MAX(o2.id)
+                   FROM session_observations o2
+                   WHERE o2.requirement = o.requirement
+                     AND o2.source_type = o.source_type
+                     AND o2.source_ref = o.source_ref
+               )
+           )
+         ORDER BY o.id DESC"
+    ))?;
+    let rows = stmt
+        .query_map([requirement], row_to_observation)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|obs| !superseded.is_observation_superseded(obs))
+        .collect())
+}
+
+/// Loads active (unabsorbed) still-valid high-priority `Constraint` and `Decision` observations
+/// for `requirement`, ordered by retention priority and newest first.
+///
+/// # Errors
+/// Returns an error if SQLite queries fail.
+pub(crate) fn load_active_protected_observations(
+    db: &Connection,
+    requirement: &str,
+) -> Result<Vec<SessionObservation>> {
+    let mut items: Vec<SessionObservation> = load_valid_protected_observations(db, requirement)?
+        .into_iter()
+        .filter(|obs| obs.superseded_by_capsule_version.is_none())
+        .collect();
+    items.sort_by(|a, b| {
+        observation_retention_rank(a)
+            .cmp(&observation_retention_rank(b))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(items)
 }
 
 /// Persists `capsule` for `requirement`, incrementing `version` monotonically (`1` for first save).
@@ -944,7 +1315,7 @@ fn upsert_observation_row(
 
 /// Appends an incremental session observation with idempotent deduplication on
 /// `(requirement, source_type, source_ref)` and automatic deterministic Reflector compression
-/// whenever active observations exceed soft count or character thresholds.
+/// whenever unreflected active observations exceed soft count or character thresholds.
 ///
 /// # Errors
 /// Returns an error if the session does not exist, content is empty, or SQLite writes fail.
@@ -964,10 +1335,18 @@ pub fn record_observation(
 
     let (mut obs, mutated) = upsert_observation_row(db, requirement, input, content, source_ref)?;
     if mutated {
+        // Measure active observations recorded after the latest absorbed ID so remaining
+        // budget-skipped observations do not trigger repeated thrashing on every single write.
         let (active_count, active_chars): (i64, i64) = db.query_row(
             "SELECT count(*), COALESCE(SUM(length(content)), 0)
              FROM session_observations
-             WHERE requirement = ?1 AND superseded_by_capsule_version IS NULL",
+             WHERE requirement = ?1
+               AND superseded_by_capsule_version IS NULL
+               AND id > COALESCE(
+                   (SELECT MAX(id) FROM session_observations
+                    WHERE requirement = ?1 AND superseded_by_capsule_version IS NOT NULL),
+                   0
+               )",
             [requirement],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -975,7 +1354,8 @@ pub fn record_observation(
             > REFLECTOR_SOFT_MAX_OBSERVATIONS
             || usize::try_from(active_chars).unwrap_or(0) > REFLECTOR_SOFT_MAX_CHARS;
         if exceeds_soft_limit
-            && let Some(reflected) = reflect_observations(db, requirement)?
+            && let Some((reflected, absorbed_ids)) = reflect_observations_detailed(db, requirement)?
+            && absorbed_ids.contains(&obs.id)
         {
             obs.superseded_by_capsule_version = Some(reflected.version);
         }
@@ -983,10 +1363,12 @@ pub fn record_observation(
     Ok(obs)
 }
 
-/// Deterministically compresses all active observations for `requirement` into
-/// `session_capsules` (`source = 'reflector'`) and marks those observations superseded.
+/// Deterministically compresses active observations for `requirement` into
+/// `session_capsules` (`source = 'reflector'`) and marks only confirmed-retained observations
+/// as superseded via [`supersede_observations_by_ids`].
 ///
-/// Returns `Ok(None)` when no active observations exist.
+/// Returns `Ok(None)` when no active observations exist or when compression yields no new
+/// absorbed observations and no change to the persisted capsule.
 ///
 /// # Errors
 /// Returns an error if the session does not exist or SQLite queries/writes fail.
@@ -994,13 +1376,21 @@ pub fn reflect_observations(
     db: &Connection,
     requirement: &str,
 ) -> Result<Option<SessionCapsuleRecord>> {
+    Ok(reflect_observations_detailed(db, requirement)?.map(|(rec, _)| rec))
+}
+
+fn reflect_observations_detailed(
+    db: &Connection,
+    requirement: &str,
+) -> Result<Option<(SessionCapsuleRecord, Vec<i64>)>> {
     ensure_session_exists(db, requirement)?;
     let active = load_active_observations(db, requirement)?;
-    let Some(max_obs_id) = active.last().map(|obs| obs.id) else {
+    if active.is_empty() {
         return Ok(None);
-    };
+    }
 
-    let existing = load_capsule(db, requirement)?;
+    let superseded = SupersededRefs::load(db, requirement)?;
+    let raw_existing = load_capsule_raw(db, requirement)?;
     let session_goal: String = db.query_row(
         "SELECT goal FROM sessions WHERE id = ?1",
         [requirement],
@@ -1008,25 +1398,64 @@ pub fn reflect_observations(
     )?;
     // Preserve existing watermarks unchanged (all zero when no prior capsule exists) because
     // Reflector only compresses observations and never reads raw messages/posts/timeline.
-    let watermarks = existing
+    let watermarks = raw_existing
         .as_ref()
         .map_or_else(CapsuleWatermarks::default, |prev| prev.watermarks.clamped());
 
-    let mut capsule = SessionCapsule {
-        goal: resolve_goal(&session_goal, existing.as_ref()),
+    let mut tracked = TrackedCapsule::new(
+        resolve_goal(&session_goal, raw_existing.as_ref()),
         watermarks,
-        ..SessionCapsule::default()
-    };
+    );
 
-    append_observations_to_capsule(&mut capsule, &active);
-    if let Some(prev) = existing {
-        merge_capsule_lists(&mut capsule, &prev.capsule);
+    let mut added_obs_ids = HashSet::new();
+    let valid_protected = load_valid_protected_observations_with_refs(db, requirement, &superseded)?;
+    for obs in &valid_protected {
+        let track_id = obs.superseded_by_capsule_version.is_none().then_some(obs.id);
+        if track_id.is_some() {
+            added_obs_ids.insert(obs.id);
+        }
+        tracked.push_observation(obs, true, track_id);
     }
-    converge_capsule_in_place(&mut capsule, CapsuleBudgetMode::Normal);
 
-    let saved = save_capsule(db, requirement, CapsuleSource::Reflector, &capsule)?;
-    supersede_active_observations(db, requirement, Some(max_obs_id), saved.version)?;
-    Ok(Some(saved))
+    let mut superseded_active_ids = Vec::new();
+    let mut ordered_active: Vec<&SessionObservation> = active.iter().collect();
+    ordered_active.sort_by(|a, b| {
+        observation_retention_rank(a)
+            .cmp(&observation_retention_rank(b))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    for obs in ordered_active {
+        if added_obs_ids.contains(&obs.id) {
+            continue;
+        }
+        if superseded.is_observation_superseded(obs) {
+            superseded_active_ids.push(obs.id);
+            continue;
+        }
+        tracked.push_observation(obs, is_protected_observation(obs), Some(obs.id));
+    }
+
+    if let Some(ref prev) = raw_existing {
+        tracked.push_existing_capsule(&prev.capsule, &superseded);
+    }
+
+    let (converged, mut absorbed_ids, _, _) = tracked.converge(CapsuleBudgetMode::Normal, 0);
+    absorbed_ids.extend(superseded_active_ids);
+    dedup_i64_preserve_order(&mut absorbed_ids);
+
+    if absorbed_ids.is_empty()
+        && raw_existing
+            .as_ref()
+            .is_some_and(|prev| prev.capsule == converged)
+    {
+        return Ok(None);
+    }
+
+    let saved = save_capsule(db, requirement, CapsuleSource::Reflector, &converged)?;
+    if !absorbed_ids.is_empty() {
+        supersede_observations_by_ids(db, requirement, &absorbed_ids, saved.version)?;
+    }
+    Ok(Some((saved, absorbed_ids)))
 }
 
 fn resolve_goal(session_goal: &str, existing: Option<&SessionCapsuleRecord>) -> String {
@@ -1040,44 +1469,516 @@ fn resolve_goal(session_goal: &str, existing: Option<&SessionCapsuleRecord>) -> 
         .unwrap_or_else(|| "未命名会话".to_owned())
 }
 
-fn append_observations_to_capsule(capsule: &mut SessionCapsule, active: &[SessionObservation]) {
-    let mut ordered: Vec<&SessionObservation> = active.iter().collect();
-    ordered.sort_by(|a, b| a.priority.rank().cmp(&b.priority.rank()).then_with(|| b.id.cmp(&a.id)));
+fn dedup_i64_preserve_order(ids: &mut Vec<i64>) {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.retain(|id| seen.insert(*id));
+}
 
-    // Add explicit constraints before general facts so hard invariants retain priority.
-    for obs in &ordered {
-        let text = normalize_single_line(&obs.content);
-        if text.is_empty() {
-            continue;
-        }
-        match obs.kind {
-            ObservationKind::Decision => capsule.decisions.push(text),
-            ObservationKind::Constraint => capsule.constraints.push(text),
-            ObservationKind::Pitfall => capsule.pitfalls.push(text),
-            ObservationKind::Progress => capsule.progress.push(text),
-            ObservationKind::OpenItem => capsule.open_items.push(text),
-            ObservationKind::Fact => {}
+#[derive(Debug, Clone)]
+struct TrackedItem {
+    text: String,
+    protected: bool,
+    priority_rank: u8,
+    obs_ids: Vec<(i64, bool)>,
+    truncated: bool,
+    from_model: bool,
+}
+
+impl TrackedItem {
+    fn plain(text: String, protected: bool, priority_rank: u8) -> Self {
+        Self {
+            text,
+            protected,
+            priority_rank,
+            obs_ids: Vec::new(),
+            truncated: false,
+            from_model: false,
         }
     }
-    for obs in &ordered {
-        if obs.kind == ObservationKind::Fact {
-            let text = normalize_single_line(&obs.content);
-            if !text.is_empty() {
-                capsule.constraints.push(text);
+
+    fn from_model(text: String, priority_rank: u8) -> Self {
+        Self {
+            text,
+            protected: false,
+            priority_rank,
+            obs_ids: Vec::new(),
+            truncated: false,
+            from_model: true,
+        }
+    }
+
+    fn from_obs(
+        text: String,
+        protected: bool,
+        priority_rank: u8,
+        obs_id: Option<i64>,
+        obs_is_protected: bool,
+    ) -> Self {
+        let obs_ids = obs_id
+            .map(|id| vec![(id, obs_is_protected)])
+            .unwrap_or_default();
+        Self {
+            text,
+            protected,
+            priority_rank,
+            obs_ids,
+            truncated: false,
+            from_model: false,
+        }
+    }
+
+    fn cap_text(&mut self, max_chars: usize) {
+        let clipped = truncate_utf8_chars(&self.text, max_chars);
+        if clipped != self.text {
+            self.text = clipped;
+            self.truncated = true;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ConvergenceStats {
+    omitted_total: usize,
+    omitted_key: usize,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedCapsule {
+    goal: String,
+    decisions: Vec<TrackedItem>,
+    constraints: Vec<TrackedItem>,
+    progress: Vec<TrackedItem>,
+    pitfalls: Vec<TrackedItem>,
+    open_items: Vec<TrackedItem>,
+    watermarks: CapsuleWatermarks,
+}
+
+impl TrackedCapsule {
+    fn new(goal: String, watermarks: CapsuleWatermarks) -> Self {
+        Self {
+            goal,
+            decisions: Vec::new(),
+            constraints: Vec::new(),
+            progress: Vec::new(),
+            pitfalls: Vec::new(),
+            open_items: Vec::new(),
+            watermarks: watermarks.clamped(),
+        }
+    }
+
+    fn from_capsule_for_prompt(capsule: &SessionCapsule) -> Self {
+        let mut tracked = Self::new(capsule.goal.clone(), capsule.watermarks);
+        for item in &capsule.constraints {
+            tracked
+                .constraints
+                .push(TrackedItem::plain(item.clone(), true, 0));
+        }
+        for item in &capsule.decisions {
+            tracked
+                .decisions
+                .push(TrackedItem::plain(item.clone(), true, 1));
+        }
+        for item in &capsule.pitfalls {
+            tracked
+                .pitfalls
+                .push(TrackedItem::plain(item.clone(), false, 2));
+        }
+        for item in &capsule.open_items {
+            tracked
+                .open_items
+                .push(TrackedItem::plain(item.clone(), false, 2));
+        }
+        for item in &capsule.progress {
+            tracked
+                .progress
+                .push(TrackedItem::plain(item.clone(), false, 3));
+        }
+        tracked
+    }
+
+    fn push_observation(
+        &mut self,
+        obs: &SessionObservation,
+        protected: bool,
+        track_obs_id: Option<i64>,
+    ) {
+        let text = normalize_single_line(&obs.content);
+        if text.is_empty() {
+            return;
+        }
+        let rank = observation_retention_rank(obs);
+        let entry = TrackedItem::from_obs(
+            text,
+            protected,
+            rank,
+            track_obs_id,
+            is_protected_observation(obs),
+        );
+        match obs.kind {
+            ObservationKind::Decision => self.decisions.push(entry),
+            ObservationKind::Constraint | ObservationKind::Fact => self.constraints.push(entry),
+            ObservationKind::Pitfall => self.pitfalls.push(entry),
+            ObservationKind::Progress => self.progress.push(entry),
+            ObservationKind::OpenItem => self.open_items.push(entry),
+        }
+    }
+
+    fn push_existing_capsule(&mut self, prev: &SessionCapsule, superseded: &SupersededRefs) {
+        for item in &prev.decisions {
+            if !superseded.is_capsule_line_superseded(item) {
+                self.decisions
+                    .push(TrackedItem::plain(item.clone(), false, 2));
+            }
+        }
+        for item in &prev.constraints {
+            if !superseded.is_capsule_line_superseded(item) {
+                self.constraints
+                    .push(TrackedItem::plain(item.clone(), false, 2));
+            }
+        }
+        for item in &prev.progress {
+            if !superseded.is_capsule_line_superseded(item) {
+                self.progress
+                    .push(TrackedItem::plain(item.clone(), false, 3));
+            }
+        }
+        for item in &prev.pitfalls {
+            if !superseded.is_capsule_line_superseded(item) {
+                self.pitfalls
+                    .push(TrackedItem::plain(item.clone(), false, 2));
+            }
+        }
+        for item in &prev.open_items {
+            if !superseded.is_capsule_line_superseded(item) {
+                self.open_items
+                    .push(TrackedItem::plain(item.clone(), false, 2));
             }
         }
     }
+
+    fn sanitize_and_dedup(&mut self) {
+        self.goal = normalize_single_line(&self.goal);
+        self.watermarks = self.watermarks.clamped();
+        for bucket in [
+            &mut self.decisions,
+            &mut self.constraints,
+            &mut self.progress,
+            &mut self.pitfalls,
+            &mut self.open_items,
+        ] {
+            dedup_tracked_bucket(bucket);
+        }
+    }
+
+    fn to_session_capsule(&self) -> SessionCapsule {
+        SessionCapsule {
+            goal: self.goal.clone(),
+            decisions: self.decisions.iter().map(|i| i.text.clone()).collect(),
+            constraints: self.constraints.iter().map(|i| i.text.clone()).collect(),
+            progress: self.progress.iter().map(|i| i.text.clone()).collect(),
+            pitfalls: self.pitfalls.iter().map(|i| i.text.clone()).collect(),
+            open_items: self.open_items.iter().map(|i| i.text.clone()).collect(),
+            watermarks: self.watermarks.clamped(),
+        }
+    }
+
+    fn rendered_chars(&self) -> usize {
+        render_capsule_raw(&self.to_session_capsule()).chars().count()
+    }
+
+    fn cap_non_protected_bucket(
+        bucket: &mut Vec<TrackedItem>,
+        max_non_protected: usize,
+        max_item_chars: usize,
+        is_key_bucket: bool,
+        stats: &mut ConvergenceStats,
+    ) {
+        let mut non_protected_kept = 0usize;
+        let mut out = Vec::with_capacity(bucket.len());
+        for mut item in bucket.drain(..) {
+            if item.protected {
+                out.push(item);
+                continue;
+            }
+            if non_protected_kept >= max_non_protected {
+                stats.omitted_total += 1;
+                if is_key_bucket {
+                    stats.omitted_key += 1;
+                }
+                continue;
+            }
+            item.cap_text(max_item_chars);
+            non_protected_kept += 1;
+            out.push(item);
+        }
+        *bucket = out;
+        dedup_tracked_bucket(bucket);
+    }
+
+    fn cap_all_bucket(bucket: &mut Vec<TrackedItem>, max_item_chars: usize) {
+        for item in bucket.iter_mut() {
+            item.cap_text(max_item_chars);
+        }
+        dedup_tracked_bucket(bucket);
+    }
+
+    fn pop_non_protected_low_value(&mut self, min_keep: usize, stats: &mut ConvergenceStats) -> bool {
+        let buckets: [&mut Vec<TrackedItem>; 3] = [
+            &mut self.progress,
+            &mut self.open_items,
+            &mut self.pitfalls,
+        ];
+        for bucket in buckets {
+            if bucket.len() <= min_keep {
+                continue;
+            }
+            if let Some(pos) = bucket.iter().rposition(|item| !item.protected) {
+                bucket.remove(pos);
+                stats.omitted_total += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pop_non_protected(&mut self, min_keep: usize, stats: &mut ConvergenceStats) -> bool {
+        // Prune low-value progress -> open_items -> pitfalls -> non-protected decisions -> non-protected constraints.
+        let buckets: [(&mut Vec<TrackedItem>, bool); 5] = [
+            (&mut self.progress, false),
+            (&mut self.open_items, false),
+            (&mut self.pitfalls, false),
+            (&mut self.decisions, true),
+            (&mut self.constraints, true),
+        ];
+        for (bucket, is_key) in buckets {
+            if bucket.len() <= min_keep {
+                continue;
+            }
+            if let Some(pos) = bucket.iter().rposition(|item| !item.protected) {
+                bucket.remove(pos);
+                stats.omitted_total += 1;
+                if is_key {
+                    stats.omitted_key += 1;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pop_any(&mut self, min_keep: usize, stats: &mut ConvergenceStats) -> bool {
+        // Prune progress -> open_items -> pitfalls -> decisions -> constraints last.
+        let buckets: [(&mut Vec<TrackedItem>, bool); 5] = [
+            (&mut self.progress, false),
+            (&mut self.open_items, false),
+            (&mut self.pitfalls, false),
+            (&mut self.decisions, true),
+            (&mut self.constraints, true),
+        ];
+        for (bucket, is_key) in buckets {
+            if bucket.len() > min_keep {
+                bucket.pop();
+                stats.omitted_total += 1;
+                if is_key {
+                    stats.omitted_key += 1;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_absorbed_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for bucket in [
+            &self.constraints,
+            &self.decisions,
+            &self.pitfalls,
+            &self.open_items,
+            &self.progress,
+        ] {
+            for item in bucket {
+                for &(obs_id, obs_is_protected) in &item.obs_ids {
+                    // Protected observations are only considered absorbed when retained untruncated.
+                    if !obs_is_protected || !item.truncated {
+                        ids.push(obs_id);
+                    }
+                }
+            }
+        }
+        dedup_i64_preserve_order(&mut ids);
+        ids
+    }
+
+    fn retained_model_buckets(&self) -> RetainedModelBuckets {
+        RetainedModelBuckets {
+            constraints: self.constraints.iter().any(|i| i.from_model),
+            decisions: self.decisions.iter().any(|i| i.from_model),
+            pitfalls: self.pitfalls.iter().any(|i| i.from_model),
+            open_items: self.open_items.iter().any(|i| i.from_model),
+            progress: self.progress.iter().any(|i| i.from_model),
+        }
+    }
+
+    fn fits(&self, limit: usize, omission_reserve: usize, stats: &ConvergenceStats) -> bool {
+        let effective_limit = if stats.omitted_total > 0 {
+            limit.saturating_sub(omission_reserve)
+        } else {
+            limit
+        };
+        self.rendered_chars() <= effective_limit
+    }
+
+    fn converge(
+        mut self,
+        mode: CapsuleBudgetMode,
+        omission_reserve: usize,
+    ) -> (SessionCapsule, Vec<i64>, ConvergenceStats, RetainedModelBuckets) {
+        self.sanitize_and_dedup();
+        let budget = mode.max_chars();
+        let mut stats = ConvergenceStats::default();
+        if self.rendered_chars() <= budget {
+            let absorbed = self.collect_absorbed_ids();
+            let model_buckets = self.retained_model_buckets();
+            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+        }
+
+        // Phase 1: trim goal and low-value progress/open_items/pitfalls first before touching
+        // any decisions or constraints.
+        let (t1_goal, t1_item, t1_std, t1_minor) = match mode {
+            CapsuleBudgetMode::Normal => (300, 240, 12, 10),
+            CapsuleBudgetMode::Compact => (180, 140, 6, 5),
+        };
+        let (t2_goal, t2_item) = match mode {
+            CapsuleBudgetMode::Normal => (200, 140),
+            CapsuleBudgetMode::Compact => (120, 90),
+        };
+        self.goal = truncate_utf8_chars(&self.goal, t1_goal);
+        Self::cap_non_protected_bucket(&mut self.progress, t1_std, t1_item, false, &mut stats);
+        Self::cap_non_protected_bucket(&mut self.open_items, t1_minor, t1_item, false, &mut stats);
+        Self::cap_non_protected_bucket(&mut self.pitfalls, t1_minor, t1_item, false, &mut stats);
+        if self.fits(budget, omission_reserve, &stats) {
+            let absorbed = self.collect_absorbed_ids();
+            let model_buckets = self.retained_model_buckets();
+            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+        }
+        self.goal = truncate_utf8_chars(&self.goal, t2_goal);
+        for bucket in [&mut self.progress, &mut self.open_items, &mut self.pitfalls] {
+            Self::cap_non_protected_bucket(bucket, usize::MAX, t2_item, false, &mut stats);
+        }
+        while !self.fits(budget, omission_reserve, &stats)
+            && self.pop_non_protected_low_value(1, &mut stats)
+        {}
+        while !self.fits(budget, omission_reserve, &stats)
+            && self.pop_non_protected_low_value(0, &mut stats)
+        {}
+        if self.fits(budget, omission_reserve, &stats) {
+            let absorbed = self.collect_absorbed_ids();
+            let model_buckets = self.retained_model_buckets();
+            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+        }
+
+        // Phase 2: trim and prune non-protected decisions before non-protected constraints.
+        Self::cap_non_protected_bucket(&mut self.decisions, t1_std, t1_item, true, &mut stats);
+        if !self.fits(budget, omission_reserve, &stats) {
+            Self::cap_non_protected_bucket(&mut self.decisions, usize::MAX, t2_item, true, &mut stats);
+        }
+        if !self.fits(budget, omission_reserve, &stats) {
+            Self::cap_non_protected_bucket(&mut self.constraints, t1_std, t1_item, true, &mut stats);
+        }
+        if !self.fits(budget, omission_reserve, &stats) {
+            Self::cap_non_protected_bucket(&mut self.constraints, usize::MAX, t2_item, true, &mut stats);
+        }
+        while !self.fits(budget, omission_reserve, &stats) && self.pop_non_protected(1, &mut stats) {}
+        while !self.fits(budget, omission_reserve, &stats) && self.pop_non_protected(0, &mut stats) {}
+        if self.fits(budget, omission_reserve, &stats) {
+            let absorbed = self.collect_absorbed_ids();
+            let model_buckets = self.retained_model_buckets();
+            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+        }
+
+        // Phase 3: protected items alone exceed budget; drop oldest protected items first to keep
+        // remaining protected constraints/decisions untruncated whenever possible.
+        let p3_goal = match mode {
+            CapsuleBudgetMode::Normal => 120,
+            CapsuleBudgetMode::Compact => 80,
+        };
+        self.goal = truncate_utf8_chars(&self.goal, p3_goal);
+        while !self.fits(budget, omission_reserve, &stats) && self.pop_any(1, &mut stats) {}
+        if self.fits(budget, omission_reserve, &stats) {
+            let absorbed = self.collect_absorbed_ids();
+            let model_buckets = self.retained_model_buckets();
+            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+        }
+
+        // Phase 4: hard-guarantee convergence for oversized individual items.
+        for (goal_cap, item_cap) in [(100, 140), (80, 90), (64, 44)] {
+            self.goal = truncate_utf8_chars(&self.goal, goal_cap);
+            for bucket in [
+                &mut self.progress,
+                &mut self.open_items,
+                &mut self.pitfalls,
+                &mut self.decisions,
+                &mut self.constraints,
+            ] {
+                Self::cap_all_bucket(bucket, item_cap);
+            }
+            while !self.fits(budget, omission_reserve, &stats) && self.pop_any(0, &mut stats) {}
+            if self.fits(budget, omission_reserve, &stats) {
+                break;
+            }
+        }
+        let absorbed = self.collect_absorbed_ids();
+        let model_buckets = self.retained_model_buckets();
+        (self.to_session_capsule(), absorbed, stats, model_buckets)
+    }
 }
 
-fn merge_capsule_lists(dst: &mut SessionCapsule, src: &SessionCapsule) {
-    dst.decisions.extend(src.decisions.iter().cloned());
-    dst.constraints.extend(src.constraints.iter().cloned());
-    dst.progress.extend(src.progress.iter().cloned());
-    dst.pitfalls.extend(src.pitfalls.iter().cloned());
-    dst.open_items.extend(src.open_items.iter().cloned());
+#[derive(Debug, Default, Clone, Copy)]
+struct RetainedModelBuckets {
+    constraints: bool,
+    decisions: bool,
+    pitfalls: bool,
+    open_items: bool,
+    progress: bool,
 }
 
-fn collect_board_signals(db: &Connection, requirement: &str, capsule: &mut SessionCapsule) -> Result<()> {
+fn dedup_tracked_bucket(items: &mut Vec<TrackedItem>) {
+    items.sort_by_key(|item| (!item.protected, item.priority_rank));
+    let mut index_by_key: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(items.len());
+    let mut out: Vec<TrackedItem> = Vec::with_capacity(items.len());
+    for mut item in items.drain(..) {
+        let clean = normalize_single_line(&item.text);
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_lowercase();
+        if let Some(&idx) = index_by_key.get(&key) {
+            let existing = &mut out[idx];
+            existing.protected |= item.protected;
+            existing.priority_rank = existing.priority_rank.min(item.priority_rank);
+            existing.truncated &= item.truncated;
+            existing.from_model |= item.from_model;
+            existing.obs_ids.extend(item.obs_ids);
+        } else {
+            item.text = clean;
+            let idx = out.len();
+            index_by_key.insert(key, idx);
+            out.push(item);
+        }
+    }
+    *items = out;
+}
+
+fn collect_board_signals_tracked(
+    db: &Connection,
+    requirement: &str,
+    tracked: &mut TrackedCapsule,
+    covered_board_post_ids: &HashSet<i64>,
+    max_post_id: Option<i64>,
+    contracts_and_decisions_only: bool,
+) -> Result<()> {
     let mut stmt = db.prepare_cached(
         "SELECT p.id, p.kind, p.author_key, p.body, p.pinned
          FROM board_posts p
@@ -1102,27 +2003,52 @@ fn collect_board_signals(db: &Connection, requirement: &str, capsule: &mut Sessi
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     for (post_id, kind, author_key, body, _pinned) in rows {
-        let excerpt = truncate_utf8_chars(&normalize_single_line(&body), 220);
+        if covered_board_post_ids.contains(&post_id) {
+            continue;
+        }
+        if let Some(limit_id) = max_post_id
+            && post_id > limit_id
+        {
+            continue;
+        }
+        let is_contract_or_decision = matches!(kind.as_str(), "contract" | "decision");
+        if contracts_and_decisions_only && !is_contract_or_decision {
+            continue;
+        }
+        let cap = if is_contract_or_decision {
+            MAX_OBSERVATION_CHARS
+        } else {
+            220
+        };
+        let excerpt = truncate_utf8_chars(&normalize_single_line(&body), cap);
         if excerpt.is_empty() {
             continue;
         }
         let line = format!("[board#{post_id} {author_key}] {excerpt}");
         match kind.as_str() {
-            "contract" => capsule.constraints.push(line),
-            "decision" => capsule.decisions.push(line),
+            "contract" => tracked
+                .constraints
+                .push(TrackedItem::plain(line, true, 0)),
+            "decision" => tracked.decisions.push(TrackedItem::plain(line, true, 1)),
             "blocker" => {
-                capsule.pitfalls.push(line.clone());
-                capsule.open_items.push(line);
+                tracked
+                    .pitfalls
+                    .push(TrackedItem::plain(line.clone(), false, 2));
+                tracked.open_items.push(TrackedItem::plain(line, false, 2));
             }
-            "handoff" => capsule.progress.push(line),
-            "question" | "request" => capsule.open_items.push(line),
+            "handoff" => tracked.progress.push(TrackedItem::plain(line, false, 3)),
+            "question" | "request" => tracked.open_items.push(TrackedItem::plain(line, false, 2)),
             _ => {}
         }
     }
     Ok(())
 }
 
-fn collect_task_signals(db: &Connection, requirement: &str, capsule: &mut SessionCapsule) -> Result<()> {
+fn collect_task_signals_tracked(
+    db: &Connection,
+    requirement: &str,
+    tracked: &mut TrackedCapsule,
+) -> Result<()> {
     let mut stmt = db.prepare_cached(
         "SELECT t.id, t.plan_key, t.definition, t.state, t.stage, t.error,
                 (SELECT json_extract(e.event, '$.text')
@@ -1168,7 +2094,11 @@ fn collect_task_signals(db: &Connection, requirement: &str, capsule: &mut Sessio
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("：{}", truncate_utf8_chars(&s, 160)))
                     .unwrap_or_default();
-                capsule.progress.push(format!("任务 {label} [{state}]{detail}"));
+                tracked.progress.push(TrackedItem::plain(
+                    format!("任务 {label} [{state}]{detail}"),
+                    false,
+                    3,
+                ));
             }
             "failed" | "resume_failed" | "inspect" => {
                 let err = error
@@ -1178,33 +2108,39 @@ fn collect_task_signals(db: &Connection, requirement: &str, capsule: &mut Sessio
                     .map(|s| format!("：{}", truncate_utf8_chars(&s, 160)))
                     .unwrap_or_default();
                 let line = format!("任务 {label} [{state}]{err}");
-                capsule.pitfalls.push(line.clone());
-                capsule.open_items.push(line);
+                tracked
+                    .pitfalls
+                    .push(TrackedItem::plain(line.clone(), false, 2));
+                tracked.open_items.push(TrackedItem::plain(line, false, 2));
             }
             _ => {
                 let stg = normalize_single_line(&stage);
-                capsule
-                    .open_items
-                    .push(format!("任务 {label} [{state}/{stg}]"));
+                tracked.open_items.push(TrackedItem::plain(
+                    format!("任务 {label} [{state}/{stg}]"),
+                    false,
+                    2,
+                ));
             }
         }
     }
     Ok(())
 }
 
-fn collect_timeline_and_message_signals(
+fn collect_timeline_and_message_signals_tracked(
     db: &Connection,
     requirement: &str,
     session_error: Option<&str>,
-    capsule: &mut SessionCapsule,
+    tracked: &mut TrackedCapsule,
 ) -> Result<()> {
     if let Some(err) = session_error
         .map(normalize_single_line)
         .filter(|s| !s.is_empty())
     {
-        capsule
-            .pitfalls
-            .push(format!("会话错误：{}", truncate_utf8_chars(&err, 200)));
+        tracked.pitfalls.push(TrackedItem::plain(
+            format!("会话错误：{}", truncate_utf8_chars(&err, 200)),
+            false,
+            2,
+        ));
     }
 
     let mut tl_stmt = db.prepare_cached(
@@ -1240,18 +2176,22 @@ fn collect_timeline_and_message_signals(
                     } else {
                         truncate_utf8_chars(&cmd, 120)
                     };
-                    capsule
-                        .progress
-                        .push(format!("[tl#{tl_id}] 未完整验证：{detail}"));
+                    tracked.progress.push(TrackedItem::plain(
+                        format!("[tl#{tl_id}] 未完整验证：{detail}"),
+                        false,
+                        3,
+                    ));
                 } else if passed || status == "passed" {
                     let detail = if cmd.is_empty() {
                         "已通过".to_owned()
                     } else {
                         truncate_utf8_chars(&cmd, 120)
                     };
-                    capsule
-                        .progress
-                        .push(format!("[tl#{tl_id}] 验证通过：{detail}"));
+                    tracked.progress.push(TrackedItem::plain(
+                        format!("[tl#{tl_id}] 验证通过：{detail}"),
+                        false,
+                        3,
+                    ));
                 } else {
                     let detail = val["firstFailedCase"]
                         .as_str()
@@ -1268,8 +2208,10 @@ fn collect_timeline_and_message_signals(
                         "[tl#{tl_id}] 验证失败：{}",
                         truncate_utf8_chars(&detail, 180)
                     );
-                    capsule.pitfalls.push(line.clone());
-                    capsule.open_items.push(line);
+                    tracked
+                        .pitfalls
+                        .push(TrackedItem::plain(line.clone(), false, 2));
+                    tracked.open_items.push(TrackedItem::plain(line, false, 2));
                 }
             }
             "integration_conflict" => {
@@ -1278,16 +2220,19 @@ fn collect_timeline_and_message_signals(
                     "[tl#{tl_id}] 候选整合冲突：{}",
                     truncate_utf8_chars(&paths, 160)
                 );
-                capsule.pitfalls.push(line.clone());
-                capsule.open_items.push(line);
+                tracked
+                    .pitfalls
+                    .push(TrackedItem::plain(line.clone(), false, 2));
+                tracked.open_items.push(TrackedItem::plain(line, false, 2));
             }
             "error" => {
                 if let Some(err) = val["error"].as_str().map(normalize_single_line)
                     && !err.is_empty()
                 {
-                    capsule.pitfalls.push(format!(
-                        "[tl#{tl_id}] 错误：{}",
-                        truncate_utf8_chars(&err, 180)
+                    tracked.pitfalls.push(TrackedItem::plain(
+                        format!("[tl#{tl_id}] 错误：{}", truncate_utf8_chars(&err, 180)),
+                        false,
+                        2,
                     ));
                 }
             }
@@ -1313,13 +2258,13 @@ fn collect_timeline_and_message_signals(
         for item in items.iter().filter_map(Value::as_str) {
             let clean = normalize_single_line(item);
             if !clean.is_empty() {
-                capsule.decisions.push(clean);
+                tracked.decisions.push(TrackedItem::plain(clean, true, 1));
             }
         }
     }
 
     // Surface latest user message when no open items exist yet.
-    if capsule.open_items.is_empty()
+    if tracked.open_items.is_empty()
         && let Some((msg_id, content)) = db
             .query_row(
                 "SELECT id, content FROM messages
@@ -1332,19 +2277,253 @@ fn collect_timeline_and_message_signals(
     {
         let excerpt = truncate_utf8_chars(&normalize_single_line(&content), 200);
         if !excerpt.is_empty() {
-            capsule
-                .open_items
-                .push(format!("[msg#{msg_id}] 最近用户诉求：{excerpt}"));
+            tracked.open_items.push(TrackedItem::plain(
+                format!("[msg#{msg_id}] 最近用户诉求：{excerpt}"),
+                false,
+                2,
+            ));
         }
     }
     Ok(())
+}
+
+/// Finalizes a model-extracted `PrefixedHandoff` capsule by excluding explicitly superseded old
+/// constraints, preserving valid high-priority constraints and key decisions independently of the
+/// model summary, merging concurrent newer capsules, and computing the exact subset of
+/// `seen_obs_ids` confirmed absorbed.
+///
+/// # Errors
+/// Returns an error if SQLite queries fail.
+pub(crate) fn finalize_extracted_capsule(
+    db: &Connection,
+    requirement: &str,
+    mut extracted: SessionCapsule,
+    prev: Option<&SessionCapsuleRecord>,
+    seen_capsule_version: i64,
+    seen_obs_ids: &[i64],
+    mode: CapsuleBudgetMode,
+) -> Result<(SessionCapsule, Vec<i64>)> {
+    let superseded = SupersededRefs::load(db, requirement)?;
+    superseded.prune_capsule(&mut extracted);
+
+    if let Some(latest) = prev
+        && latest.version > seen_capsule_version
+    {
+        let mut latest_clean = latest.clone();
+        superseded.prune_capsule(&mut latest_clean.capsule);
+        merge_capsule_preserving_newer(&mut extracted, &latest_clean);
+    }
+
+    let mut tracked = TrackedCapsule::new(extracted.goal.clone(), extracted.watermarks);
+    let seen_set: HashSet<i64> = seen_obs_ids.iter().copied().collect();
+    let mut covered_board_post_ids = HashSet::new();
+    let mut tracked_obs_ids = HashSet::new();
+
+    // Preserve still-valid high-priority constraints and decisions independently of model summary:
+    // include all previously absorbed protected observations plus any active ones seen by the hot
+    // thread (including board posts already inlined in context.board up to the hot post watermark).
+    let valid_protected = load_valid_protected_observations_with_refs(db, requirement, &superseded)?;
+    for obs in &valid_protected {
+        let board_post_id = if obs.source_type == ObservationSourceType::BoardPost {
+            parse_board_post_ref_id(obs.source_ref.as_deref())
+        } else {
+            None
+        };
+        let covered_by_board_watermark = board_post_id.is_some_and(|pid| {
+            extracted.watermarks.post_id > 0 && pid <= extracted.watermarks.post_id
+        });
+        let is_seen_active = obs.superseded_by_capsule_version.is_none()
+            && (seen_set.contains(&obs.id) || covered_by_board_watermark);
+        let is_prev_absorbed = obs.superseded_by_capsule_version.is_some();
+        if !is_seen_active && !is_prev_absorbed {
+            continue;
+        }
+        if let Some(pid) = board_post_id {
+            covered_board_post_ids.insert(pid);
+        }
+        let track_id = is_seen_active.then_some(obs.id);
+        if track_id.is_some() {
+            tracked_obs_ids.insert(obs.id);
+        }
+        tracked.push_observation(obs, true, track_id);
+    }
+
+    // Also protect non-superseded board contracts/decisions up to the hot watermark that have no
+    // observation row yet (for example, legacy or direct SQL records).
+    if extracted.watermarks.post_id > 0 {
+        collect_board_signals_tracked(
+            db,
+            requirement,
+            &mut tracked,
+            &covered_board_post_ids,
+            Some(extracted.watermarks.post_id),
+            true,
+        )?;
+    }
+
+    // Track non-protected active observations that were seen by the hot thread.
+    let mut superseded_seen_ids = Vec::new();
+    let mut summarized_candidates = Vec::new();
+    if !seen_set.is_empty() {
+        let active = load_active_observations(db, requirement)?;
+        let mut seen_active: Vec<SessionObservation> = active
+            .into_iter()
+            .filter(|obs| seen_set.contains(&obs.id) && !tracked_obs_ids.contains(&obs.id))
+            .collect();
+        seen_active.sort_by(|a, b| {
+            observation_retention_rank(a)
+                .cmp(&observation_retention_rank(b))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        for obs in &seen_active {
+            if superseded.is_observation_superseded(obs) {
+                superseded_seen_ids.push(obs.id);
+                continue;
+            }
+            // Important observations (High priority or Constraint) must survive explicitly in the capsule.
+            if obs.priority == ObservationPriority::High || obs.kind == ObservationKind::Constraint {
+                tracked.push_observation(obs, false, Some(obs.id));
+            } else {
+                summarized_candidates.push((obs.id, obs.kind));
+            }
+        }
+    }
+
+    // Append model-extracted entries after protected items so dedup keeps protected rank.
+    for item in extracted.constraints {
+        tracked.constraints.push(TrackedItem::from_model(item, 1));
+    }
+    for item in extracted.decisions {
+        tracked.decisions.push(TrackedItem::from_model(item, 2));
+    }
+    for item in extracted.pitfalls {
+        tracked.pitfalls.push(TrackedItem::from_model(item, 2));
+    }
+    for item in extracted.open_items {
+        tracked.open_items.push(TrackedItem::from_model(item, 2));
+    }
+    for item in extracted.progress {
+        tracked.progress.push(TrackedItem::from_model(item, 3));
+    }
+
+    let (converged, mut absorbed_ids, _, retained_model) = tracked.converge(mode, 0);
+    absorbed_ids.extend(superseded_seen_ids);
+    for (obs_id, kind) in summarized_candidates {
+        let bucket_retained = match kind {
+            ObservationKind::Decision => retained_model.decisions,
+            ObservationKind::Constraint => retained_model.constraints,
+            ObservationKind::Pitfall => retained_model.pitfalls,
+            ObservationKind::Progress => retained_model.progress,
+            ObservationKind::OpenItem => retained_model.open_items,
+            ObservationKind::Fact => {
+                retained_model.constraints || retained_model.decisions || retained_model.progress
+            }
+        };
+        if bucket_retained {
+            absorbed_ids.push(obs_id);
+        }
+    }
+    dedup_i64_preserve_order(&mut absorbed_ids);
+    Ok((converged, absorbed_ids))
+}
+
+/// Deterministically synthesizes a budget-bounded [`SessionCapsule`] for `requirement` and
+/// returns `(capsule, absorbed_observation_ids)` where `absorbed_observation_ids` contains only
+/// active observations confirmed retained after convergence.
+///
+/// # Errors
+/// Returns an error if the session does not exist or SQLite queries fail.
+pub(crate) fn synthesize_deterministic_capsule_with_absorbed(
+    db: &Connection,
+    requirement: &str,
+    mode: CapsuleBudgetMode,
+) -> Result<(SessionCapsule, Vec<i64>)> {
+    ensure_session_exists(db, requirement)?;
+    let (goal, session_error): (String, Option<String>) = db.query_row(
+        "SELECT goal, error FROM sessions WHERE id = ?1",
+        [requirement],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let superseded = SupersededRefs::load(db, requirement)?;
+    let existing = load_capsule_raw(db, requirement)?;
+    let active_obs = load_active_observations(db, requirement)?;
+    // Preserve existing watermarks unchanged so unsummarized messages, non-signal posts,
+    // and timeline entries remain visible after deterministic fallback synthesis.
+    let watermarks = existing
+        .as_ref()
+        .map_or_else(CapsuleWatermarks::default, |prev| prev.watermarks.clamped());
+
+    let mut tracked = TrackedCapsule::new(resolve_goal(&goal, existing.as_ref()), watermarks);
+    let mut covered_board_post_ids = HashSet::new();
+    let mut added_obs_ids = HashSet::new();
+
+    let valid_protected = load_valid_protected_observations_with_refs(db, requirement, &superseded)?;
+    for obs in &valid_protected {
+        if obs.source_type == ObservationSourceType::BoardPost
+            && let Some(pid) = parse_board_post_ref_id(obs.source_ref.as_deref())
+        {
+            covered_board_post_ids.insert(pid);
+        }
+        let track_id = obs.superseded_by_capsule_version.is_none().then_some(obs.id);
+        if track_id.is_some() {
+            added_obs_ids.insert(obs.id);
+        }
+        tracked.push_observation(obs, true, track_id);
+    }
+
+    let mut superseded_active_ids = Vec::new();
+    let mut ordered_active: Vec<&SessionObservation> = active_obs.iter().collect();
+    ordered_active.sort_by(|a, b| {
+        observation_retention_rank(a)
+            .cmp(&observation_retention_rank(b))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    for obs in ordered_active {
+        if added_obs_ids.contains(&obs.id) {
+            continue;
+        }
+        if superseded.is_observation_superseded(obs) {
+            superseded_active_ids.push(obs.id);
+            continue;
+        }
+        if obs.source_type == ObservationSourceType::BoardPost
+            && let Some(pid) = parse_board_post_ref_id(obs.source_ref.as_deref())
+        {
+            covered_board_post_ids.insert(pid);
+        }
+        tracked.push_observation(obs, is_protected_observation(obs), Some(obs.id));
+    }
+
+    collect_board_signals_tracked(
+        db,
+        requirement,
+        &mut tracked,
+        &covered_board_post_ids,
+        None,
+        false,
+    )?;
+    collect_task_signals_tracked(db, requirement, &mut tracked)?;
+    collect_timeline_and_message_signals_tracked(
+        db,
+        requirement,
+        session_error.as_deref(),
+        &mut tracked,
+    )?;
+    if let Some(prev) = existing {
+        tracked.push_existing_capsule(&prev.capsule, &superseded);
+    }
+
+    let (converged, mut absorbed_ids, _, _) = tracked.converge(mode, 0);
+    absorbed_ids.extend(superseded_active_ids);
+    dedup_i64_preserve_order(&mut absorbed_ids);
+    Ok((converged, absorbed_ids))
 }
 
 /// Deterministically synthesizes a budget-bounded [`SessionCapsule`] for `requirement` from
 /// existing capsule state, active observations, board posts, tasks, timeline, and messages.
 ///
 /// Guarantees that [`format_capsule_for_prompt`] on the returned capsule stays strictly within
-/// `mode.max_chars()` (`5000` for Normal, `2400` for Compact) via three-tier convergence.
+/// `mode.max_chars()` (`5000` for Normal, `2400` for Compact) via priority-ordered convergence.
 ///
 /// # Errors
 /// Returns an error if the session does not exist or SQLite queries fail.
@@ -1353,36 +2532,7 @@ pub fn synthesize_deterministic_capsule(
     requirement: &str,
     mode: CapsuleBudgetMode,
 ) -> Result<SessionCapsule> {
-    ensure_session_exists(db, requirement)?;
-    let (goal, session_error): (String, Option<String>) = db.query_row(
-        "SELECT goal, error FROM sessions WHERE id = ?1",
-        [requirement],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let existing = load_capsule(db, requirement)?;
-    let active_obs = load_active_observations(db, requirement)?;
-    // Preserve existing watermarks unchanged so unsummarized messages, non-signal posts,
-    // and timeline entries remain visible after deterministic fallback synthesis.
-    let watermarks = existing
-        .as_ref()
-        .map_or_else(CapsuleWatermarks::default, |prev| prev.watermarks.clamped());
-
-    let mut capsule = SessionCapsule {
-        goal: resolve_goal(&goal, existing.as_ref()),
-        watermarks,
-        ..SessionCapsule::default()
-    };
-
-    append_observations_to_capsule(&mut capsule, &active_obs);
-    collect_board_signals(db, requirement, &mut capsule)?;
-    collect_task_signals(db, requirement, &mut capsule)?;
-    collect_timeline_and_message_signals(db, requirement, session_error.as_deref(), &mut capsule)?;
-    if let Some(prev) = existing {
-        merge_capsule_lists(&mut capsule, &prev.capsule);
-    }
-
-    converge_capsule_in_place(&mut capsule, mode);
-    Ok(capsule)
+    Ok(synthesize_deterministic_capsule_with_absorbed(db, requirement, mode)?.0)
 }
 
 fn dedup_clean_vec(items: &mut Vec<String>) {
@@ -1411,94 +2561,26 @@ fn sanitize_capsule_in_place(capsule: &mut SessionCapsule) {
     capsule.watermarks = capsule.watermarks.clamped();
 }
 
-fn cap_items(items: &mut Vec<String>, max_count: usize, max_item_chars: usize) {
-    items.truncate(max_count);
-    for item in items.iter_mut() {
-        *item = truncate_utf8_chars(item, max_item_chars);
-    }
-    dedup_clean_vec(items);
-}
-
-fn pop_lowest_priority_item(capsule: &mut SessionCapsule, min_keep: usize) -> bool {
-    // Prune progress -> decisions -> open_items -> pitfalls -> constraints last.
-    let buckets = [
-        &mut capsule.progress,
-        &mut capsule.decisions,
-        &mut capsule.open_items,
-        &mut capsule.pitfalls,
-        &mut capsule.constraints,
-    ];
-    for bucket in buckets {
-        if bucket.len() > min_keep {
-            bucket.pop();
-            return true;
-        }
-    }
-    false
-}
-
 fn converge_capsule_in_place(capsule: &mut SessionCapsule, mode: CapsuleBudgetMode) {
-    sanitize_capsule_in_place(capsule);
-    let budget = mode.max_chars();
-    if render_capsule_raw(capsule).chars().count() <= budget {
-        return;
-    }
+    let tracked = TrackedCapsule::from_capsule_for_prompt(capsule);
+    let (converged, _, _, _) = tracked.converge(mode, 0);
+    *capsule = converged;
+}
 
-    // Tier 1: soft item-length and per-bucket count caps.
-    let (t1_goal, t1_item, t1_std, t1_minor) = match mode {
-        CapsuleBudgetMode::Normal => (300, 240, 12, 10),
-        CapsuleBudgetMode::Compact => (180, 140, 6, 5),
-    };
-    capsule.goal = truncate_utf8_chars(&capsule.goal, t1_goal);
-    cap_items(&mut capsule.decisions, t1_std, t1_item);
-    cap_items(&mut capsule.constraints, t1_std, t1_item);
-    cap_items(&mut capsule.progress, t1_std, t1_item);
-    cap_items(&mut capsule.pitfalls, t1_minor, t1_item);
-    cap_items(&mut capsule.open_items, t1_minor, t1_item);
-    if render_capsule_raw(capsule).chars().count() <= budget {
-        return;
+fn format_capsule_omission_footer(stats: ConvergenceStats) -> String {
+    if stats.omitted_total == 0 {
+        return String::new();
     }
-
-    // Tier 2: tighter item caps and priority-ordered progressive pruning (preserving >= 1 item per bucket first).
-    let (t2_goal, t2_item) = match mode {
-        CapsuleBudgetMode::Normal => (200, 140),
-        CapsuleBudgetMode::Compact => (120, 90),
-    };
-    capsule.goal = truncate_utf8_chars(&capsule.goal, t2_goal);
-    for bucket in [
-        &mut capsule.decisions,
-        &mut capsule.constraints,
-        &mut capsule.progress,
-        &mut capsule.pitfalls,
-        &mut capsule.open_items,
-    ] {
-        cap_items(bucket, bucket.len(), t2_item);
-    }
-    while render_capsule_raw(capsule).chars().count() > budget
-        && pop_lowest_priority_item(capsule, 1)
-    {}
-    if render_capsule_raw(capsule).chars().count() <= budget {
-        return;
-    }
-
-    // Tier 3: hard-guarantee convergence down to minimal skeleton.
-    for (goal_cap, item_cap) in [(100, 72), (64, 44)] {
-        capsule.goal = truncate_utf8_chars(&capsule.goal, goal_cap);
-        for bucket in [
-            &mut capsule.decisions,
-            &mut capsule.constraints,
-            &mut capsule.progress,
-            &mut capsule.pitfalls,
-            &mut capsule.open_items,
-        ] {
-            cap_items(bucket, bucket.len(), item_cap);
-        }
-        while render_capsule_raw(capsule).chars().count() > budget
-            && pop_lowest_priority_item(capsule, 0)
-        {}
-        if render_capsule_raw(capsule).chars().count() <= budget {
-            return;
-        }
+    if stats.omitted_key > 0 {
+        format!(
+            "\n（受预算限制已省略 {} 条胶囊条目，含 {} 条约束/裁决，可调用 context_search / context_read 回查）",
+            stats.omitted_total, stats.omitted_key
+        )
+    } else {
+        format!(
+            "\n（受预算限制已省略 {} 条较低优先级胶囊条目，可调用 context_search / context_read 回查）",
+            stats.omitted_total
+        )
     }
 }
 
@@ -1514,11 +2596,11 @@ fn render_capsule_raw(capsule: &SessionCapsule) -> String {
         let _ = write!(out, "\n目标：{}", capsule.goal);
     }
     let sections: [(&str, &[String]); 5] = [
-        ("已确认决策", &capsule.decisions),
         ("硬性约束与契约", &capsule.constraints),
-        ("当前进展", &capsule.progress),
+        ("已确认决策", &capsule.decisions),
         ("已知踩坑与阻塞", &capsule.pitfalls),
         ("待办与未决事项", &capsule.open_items),
+        ("当前进展", &capsule.progress),
     ];
     for (heading, items) in sections {
         if items.is_empty() {
@@ -1536,10 +2618,17 @@ fn render_capsule_raw(capsule: &SessionCapsule) -> String {
 /// `mode.max_chars()` (`5000` for Normal, `2400` for Compact).
 #[must_use]
 pub fn format_capsule_for_prompt(capsule: &SessionCapsule, mode: CapsuleBudgetMode) -> String {
-    let mut bounded = capsule.clone();
-    converge_capsule_in_place(&mut bounded, mode);
-    let rendered = render_capsule_raw(&bounded);
+    const OMISSION_FOOTER_RESERVE: usize = 76;
+    let tracked = TrackedCapsule::from_capsule_for_prompt(capsule);
+    let (bounded, _, stats, _) = tracked.converge(mode, OMISSION_FOOTER_RESERVE);
+    let mut rendered = render_capsule_raw(&bounded);
     let limit = mode.max_chars();
+    let footer = format_capsule_omission_footer(stats);
+    if !footer.is_empty()
+        && rendered.chars().count() + footer.chars().count() <= limit
+    {
+        rendered.push_str(&footer);
+    }
     if rendered.chars().count() <= limit {
         rendered
     } else {

@@ -28,7 +28,7 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
             [],
         )?;
         db.execute(
-            "INSERT INTO messages(requirement,role,content) VALUES('native_fb','user','回退续问')",
+            "INSERT INTO messages(requirement,role,content) VALUES('native_fb','user','回退续问 schema migration')",
             [],
         )?;
         let fallback_source = db.last_insert_rowid();
@@ -143,15 +143,13 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
     };
     assert_eq!(start_mode, "direct");
     assert!(start_prompt.contains("仓库长期记忆"));
-    let pinned_pos = start_prompt
-        .find("STRICT 表规范")
-        .context("missing pinned active memory")?;
-    let active_pos = start_prompt
-        .find("普通生效踩坑")
-        .context("missing non-pinned active memory")?;
     assert!(
-        pinned_pos < active_pos,
-        "pinned memories should appear first"
+        start_prompt.contains("STRICT 表规范"),
+        "missing pinned active memory"
+    );
+    assert!(
+        !start_prompt.contains("普通生效踩坑"),
+        "unrelated non-pinned active memory should not be injected"
     );
     assert!(!start_prompt.contains("PENDING_SHOULD_NOT_APPEAR"));
     assert!(!start_prompt.contains("ARCHIVED_SHOULD_NOT_APPEAR"));
@@ -186,9 +184,17 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
         .find("近期对话历史：")
         .context("missing history")?;
     assert!(mem_pos < hist_pos);
-    assert!(fb_prompt.contains("STRICT 表规范"));
-    assert!(fb_prompt.contains("普通生效踩坑"));
-    assert!(fb_prompt.ends_with("\n\n回退续问"));
+    let pinned_pos = fb_prompt
+        .find("STRICT 表规范")
+        .context("missing pinned active memory")?;
+    let active_pos = fb_prompt
+        .find("普通生效踩坑")
+        .context("missing relevant non-pinned active memory")?;
+    assert!(
+        pinned_pos < active_pos,
+        "pinned memories should appear first"
+    );
+    assert!(fb_prompt.ends_with("\n\n回退续问 schema migration"));
 
     // 3. Compact recovery keeps active repo memory within the tighter compact budget.
     let compact_source = st.write_silent(|db| {
@@ -200,7 +206,7 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
                     kind: memory::RepoMemoryKind::Workflow,
                     title: format!("长流程规范 #{idx}"),
                     body: "流".repeat(900),
-                    tags: vec![],
+                    tags: vec!["migration".into(), "schema".into()],
                     pinned: false,
                     status: Some(memory::RepoMemoryStatus::Active),
                     source_session_id: None,
@@ -213,7 +219,7 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
         }
         Ok(fallback_source)
     })?;
-    let full_large = Analysis {
+    let mut full_large_analysis = Analysis {
         st: Arc::clone(&st),
         session: "native_fb".into(),
         root: "root".into(),
@@ -223,8 +229,8 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
         cancel: Cancellation::default(),
         provider_session: Session::default(),
         repair_conflicts: None,
-    }
-    .prepare_native_direct(None)?;
+    };
+    let full_large = full_large_analysis.prepare_native_direct(None)?;
     let PreparedMode::NativeDirect {
         prompt: full_large_prompt,
         ..
@@ -257,8 +263,11 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
     assert!(compact_prompt.contains("因预算省略"));
     assert!(compact_prompt.chars().count() < full_large_prompt.chars().count());
 
-    // 4. Resumed thread skips re-injecting repo memory and history.
+    // 4. Resumed thread skips re-injecting already-injected repo memory and history.
     let thread_id = uuid::Uuid::new_v4().to_string();
+    let tracked_snapshot = json!({
+        "repoMemory": full_large_analysis.provider_session.native_repo_memories
+    });
     st.write_silent(|db| {
         storage::commit(
             db,
@@ -270,7 +279,7 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
                 thread: thread_id,
                 protocol_version: session::NATIVE_DIRECT_PROTOCOL_VERSION,
                 last_message_id: fallback_source - 1,
-                context_snapshot: json!({}),
+                context_snapshot: tracked_snapshot,
                 valid: true,
             },
         )?;
@@ -296,7 +305,7 @@ fn prepare_native_direct_injects_active_repo_memory_on_startup_and_fallback_and_
         anyhow::bail!("expected native direct mode");
     };
     assert_eq!(resume_mode, "resume");
-    assert_eq!(resume_prompt, "回退续问");
+    assert_eq!(resume_prompt, "回退续问 schema migration");
     Ok(())
 }
 
