@@ -8,12 +8,12 @@ import {
 } from '../../shared/ui';
 import {
   candidateReviewLabel,deliveryGuidance,hasCandidateConflict,parseDeliveryError,reqStateLabels,
-  skipFullVerificationOf,skipModuleVerificationOf,
   type AutoResolvedConflicts,type DiffSide,type RepoStore
 } from '../store/repoStore';
 import {CandidateActions,cardActionRow,CoordinatorAction} from './CoordinatorAction';
 import {createCandidateReviewCard} from './CandidateReview';
 import {CandidateVisualEvidence} from './CandidateVisualEvidence';
+import {createSessionSettingsState} from './SessionSettingsPopover';
 import type {OpenPreviewFn} from './AttachmentPreviewDialog';
 import type {PetNudgeTarget} from '../store/petStore';
 
@@ -32,16 +32,17 @@ function autoResolvedSummary(info:AutoResolvedConflicts,detailed=true){
     : `${prefix}已自动解决 ${info.paths.length} 个文件的冲突`;
 }
 
-export function SkipVerificationBadge(p:{module?:boolean;full?:boolean}={}){
-  const label=()=>{
-    const mod=p.module,full=p.full;
-    if(mod && !full)return '已跳过模块检查';
-    if(full && !mod)return '已跳过全量测试';
-    return '已跳过验证';
-  };
+function skipSettingLabel(mod?:boolean,full?:boolean){
+  if(mod && full)return '已开启跳过模块检查与全量测试';
+  if(mod)return '已开启跳过模块检查';
+  if(full)return '已开启跳过全量测试';
+  return '';
+}
+
+export function SkipVerificationBadge(p:{module?:boolean;full?:boolean;label?:string}={}){
   return <View class="flex-row items-center gap-1 px-2 py-1 rounded-[7px] bg-warning/12" style={{flexShrink:0}}>
     <StatusDot tone="warning"/>
-    <Text class={`${typeClass.micro} font-semibold text-warning`}>{label()}</Text>
+    <Text class={`${typeClass.micro} font-semibold text-warning`}>{p.label??skipSettingLabel(p.module,p.full)}</Text>
   </View>;
 }
 
@@ -101,17 +102,13 @@ export function CandidateCard(p:CandidateCardProps){
   const setShowDeliveryDetail=(open:boolean)=>r.setCandidateCardState(cardKey(),{deliveryDetailError:open?r.deliveryError():null});
 
   const work=r.enabledSessionTasks;
-  const execution=computed(()=>req()?.executionState??req()?.state);
+  const {execution,isDelivered,skipModuleVerification,skipFullVerification,skipBusy}=createSessionSettingsState(r);
   const review=()=>req()?.candidateReview??null;
-  const isDelivered=computed(()=>execution()==='merged' || execution()==='applied');
   const isStopped=computed(()=>execution()==='stopped');
   const isProcessing=computed(()=>!isDelivered() && !isStopped() && (execution()==='building' || execution()==='delivering'));
   const hasConflict=computed(()=>hasCandidateConflict(req(),work()));
   const verifyFailed=computed(()=>req()?.state==='failed' && !!req()?.candidate);
   const isDeliveryInterrupted=computed(()=>execution()==='delivery_interrupted' || req()?.state==='delivery_interrupted');
-  const skipModuleVerification=computed(()=>skipModuleVerificationOf(req()));
-  const skipFullVerification=computed(()=>skipFullVerificationOf(req()));
-  const skipAnyVerification=computed(()=>skipModuleVerification() || skipFullVerification());
   const guidance=computed(()=>deliveryGuidance(req(),r.repo()));
   const canRefreshWorkspace=computed(()=>req()?.state==='artifact_ready' && !!req()?.candidate);
   const refreshBusy=()=>r.actionBusy('refresh-workspace');
@@ -211,17 +208,36 @@ export function CandidateCard(p:CandidateCardProps){
   });
 
   const buildEvents=computed(()=>{
-    if(execution()!=='building' || req()?.buildView!==undefined)return [] as NonNullable<ReturnType<RepoStore['snapshot']>>['timeline'];
+    const current=req();
+    if(current?.buildView!==undefined || (!current?.candidateRun && execution()!=='building'))return [];
     const all=(snap()?.timeline??[]).filter(e=>e.requirement===rid() && !e.task && !!e.attempt?.startsWith('build:'));
-    const latestAttempt=req()?.candidateRun?'build:'+req()?.candidateRun:all.at(-1)?.attempt;
+    const latestAttempt=current?.candidateRun?'build:'+current.candidateRun:all.at(-1)?.attempt;
     return latestAttempt?all.filter(e=>e.attempt===latestAttempt):[];
   });
-  const explicitBuildStage=computed(()=>{
-    if(execution()!=='building')return '';
+  const buildStages=computed(()=>{
     const view=req()?.buildView;
-    if(view!==undefined)return view?.stage?.trim()||'';
-    const rows=buildEvents();
-    return rows.findLast(e=>['stage','delivery_reason'].includes(e.event.kind) && !!e.event.text)?.event.text?.trim()||'';
+    if(view===undefined)return buildEvents().filter(e=>['stage','delivery_reason'].includes(e.event.kind))
+      .map(e=>e.event.text?.trim() || '').filter(Boolean);
+    const stages=(view?.steps??[]).filter(step=>step.kind==='stage').map(step=>step.text.trim());
+    const stage=view?.stage?.trim();
+    if(stage && stage!==stages.at(-1))stages.push(stage);
+    return stages;
+  });
+  const explicitBuildStage=computed(()=>buildStages().at(-1) || '');
+  const stoppingCheck=computed(()=>['正在停止模块检查','正在停止全量测试'].includes(explicitBuildStage()));
+  const skippedCheck=computed(()=>['已跳过模块检查','已跳过全量测试'].includes(explicitBuildStage()));
+  const showProgress=computed(()=>execution()!=='building' || !skippedCheck());
+  const skippedResult=computed(()=>{
+    const stages=buildStages();
+    const mod=stages.includes('已跳过模块检查');
+    const full=stages.includes('已跳过全量测试');
+    if(mod && full)return '已跳过模块检查与全量测试';
+    return mod?'已跳过模块检查':full?'已跳过全量测试':'';
+  });
+  const skipBadge=computed(()=>{
+    if(skipBusy())return '正在更新验证设置';
+    if(execution()==='building' && (stoppingCheck() || skippedCheck()))return '';
+    return skippedResult() || skipSettingLabel(skipModuleVerification(),skipFullVerification());
   });
   const buildStartedAt=computed(()=>{
     if(execution()!=='building')return 0;
@@ -230,7 +246,7 @@ export function CandidateCard(p:CandidateCardProps){
     return buildEvents()[0]?.at??0;
   });
   const primaryElapsedText=computed(()=>{
-    if(execution()==='building' && buildStartedAt()>0){
+    if(showProgress() && buildStartedAt()>0){
       return formatDuration(Math.max(0,p.now()-buildStartedAt()),true);
     }
     return '';
@@ -243,6 +259,7 @@ export function CandidateCard(p:CandidateCardProps){
     return reqStateLabels.building;
   });
   const processingHint=computed(()=>{
+    if(stoppingCheck() || skippedCheck())return '';
     const mainDur=primaryElapsedText();
     const rev=review();
     const revRunning=rev?.status==='running';
@@ -380,13 +397,13 @@ export function CandidateCard(p:CandidateCardProps){
             </If>
           </View>
 
-          <If when={(!p.compact && hasCandidate()) || (skipAnyVerification() && !hasConflict())}>
+          <If when={(!p.compact && hasCandidate()) || (!!skipBadge() && !hasConflict())}>
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <If when={!p.compact && hasCandidate()}>
                 <BranchShaPill branch={req()?.branch} sha={req()?.candidate}/>
               </If>
-              <If when={skipAnyVerification() && !hasConflict()}>
-                <SkipVerificationBadge module={skipModuleVerification()} full={skipFullVerification()}/>
+              <If when={!!skipBadge() && !hasConflict()}>
+                <SkipVerificationBadge label={skipBadge()}/>
               </If>
             </View>
           </If>
@@ -558,7 +575,7 @@ export function CandidateCard(p:CandidateCardProps){
           </If>
           <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
             <View class="flex-row items-center gap-2 flex-1" style={{minWidth:120}}>
-              <View style={{flexShrink:0}}><StatusDot tone="primary" pulse/></View>
+              <View style={{flexShrink:0}}><StatusDot tone={showProgress()?'primary':'warning'} pulse={showProgress()}/></View>
               <Text class="flex-1 text-foreground" style={{...chatType.role,minWidth:0,numberOfLines:expanded()?2:1,textOverflow:'ellipsis'}}>
                 {processingTitle()}
               </Text>
@@ -587,7 +604,9 @@ export function CandidateCard(p:CandidateCardProps){
             </If>
           </View>
 
-          <AppProgress indeterminate tone="primary" accessibilityLabel="候选处理进度" class="w-full"/>
+          <If when={showProgress()}>
+            <AppProgress indeterminate tone="primary" accessibilityLabel="候选处理进度" class="w-full"/>
+          </If>
 
           <If when={!!processingHint()}>
             <Text class={captionClass} style={{opacity:0.88,minWidth:0,numberOfLines:expanded()?2:1,textOverflow:'ellipsis'}}>
@@ -595,13 +614,13 @@ export function CandidateCard(p:CandidateCardProps){
             </Text>
           </If>
 
-          <If when={(!p.compact && hasCandidate()) || skipAnyVerification()}>
+          <If when={(!p.compact && hasCandidate()) || !!skipBadge()}>
             <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
               <If when={!p.compact && hasCandidate()}>
                 <BranchShaPill branch={req()?.branch} sha={req()?.candidate}/>
               </If>
-              <If when={skipAnyVerification()}>
-                <SkipVerificationBadge module={skipModuleVerification()} full={skipFullVerification()}/>
+              <If when={skipBadge()}>
+                <SkipVerificationBadge label={skipBadge()}/>
               </If>
             </View>
           </If>
@@ -635,7 +654,7 @@ export function CandidateCard(p:CandidateCardProps){
         <If when={p.milestoneScan!==undefined}>
           <EvidenceScanBeam triggerKey={p.milestoneScan??''} tone="success"/>
         </If>
-        <View class="flex-row items-center gap-2 flex-1" style={{minWidth:0}}>
+        <View class="flex-row flex-wrap items-center gap-2 flex-1" style={{minWidth:0}}>
           <View style={{flexShrink:0,...(reduceMotion() || !p.deliveredCheckScale?{}:{transform:[{scale:p.deliveredCheckScale}]})}}>
             <Glyph name="check" size={15} tone="success"/>
           </View>
@@ -644,6 +663,9 @@ export function CandidateCard(p:CandidateCardProps){
           </Text>
           <If when={!p.compact && hasCandidate()}>
             <BranchShaPill branch={req()?.branch} sha={req()?.candidate}/>
+          </If>
+          <If when={skippedResult()}>
+            <SkipVerificationBadge label={skippedResult()}/>
           </If>
         </View>
         <If when={hasCandidate()}>

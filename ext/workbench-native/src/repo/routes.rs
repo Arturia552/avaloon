@@ -437,6 +437,7 @@ pub(crate) fn request_for(
     let mut pending_delivery = None;
     let mut pending_simplification = None;
     let mut pending_review = None;
+    let mut skip_running = None;
     let mut board_events: Vec<board::BoardEvent> = Vec::new();
     let mut response_board_post: Option<board::BoardPost> = None;
     let mut response_woken_task: Option<String> = None;
@@ -1426,6 +1427,16 @@ pub(crate) fn request_for(
                 if restore_ready {
                     pending_review = review::claim_auto(db, &s)?;
                 }
+                if r["state"] == "building"
+                    && let Some(token) = r["candidate_run"].as_str()
+                    && let Some((kind, cancel)) = st.candidate_verification(&s, token)
+                    && match kind {
+                        crate::state::VerificationScope::Module => enabled_module,
+                        crate::state::VerificationScope::Full => enabled_full,
+                    }
+                {
+                    skip_running = Some((format!("build:{token}"), kind, cancel));
+                }
             }
             "confirm-discussion" => {
                 ensure!(r["analyzing"] == 0 && r["plan"].is_null(), "请查看最新讨论或确认当前计划");
@@ -1754,6 +1765,20 @@ pub(crate) fn request_for(
         Ok(())
     })?;
     media_blob_guard.disarm();
+    if let Some((attempt, kind, cancel)) = skip_running {
+        cancel.cancel();
+        st.write(&root, |db| {
+            log(
+                db,
+                &s,
+                None,
+                Some(&attempt),
+                &json!({
+                    "kind":"stage","text":format!("正在停止{}",kind.label())
+                }),
+            )
+        })?;
+    }
     if let Some(delivery) = pending_delivery {
         delivery.start();
     }

@@ -19,5 +19,5 @@ pub(super) use diagnostics::{error_fingerprint, normalize_error_fingerprint};
 pub(crate) use runner::CandidateTests;
 #[allow(unused_imports)]
 pub(super) use runner::{
-    MAX_VERIFY_REPAIRS, MAX_VERIFY_RETRIES, run_verification, scope_repair_count,
+    CancelBridge, MAX_VERIFY_REPAIRS, MAX_VERIFY_RETRIES, run_verification, scope_repair_count,
 };

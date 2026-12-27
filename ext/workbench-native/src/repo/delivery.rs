@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::RegisteredJob;
+use crate::state::{RegisteredJob, VerificationScope};
 
 pub(super) enum Checks {
     Standard(bool),
@@ -448,20 +448,28 @@ impl Simplification {
                 pending_repair_tests(db, &d.session, d.rev)?,
             ))
         })?;
-        let mut required: Vec<_> = acceptance.into_iter().collect();
+        let mut required: Vec<_> = acceptance.into_iter().map(|test| (test, None)).collect();
         if full || !skip_module {
             let preview = preview_tests(dir, base, &sha, full, cancel)?;
             match required.first_mut() {
-                Some(prior) if prior.command == preview.command => {
+                Some((prior, _)) if prior.command == preview.command => {
                     prior.full |= preview.full;
                 }
                 Some(_) if preview.command.is_none() => {}
-                _ => required.push(preview),
+                _ => required.push((preview, (!full).then_some(VerificationScope::Module))),
             }
+        } else {
+            d.work(st, cancel).skipped(VerificationScope::Module)?;
         }
         let mut verified = Vec::new();
-        for tests in required {
-            match run_verification(d.work(st, cancel), &d.attempt, dir, &sha, d.rev, tests)? {
+        for (tests, optional) in required {
+            let Some(outcome) = d
+                .work(st, cancel)
+                .verify(&d.attempt, dir, &sha, d.rev, tests, optional)?
+            else {
+                continue;
+            };
+            match outcome {
                 VerificationOutcome::Ready(tests) => verified.push(tests),
                 VerificationOutcome::Repair { failure, reason } => {
                     bail!("{reason}\n{}", field(&failure, "error")?);
@@ -553,6 +561,7 @@ impl Simplification {
 
 enum Outcome {
     Deliver,
+    Skipped { module: bool },
     AlreadyIncluded,
     Review,
     Conflict(String),
@@ -854,18 +863,26 @@ impl Delivery {
         let sha = field(&r, "candidate")?;
         let dir = Path::new(field(&r, "dir")?);
         project::check_candidate(dir, sha, cancel)?;
-        let (full_requested, skip_module, skip_full) = st.read(|db| {
+        let (full_requested, skip_full) = st.read(|db| {
             let current = self.current(db)?;
             Ok((
                 full_test_requested(db, &self.session, self.rev)?,
-                current["skip_module_verification"] == 1,
                 current["skip_full_verification"] == 1,
             ))
         })?;
         let mut required = Vec::new();
         let mut skip_full_delivery = false;
+        let work = self.work(st, cancel);
+        let optional = (matches!(checks, Checks::Standard(false)) && !full_requested)
+            .then_some(VerificationScope::Full);
         match checks {
-            Checks::Skip if sha == original || skip_full => skip_full_delivery = true,
+            Checks::Skip if sha == original || skip_full => {
+                work.skipped(VerificationScope::Full)?;
+                if sha == original {
+                    return Ok(Outcome::Deliver);
+                }
+                skip_full_delivery = true;
+            }
             Checks::Skip => return Ok(Outcome::Ask),
             Checks::Command(command) => {
                 required.push(CandidateTests::new(Some(command), true, full_requested))
@@ -874,6 +891,7 @@ impl Delivery {
             Checks::Standard(full) => {
                 let full = full || full_requested;
                 if !full && skip_full {
+                    work.skipped(VerificationScope::Full)?;
                     skip_full_delivery = true;
                 } else {
                     let repair = st.read(|db| pending_repair_tests(db, &self.session, self.rev))?;
@@ -901,29 +919,64 @@ impl Delivery {
                 }
             }
         }
-        if skip_full_delivery {
-            if skip_full && !skip_module && sha != original {
-                *failure_state = "failed";
-                if let Some(repair) =
-                    self.verify_module(st, dir, field(&r, "base")?, sha, cancel)?
-                {
-                    return Ok(repair);
-                }
-                *failure_state = "artifact_ready";
-            }
-            return Ok(Outcome::Deliver);
-        }
         for tests in required {
             if !tests.complete || tests.command.is_none() {
                 return Ok(Outcome::Ask);
             }
             *failure_state = "failed";
-            if let Some(repair) = self.verify(st, dir, sha, tests, cancel)? {
-                return Ok(repair);
+            let environment = project::verification_environment(dir, cancel)?;
+            if self.can_reuse_verification(st, dir, sha, &tests, &environment)? {
+                continue;
+            }
+            match work.verify(&self.attempt, dir, sha, self.rev, tests, optional)? {
+                None => {
+                    skip_full_delivery = true;
+                    break;
+                }
+                Some(VerificationOutcome::Repair { failure, reason }) => {
+                    return Ok(Outcome::Repair(failure, reason));
+                }
+                Some(VerificationOutcome::Ready(tests)) => {
+                    ensure!(tests.passed(), "最终验证未完整通过");
+                    self.record_verification(st, sha, tests)?;
+                }
+            }
+        }
+        let mut module_skipped = false;
+        if skip_full_delivery && sha != original {
+            *failure_state = "failed";
+            let skip = st.read(|db| Ok(self.current(db)?["skip_module_verification"] == 1))?;
+            if skip {
+                work.skipped(VerificationScope::Module)?;
+                module_skipped = true;
+            } else {
+                let tests = preview_tests(dir, field(&r, "base")?, sha, false, cancel)?;
+                match work.verify(
+                    &self.attempt,
+                    dir,
+                    sha,
+                    self.rev,
+                    tests,
+                    Some(VerificationScope::Module),
+                )? {
+                    None => module_skipped = true,
+                    Some(VerificationOutcome::Repair { failure, reason }) => {
+                        return Ok(Outcome::Repair(failure, reason));
+                    }
+                    Some(VerificationOutcome::Ready(tests)) => {
+                        self.record_verification(st, sha, tests)?
+                    }
+                }
             }
         }
         *failure_state = "artifact_ready";
-        Ok(Outcome::Deliver)
+        Ok(if skip_full_delivery {
+            Outcome::Skipped {
+                module: module_skipped,
+            }
+        } else {
+            Outcome::Deliver
+        })
     }
 
     fn can_reuse_verification(
@@ -976,80 +1029,19 @@ impl Delivery {
         })
     }
 
-    fn verify_module(
-        &self,
-        st: &Arc<State>,
-        dir: &Path,
-        base: &str,
-        sha: &str,
-        cancel: &Cancellation,
-    ) -> Result<Option<Outcome>> {
-        let tests = preview_tests(dir, base, sha, false, cancel)?;
-        match run_verification(
-            self.work(st, cancel),
-            &self.attempt,
-            dir,
-            sha,
-            self.rev,
-            tests,
-        )? {
-            VerificationOutcome::Repair { failure, reason } => {
-                Ok(Some(Outcome::Repair(failure, reason)))
-            }
-            VerificationOutcome::Ready(tests) => {
-                st.write(&self.root, |db| {
-                    self.current(db)?;
-                    let passed = tests.passed();
-                    let mut ev = json!({
-                        "kind":"verification","scope":self.attempt,"candidate":sha,"rev":self.rev,
-                        "passed":passed,"status":if passed { "passed" } else { "unverified" },
-                        "command":tests.command,"complete":tests.complete,"full":tests.full,
-                        "environment":tests.environment,"configuration":tests.configuration,
-                    });
-                    tests.attach_verification_metadata(&mut ev);
-                    self.event(db, ev)
-                })?;
-                Ok(None)
-            }
-        }
-    }
-
-    fn verify(
-        &self,
-        st: &Arc<State>,
-        dir: &Path,
-        sha: &str,
-        tests: CandidateTests,
-        cancel: &Cancellation,
-    ) -> Result<Option<Outcome>> {
-        let environment = project::verification_environment(dir, cancel)?;
-        if self.can_reuse_verification(st, dir, sha, &tests, &environment)? {
-            return Ok(None);
-        }
-        let outcome = run_verification(
-            self.work(st, cancel),
-            &self.attempt,
-            dir,
-            sha,
-            self.rev,
-            tests,
-        )?;
-        match outcome {
-            VerificationOutcome::Repair { failure, reason } => {
-                Ok(Some(Outcome::Repair(failure, reason)))
-            }
-            VerificationOutcome::Ready(tests) => {
-                ensure!(tests.passed(), "最终验证未完整通过");
-                st.write(&self.root,|db| {
-                    self.current(db)?;
-                    let mut ev = json!({"kind":"verification","scope":self.attempt,"candidate":sha,"rev":self.rev,
-                        "passed":true,"status":"passed","command":tests.command,"complete":true,"full":tests.full,"environment":tests.environment,"configuration":tests.configuration});
-                    tests.attach_verification_metadata(&mut ev);
-                    self.event(db, ev)
-                })?;
-                Ok(None)
-            }
-        }
+    fn record_verification(&self, st: &State, sha: &str, tests: CandidateTests) -> Result<()> {
+        st.write(&self.root, |db| {
+            self.current(db)?;
+            let passed = tests.passed();
+            let mut ev = json!({
+                "kind":"verification","scope":self.attempt,"candidate":sha,"rev":self.rev,
+                "passed":passed,"status":if passed { "passed" } else { "unverified" },
+                "command":tests.command,"complete":tests.complete,"full":tests.full,
+                "environment":tests.environment,"configuration":tests.configuration,
+            });
+            tests.attach_verification_metadata(&mut ev);
+            self.event(db, ev)
+        })
     }
 
     fn finish(
@@ -1094,6 +1086,13 @@ impl Delivery {
                     "integration_conflict"
                 }
                 Ok(Outcome::Review) => "artifact_ready",
+                Ok(Outcome::Skipped { module })
+                    if r["skip_full_verification"] != 1
+                        || (module && r["skip_module_verification"] != 1) =>
+                {
+                    error = Some("跳过验证设置已关闭，请重新交付".into());
+                    "artifact_ready"
+                }
                 Ok(_)
                     if r["plan"].is_string()
                         || r["question"].is_object()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::VerificationScope;
 use std::collections::BTreeMap;
 
 pub(super) enum CandidateAction {
@@ -1453,6 +1454,94 @@ pub(super) struct CandidateRun<'a> {
     pub(super) cancel: &'a Cancellation,
 }
 
+impl VerificationScope {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Module => "模块检查",
+            Self::Full => "全量测试",
+        }
+    }
+}
+
+impl CandidateRun<'_> {
+    pub(super) fn skipped(self, kind: VerificationScope) -> Result<()> {
+        self.st.write(self.root, |db| {
+            let r = session(db, self.session)?;
+            ensure!(
+                !self.cancel.is_cancelled()
+                    && r["state"] == "building"
+                    && r["candidate_run"] == self.token,
+                "候选已替换"
+            );
+            log(
+                db,
+                self.session,
+                None,
+                Some(self.attempt),
+                &json!({
+                    "kind":"stage","text":format!("已跳过{}",kind.label())
+                }),
+            )
+        })
+    }
+
+    pub(super) fn verify(
+        self,
+        scope: &str,
+        dir: &Path,
+        sha: &str,
+        rev: i64,
+        tests: CandidateTests,
+        optional: Option<VerificationScope>,
+    ) -> Result<Option<VerificationOutcome>> {
+        let Some(kind) = optional else {
+            return run_verification(self, scope, dir, sha, rev, tests).map(Some);
+        };
+        let gate = self.st.gate("session", self.session);
+        let bridge = verification::CancelBridge::new(self.cancel, || {})?;
+        let cancel = bridge.cancel();
+        {
+            // Serialize registration and completion with set-skip-verification.
+            let _guard = gate.lock().expect("session lock poisoned");
+            let skip = self.st.read(|db| {
+                let r = session(db, self.session)?;
+                ensure!(
+                    !self.cancel.is_cancelled()
+                        && r["state"] == "building"
+                        && r["candidate_run"] == self.token
+                        && r["rev"] == rev,
+                    "候选已替换"
+                );
+                Ok(match kind {
+                    VerificationScope::Module => r["skip_module_verification"] == 1,
+                    VerificationScope::Full => r["skip_full_verification"] == 1,
+                })
+            })?;
+            if skip {
+                self.skipped(kind)?;
+                return Ok(None);
+            }
+            self.st.set_candidate_verification(
+                self.session,
+                self.token,
+                Some((kind, cancel.clone())),
+            );
+        }
+        let result = run_verification(CandidateRun { cancel, ..self }, scope, dir, sha, rev, tests);
+        {
+            let _guard = gate.lock().expect("session lock poisoned");
+            self.st
+                .set_candidate_verification(self.session, self.token, None);
+        }
+        if cancel.is_cancelled() && !self.cancel.is_cancelled() {
+            project::check_candidate(dir, sha, self.cancel)?;
+            self.skipped(kind)?;
+            return Ok(None);
+        }
+        result.map(Some)
+    }
+}
+
 pub(super) fn with_candidate_resolver<T>(
     run: CandidateRun<'_>,
     resolve: impl FnOnce(&merge::Resolver<'_>) -> Result<T>,
@@ -1824,12 +1913,10 @@ pub(super) fn candidate(
                 ensure!(current_build(&r), "候选已替换");
                 Ok(r["skip_module_verification"] == 1)
             })?;
-            if !matches!(action, CandidateAction::Verify)
-                && !full
-                && !replaying_full
-                && skip_module_verification
-            {
-                step("已跳过模块检查".to_owned());
+            let optional = (!matches!(action, CandidateAction::Verify) && !full && !replaying_full)
+                .then_some(VerificationScope::Module);
+            if let Some(kind) = optional && skip_module_verification {
+                run.skipped(kind)?;
                 return Ok(VerificationOutcome::Ready(CandidateTests::new(None, false, false)));
             }
             let tests = if repair_preview { saved_tests.and_then(CandidateTests::focused) } else { saved_tests };
@@ -1844,7 +1931,9 @@ pub(super) fn candidate(
                 Some(tests) => tests,
                 None => preview_tests(&dir, &base, &sha, full, &cancel)?,
             };
-            let result = run_verification(run, &scope, &dir, &sha, rev, tests)?;
+            let Some(result) = run.verify(&scope, &dir, &sha, rev, tests, optional)? else {
+                return Ok(VerificationOutcome::Ready(CandidateTests::new(None, false, false)));
+            };
             if let VerificationOutcome::Ready(tests) = &result {
                 step(if tests.passed() { "候选合成完成" } else { "候选合成完成，尚未验证" }.to_owned());
             }

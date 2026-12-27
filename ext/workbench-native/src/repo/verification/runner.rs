@@ -431,13 +431,16 @@ fn plan_verification_batches<'a>(
     batches
 }
 
-pub(super) struct CancelBridge {
+pub(in crate::repo) struct CancelBridge {
     child: Cancellation,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl CancelBridge {
-    pub(super) fn new(parent: &Cancellation, on_cancel: impl FnOnce() + Send + 'static) -> Result<Self> {
+    pub(in crate::repo) fn new(
+        parent: &Cancellation,
+        on_cancel: impl FnOnce() + Send + 'static,
+    ) -> Result<Self> {
         let child = Cancellation::default();
         if parent.is_cancelled() {
             on_cancel();
@@ -462,7 +465,7 @@ impl CancelBridge {
         })
     }
 
-    pub(super) fn cancel(&self) -> &Cancellation {
+    pub(in crate::repo) fn cancel(&self) -> &Cancellation {
         &self.child
     }
 }
@@ -1184,7 +1187,12 @@ where
     } else {
         None
     };
-    let save = |event: Value| st.write(root, |db| log(db, s, None, Some(run), &event));
+    let save = |event: Value| {
+        st.write(root, |db| {
+            ensure!(!cancel.is_cancelled(), "验证已停止");
+            log(db, s, None, Some(run), &event)
+        })
+    };
     let meta = PhaseMetadata {
         sha,
         rev,
@@ -1250,6 +1258,12 @@ where
                     Ok(())
                 });
                 bail!("验证期间会话代理配置已改变");
+            }
+            {
+                let gate = st.gate("session", s);
+                let _guard = gate.lock().expect("session lock poisoned");
+                ensure!(!cancel.is_cancelled(), "验证已停止");
+                st.set_candidate_verification(s, work.token, None);
             }
             let mut cache = typecheck::DeclarationCache::new(dir, cancel);
             for &app in checks.iter().chain(&suite_apps) {

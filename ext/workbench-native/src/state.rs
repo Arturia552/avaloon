@@ -277,10 +277,17 @@ struct NativeAnalysisHandle {
     state: Arc<Mutex<NativeAnalysisState>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VerificationScope {
+    Module,
+    Full,
+}
+
 struct CandidateRun {
     queue: Option<String>,
     root: String,
     token: String,
+    verification: Option<(VerificationScope, Cancellation)>,
     stopping: bool,
     finishing: bool,
 }
@@ -1601,6 +1608,39 @@ impl State {
                         .is_some_and(|run| run.token == token && run.stopping)
             })
     }
+    pub(crate) fn set_candidate_verification(
+        &self,
+        owner: &str,
+        token: &str,
+        verification: Option<(VerificationScope, Cancellation)>,
+    ) {
+        let mut jobs = self.jobs.lock().expect("job lock poisoned");
+        if let Some(run) = jobs
+            .iter_mut()
+            .filter(|job| job.owner == owner)
+            .filter_map(|job| job.candidate.as_mut())
+            .find(|run| run.token == token)
+        {
+            run.verification = verification;
+        }
+    }
+
+    pub(crate) fn candidate_verification(
+        &self,
+        owner: &str,
+        token: &str,
+    ) -> Option<(VerificationScope, Cancellation)> {
+        let jobs = self.jobs.lock().expect("job lock poisoned");
+        let run = jobs
+            .iter()
+            .filter(|job| job.owner == owner && !job.cancel.is_cancelled())
+            .filter_map(|job| job.candidate.as_ref())
+            .find(|run| run.token == token && !run.finishing)?;
+        run.verification
+            .clone()
+            .filter(|(_, cancel)| !cancel.is_cancelled())
+    }
+
     pub fn stop_candidate(&self, root: &str, owner: &str, token: &str) -> Result<Value> {
         let mut jobs = self.jobs.lock().expect("job lock poisoned");
         let job = jobs
@@ -2161,6 +2201,7 @@ impl State {
             queue,
             root: root.to_owned(),
             token: token.to_owned(),
+            verification: None,
             stopping: false,
             finishing: false,
         };
