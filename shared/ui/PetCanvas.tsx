@@ -13,11 +13,11 @@ import type {PetFrameSnapshot,PetToySnapshot,PetWorkspaceKind} from '../pet';
 import {brandPaths,iconDefs} from './icons.generated';
 import {PetAuroraShader} from './PetAuroraShader';
 import {
-  createCatAnimState,
-  drawArticulatedCat,
-  stepCatAnimState,
-  type CatPalette
-} from './petCatRig';
+  createPixelCatRenderer,
+  PIXEL_CAT_FPS,
+  PIXEL_CAT_FRAMES,
+  type PixelCatAction
+} from './petPixelCat';
 import {isMotionActive} from './Primitives';
 import {color,withAlpha} from './tokens';
 
@@ -318,16 +318,142 @@ export type PetSpriteProps={
   allowBackground?:boolean;
 };
 
-/** Procedural Warm-Paper Ink-Aurora articulated cat sprite driven by PetSimulationEngine + WGSL aura shader. */
+const PIXEL_SCALE=2;
+const TURN_FRAMES=PIXEL_CAT_FRAMES.turn/2;
+const STILL_FRAME:Record<PixelCatAction,number>={
+  idle:0,perch:0,walk:4,run:2,turn:0,jump:16,wash:19,nap:47,celebrate:4,
+  stretch:20,bristle:0,dragged:0,peek:12
+};
+
+function pixelAction(frame:PetFrameSnapshot,grounded:boolean):PixelCatAction{
+  const {pose,mood}=frame;
+  if(pose==='orb')return 'idle';
+  if(pose==='dragged' || pose==='celebrate')return pose;
+  if(!grounded)return 'jump';
+  // A pose lock can keep hop active for several frames after touchdown.
+  if(pose==='hop' || pose==='fall')return frame.perchedId?'perch':'idle';
+  if(pose==='idle' || pose==='perch'){
+    if(mood==='grumpy' || mood==='alert')return 'bristle';
+    if(mood==='sleepy')return 'nap';
+  }
+  return pose;
+}
+
+function createPixelPlayback(){
+  let previous:PetFrameSnapshot|undefined;
+  let lastMs=0;
+  let action:PixelCatAction='idle';
+  let index=0;
+  let turn=TURN_FRAMES;
+  let launchSpeed=0;
+  let pat=0;
+  let resting=0;
+  let washCooldown=12*PIXEL_CAT_FPS;
+
+  return (frame:PetFrameSnapshot,now:number,reduced:boolean)=>{
+    const {pose,mood,x,y,vy}=frame;
+    const grounded=frame.grounded??(pose!=='hop' && pose!=='fall' && pose!=='dragged' && pose!=='orb');
+    let next=pixelAction(frame,grounded);
+    const facing=frame.facing<0?-1:1;
+    if(reduced){
+      previous=undefined;
+      return {action:next,frameIndex:STILL_FRAME[next],facing,useLift:false,shadow:grounded};
+    }
+
+    const prev=previous??frame;
+    const reset=!previous || Math.hypot(x-prev.x,y-prev.y)>64 || now-lastMs>500;
+    const ticks=reset?0:Math.max(0,Math.min(100,now-lastMs))*PIXEL_CAT_FPS/1000;
+    const distance=reset?0:Math.abs(x-prev.x);
+    previous=frame;
+    lastMs=now;
+    if(reset){
+      action=next;
+      index=pat=resting=launchSpeed=0;
+      turn=TURN_FRAMES;
+      washCooldown=12*PIXEL_CAT_FPS;
+    }
+
+    const atRest=pose==='idle' || pose==='perch';
+    const petted=mood==='affectionate' && (prev.mood!==mood || (vy<-60 && prev.vy>=0));
+    const proud=mood==='proud' && prev.mood!==mood;
+    if(!atRest)pat=0;
+    else if(!reset && (petted || proud))pat=PIXEL_CAT_FPS;
+    else pat=Math.max(0,pat-ticks);
+    const moving=next==='walk' || next==='run';
+    const idle=pose!=='orb' && (next==='idle' || next==='perch');
+    const canTurn=grounded && (moving || idle || next==='peek');
+    // Mirror the first half of the turn clip. Reverse its progress on a quick second turn.
+    if(!canTurn || pat>0)turn=TURN_FRAMES;
+    else if(!reset && (prev.facing<0)!==(facing<0))turn=TURN_FRAMES-turn;
+    else turn=Math.min(TURN_FRAMES,turn+Math.max(ticks,distance*TURN_FRAMES/(16*PIXEL_SCALE)));
+
+    const calm=idle && atRest && mood==='calm' && !frame.toy && turn===TURN_FRAMES &&
+      Math.abs(frame.vx)<3 && distance<0.5;
+    resting=calm?resting+ticks:0;
+    washCooldown-=ticks;
+    const impact=(frame.landingImpact??0)>(prev.landingImpact??0)+.08;
+    let cursor=action===next?index+ticks:0;
+    if(next==='jump' || (next==='celebrate' && !grounded)){
+      // Vertical velocity drives the pose only. Both windows already follow frame.y.
+      if(reset || prev.grounded || action!==next || (vy<0 && prev.vy>=0))launchSpeed=0;
+      launchSpeed=Math.max(launchSpeed,-vy);
+      const phase=Math.max(-1,Math.min(1,vy/(launchSpeed || 320)));
+      cursor=next==='jump'?Math.min(22,Math.round(16+phase*7)):Math.min(14,Math.round(10+phase*5));
+    }else if(next==='celebrate'){
+      if(!reset && action==='celebrate' && prev.grounded===false)cursor=15;
+      cursor=Math.min(cursor,PIXEL_CAT_FRAMES.celebrate-1);
+    }else if(next==='nap'){
+      // Loop the breathing portion until the engine actually wakes the cat.
+      if(cursor>=75)cursor-=32;
+    }else if(canTurn && (action==='jump' || (!reset && impact))){
+      const landing=action==='jump' && index>=23?index+ticks*(moving?3:1):23;
+      if(landing<PIXEL_CAT_FRAMES.jump){
+        next='jump';
+        cursor=landing;
+      }
+    }else if(turn<TURN_FRAMES){
+      next='turn';
+      cursor=turn;
+    }else if(moving){
+      // The planted foot moves eight source pixels in eight walk or four run frames.
+      const phase=action==='walk' || action==='run'?index/PIXEL_CAT_FRAMES[action]:0;
+      cursor=phase*PIXEL_CAT_FRAMES[next]+distance/(PIXEL_SCALE*(next==='run'?2:1));
+    }else if(action==='nap' && idle && !pat && index>=17 && index+ticks<PIXEL_CAT_FRAMES.nap){
+      next='nap';
+      cursor=Math.max(75,index+ticks);
+    }else if(calm && action==='wash' && index+ticks<PIXEL_CAT_FRAMES.wash){
+      next='wash';
+      cursor=index+ticks;
+    }else if(resting>=2*PIXEL_CAT_FPS && washCooldown<=0){
+      next='wash';
+      washCooldown=30*PIXEL_CAT_FPS;
+      cursor=0;
+    }
+    action=next;
+    index=cursor%PIXEL_CAT_FRAMES[action];
+    const look=action==='idle' || action==='perch';
+    const tracking=frame.toy || Math.abs(frame.eyeOffsetX)>.3 || Math.abs(frame.eyeOffsetY)>.3;
+    const gain=mood==='curious' || mood==='playful'?1.5:1;
+    const gaze=look && (tracking || mood==='focused')
+      ? {x:frame.eyeOffsetX*gain,y:frame.eyeOffsetY*gain}:undefined;
+    return {
+      action,frameIndex:index,facing:action==='turn'?-facing:facing,
+      useLift:grounded && action!=='jump',shadow:grounded,gaze,
+      patFrame:Math.ceil(pat)
+    };
+  };
+}
+
 export function PetSprite(p:PetSpriteProps){
-  const anim=createCatAnimState();
+  const drawCat=createPixelCatRenderer();
+  let playback=createPixelPlayback();
   let lastResetKey=untracked(()=>p.resetKey?.());
   effect(()=>{
     const paused=Boolean(p.paused?.());
     const key=p.resetKey?.();
     if(paused || key!==lastResetKey){
       lastResetKey=key;
-      anim.initialized=false;
+      playback=createPixelPlayback();
     }
   });
 
@@ -356,12 +482,8 @@ export function PetSprite(p:PetSpriteProps){
         const frame=p.frame();
         const dark=colorScheme()==='dark';
         const reduced=Boolean(p.paused?.()) || !canAnimate(p.allowBackground);
-        stepCatAnimState(anim,frame,performance.now(),reduced);
-
-        const ink=color.brandInk;
         const mint=color.brandMint;
         const mintSec=color.brandMintSecondary;
-        const accent=color.accent;
         const morph=Math.max(0,Math.min(1,frame.morph));
         const catAlpha=Math.max(0,Math.min(1,1-morph*1.45));
         const orbAlpha=Math.max(0,Math.min(1,(morph-0.32)/0.68));
@@ -380,45 +502,15 @@ export function PetSprite(p:PetSpriteProps){
           cx.restore();
         }
 
-        const nightRim=frame.auraKind==='night';
-        const palette:CatPalette={
-          ink:dark?'#141b29':'#10141f',
-          inkLit:dark?'#253149':'#21293d',
-          inkDeep:dark?'#0c101a':'#090c14',
-          farInk:dark?'#1b2335':'#1a202e',
-          rimHighlight:nightRim
-            ? withAlpha(mint,0.34)
-            : dark
-              ? withAlpha(mint,0.30)
-              : withAlpha('#e2ecf7',0.24),
-          innerEar:dark?'#25404b':'#253642',
-          mint,
-          mintSec,
-          irisDeep:'#136b5e',
-          irisGlow:'#b4ffec',
-          accent,
-          paper:color.paper,
-          whisker:dark?withAlpha(color.ink,0.52):withAlpha('#1b2232',0.46),
-          dark
-        };
-
-        const rawEquipped=p.accessories?.()??[];
-        const equipped:string[]=[];
-        for(const item of rawEquipped){
-          if(item && !equipped.includes(item))equipped.push(item);
-        }
-
-        drawArticulatedCat(cx,{
-          frame,
-          anim,
+        drawCat(cx,{
+          ...playback(frame,performance.now(),reduced),
           anchorX:ax,
           anchorY:ay,
-          scale:1.18,
-          palette,
-          accessories:equipped,
+          scale:PIXEL_SCALE,
+          dark,
+          accessories:p.accessories?.(),
           languageHint:p.languageHint?.(),
-          reducedMotion:reduced,
-          catAlpha
+          alpha:catAlpha
         });
 
         if(orbAlpha>0.02){
