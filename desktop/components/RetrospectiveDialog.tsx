@@ -8,8 +8,8 @@ import {
   buildRetroRuleDraft,formatMemoryTagsInput,normalizeRepoMemory,parseMemoryTagsInput,
   repoMemoryKindLabel,type RepoMemory,type RepoMemoryKind,type RepoMemoryTab
 } from '../store/repoMemoryStore';
-import {TokenAnalysis,hasPairedFallback,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenCounts,type TokenRole} from './TokenAnalysis';
-import {estimateTokenCost,formatTokenCost,type TokenCostModel} from './TokenCost';
+import {TokenAnalysis,coverageDetail,fmtTokens,hasPairedFallback,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenCounts,type TokenRole} from './TokenAnalysis';
+import {estimateTokenCost,formatTokenCost,type TokenCostModel,type TokenPrices} from './TokenCost';
 import {
   Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
   captionClass,chatType,codeFont,color,createRetainedValue,dialogStyles,elevatedShadow,focusRingClass,formatDuration,hapticImpact,hapticSelection,layoutSpace,mobileMinimalCardSurface,motion,pushToast,space,spring,tabular,typeClass,typeScale,withAlpha,type SemanticTone
@@ -145,16 +145,15 @@ export type RetroData={
   failedCommands:RetroCommandStat[];
 };
 
-type SavedTokenPrices=Record<string,{input:number;cached:number;output:number}>;
 const TOKEN_PRICE_STORAGE_KEY='token-prices-usd/v1';
 
-async function loadSavedTokenPrices():Promise<SavedTokenPrices|null>{
+async function loadSavedTokenPrices():Promise<TokenPrices|null>{
   try{
     const raw=await Storage.getItem(TOKEN_PRICE_STORAGE_KEY);
     if(raw==null)return null;
     const parsed=JSON.parse(raw);
     return parsed && typeof parsed==='object' && !Array.isArray(parsed)
-      ? parsed as SavedTokenPrices
+      ? parsed as TokenPrices
       : null;
   }catch{
     return null;
@@ -214,18 +213,18 @@ export function effectiveSleepMs(d:RetroData):number{
   return Math.max(0,d.sleepMs??d.metrics.sleepMs??d.boardMetrics?.totalSleepMs??0);
 }
 
-function formatCompactTokens(bucket?:RetroTokenBucket|null):string{
-  if(!bucket?.recorded)return '未记录';
-  const n=bucket.total;
-  if(n==null)return '数据不完整';
-  if(n>=1_000_000)return (n/1_000_000).toFixed(2)+'M';
-  if(n>=1000)return (n/1000).toFixed(1)+'k';
-  return String(n);
+function formatCompactTokens(bucket?:RetroTokenBucket|null,detail=''):string{
+  const details=[bucket?.recorded && bucket.total==null?coverageDetail(bucket,true,''):'',detail].filter(Boolean).join('，');
+  const suffix=details?'（'+details+'）':'';
+  if(!bucket?.recorded)return '未记录'+suffix;
+  if(bucket.total!=null)return fmtTokens(bucket.total)+suffix;
+  if(bucket.knownTotal!=null)return '已知 '+fmtTokens(bucket.knownTotal)+'+'+suffix;
+  return '数据不完整'+suffix;
 }
 
-function formatCountedTokens(bucket:RetroTokenBucket|null|undefined,count:number):string{
-  if(!bucket?.recorded)return count>0?'未记录':'0';
-  return formatCompactTokens(bucket);
+function formatCountedTokens(bucket:RetroTokenBucket|null|undefined,count:number,detail=''):string{
+  if(!bucket?.recorded)return (count>0?'未记录':'0')+(detail?'（'+detail+'）':'');
+  return formatCompactTokens(bucket,detail);
 }
 
 function formatPercentRate(rate:number|null|undefined):string{
@@ -243,7 +242,7 @@ function formatBucketCacheHit(bucket?:RetroTokenBucket|null):string{
 
 export function estimateBucketCost(
   bucket:RetroTokenBucket|null|undefined,
-  prices:SavedTokenPrices|null
+  prices:TokenPrices|null
 ):string|null{
   if(!prices || !Object.keys(prices).length || !bucket?.byModel?.length)return null;
   const estimate=estimateTokenCost(bucket.byModel,prices);
@@ -308,7 +307,7 @@ function commandSummary(m:RetroData['metrics']){
     (m.declinedCommandCount==null?'':`，拒绝 ${m.declinedCommandCount} 条`);
 }
 
-export function buildRetroMarkdown(d:RetroData,prices:SavedTokenPrices|null=null):string{
+export function buildRetroMarkdown(d:RetroData,prices:TokenPrices|null=null):string{
   const m=d.metrics;
   const sleepMs=effectiveSleepMs(d);
   const sleepOnlyWallMs=m.sleepOnlyWallMs??0;
@@ -329,11 +328,14 @@ export function buildRetroMarkdown(d:RetroData,prices:SavedTokenPrices|null=null
     lines.push('','## 工作区模式分布');
     for(const ws of workspaces){
       const costText=estimateBucketCost(ws.tokens,prices);
+      const tokenText=formatCompactTokens(
+        ws.tokens,
+        hasPairedFallback(ws.tokens)?`配对命中 ${formatPercentRate(ws.tokens.pairedCacheHitRate)}`:''
+      );
       lines.push(
         `- ${workspaceLabel(ws.workspace)}：${ws.succeededTasks}/${ws.taskCount} 成功（${formatPercentRate(ws.successRate)}） | 活跃 ${formatDuration(ws.activeMs)}`
         +(ws.sleepMs>0?` | 休眠 ${formatDuration(ws.sleepMs)}`:'')
-        +` | Token ${formatCompactTokens(ws.tokens)}`
-        +(hasPairedFallback(ws.tokens)?`（配对命中 ${formatPercentRate(ws.tokens.pairedCacheHitRate)}）`:'')
+        +` | Token ${tokenText}`
         +(costText?` | 估算费用 ${costText}`:'')
       );
     }
@@ -378,8 +380,7 @@ export function buildRetroMarkdown(d:RetroData,prices:SavedTokenPrices|null=null
       const forkCost=estimateBucketCost(rm.forkTokens,prices);
       const forkHit=formatBucketCacheHit(rm.forkTokens);
       lines.push(
-        `- 派生任务 Token：${formatCountedTokens(rm.forkTokens,forkCount)}`
-        +(forkHit?`（${forkHit}）`:'')
+        `- 派生任务 Token：${formatCountedTokens(rm.forkTokens,forkCount,forkHit)}`
         +(forkCost?` | 估算费用 ${forkCost}`:'')
       );
     }
@@ -535,7 +536,7 @@ function MetricTag(p:{label:string;tone?:'muted'|'warning'|'danger'|'lead'}){
   </View>;
 }
 
-function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()=>SavedTokenPrices|null;compact:()=>boolean}){
+function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()=>TokenPrices|null;compact:()=>boolean}){
   return <If when={p.items().length>0}>
     <View testID="retro-workspace-breakdown" class={cardClass(p.compact(),layoutSpace.cardGap)} style={cardStyle(p.compact())}>
       <View class="flex-row flex-wrap items-center justify-between gap-2">
@@ -573,7 +574,7 @@ function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()
   </If>;
 }
 
-function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>SavedTokenPrices|null;compact:()=>boolean}){
+function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>TokenPrices|null;compact:()=>boolean}){
   const board=computed(()=>{
     const bm=p.data().boardMetrics;
     return hasBoardActivity(bm)?bm!:null;
@@ -661,8 +662,7 @@ function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>SavedTokenP
           const rolloverTokenLine=computed(()=>{
             const cur=rm();
             if(cur.totalCount<=0 && !cur.tokens?.recorded)return '未触发上下文重开';
-            return '重开 Token 成本 '+formatCountedTokens(cur.tokens,cur.totalCount)
-              +(totalCost()?'（估算 '+totalCost()+'）':'')
+            return '重开 Token 成本 '+formatCountedTokens(cur.tokens,cur.totalCount,totalCost()?'估算 '+totalCost():'')
               +' · 主动重开 '+formatCountedTokens(cur.proactiveTokens,cur.proactiveCount)
               +' / 超限恢复 '+formatCountedTokens(cur.compactRecoveryTokens,cur.compactRecoveryCount);
           });
@@ -672,7 +672,7 @@ function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>SavedTokenP
             const cost=forkCost();
             const hit=formatBucketCacheHit(cur.forkTokens);
             const details=[cost?'估算 '+cost:'',hit].filter(Boolean).join('，');
-            return '派生任务 Token '+formatCountedTokens(cur.forkTokens,count)+(details?'（'+details+'）':'');
+            return '派生任务 Token '+formatCountedTokens(cur.forkTokens,count,details);
           });
           const hasTags=computed(()=>
             (rm().workerProactiveCount??0)>0
@@ -725,17 +725,22 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
   const activeMs=()=>m().activeWallMs??m().wallMs;
   const sleepMs=()=>effectiveSleepMs(p.data());
   const sleepOnlyWallMs=()=>m().sleepOnlyWallMs??0;
-  const savedPrices=signal<SavedTokenPrices|null>(null);
+  const savedPrices=signal<TokenPrices|null>(null);
   let disposed=false;
+  let pricesTouched=false;
   cleanup(()=>{disposed=true;});
   effect(()=>{
     queueMicrotask(()=>{
       if(disposed)return;
       void loadSavedTokenPrices().then(parsed=>{
-        if(!disposed && parsed)savedPrices.set(parsed);
+        if(!disposed && !pricesTouched && parsed)savedPrices.set(parsed);
       });
     });
   });
+  function handlePricesChange(next:TokenPrices){
+    pricesTouched=true;
+    savedPrices.set(next);
+  }
 
   const activeWorkspaces=computed(()=>activeWorkspaceBreakdown(p.data()));
   const totalSpanMs=computed(()=>{
@@ -797,7 +802,7 @@ function OverviewTab(p:{data:()=>RetroData;compact:()=>boolean}){
       <MetricCard compact={p.compact()} label="Token 与缓存" value={tokens().value} sub={tokens().sub}/>
     </View>
 
-    <TokenAnalysis tokens={()=>m().tokens} compact={p.compact}/>
+    <TokenAnalysis tokens={()=>m().tokens} compact={p.compact} onPricesChange={handlePricesChange}/>
 
     <WorkspaceBreakdownCard items={activeWorkspaces} prices={savedPrices} compact={p.compact}/>
 

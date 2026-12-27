@@ -116,6 +116,13 @@ struct Stream {
     last_sent: Option<(Instant, usize)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContextUsageSnapshot {
+    used: u64,
+    size: u64,
+    thread_total: Option<[Option<u64>; 3]>,
+}
+
 pub(crate) struct CodexTurn<'a> {
     thread: &'a str,
     turn: &'a str,
@@ -127,8 +134,8 @@ pub(crate) struct CodexTurn<'a> {
     plan: String,
     answer: Option<(String, String)>,
     unphased: Option<(String, String)>,
-    usage: Option<Value>,
-    context_usage: Option<(u64, u64)>,
+    usage: Option<[Option<u64>; 3]>,
+    context_usage: Option<ContextUsageSnapshot>,
     received: bool,
     terminal: bool,
 }
@@ -237,24 +244,36 @@ impl<'a> CodexTurn<'a> {
             "thread/tokenUsage/updated" => {
                 let usage = &p["tokenUsage"];
                 let total = &usage["total"];
-                let input = total["inputTokens"].as_u64();
-                let cached = total["cachedInputTokens"].as_u64();
-                let output = total["outputTokens"].as_u64();
-                // Partial thread snapshots need a per-counter baseline before they can be logged.
-                let kind = if input.is_some() && cached.is_some() && output.is_some() {
-                    "usage"
-                } else {
-                    "usage_partial"
-                };
-                self.usage =
-                    Some(json!({"kind":kind,"input":input,"cached":cached,"output":output}));
+                let counts = [
+                    total["inputTokens"].as_u64(),
+                    total["cachedInputTokens"].as_u64(),
+                    total["outputTokens"].as_u64(),
+                ];
+                self.usage = Some(counts);
+                let thread_total = counts.iter().any(Option::is_some).then_some(counts);
                 if let (Some(used), Some(size)) = (
                     usage["last"]["totalTokens"].as_u64(),
                     usage["modelContextWindow"].as_u64().filter(|n| *n > 0),
-                ) && self.context_usage != Some((used, size))
-                {
-                    self.context_usage = Some((used, size));
-                    emit(json!({"kind":"context_usage","used":used,"size":size}));
+                ) {
+                    let snapshot = ContextUsageSnapshot {
+                        used,
+                        size,
+                        thread_total,
+                    };
+                    if self.context_usage != Some(snapshot) {
+                        self.context_usage = Some(snapshot);
+                        let mut event = json!({"kind":"context_usage","used":used,"size":size});
+                        if let Some([input, cached, output]) = thread_total {
+                            event["thread"] = json!(self.thread);
+                            event["turnId"] = json!(self.turn);
+                            event["threadTotal"] = json!({
+                                "input": input,
+                                "cached": cached,
+                                "output": output,
+                            });
+                        }
+                        emit(event);
+                    }
                 }
             }
             "error" if p["willRetry"] != true => {
@@ -310,8 +329,21 @@ impl<'a> CodexTurn<'a> {
                 emit(event.progress(&op, duration, Some(CommandOutcome::Cancelled)));
             }
         }
-        if let Some(usage) = self.usage.take() {
-            emit(usage);
+        if let Some([input, cached, output]) = self.usage.take() {
+            // Partial thread snapshots need a per-counter baseline before they can be logged.
+            let kind = if input.is_some() && cached.is_some() && output.is_some() {
+                "usage"
+            } else {
+                "usage_partial"
+            };
+            emit(json!({
+                "kind": kind,
+                "thread": self.thread,
+                "turnId": self.turn,
+                "input": input,
+                "cached": cached,
+                "output": output,
+            }));
         }
         emit(json!({"kind":"turn_status","thread":self.thread,"turnId":self.turn,"status":status}));
     }

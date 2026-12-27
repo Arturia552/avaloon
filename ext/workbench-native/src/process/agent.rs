@@ -78,11 +78,39 @@ pub struct Invocation<'a> {
     pub images: &'a [String],
 }
 
+pub(crate) fn has_usage_counts(event: &Value) -> bool {
+    ["input", "cached", "output"]
+        .iter()
+        .any(|key| event[key].is_u64())
+}
+
+pub(crate) fn is_activity_event(event: &Value) -> bool {
+    matches!(
+        event["kind"].as_str(),
+        Some(
+            "command"
+                | "tool"
+                | "search"
+                | "subagent_call"
+                | "subagent"
+                | "files"
+                | "file_change"
+                | "final_answer"
+                | "partial_answer"
+                | "commentary"
+                | "reasoning"
+                | "plan"
+                | "summary"
+        )
+    )
+}
+
 pub(crate) struct UsageNormalizer {
     cli: Cli,
     provider: &'static str,
     model: Option<String>,
     codex_thread: Option<String>,
+    codex_turn_id: Option<String>,
     codex_base: [Option<u64>; 3],
 }
 
@@ -96,6 +124,22 @@ impl UsageNormalizer {
         Some(Self::from_cli_and_model(cli, stored.model.as_deref()))
     }
 
+    pub(crate) fn is_metering_event(event: &Value) -> bool {
+        matches!(
+            event["kind"].as_str(),
+            Some(
+                "usage_request"
+                    | "session_config"
+                    | "turn_received"
+                    | "thread"
+                    | "context_usage"
+                    | "usage"
+                    | "usage_partial"
+                    | "turn_status"
+            )
+        )
+    }
+
     fn from_cli_and_model(cli: Cli, model: Option<&str>) -> Self {
         let provider = match cli {
             Cli::Codex => "codex",
@@ -106,6 +150,7 @@ impl UsageNormalizer {
             provider,
             model: normalize_agy_model_key(model),
             codex_thread: None,
+            codex_turn_id: None,
             codex_base: [Some(0), Some(0), Some(0)],
         }
     }
@@ -123,14 +168,47 @@ impl UsageNormalizer {
         };
         if changed {
             self.codex_base = [Some(0), Some(0), Some(0)];
+            self.codex_turn_id = None;
         }
         if self.codex_thread.as_deref() != Some(thread) {
             self.codex_thread = Some(thread.to_owned());
         }
     }
 
-    fn stamp(&self, event: &Value) -> Value {
-        let mut cleaned = event.clone();
+    fn observe_codex_turn(&mut self, event: &Value) {
+        if self.cli != Cli::Codex {
+            return;
+        }
+        if let Some(turn_id) = event["turnId"].as_str().filter(|id| !id.is_empty())
+            && self.codex_turn_id.as_deref() != Some(turn_id)
+        {
+            self.codex_turn_id = Some(turn_id.to_owned());
+        }
+    }
+
+    fn observe_metadata(&mut self, kind: &str, event: &Value) {
+        match kind {
+            "usage_request" | "session_config" => {
+                if let Some(model) = trim_explicit_model(event["model"].as_str())
+                    && self.model.as_deref() != Some(model)
+                {
+                    self.model = Some(model.to_owned());
+                }
+            }
+            "thread" => self.observe_codex_thread(event, true),
+            "turn_received" | "context_usage" => {
+                self.observe_codex_thread(event, false);
+                self.observe_codex_turn(event);
+            }
+            "turn_status" => {
+                self.observe_codex_thread(event, false);
+                self.codex_turn_id = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn stamp(&self, mut cleaned: Value) -> Value {
         if let Some(obj) = cleaned.as_object_mut() {
             obj.remove("update");
             if obj.get("provider").is_none_or(Value::is_null) {
@@ -147,37 +225,39 @@ impl UsageNormalizer {
         cleaned
     }
 
-    pub(crate) fn normalize(&mut self, event: &Value) -> Option<Value> {
+    pub(crate) fn normalize(&mut self, event: Value) -> Option<Value> {
         match event["kind"].as_str() {
-            Some("usage_request" | "session_config") => {
-                if let Some(model) = trim_explicit_model(event["model"].as_str())
-                    && self.model.as_deref() != Some(model)
-                {
-                    self.model = Some(model.to_owned());
-                }
+            Some(kind @ ("usage_request" | "session_config" | "turn_received")) => {
+                self.observe_metadata(kind, &event);
                 None
             }
-            Some("turn_received") => {
-                self.observe_codex_thread(event, false);
-                None
-            }
-            Some("thread") => {
-                self.observe_codex_thread(event, true);
-                Some(self.stamp(event))
-            }
-            Some("context_usage") => Some(self.stamp(event)),
-            Some("turn_status") => {
-                self.observe_codex_thread(event, false);
+            Some(kind @ ("thread" | "context_usage" | "turn_status")) => {
+                self.observe_metadata(kind, &event);
                 Some(self.stamp(event))
             }
             Some("usage" | "usage_partial") => {
+                self.observe_codex_thread(&event, false);
+                self.observe_codex_turn(&event);
                 let mut out = self.stamp(event);
                 out["kind"] = json!("usage");
                 let eff_provider = out["provider"].as_str().unwrap_or(self.provider);
                 if eff_provider == "codex" {
+                    for (key, value) in [
+                        ("thread", self.codex_thread.as_deref()),
+                        ("turnId", self.codex_turn_id.as_deref()),
+                    ] {
+                        if out
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                            && let Some(val) = value
+                        {
+                            out[key] = json!(val);
+                        }
+                    }
                     if out["tokenSource"].is_null() {
                         for (idx, key) in ["input", "cached", "output"].iter().enumerate() {
-                            let cur = event[key].as_u64();
+                            let cur = out[*key].as_u64();
                             let delta = cur
                                 .zip(self.codex_base[idx])
                                 .and_then(|(n, b)| n.checked_sub(b));
@@ -186,6 +266,7 @@ impl UsageNormalizer {
                         }
                         out["tokenSource"] = json!("thread_delta");
                     }
+                    self.codex_turn_id = None;
                 } else if out["tokenSource"].is_null() {
                     out["tokenSource"] = json!("response");
                 }
@@ -193,6 +274,90 @@ impl UsageNormalizer {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn normalize_counted_usage(
+        &mut self,
+        event: Value,
+        purpose: &str,
+    ) -> Option<Value> {
+        let kind = event["kind"].as_str()?;
+        if matches!(kind, "usage" | "usage_partial") {
+            let mut normalized = self.normalize(event)?;
+            if !has_usage_counts(&normalized) {
+                return None;
+            }
+            normalized["purpose"] = json!(purpose);
+            Some(normalized)
+        } else {
+            self.observe_metadata(kind, &event);
+            None
+        }
+    }
+}
+
+pub(crate) struct UsageCapture {
+    normalizer: Option<UsageNormalizer>,
+    events: Vec<Value>,
+    context_usage_idx: Option<usize>,
+    has_valid_usage: bool,
+}
+
+impl UsageCapture {
+    pub(crate) fn new() -> Self {
+        Self {
+            normalizer: None,
+            events: Vec::new(),
+            context_usage_idx: None,
+            has_valid_usage: false,
+        }
+    }
+
+    pub(crate) fn from_agent_config(stored: &crate::AgentConfig) -> Self {
+        Self {
+            normalizer: UsageNormalizer::from_agent_config(stored),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn observe_raw(&mut self, event: Value) -> Option<Value> {
+        if !UsageNormalizer::is_metering_event(&event) {
+            return Some(event);
+        }
+        if let Some(norm) = self.normalizer.as_mut()
+            && let Some(metering) = norm.normalize(event)
+        {
+            self.push(metering);
+        }
+        None
+    }
+
+    pub(crate) fn push(&mut self, event: Value) {
+        if event["kind"] == "context_usage" {
+            if let Some(idx) = self.context_usage_idx {
+                self.events[idx] = event;
+            } else {
+                self.context_usage_idx = Some(self.events.len());
+                self.events.push(event);
+            }
+        } else {
+            if event["kind"] == "usage" && has_usage_counts(&event) {
+                self.has_valid_usage = true;
+            }
+            self.events.push(event);
+        }
+    }
+
+    pub(crate) fn should_persist(&self, succeeded: bool, cancelled: bool) -> bool {
+        self.has_valid_usage || (!cancelled && succeeded && !self.events.is_empty())
+    }
+
+    pub(crate) fn events(&self) -> &[Value] {
+        &self.events
+    }
+
+    pub(crate) fn into_events(self) -> Vec<Value> {
+        self.events
     }
 }
 
@@ -398,7 +563,7 @@ pub(super) const AGY_OPTIONS_TTL: Duration = Duration::from_secs(300);
 const AGY_LOWEST_EFFORT_TTL: Duration = AGY_OPTIONS_TTL;
 const PREDICT_EFFORT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn trim_explicit_model(model: Option<&str>) -> Option<&str> {
+pub(crate) fn trim_explicit_model(model: Option<&str>) -> Option<&str> {
     model
         .map(str::trim)
         .filter(|&m| !m.is_empty() && m != "default")
@@ -911,7 +1076,7 @@ impl Agent {
         };
         let mut normalizer = UsageNormalizer::new(&config);
         let emit_raw = |raw: Value| {
-            if let Some(ev) = normalizer.normalize(&raw) {
+            if let Some(ev) = normalizer.normalize(raw) {
                 on_event(ev);
             }
         };
@@ -1094,10 +1259,13 @@ impl Agent {
             None,
             cancel,
             |event| {
-                if let Some(norm) = normalizer.as_mut()
-                    && let Some(metering_event) = norm.normalize(&event)
-                {
-                    on_event(metering_event);
+                if UsageNormalizer::is_metering_event(&event) {
+                    if let Some(norm) = normalizer.as_mut()
+                        && let Some(metering_event) = norm.normalize(event)
+                    {
+                        on_event(metering_event);
+                    }
+                    return;
                 }
                 if step_error.is_err() {
                     return;

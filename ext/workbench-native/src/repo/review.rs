@@ -555,7 +555,8 @@ pub(super) fn spawn_advisory(
                     .with_limits(st.board_limits()),
             )?;
             let review_attempt = format!("review:{version}");
-            let text = st.agent.review_with_events(
+            let mut capture = process::UsageCapture::new();
+            let review_res = st.agent.review_with_events(
                 reviewer,
                 &dir,
                 &base,
@@ -575,12 +576,21 @@ pub(super) fn spawn_advisory(
                 |event| {
                     if matches!(
                         event["kind"].as_str(),
-                        Some("usage" | "context_usage" | "turn_status" | "thread")
+                        Some("context_usage" | "usage" | "turn_status" | "thread")
                     ) {
-                        let _ = log_agent_event(&st, &root, &session_id, &review_attempt, &event);
+                        capture.push(event);
                     }
                 },
-            )?;
+            );
+            if capture.should_persist(review_res.is_ok(), cancel.is_cancelled()) {
+                let _ = st.write_silent(|db| {
+                    for ev in capture.events() {
+                        log(db, &session_id, None, Some(&review_attempt), ev)?;
+                    }
+                    Ok(())
+                });
+            }
+            let text = review_res?;
             drop(board_guard);
             project::check_candidate(&dir, &sha, &cancel)?;
             findings(&text, &version, &dir)

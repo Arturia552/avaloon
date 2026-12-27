@@ -30,7 +30,8 @@ pub use agent::{
 };
 #[allow(unused_imports)]
 pub(crate) use agent::{
-    AgentSelection, SessionPurpose, UsageNormalizer, probe_antigravity_status, probe_command,
+    AgentSelection, SessionPurpose, UsageCapture, UsageNormalizer, has_usage_counts,
+    is_activity_event, probe_antigravity_status, probe_command, trim_explicit_model,
     uses_system_prompt,
 };
 #[cfg(test)]

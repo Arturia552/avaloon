@@ -1750,11 +1750,32 @@ pub(super) fn candidate(
                 requests: &requests,
                 tasks: &tasks,
             });
-            let answer = st.agent.call(agents.lead, process::Invocation {
-                dir: &dir, system_prompt: None, prompt: &prompt, schema: Some(&schema::<TestReview>()?), images: &[],
-            }, &cancel, |event| {
-                let _ = log_agent_event(&st, &root, &s, &build_attempt, &event);
-            })?;
+            let mut capture = process::UsageCapture::from_agent_config(&agents.lead);
+            let answer_res = st.agent.call(
+                agents.lead,
+                process::Invocation {
+                    dir: &dir,
+                    system_prompt: None,
+                    prompt: &prompt,
+                    schema: Some(&schema::<TestReview>()?),
+                    images: &[],
+                },
+                &cancel,
+                |event| {
+                    if let Some(event) = capture.observe_raw(event) {
+                        let _ = log_agent_event(&st, &root, &s, &build_attempt, &event);
+                    }
+                },
+            );
+            if capture.should_persist(answer_res.is_ok(), cancel.is_cancelled()) {
+                let _ = st.write_silent(|db| {
+                    for ev in capture.events() {
+                        log(db, &s, None, Some(&build_attempt), ev)?;
+                    }
+                    Ok(())
+                });
+            }
+            let answer = answer_res?;
             ensure!(!cancel.is_cancelled(), "候选已替换");
             apply_test_review(&dir, head, serde_json::from_str(&answer)?, &cancel)
         };

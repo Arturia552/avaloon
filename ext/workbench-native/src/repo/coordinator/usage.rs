@@ -1,6 +1,6 @@
 use crate::{
     AgentConfig,
-    process::{AgentSession, Cancellation, Invocation},
+    process::{AgentSession, Cancellation, Invocation, has_usage_counts, is_activity_event},
     repo::log,
 };
 use anyhow::Result;
@@ -26,7 +26,6 @@ pub(super) enum CallMeta {
     Capsule {
         native: bool,
     },
-    Router,
 }
 
 pub(super) fn outcome<T>(result: &Result<T>, cancel: &Cancellation) -> &'static str {
@@ -43,6 +42,7 @@ pub(super) struct Meter {
     call: Value,
     started: Instant,
     tools: HashSet<String>,
+    has_activity: bool,
 }
 
 impl Meter {
@@ -72,6 +72,7 @@ impl Meter {
             }),
             started: Instant::now(),
             tools: HashSet::new(),
+            has_activity: false,
         }
     }
 
@@ -82,18 +83,31 @@ impl Meter {
         self
     }
 
+    fn observe_turn_identity(&mut self, event: &Value) {
+        for key in ["thread", "turnId"] {
+            if event[key].is_string() {
+                self.call[key] = event[key].clone();
+            }
+        }
+    }
+
     pub(super) fn observe(&mut self, event: &Value, emit: &mut impl FnMut(&Value)) {
+        if is_activity_event(event) {
+            self.has_activity = true;
+        }
         match event["kind"].as_str() {
             Some("usage_request") if event["correctionBytes"].is_u64() => {
                 emit(&self.finish("invalid_reply"));
                 self.started = Instant::now();
                 self.tools.clear();
+                self.has_activity = false;
                 self.call["promptBytes"] = json!({"correction":event["correctionBytes"]});
                 for key in ["input", "cached", "output", "contextUsage", "tokenSource"] {
                     self.call[key] = Value::Null;
                 }
                 if let Some(obj) = self.call.as_object_mut() {
                     obj.remove("inputIncludesCache");
+                    obj.remove("threadTotal");
                 }
                 return;
             }
@@ -111,11 +125,7 @@ impl Meter {
                 }
             }
             Some("thread" | "turn_received" | "turn_status") => {
-                for key in ["thread", "turnId"] {
-                    if event[key].is_string() {
-                        self.call[key] = event[key].clone();
-                    }
-                }
+                self.observe_turn_identity(event);
                 if event["status"] == "interrupted" {
                     self.call["outcome"] = json!("interrupted");
                 }
@@ -126,6 +136,7 @@ impl Meter {
                 }
             }
             Some("context_usage") => {
+                self.observe_turn_identity(event);
                 let source = if self.call["provider"] == "codex" {
                     "estimated"
                 } else {
@@ -139,6 +150,7 @@ impl Meter {
                 }
             }
             Some("usage" | "usage_partial") => {
+                self.observe_turn_identity(event);
                 self.call["tokenSource"] = if self.call["provider"] == "codex" {
                     json!("thread_delta")
                 } else {
@@ -172,6 +184,27 @@ impl Meter {
             };
         if call["outcome"].is_null() || outcome == "cancelled" {
             call["outcome"] = json!(outcome);
+        }
+        if call["provider"] == "codex"
+            && !has_usage_counts(&call)
+            && let Some(counts) = call
+                .get("threadTotal")
+                .filter(|v| v.is_object())
+                .map(|thread_total| COUNTERS.map(|key| thread_total[key].as_u64()))
+                .filter(|counts| counts.iter().any(Option::is_some))
+        {
+            for (key, value) in COUNTERS.into_iter().zip(counts) {
+                call[key] = json!(value);
+            }
+            call["tokenSource"] = json!("thread_delta_snapshot");
+            call["usageSnapshot"] = json!(true);
+        }
+        if matches!(call["outcome"].as_str(), Some("cancelled" | "interrupted"))
+            && !has_usage_counts(&call)
+            && call["contextUsage"].is_null()
+            && !self.has_activity
+        {
+            call["noUsage"] = json!(true);
         }
         call
     }
@@ -226,11 +259,6 @@ pub(super) fn record_call(
             } else {
                 call["purpose"] = json!("capsule");
             }
-        }
-        CallMeta::Router => {
-            call["protocolVersion"] = json!("router-v1");
-            call["syncMode"] = json!("ephemeral");
-            call["purpose"] = json!("router");
         }
     }
     if call["provider"] == "codex" {

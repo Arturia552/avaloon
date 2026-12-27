@@ -360,7 +360,8 @@ impl Simplification {
         let commands = crate::validation::WorkerCommands::prepare(dir, base, cancel)?;
         let prompt =
             build_simplification_prompt(&[dir, root], base, head, commands.nsh_restrictions)?;
-        st.agent.run_session(
+        let mut capture = process::UsageCapture::from_agent_config(&agents.worker);
+        let run_res = st.agent.run_session(
             agents.worker,
             process::Invocation {
                 dir,
@@ -374,9 +375,20 @@ impl Simplification {
             process::SessionPurpose::Simplify,
             cancel,
             |event| {
-                let _ = log_agent_event(st, &d.root, &d.session, &d.attempt, &event);
+                if let Some(event) = capture.observe_raw(event) {
+                    let _ = log_agent_event(st, &d.root, &d.session, &d.attempt, &event);
+                }
             },
-        )?;
+        );
+        if capture.should_persist(run_res.is_ok(), cancel.is_cancelled()) {
+            let _ = st.write_silent(|db| {
+                for ev in capture.events() {
+                    log(db, &d.session, None, Some(&d.attempt), ev)?;
+                }
+                Ok(())
+            });
+        }
+        run_res?;
         ensure!(
             git(&["rev-parse", "HEAD"])? == head,
             "简化工作区 HEAD 已改变"

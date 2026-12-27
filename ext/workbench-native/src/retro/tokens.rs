@@ -1,6 +1,56 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordKind {
+    Final,
+    Snapshot,
+}
+
+#[derive(Clone, Copy)]
+struct TokenSample {
+    input: Option<u64>,
+    cached: Option<u64>,
+    output: Option<u64>,
+    kind: RecordKind,
+}
+
+impl TokenSample {
+    fn has_any(self) -> bool {
+        self.input.is_some() || self.cached.is_some() || self.output.is_some()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordSource {
+    CoordinatorCall { snapshot: bool },
+    CoordinatorAnalysis,
+    Usage,
+    ContextSnapshot,
+    Missing,
+    CancelledNoUsage,
+}
+
+impl RecordSource {
+    fn timeline_source(self) -> &'static str {
+        match self {
+            Self::CoordinatorCall { snapshot: true } | Self::ContextSnapshot => "usage_snapshot",
+            Self::CoordinatorCall { snapshot: false } => "coordinator_call",
+            Self::CoordinatorAnalysis => "coordinator_analysis",
+            Self::Usage => "usage",
+            Self::Missing => "missing",
+            Self::CancelledNoUsage => unreachable!("cancelled_no_usage is skipped before emission"),
+        }
+    }
+
+    fn is_snapshot(self) -> bool {
+        matches!(
+            self,
+            Self::CoordinatorCall { snapshot: true } | Self::ContextSnapshot
+        )
+    }
+}
+
 #[derive(Default)]
 struct Counter {
     present: usize,
@@ -20,8 +70,9 @@ impl Counter {
         }
     }
 
-    fn complete(&self, records: usize) -> Option<u64> {
-        (records != 0 && self.present == records && !self.overflow).then_some(self.sum)
+    fn complete(&self, records: usize, has_snapshot: bool) -> Option<u64> {
+        (records != 0 && !has_snapshot && self.present == records && !self.overflow)
+            .then_some(self.sum)
     }
 
     fn known(&self) -> Option<u64> {
@@ -59,7 +110,8 @@ impl PairedCache {
 #[derive(Default)]
 struct Totals {
     records: usize,
-    recorded: bool,
+    recorded_records: usize,
+    snapshot_records: usize,
     input: Counter,
     cached: Counter,
     output: Counter,
@@ -77,6 +129,8 @@ pub(super) fn auxiliary_role(attempt: &str) -> Option<&'static str> {
         Some("predict")
     } else if attempt.starts_with("pet:") {
         Some("pet")
+    } else if attempt.starts_with("router:") {
+        Some("router")
     } else {
         None
     }
@@ -99,21 +153,46 @@ pub(super) fn system_attempt_role(
 }
 
 impl Totals {
-    fn add(&mut self, input: Option<u64>, cached: Option<u64>, output: Option<u64>) {
+    fn recorded(&self) -> bool {
+        self.recorded_records > 0
+    }
+
+    fn add(&mut self, sample: TokenSample) {
         self.records += 1;
-        self.recorded |= input.is_some() || cached.is_some() || output.is_some();
-        self.input.add(input);
-        self.cached.add(cached);
-        self.output.add(output);
-        self.paired.add(input, cached);
+        if sample.has_any() {
+            self.recorded_records += 1;
+            if sample.kind == RecordKind::Snapshot {
+                self.snapshot_records += 1;
+            }
+        }
+        self.input.add(sample.input);
+        self.cached.add(sample.cached);
+        self.output.add(sample.output);
+        self.paired.add(sample.input, sample.cached);
+    }
+
+    fn known_total(&self) -> Option<u64> {
+        if self.input.overflow || self.output.overflow {
+            return None;
+        }
+        match (self.input.known(), self.output.known()) {
+            (Some(i), Some(o)) => i.checked_add(o),
+            (Some(i), None) => Some(i),
+            (None, Some(o)) => Some(o),
+            (None, None) => None,
+        }
     }
 
     fn fields(&self, mut row: Value) -> Value {
-        let input = self.input.complete(self.records);
-        let cached = self.cached.complete(self.records);
-        let output = self.output.complete(self.records);
+        let has_snapshot = self.snapshot_records > 0;
+        let input = self.input.complete(self.records, has_snapshot);
+        let cached = self.cached.complete(self.records, has_snapshot);
+        let output = self.output.complete(self.records, has_snapshot);
         row["records"] = json!(self.records);
-        row["recorded"] = json!(self.recorded);
+        row["recorded"] = json!(self.recorded());
+        row["recordedRecords"] = json!(self.recorded_records);
+        row["missingRecords"] = json!(self.records - self.recorded_records);
+        row["snapshotRecords"] = json!(self.snapshot_records);
         row["input"] = json!(input);
         row["cached"] = json!(cached);
         row["output"] = json!(output);
@@ -121,8 +200,13 @@ impl Totals {
         row["uncached"] = json!(input.zip(cached).and_then(|(i, c)| i.checked_sub(c)));
         row["cacheHitRate"] = json!(input.zip(cached).and_then(|(i, c)| hit_rate(c, i)));
         row["pairedCacheHitRate"] = json!(self.paired.hit_rate());
+        row["knownInput"] = json!(self.input.known());
         row["knownCached"] = json!(self.cached.known());
+        row["knownOutput"] = json!(self.output.known());
+        row["knownTotal"] = json!(self.known_total());
+        row["inputRecords"] = json!(self.input.present);
         row["cachedRecords"] = json!(self.cached.present);
+        row["outputRecords"] = json!(self.output.present);
         row
     }
 }
@@ -134,19 +218,12 @@ struct ModelBucket<'a> {
 }
 
 impl<'a> ModelBucket<'a> {
-    fn add(
-        &mut self,
-        provider: Option<&'a str>,
-        model: Option<&'a str>,
-        input: Option<u64>,
-        cached: Option<u64>,
-        output: Option<u64>,
-    ) {
-        self.totals.add(input, cached, output);
+    fn add(&mut self, provider: Option<&'a str>, model: Option<&'a str>, sample: TokenSample) {
+        self.totals.add(sample);
         self.by_model
             .entry((provider, model))
             .or_default()
-            .add(input, cached, output);
+            .add(sample);
     }
 
     fn to_value(&self) -> Value {
@@ -176,18 +253,15 @@ impl<'a> RolloverBuckets<'a> {
         trigger: RolloverTrigger,
         provider: Option<&'a str>,
         model: Option<&'a str>,
-        input: Option<u64>,
-        cached: Option<u64>,
-        output: Option<u64>,
+        sample: TokenSample,
     ) {
-        self.total.add(provider, model, input, cached, output);
+        self.total.add(provider, model, sample);
         match trigger {
             RolloverTrigger::Proactive => {
-                self.proactive.add(provider, model, input, cached, output);
+                self.proactive.add(provider, model, sample);
             }
             RolloverTrigger::CompactRecovery => {
-                self.compact_recovery
-                    .add(provider, model, input, cached, output);
+                self.compact_recovery.add(provider, model, sample);
             }
         }
     }
@@ -203,56 +277,175 @@ enum RolloverTrigger {
     CompactRecovery,
 }
 
+fn context_usage_snapshot(event: &Value) -> Option<&Value> {
+    event
+        .get("usageSnapshot")
+        .filter(|v| v.is_object() && crate::process::has_usage_counts(v))
+}
+
+fn is_auxiliary_usage(row: &Value) -> bool {
+    matches!(
+        row["event"]["purpose"].as_str(),
+        Some("merge" | "merge_resolve" | "merge_review" | "commit_correction")
+    )
+}
+
+fn row_turn_key(row: &Value) -> Option<(&str, &str)> {
+    let ev = &row["event"];
+    Some((ev["thread"].as_str()?, ev["turnId"].as_str()?))
+}
+
+fn is_non_antigravity_usage(row: &Value) -> bool {
+    let ev = &row["event"];
+    let explicit_provider = ev["provider"].as_str().or(row["provider"].as_str());
+    let explicit_token_source = ev["tokenSource"].as_str();
+    explicit_provider != Some("antigravity") && explicit_token_source != Some("response")
+}
+
+fn usage_covers_context(usage: &Value, ctx: &Value) -> bool {
+    let after_or_same = usage["id"]
+        .as_i64()
+        .zip(ctx["id"].as_i64())
+        .is_some_and(|(u_id, c_id)| u_id >= c_id);
+    if let Some(ctx_turn) = row_turn_key(ctx) {
+        row_turn_key(usage) == Some(ctx_turn)
+            || (usage["event"]["turnId"].is_null()
+                && is_non_antigravity_usage(usage)
+                && after_or_same)
+    } else {
+        after_or_same
+    }
+}
+
 #[derive(Default)]
 struct Attempt<'a> {
     call: Option<&'a Value>,
-    usage: Option<&'a Value>,
+    call_count: usize,
+    non_aux_usages: Vec<&'a Value>,
     analysis: Option<&'a Value>,
     context: Option<&'a Value>,
+    context_covering_usage: Option<&'a Value>,
     turn: Option<&'a Value>,
-    worker: Option<&'a Value>,
+    worker_anchor: Option<&'a Value>,
+    has_activity: bool,
 }
 
 impl<'a> Attempt<'a> {
     fn observe(&mut self, row: &'a Value) {
-        if row["provider"].is_string() {
-            self.worker = Some(row);
+        let ev = &row["event"];
+        let kind = ev["kind"].as_str();
+        if row["provider"].is_string() && !(kind == Some("usage") && is_auxiliary_usage(row)) {
+            self.worker_anchor = Some(row);
         }
-        match row["event"]["kind"].as_str() {
-            Some("coordinator_call") if row["task"].is_null() => self.call = Some(row),
+        if crate::process::is_activity_event(ev) {
+            self.has_activity = true;
+        }
+        match kind {
+            Some("coordinator_call") if row["task"].is_null() => {
+                self.call = Some(row);
+                self.call_count += 1;
+            }
             Some("coordinator_analysis") if row["task"].is_null() => self.analysis = Some(row),
-            Some("usage") => self.usage = Some(row),
+            Some("usage") if !is_auxiliary_usage(row) => self.non_aux_usages.push(row),
             Some("context_usage") => self.context = Some(row),
             Some("turn_status") => self.turn = Some(row),
             _ => {}
         }
     }
 
-    fn has_recorded_source(&self) -> bool {
-        self.call.is_some() || self.usage.is_some() || self.analysis.is_some()
+    fn finalize_context_coverage(&mut self) {
+        if self.call.is_none()
+            && let Some(ctx) = self.context
+        {
+            self.context_covering_usage = self
+                .non_aux_usages
+                .iter()
+                .rev()
+                .copied()
+                .find(|u| usage_covers_context(u, ctx));
+        }
+    }
+
+    fn has_main_usage(&self) -> bool {
+        !self.non_aux_usages.is_empty()
+    }
+
+    fn has_main_recorded_source(&self) -> bool {
+        self.call.is_some()
+            || self.has_main_usage()
+            || self.analysis.is_some()
+            || self
+                .context
+                .is_some_and(|r| context_usage_snapshot(&r["event"]).is_some())
+    }
+
+    fn is_turn_covered(&self, turn: &Value) -> bool {
+        let turn_key = row_turn_key(turn);
+        if let Some(ctx) = self.context
+            && self.context_covering_usage.is_none()
+            && (ctx["event"]["turnId"].is_null()
+                || (turn_key.is_some() && row_turn_key(ctx) == turn_key))
+        {
+            return true;
+        }
+        if let Some(key) = turn_key {
+            self.non_aux_usages.iter().any(|u| {
+                row_turn_key(u) == Some(key)
+                    || (u["event"]["turnId"].is_null() && is_non_antigravity_usage(u))
+            })
+        } else {
+            !self.non_aux_usages.is_empty()
+        }
     }
 
     fn source(
         &self,
         row: &Value,
-        attempt_has_record: bool,
+        attempt_has_main_record: bool,
         attempt_has_call: bool,
-    ) -> Option<&'static str> {
+    ) -> Option<RecordSource> {
         let kind = row["event"]["kind"].as_str()?;
         if self.call.is_some() {
-            return (kind == "coordinator_call").then_some("coordinator_call");
+            return (kind == "coordinator_call").then(|| RecordSource::CoordinatorCall {
+                snapshot: row["event"]["usageSnapshot"] == true
+                    && crate::process::has_usage_counts(&row["event"]),
+            });
         }
-        if self.usage.is_some() {
-            return (kind == "usage").then_some("usage");
+        if kind == "usage" {
+            return Some(RecordSource::Usage);
         }
         if let Some(summary) = self.analysis {
-            return (!attempt_has_call && summary["id"] == row["id"])
-                .then_some("coordinator_analysis");
+            return (!self.has_main_usage() && !attempt_has_call && summary["id"] == row["id"])
+                .then_some(RecordSource::CoordinatorAnalysis);
         }
-        if self.context.is_some() || self.turn.is_some() {
-            return (self.context.or(self.turn)?["id"] == row["id"]).then_some("missing");
+        if let Some(ctx) = self.context
+            && ctx["id"] == row["id"]
+            && self.context_covering_usage.is_none()
+        {
+            return Some(if context_usage_snapshot(&ctx["event"]).is_some() {
+                RecordSource::ContextSnapshot
+            } else {
+                RecordSource::Missing
+            });
         }
-        (!attempt_has_record && self.worker?["id"] == row["id"]).then_some("missing")
+        if let Some(turn) = self.turn
+            && turn["id"] == row["id"]
+            && !self.is_turn_covered(turn)
+        {
+            let cancelled = matches!(
+                turn["event"]["status"].as_str(),
+                Some("interrupted" | "cancelled")
+            );
+            return Some(if cancelled && !self.has_activity {
+                RecordSource::CancelledNoUsage
+            } else {
+                RecordSource::Missing
+            });
+        }
+        if self.context.is_none() && self.turn.is_none() && !attempt_has_main_record {
+            return (self.worker_anchor?["id"] == row["id"]).then_some(RecordSource::Missing);
+        }
+        None
     }
 }
 
@@ -281,6 +474,7 @@ fn normalize_counts(
     let raw_cached = usage["cached"].as_u64();
     let output = usage["output"].as_u64();
     let legacy_antigravity = source != "missing"
+        && source != "usage_snapshot"
         && (provider == Some("antigravity")
             || (provider.is_none() && token_source == Some("response")))
         && usage["inputIncludesCache"].as_bool() != Some(true);
@@ -395,11 +589,12 @@ pub(super) fn collect(
             .observe(row);
     }
 
-    let mut attempts_with_records = attempts_with_inline_records;
+    let mut attempts_with_main_records = attempts_with_inline_records;
     let mut attempts_with_call: HashSet<(Option<&str>, Option<&str>)> = HashSet::new();
-    for (&(task, attempt, _), state) in &attempts {
-        if state.has_recorded_source() {
-            attempts_with_records.insert((task, attempt));
+    for (&(task, attempt, _), state) in &mut attempts {
+        state.finalize_context_coverage();
+        if state.has_main_recorded_source() {
+            attempts_with_main_records.insert((task, attempt));
         }
         if state.call.is_some() {
             attempts_with_call.insert((task, attempt));
@@ -417,6 +612,7 @@ pub(super) fn collect(
     let mut rollover_buckets = RolloverBuckets::default();
     let mut fork_bucket = ModelBucket::default();
     let mut legacy_coordinator_capsule_count = 0_usize;
+    let mut cancelled_no_usage_records = 0_usize;
     let mut timeline = Vec::new();
     let mut turns = HashSet::new();
 
@@ -452,6 +648,12 @@ pub(super) fn collect(
                     .filter(|m| !m.is_empty() && *m != "default");
                 let (input, cached, output) =
                     normalize_counts(inline, "worker_context_rollover", provider, token_source);
+                let sample = TokenSample {
+                    input,
+                    cached,
+                    output,
+                    kind: RecordKind::Final,
+                };
                 if let (Some(i), Some(c)) = (input, cached) {
                     paired_input = paired_input.saturating_add(i);
                     paired_cached = paired_cached.saturating_add(c);
@@ -465,25 +667,23 @@ pub(super) fn collect(
                     models.entry((provider, model)).or_default(),
                     &mut point,
                 ] {
-                    totals.add(input, cached, output);
+                    totals.add(sample);
                 }
                 let workspace = task.map(|id| task_workspaces.get(id).copied().unwrap_or("worktree"));
                 if let Some(task) = task {
-                    tasks.entry(task).or_default().add(input, cached, output);
+                    tasks.entry(task).or_default().add(sample);
                 }
                 if let Some(ws) = workspace {
                     workspace_buckets
                         .entry(ws)
                         .or_default()
-                        .add(provider, model, input, cached, output);
+                        .add(provider, model, sample);
                 }
                 rollover_buckets.add(
                     row_seg.rollover_trigger.unwrap_or(RolloverTrigger::Proactive),
                     provider,
                     model,
-                    input,
-                    cached,
-                    output,
+                    sample,
                 );
                 timeline.push(point.fields(json!({
                     "at":row["at"], "offsetMs":row["at"].as_i64().map(|at| (at-origin).max(0)),
@@ -500,60 +700,120 @@ pub(super) fn collect(
         let Some(run) = attempts.get(&(task, attempt, row_seg.seg)) else {
             continue;
         };
-        let Some(source) = run.source(
+        let Some(classified) = run.source(
             row,
-            attempts_with_records.contains(&(task, attempt)),
+            attempts_with_main_records.contains(&(task, attempt)),
             attempts_with_call.contains(&(task, attempt)),
         ) else {
             continue;
         };
+        if classified == RecordSource::CancelledNoUsage {
+            cancelled_no_usage_records += 1;
+            continue;
+        }
+        let source = classified.timeline_source();
         let role = if task.is_some() {
             "worker"
         } else {
             system_attempt_role(attempt, builds)
         };
 
+        let run_provider = row["provider"].as_str();
+        let explicit_provider = e["provider"].as_str().or(run_provider);
+        let explicit_token_source = e["tokenSource"].as_str();
+
         // Local Codex emits one final usage before turn_status. ACP responses can have equal counts.
-        let turn = if source == "usage" && attempt.is_some() && e["turnId"].is_null() {
+        // Do not borrow a sibling Codex turn_status for Antigravity/response or auxiliary usage.
+        let turn = if classified == RecordSource::Usage
+            && attempt.is_some()
+            && !is_auxiliary_usage(row)
+            && e["turnId"].is_null()
+            && is_non_antigravity_usage(row)
+        {
             run.turn.map_or(e, |r| &r["event"])
         } else {
             e
         };
-        if source != "missing"
+
+        let provider = explicit_provider.or_else(|| turn["turnId"].is_string().then_some("codex"));
+        let context = if e["kind"] == "context_usage" {
+            context_usage(e, provider)
+        } else {
+            context_usage(&e["contextUsage"], provider).or_else(|| {
+                if classified == RecordSource::Usage {
+                    let ctx = run.context?;
+                    return (run.context_covering_usage?["id"] == row["id"])
+                        .then(|| context_usage(&ctx["event"], provider))
+                        .flatten();
+                }
+                if e["kind"] == "turn_status" {
+                    return None;
+                }
+                if matches!(classified, RecordSource::CoordinatorCall { .. })
+                    && e.get("contextUsage").is_some()
+                {
+                    return None;
+                }
+                if run.turn.is_none() && run.call.is_some_and(|r| r["id"] != row["id"]) {
+                    return None;
+                }
+                context_usage(&run.context?["event"], provider)
+            })
+        };
+
+        let is_cancelled_no_usage = !crate::process::has_usage_counts(e)
+            && context.is_none()
+            && e["toolCalls"].as_u64().unwrap_or(0) == 0
+            && (e["noUsage"] == true
+                || (matches!(
+                    classified,
+                    RecordSource::CoordinatorCall { .. } | RecordSource::CoordinatorAnalysis
+                ) && matches!(e["outcome"].as_str(), Some("cancelled" | "interrupted"))
+                    && (run.call_count > 1 || run.context.is_none())
+                    && !run.has_activity));
+        if is_cancelled_no_usage {
+            cancelled_no_usage_records += 1;
+            continue;
+        }
+
+        if classified != RecordSource::Missing
             && let (Some(thread), Some(id)) = (turn["thread"].as_str(), turn["turnId"].as_str())
             && !turns.insert((thread, id))
         {
             continue;
         }
 
-        let run_provider = row["provider"].as_str();
-        let provider = e["provider"]
-            .as_str()
-            .or(run_provider)
-            .or_else(|| turn["turnId"].is_string().then_some("codex"));
-        let token_source = e["tokenSource"].as_str().or(match (source, run_provider) {
-            ("usage", Some("codex")) => Some("thread_delta"),
-            ("usage", Some("antigravity")) => Some("response"),
-            _ => None,
-        });
+        let usage = match classified {
+            RecordSource::Missing => &Value::Null,
+            RecordSource::ContextSnapshot => context_usage_snapshot(e).unwrap_or(&Value::Null),
+            _ => e,
+        };
+        let token_source = if classified.is_snapshot() {
+            Some("thread_delta_snapshot")
+        } else {
+            explicit_token_source.or(match (classified, run_provider) {
+                (RecordSource::Usage, Some("codex")) => Some("thread_delta"),
+                (RecordSource::Usage, Some("antigravity")) => Some("response"),
+                _ => None,
+            })
+        };
         let model = e["model"]
             .as_str()
             .or(row["model"].as_str())
             .filter(|m| !m.is_empty() && *m != "default");
-        let context = context_usage(&e["contextUsage"], provider).or_else(|| {
-            if source == "coordinator_call" && e.get("contextUsage").is_some() {
-                return None;
-            }
-            if run.turn.is_none()
-                && run.call.or(run.usage).is_some_and(|r| r["id"] != row["id"])
-            {
-                return None;
-            }
-            context_usage(&run.context?["event"], provider)
-        });
+        let record_kind = if classified.is_snapshot() {
+            RecordKind::Snapshot
+        } else {
+            RecordKind::Final
+        };
         let (run_totals, latest_context) = runs.entry((role, task, attempt)).or_default();
-        let usage = if source == "missing" { &Value::Null } else { e };
         let (input, cached, output) = normalize_counts(usage, source, provider, token_source);
+        let sample = TokenSample {
+            input,
+            cached,
+            output,
+            kind: record_kind,
+        };
         if let (Some(i), Some(c)) = (input, cached) {
             paired_input = paired_input.saturating_add(i);
             paired_cached = paired_cached.saturating_add(c);
@@ -566,40 +826,32 @@ pub(super) fn collect(
             models.entry((provider, model)).or_default(),
             &mut point,
         ] {
-            totals.add(input, cached, output);
+            totals.add(sample);
         }
         let workspace = task.map(|id| task_workspaces.get(id).copied().unwrap_or("worktree"));
         if let Some(task) = task {
-            tasks.entry(task).or_default().add(input, cached, output);
+            tasks.entry(task).or_default().add(sample);
         }
         if let Some(ws) = workspace {
             workspace_buckets
                 .entry(ws)
                 .or_default()
-                .add(provider, model, input, cached, output);
+                .add(provider, model, sample);
         }
-        let has_any_token = input.is_some() || cached.is_some() || output.is_some();
         if is_coordinator_capsule_call(e) {
             let has_coord_rollover = attempts_with_coord_rollover.contains(&(task, attempt));
             if !has_coord_rollover {
                 legacy_coordinator_capsule_count += 1;
             }
-            if !has_coord_rollover || has_any_token {
-                rollover_buckets.add(
-                    RolloverTrigger::Proactive,
-                    provider,
-                    model,
-                    input,
-                    cached,
-                    output,
-                );
+            if !has_coord_rollover || sample.has_any() {
+                rollover_buckets.add(RolloverTrigger::Proactive, provider, model, sample);
             }
         } else if let Some(trigger) = row_seg.rollover_trigger {
-            if task.is_some() || has_any_token {
-                rollover_buckets.add(trigger, provider, model, input, cached, output);
+            if task.is_some() || sample.has_any() {
+                rollover_buckets.add(trigger, provider, model, sample);
             }
         } else if row_seg.fork_active && task.is_some() {
-            fork_bucket.add(provider, model, input, cached, output);
+            fork_bucket.add(provider, model, sample);
         }
         timeline.push(point.fields(json!({
             "at":row["at"], "offsetMs":row["at"].as_i64().map(|at| (at-origin).max(0)),
@@ -620,11 +872,14 @@ pub(super) fn collect(
         .map(|(ws, bucket)| (ws, bucket.to_value()))
         .collect();
 
+    let mut summary_fields = summary.fields(json!({}));
+    summary_fields["cancelledNoUsageRecords"] = json!(cancelled_no_usage_records);
+
     let mut tokens = json!({
-        "recorded":summary.recorded, "input":summary.input.sum, "cached":summary.cached.sum,
+        "recorded":summary.recorded(), "input":summary.input.sum, "cached":summary.cached.sum,
         "output":summary.output.sum, "cacheHitRate":hit_rate(paired_cached, paired_input).unwrap_or_default(),
         "breakdown":{
-            "summary":summary.fields(json!({})),
+            "summary":summary_fields,
             "byRole":groups(roles, |role| json!({"role":role})),
             "byTask":groups(tasks, |id| json!({"taskId":id,"taskTitle":titles.get(id),"workspace":task_workspaces.get(id).copied()})),
             "byAttempt":runs.into_iter().map(|((role, task, attempt), (totals, context))| {

@@ -1145,9 +1145,13 @@ async fn prepare_worktree_workspace(
                 stage: &stage,
                 event: &|event| {
                     if let Some(cleaned) = sanitize_agent_event(&event) {
-                        let _ = st.write(&root, |db| {
-                            log(db, &s, Some(&tid), Some(&attempt), &cleaned)
-                        });
+                        let write =
+                            |db: &Connection| log(db, &s, Some(&tid), Some(&attempt), &cleaned);
+                        let _ = if cleaned["kind"] == "usage" {
+                            st.write_silent(write)
+                        } else {
+                            st.write(&root, write)
+                        };
                     }
                 },
             };
@@ -1388,6 +1392,26 @@ async fn prepare_workspace(
     }
 }
 
+fn stamp_worker_metering(event: &mut Value, provider: &str, current_model: &mut Option<String>) {
+    if event
+        .get("provider")
+        .and_then(Value::as_str)
+        .is_none_or(|p| p.trim().is_empty())
+    {
+        event["provider"] = json!(provider);
+    }
+    if let Some(model) = process::trim_explicit_model(event["model"].as_str()) {
+        if current_model.as_deref() != Some(model) {
+            *current_model = Some(model.to_owned());
+        }
+        event["model"] = json!(model);
+    } else if let Some(model) = current_model.as_deref() {
+        event["model"] = json!(model);
+    } else if let Some(obj) = event.as_object_mut() {
+        obj.remove("model");
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "constructs per-turn SQLite persistence callback capturing task identity, session mode, and override flags"
@@ -1416,6 +1440,10 @@ fn build_worker_event_saver(
         ),
         _ => (false, false, None),
     };
+    let resume_session_model = match active_session_plan {
+        fork::TaskSessionPlan::Resume(run) => run["session_model"].as_str(),
+        _ => None,
+    };
     let pending_model_override = model_override || prev_model_override;
     let pending_effort_override = effort_override || prev_effort_override;
     let fork_parent = match active_session_plan {
@@ -1443,9 +1471,19 @@ fn build_worker_event_saver(
     } else {
         prev_session_model
     };
+    let mut current_model = if model_override {
+        process::trim_explicit_model(worker_model)
+    } else {
+        None
+    }
+    .or_else(|| process::trim_explicit_model(save_model.as_deref()))
+    .or_else(|| process::trim_explicit_model(resume_session_model))
+    .or_else(|| process::trim_explicit_model(worker_model))
+    .map(str::to_owned);
     let save_inputs = json!(inputs);
     let save_board_post_id = initial_board_post_id;
     let mut last_context_usage_id = None;
+    let mut codex_usage_base: Option<[Option<u64>; 3]> = None;
     move |db: &Connection, event: &mut Value| -> Result<()> {
         if event["kind"] == "turn_received" {
             lifecycle::acknowledge_task_inputs(db, &save_s, &save_tid, &save_attempt)?;
@@ -1505,19 +1543,49 @@ fn build_worker_event_saver(
                     save_is_fresh,
                 ],
             )?;
+            codex_usage_base = None;
             Ok(())
-        } else if event["kind"] == "session_config" && save_provider == "antigravity" {
-            db.execute(
-                "UPDATE task_runs SET model_override=?,effort_override=?,session_model=? WHERE attempt=?",
-                params![
-                    model_override,
-                    effort_override,
-                    event["model"].as_str(),
-                    save_attempt
-                ],
-            )?;
+        } else if event["kind"] == "session_config" {
+            if save_provider == "antigravity" {
+                db.execute(
+                    "UPDATE task_runs SET model_override=?,effort_override=?,session_model=? WHERE attempt=?",
+                    params![
+                        model_override,
+                        effort_override,
+                        event["model"].as_str(),
+                        save_attempt
+                    ],
+                )?;
+            }
             Ok(())
         } else if event["kind"] == "context_usage" {
+            stamp_worker_metering(event, &save_provider, &mut current_model);
+            if event
+                .get("source")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                event["source"] = json!(if save_provider == "codex" {
+                    "estimated"
+                } else {
+                    "reported"
+                });
+            }
+            if save_provider == "codex" && event["threadTotal"].is_object() {
+                let base = match codex_usage_base {
+                    Some(base) => base,
+                    None => {
+                        let base = lifecycle::codex_usage_base(db, &save_attempt, save_is_fresh)?;
+                        codex_usage_base = Some(base);
+                        base
+                    }
+                };
+                if let Some(snapshot) =
+                    lifecycle::codex_usage_snapshot_from_base(base, &event["threadTotal"])
+                {
+                    event["usageSnapshot"] = snapshot;
+                }
+            }
             log_context_usage(
                 db,
                 &save_s,
@@ -1527,8 +1595,19 @@ fn build_worker_event_saver(
                 &mut last_context_usage_id,
             )
         } else {
-            if save_provider == "codex" && event["kind"] == "usage" {
-                lifecycle::task_usage(db, &save_attempt, event, save_is_fresh)?;
+            if event["kind"] == "usage" {
+                if save_provider == "codex" {
+                    lifecycle::task_usage(db, &save_attempt, event, save_is_fresh)?;
+                    codex_usage_base = None;
+                }
+                stamp_worker_metering(event, &save_provider, &mut current_model);
+                if event["tokenSource"].is_null() {
+                    event["tokenSource"] = json!(if save_provider == "codex" {
+                        "thread_delta"
+                    } else {
+                        "response"
+                    });
+                }
             }
             log(db, &save_s, Some(&save_tid), Some(&save_attempt), event)
         }
@@ -1749,9 +1828,24 @@ async fn execute_worker_turns(
             let (reply, write_result) =
                 events::run_with_worker_events(event_tx, event_writer, |event_tx| {
                     let received = &mut received;
+                    let mut observed_model: Option<String> = None;
                     let report = move |mut event: Value| {
+                        if matches!(
+                            event["kind"].as_str(),
+                            Some("usage_request" | "session_config")
+                        ) && let Some(model) = process::trim_explicit_model(event["model"].as_str())
+                            && observed_model.as_deref() != Some(model)
+                        {
+                            observed_model = Some(model.to_owned());
+                        }
                         if provider == "codex" && event["kind"] == "usage_partial" {
                             event["kind"] = json!("usage");
+                        }
+                        if matches!(event["kind"].as_str(), Some("usage" | "context_usage"))
+                            && process::trim_explicit_model(event["model"].as_str()).is_none()
+                            && let Some(model) = observed_model.as_deref()
+                        {
+                            event["model"] = json!(model);
                         }
                         if event["kind"] == "turn_received" {
                             *received = true;
@@ -1969,11 +2063,16 @@ async fn finalize_worktree_attempt(
     };
     let summary = {
         let st = Arc::clone(st);
+        let s = s.to_owned();
+        let tid = tid.to_owned();
+        let attempt = attempt.to_owned();
         let worker = worker.clone();
         let dir = dir.to_path_buf();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
-            commit::finish_task(&st, &worker, &dir, &before, &reply, &cancel)
+            commit::finish_task(&st, &worker, &dir, &before, &reply, &cancel, |event| {
+                let _ = st.write_silent(|db| log(db, &s, Some(&tid), Some(&attempt), &event));
+            })
         })
         .await
         .context("提交任务改动任务异常退出")??

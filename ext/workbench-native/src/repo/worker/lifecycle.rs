@@ -195,35 +195,73 @@ pub(super) fn check_codex_worktree(
     Ok(())
 }
 
+const CODEX_COUNTERS: [&str; 3] = ["input", "cached", "output"];
+const CODEX_PREVIOUS_USAGE_SQL: &str = "SELECT coalesce(c.usage,(SELECT usage FROM task_runs WHERE provider='codex' AND thread=c.thread
+        AND rowid<c.rowid ORDER BY rowid DESC LIMIT 1))
+     FROM task_runs c WHERE attempt=? AND provider='codex'";
+
+fn codex_base_from_previous(previous: Option<&Value>, fresh: bool) -> [Option<u64>; 3] {
+    CODEX_COUNTERS.map(|key| match previous {
+        Some(prev) => prev[key].as_u64(),
+        None => fresh.then_some(0),
+    })
+}
+
+fn codex_usage_deltas(totals: &Value, base: [Option<u64>; 3]) -> [Option<u64>; 3] {
+    std::array::from_fn(|i| {
+        totals[CODEX_COUNTERS[i]]
+            .as_u64()
+            .zip(base[i])
+            .and_then(|(n, b)| n.checked_sub(b))
+    })
+}
+
+pub(super) fn codex_usage_base(
+    db: &Connection,
+    attempt: &str,
+    fresh: bool,
+) -> Result<[Option<u64>; 3]> {
+    let previous: Option<Value> = db
+        .prepare_cached(CODEX_PREVIOUS_USAGE_SQL)?
+        .query_row([attempt], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(codex_base_from_previous(previous.as_ref(), fresh))
+}
+
+pub(super) fn codex_usage_snapshot_from_base(
+    base: [Option<u64>; 3],
+    thread_total: &Value,
+) -> Option<Value> {
+    let deltas = codex_usage_deltas(thread_total, base);
+    deltas.iter().any(Option::is_some).then(|| {
+        json!({
+            "tokenSource": "thread_delta_snapshot",
+            "input": deltas[0],
+            "cached": deltas[1],
+            "output": deltas[2],
+        })
+    })
+}
+
 pub(super) fn task_usage(
     db: &Connection,
     attempt: &str,
     event: &mut Value,
     fresh: bool,
 ) -> Result<()> {
-    let previous: Option<Value> = db.query_row(
-        "SELECT coalesce(c.usage,(SELECT usage FROM task_runs WHERE provider='codex' AND thread=c.thread
-            AND rowid<c.rowid ORDER BY rowid DESC LIMIT 1))
-         FROM task_runs c WHERE attempt=? AND provider='codex'",
-        [attempt],
-        |r| r.get(0),
-    )?;
+    let previous: Option<Value> = db
+        .prepare_cached(CODEX_PREVIOUS_USAGE_SQL)?
+        .query_row([attempt], |r| r.get(0))?;
     db.execute(
         "UPDATE task_runs SET usage=? WHERE attempt=?",
         params![event.to_string(), attempt],
     )?;
     // Only a new thread starts at zero. Preserve the snapshot even when a delta is unknown.
-    for key in ["input", "cached", "output"] {
-        let base = match &previous {
-            Some(snapshot) => snapshot[key].as_u64(),
-            None => fresh.then_some(0),
-        };
-        event[key] = json!(
-            event[key]
-                .as_u64()
-                .zip(base)
-                .and_then(|(n, b)| n.checked_sub(b))
-        );
+    let base = codex_base_from_previous(previous.as_ref(), fresh);
+    let deltas = codex_usage_deltas(event, base);
+    for (key, delta) in CODEX_COUNTERS.into_iter().zip(deltas) {
+        event[key] = json!(delta);
     }
     Ok(())
 }

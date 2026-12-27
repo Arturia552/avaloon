@@ -3,10 +3,10 @@
 //! Applies zero-LLM deterministic fast-path rules first, then falls back to a lightweight
 //! toolless ephemeral classification call backed by `Agent::run_composer_predict_with_events_async`.
 
-use super::{AnalysisKind, analysis_session, usage, validate_merge_request};
+use super::{AnalysisKind, analysis_session, validate_merge_request};
 use crate::{
     AgentConfig, State,
-    process::{AgentSession, Cancellation, Invocation},
+    process::{Cancellation, UsageCapture},
     prompts::truncate_chars_counted,
     state::rows,
 };
@@ -301,18 +301,7 @@ pub(super) async fn route_message(
         } else {
             exec_st.dir.clone()
         };
-        let mut meter = usage::Meter::new(
-            &router_config,
-            AgentSession::Ephemeral,
-            &Invocation {
-                dir: &options_dir,
-                system_prompt: Some(ROUTER_SYSTEM_PROMPT),
-                prompt: &exec_prompt,
-                schema: Some(ROUTER_SCHEMA),
-                images: &[],
-            },
-        );
-        let mut saw_usage = false;
+        let mut capture = UsageCapture::new();
         let res = exec_st
             .agent
             .run_composer_predict_with_events_async(
@@ -324,29 +313,24 @@ pub(super) async fn route_message(
                 ROUTER_SCHEMA,
                 ROUTER_TIMEOUT,
                 &exec_cancel,
-                |event| {
-                    if event["kind"] == "usage"
-                        && (event["input"].is_u64()
-                            || event["cached"].is_u64()
-                            || event["output"].is_u64())
-                    {
-                        saw_usage = true;
+                |mut event| {
+                    if matches!(event["kind"].as_str(), Some("usage" | "turn_status")) {
+                        if event["kind"] == "usage" {
+                            event["purpose"] = json!("router");
+                        }
+                        capture.push(event);
                     }
-                    meter.observe(&event, &mut |_| {});
                 },
             )
             .await;
-        let call_event = meter.finish(usage::outcome(&res, &exec_cancel));
-        if saw_usage || res.is_ok() {
+        if capture.should_persist(res.is_ok(), exec_cancel.is_cancelled()) {
+            let captured = capture.into_events();
             let persist = tokio::task::spawn_blocking(move || {
                 if let Err(err) = exec_st.write_silent(|db| {
-                    usage::record_call(
-                        db,
-                        &exec_session,
-                        &exec_token,
-                        &call_event,
-                        &usage::CallMeta::Router,
-                    )
+                    for ev in &captured {
+                        super::super::log(db, &exec_session, None, Some(&exec_token), ev)?;
+                    }
+                    Ok(())
                 }) {
                     log::warn!("无法记录路由调用用量: {err}");
                 }

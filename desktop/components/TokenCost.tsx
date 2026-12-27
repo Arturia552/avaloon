@@ -1,5 +1,5 @@
 import {cleanup,computed,effect,signal,Storage,Text,View} from 'nsh';
-import {Action,AppInput,AppProgress,captionClass,chatType,layoutSpace,tabular,typeClass,typeScale} from '../../shared/ui';
+import {Action,AppInput,AppProgress,captionClass,chatType,layoutSpace,mobileMinimalCardSurface,tabular,typeClass,typeScale} from '../../shared/ui';
 
 export type TokenCostModel={
   provider:string|null;
@@ -11,17 +11,17 @@ export type TokenCostModel={
   records?:number;
 };
 
-type Price={input:number;cached:number;output:number};
-type Prices=Record<string,Price>;
+export type TokenPrice={input:number;cached:number;output:number};
+export type TokenPrices=Record<string,TokenPrice>;
 const storageKey='token-prices-usd/v1';
 const decimal=/^(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i;
-const fields:{key:keyof Price;label:string}[]=[
+const fields:{key:keyof TokenPrice;label:string}[]=[
   {key:'input',label:'普通输入'},
   {key:'cached',label:'缓存输入'},
   {key:'output',label:'输出'}
 ];
 
-function validPrice(price:Price|undefined){
+function validPrice(price:TokenPrice|undefined){
   return !!price && fields.every(({key})=>Number.isFinite(price[key]) && price[key]>=0);
 }
 
@@ -29,7 +29,7 @@ function validCount(value:number|null):value is number{
   return value!=null && Number.isSafeInteger(value) && value>=0;
 }
 
-export function estimateTokenCost(byModel:readonly TokenCostModel[],prices:Prices){
+export function estimateTokenCost(byModel:readonly TokenCostModel[],prices:TokenPrices){
   const rows=byModel.map(({provider,model,input,cached,output,recorded,records})=>{
     const key=JSON.stringify([provider,model]);
     const label=(provider || '未知提供方')+' / '+(model || '未知模型');
@@ -62,8 +62,12 @@ export function formatTokenCost(cost:number|null,issue='无法完整估算'){
   return '$'+cost.toFixed(6).replace(/(\.\d{2}\d*?)0+$/,'$1');
 }
 
-export function TokenCost(p:{byModel:readonly TokenCostModel[]|null|undefined}){
-  const prices=signal<Prices|null>(null);
+export function TokenCost(p:{
+  byModel:readonly TokenCostModel[]|null|undefined;
+  compact?:boolean;
+  onPricesChange?:(prices:TokenPrices)=>void;
+}){
+  const prices=signal<TokenPrices|null>(null);
   const loadError=signal(false);
   const saving=signal(false);
   const estimate=computed(()=>estimateTokenCost(p.byModel??[],prices()??{}));
@@ -93,7 +97,11 @@ export function TokenCost(p:{byModel:readonly TokenCostModel[]|null|undefined}){
     return formatTokenCost(estimate().total);
   }
 
-  return <View class={`gap-2 ${layoutSpace.cardPadDesktop} rounded-[10px] bg-sidebar/75`}>
+  return <View testID="token-cost"
+    class={p.compact
+      ? `gap-2 ${layoutSpace.cardPadMobile}`
+      : `gap-2 ${layoutSpace.cardPadDesktop} rounded-[10px] bg-sidebar/75 border border-border/70`}
+    style={p.compact?mobileMinimalCardSurface({tone:'muted',radius:14}):undefined}>
     <View class="flex-row flex-wrap items-center justify-between gap-2">
       <Text class="text-foreground" style={chatType.role}>预估费用 (USD)</Text>
       <If when={estimate().rows.length>0 && !loadError() && !prices()} else={
@@ -101,7 +109,7 @@ export function TokenCost(p:{byModel:readonly TokenCostModel[]|null|undefined}){
       }>
         <AppProgress class="w-16" indeterminate accessibilityLabel="正在读取单价"/>
       </If>
-      <If when={loadError()}><Action size="sm" label="重试" onPress={()=>void load()}/></If>
+      <If when={loadError()}><Action size="sm" touch={p.compact} label="重试" onPress={()=>void load()}/></If>
     </View>
     <If when={prices()}>
       <Each of={estimate().rows} key={row=>row.key}>{row=>{
@@ -117,7 +125,7 @@ export function TokenCost(p:{byModel:readonly TokenCostModel[]|null|undefined}){
         async function save(){
           if(closed || saving())return;
           const values=draft();
-          const next:Prices={...prices()};
+          const next:TokenPrices={...prices()};
           if(fields.every(({key})=>!values[key].trim())){
             delete next[row().key];
           }else{
@@ -134,6 +142,7 @@ export function TokenCost(p:{byModel:readonly TokenCostModel[]|null|undefined}){
             await Storage.setItem(storageKey,JSON.stringify(next));
             if(closed)return;
             prices.set(next);
+            p.onPricesChange?.(next);
             editing.set(false);
           }catch{
             if(!closed)error.set('单价保存失败，请重试');
@@ -146,7 +155,7 @@ export function TokenCost(p:{byModel:readonly TokenCostModel[]|null|undefined}){
             <Text class="flex-1 text-foreground" style={{...typeScale.label,fontWeight:400,minWidth:120}}>{row().label}</Text>
             <Text class={captionClass} style={tabular}>{formatTokenCost(row().cost,row().issue)}</Text>
             <If when={row().editable && !editing()}>
-              <Action size="sm" variant="ghost" label={row().price?'修改单价':'设置单价'} onPress={edit}/>
+              <Action size="sm" touch={p.compact} variant="ghost" label={row().price?'修改单价':'设置单价'} onPress={edit}/>
             </If>
           </View>
           <If when={editing()}>
@@ -162,8 +171,8 @@ export function TokenCost(p:{byModel:readonly TokenCostModel[]|null|undefined}){
             </View>
             <If when={error()}><Text class={`${typeClass.caption} text-destructive`}>{error()}</Text></If>
             <View class="flex-row justify-end gap-2">
-              <Action size="sm" variant="ghost" label="取消" disabled={saving()} onPress={()=>editing.set(false)}/>
-              <Action size="sm" variant="primary" label="保存单价" busy={saving()} onPress={()=>void save()}/>
+              <Action size="sm" touch={p.compact} variant="ghost" label="取消" disabled={saving()} onPress={()=>editing.set(false)}/>
+              <Action size="sm" touch={p.compact} variant="primary" label="保存单价" busy={saving()} onPress={()=>void save()}/>
             </View>
           </If>
         </View>;

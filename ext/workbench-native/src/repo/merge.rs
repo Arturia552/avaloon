@@ -1417,23 +1417,6 @@ impl Resolver<'_> {
             "原冲突文件已有修改，已保留现场"
         );
         let commands = crate::validation::WorkerCommands::prepare(dir, before, cancel)?;
-        let report = |event: Value| {
-            if !matches!(
-                event["kind"].as_str(),
-                Some(
-                    "thread"
-                        | "files"
-                        | "turn_received"
-                        | "turn_status"
-                        | "codex_fork"
-                        | "acp"
-                        | "context_usage"
-                        | "usage"
-                )
-            ) {
-                (self.event)(event);
-            }
-        };
         self.st.agent.run_session(
             self.worker.clone(),
             process::Invocation {
@@ -1447,7 +1430,7 @@ impl Resolver<'_> {
             Some(&commands),
             process::CodexPolicy::Worker(process::Subagents::Disabled),
             cancel,
-            report,
+            self.metering_report(self.worker, MergeEventMode::WithProgress, "merge_resolve"),
         )?;
         ensure!(!cancel.is_cancelled(), "合并已取消");
         (self.stage)("正在校验冲突解决结果")?;
@@ -1536,7 +1519,7 @@ impl Resolver<'_> {
                         images: &[],
                     },
                     cancel,
-                    report,
+                    self.metering_report(&c.lead, MergeEventMode::WithProgress, "merge_review"),
                 )?;
                 check_review()?;
                 let review: CandidateMergeReview = serde_json::from_str(&answer)?;
@@ -1652,7 +1635,7 @@ impl Resolver<'_> {
                 images: &[],
             },
             cancel,
-            |_| {},
+            self.metering_report(self.worker, MergeEventMode::UsageOnly, "merge_review"),
         )?;
         let review: MergeReview = serde_json::from_str(&answer).context("单侧文件复核结果无效")?;
         ensure!(review.files.len() == paths.len(), "单侧文件复核数量不符");
@@ -1675,6 +1658,37 @@ impl Resolver<'_> {
         }
         Ok(None)
     }
+
+    fn metering_report(
+        &self,
+        config: &AgentConfig,
+        mode: MergeEventMode,
+        purpose: &'static str,
+    ) -> impl FnMut(Value) + Send + '_ {
+        let mut normalizer = process::UsageNormalizer::from_agent_config(config);
+        let event_sink = self.event;
+        move |event: Value| {
+            if process::UsageNormalizer::is_metering_event(&event) {
+                if let Some(norm) = normalizer.as_mut()
+                    && let Some(usage) = norm.normalize_counted_usage(event, purpose)
+                {
+                    event_sink(usage);
+                }
+                return;
+            }
+            if matches!(mode, MergeEventMode::WithProgress)
+                && !matches!(event["kind"].as_str(), Some("files" | "codex_fork" | "acp"))
+            {
+                event_sink(event);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MergeEventMode {
+    WithProgress,
+    UsageOnly,
 }
 
 fn check_unchanged<T: PartialEq>(

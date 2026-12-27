@@ -180,6 +180,7 @@ pub(crate) fn finish_task(
     before: &str,
     reply: &str,
     cancel: &Cancellation,
+    mut on_usage: impl FnMut(Value) + Send,
 ) -> Result<String> {
     let reply = reply.replace("\r\n", "\n");
     let (summary, message) = split_reply(&reply);
@@ -208,6 +209,7 @@ pub(crate) fn finish_task(
             let scratch = tempfile::tempdir()
                 .context("无法创建修正工作区")
                 .map_err(pause)?;
+            let mut normalizer = process::UsageNormalizer::from_agent_config(worker);
             corrected = st
                 .agent
                 .call(
@@ -220,7 +222,14 @@ pub(crate) fn finish_task(
                         images: &[],
                     },
                     cancel,
-                    |_| {},
+                    |event| {
+                        if let Some(norm) = normalizer.as_mut()
+                            && let Some(usage) =
+                                norm.normalize_counted_usage(event, "commit_correction")
+                        {
+                            on_usage(usage);
+                        }
+                    },
                 )
                 .map_err(pause)?
                 .replace("\r\n", "\n");

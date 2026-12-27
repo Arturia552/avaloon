@@ -508,6 +508,64 @@ fn materialize_imported_file_content(
     Ok(Some(raw_content.to_owned()))
 }
 
+fn backfill_worker_metering_event(
+    parsed: &mut Value,
+    run_provider: Option<&str>,
+    run_model: Option<&str>,
+) -> bool {
+    let mut changed = false;
+    let has_provider = parsed
+        .get("provider")
+        .and_then(Value::as_str)
+        .is_some_and(|p| !p.trim().is_empty());
+    if !has_provider && let Some(provider) = run_provider {
+        parsed["provider"] = json!(provider);
+        changed = true;
+    }
+    let provider = parsed
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .or(run_provider);
+    let default_field = match (parsed["kind"].as_str(), provider) {
+        (Some("usage"), Some("codex")) if parsed["tokenSource"].is_null() => {
+            Some(("tokenSource", "thread_delta"))
+        }
+        (Some("usage"), Some("antigravity")) if parsed["tokenSource"].is_null() => {
+            Some(("tokenSource", "response"))
+        }
+        (Some("context_usage"), Some("codex"))
+            if parsed
+                .get("source")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty()) =>
+        {
+            Some(("source", "estimated"))
+        }
+        (Some("context_usage"), Some("antigravity"))
+            if parsed
+                .get("source")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty()) =>
+        {
+            Some(("source", "reported"))
+        }
+        _ => None,
+    };
+    if let Some((key, value)) = default_field {
+        parsed[key] = json!(value);
+        changed = true;
+    }
+    if let Some(model) = crate::process::trim_explicit_model(run_model)
+        && crate::process::trim_explicit_model(parsed.get("model").and_then(Value::as_str))
+            .is_none()
+    {
+        parsed["model"] = json!(model);
+        changed = true;
+    }
+    changed
+}
+
 pub(super) fn export_session_package(
     st: &State,
     root: &str,
@@ -801,16 +859,58 @@ pub(super) fn export_session_package(
                 wants.push(art.to_owned());
             }
         }
-        let timeline = rows(
-            db,
-            "SELECT id,task,attempt,at,
-                    CASE WHEN task IS NULL AND event->>'$.kind' IN ('coordinator_call','turn_status')
-                         THEN json_remove(event,'$.thread','$.turnId')
-                         ELSE event END AS event FROM timeline
-             WHERE requirement=? AND coalesce(json_extract(event,'$.kind'),'') NOT IN ('acp','thread')
-             ORDER BY id ASC",
-            [requirement],
-        )?;
+        let timeline: Vec<Value> = {
+            let mut stmt = db.prepare_cached(
+                "SELECT e.id,e.task,e.attempt,e.at,
+                        CASE WHEN e.task IS NULL AND e.event->>'$.kind' IN ('coordinator_call','turn_status')
+                             THEN json_remove(e.event,'$.thread','$.turnId')
+                             ELSE e.event END AS event,
+                        (e.task IS NOT NULL AND e.event->>'$.kind' IN ('usage','context_usage')) AS is_metering,
+                        r.provider AS run_provider,
+                        r.session_model AS run_model
+                 FROM timeline e
+                 LEFT JOIN task_runs r
+                        ON e.task IS NOT NULL
+                       AND e.event->>'$.kind' IN ('usage','context_usage')
+                       AND r.attempt=e.attempt
+                       AND r.task=e.task
+                 WHERE e.requirement=? AND coalesce(json_extract(e.event,'$.kind'),'') NOT IN ('acp','thread')
+                 ORDER BY e.id ASC",
+            )?;
+            let mut query = stmt.query([requirement])?;
+            let mut out = Vec::new();
+            while let Some(row) = query.next()? {
+                let id: i64 = row.get(0)?;
+                let task: Option<String> = row.get(1)?;
+                let attempt: Option<String> = row.get(2)?;
+                let at: i64 = row.get(3)?;
+                let mut event: Option<String> = row.get(4)?;
+                let is_metering: bool = row.get(5)?;
+                if is_metering
+                    && let Some(raw_event) = event.as_deref()
+                    && let Ok(mut parsed) = serde_json::from_str::<Value>(raw_event)
+                {
+                    let run_provider: Option<String> = row.get(6)?;
+                    let run_model: Option<String> = row.get(7)?;
+                    if backfill_worker_metering_event(
+                        &mut parsed,
+                        run_provider.as_deref(),
+                        run_model.as_deref(),
+                    ) && let Ok(encoded) = serde_json::to_string(&parsed)
+                    {
+                        event = Some(encoded);
+                    }
+                }
+                out.push(json!({
+                    "id": id,
+                    "task": task,
+                    "attempt": attempt,
+                    "at": at,
+                    "event": event,
+                }));
+            }
+            out
+        };
         let candidate_reviews = rows(
             db,
             "SELECT version,rev,base,candidate,status,summary,findings,error,step,started_at,finished_at,submission
