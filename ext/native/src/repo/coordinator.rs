@@ -358,6 +358,13 @@ fn build_coordinator_canvases_context(
     )))
 }
 
+fn is_completed_or_inactive_task(task: &Value) -> bool {
+    matches!(
+        task["state"].as_str(),
+        Some("artifact_ready" | "merged" | "applied" | "superseded")
+    )
+}
+
 fn collect_coordinator_memory_query<'a>(context: &'a Value) -> memory::MemoryRecallQuery<'a> {
     let mut query = memory::MemoryRecallQuery::default();
     if let Some(messages) = context["messages"].as_array() {
@@ -390,17 +397,21 @@ fn collect_coordinator_memory_query<'a>(context: &'a Value) -> memory::MemoryRec
         && target_def.is_object()
     {
         push_task_def(target_def);
+        return query;
     }
-    let mut has_active_tasks = false;
+    let mut has_incomplete_tasks = false;
     if let Some(tasks) = context["tasks"].as_array() {
         for task in tasks {
-            has_active_tasks = true;
+            if is_completed_or_inactive_task(task) {
+                continue;
+            }
+            has_incomplete_tasks = true;
             if task["definition"].is_object() {
                 push_task_def(&task["definition"]);
             }
         }
     }
-    if !has_active_tasks
+    if !has_incomplete_tasks
         && let Some(plan_tasks) = context
             .pointer("/session/plan/tasks")
             .and_then(Value::as_array)

@@ -8,9 +8,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::{self, Write as _},
     str::FromStr,
+    sync::{LazyLock, Mutex},
 };
 
 /// Hard UTF-8 character limit for a normal formatted session capsule.
@@ -23,6 +24,99 @@ pub const MAX_OBSERVATION_CHARS: usize = 600;
 pub const REFLECTOR_SOFT_MAX_OBSERVATIONS: usize = 48;
 /// Soft character-sum threshold of active observations triggering Reflector compression.
 pub const REFLECTOR_SOFT_MAX_CHARS: usize = 12_000;
+const REFLECTOR_NOOP_BACKOFF_MAX_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReflectorNoopBackoff {
+    capsule_version: i64,
+    max_active_obs_id: i64,
+    touched_seq: u64,
+}
+
+#[derive(Default)]
+struct ReflectorNoopBackoffCache {
+    seq: u64,
+    entries: HashMap<(String, String), ReflectorNoopBackoff>,
+}
+
+impl ReflectorNoopBackoffCache {
+    fn get(&mut self, key: &(String, String)) -> Option<ReflectorNoopBackoff> {
+        let entry = self.entries.get_mut(key)?;
+        self.seq = self.seq.wrapping_add(1);
+        entry.touched_seq = self.seq;
+        Some(*entry)
+    }
+
+    fn insert(&mut self, key: (String, String), capsule_version: i64, max_active_obs_id: i64) {
+        self.seq = self.seq.wrapping_add(1);
+        let touched_seq = self.seq;
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= REFLECTOR_NOOP_BACKOFF_MAX_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched_seq)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(
+            key,
+            ReflectorNoopBackoff {
+                capsule_version,
+                max_active_obs_id,
+                touched_seq,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &(String, String)) {
+        self.entries.remove(key);
+    }
+}
+
+static REFLECTOR_NOOP_BACKOFF: LazyLock<Mutex<ReflectorNoopBackoffCache>> =
+    LazyLock::new(|| Mutex::new(ReflectorNoopBackoffCache::default()));
+
+fn reflector_backoff_key(db: &Connection, requirement: &str) -> (String, String) {
+    let db_key = db
+        .path()
+        .filter(|path| !path.is_empty())
+        .map_or_else(
+            || format!("mem:{:p}", std::ptr::from_ref(db)),
+            str::to_owned,
+        );
+    (db_key, requirement.to_owned())
+}
+
+fn get_reflector_noop_backoff(db: &Connection, requirement: &str) -> Option<ReflectorNoopBackoff> {
+    let key = reflector_backoff_key(db, requirement);
+    REFLECTOR_NOOP_BACKOFF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+}
+
+fn set_reflector_noop_backoff(
+    db: &Connection,
+    requirement: &str,
+    capsule_version: i64,
+    max_active_obs_id: i64,
+) {
+    let key = reflector_backoff_key(db, requirement);
+    REFLECTOR_NOOP_BACKOFF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, capsule_version, max_active_obs_id);
+}
+
+fn clear_reflector_noop_backoff(db: &Connection, requirement: &str) {
+    let key = reflector_backoff_key(db, requirement);
+    REFLECTOR_NOOP_BACKOFF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+}
 
 const OBSERVATION_COLUMNS: &str = "id, requirement, kind, priority, source_type, source_ref, \
     content, superseded_by_capsule_version, created_at";
@@ -857,6 +951,7 @@ pub(crate) fn prune_superseded_from_persisted_capsule(
          WHERE requirement = ?3",
         params![capsule_json, now(), requirement],
     )?;
+    clear_reflector_noop_backoff(db, requirement);
     Ok(true)
 }
 
@@ -978,6 +1073,8 @@ pub fn save_capsule(
         ],
     )?;
 
+    clear_reflector_noop_backoff(db, requirement);
+
     Ok(SessionCapsuleRecord {
         requirement: requirement.to_owned(),
         version,
@@ -997,6 +1094,7 @@ pub fn delete_capsule(db: &Connection, requirement: &str) -> Result<bool> {
         "DELETE FROM session_capsules WHERE requirement = ?1",
         [requirement],
     )?;
+    clear_reflector_noop_backoff(db, requirement);
     Ok(changed == 1)
 }
 
@@ -1335,29 +1433,53 @@ pub fn record_observation(
 
     let (mut obs, mutated) = upsert_observation_row(db, requirement, input, content, source_ref)?;
     if mutated {
-        // Measure active observations recorded after the latest absorbed ID so remaining
-        // budget-skipped observations do not trigger repeated thrashing on every single write.
-        let (active_count, active_chars): (i64, i64) = db.query_row(
-            "SELECT count(*), COALESCE(SUM(length(content)), 0)
+        let (capsule_version, max_superseded_id): (i64, i64) = db.query_row(
+            "SELECT
+                COALESCE((SELECT version FROM session_capsules WHERE requirement = ?1), 0),
+                COALESCE((SELECT MAX(id) FROM session_observations
+                          WHERE requirement = ?1 AND superseded_by_capsule_version IS NOT NULL), 0)",
+            [requirement],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut baseline_id = max_superseded_id;
+        if let Some(backoff) = get_reflector_noop_backoff(db, requirement) {
+            if backoff.capsule_version == capsule_version && backoff.max_active_obs_id <= obs.id {
+                baseline_id = baseline_id.max(backoff.max_active_obs_id);
+            } else {
+                clear_reflector_noop_backoff(db, requirement);
+            }
+        }
+        // Measure active observations recorded after the effective baseline so remaining
+        // budget-skipped observations and no-op reflections do not thrash on every write.
+        let (active_count, active_chars, max_active_obs_id): (i64, i64, i64) = db.query_row(
+            "SELECT count(*), COALESCE(SUM(length(content)), 0), COALESCE(MAX(id), 0)
              FROM session_observations
              WHERE requirement = ?1
                AND superseded_by_capsule_version IS NULL
-               AND id > COALESCE(
-                   (SELECT MAX(id) FROM session_observations
-                    WHERE requirement = ?1 AND superseded_by_capsule_version IS NOT NULL),
-                   0
-               )",
-            [requirement],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+               AND id > ?2",
+            params![requirement, baseline_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let exceeds_soft_limit = usize::try_from(active_count).unwrap_or(0)
             > REFLECTOR_SOFT_MAX_OBSERVATIONS
             || usize::try_from(active_chars).unwrap_or(0) > REFLECTOR_SOFT_MAX_CHARS;
-        if exceeds_soft_limit
-            && let Some((reflected, absorbed_ids)) = reflect_observations_detailed(db, requirement)?
-            && absorbed_ids.contains(&obs.id)
-        {
-            obs.superseded_by_capsule_version = Some(reflected.version);
+        if exceeds_soft_limit {
+            match reflect_observations_detailed(db, requirement)? {
+                Some((reflected, absorbed_ids)) => {
+                    clear_reflector_noop_backoff(db, requirement);
+                    if absorbed_ids.contains(&obs.id) {
+                        obs.superseded_by_capsule_version = Some(reflected.version);
+                    }
+                }
+                None => {
+                    set_reflector_noop_backoff(
+                        db,
+                        requirement,
+                        capsule_version,
+                        max_active_obs_id.max(obs.id),
+                    );
+                }
+            }
         }
     }
     Ok(obs)

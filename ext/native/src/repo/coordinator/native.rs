@@ -1913,11 +1913,6 @@ impl Analysis {
                 if let Some(content) = current_message["content"].as_str() {
                     recall_query.push_text(content);
                 }
-                for task in &completed_tasks {
-                    if let Some(title) = task["title"].as_str() {
-                        recall_query.push_text(title);
-                    }
-                }
                 let repo_memory = memory::relevant_memories_for_context(
                     db,
                     &self.root,
