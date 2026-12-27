@@ -519,6 +519,13 @@ export type NativeWrappedMermaidSandbox={
   html:string;
 };
 
+export type NativeWrappedAppSandbox={
+  ok:boolean;
+  html:string;
+  error?:string|null;
+  warnings:string[];
+};
+
 export type NativeUtf16Range={
   start:number;
   end:number;
@@ -533,7 +540,9 @@ export type NativePreparedChartSpec={
 export interface NativeCanvasEngine{
   sanitizeSvg(raw:string):NativeSanitizedSvg;
   wrapHtmlSandbox(raw:string,theme:NativeCanvasTheme):NativeWrappedHtmlSandbox;
-  wrapMermaidSandbox(source:string,theme:NativeCanvasTheme,mermaidScript:string):NativeWrappedMermaidSandbox;
+  wrapMermaidSandbox(source:string,theme:NativeCanvasTheme):NativeWrappedMermaidSandbox;
+  wrapReactSandbox?(source:string,theme:NativeCanvasTheme):NativeWrappedAppSandbox;
+  wrapVueSandbox?(source:string,theme:NativeCanvasTheme):NativeWrappedAppSandbox;
   prepareChartSpec(rawJson:string):NativePreparedChartSpec;
   findUtf16Matches(content:string,query:string):NativeUtf16Range[];
   sha256Hex?(content:string):string;
