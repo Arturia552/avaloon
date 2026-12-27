@@ -121,6 +121,7 @@ fn native_hot_interrupt_both_engines_preserves_order_and_in_place_thread() -> Re
                         return Ok(NativeTurnOutcome::Interrupted {
                             partial_reply: "Lead1 半截正文".into(),
                             confirmed: true,
+                            transmitted: true,
                         });
                     }
                     Ok(NativeTurnOutcome::Completed {
@@ -274,6 +275,7 @@ fn native_empty_interrupt_skips_bubble_and_steps_only_interrupt_persists_collaps
                         return Ok(NativeTurnOutcome::Interrupted {
                             partial_reply: "   \n ".into(),
                             confirmed: true,
+                            transmitted: true,
                         });
                     }
                     Ok(NativeTurnOutcome::Completed {
@@ -344,6 +346,7 @@ fn native_empty_interrupt_skips_bubble_and_steps_only_interrupt_persists_collaps
                     Ok(NativeTurnOutcome::Interrupted {
                         partial_reply: String::new(),
                         confirmed: true,
+                        transmitted: true,
                     })
                 }));
         }
@@ -425,6 +428,7 @@ fn native_pure_stop_preserves_hot_thread_does_not_drain_queue_and_allows_idle_pr
                     return Ok(NativeTurnOutcome::Interrupted {
                         partial_reply: "纯停止前输出".into(),
                         confirmed: true,
+                        transmitted: true,
                     });
                 }
                 Ok(NativeTurnOutcome::Completed {
@@ -689,6 +693,7 @@ fn native_rapid_fire_interrupt_overwrites_safely_pushing_displaced_direct_to_que
                     return Ok(NativeTurnOutcome::Interrupted {
                         partial_reply: "Lead1 中断".into(),
                         confirmed: true,
+                        transmitted: true,
                     });
                 }
                 Ok(NativeTurnOutcome::Completed {
@@ -841,6 +846,7 @@ fn native_unconfirmed_timeout_and_engine_switch_degrade_and_continue_next_input(
                         return Ok(NativeTurnOutcome::Interrupted {
                             partial_reply: "超时前半截".into(),
                             confirmed: false,
+                            transmitted: true,
                         });
                     }
                     emit(json!({"kind": "thread", "thread": thread_2}));

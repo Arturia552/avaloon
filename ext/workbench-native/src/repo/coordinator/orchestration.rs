@@ -1,12 +1,13 @@
 //! Orchestration-mode coordinator hot-interrupt and in-place continuation loop.
 
 use super::{
-    Analysis, CandidateAction, Decision, HotCapsulePlan, Intent, PrepareStep, Prepared,
-    PreparedMode, RunOutcome, ScheduleDependencyConflicts, analysis_session, board, candidate,
-    cleanup, insert_interrupted_reply, insert_native_input_to_message, log_agent_event,
-    native_queue, provider, publish_decision_board_posts, reply_excerpt,
-    route_escalation_task_message, route_task_message, schedule, session::Session,
-    session_read_only, storage, usage, validate_schedule,
+    Analysis, CandidateAction, ControlInterruptGuard, Decision, HotCapsulePlan, Intent,
+    PreTurnInterruptAction, PreTurnThreadPolicy, PrepareStep, Prepared, PreparedMode, RunOutcome,
+    ScheduleDependencyConflicts, analysis_session, board, candidate, cleanup,
+    close_native_analysis_preserving_direct, insert_interrupted_reply, log_agent_event,
+    native_queue, promote_interrupt_target_gated, provider, publish_decision_board_posts,
+    reply_excerpt, route_escalation_task_message, route_task_message, schedule, session::Session,
+    storage, usage, validate_schedule,
 };
 use crate::{
     AgentConfig, State,
@@ -28,7 +29,7 @@ use std::{
 };
 
 fn can_auto_dequeue_orchestration(r: &Value) -> bool {
-    !session_read_only(r) && !task_analysis_paused(r) && !session_closed_for_tasks(r)
+    !task_analysis_paused(r) && !session_closed_for_tasks(r)
 }
 
 enum OrchestrationLoopExit {
@@ -303,21 +304,7 @@ impl Analysis {
             let updated_r = load_session(db, &s)?;
             let is_pure_stop = matches!(pending_target, Some(NativeInterruptTarget::PureStop));
             let next_source = match pending_target {
-                Some(NativeInterruptTarget::PureStop) => None,
-                Some(NativeInterruptTarget::Direct(input)) => Some(
-                    insert_native_input_to_message(
-                        db,
-                        &input,
-                        native_queue::PromotedAnalysisState::Running,
-                    )?,
-                ),
-                Some(NativeInterruptTarget::Queued(queue_id)) => native_queue::promote_to_message(
-                    db,
-                    &s,
-                    queue_id,
-                    native_queue::PromotedAnalysisState::Running,
-                )?
-                .map(|p| p.message_id),
+                Some(target) => promote_interrupt_target_gated(db, &updated_r, &s, target)?,
                 None if can_auto_dequeue_orchestration(&updated_r) => {
                     native_queue::pop_head_to_message(
                         db,
@@ -365,7 +352,7 @@ impl Analysis {
                         next_rev: updated_r["rev"].as_i64(),
                     }
                 } else {
-                    let _ = st.close_native_analysis(&s, &self.cancel);
+                    close_native_analysis_preserving_direct(&st, db, &s, &self.cancel)?;
                     OrchestrationTurnDecision::Stop {
                         pure_stop: is_pure_stop,
                     }
@@ -707,13 +694,14 @@ impl Analysis {
                         anyhow::bail!("分析已被替换");
                     }
 
-                    let confirmed = !matches!(
-                        outcome,
+                    let (confirmed, transmitted) = match &outcome {
+                        NativeTurnOutcome::Completed { .. } => (true, true),
                         NativeTurnOutcome::Interrupted {
-                            confirmed: false,
+                            confirmed,
+                            transmitted,
                             ..
-                        }
-                    );
+                        } => (*confirmed, *transmitted),
+                    };
                     let turn_duration_ms = turn_started.elapsed().as_millis();
                     let shared_blocking = Arc::clone(&shared);
                     tokio::task::spawn_blocking(move || -> Result<NativeNextTurn> {
@@ -880,23 +868,13 @@ impl Analysis {
                                         Some(NativeInterruptTarget::PureStop)
                                     );
                                     let next_source = match pending_target {
-                                        Some(NativeInterruptTarget::PureStop) | None => None,
-                                        Some(NativeInterruptTarget::Direct(input)) => Some(
-                                            insert_native_input_to_message(
-                                                db,
-                                                &input,
-                                                native_queue::PromotedAnalysisState::Running,
-                                            )?,
-                                        ),
-                                        Some(NativeInterruptTarget::Queued(queue_id)) => {
-                                            native_queue::promote_to_message(
-                                                db,
-                                                &session,
-                                                queue_id,
-                                                native_queue::PromotedAnalysisState::Running,
-                                            )?
-                                            .map(|p| p.message_id)
-                                        }
+                                        Some(target) => promote_interrupt_target_gated(
+                                            db,
+                                            &r,
+                                            &session,
+                                            target,
+                                        )?,
+                                        None => None,
                                     };
                                     let next_lead = next_source
                                         .map(|_| {
@@ -906,6 +884,7 @@ impl Analysis {
                                         })
                                         .transpose()?;
                                     let can_keep_thread = confirmed
+                                        && transmitted
                                         && !turn_kind.is_board_escalation()
                                         && next_lead.as_ref().is_none_or(|lead| {
                                             lead.provider == turn_lead.provider
@@ -963,7 +942,9 @@ impl Analysis {
                                              WHERE id=?1",
                                             [&session],
                                         )?;
-                                        let _ = st.close_native_analysis(&session, &cancel);
+                                        close_native_analysis_preserving_direct(
+                                            &st, db, &session, &cancel,
+                                        )?;
                                         Ok((
                                             OrchestrationTurnDecision::Stop {
                                                 pure_stop: is_pure_stop,
@@ -1025,6 +1006,7 @@ impl Analysis {
                             && next_lead.model == turn_lead.model;
                         let same_rev = next_rev == board_rev;
                         let can_prepare_in_place = confirmed
+                            && transmitted
                             && !turn_kind.is_board_escalation()
                             && same_provider_and_model
                             && same_rev
@@ -1320,7 +1302,75 @@ impl Analysis {
                             decision,
                             turn_started,
                         } => {
-                            let repaired = match self.repair_schedule(&prepared, *decision).await {
+                            let lead_provider = prepared.lead.provider.clone();
+                            let repair_control = self
+                                .st
+                                .rebind_native_analysis_control(&self.session, &self.cancel);
+                            let (repair_res, mut repair_control, interrupted) =
+                                match ControlInterruptGuard::arm(&self.cancel, repair_control) {
+                                    Err(control) => (None, control, true),
+                                    Ok(guard) => {
+                                        let res = self
+                                            .repair_schedule(
+                                                &prepared,
+                                                *decision,
+                                                guard.cancellation(),
+                                            )
+                                            .await;
+                                        let (control, interrupted) = guard.finish().await;
+                                        (Some(res), control, interrupted)
+                                    }
+                                };
+                            if self.cancel.is_cancelled() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || drop(prepared)).await;
+                                self.record_failed_turn_usage(turn_started, run_outcome)
+                                    .await;
+                                anyhow::bail!("已停止");
+                            }
+                            let interrupted = interrupted
+                                || repair_control
+                                    .as_mut()
+                                    .and_then(NativeTurnControl::take_pending)
+                                    .is_some();
+                            if interrupted {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || drop(prepared)).await;
+                                self.repair_conflicts = None;
+                                let turn_duration_ms = turn_started.elapsed().as_millis();
+                                match self
+                                    .handle_interrupted_turn(
+                                        turn_duration_ms,
+                                        PreTurnThreadPolicy::DiscardActive {
+                                            lead_provider: Some(lead_provider),
+                                        },
+                                    )
+                                    .await?
+                                {
+                                    PreTurnInterruptAction::Stop { pure_stopped } => {
+                                        run_outcome.pure_stopped = pure_stopped;
+                                        run_outcome.usage_recorded = true;
+                                        return Ok(());
+                                    }
+                                    PreTurnInterruptAction::Continue {
+                                        next_source,
+                                        next_token,
+                                    } => {
+                                        self.source = next_source;
+                                        self.token = next_token;
+                                        self.kind = Arc::new(AnalysisKind::Normal);
+                                        self.provider_session = Session::default();
+                                        run_outcome.usage_recorded = false;
+                                        recovery = None;
+                                        capsule_rebuilt = false;
+                                        native_control = repair_control;
+                                        continue;
+                                    }
+                                }
+                            }
+                            let repaired = match repair_res
+                                .expect("non-interrupted repair_schedule must return a result")
+                            {
                                 Ok(repaired) => repaired,
                                 Err(error) => {
                                     let _ =
@@ -1381,6 +1431,7 @@ impl Analysis {
                                     run_outcome.usage_recorded = false;
                                     recovery = None;
                                     capsule_rebuilt = false;
+                                    native_control = repair_control;
                                     let st = Arc::clone(&self.st);
                                     let root = self.root.clone();
                                     let session = self.session.clone();

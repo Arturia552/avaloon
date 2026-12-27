@@ -33,12 +33,13 @@ use super::{
 use crate::{
     AgentConfig, State,
     board_mcp::BoardTokenSpec,
-    process::{AgentSession, Cancellation, CodexPolicy, Invocation},
+    process::{AgentSession, Cancellation, CodexPolicy, Invocation, NativeTurnControl},
     prompts::{
         CoordinatorPrompt,
         context::{ContextSnapshot, ContextWindow},
         coordinator_model_context,
     },
+    state::NativeInterruptTarget,
 };
 use anyhow::{Context, Result, ensure};
 pub(crate) use escalation::{
@@ -51,7 +52,14 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use session::Session;
 pub(crate) use session::cleanup;
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 #[derive(Default)]
 pub(super) struct RunOutcome {
@@ -59,8 +67,168 @@ pub(super) struct RunOutcome {
     pub(super) usage_recorded: bool,
 }
 
-fn session_read_only(_: &Value) -> bool {
-    false
+pub(super) enum PreTurnThreadPolicy {
+    KeepExisting,
+    DiscardActive { lead_provider: Option<String> },
+}
+
+pub(super) enum PreTurnInterruptAction {
+    Stop { pure_stopped: bool },
+    Continue { next_source: i64, next_token: String },
+}
+
+pub(super) struct ControlInterruptGuard {
+    child_cancel: Cancellation,
+    interrupted: Arc<AtomicBool>,
+    done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    watcher: Option<tokio::task::JoinHandle<Option<NativeTurnControl>>>,
+}
+
+impl ControlInterruptGuard {
+    pub(super) fn arm(
+        parent_cancel: &Cancellation,
+        mut control: Option<NativeTurnControl>,
+    ) -> std::result::Result<Self, Option<NativeTurnControl>> {
+        if control
+            .as_mut()
+            .and_then(NativeTurnControl::take_pending)
+            .is_some()
+        {
+            return Err(control);
+        }
+        let child_cancel = Cancellation::default();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let parent = parent_cancel.clone();
+        let child = child_cancel.clone();
+        let flag = Arc::clone(&interrupted);
+        let watcher = tokio::spawn(async move {
+            match &mut control {
+                Some(ctrl) => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut done_rx => {}
+                        _ = parent.cancelled() => {
+                            child.cancel();
+                        }
+                        cmd = ctrl.recv() => {
+                            if cmd.is_some() {
+                                flag.store(true, Ordering::SeqCst);
+                                child.cancel();
+                            }
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut done_rx => {}
+                        _ = parent.cancelled() => {
+                            child.cancel();
+                        }
+                    }
+                }
+            }
+            control
+        });
+        Ok(Self {
+            child_cancel,
+            interrupted,
+            done_tx: Some(done_tx),
+            watcher: Some(watcher),
+        })
+    }
+
+    pub(super) fn cancellation(&self) -> &Cancellation {
+        &self.child_cancel
+    }
+
+    pub(super) async fn finish(mut self) -> (Option<NativeTurnControl>, bool) {
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(());
+        }
+        let control = match self.watcher.take() {
+            Some(handle) => handle.await.ok().flatten(),
+            None => None,
+        };
+        let interrupted = self.interrupted.load(Ordering::SeqCst);
+        (control, interrupted)
+    }
+}
+
+impl Drop for ControlInterruptGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+pub(super) fn promote_interrupt_target_gated(
+    db: &Connection,
+    r: &Value,
+    session_id: &str,
+    target: NativeInterruptTarget,
+) -> Result<Option<i64>> {
+    match target {
+        NativeInterruptTarget::PureStop => Ok(None),
+        NativeInterruptTarget::Direct(input) => {
+            if super::session_closed_for_tasks(r)
+                || super::routes::orchestration_message_paused(
+                    db,
+                    r,
+                    session_id,
+                    input.target_task_id.as_deref(),
+                )?
+            {
+                push_front_native_queue(db, &input, None)?;
+                return Ok(None);
+            }
+            Ok(Some(insert_native_input_to_message(
+                db,
+                &input,
+                native_queue::PromotedAnalysisState::Running,
+            )?))
+        }
+        NativeInterruptTarget::Queued(queue_id) => {
+            let Some(queued_target) =
+                super::routes::queued_message_target(db, session_id, queue_id)?
+            else {
+                return Ok(None);
+            };
+            if super::session_closed_for_tasks(r)
+                || super::routes::orchestration_message_paused(
+                    db,
+                    r,
+                    session_id,
+                    queued_target.as_deref(),
+                )?
+            {
+                return Ok(None);
+            }
+            Ok(native_queue::promote_to_message(
+                db,
+                session_id,
+                queue_id,
+                native_queue::PromotedAnalysisState::Running,
+            )?
+            .map(|p| p.message_id))
+        }
+    }
+}
+
+pub(super) fn close_native_analysis_preserving_direct(
+    st: &State,
+    db: &Connection,
+    session_id: &str,
+    cancel: &Cancellation,
+) -> Result<()> {
+    if let Some(NativeInterruptTarget::Direct(input)) =
+        st.close_native_analysis(session_id, cancel)
+    {
+        push_front_native_queue(db, &input, None)?;
+    }
+    Ok(())
 }
 
 struct Analysis {
@@ -220,6 +388,10 @@ pub(super) fn analyze(
     kind: AnalysisKind,
 ) {
     let job = st.register_job(&session, "analysis");
+    let initial_control = st.activate_native_analysis(&session, &job.cancellation(), &token);
+    if initial_control.is_some() {
+        st.notify(&root);
+    }
     job.start_async(runtime, move |st, cancel| async move {
         let mut analysis = Analysis {
             st,
@@ -234,7 +406,9 @@ pub(super) fn analyze(
         };
         let mut started = Instant::now();
         let mut run_outcome = RunOutcome::default();
-        let result = analysis.run(&mut started, &mut run_outcome).await;
+        let result = analysis
+            .run(initial_control, &mut started, &mut run_outcome)
+            .await;
         let drain_native_queue = result.is_ok() && !run_outcome.pure_stopped;
         let _ = tokio::task::spawn_blocking(move || {
             let displaced_direct = match analysis
@@ -300,43 +474,208 @@ impl Analysis {
         }
     }
 
-    async fn run(&mut self, started: &mut Instant, run_outcome: &mut RunOutcome) -> Result<()> {
-        ensure!(!self.cancel.is_cancelled(), "已停止");
-        let route = router::route_message(
-            &self.st,
-            &self.root,
-            &self.session,
-            &self.token,
-            self.source,
-            &self.kind,
-            &self.cancel,
-        )
-        .await?;
-        if route == router::RouteTarget::Native {
-            let native_control = self.st.activate_native_analysis(
-                &self.session,
-                &self.cancel,
-                &self.token,
-            );
-            ensure!(native_control.is_some(), "已停止");
-            self.st.notify(&self.root);
-            match self.run_native_direct(native_control).await? {
-                native::NativeRunOutcome::Done { pure_stopped } => {
-                    run_outcome.pure_stopped = pure_stopped;
-                    return Ok(());
+    pub(super) async fn handle_interrupted_turn(
+        &mut self,
+        turn_duration_ms: u128,
+        thread_policy: PreTurnThreadPolicy,
+    ) -> Result<PreTurnInterruptAction> {
+        let st = Arc::clone(&self.st);
+        let root = self.root.clone();
+        let session = self.session.clone();
+        let token = self.token.clone();
+        let source = self.source;
+        let kind = Arc::clone(&self.kind);
+        let cancel = self.cancel.clone();
+        let mut active_thread = match &thread_policy {
+            PreTurnThreadPolicy::KeepExisting => None,
+            PreTurnThreadPolicy::DiscardActive { .. } => self.provider_session.thread.take(),
+        };
+        tokio::task::spawn_blocking(move || -> Result<PreTurnInterruptAction> {
+            let gate = st.gate("session", &session);
+            let _guard = gate.lock().expect("session lock poisoned");
+            let (action, removed_thread) = st.write(&root, |db| {
+                let r = analysis_session(db, &session, &token, &kind)?;
+                ensure!(!cancel.is_cancelled(), "已停止");
+                if let Err(e) = usage::record_analysis(
+                    db,
+                    &session,
+                    &token,
+                    source,
+                    turn_duration_ms,
+                    "interrupted",
+                ) {
+                    log::warn!("无法记录协调员中断分析用量: {e}");
                 }
-                native::NativeRunOutcome::SwitchToCoordinator {
-                    next_source,
-                    next_token,
-                } => {
-                    self.source = next_source;
-                    self.token = next_token;
-                    self.provider_session = Session::default();
-                    *started = Instant::now();
+                insert_interrupted_reply(db, &r, "")?;
+                if !kind.is_board_escalation() {
+                    db.execute(
+                        "UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
+                         WHERE id=? AND analysis_state='running'",
+                        [source],
+                    )?;
+                }
+                if let Some(version) = kind.review_version() {
+                    db.execute(
+                        "UPDATE candidate_reviews SET submission=json_set(submission,'$.status','failed')
+                         WHERE version=? AND json_extract(submission,'$.sourceMessage')=?
+                           AND json_extract(submission,'$.status')='pending'",
+                        params![version, source],
+                    )?;
+                }
+                if let Some(event_id) = kind.escalation_event_id() {
+                    db.execute(
+                        "UPDATE timeline SET event = json_set(event, '$.status', 'cancelled') WHERE id = ?",
+                        [event_id],
+                    )?;
+                }
+                let removed_thread = match &thread_policy {
+                    PreTurnThreadPolicy::KeepExisting => None,
+                    PreTurnThreadPolicy::DiscardActive { lead_provider } => {
+                        if kind.is_board_escalation() {
+                            None
+                        } else {
+                            let removed = storage::delete(db, &session, Some(&token))?;
+                            let fallback = active_thread
+                                .take()
+                                .zip(lead_provider.as_ref())
+                                .map(|(thread, provider)| (provider.clone(), thread));
+                            removed.or(fallback)
+                        }
+                    }
+                };
+                let pending_target = st.consume_native_interrupt_target(&session, &cancel);
+                let is_pure_stop = matches!(pending_target, Some(NativeInterruptTarget::PureStop));
+                let next_source = match pending_target {
+                    Some(target) => promote_interrupt_target_gated(db, &r, &session, target)?,
+                    None => None,
+                };
+                if let Some(next_source) = next_source {
+                    let next_token = crate::state::id();
+                    db.execute(
+                        "UPDATE sessions
+                         SET analyzing=1,analysis=?1,analysis_started_at=?2,error=NULL
+                         WHERE id=?3",
+                        params![next_token, crate::state::now(), session],
+                    )?;
+                    st.set_native_analysis_token(&session, &cancel, &next_token);
+                    Ok((
+                        PreTurnInterruptAction::Continue {
+                            next_source,
+                            next_token,
+                        },
+                        removed_thread,
+                    ))
+                } else {
+                    db.execute(
+                        "UPDATE sessions
+                         SET analyzing=0,analysis=NULL,analysis_started_at=NULL,error=NULL
+                         WHERE id=?1 AND analyzing=1 AND analysis=?2",
+                        params![session, token],
+                    )?;
+                    close_native_analysis_preserving_direct(&st, db, &session, &cancel)?;
+                    Ok((
+                        PreTurnInterruptAction::Stop {
+                            pure_stopped: is_pure_stop,
+                        },
+                        removed_thread,
+                    ))
+                }
+            })?;
+            cleanup(&st, removed_thread);
+            if kind.is_board_escalation() {
+                super::watchdog::on_transition(&st, &root, &session);
+            }
+            Ok(action)
+        })
+        .await
+        .context("提交协调员中断轮次任务异常退出")?
+    }
+
+    async fn run(
+        &mut self,
+        mut native_control: Option<NativeTurnControl>,
+        started: &mut Instant,
+        run_outcome: &mut RunOutcome,
+    ) -> Result<()> {
+        loop {
+            ensure!(!self.cancel.is_cancelled(), "已停止");
+            let control = native_control.take().or_else(|| {
+                self.st
+                    .rebind_native_analysis_control(&self.session, &self.cancel)
+            });
+            let (route_res, mut control, interrupted) =
+                match ControlInterruptGuard::arm(&self.cancel, control) {
+                    Err(control) => (None, control, true),
+                    Ok(guard) => {
+                        let res = router::route_message(
+                            &self.st,
+                            &self.root,
+                            &self.session,
+                            &self.token,
+                            self.source,
+                            &self.kind,
+                            guard.cancellation(),
+                        )
+                        .await;
+                        let (control, interrupted) = guard.finish().await;
+                        (Some(res), control, interrupted)
+                    }
+                };
+            ensure!(!self.cancel.is_cancelled(), "已停止");
+            let interrupted = interrupted
+                || control
+                    .as_mut()
+                    .and_then(NativeTurnControl::take_pending)
+                    .is_some();
+            if interrupted {
+                let turn_duration_ms = started.elapsed().as_millis();
+                match self
+                    .handle_interrupted_turn(turn_duration_ms, PreTurnThreadPolicy::KeepExisting)
+                    .await?
+                {
+                    PreTurnInterruptAction::Stop { pure_stopped } => {
+                        run_outcome.pure_stopped = pure_stopped;
+                        run_outcome.usage_recorded = true;
+                        return Ok(());
+                    }
+                    PreTurnInterruptAction::Continue {
+                        next_source,
+                        next_token,
+                    } => {
+                        self.source = next_source;
+                        self.token = next_token;
+                        self.kind = Arc::new(AnalysisKind::Normal);
+                        self.provider_session = Session::default();
+                        *started = Instant::now();
+                        run_outcome.usage_recorded = false;
+                        native_control = control;
+                        continue;
+                    }
                 }
             }
+            let route = route_res.expect("non-interrupted route_message must return a result")?;
+            if route == router::RouteTarget::Native {
+                match self.run_native_direct(control).await? {
+                    native::NativeRunOutcome::Done { pure_stopped } => {
+                        run_outcome.pure_stopped = pure_stopped;
+                        return Ok(());
+                    }
+                    native::NativeRunOutcome::SwitchToCoordinator {
+                        next_source,
+                        next_token,
+                    } => {
+                        self.source = next_source;
+                        self.token = next_token;
+                        self.kind = Arc::new(AnalysisKind::Normal);
+                        self.provider_session = Session::default();
+                        *started = Instant::now();
+                        run_outcome.usage_recorded = false;
+                        return self.run_orchestration_loop(None, run_outcome).await;
+                    }
+                }
+            }
+            return self.run_orchestration_loop(control, run_outcome).await;
         }
-        self.run_orchestration_loop(None, run_outcome).await
     }
 
     async fn extract_and_save_capsule(&mut self, plan: HotCapsulePlan) -> Result<()> {
@@ -803,6 +1142,20 @@ impl Analysis {
         prompt: &str,
         schema: Option<&str>,
     ) -> Result<provider::Outcome> {
+        let cancel = self.cancel.clone();
+        self.ask_with_cancel(target, policy, system_prompt, prompt, schema, &cancel)
+            .await
+    }
+
+    async fn ask_with_cancel(
+        &mut self,
+        target: AskSession<'_>,
+        policy: CodexPolicy,
+        system_prompt: Option<&str>,
+        prompt: &str,
+        schema: Option<&str>,
+        cancel: &Cancellation,
+    ) -> Result<provider::Outcome> {
         let (lead, images, mode, record_opened, call_meta, board_token_spec, update_session) =
             match target {
                 AskSession::Main(prepared) => {
@@ -940,7 +1293,7 @@ impl Analysis {
             mode,
             policy,
             board_endpoint.as_ref(),
-            &self.cancel,
+            cancel,
             |event| {
                 if capsule_only {
                     if event["kind"] == "coordinator_call" {
@@ -974,11 +1327,17 @@ impl Analysis {
                 self.provider_session.usage = usage;
             }
         }
-        ensure!(!self.cancel.is_cancelled(), "已停止");
+        ensure!(!cancel.is_cancelled() && !self.cancel.is_cancelled(), "已停止");
         Ok(outcome)
     }
 
-    async fn repair_schedule(&mut self, prepared: &Prepared, d: Decision) -> Result<Decision> {
+    async fn repair_schedule(
+        &mut self,
+        prepared: &Prepared,
+        d: Decision,
+        cancel: &Cancellation,
+    ) -> Result<Decision> {
+        ensure!(!cancel.is_cancelled() && !self.cancel.is_cancelled(), "已停止");
         let blocking = self.clone_for_blocking();
         let (mut d, conflict) = tokio::task::spawn_blocking(move || {
             let conflict = blocking.st.read(|db| {
@@ -1000,6 +1359,7 @@ impl Analysis {
         let Some((conflicts, dependencies)) = conflict? else {
             return Ok(d);
         };
+        ensure!(!cancel.is_cancelled() && !self.cancel.is_cancelled(), "已停止");
         let conflicts_text = self.repair_conflicts.insert(conflicts.to_string());
         let original_plan = serde_json::to_value(&d)?;
         let prompt = crate::prompts::review_repair_prompt(&crate::prompts::ReviewRepairPrompt {
@@ -1009,12 +1369,13 @@ impl Analysis {
         });
         let schema = protocol::review_repair_schema()?;
         let reply = self
-            .ask(
+            .ask_with_cancel(
                 AskSession::Main(prepared),
                 CodexPolicy::Coordinator,
                 None,
                 &prompt,
                 Some(&schema),
+                cancel,
             )
             .await?
             .reply?;

@@ -19,27 +19,64 @@ fn clear_stale_running_analysis_state(db: &Connection, session: &str) -> Result<
     Ok(())
 }
 
-fn orchestration_message_paused(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PauseMessageCheck {
+    AnyPending,
+    QueuedOnly,
+}
+
+pub(super) fn orchestration_message_paused_with(
     db: &Connection,
     r: &Value,
     s: &str,
     target: Option<&str>,
+    check: PauseMessageCheck,
 ) -> Result<bool> {
     if !task_analysis_paused(r) {
         return Ok(false);
     }
     let target_blocks = match target {
         Some(target) => !db
-            .prepare(
+            .prepare_cached(
                 "SELECT 1 FROM tasks WHERE id=? AND requirement=? AND enabled=1 AND state='resume_failed'",
             )?
             .exists(params![target, s])?,
         None => false,
     };
-    Ok(target_blocks
-        || db
-            .prepare("SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL")?
-            .exists([s])?)
+    if target_blocks {
+        return Ok(true);
+    }
+    let sql = match check {
+        PauseMessageCheck::AnyPending => {
+            "SELECT 1 FROM messages WHERE requirement=? AND analysis_state IS NOT NULL"
+        }
+        PauseMessageCheck::QueuedOnly => {
+            "SELECT 1 FROM messages WHERE requirement=? AND analysis_state='queued'"
+        }
+    };
+    Ok(db.prepare_cached(sql)?.exists([s])?)
+}
+
+pub(super) fn orchestration_message_paused(
+    db: &Connection,
+    r: &Value,
+    s: &str,
+    target: Option<&str>,
+) -> Result<bool> {
+    orchestration_message_paused_with(db, r, s, target, PauseMessageCheck::AnyPending)
+}
+
+pub(super) fn queued_message_target(
+    db: &Connection,
+    s: &str,
+    queue_id: i64,
+) -> Result<Option<Option<String>>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT target_task_id FROM native_queued_messages WHERE id=?1 AND requirement=?2",
+        )?
+        .query_row(params![queue_id, s], |row| row.get(0))
+        .optional()?)
 }
 
 fn check_agent_baseline(
@@ -1142,12 +1179,21 @@ pub(crate) fn request_for(
                     author_name,
                     target_task_id: target.clone(),
                 };
-                if is_native_live && target.is_none() {
+                if is_native_live {
                     match discuss_mode.unwrap_or(NativeDiscussMode::Queue) {
                         NativeDiscussMode::Queue => {
                             native_queue::enqueue(db, &enqueue_input)?;
                         }
                         NativeDiscussMode::Interrupt => {
+                            if orchestration_message_paused_with(
+                                db,
+                                &r,
+                                &s,
+                                target.as_deref(),
+                                PauseMessageCheck::QueuedOnly,
+                            )? {
+                                bail!("会话已暂停，请先恢复后再打断发送");
+                            }
                             match st.notify_native_interrupt(
                                 &s,
                                 crate::state::NativeInterruptTarget::Direct(enqueue_input),
@@ -1199,14 +1245,18 @@ pub(crate) fn request_for(
             }
             "promote-queued" => {
                 let queue_id = b["queueId"].as_i64().context("缺少队列消息标识")?;
-                ensure!(
-                    db.prepare_cached(
-                        "SELECT 1 FROM native_queued_messages WHERE id=?1 AND requirement=?2",
-                    )?
-                    .exists(params![queue_id, s])?,
-                    "待发送消息不存在或已处理"
-                );
+                let queued_target = queued_message_target(db, &s, queue_id)?
+                    .context("待发送消息不存在或已处理")?;
                 if r["analyzing"] == 1 {
+                    if orchestration_message_paused_with(
+                        db,
+                        &r,
+                        &s,
+                        queued_target.as_deref(),
+                        PauseMessageCheck::QueuedOnly,
+                    )? {
+                        bail!("会话已暂停，请先恢复后再发送排队消息");
+                    }
                     if is_native_live {
                         match st.notify_native_interrupt(
                             &s,
@@ -1243,6 +1293,9 @@ pub(crate) fn request_for(
                         .context("待发送消息不存在或已处理")?;
                     }
                 } else {
+                    if orchestration_message_paused(db, &r, &s, queued_target.as_deref())? {
+                        bail!("会话已暂停，请先恢复后再发送排队消息");
+                    }
                     let promoted = native_queue::promote_to_message(
                         db,
                         &s,

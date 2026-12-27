@@ -236,7 +236,7 @@ export function createCoordinatorActionsController(deps:CoordinatorActionsDeps){
       const useExpectedRev=!!rid && snapReq?.rev!==undefined && !['stop','stop-analysis','stop-task','stop-review','pause'].includes(actionName);
       const newDiscussion=isDiscuss && !rid;
       const liveAnalysis=isDiscuss && !!rid && (snapReq?.nativeLive!==undefined
-        ? (snapReq.nativeLive && !sentTask)
+        ? (snapReq.nativeLive || !!snapReq.interrupting)
         : (snapReq?.state==='planning' || !!snapReq?.interrupting));
       const discussMode:NativeDiscussMode|undefined=liveAnalysis?mode:undefined;
       const optimisticQueue=liveAnalysis && discussMode!=='interrupt';

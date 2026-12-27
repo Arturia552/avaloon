@@ -174,6 +174,7 @@ async fn native_loop_interrupt_continues_in_place_without_session_close_and_coll
                             NativeTurnOutcome::Interrupted {
                                 partial_reply: "先查一下配置\n\n正在分析半截正文——尾部".into(),
                                 confirmed: true,
+                                transmitted: true,
                             }
                         );
                         let methods = read_log_lines(&log_path_cb);
@@ -355,6 +356,7 @@ async fn native_loop_pure_stop_confirms_without_close_during_interrupt_and_keeps
                         NativeTurnOutcome::Interrupted {
                             partial_reply: "半截纯停止回复".into(),
                             confirmed: true,
+                            transmitted: true,
                         }
                     );
                     let entries = read_log_lines(&log_path_cb);
@@ -571,6 +573,7 @@ async fn native_loop_reconfigures_model_and_effort_in_place_on_hot_continue() ->
                             NativeTurnOutcome::Interrupted {
                                 partial_reply: "旧模型半截输出".into(),
                                 confirmed: true,
+                                transmitted: true,
                             }
                         );
                         Ok(NativeNextTurn::Continue(agy_req(
@@ -724,6 +727,7 @@ async fn native_loop_interrupt_timeout_closes_session_drains_server_and_returns_
                         NativeTurnOutcome::Interrupted {
                             partial_reply: "超时前正文".into(),
                             confirmed: false,
+                            transmitted: true,
                         }
                     );
                     let entries = read_log_lines(&log_path_cb);

@@ -693,10 +693,44 @@ impl Client {
             return Ok(NativeTurnOutcome::Interrupted {
                 partial_reply: String::new(),
                 confirmed: true,
+                transmitted: false,
             });
         }
         params["threadId"] = json!(thread);
         let _cwd = params["cwd"].as_str().context("缺少任务工作目录")?;
+        let validator = match params.get("outputSchema").cloned() {
+            Some(schema) => {
+                let resolve = resolve_validator(schema);
+                tokio::pin!(resolve);
+                let mut control_open = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => bail!("已停止"),
+                        cmd = control.recv(), if control_open => match cmd {
+                            Some(NativeTurnCommand::Interrupt) => {
+                                return Ok(NativeTurnOutcome::Interrupted {
+                                    partial_reply: String::new(),
+                                    confirmed: true,
+                                    transmitted: false,
+                                });
+                            }
+                            None => control_open = false,
+                        },
+                        result = &mut resolve => break Some(result?),
+                    }
+                }
+            }
+            None => None,
+        };
+        ensure!(!cancel.is_cancelled(), "已停止");
+        if control.take_pending().is_some() {
+            return Ok(NativeTurnOutcome::Interrupted {
+                partial_reply: String::new(),
+                confirmed: true,
+                transmitted: false,
+            });
+        }
         // Notifications may arrive before the turn/start response.
         let mut events = self.subscribe(Route::Thread(thread.to_owned()));
         // Once submitted, obtain the server ID even if cancellation or interrupt races the response.
@@ -733,7 +767,7 @@ impl Client {
         if let Some(error) = failure {
             return Err(error);
         }
-        let mut turn = CodexTurn::new(thread, id, None);
+        let mut turn = CodexTurn::new(thread, id, validator);
         let mut partial = NativeCodexPartial::default();
         turn.received(emit);
         let turn_start = Instant::now();
@@ -867,6 +901,7 @@ impl Client {
                         Ok(NativeTurnOutcome::Interrupted {
                             partial_reply: partial.partial_reply(),
                             confirmed: true,
+                            transmitted: true,
                         })
                     }
                     NativeInterruptWait::Unconfirmed => {
@@ -882,6 +917,7 @@ impl Client {
                         Ok(NativeTurnOutcome::Interrupted {
                             partial_reply: partial.partial_reply(),
                             confirmed: false,
+                            transmitted: true,
                         })
                     }
                 }

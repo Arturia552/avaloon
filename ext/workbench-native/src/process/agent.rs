@@ -1443,6 +1443,7 @@ impl Agent {
                 NativeTurnOutcome::Interrupted {
                     partial_reply: String::new(),
                     confirmed: true,
+                    transmitted: false,
                 }
             } else if self.mock_session.is_some() || self.mock.is_some() {
                 let turn_cancel = Cancellation::default();
@@ -1514,6 +1515,7 @@ impl Agent {
                     NativeTurnOutcome::Interrupted {
                         partial_reply: String::new(),
                         confirmed: true,
+                        transmitted: true,
                     }
                 } else {
                     NativeTurnOutcome::Completed {

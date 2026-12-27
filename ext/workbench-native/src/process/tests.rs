@@ -848,6 +848,7 @@ mod native_loop_tests {
                         return Ok(NativeTurnOutcome::Interrupted {
                             partial_reply: "mock-partial".into(),
                             confirmed: true,
+                            transmitted: true,
                         });
                     }
                     Ok(NativeTurnOutcome::Completed {
@@ -940,6 +941,7 @@ mod native_loop_tests {
                 NativeTurnOutcome::Interrupted {
                     partial_reply: "mock-partial".into(),
                     confirmed: true,
+                    transmitted: true,
                 },
                 NativeTurnOutcome::Completed {
                     reply: "done:turn-1".into(),

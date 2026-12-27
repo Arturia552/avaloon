@@ -3,9 +3,10 @@
 
 use super::{
     Analysis, HotCapsulePlan, PrepareStep, Prepared, PreparedMode, analysis_session, canvas,
-    capsule, cleanup, insert_analysis_reply, insert_interrupted_reply,
-    insert_native_input_to_message, log_agent_event, memory, native_queue, prepare_attachments,
-    provider, push_front_native_queue, reply_excerpt, router, session::Session, storage, usage,
+    capsule, cleanup, close_native_analysis_preserving_direct, insert_analysis_reply,
+    insert_interrupted_reply, log_agent_event, memory, native_queue, prepare_attachments,
+    promote_interrupt_target_gated, provider, reply_excerpt, router, session::Session, storage,
+    usage,
 };
 use crate::{
     AgentConfig, State,
@@ -813,13 +814,15 @@ impl Analysis {
                         anyhow::bail!("分析已被替换");
                     }
 
-                    let confirmed = !matches!(
-                        outcome,
+                    let (confirmed, transmitted) = match &outcome {
+                        NativeTurnOutcome::Completed { .. } => (true, true),
                         NativeTurnOutcome::Interrupted {
-                            confirmed: false,
+                            confirmed,
+                            transmitted,
                             ..
-                        }
-                    );
+                        } => (*confirmed, *transmitted),
+                    };
+                    let can_keep_thread = confirmed && transmitted;
                     let turn_duration_ms = turn_started.elapsed().as_millis();
                     let st_commit = Arc::clone(&st);
                     let root_commit = root.clone();
@@ -891,24 +894,16 @@ impl Analysis {
                                 )?;
 
                                 let next_source = match (&outcome, pending_target) {
-                                    (_, Some(NativeInterruptTarget::PureStop)) => None,
-                                    (_, Some(NativeInterruptTarget::Direct(input))) => {
-                                        Some(insert_native_input_to_message(
-                                            db,
-                                            &input,
-                                            native_queue::PromotedAnalysisState::Running,
-                                        )?)
-                                    }
-                                    (_, Some(NativeInterruptTarget::Queued(queue_id))) => {
-                                        native_queue::promote_to_message(
-                                            db,
-                                            &session_commit,
-                                            queue_id,
-                                            native_queue::PromotedAnalysisState::Running,
-                                        )?
-                                        .map(|p| p.message_id)
-                                    }
-                                    (NativeTurnOutcome::Completed { .. }, None) => {
+                                    (_, Some(target)) => promote_interrupt_target_gated(
+                                        db,
+                                        &r,
+                                        &session_commit,
+                                        target,
+                                    )?,
+                                    (NativeTurnOutcome::Completed { .. }, None)
+                                        if !super::super::task_analysis_paused(&r)
+                                            && !super::super::session_closed_for_tasks(&r) =>
+                                    {
                                         native_queue::pop_head_to_message(
                                             db,
                                             &session_commit,
@@ -916,7 +911,7 @@ impl Analysis {
                                         )?
                                         .map(|p| p.message_id)
                                     }
-                                    (NativeTurnOutcome::Interrupted { .. }, None) => None,
+                                    (_, None) => None,
                                 };
 
                                 let next_lead = next_source
@@ -930,7 +925,7 @@ impl Analysis {
                                     .as_ref()
                                     .is_some_and(|lead| lead.provider != turn_lead.provider);
 
-                                let removed_thread = if !confirmed || provider_switched {
+                                let removed_thread = if !can_keep_thread || provider_switched {
                                     let removed =
                                         storage::delete(db, &session_commit, Some(&turn_token))?;
                                     let fallback = provider_session
@@ -984,11 +979,12 @@ impl Analysis {
                                          WHERE id=?2",
                                         params![next_goal, session_commit],
                                     )?;
-                                    if let Some(NativeInterruptTarget::Direct(input)) =
-                                        st_commit.close_native_analysis(&session_commit, &cancel_commit)
-                                    {
-                                        push_front_native_queue(db, &input, None)?;
-                                    }
+                                    close_native_analysis_preserving_direct(
+                                        &st_commit,
+                                        db,
+                                        &session_commit,
+                                        &cancel_commit,
+                                    )?;
                                     Ok((
                                         TurnCommitDecision::Stop {
                                             pure_stopped: was_pure_stop,
@@ -1024,7 +1020,7 @@ impl Analysis {
                             mut next_token,
                             mut next_lead,
                         } => {
-                            let mut confirmed = confirmed;
+                            let mut can_keep_thread = can_keep_thread;
                             loop {
                                 {
                                     let mut guard =
@@ -1046,117 +1042,12 @@ impl Analysis {
                                     &cancel,
                                 )
                                 .await?;
-                                if next_route == router::RouteTarget::Orchestrate {
-                                    enum OrchestrateRouteCheck {
-                                        PureStop,
-                                        Switch,
-                                    }
-                                    let st_orch = Arc::clone(&st);
-                                    let root_orch = root.clone();
-                                    let session_orch = session.clone();
-                                    let token_orch = next_token.clone();
-                                    let cancel_orch = cancel.clone();
-                                    let turn_lead_provider_orch = turn_lead_provider.clone();
-                                    let (orch_step, next_session) = tokio::task::spawn_blocking(
-                                        move || -> Result<(OrchestrateRouteCheck, Session)> {
-                                            let gate = st_orch.gate("session", &session_orch);
-                                            let _guard =
-                                                gate.lock().expect("session lock poisoned");
-                                            match st_orch
-                                                .close_native_analysis(&session_orch, &cancel_orch)
-                                            {
-                                                Some(NativeInterruptTarget::PureStop) => {
-                                                    let removed_thread =
-                                                        st_orch.write(&root_orch, |db| {
-                                                            let r = analysis_session(
-                                                                db,
-                                                                &session_orch,
-                                                                &token_orch,
-                                                                &AnalysisKind::Normal,
-                                                            )?;
-                                                            ensure!(
-                                                                !cancel_orch.is_cancelled(),
-                                                                "已停止"
-                                                            );
-                                                            insert_interrupted_reply(db, &r, "")?;
-                                                            db.execute(
-                                                                "UPDATE messages
-                                                                 SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
-                                                                 WHERE id=?1 AND analysis_state='running'",
-                                                                [next_source],
-                                                            )?;
-                                                            let removed = storage::delete(
-                                                                db,
-                                                                &session_orch,
-                                                                Some(&token_orch),
-                                                            )?;
-                                                            let fallback = provider_session
-                                                                .thread
-                                                                .take()
-                                                                .map(|thread| {
-                                                                    (
-                                                                        turn_lead_provider_orch
-                                                                            .clone(),
-                                                                        thread,
-                                                                    )
-                                                                });
-                                                            db.execute(
-                                                                "UPDATE sessions
-                                                                 SET analyzing=0,analysis=NULL,analysis_started_at=NULL
-                                                                 WHERE id=?1 AND analyzing=1 AND analysis=?2",
-                                                                params![session_orch, token_orch],
-                                                            )?;
-                                                            Ok(removed.or(fallback))
-                                                        })?;
-                                                    cleanup(&st_orch, removed_thread);
-                                                    Ok((
-                                                        OrchestrateRouteCheck::PureStop,
-                                                        provider_session,
-                                                    ))
-                                                }
-                                                Some(NativeInterruptTarget::Direct(input)) => {
-                                                    st_orch.write(&root_orch, |db| {
-                                                        push_front_native_queue(db, &input, None)?;
-                                                        Ok(())
-                                                    })?;
-                                                    Ok((
-                                                        OrchestrateRouteCheck::Switch,
-                                                        provider_session,
-                                                    ))
-                                                }
-                                                Some(NativeInterruptTarget::Queued(_)) | None => {
-                                                    st_orch.notify(&root_orch);
-                                                    Ok((
-                                                        OrchestrateRouteCheck::Switch,
-                                                        provider_session,
-                                                    ))
-                                                }
-                                            }
-                                        },
-                                    )
-                                    .await
-                                    .context("切入编排时关闭原生分析句柄任务异常退出")??;
-                                    let mut guard =
-                                        shared.lock().expect("native loop state lock poisoned");
-                                    guard.provider_session = next_session;
-                                    guard.exit_action = match orch_step {
-                                        OrchestrateRouteCheck::PureStop => {
-                                            NativeLoopExit::Done { pure_stopped: true }
-                                        }
-                                        OrchestrateRouteCheck::Switch => {
-                                            NativeLoopExit::SwitchToCoordinator {
-                                                next_source,
-                                                next_token,
-                                            }
-                                        }
-                                    };
-                                    return Ok(NativeNextTurn::Stop);
-                                }
 
                                 enum NativeRouteCheck {
                                     Continue(NativeTurnRequest),
                                     Degrade,
-                                    PureStop,
+                                    SwitchToCoordinator,
+                                    Stop { pure_stopped: bool },
                                     Reroute {
                                         next_source: i64,
                                         next_token: String,
@@ -1182,6 +1073,10 @@ impl Analysis {
                                                 &cancel_prep,
                                             )
                                         {
+                                            let is_pure_stop = matches!(
+                                                target,
+                                                NativeInterruptTarget::PureStop
+                                            );
                                             let (step, removed_thread) =
                                                 st_prep.write(&root_prep, |db| {
                                                     let r = analysis_session(
@@ -1214,25 +1109,13 @@ impl Analysis {
                                                         });
                                                     let removed_thread = removed.or(fallback);
 
-                                                    let promoted_next = match target {
-                                                        NativeInterruptTarget::PureStop => None,
-                                                        NativeInterruptTarget::Direct(input) => {
-                                                            Some(insert_native_input_to_message(
-                                                                db,
-                                                                &input,
-                                                                native_queue::PromotedAnalysisState::Running,
-                                                            )?)
-                                                        }
-                                                        NativeInterruptTarget::Queued(queue_id) => {
-                                                            native_queue::promote_to_message(
-                                                                db,
-                                                                &session_prep,
-                                                                queue_id,
-                                                                native_queue::PromotedAnalysisState::Running,
-                                                            )?
-                                                            .map(|p| p.message_id)
-                                                        }
-                                                    };
+                                                    let promoted_next =
+                                                        promote_interrupt_target_gated(
+                                                            db,
+                                                            &r,
+                                                            &session_prep,
+                                                            target,
+                                                        )?;
 
                                                     if let Some(s3_source) = promoted_next {
                                                         let s3_lead = crate::SessionRef::Repository(
@@ -1271,18 +1154,16 @@ impl Analysis {
                                                              WHERE id=?1 AND analyzing=1 AND analysis=?2",
                                                             params![session_prep, token_prep],
                                                         )?;
-                                                        if let Some(
-                                                            NativeInterruptTarget::Direct(input),
-                                                        ) = st_prep.close_native_analysis(
+                                                        close_native_analysis_preserving_direct(
+                                                            &st_prep,
+                                                            db,
                                                             &session_prep,
                                                             &cancel_prep,
-                                                        ) {
-                                                            push_front_native_queue(
-                                                                db, &input, None,
-                                                            )?;
-                                                        }
+                                                        )?;
                                                         Ok((
-                                                            NativeRouteCheck::PureStop,
+                                                            NativeRouteCheck::Stop {
+                                                                pure_stopped: is_pure_stop,
+                                                            },
                                                             removed_thread,
                                                         ))
                                                     }
@@ -1291,7 +1172,15 @@ impl Analysis {
                                             return Ok((step, provider_session));
                                         }
 
-                                        if !confirmed
+                                        if next_route == router::RouteTarget::Orchestrate {
+                                            // Keep native_analysis handle alive for orchestration.rs to rebind.
+                                            return Ok((
+                                                NativeRouteCheck::SwitchToCoordinator,
+                                                provider_session,
+                                            ));
+                                        }
+
+                                        if !can_keep_thread
                                             || lead_prep.provider != turn_lead_provider_prep
                                         {
                                             return Ok((
@@ -1391,13 +1280,23 @@ impl Analysis {
                                         };
                                         return Ok(NativeNextTurn::Stop);
                                     }
-                                    NativeRouteCheck::PureStop => {
+                                    NativeRouteCheck::SwitchToCoordinator => {
                                         let mut guard = shared
                                             .lock()
                                             .expect("native loop state lock poisoned");
                                         guard.provider_session = next_session;
-                                        guard.exit_action =
-                                            NativeLoopExit::Done { pure_stopped: true };
+                                        guard.exit_action = NativeLoopExit::SwitchToCoordinator {
+                                            next_source,
+                                            next_token,
+                                        };
+                                        return Ok(NativeNextTurn::Stop);
+                                    }
+                                    NativeRouteCheck::Stop { pure_stopped } => {
+                                        let mut guard = shared
+                                            .lock()
+                                            .expect("native loop state lock poisoned");
+                                        guard.provider_session = next_session;
+                                        guard.exit_action = NativeLoopExit::Done { pure_stopped };
                                         return Ok(NativeNextTurn::Stop);
                                     }
                                     NativeRouteCheck::Reroute {
@@ -1409,7 +1308,7 @@ impl Analysis {
                                         next_source = s3_source;
                                         next_token = s3_token;
                                         next_lead = s3_lead;
-                                        confirmed = false;
+                                        can_keep_thread = false;
                                     }
                                 }
                             }

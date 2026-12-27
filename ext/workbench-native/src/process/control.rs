@@ -214,6 +214,7 @@ pub(crate) enum NativeTurnOutcome {
     Interrupted {
         partial_reply: String,
         confirmed: bool,
+        transmitted: bool,
     },
 }
 

@@ -119,6 +119,7 @@ fn load_fast_path_or_context(
                 "SELECT discussion
                  FROM messages
                  WHERE requirement = ?1 AND id < ?2 AND target_task_id IS NULL
+                   AND interrupted = 0
                    AND (role != 'user' OR discussion IS NOT NULL)
                  ORDER BY id DESC LIMIT 1",
                 params![session_id, source],

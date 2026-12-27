@@ -1288,6 +1288,7 @@ async fn native_loop_interrupt_continues_in_place_on_same_thread_with_partial_re
                             NativeTurnOutcome::Interrupted {
                                 partial_reply: "先定位模块\n\n发现两处问题：1. 队列".into(),
                                 confirmed: true,
+                                transmitted: true,
                             }
                         );
                         Ok(NativeNextTurn::Continue(codex_native_req(
@@ -1434,6 +1435,7 @@ async fn native_loop_pure_stop_returns_partial_reply_and_keeps_server_healthy() 
                     NativeTurnOutcome::Interrupted {
                         partial_reply: "纯停止半截文本".into(),
                         confirmed: true,
+                        transmitted: true,
                     }
                 );
                 Ok(NativeNextTurn::Stop)
@@ -1569,6 +1571,7 @@ async fn native_loop_updates_model_and_effort_in_place_on_same_thread() -> anyho
                             NativeTurnOutcome::Interrupted {
                                 partial_reply: "旧模型输出".into(),
                                 confirmed: true,
+                                transmitted: true,
                             }
                         );
                         Ok(NativeNextTurn::Continue(codex_native_req(
@@ -1682,6 +1685,7 @@ async fn native_loop_interrupt_timeout_marks_draining_and_returns_unconfirmed() 
                     NativeTurnOutcome::Interrupted {
                         partial_reply: "超时半截文本".into(),
                         confirmed: false,
+                        transmitted: true,
                     }
                 );
                 Ok(NativeNextTurn::Stop)

@@ -1401,6 +1401,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 events.partial_reply()
             },
             confirmed,
+            transmitted: true,
         })
     }
 
@@ -1410,7 +1411,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         cwd: &Path,
         structured: bool,
         control: &mut NativeTurnControl,
-    ) -> Result<(NativeTurnOutcome, bool)> {
+    ) -> Result<NativeTurnOutcome> {
         ensure!(!self.cancel.is_cancelled(), "已停止");
         if control.take_pending().is_some() {
             (self.emit)(json!({
@@ -1418,13 +1419,11 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 "thread": self.id,
                 "status": "interrupted",
             }));
-            return Ok((
-                NativeTurnOutcome::Interrupted {
-                    partial_reply: String::new(),
-                    confirmed: true,
-                },
-                false,
-            ));
+            return Ok(NativeTurnOutcome::Interrupted {
+                partial_reply: String::new(),
+                confirmed: true,
+                transmitted: false,
+            });
         }
         let mut params = json!({"sessionId": self.id});
         params["prompt"] = Value::Array(prompt);
@@ -1484,19 +1483,15 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                         "thread": self.id,
                         "status": "interrupted",
                     }));
-                    return Ok((
-                        NativeTurnOutcome::Interrupted {
-                            partial_reply: String::new(),
-                            confirmed: true,
-                        },
-                        false,
-                    ));
+                    return Ok(NativeTurnOutcome::Interrupted {
+                        partial_reply: String::new(),
+                        confirmed: true,
+                        transmitted: false,
+                    });
                 }
-                return Ok((
-                    self.native_interrupt_prompt(&mut prompt_pending, &mut events)
-                        .await?,
-                    true,
-                ));
+                return self
+                    .native_interrupt_prompt(&mut prompt_pending, &mut events)
+                    .await;
             }
         }
         let cancel = self.cancel;
@@ -1589,11 +1584,9 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 },
                 cmd = control.recv(), if control_open => match cmd {
                     Some(NativeTurnCommand::Interrupt) => {
-                        return Ok((
-                            self.native_interrupt_prompt(&mut prompt_pending, &mut events)
-                                .await?,
-                            true,
-                        ));
+                        return self
+                            .native_interrupt_prompt(&mut prompt_pending, &mut events)
+                            .await;
                     }
                     None => control_open = false,
                 },
@@ -1652,13 +1645,10 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 "text": &events.reply,
             }));
         }
-        Ok((
-            NativeTurnOutcome::Completed {
-                reply: events.reply,
-                message_id: events.message_id,
-            },
-            true,
-        ))
+        Ok(NativeTurnOutcome::Completed {
+            reply: events.reply,
+            message_id: events.message_id,
+        })
     }
 }
 
@@ -2250,9 +2240,16 @@ impl Manager {
                         }));
                     }
                     let structured = validator.is_some();
-                    let (raw_outcome, transmitted) = runner
+                    let raw_outcome = runner
                         .prompt_native(prompt_blocks, &cwd, structured, &mut control)
                         .await?;
+                    let transmitted = !matches!(
+                        raw_outcome,
+                        NativeTurnOutcome::Interrupted {
+                            transmitted: false,
+                            ..
+                        }
+                    );
                     if transmitted && structured {
                         schema_sent = true;
                     }
@@ -2290,6 +2287,7 @@ impl Manager {
                                     NativeTurnOutcome::Interrupted {
                                         partial_reply: String::new(),
                                         confirmed: true,
+                                        transmitted: true,
                                     }
                                 } else {
                                     let correction = prompts::acp_correction_prompt(
@@ -2301,7 +2299,7 @@ impl Manager {
                                         "correctionBytes": correction.len(),
                                     }));
                                     runner.meta.last_usage = None;
-                                    let (fixed_outcome, _) = runner
+                                    let fixed_outcome = runner
                                         .prompt_native(
                                             vec![json!({"type": "text", "text": correction})],
                                             &cwd,
@@ -2313,9 +2311,11 @@ impl Manager {
                                         NativeTurnOutcome::Interrupted {
                                             partial_reply,
                                             confirmed,
+                                            ..
                                         } => NativeTurnOutcome::Interrupted {
                                             partial_reply,
                                             confirmed,
+                                            transmitted: true,
                                         },
                                         NativeTurnOutcome::Completed {
                                             reply: fixed,

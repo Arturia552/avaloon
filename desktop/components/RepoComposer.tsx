@@ -240,7 +240,7 @@ export function RepoComposer(p:{
     if(!r.requirement())return false;
     const current=req();
     return current?.nativeLive!==undefined
-      ? (current.nativeLive && !draftTask())
+      ? (current.nativeLive || r.interrupting())
       : (current?.state==='planning' || r.interrupting());
   });
   const nativeQueueMode=computed(()=>nativeLive() && hasDraft());
