@@ -2,33 +2,55 @@
 
 use crate::types::{
     CANVAS_APP_SANDBOX_CSP, CANVAS_SANDBOX_CSP, CanvasTheme, ParsedTag, WrappedHtmlSandbox,
-    WrappedMermaidSandbox, decode_html_entities, json_for_script_tag, parse_markup_tag,
-    push_warning,
+    WrappedMermaidSandbox, decode_html_entities, find_raw_close_tag, json_for_script_tag,
+    parse_markup_tag, push_warning,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 const MERMAID_CDN_ESM_URL: &str =
     "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";
 
-fn find_raw_text_end(raw: &str, start: usize, close_tag: &str) -> usize {
-    let bytes = raw.as_bytes();
-    let needle_len = close_tag.len();
-    let mut i = start;
-    while i + needle_len <= bytes.len() {
-        if bytes[i] == b'<'
-            && bytes.get(i + 1) == Some(&b'/')
-            && raw[i..i + needle_len].eq_ignore_ascii_case(close_tag)
-        {
-            let after = bytes.get(i + needle_len).copied();
-            if after.is_none_or(|b| b == b'>' || b.is_ascii_whitespace()) {
-                return raw[i..]
-                    .find('>')
-                    .map_or(bytes.len(), |off| i + off + 1);
-            }
-        }
-        i += 1;
-    }
-    bytes.len()
+pub(crate) fn sandbox_monitor_bridge_script(app_mode: bool) -> String {
+    let show_err_fn = if app_mode {
+        "function showErr(msg){var el=document.getElementById('avalonz-error');if(el){el.textContent=trunc(msg);el.style.display='block';}}"
+    } else {
+        ""
+    };
+    let emit_err_body = if app_mode {
+        "var text=trunc(msg||'运行异常');showErr(text);var now=Date.now();if(sent>=20)return;if(sent>=5&&now-lastErr<100)return;sent++;lastErr=now;var p={type:'runtime_error',message:text};"
+    } else {
+        "var now=Date.now();if(sent>=20)return;if(sent>=5&&now-lastErr<100)return;sent++;lastErr=now;var p={type:'runtime_error',message:trunc(msg)};"
+    };
+    let tail = if app_mode {
+        "function applyTheme(t){var dark=t==='dark';document.documentElement.classList.toggle('dark',dark);document.documentElement.setAttribute('data-avalonz-theme',dark?'dark':'light');document.documentElement.style.colorScheme=dark?'dark':'light';}\
+window.__avalonzPost=post;\
+window.__avalonzEmitErr=emitErr;\
+window.__avalonzReportHeight=reportHeight;\
+window.__avalonzWatchResize=watchResize;\
+window.addEventListener('message',function(e){var d=e&&e.data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}if(d&&d.type==='avalonz_theme'&&(d.theme==='dark'||d.theme==='light'))applyTheme(d.theme);});"
+    } else {
+        "function onReady(){post({type:'ready'});watchResize();}\
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',onReady);else onReady();\
+window.addEventListener('load',reportHeight);"
+    };
+
+    format!(
+        "<script>(function(){{\
+var sent=0,lastErr=0,lastH=-1,resizeTimer=0;\
+function post(o){{try{{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}}catch(_){{}}}}\
+function trunc(s){{s=String(s==null?'':s);return s.length>1800?s.slice(0,1800):s;}}\
+{show_err_fn}\
+function emitErr(msg,line,col){{{emit_err_body}if(typeof line==='number'&&isFinite(line)&&line>0)p.line=Math.trunc(line);if(typeof col==='number'&&isFinite(col)&&col>0)p.col=Math.trunc(col);post(p);}}\
+function reportHeight(){{var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0&&h!==lastH){{lastH=h;post({{type:'resize',height:h}});}}}}\
+function watchResize(){{reportHeight();if(typeof ResizeObserver==='function'&&document.body){{try{{new ResizeObserver(function(){{if(resizeTimer)clearTimeout(resizeTimer);resizeTimer=setTimeout(reportHeight,80);}}).observe(document.body);}}catch(_){{}}}}}}\
+window.addEventListener('error',function(e){{emitErr(e&&(e.message||(e.error&&e.error.message))||'Script error',e&&e.lineno,e&&e.colno);}});\
+window.addEventListener('unhandledrejection',function(e){{var r=e&&e.reason;emitErr(r&&r.message?r.message:String(r||'Unhandled promise rejection'));}});\
+var origErr=console&&console.error?console.error.bind(console):null;\
+if(console){{console.error=function(){{try{{var parts=[];for(var i=0;i<arguments.length;i++)parts.push(typeof arguments[i]==='string'?arguments[i]:String(arguments[i]));emitErr(parts.join(' '));}}catch(_){{}}if(origErr)origErr.apply(console,arguments);}};}}\
+document.addEventListener('click',function(e){{var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var href=el.getAttribute('href');if(!href||href.charAt(0)==='#')return;e.preventDefault();post({{type:'link_click',href:trunc(href)}});}},true);\
+{tail}\
+}})();</script>"
+    )
 }
 
 fn html_sandbox_preamble(theme: CanvasTheme) -> String {
@@ -36,26 +58,13 @@ fn html_sandbox_preamble(theme: CanvasTheme) -> String {
         CanvasTheme::Light => ("light", "#f6f5f1", "#1e201f", "#5a605d", "#e3e2db"),
         CanvasTheme::Dark => ("dark", "#141514", "#ecebe6", "#9a9e9a", "#2c302e"),
     };
+    let bridge = sandbox_monitor_bridge_script(false);
     format!(
         "<meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{CANVAS_SANDBOX_CSP}\">\
 <style>:where(html,body){{color-scheme:{scheme};background:{bg};color:{fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}}:where(*,*::before,*::after){{box-sizing:inherit;}}:where(hr){{border:0;border-top:1px solid {border};}}:where(small){{color:{muted};}}</style>\
-<script>(function(){{\
-var sent=0,lastErr=0,lastH=-1,resizeTimer=0;\
-function post(o){{try{{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}}catch(_){{}}}}\
-function trunc(s){{s=String(s==null?'':s);return s.length>1800?s.slice(0,1800):s;}}\
-function emitErr(msg,line,col){{var now=Date.now();if(sent>=20)return;if(sent>=5&&now-lastErr<100)return;sent++;lastErr=now;var p={{type:'runtime_error',message:trunc(msg)}};if(typeof line==='number'&&isFinite(line)&&line>0)p.line=Math.trunc(line);if(typeof col==='number'&&isFinite(col)&&col>0)p.col=Math.trunc(col);post(p);}}\
-window.addEventListener('error',function(e){{emitErr(e&&(e.message||(e.error&&e.error.message))||'Script error',e&&e.lineno,e&&e.colno);}});\
-window.addEventListener('unhandledrejection',function(e){{var r=e&&e.reason;emitErr(r&&r.message?r.message:String(r||'Unhandled promise rejection'));}});\
-var origErr=console&&console.error?console.error.bind(console):null;\
-if(console){{console.error=function(){{try{{var parts=[];for(var i=0;i<arguments.length;i++)parts.push(typeof arguments[i]==='string'?arguments[i]:String(arguments[i]));emitErr(parts.join(' '));}}catch(_){{}}if(origErr)origErr.apply(console,arguments);}};}}\
-document.addEventListener('click',function(e){{var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var href=el.getAttribute('href');if(!href||href.charAt(0)==='#')return;e.preventDefault();post({{type:'link_click',href:trunc(href)}});}},true);\
-function reportHeight(){{var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0&&h!==lastH){{lastH=h;post({{type:'resize',height:h}});}}}}\
-function onReady(){{post({{type:'ready'}});reportHeight();if(typeof ResizeObserver==='function'&&document.body){{try{{new ResizeObserver(function(){{if(resizeTimer)clearTimeout(resizeTimer);resizeTimer=setTimeout(reportHeight,80);}}).observe(document.body);}}catch(_){{}}}}}}\
-if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',onReady);else onReady();\
-window.addEventListener('load',reportHeight);\
-}})();</script>"
+{bridge}"
     )
 }
 
@@ -166,11 +175,11 @@ pub fn wrap_html_sandbox(raw: &str, theme: CanvasTheme) -> WrappedHtmlSandbox {
             } else if lower == "html" && html_insert_at.is_none() {
                 html_insert_at = Some(cleaned.len());
             } else if lower == "script" {
-                let end = find_raw_text_end(raw, i, "</script");
+                let end = find_raw_close_tag(raw, i, b"</script").map_or(bytes.len(), |(_, e)| e);
                 cleaned.push_str(&raw[i..end]);
                 i = end;
             } else if lower == "style" {
-                let end = find_raw_text_end(raw, i, "</style");
+                let end = find_raw_close_tag(raw, i, b"</style").map_or(bytes.len(), |(_, e)| e);
                 cleaned.push_str(&raw[i..end]);
                 i = end;
             }
@@ -228,14 +237,14 @@ pub fn wrap_mermaid_sandbox(source: &str, theme: CanvasTheme) -> WrappedMermaidS
         ),
     };
 
-    let source_json = json_for_script_tag(&Value::String(source.to_owned()));
+    let source_json = json_for_script_tag(source);
     let config_json = json_for_script_tag(&json!({
         "startOnLoad": false,
         "securityLevel": "strict",
         "theme": mermaid_theme,
         "themeVariables": theme_vars
     }));
-    let cdn_url_json = json_for_script_tag(&Value::String(MERMAID_CDN_ESM_URL.to_owned()));
+    let cdn_url_json = json_for_script_tag(MERMAID_CDN_ESM_URL);
 
     let html = format!(
         "<!doctype html><html lang=\"zh-CN\"><head>\

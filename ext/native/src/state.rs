@@ -1276,11 +1276,14 @@ impl State {
                 if version < 134 && tx.column_exists(None, "sessions", "read_only")? {
                     tx.execute_batch("ALTER TABLE sessions DROP COLUMN read_only;")?;
                 }
-                if version < 135 {
+                if (133..135).contains(&version) {
                     if missing_any_table(&tx, &["session_canvases"])? {
                         tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
                     } else {
                         tx.execute_batch(CANVAS_MIGRATE_135_SQL)?;
+                        if missing_any_table(&tx, CANVAS_TABLES_133)? {
+                            tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
+                        }
                     }
                 }
                 ensure!(

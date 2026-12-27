@@ -1028,22 +1028,21 @@ const appSandboxCache=new Map<string,WrappedAppSandbox>();
 
 function wrapAppSandbox(kind:'react'|'vue',source:string,theme:CanvasTheme):WrappedAppSandbox{
   const native=getNativeCanvasEngine();
-  const hasNative=kind==='react'
-    ? typeof native?.wrapReactSandbox==='function'
-    : typeof native?.wrapVueSandbox==='function';
-  if(!native || !hasNative){
+  const wrap=kind==='react'?native?.wrapReactSandbox:native?.wrapVueSandbox;
+  if(!native || typeof wrap!=='function'){
     return {ok:false,html:'',error:'原生 OXC 编译引擎未就绪',warnings:[]};
   }
-  const key=`${kind}\0${theme}\0${source}`;
+  const sourceKey=typeof native.sha256Hex==='function'
+    ? `${source.length}:${native.sha256Hex(source)}`
+    : source;
+  const key=`${kind}\0${theme}\0${sourceKey}`;
   const cached=appSandboxCache.get(key);
   if(cached){
     appSandboxCache.delete(key);
     appSandboxCache.set(key,cached);
     return cached;
   }
-  const raw=kind==='react'
-    ? native.wrapReactSandbox!(source,theme)
-    : native.wrapVueSandbox!(source,theme);
+  const raw=wrap.call(native,source,theme);
   const result:WrappedAppSandbox={
     ok:!!raw.ok,
     html:typeof raw.html==='string'?raw.html:'',

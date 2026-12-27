@@ -490,6 +490,25 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     </View>
   </View>;
 
+  function renderViewControls(summary:()=>CanvasSummary){
+    return <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
+      <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
+        <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
+        <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
+        <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
+      </AppTabs>
+
+      <If when={!isPhone() && mode()==='preview' && supportsViewportSwitch(summary().kind)}>
+        <AppTabs variant="segmented" compact accessibilityLabel="沙箱预览视口">
+          <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
+          <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
+        </AppTabs>
+        <IconButton size="sm" compact icon="refresh" label="重载沙箱"
+          onPress={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}/>
+      </If>
+    </View>;
+  }
+
   function renderCanvasActions(summary:()=>CanvasSummary){
     return <View class="flex-row flex-wrap items-center gap-1.5" style={{minWidth:0}}>
       <If when={!!detail() && detail()!.version!==summary().currentVersion && !r.readOnly()}>
@@ -610,44 +629,13 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
       <If when={selectedSummary()}>
         {summary=><If when={isCompact()} else={
           <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-            <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
-              <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
-                <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
-                <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
-                <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
-              </AppTabs>
-
-              <If when={!isPhone() && mode()==='preview' && supportsViewportSwitch(summary().kind)}>
-                <AppTabs variant="segmented" compact accessibilityLabel="沙箱预览视口">
-                  <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
-                  <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
-                </AppTabs>
-                <IconButton size="sm" compact icon="refresh" label="重载沙箱"
-                  onPress={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}/>
-              </If>
-            </View>
-
+            {renderViewControls(summary)}
             {renderCanvasActions(summary)}
           </View>
         }>
           <View class="gap-2" style={{minWidth:0}}>
             <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-              <View class="flex-row flex-wrap items-center gap-2" style={{minWidth:0}}>
-                <AppTabs variant="segmented" compact accessibilityLabel="画布视图模式">
-                  <AppTab label="预览" selected={mode()==='preview'} onPress={()=>{hapticSelection();mode.set('preview');}}/>
-                  <AppTab label="源码" selected={mode()==='source'} onPress={()=>{hapticSelection();mode.set('source');}}/>
-                  <AppTab label="对比" selected={mode()==='diff'} onPress={()=>{hapticSelection();mode.set('diff');}}/>
-                </AppTabs>
-
-                <If when={!isPhone() && mode()==='preview' && supportsViewportSwitch(summary().kind)}>
-                  <AppTabs variant="segmented" compact accessibilityLabel="沙箱预览视口">
-                    <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
-                    <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
-                  </AppTabs>
-                  <IconButton size="sm" compact icon="refresh" label="重载沙箱"
-                    onPress={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}/>
-                </If>
-              </View>
+              {renderViewControls(summary)}
 
               <View class="shrink-0">
                 <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
@@ -760,7 +748,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                       bottomInset={bottomPad()}
                       hideToolbar={supportsViewportSwitch(loaded().kind)}
                       onViewportChange={v=>viewport.set(v)}
-                      onReload={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}
+                      onReload={()=>{runtimeError.set('');}}
                       onRuntimeError={handleSandboxRuntimeError}
                       onLinkClick={handleSandboxLinkClick}
                       onMermaidSvg={svg=>{

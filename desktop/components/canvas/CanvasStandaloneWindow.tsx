@@ -38,16 +38,16 @@ export type CanvasStandaloneWindowProps={
 };
 
 export function CanvasStandaloneWindow(p:CanvasStandaloneWindowProps):JSX.Element{
+  if(!canOpenStandaloneCanvasWindow()){
+    return null;
+  }
+
   const viewport=signal<CanvasViewportMode>('desktop');
   const reloadKey=signal(0);
   const resolvedTheme=computed<CanvasTheme>(()=>p.theme??(colorScheme()==='dark'?'dark':'light'));
   const isSandboxKind=computed(()=>isWebSandboxKind(p.kind));
   const hasViewportSwitch=computed(()=>supportsViewportSwitch(p.kind));
   const windowTitle=computed(()=>`${p.title} (v${p.version}) - Avalonz 画布`);
-
-  if(!canOpenStandaloneCanvasWindow()){
-    return null;
-  }
 
   return <If when={p.open}>
     <Window

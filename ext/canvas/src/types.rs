@@ -759,8 +759,35 @@ pub(crate) fn parse_markup_tag(raw: &str, start: usize) -> Option<ParsedTag<'_>>
     None
 }
 
-pub(crate) fn json_for_script_tag(value: &Value) -> String {
+pub(crate) fn find_raw_close_tag(
+    raw: &str,
+    start: usize,
+    close_tag: &[u8],
+) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let needle_len = close_tag.len();
+    let mut i = start;
+    while i + needle_len <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes.get(i + 1) == Some(&b'/')
+            && bytes[i..i + needle_len].eq_ignore_ascii_case(close_tag)
+        {
+            let after = bytes.get(i + needle_len).copied();
+            if after.is_none_or(|b| b == b'>' || b.is_ascii_whitespace()) {
+                let close_end = raw[i..].find('>')? + i + 1;
+                return Some((i, close_end));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn json_for_script_tag<T: Serialize + ?Sized>(value: &T) -> String {
     let raw = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    if !raw.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+        return raw;
+    }
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {

@@ -102,7 +102,7 @@ fn sanitize_css_urls(css: &str, warnings: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(css.len());
     let mut i = 0;
     while i < bytes.len() {
-        if i + 4 <= bytes.len() && css[i..i + 4].eq_ignore_ascii_case("url(") {
+        if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
             let start = i + 4;
             let mut end = start;
             let mut quote: Option<u8> = None;

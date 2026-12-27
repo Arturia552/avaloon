@@ -1,16 +1,61 @@
 //! OXC-powered React 19 TSX/JSX and Vue 3 SFC compilation, import validation,
 //! and CDN-backed WebView sandbox HTML shell builders.
 
+use crate::sandbox::sandbox_monitor_bridge_script;
 use crate::types::{
     CANVAS_APP_SANDBOX_CSP, CANVAS_MAX_CONTENT_BYTES, CanvasTheme, WrappedAppSandbox,
     escape_html_text, json_for_script_tag,
 };
 use anyhow::{Result, bail, ensure};
-use serde_json::{Map, Value};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 const TAILWIND_BROWSER_CDN_URL: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4";
 const ALLOWED_CDN_PREFIXES: &[&str] = &["https://esm.sh/", "https://cdn.jsdelivr.net/"];
+
+const REACT_CORE_IMPORTS: &[(&str, &str)] = &[
+    ("react", "https://esm.sh/react@19.1.0"),
+    ("react/", "https://esm.sh/react@19.1.0/"),
+    ("react/jsx-runtime", "https://esm.sh/react@19.1.0/jsx-runtime"),
+    (
+        "react/jsx-dev-runtime",
+        "https://esm.sh/react@19.1.0/jsx-dev-runtime",
+    ),
+    ("react-dom", "https://esm.sh/react-dom@19.1.0"),
+    ("react-dom/", "https://esm.sh/react-dom@19.1.0/"),
+    ("react-dom/client", "https://esm.sh/react-dom@19.1.0/client"),
+    (
+        "lucide-react",
+        "https://esm.sh/lucide-react@0.475.0?external=react",
+    ),
+    (
+        "recharts",
+        "https://esm.sh/recharts@2.15.1?external=react,react-dom",
+    ),
+    (
+        "framer-motion",
+        "https://esm.sh/framer-motion@12.4.7?external=react,react-dom",
+    ),
+    ("clsx", "https://esm.sh/clsx@2.1.1"),
+    ("tailwind-merge", "https://esm.sh/tailwind-merge@3.0.1"),
+];
+
+const VUE_CORE_IMPORTS: &[(&str, &str)] = &[
+    (
+        "vue",
+        "https://esm.sh/vue@3.5.13/dist/vue.esm-browser.prod.js",
+    ),
+    (
+        "lucide-vue-next",
+        "https://esm.sh/lucide-vue-next@0.475.0?external=vue",
+    ),
+    (
+        "@vueuse/core",
+        "https://esm.sh/@vueuse/core@12.7.0?external=vue",
+    ),
+    ("clsx", "https://esm.sh/clsx@2.1.1"),
+    ("tailwind-merge", "https://esm.sh/tailwind-merge@3.0.1"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppFramework {
@@ -35,73 +80,14 @@ impl AppFramework {
 }
 
 fn core_import_map(framework: AppFramework) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    match framework {
-        AppFramework::React => {
-            map.insert("react".to_owned(), "https://esm.sh/react@19.1.0".to_owned());
-            map.insert(
-                "react/".to_owned(),
-                "https://esm.sh/react@19.1.0/".to_owned(),
-            );
-            map.insert(
-                "react/jsx-runtime".to_owned(),
-                "https://esm.sh/react@19.1.0/jsx-runtime".to_owned(),
-            );
-            map.insert(
-                "react/jsx-dev-runtime".to_owned(),
-                "https://esm.sh/react@19.1.0/jsx-dev-runtime".to_owned(),
-            );
-            map.insert(
-                "react-dom".to_owned(),
-                "https://esm.sh/react-dom@19.1.0".to_owned(),
-            );
-            map.insert(
-                "react-dom/".to_owned(),
-                "https://esm.sh/react-dom@19.1.0/".to_owned(),
-            );
-            map.insert(
-                "react-dom/client".to_owned(),
-                "https://esm.sh/react-dom@19.1.0/client".to_owned(),
-            );
-            map.insert(
-                "lucide-react".to_owned(),
-                "https://esm.sh/lucide-react@0.475.0?external=react".to_owned(),
-            );
-            map.insert(
-                "recharts".to_owned(),
-                "https://esm.sh/recharts@2.15.1?external=react,react-dom".to_owned(),
-            );
-            map.insert(
-                "framer-motion".to_owned(),
-                "https://esm.sh/framer-motion@12.4.7?external=react,react-dom".to_owned(),
-            );
-            map.insert("clsx".to_owned(), "https://esm.sh/clsx@2.1.1".to_owned());
-            map.insert(
-                "tailwind-merge".to_owned(),
-                "https://esm.sh/tailwind-merge@3.0.1".to_owned(),
-            );
-        }
-        AppFramework::Vue => {
-            map.insert(
-                "vue".to_owned(),
-                "https://esm.sh/vue@3.5.13/dist/vue.esm-browser.prod.js".to_owned(),
-            );
-            map.insert(
-                "lucide-vue-next".to_owned(),
-                "https://esm.sh/lucide-vue-next@0.475.0?external=vue".to_owned(),
-            );
-            map.insert(
-                "@vueuse/core".to_owned(),
-                "https://esm.sh/@vueuse/core@12.7.0?external=vue".to_owned(),
-            );
-            map.insert("clsx".to_owned(), "https://esm.sh/clsx@2.1.1".to_owned());
-            map.insert(
-                "tailwind-merge".to_owned(),
-                "https://esm.sh/tailwind-merge@3.0.1".to_owned(),
-            );
-        }
-    }
-    map
+    let entries = match framework {
+        AppFramework::React => REACT_CORE_IMPORTS,
+        AppFramework::Vue => VUE_CORE_IMPORTS,
+    };
+    entries
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
 }
 
 fn is_valid_npm_segment(seg: &str) -> bool {
@@ -145,10 +131,10 @@ fn is_valid_npm_bare_specifier(spec: &str) -> bool {
     parts.all(is_valid_npm_segment)
 }
 
-fn validate_import_specifier(specifier: &str, line: usize, col: usize) -> Result<()> {
+fn check_import_specifier(specifier: &str) -> std::result::Result<(), String> {
     let trimmed = specifier.trim();
     if trimmed.is_empty() {
-        bail!("ERR_CANVAS_COMPILE: L{line}:{col}: 导入路径不能为空");
+        return Err("导入路径不能为空".to_owned());
     }
     if trimmed.starts_with("./")
         || trimmed.starts_with("../")
@@ -157,9 +143,9 @@ fn validate_import_specifier(specifier: &str, line: usize, col: usize) -> Result
         || trimmed.starts_with('/')
         || trimmed.starts_with('\\')
     {
-        bail!(
-            "ERR_CANVAS_COMPILE: L{line}:{col}: 单文件画布不支持本地相对或绝对路径导入 '{trimmed}'，请内联组件或使用 npm 包名"
-        );
+        return Err(format!(
+            "单文件画布不支持本地相对或绝对路径导入 '{trimmed}'，请内联组件或使用 npm 包名"
+        ));
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("https://") {
@@ -169,19 +155,15 @@ fn validate_import_specifier(specifier: &str, line: usize, col: usize) -> Result
         {
             return Ok(());
         }
-        bail!(
-            "ERR_CANVAS_COMPILE: L{line}:{col}: 仅允许从 esm.sh 或 cdn.jsdelivr.net 导入远程模块，已拦截 '{trimmed}'"
-        );
+        return Err(format!(
+            "仅允许从 esm.sh 或 cdn.jsdelivr.net 导入远程模块，已拦截 '{trimmed}'"
+        ));
     }
     if lower.contains(':') {
-        bail!(
-            "ERR_CANVAS_COMPILE: L{line}:{col}: 禁止导入受限协议模块 '{trimmed}'"
-        );
+        return Err(format!("禁止导入受限协议模块 '{trimmed}'"));
     }
     if !is_valid_npm_bare_specifier(trimmed) {
-        bail!(
-            "ERR_CANVAS_COMPILE: L{line}:{col}: 非法的 npm 模块导入路径 '{trimmed}'"
-        );
+        return Err(format!("非法的 npm 模块导入路径 '{trimmed}'"));
     }
     Ok(())
 }
@@ -190,28 +172,25 @@ fn build_import_map_json(framework: AppFramework, imports: &[String]) -> String 
     let mut map = core_import_map(framework);
     let external = framework.external_query();
     for spec in imports {
-        let lower = spec.to_ascii_lowercase();
-        if lower.starts_with("https://") {
+        if spec.len() >= 8 && spec.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
             continue;
         }
         if map.contains_key(spec) {
             continue;
         }
-        if framework == AppFramework::React
-            && (spec.starts_with("react/") || spec.starts_with("react-dom/"))
+        if map
+            .keys()
+            .any(|k| k.ends_with('/') && spec.starts_with(k.as_str()))
         {
             continue;
         }
-        map.insert(spec.clone(), format!("https://esm.sh/{spec}?external={external}"));
+        map.insert(
+            spec.clone(),
+            format!("https://esm.sh/{spec}?external={external}"),
+        );
     }
 
-    let mut entries = Map::with_capacity(map.len());
-    for (k, v) in map {
-        entries.insert(k, Value::String(v));
-    }
-    let mut root = Map::new();
-    root.insert("imports".to_owned(), Value::Object(entries));
-    json_for_script_tag(&Value::Object(root))
+    json_for_script_tag(&json!({ "imports": map }))
 }
 
 fn escape_style_closing_tags(css: &str) -> String {
@@ -219,7 +198,7 @@ fn escape_style_closing_tags(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut i = 0;
     while i < bytes.len() {
-        if i + 7 <= bytes.len() && css[i..i + 7].eq_ignore_ascii_case("</style") {
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"</style") {
             out.push_str("<\\/");
             out.push_str(&css[i + 2..i + 7]);
             i += 7;
@@ -243,6 +222,7 @@ fn app_sandbox_head(theme: CanvasTheme, import_map_json: &str, extra_css: &str) 
     } else {
         format!("<style>{}</style>", escape_style_closing_tags(extra_css))
     };
+    let bridge = sandbox_monitor_bridge_script(true);
 
     format!(
         "<!doctype html><html lang=\"zh-CN\"{dark_class} data-avalonz-theme=\"{theme_attr}\"><head>\
@@ -260,25 +240,7 @@ html.dark{{--avalonz-bg:#141514;--avalonz-fg:#ecebe6;--avalonz-err-bg:#2d1c1b;--
 #avalonz-error{{display:none;margin:16px;padding:12px 14px;border-radius:10px;border:1px solid var(--avalonz-err-border);background:var(--avalonz-err-bg);color:var(--avalonz-err-fg);font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}}\
 </style>\
 {extra_style}\
-<script>(function(){{\
-var sent=0,lastErr=0,lastH=-1,resizeTimer=0;\
-function post(o){{try{{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}}catch(_){{}}}}\
-function trunc(s){{s=String(s==null?'':s);return s.length>1800?s.slice(0,1800):s;}}\
-function showErr(msg){{var el=document.getElementById('avalonz-error');if(el){{el.textContent=trunc(msg);el.style.display='block';}}}}\
-function emitErr(msg,line,col){{var text=trunc(msg||'运行异常');showErr(text);var now=Date.now();if(sent>=20)return;if(sent>=5&&now-lastErr<100)return;sent++;lastErr=now;var p={{type:'runtime_error',message:text}};if(typeof line==='number'&&isFinite(line)&&line>0)p.line=Math.trunc(line);if(typeof col==='number'&&isFinite(col)&&col>0)p.col=Math.trunc(col);post(p);}}\
-function reportHeight(){{var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0&&h!==lastH){{lastH=h;post({{type:'resize',height:h}});}}}}\
-function applyTheme(t){{var dark=t==='dark';document.documentElement.classList.toggle('dark',dark);document.documentElement.setAttribute('data-avalonz-theme',dark?'dark':'light');document.documentElement.style.colorScheme=dark?'dark':'light';}}\
-window.__avalonzPost=post;\
-window.__avalonzEmitErr=emitErr;\
-window.__avalonzReportHeight=reportHeight;\
-window.__avalonzWatchResize=function(){{reportHeight();if(typeof ResizeObserver==='function'&&document.body){{try{{new ResizeObserver(function(){{if(resizeTimer)clearTimeout(resizeTimer);resizeTimer=setTimeout(reportHeight,80);}}).observe(document.body);}}catch(_){{}}}}}};\
-window.addEventListener('error',function(e){{emitErr(e&&(e.message||(e.error&&e.error.message))||'Script error',e&&e.lineno,e&&e.colno);}});\
-window.addEventListener('unhandledrejection',function(e){{var r=e&&e.reason;emitErr(r&&r.message?r.message:String(r||'Unhandled promise rejection'));}});\
-var origErr=console&&console.error?console.error.bind(console):null;\
-if(console){{console.error=function(){{try{{var parts=[];for(var i=0;i<arguments.length;i++)parts.push(typeof arguments[i]==='string'?arguments[i]:String(arguments[i]));emitErr(parts.join(' '));}}catch(_){{}}if(origErr)origErr.apply(console,arguments);}};}}\
-document.addEventListener('click',function(e){{var el=e.target;while(el&&el.tagName!=='A')el=el.parentElement;if(!el)return;var href=el.getAttribute('href');if(!href||href.charAt(0)==='#')return;e.preventDefault();post({{type:'link_click',href:trunc(href)}});}},true);\
-window.addEventListener('message',function(e){{var d=e&&e.data;if(typeof d==='string'){{try{{d=JSON.parse(d);}}catch(_){{return;}}}}if(d&&d.type==='avalonz_theme'&&(d.theme==='dark'||d.theme==='light'))applyTheme(d.theme);}});\
-}})();</script></head>"
+{bridge}</head>"
     )
 }
 
@@ -290,7 +252,7 @@ fn compile_error_html(framework: AppFramework, theme: CanvasTheme, error: &str) 
     let title = format!("{} 编译失败", framework.label());
     let escaped_title = escape_html_text(&title);
     let escaped_err = escape_html_text(error);
-    let err_json = json_for_script_tag(&Value::String(error.to_owned()));
+    let err_json = json_for_script_tag(error);
     format!(
         "<!doctype html><html lang=\"zh-CN\" data-avalonz-theme=\"{theme}\"><head>\
 <meta charset=\"utf-8\">\
@@ -306,7 +268,7 @@ fn compile_error_html(framework: AppFramework, theme: CanvasTheme, error: &str) 
 fn assemble_react_html(theme: CanvasTheme, compiled_js: &str, imports: &[String]) -> String {
     let import_map_json = build_import_map_json(AppFramework::React, imports);
     let head = app_sandbox_head(theme, &import_map_json, "");
-    let code_json = json_for_script_tag(&Value::String(compiled_js.to_owned()));
+    let code_json = json_for_script_tag(compiled_js);
     format!(
         "{head}<body><div id=\"root\"></div><pre id=\"avalonz-error\"></pre>\
 <script type=\"module\">\
@@ -356,9 +318,9 @@ fn assemble_vue_html(
 ) -> String {
     let import_map_json = build_import_map_json(AppFramework::Vue, imports);
     let head = app_sandbox_head(theme, &import_map_json, styles_css);
-    let code_json = json_for_script_tag(&Value::String(compiled_js.to_owned()));
+    let code_json = json_for_script_tag(compiled_js);
     let template_json = match template {
-        Some(t) => json_for_script_tag(&Value::String(t.to_owned())),
+        Some(t) => json_for_script_tag(t),
         None => "null".to_owned(),
     };
     let async_flag = if is_async_setup { "true" } else { "false" };
@@ -401,13 +363,13 @@ mount();\
 #[cfg(not(target_arch = "wasm32"))]
 mod oxc_impl {
     use super::*;
-    use crate::types::{parse_markup_tag, push_warning};
+    use crate::types::{find_raw_close_tag, parse_markup_tag, push_warning};
     use oxc_allocator::{Allocator, ArenaVec};
     use oxc_ast::{
         AstKind,
         ast::{
-            ArrayPatternElement, BindingPattern, Declaration, Expression, ImportDeclarationSpecifier,
-            Statement,
+            ArrayPattern, ArrayPatternElement, BindingPattern, Declaration, Expression,
+            ImportDeclarationSpecifier, ObjectPattern, Program, Statement,
         },
     };
     use oxc_codegen::Codegen;
@@ -433,19 +395,26 @@ mod oxc_impl {
         pub(super) is_async_setup: bool,
     }
 
-    struct ScriptBlock {
-        content: String,
+    struct ScriptBlock<'a> {
+        content: &'a str,
         lang: Option<String>,
         line_offset: usize,
     }
 
-    struct ParsedVueSfc {
-        template: Option<String>,
-        script: Option<ScriptBlock>,
-        script_setup: Option<ScriptBlock>,
+    struct ParsedVueSfc<'a> {
+        template: Option<&'a str>,
+        script: Option<ScriptBlock<'a>>,
+        script_setup: Option<ScriptBlock<'a>>,
         styles_css: String,
         warnings: Vec<String>,
         has_sfc_blocks: bool,
+    }
+
+    struct TransformedModule<'a> {
+        program: Program<'a>,
+        imports: Vec<String>,
+        is_async_setup: bool,
+        uses_define_model: bool,
     }
 
     fn offset_to_line_col(source: &str, byte_offset: usize, line_offset: usize) -> (usize, usize) {
@@ -500,8 +469,24 @@ mod oxc_impl {
         source: &str,
         semantic: &oxc_semantic::Semantic<'_>,
         line_offset: usize,
+        collect: bool,
     ) -> Result<Vec<String>> {
         let mut imports = Vec::new();
+        let mut record_import = |span_start: u32, raw: Option<&str>| -> Result<()> {
+            let Some(spec) = raw else {
+                let (line, col) = offset_to_line_col(source, span_start as usize, line_offset);
+                bail!("ERR_CANVAS_COMPILE: L{line}:{col}: 导入路径包含无效字符");
+            };
+            if let Err(msg) = check_import_specifier(spec) {
+                let (line, col) = offset_to_line_col(source, span_start as usize, line_offset);
+                bail!("ERR_CANVAS_COMPILE: L{line}:{col}: {msg}");
+            }
+            if collect {
+                push_unique_string(&mut imports, spec.to_owned());
+            }
+            Ok(())
+        };
+
         for node in semantic.nodes().iter() {
             match node.kind() {
                 AstKind::ImportDeclaration(decl) => {
@@ -520,13 +505,7 @@ mod oxc_impl {
                     if all_type_specifiers {
                         continue;
                     }
-                    let (line, col) =
-                        offset_to_line_col(source, decl.source.span.start as usize, line_offset);
-                    let Some(spec) = decl.source.value.as_str() else {
-                        bail!("ERR_CANVAS_COMPILE: L{line}:{col}: 导入路径包含无效字符");
-                    };
-                    validate_import_specifier(spec, line, col)?;
-                    push_unique_string(&mut imports, spec.to_owned());
+                    record_import(decl.source.span.start, decl.source.value.as_str())?;
                 }
                 AstKind::ExportFromDeclaration(decl) => {
                     if decl.export_kind.is_type() {
@@ -537,98 +516,42 @@ mod oxc_impl {
                     if all_type {
                         continue;
                     }
-                    let (line, col) =
-                        offset_to_line_col(source, decl.source.span.start as usize, line_offset);
-                    let Some(spec) = decl.source.value.as_str() else {
-                        bail!("ERR_CANVAS_COMPILE: L{line}:{col}: 导入路径包含无效字符");
-                    };
-                    validate_import_specifier(spec, line, col)?;
-                    push_unique_string(&mut imports, spec.to_owned());
+                    record_import(decl.source.span.start, decl.source.value.as_str())?;
                 }
                 AstKind::ExportAllDeclaration(decl) => {
                     if decl.export_kind.is_type() {
                         continue;
                     }
-                    let (line, col) =
-                        offset_to_line_col(source, decl.source.span.start as usize, line_offset);
-                    let Some(spec) = decl.source.value.as_str() else {
-                        bail!("ERR_CANVAS_COMPILE: L{line}:{col}: 导入路径包含无效字符");
-                    };
-                    validate_import_specifier(spec, line, col)?;
-                    push_unique_string(&mut imports, spec.to_owned());
+                    record_import(decl.source.span.start, decl.source.value.as_str())?;
                 }
-                AstKind::ImportExpression(expr) => {
-                    let (line, col) =
-                        offset_to_line_col(source, expr.span().start as usize, line_offset);
-                    match &expr.source {
-                        Expression::StringLiteral(lit) => {
-                            let Some(spec) = lit.value.as_str() else {
-                                bail!("ERR_CANVAS_COMPILE: L{line}:{col}: 导入路径包含无效字符");
-                            };
-                            validate_import_specifier(spec, line, col)?;
-                            push_unique_string(&mut imports, spec.to_owned());
-                        }
-                        _ => bail!(
-                            "ERR_CANVAS_COMPILE: L{line}:{col}: 不支持动态表达式 import(...)，请使用静态 import 导入依赖"
-                        ),
+                AstKind::ImportExpression(expr) => match &expr.source {
+                    Expression::StringLiteral(lit) => {
+                        record_import(expr.span().start, lit.value.as_str())?;
                     }
-                }
+                    _ => {
+                        let (line, col) =
+                            offset_to_line_col(source, expr.span().start as usize, line_offset);
+                        bail!(
+                            "ERR_CANVAS_COMPILE: L{line}:{col}: 不支持动态表达式 import(...)，请使用静态 import 导入依赖"
+                        );
+                    }
+                },
                 _ => {}
             }
         }
         Ok(imports)
     }
 
-    fn collect_binding_pattern_names(pattern: &BindingPattern<'_>, out: &mut Vec<String>) {
-        match pattern {
-            BindingPattern::BindingIdentifier(ident) => {
-                push_unique_string(out, ident.name.as_str().to_owned());
-            }
-            BindingPattern::ObjectPattern(obj) => {
-                for prop in &obj.properties {
-                    collect_binding_pattern_names(&prop.value, out);
-                }
-                if let Some(rest) = &obj.rest {
-                    collect_binding_pattern_names(&rest.argument, out);
-                }
-            }
-            BindingPattern::ArrayPattern(arr) => {
-                for elem in &arr.elements {
-                    match elem {
-                        ArrayPatternElement::Elision(_) => {}
-                        ArrayPatternElement::BindingIdentifier(ident) => {
-                            push_unique_string(out, ident.name.as_str().to_owned());
-                        }
-                        ArrayPatternElement::ObjectPattern(obj) => {
-                            for prop in &obj.properties {
-                                collect_binding_pattern_names(&prop.value, out);
-                            }
-                            if let Some(rest) = &obj.rest {
-                                collect_binding_pattern_names(&rest.argument, out);
-                            }
-                        }
-                        ArrayPatternElement::ArrayPattern(nested) => {
-                            collect_array_pattern_names(nested, out);
-                        }
-                        ArrayPatternElement::AssignmentPattern(assign) => {
-                            collect_binding_pattern_names(&assign.left, out);
-                        }
-                    }
-                }
-                if let Some(rest) = &arr.rest {
-                    collect_binding_pattern_names(&rest.argument, out);
-                }
-            }
-            BindingPattern::AssignmentPattern(assign) => {
-                collect_binding_pattern_names(&assign.left, out);
-            }
+    fn collect_object_pattern_names(obj: &ObjectPattern<'_>, out: &mut Vec<String>) {
+        for prop in &obj.properties {
+            collect_binding_pattern_names(&prop.value, out);
+        }
+        if let Some(rest) = &obj.rest {
+            collect_binding_pattern_names(&rest.argument, out);
         }
     }
 
-    fn collect_array_pattern_names(
-        arr: &oxc_ast::ast::ArrayPattern<'_>,
-        out: &mut Vec<String>,
-    ) {
+    fn collect_array_pattern_names(arr: &ArrayPattern<'_>, out: &mut Vec<String>) {
         for elem in &arr.elements {
             match elem {
                 ArrayPatternElement::Elision(_) => {}
@@ -636,12 +559,7 @@ mod oxc_impl {
                     push_unique_string(out, ident.name.as_str().to_owned());
                 }
                 ArrayPatternElement::ObjectPattern(obj) => {
-                    for prop in &obj.properties {
-                        collect_binding_pattern_names(&prop.value, out);
-                    }
-                    if let Some(rest) = &obj.rest {
-                        collect_binding_pattern_names(&rest.argument, out);
-                    }
+                    collect_object_pattern_names(obj, out);
                 }
                 ArrayPatternElement::ArrayPattern(nested) => {
                     collect_array_pattern_names(nested, out);
@@ -653,6 +571,23 @@ mod oxc_impl {
         }
         if let Some(rest) = &arr.rest {
             collect_binding_pattern_names(&rest.argument, out);
+        }
+    }
+
+    fn collect_binding_pattern_names(pattern: &BindingPattern<'_>, out: &mut Vec<String>) {
+        match pattern {
+            BindingPattern::BindingIdentifier(ident) => {
+                push_unique_string(out, ident.name.as_str().to_owned());
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                collect_object_pattern_names(obj, out);
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                collect_array_pattern_names(arr, out);
+            }
+            BindingPattern::AssignmentPattern(assign) => {
+                collect_binding_pattern_names(&assign.left, out);
+            }
         }
     }
 
@@ -714,38 +649,64 @@ mod oxc_impl {
         }
     }
 
-    fn has_top_level_await(semantic: &oxc_semantic::Semantic<'_>) -> bool {
+    fn analyze_script_setup(semantic: &oxc_semantic::Semantic<'_>) -> (bool, bool) {
+        let mut is_async = false;
+        let mut uses_define_model = false;
         for node in semantic.nodes().iter() {
-            if !matches!(node.kind(), AstKind::AwaitExpression(_)) {
-                continue;
+            match node.kind() {
+                AstKind::AwaitExpression(_) if !is_async => {
+                    let inside_nested_fn = semantic.nodes().ancestor_kinds(node.id()).any(|kind| {
+                        matches!(
+                            kind,
+                            AstKind::Function(_)
+                                | AstKind::ArrowFunctionExpression(_)
+                                | AstKind::StaticBlock(_)
+                        )
+                    });
+                    if !inside_nested_fn {
+                        is_async = true;
+                    }
+                }
+                AstKind::IdentifierReference(id) if id.name == "defineModel" => {
+                    uses_define_model = true;
+                }
+                _ => {}
             }
-            let inside_nested_fn = semantic.nodes().ancestor_kinds(node.id()).any(|kind| {
-                matches!(
-                    kind,
-                    AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::StaticBlock(_)
-                )
-            });
-            if !inside_nested_fn {
-                return true;
+            if is_async && uses_define_model {
+                break;
             }
         }
-        false
+        (is_async, uses_define_model)
     }
 
-    pub(super) fn compile_react(source: &str) -> Result<CompiledReact> {
-        ensure!(
-            source.len() <= CANVAS_MAX_CONTENT_BYTES,
-            "ERR_CANVAS_COMPILE: 画布内容超过 512 KiB 上限"
-        );
-        ensure!(
-            !source.trim().is_empty(),
-            "ERR_CANVAS_COMPILE: React 画布代码不能为空"
-        );
+    fn has_default_export(stmts: &[Statement<'_>]) -> bool {
+        stmts.iter().any(|stmt| match stmt {
+            Statement::ExportDefaultDeclaration(_) => true,
+            Statement::ExportNamedDeclaration(decl) => decl
+                .specifiers
+                .iter()
+                .any(|s| s.exported.name() == "default"),
+            Statement::ExportFromDeclaration(decl) => decl
+                .specifiers
+                .iter()
+                .any(|s| s.exported.name() == "default"),
+            _ => false,
+        })
+    }
 
-        let allocator = Allocator::default();
-        let parsed = Source::from_str(source, SourceType::tsx(), &allocator).parse();
+    fn parse_and_transform_module<'a>(
+        allocator: &'a Allocator,
+        source: &'a str,
+        source_type: SourceType,
+        virtual_path: &str,
+        line_offset: usize,
+        options: &TransformOptions,
+        analyze_setup: bool,
+        collect_imports: bool,
+    ) -> Result<TransformedModule<'a>> {
+        let parsed = Source::from_str(source, source_type, allocator).parse();
         if parsed.fatal_error || parsed.diagnostics.has_errors() {
-            bail!("{}", format_diagnostics(source, &parsed.diagnostics, 0));
+            bail!("{}", format_diagnostics(source, &parsed.diagnostics, line_offset));
         }
 
         let mut program = parsed.program;
@@ -756,13 +717,47 @@ mod oxc_impl {
         if semantic_ret.diagnostics.has_errors() {
             bail!(
                 "{}",
-                format_diagnostics(source, &semantic_ret.diagnostics, 0)
+                format_diagnostics(source, &semantic_ret.diagnostics, line_offset)
             );
         }
 
-        let imports = collect_and_validate_imports(source, &semantic_ret.semantic, 0)?;
+        let imports =
+            collect_and_validate_imports(source, &semantic_ret.semantic, line_offset, collect_imports)?;
+        let (is_async_setup, uses_define_model) = if analyze_setup {
+            analyze_script_setup(&semantic_ret.semantic)
+        } else {
+            (false, false)
+        };
         let scoping = semantic_ret.semantic.into_scoping();
 
+        let transform_ret = Transformer::new(allocator, Path::new(virtual_path), options)
+            .build_with_scoping(scoping, &mut program);
+        if transform_ret.diagnostics.has_errors() {
+            bail!(
+                "{}",
+                format_diagnostics(source, &transform_ret.diagnostics, line_offset)
+            );
+        }
+
+        Ok(TransformedModule {
+            program,
+            imports,
+            is_async_setup,
+            uses_define_model,
+        })
+    }
+
+    pub(super) fn compile_react(source: &str, emit_code: bool) -> Result<CompiledReact> {
+        ensure!(
+            source.len() <= CANVAS_MAX_CONTENT_BYTES,
+            "ERR_CANVAS_COMPILE: 画布内容超过 512 KiB 上限"
+        );
+        ensure!(
+            !source.trim().is_empty(),
+            "ERR_CANVAS_COMPILE: React 画布代码不能为空"
+        );
+
+        let allocator = Allocator::default();
         let options = TransformOptions {
             typescript: TypeScriptOptions::default(),
             jsx: JsxOptions {
@@ -774,19 +769,24 @@ mod oxc_impl {
             ..TransformOptions::default()
         };
 
-        let transform_ret = Transformer::new(&allocator, Path::new("CanvasApp.tsx"), &options)
-            .build_with_scoping(scoping, &mut program);
-        if transform_ret.diagnostics.has_errors() {
-            bail!(
-                "{}",
-                format_diagnostics(source, &transform_ret.diagnostics, 0)
-            );
-        }
-
-        let code = Codegen::new().build(&program).code;
+        let transformed = parse_and_transform_module(
+            &allocator,
+            source,
+            SourceType::tsx(),
+            "CanvasApp.tsx",
+            0,
+            &options,
+            false,
+            emit_code,
+        )?;
+        let code = if emit_code {
+            Codegen::new().build(&transformed.program).code
+        } else {
+            String::new()
+        };
         Ok(CompiledReact {
             code,
-            imports,
+            imports: transformed.imports,
             warnings: Vec::new(),
         })
     }
@@ -833,31 +833,11 @@ mod oxc_impl {
         None
     }
 
-    fn find_raw_block_close(raw: &str, start: usize, close_tag: &str) -> Option<(usize, usize)> {
+    fn split_vue_sfc(raw: &str) -> Result<ParsedVueSfc<'_>> {
         let bytes = raw.as_bytes();
-        let needle_len = close_tag.len();
-        let mut i = start;
-        while i + needle_len <= bytes.len() {
-            if bytes[i] == b'<'
-                && bytes.get(i + 1) == Some(&b'/')
-                && raw[i..i + needle_len].eq_ignore_ascii_case(close_tag)
-            {
-                let after = bytes.get(i + needle_len).copied();
-                if after.is_none_or(|b| b == b'>' || b.is_ascii_whitespace()) {
-                    let close_end = raw[i..].find('>')? + i + 1;
-                    return Some((i, close_end));
-                }
-            }
-            i += 1;
-        }
-        None
-    }
-
-    fn split_vue_sfc(raw: &str) -> Result<ParsedVueSfc> {
-        let bytes = raw.as_bytes();
-        let mut template: Option<String> = None;
-        let mut script: Option<ScriptBlock> = None;
-        let mut script_setup: Option<ScriptBlock> = None;
+        let mut template: Option<&str> = None;
+        let mut script: Option<ScriptBlock<'_>> = None;
+        let mut script_setup: Option<ScriptBlock<'_>> = None;
         let mut styles_css = String::new();
         let mut warnings = Vec::new();
         let mut has_sfc_blocks = false;
@@ -878,27 +858,28 @@ mod oxc_impl {
                 i += 1;
                 continue;
             };
-            let lower = tag.name.to_ascii_lowercase();
-            let tag_line = count_newlines_before(raw, i) + 1;
+            let tag_start = i;
             i = tag.end;
             if tag.closing || tag.self_closing {
                 continue;
             }
 
-            if lower == "template" {
+            if tag.name.eq_ignore_ascii_case("template") {
                 has_sfc_blocks = true;
                 let Some((close_start, close_end)) = find_nested_template_close(raw, i) else {
+                    let tag_line = count_newlines_before(raw, tag_start) + 1;
                     bail!("ERR_CANVAS_COMPILE: L{tag_line}:1: Vue SFC 中 <template> 标签未闭合");
                 };
                 if template.is_some() {
                     push_warning(&mut warnings, "Vue SFC 存在多个 <template> 块，仅使用最后一个");
                 }
-                template = Some(raw[i..close_start].trim().to_owned());
+                template = Some(raw[i..close_start].trim());
                 i = close_end;
-            } else if lower == "script" {
+            } else if tag.name.eq_ignore_ascii_case("script") {
                 has_sfc_blocks = true;
-                let Some((close_start, close_end)) = find_raw_block_close(raw, i, "</script")
+                let Some((close_start, close_end)) = find_raw_close_tag(raw, i, b"</script")
                 else {
+                    let tag_line = count_newlines_before(raw, tag_start) + 1;
                     bail!("ERR_CANVAS_COMPILE: L{tag_line}:1: Vue SFC 中 <script> 标签未闭合");
                 };
                 let is_setup = tag
@@ -912,7 +893,7 @@ mod oxc_impl {
                     .and_then(|(_, v)| *v)
                     .map(|v| v.trim().to_ascii_lowercase());
                 let block = ScriptBlock {
-                    content: raw[i..close_start].to_owned(),
+                    content: &raw[i..close_start],
                     lang,
                     line_offset: count_newlines_before(raw, i),
                 };
@@ -922,9 +903,10 @@ mod oxc_impl {
                     script = Some(block);
                 }
                 i = close_end;
-            } else if lower == "style" {
+            } else if tag.name.eq_ignore_ascii_case("style") {
                 has_sfc_blocks = true;
-                let Some((close_start, close_end)) = find_raw_block_close(raw, i, "</style") else {
+                let Some((close_start, close_end)) = find_raw_close_tag(raw, i, b"</style") else {
+                    let tag_line = count_newlines_before(raw, tag_start) + 1;
                     bail!("ERR_CANVAS_COMPILE: L{tag_line}:1: Vue SFC 中 <style> 标签未闭合");
                 };
                 let lang = tag
@@ -983,92 +965,88 @@ mod oxc_impl {
         }
     }
 
-    fn compile_vue_plain_script(block: &ScriptBlock) -> Result<(String, Vec<String>)> {
-        let (source_type, virtual_path, enable_jsx) = vue_source_type(block.lang.as_deref());
-        let allocator = Allocator::default();
-        let parsed = Source::from_str(&block.content, source_type, &allocator).parse();
-        if parsed.fatal_error || parsed.diagnostics.has_errors() {
-            bail!(
-                "{}",
-                format_diagnostics(&block.content, &parsed.diagnostics, block.line_offset)
-            );
-        }
-
-        let mut program = parsed.program;
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .with_build_nodes(true)
-            .build(&program);
-        if semantic_ret.diagnostics.has_errors() {
-            bail!(
-                "{}",
-                format_diagnostics(&block.content, &semantic_ret.diagnostics, block.line_offset)
-            );
-        }
-
-        let imports =
-            collect_and_validate_imports(&block.content, &semantic_ret.semantic, block.line_offset)?;
-        let scoping = semantic_ret.semantic.into_scoping();
-        let options = vue_transform_options(enable_jsx);
-        let transform_ret = Transformer::new(&allocator, Path::new(virtual_path), &options)
-            .build_with_scoping(scoping, &mut program);
-        if transform_ret.diagnostics.has_errors() {
-            bail!(
-                "{}",
-                format_diagnostics(
-                    &block.content,
-                    &transform_ret.diagnostics,
-                    block.line_offset
-                )
-            );
-        }
-
-        let code = Codegen::new().build(&program).code;
-        Ok((code, imports))
-    }
-
-    fn compile_vue_script_setup(
-        block: &ScriptBlock,
-        companion_js: Option<&str>,
+    fn compile_vue_plain_script(
+        block: &ScriptBlock<'_>,
+        emit_code: bool,
     ) -> Result<(String, Vec<String>, bool)> {
         let (source_type, virtual_path, enable_jsx) = vue_source_type(block.lang.as_deref());
         let allocator = Allocator::default();
-        let parsed = Source::from_str(&block.content, source_type, &allocator).parse();
-        if parsed.fatal_error || parsed.diagnostics.has_errors() {
-            bail!(
-                "{}",
-                format_diagnostics(&block.content, &parsed.diagnostics, block.line_offset)
-            );
-        }
-
-        let mut program = parsed.program;
-        let semantic_ret = SemanticBuilder::new()
-            .with_check_syntax_error(true)
-            .with_build_nodes(true)
-            .build(&program);
-        if semantic_ret.diagnostics.has_errors() {
-            bail!(
-                "{}",
-                format_diagnostics(&block.content, &semantic_ret.diagnostics, block.line_offset)
-            );
-        }
-
-        let imports =
-            collect_and_validate_imports(&block.content, &semantic_ret.semantic, block.line_offset)?;
-        let is_async = has_top_level_await(&semantic_ret.semantic);
-        let scoping = semantic_ret.semantic.into_scoping();
         let options = vue_transform_options(enable_jsx);
-        let transform_ret = Transformer::new(&allocator, Path::new(virtual_path), &options)
-            .build_with_scoping(scoping, &mut program);
-        if transform_ret.diagnostics.has_errors() {
-            bail!(
-                "{}",
-                format_diagnostics(
-                    &block.content,
-                    &transform_ret.diagnostics,
-                    block.line_offset
-                )
-            );
+        let transformed = parse_and_transform_module(
+            &allocator,
+            block.content,
+            source_type,
+            virtual_path,
+            block.line_offset,
+            &options,
+            false,
+            emit_code,
+        )?;
+        let default_export = has_default_export(&transformed.program.body);
+        let code = if emit_code {
+            Codegen::new().build(&transformed.program).code
+        } else {
+            String::new()
+        };
+        Ok((code, transformed.imports, default_export))
+    }
+
+    fn validate_script_setup_exports(
+        stmts: &[Statement<'_>],
+        source: &str,
+        line_offset: usize,
+    ) -> Result<()> {
+        for stmt in stmts {
+            match stmt {
+                Statement::ExportDefaultDeclaration(decl) => {
+                    let (line, col) =
+                        offset_to_line_col(source, decl.span.start as usize, line_offset);
+                    bail!(
+                        "ERR_CANVAS_COMPILE: L{line}:{col}: <script setup> 中不能使用 export default"
+                    );
+                }
+                Statement::ExportNamedDeclaration(_)
+                | Statement::ExportFromDeclaration(_)
+                | Statement::ExportAllDeclaration(_) => {
+                    let (line, col) =
+                        offset_to_line_col(source, stmt.span().start as usize, line_offset);
+                    bail!(
+                        "ERR_CANVAS_COMPILE: L{line}:{col}: <script setup> 中不支持 export 导出语句，顶层变量与函数会自动暴露给模板"
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_vue_script_setup(
+        block: &ScriptBlock<'_>,
+        companion_js: Option<&str>,
+        emit_code: bool,
+    ) -> Result<(String, Vec<String>, bool)> {
+        let (source_type, virtual_path, enable_jsx) = vue_source_type(block.lang.as_deref());
+        let allocator = Allocator::default();
+        let options = vue_transform_options(enable_jsx);
+        let TransformedModule {
+            mut program,
+            imports,
+            is_async_setup,
+            uses_define_model,
+        } = parse_and_transform_module(
+            &allocator,
+            block.content,
+            source_type,
+            virtual_path,
+            block.line_offset,
+            &options,
+            emit_code,
+            emit_code,
+        )?;
+
+        validate_script_setup_exports(&program.body, block.content, block.line_offset)?;
+        if !emit_code {
+            return Ok((String::new(), imports, false));
         }
 
         let mut exposed_bindings = Vec::new();
@@ -1081,22 +1059,6 @@ mod oxc_impl {
         for stmt in all_stmts {
             match stmt {
                 Statement::ImportDeclaration(_) => import_stmts.push(stmt),
-                Statement::ExportDefaultDeclaration(decl) => {
-                    let (line, col) =
-                        offset_to_line_col(&block.content, decl.span.start as usize, block.line_offset);
-                    bail!(
-                        "ERR_CANVAS_COMPILE: L{line}:{col}: <script setup> 中不能使用 export default"
-                    );
-                }
-                Statement::ExportNamedDeclaration(_)
-                | Statement::ExportFromDeclaration(_)
-                | Statement::ExportAllDeclaration(_) => {
-                    let (line, col) =
-                        offset_to_line_col(&block.content, stmt.span().start as usize, block.line_offset);
-                    bail!(
-                        "ERR_CANVAS_COMPILE: L{line}:{col}: <script setup> 中不支持 export 导出语句，顶层变量与函数会自动暴露给模板"
-                    );
-                }
                 Statement::ExportDeclaration(export_decl) => {
                     body_stmts.push(Statement::from(export_decl.unbox().declaration));
                 }
@@ -1109,7 +1071,6 @@ mod oxc_impl {
         program.body = body_stmts;
         let body_js = Codegen::new().build(&program).code;
 
-        let uses_define_model = body_js.contains("defineModel");
         let model_import = if uses_define_model {
             "import { ref as __avalonzRef } from 'vue';\n"
         } else {
@@ -1121,7 +1082,7 @@ mod oxc_impl {
             ""
         };
         let companion_block = companion_js.unwrap_or("");
-        let async_kw = if is_async { "async " } else { "" };
+        let async_kw = if is_async_setup { "async " } else { "" };
         let returns = exposed_bindings.join(", ");
 
         let wrapped = format!(
@@ -1141,10 +1102,10 @@ export default {{\n\
 }};\n"
         );
 
-        Ok((wrapped, imports, is_async))
+        Ok((wrapped, imports, is_async_setup))
     }
 
-    pub(super) fn compile_vue(source: &str) -> Result<CompiledVue> {
+    pub(super) fn compile_vue(source: &str, emit_code: bool) -> Result<CompiledVue> {
         ensure!(
             source.len() <= CANVAS_MAX_CONTENT_BYTES,
             "ERR_CANVAS_COMPILE: 画布内容超过 512 KiB 上限"
@@ -1157,11 +1118,11 @@ export default {{\n\
         let mut sfc = split_vue_sfc(source)?;
         if !sfc.has_sfc_blocks {
             let block = ScriptBlock {
-                content: source.to_owned(),
+                content: source,
                 lang: Some("ts".to_owned()),
                 line_offset: 0,
             };
-            let (code, imports) = compile_vue_plain_script(&block)?;
+            let (code, imports, _) = compile_vue_plain_script(&block, emit_code)?;
             return Ok(CompiledVue {
                 code,
                 template: None,
@@ -1175,19 +1136,20 @@ export default {{\n\
         let mut all_imports = Vec::new();
         let (code, is_async_setup) = match (&sfc.script_setup, &sfc.script) {
             (Some(setup_block), Some(plain_block)) => {
-                let (plain_js, plain_imports) = compile_vue_plain_script(plain_block)?;
+                let (plain_js, plain_imports, plain_has_default) =
+                    compile_vue_plain_script(plain_block, emit_code)?;
                 for spec in plain_imports {
                     push_unique_string(&mut all_imports, spec);
                 }
-                if plain_js.contains("export default") {
+                if plain_has_default {
                     push_warning(
                         &mut sfc.warnings,
                         "同时存在 <script> 与 <script setup> 且前者含 export default，已优先采用 <script setup>",
                     );
                 }
-                let companion = (!plain_js.contains("export default")).then_some(plain_js.as_str());
+                let companion = (!plain_has_default).then_some(plain_js.as_str());
                 let (wrapped, setup_imports, is_async) =
-                    compile_vue_script_setup(setup_block, companion)?;
+                    compile_vue_script_setup(setup_block, companion, emit_code)?;
                 for spec in setup_imports {
                     push_unique_string(&mut all_imports, spec);
                 }
@@ -1195,26 +1157,32 @@ export default {{\n\
             }
             (Some(setup_block), None) => {
                 let (wrapped, setup_imports, is_async) =
-                    compile_vue_script_setup(setup_block, None)?;
+                    compile_vue_script_setup(setup_block, None, emit_code)?;
                 all_imports = setup_imports;
                 (wrapped, is_async)
             }
             (None, Some(plain_block)) => {
-                let (plain_js, plain_imports) = compile_vue_plain_script(plain_block)?;
+                let (plain_js, plain_imports, _) =
+                    compile_vue_plain_script(plain_block, emit_code)?;
                 all_imports = plain_imports;
                 (plain_js, false)
             }
             (None, None) => {
-                if sfc.template.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                if sfc.template.is_none_or(|t| t.trim().is_empty()) {
                     bail!("ERR_CANVAS_COMPILE: Vue SFC 缺少有效的 <template> 或 <script> 内容");
                 }
-                ("export default {};\n".to_owned(), false)
+                let code = if emit_code {
+                    "export default {};\n".to_owned()
+                } else {
+                    String::new()
+                };
+                (code, false)
             }
         };
 
         Ok(CompiledVue {
             code,
-            template: sfc.template,
+            template: emit_code.then(|| sfc.template.map(str::to_owned)).flatten(),
             styles_css: sfc.styles_css,
             imports: all_imports,
             warnings: sfc.warnings,
@@ -1230,7 +1198,7 @@ export default {{\n\
 /// violations with 1-based line and column numbers.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn validate_react_canvas(source: &str) -> Result<Vec<String>> {
-    Ok(oxc_impl::compile_react(source)?.warnings)
+    Ok(oxc_impl::compile_react(source, false)?.warnings)
 }
 
 /// Validates a Vue 3 SFC or JS/TS canvas source using OXC syntax, semantic, transform, and import checks.
@@ -1240,14 +1208,14 @@ pub fn validate_react_canvas(source: &str) -> Result<Vec<String>> {
 /// import violations with 1-based line and column numbers.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn validate_vue_canvas(source: &str) -> Result<Vec<String>> {
-    Ok(oxc_impl::compile_vue(source)?.warnings)
+    Ok(oxc_impl::compile_vue(source, false)?.warnings)
 }
 
 /// Compiles React 19 TSX/JSX source via OXC and wraps it in a CDN-backed WebView sandbox document.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn wrap_react_sandbox(source: &str, theme: CanvasTheme) -> WrappedAppSandbox {
-    match oxc_impl::compile_react(source) {
+    match oxc_impl::compile_react(source, true) {
         Ok(compiled) => WrappedAppSandbox {
             ok: true,
             html: assemble_react_html(theme, &compiled.code, &compiled.imports),
@@ -1270,7 +1238,7 @@ pub fn wrap_react_sandbox(source: &str, theme: CanvasTheme) -> WrappedAppSandbox
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn wrap_vue_sandbox(source: &str, theme: CanvasTheme) -> WrappedAppSandbox {
-    match oxc_impl::compile_vue(source) {
+    match oxc_impl::compile_vue(source, true) {
         Ok(compiled) => WrappedAppSandbox {
             ok: true,
             html: assemble_vue_html(

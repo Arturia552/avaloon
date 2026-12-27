@@ -3,8 +3,8 @@ import {
   type JSX,type WebViewRef
 } from 'nsh';
 import {
-  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,parseSandboxPostMessage,sanitizeSvg,supportsViewportSwitch,
-  wrapHtmlSandbox,wrapMermaidSandbox,wrapReactSandbox,wrapVueSandbox,
+  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,canvasKindLabel,parseSandboxPostMessage,sanitizeSvg,
+  supportsViewportSwitch,wrapHtmlSandbox,wrapMermaidSandbox,wrapReactSandbox,wrapVueSandbox,
   type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
 } from '../../../shared/canvas';
 import {bytesToBase64} from '../../../shared/chat';
@@ -108,6 +108,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   const isAppKind=computed(()=>p.kind==='react' || p.kind==='vue');
   const canSwitchViewport=computed(()=>supportsViewportSwitch(p.kind));
+  const isMobileViewport=computed(()=>canSwitchViewport() && viewport()==='mobile');
   const renderSignature=computed(()=>isAppKind()
     ? `${p.kind}\0${p.canvasId}\0${p.version}\0${p.content}`
     : `${p.kind}\0${p.canvasId}\0${p.version}\0${p.theme}\0${p.content}`
@@ -206,15 +207,12 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     return {
       ok:wrapped.ok,
       html:wrapped.html,
-      error:wrapped.ok?null:(wrapped.error?.trim() || `${p.kind==='react'?'React':'Vue'} 编译失败`),
+      error:wrapped.ok?null:(wrapped.error?.trim() || `${canvasKindLabel(p.kind)} 编译失败`),
       warnings:wrapped.warnings
     };
   });
 
-  const compileError=computed<string|null>(()=>{
-    const doc=sandboxDocument();
-    return doc && !doc.ok ? (doc.error || `${p.kind==='react'?'React':'Vue'} 编译失败`) : null;
-  });
+  const compileError=computed<string|null>(()=>sandboxDocument()?.error??null);
 
   effect(()=>{
     const err=compileError();
@@ -474,11 +472,11 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
                 </Text>
               </View>
             }>
-              <View class={'flex-1 '+(canSwitchViewport() && viewport()==='mobile'?'items-center bg-background p-4':'bg-card')}
-                style={{minHeight:0,minWidth:0,flexDirection:'column',paddingBottom:(canSwitchViewport() && viewport()==='mobile'?space.lg:0)+(p.bottomInset??0)}}>
+              <View class={'flex-1 '+(isMobileViewport()?'items-center bg-background p-4':'bg-card')}
+                style={{minHeight:0,minWidth:0,flexDirection:'column',paddingBottom:(isMobileViewport()?space.lg:0)+(p.bottomInset??0)}}>
                 <View
-                  class={canSwitchViewport() && viewport()==='mobile'?'flex-1 bg-card border border-border overflow-hidden':'flex-1'}
-                  style={canSwitchViewport() && viewport()==='mobile'
+                  class={isMobileViewport()?'flex-1 bg-card border border-border overflow-hidden':'flex-1'}
+                  style={isMobileViewport()
                     ? {width:MOBILE_VIEWPORT_WIDTH,maxWidth:'100%',minHeight:0,borderRadius:radius.dialog,boxShadow:softShadow()}
                     : {width:'100%',minHeight:0,minWidth:0,flexDirection:'column'}}>
                   <If when={p.kind==='html'} else={<SandboxWebView incognito={false}/>}>
@@ -496,7 +494,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
               </View>
             </If>
           }>
-            {err=><FallbackCard title={p.kind==='react'?'React 编译失败':'Vue 编译失败'} detail={err()}/>}
+            {err=><FallbackCard title={`${canvasKindLabel(p.kind)} 编译失败`} detail={err()}/>}
           </If>
         }>
           {err=><FallbackCard title="WebView 沙箱预览不可用" detail={err()}/>}
