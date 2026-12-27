@@ -29,7 +29,7 @@ const ROUTER_SCHEMA: &str = r#"{"type":"object","properties":{"route":{"type":"s
 
 const ROUTER_SYSTEM_PROMPT: &str = "\
 你是仓库会话意图路由器，负责将用户的当前消息分流到 native 或 orchestrate，仅输出符合 JSON Schema 的 JSON。\n\
-- native：普通聊天、技术答疑、代码解读、方案探讨与架构分析、只读信息核查，或仅在会话画布（markdown/code/svg/chart/mermaid/html）创作/更新文档、图表、原型，不要求修改仓库文件，也不要求规划或操作开发任务。\n\
+- native：普通聊天、技术答疑、代码解读、方案探讨与架构分析、只读信息核查，或仅在会话画布（markdown/code/svg/chart/mermaid/html/react/vue）创作/更新文档、图表、原型或交互组件，不要求修改仓库文件，也不要求规划或操作开发任务。\n\
 - orchestrate：要求新增/修改/删除仓库代码或配置、修 Bug、重构、制定开发计划、需要先澄清歧义再改代码、派发/取消/暂停/补充/干预子任务、执行测试/审查/简化/回滚/合并交付，或承接上文要求立即动手实现/修改。\n\
 边界模糊且可能涉及改代码或任务编排时，优先返回 orchestrate。";
 

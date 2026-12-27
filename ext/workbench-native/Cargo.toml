@@ -21,6 +21,7 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 futures-util = { version = "0.3", features = ["sink"] }
 workbench-protocol = { path = "../workbench-protocol" }
+workbench-canvas = { path = "../workbench-canvas" }
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"

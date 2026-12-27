@@ -1,3 +1,3 @@
-//! Native `CanvasEngine` module backed by `workbench_protocol`.
+//! Native `CanvasEngine` module backed by `workbench_canvas`.
 
-workbench_protocol::define_nsh_canvas_engine!(crate::registry);
+workbench_canvas::define_nsh_canvas_engine!(crate::registry);

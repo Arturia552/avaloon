@@ -372,7 +372,7 @@ CREATE TABLE session_canvases(
     requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     slug TEXT NOT NULL CHECK(length(slug)>0),
     title TEXT NOT NULL CHECK(length(title)>0),
-    kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html')),
+    kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html','react','vue')),
     language TEXT,
     current_version INTEGER NOT NULL DEFAULT 1 CHECK(current_version>=1),
     pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),

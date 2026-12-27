@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
-pub(crate) use workbench_protocol::{CanvasAuthorKind, CanvasKind, CanvasTheme};
+pub(crate) use workbench_canvas::{CanvasAuthorKind, CanvasKind, CanvasTheme};
 
 /// Lightweight canvas summary carried in `/canvas/list` and `RepoSnapshot.canvases` (no body).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

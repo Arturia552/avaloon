@@ -16,7 +16,7 @@ use std::{
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const SCHEMA: i64 = 134;
+pub const SCHEMA: i64 = 135;
 
 /// Default process-wide worker concurrency limit.
 /// Stays at least single-session `MAX_CONCURRENCY` (6) so a single session is not
@@ -575,7 +575,7 @@ const CANVAS_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS session_canvas
     requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     slug TEXT NOT NULL CHECK(length(slug)>0),
     title TEXT NOT NULL CHECK(length(title)>0),
-    kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html')),
+    kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html','react','vue')),
     language TEXT,
     current_version INTEGER NOT NULL DEFAULT 1 CHECK(current_version>=1),
     pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
@@ -678,6 +678,52 @@ const CANVAS_SCHEMA_133_SQL: &str = r#"CREATE TABLE IF NOT EXISTS session_canvas
     coalesce((SELECT v.content FROM session_canvas_versions v WHERE v.canvas_id=c.id AND v.version=c.current_version AND v.content_encoding='plain'), '')
  FROM session_canvases c;"#;
 
+const CANVAS_MIGRATE_135_SQL: &str = r#"CREATE TABLE session_canvases_new(
+    id TEXT PRIMARY KEY,
+    root TEXT NOT NULL REFERENCES projects(root) ON DELETE CASCADE,
+    requirement TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    slug TEXT NOT NULL CHECK(length(slug)>0),
+    title TEXT NOT NULL CHECK(length(title)>0),
+    kind TEXT NOT NULL CHECK(kind IN ('markdown','code','svg','chart','mermaid','html','react','vue')),
+    language TEXT,
+    current_version INTEGER NOT NULL DEFAULT 1 CHECK(current_version>=1),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+    created_by_kind TEXT NOT NULL CHECK(created_by_kind IN ('coordinator','native','worker','user')),
+    created_by_key TEXT NOT NULL CHECK(length(created_by_key)>0),
+    source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(requirement,slug)
+) STRICT;
+INSERT INTO session_canvases_new(
+    id,root,requirement,slug,title,kind,language,current_version,pinned,archived,
+    created_by_kind,created_by_key,source_message_id,created_at,updated_at
+)
+SELECT
+    id,root,requirement,slug,title,kind,language,current_version,pinned,archived,
+    created_by_kind,created_by_key,source_message_id,created_at,updated_at
+FROM session_canvases;
+DROP TABLE session_canvases;
+ALTER TABLE session_canvases_new RENAME TO session_canvases;
+CREATE INDEX session_canvases_session ON session_canvases(requirement,archived,pinned DESC,updated_at DESC);
+CREATE INDEX session_canvases_root ON session_canvases(root,requirement,updated_at DESC);
+CREATE TRIGGER session_canvases_fts_ai AFTER INSERT ON session_canvases BEGIN
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    VALUES(NEW.id,NEW.requirement,NEW.title,NEW.slug,'');
+END;
+CREATE TRIGGER session_canvases_fts_ad AFTER DELETE ON session_canvases BEGIN
+    DELETE FROM session_canvases_fts WHERE canvas_id=OLD.id;
+END;
+CREATE TRIGGER session_canvases_fts_au AFTER UPDATE OF requirement,title,slug,current_version ON session_canvases BEGIN
+    DELETE FROM session_canvases_fts WHERE canvas_id=OLD.id;
+    INSERT INTO session_canvases_fts(canvas_id,requirement,title,slug,body)
+    VALUES(
+        NEW.id,NEW.requirement,NEW.title,NEW.slug,
+        coalesce((SELECT content FROM session_canvas_versions WHERE canvas_id=NEW.id AND version=NEW.current_version AND content_encoding='plain'), '')
+    );
+END;"#;
+
 fn missing_any_table(db: &Connection, tables: &[&str]) -> Result<bool> {
     let mut stmt = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?;
     for &table in tables {
@@ -712,7 +758,7 @@ impl State {
                 tx.execute_batch(include_str!("coordinator_schema.sql"))?;
             } else {
                 ensure!(
-                    matches!(version, 120..=133)
+                    matches!(version, 120..=134)
                         && tx.column_exists(None, "sessions", "analysis_started_at")?
                         && tx.column_exists(None, "messages", "analysis_duration_ms")?,
                     "数据库版本不兼容，当前版本 {version}，需要版本 {SCHEMA}，请使用匹配的应用或空数据目录"
@@ -1229,6 +1275,13 @@ impl State {
                 }
                 if version < 134 && tx.column_exists(None, "sessions", "read_only")? {
                     tx.execute_batch("ALTER TABLE sessions DROP COLUMN read_only;")?;
+                }
+                if version < 135 {
+                    if missing_any_table(&tx, &["session_canvases"])? {
+                        tx.execute_batch(CANVAS_SCHEMA_133_SQL)?;
+                    } else {
+                        tx.execute_batch(CANVAS_MIGRATE_135_SQL)?;
+                    }
                 }
                 ensure!(
                     !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
@@ -2476,7 +2529,7 @@ mod tests {
             st.read(|db| {
                 let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(ver, SCHEMA);
-                assert_eq!(SCHEMA, 134);
+                assert_eq!(SCHEMA, 135);
 
                 let pr_exists: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='peer_reviews')",
@@ -2697,7 +2750,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 134);
+            assert_eq!(SCHEMA, 135);
             assert_fk_clean(db)?;
 
             for table in [
@@ -3463,7 +3516,7 @@ CREATE INDEX IF NOT EXISTS build_log_item ON build_logs(item_id,seq);
         st.read(|db| {
             let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
             assert_eq!(ver, SCHEMA);
-            assert_eq!(SCHEMA, 134);
+            assert_eq!(SCHEMA, 135);
             assert_fk_clean(db)?;
 
             fresh_st.read(|fresh_db| {

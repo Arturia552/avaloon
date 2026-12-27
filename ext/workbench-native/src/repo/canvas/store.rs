@@ -9,10 +9,11 @@ use crate::state::{id as new_uuid, now};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{collections::HashMap, str::FromStr};
-use workbench_protocol::{
+use workbench_canvas::{
     CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES,
     CANVAS_MAX_VERSIONS_PER_CANVAS, canvas_render_cache_key, compress_canvas_content,
-    decompress_canvas_content, sanitize_svg, sha256_hex,
+    decompress_canvas_content, sanitize_svg, sha256_hex, validate_react_canvas,
+    validate_vue_canvas,
 };
 
 const MAX_SLUG_CHARS: usize = 128;
@@ -453,6 +454,18 @@ pub(crate) fn upsert_canvas(
         input.content.len() <= CANVAS_MAX_CONTENT_BYTES,
         "画布内容超过 512 KiB 上限"
     );
+
+    if input.author_kind != CanvasAuthorKind::User {
+        match input.kind {
+            CanvasKind::React => {
+                validate_react_canvas(&input.content)?;
+            }
+            CanvasKind::Vue => {
+                validate_vue_canvas(&input.content)?;
+            }
+            _ => {}
+        }
+    }
 
     let final_content = if input.kind == CanvasKind::Svg {
         let sanitized = sanitize_svg(&input.content);

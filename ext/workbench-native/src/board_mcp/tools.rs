@@ -603,9 +603,9 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         tools.push(json!({
             "name": "canvas_upsert",
             "description": format!(
-                "Create or update a session canvas by slug (markdown, code, svg, chart, mermaid, or html). Enforces {} KiB max content, optimistic expectedVersion lock, SVG sanitization, and max {} writes per attempt/turn.",
-                workbench_protocol::CANVAS_MAX_CONTENT_BYTES / 1024,
-                workbench_protocol::CANVAS_MAX_WRITES_PER_TURN
+                "Create or update a session canvas by slug (markdown, code, svg, chart, mermaid, html, react, or vue). Enforces {} KiB max content, optimistic expectedVersion lock, SVG sanitization, OXC compile/import validation for react/vue, and max {} writes per attempt/turn.",
+                workbench_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
+                workbench_canvas::CANVAS_MAX_WRITES_PER_TURN
             ),
             "inputSchema": {
                 "type": "object",
@@ -634,7 +634,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     },
                     "content": {
                         "type": "string",
-                        "description": "Full UTF-8 canvas body (max 512 KiB). For kind='chart', pass valid declarative Plot JSON spec; for kind='html', pass a self-contained HTML document."
+                        "description": "Full UTF-8 canvas body (max 512 KiB). For kind='chart', pass valid declarative Plot JSON spec; for kind='html', pass a self-contained HTML document; for kind='react', pass a single-file React 19 TSX/JSX component with a default export (Tailwind v4 available; use bare npm imports like react, lucide-react, recharts, framer-motion, clsx, tailwind-merge; no relative local imports); for kind='vue', pass a single-file Vue 3 SFC (<template>, <script setup lang=\"ts\"> or <script>, optional <style>; Tailwind v4 available; use bare npm imports like vue, lucide-vue-next, @vueuse/core; no relative local imports)."
                     },
                     "changeNote": {
                         "type": "string",
@@ -1617,7 +1617,7 @@ fn exec_canvas_upsert(
     }
 
     let write_key = record.canvas_write_key(token_hash);
-    let max_writes = workbench_protocol::CANVAS_MAX_WRITES_PER_TURN as u32;
+    let max_writes = workbench_canvas::CANVAS_MAX_WRITES_PER_TURN as u32;
     let write_count = match st.board_mcp.try_reserve_canvas_write(&write_key, max_writes) {
         Ok(count) => count,
         Err(current) => {
