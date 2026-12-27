@@ -732,17 +732,6 @@ pub(super) struct RolloverRecordParams<'a> {
     pub(super) tokens: Option<&'a Value>,
 }
 
-fn parse_usage_snapshot(value: &Value) -> Option<Value> {
-    if value.is_object() {
-        Some(value.clone())
-    } else {
-        value
-            .as_str()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .filter(Value::is_object)
-    }
-}
-
 fn sum_strict_counter(acc: &mut Option<u64>, value: Option<u64>) {
     *acc = match (*acc, value) {
         (Some(sum), Some(v)) => sum.checked_add(v),
@@ -750,73 +739,142 @@ fn sum_strict_counter(acc: &mut Option<u64>, value: Option<u64>) {
     };
 }
 
+fn uniform_bool_flag(items: &[&Value], key: &str) -> Option<bool> {
+    let first = items.first()?.get(key)?.as_bool()?;
+    items
+        .iter()
+        .all(|item| item.get(key).and_then(Value::as_bool) == Some(first))
+        .then_some(first)
+}
+
+fn strip_usage_envelope_keys(event: &mut Value) {
+    if let Some(obj) = event.as_object_mut() {
+        for key in ["kind", "provider", "model", "thread", "turnId"] {
+            obj.remove(key);
+        }
+    }
+}
+
 fn build_hot_extract_tokens(
     provider: &str,
     raw_usages: &[Value],
-    codex_baseline: Option<&Value>,
+    codex_context_total: process::CodexUsageCounters,
+    codex_baseline: Option<process::CodexBaseline>,
 ) -> Option<Value> {
     if provider == "codex" {
-        let raw_usage = raw_usages.last()?;
-        let base = codex_baseline?;
-        let input = raw_usage["input"]
-            .as_u64()
-            .zip(base["input"].as_u64())
-            .and_then(|(n, b)| n.checked_sub(b));
-        let cached = raw_usage["cached"]
-            .as_u64()
-            .zip(base["cached"].as_u64())
-            .and_then(|(n, b)| n.checked_sub(b));
-        let output = raw_usage["output"]
-            .as_u64()
-            .zip(base["output"].as_u64())
-            .and_then(|(n, b)| n.checked_sub(b));
-        if input.is_none() && output.is_none() {
+        let baseline = codex_baseline.unwrap_or_else(|| process::CodexBaseline::inherited(None));
+        let mut out = if let Some(raw_usage) = raw_usages.last() {
+            raw_usage.clone()
+        } else if codex_context_total.has_any() {
+            json!({
+                "usageSnapshot": true,
+                "threadTotal": codex_context_total.to_json(),
+            })
+        } else {
             return None;
-        }
-        Some(json!({
-            "input": input,
-            "cached": cached,
-            "output": output,
-            "tokenSource": "thread_delta",
-        }))
-    } else {
-        if raw_usages.is_empty() {
-            return None;
-        }
-        let mut input = Some(0_u64);
-        let mut cached = Some(0_u64);
-        let mut output = Some(0_u64);
-        for raw_usage in raw_usages {
-            let raw_input = raw_usage["input"].as_u64();
-            let raw_cached = raw_usage["cached"].as_u64();
-            let raw_output = raw_usage["output"].as_u64();
-            let (norm_input, norm_cached) =
-                if raw_usage["inputIncludesCache"].as_bool() == Some(true) {
-                    (
-                        raw_input,
-                        raw_cached.filter(|&n| raw_input.is_none_or(|i| n <= i)),
-                    )
-                } else {
-                    match (raw_input, raw_cached) {
-                        (Some(i), Some(c)) => (i.checked_add(c), Some(c)),
-                        (i, c) => (i, c),
-                    }
-                };
-            sum_strict_counter(&mut input, norm_input);
-            sum_strict_counter(&mut cached, norm_cached);
-            sum_strict_counter(&mut output, raw_output);
-        }
-        if input.is_none() && output.is_none() {
-            return None;
-        }
-        Some(json!({
-            "input": input,
-            "cached": cached,
-            "output": output,
-            "tokenSource": "response",
-            "inputIncludesCache": true,
-        }))
+        };
+        process::apply_codex_usage_delta(&mut out, baseline);
+        strip_usage_envelope_keys(&mut out);
+        return process::has_usage_counts(&out).then_some(out);
     }
+
+    let valid: Vec<&Value> = raw_usages
+        .iter()
+        .filter(|usage| process::has_usage_counts(usage))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    if valid.len() == 1 {
+        let mut out = valid[0].clone();
+        strip_usage_envelope_keys(&mut out);
+        if let Some(obj) = out.as_object_mut() {
+            if obj.get("thought").is_none_or(Value::is_null)
+                && let Some(reasoning) = obj.get("reasoning").and_then(Value::as_u64)
+            {
+                obj.insert("thought".into(), json!(reasoning));
+            }
+            obj.remove("reasoning");
+        }
+        if out["tokenSource"].is_null() {
+            out["tokenSource"] = json!("response");
+        }
+        if out["total"].is_u64() && out["totalSource"].is_null() {
+            out["totalSource"] = json!("reported");
+        }
+        return process::has_usage_counts(&out).then_some(out);
+    }
+
+    let mut input = Some(0_u64);
+    let mut cached = Some(0_u64);
+    let mut output = Some(0_u64);
+    let mut total = Some(0_u64);
+    let mut thought = Some(0_u64);
+    let mut cached_write = Some(0_u64);
+    for usage in &valid {
+        sum_strict_counter(&mut input, usage["input"].as_u64());
+        sum_strict_counter(&mut cached, usage["cached"].as_u64());
+        sum_strict_counter(&mut output, usage["output"].as_u64());
+        sum_strict_counter(&mut total, usage["total"].as_u64());
+        let item_thought = usage["thought"]
+            .as_u64()
+            .or_else(|| usage["reasoning"].as_u64());
+        sum_strict_counter(&mut thought, item_thought);
+        sum_strict_counter(&mut cached_write, usage["cachedWrite"].as_u64());
+    }
+    let all_input_includes_cache = valid
+        .iter()
+        .all(|usage| usage["inputIncludesCache"].as_bool() == Some(true));
+    let first_cache_inclusion = valid[0]["cacheInclusion"].as_str();
+    let cache_inclusion = if let Some(ci) = first_cache_inclusion
+        && valid
+            .iter()
+            .all(|usage| usage["cacheInclusion"].as_str() == Some(ci))
+    {
+        Some(ci)
+    } else if all_input_includes_cache {
+        Some("included")
+    } else if valid.iter().any(|usage| usage["cacheInclusion"].is_string()) {
+        Some("unknown")
+    } else {
+        None
+    };
+    let mut out = json!({
+        "input": input,
+        "cached": cached,
+        "output": output,
+        "total": total,
+        "thought": thought,
+        "cachedWrite": cached_write,
+        "tokenSource": "response",
+    });
+    if all_input_includes_cache {
+        out["inputIncludesCache"] = json!(true);
+    }
+    if let Some(ci) = cache_inclusion {
+        out["cacheInclusion"] = json!(ci);
+    }
+    if total.is_some()
+        && valid.iter().all(|usage| {
+            usage["totalSource"].is_null() || usage["totalSource"].as_str() == Some("reported")
+        })
+    {
+        out["totalSource"] = json!("reported");
+    }
+    if let Some(flag) = uniform_bool_flag(&valid, "thoughtInOutput") {
+        out["thoughtInOutput"] = json!(flag);
+    }
+    if let Some(flag) = uniform_bool_flag(&valid, "cachedWriteInInput") {
+        out["cachedWriteInInput"] = json!(flag);
+    }
+    let raw_responses: Vec<Value> = valid
+        .iter()
+        .filter_map(|usage| usage.get("rawUsage").filter(|v| v.is_object()).cloned())
+        .collect();
+    if raw_responses.len() == valid.len() {
+        out["rawUsage"] = json!({"responses": raw_responses});
+    }
+    process::has_usage_counts(&out).then_some(out)
 }
 
 pub(super) fn clear_attempt_task_run(
@@ -1344,21 +1402,13 @@ pub(super) async fn maybe_run_proactive_rollover(
     let prev_thread = prev_run["thread"].as_str().map(str::to_owned);
     let already_resumed = prev_run["already_resumed"] == 1;
     let allow_hot_extract = !was_fork && !already_resumed && window.allows_hot_capsule_extract();
-    let prev_usage_snapshot = parse_usage_snapshot(&prev_run["usage"]);
+    let prev_usage_baseline = process::CodexUsageCounters::from_json_value(&prev_run["usage"]);
     let mut extract_raw_usages: Vec<Value> = Vec::new();
-    let mut extract_model: Option<String> = prev_run["session_model"]
-        .as_str()
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && *m != "default")
-        .map(str::to_owned)
-        .or_else(|| {
-            worker
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty() && *m != "default")
-                .map(str::to_owned)
-        });
+    let mut extract_codex_context_total = process::CodexUsageCounters::default();
+    let mut extract_model: Option<String> =
+        process::trim_explicit_model(prev_run["session_model"].as_str())
+            .or_else(|| process::trim_explicit_model(worker.model.as_deref()))
+            .map(str::to_owned);
     let mut extracted_summary: Option<crate::prompts::WorkerHandoffSummary> = None;
     if allow_hot_extract {
         lifecycle::set_task_stage_async(st, root, s, tid, attempt, "提炼上下文交接摘要").await?;
@@ -1388,32 +1438,43 @@ pub(super) async fn maybe_run_proactive_rollover(
                 None,
                 None,
                 cancel,
-                |event| match event["kind"].as_str() {
-                    Some("usage" | "usage_partial") => {
-                        if let Some(model) = event["model"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|m| !m.is_empty() && *m != "default")
-                        {
-                            extract_model = Some(model.to_owned());
-                        }
-                        if provider == "codex" {
-                            extract_raw_usages.clear();
-                            extract_raw_usages.push(event);
-                        } else if event["input"].is_u64() || event["output"].is_u64() {
-                            extract_raw_usages.push(event);
-                        }
+                |event| {
+                    let kind = event["kind"].as_str();
+                    if matches!(
+                        kind,
+                        Some(
+                            "usage"
+                                | "usage_partial"
+                                | "context_usage"
+                                | "session_config"
+                                | "usage_request"
+                        )
+                    ) && let Some(model) = process::trim_explicit_model(event["model"].as_str())
+                    {
+                        extract_model = Some(model.to_owned());
                     }
-                    Some("session_config" | "usage_request") => {
-                        if let Some(model) = event["model"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|m| !m.is_empty() && *m != "default")
-                        {
-                            extract_model = Some(model.to_owned());
+                    match kind {
+                        Some("usage" | "usage_partial") => {
+                            if provider == "codex" {
+                                extract_raw_usages.clear();
+                                extract_raw_usages.push(event);
+                            } else if process::has_usage_counts(&event) {
+                                extract_raw_usages.push(event);
+                            }
                         }
+                        Some("context_usage") => {
+                            if provider == "codex"
+                                && let Some(observed) =
+                                    process::CodexUsageCounters::from_json_value(
+                                        &event["threadTotal"],
+                                    )
+                            {
+                                extract_codex_context_total =
+                                    extract_codex_context_total.merge_baseline(observed);
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 },
             )
             .await;
@@ -1550,33 +1611,32 @@ pub(super) async fn maybe_run_proactive_rollover(
         let provider = provider.to_owned();
         let ws = spec.workspace;
         tokio::task::spawn_blocking(move || {
-            let extract_tokens = if extract_raw_usages.is_empty() {
+            let has_extract_usage = !extract_raw_usages.is_empty()
+                || (provider == "codex" && extract_codex_context_total.has_any());
+            let extract_tokens = if !has_extract_usage {
                 None
             } else {
                 let baseline = if provider == "codex" {
-                    prev_usage_snapshot.or_else(|| {
-                        prev_thread.as_deref().and_then(|thread| {
-                            st.read(|db| {
-                                Ok(db
-                                    .query_row(
-                                        "SELECT usage FROM task_runs
-                                         WHERE provider='codex' AND thread=?1 AND usage IS NOT NULL
-                                         ORDER BY rowid DESC LIMIT 1",
-                                        [thread],
-                                        |r| r.get::<_, String>(0),
-                                    )
-                                    .optional()?
-                                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                                    .filter(Value::is_object))
-                            })
-                            .ok()
-                            .flatten()
+                    let mut merged = prev_usage_baseline.unwrap_or_default();
+                    if !merged.has_all()
+                        && let Some(older) = prev_thread.as_deref().and_then(|thread| {
+                            st.read(|db| lifecycle::load_codex_thread_baseline(db, thread, None))
+                                .ok()
+                                .flatten()
                         })
-                    })
+                    {
+                        merged = merged.merge_older(older);
+                    }
+                    Some(process::CodexBaseline::inherited(Some(merged)))
                 } else {
                     None
                 };
-                build_hot_extract_tokens(&provider, &extract_raw_usages, baseline.as_ref())
+                build_hot_extract_tokens(
+                    &provider,
+                    &extract_raw_usages,
+                    extract_codex_context_total,
+                    baseline,
+                )
             };
             record_worker_rollover(
                 &st,

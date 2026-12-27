@@ -5,9 +5,19 @@ import {
   Action,AppProgress,AppTab,AppTabs,Collapsible,Glyph,captionClass,chatType,elevatedShadow,focusRingClass,
   formatDuration,layoutSpace,mobileMinimalCardSurface,motion,spring,tabular,typeClass
 } from '../../shared/ui';
-import {TokenCost,type TokenPrices} from './TokenCost';
+import {type TaskWorkspace} from '../../shared/tasks';
+import {TokenCost,hasCachedWriteTokens,hasThoughtTokens,type TokenPrices,type TotalSource} from './TokenCost';
 
 export type TokenRole='lead'|'worker'|'build'|'review'|'predict'|'pet'|'router';
+export type {TotalSource};
+export type CacheInclusion='included'|'excluded'|'unknown';
+export type ThreadTotal={
+  input?:number;
+  cached?:number;
+  output?:number;
+  thought?:number;
+  total?:number;
+};
 export type TokenCounts={
   recorded:boolean;
   records:number;
@@ -16,31 +26,58 @@ export type TokenCounts={
   cached:number|null;
   uncached:number|null;
   output:number|null;
+  thought?:number|null;
+  cachedWrite?:number|null;
+  unincludedThought?:number|null;
   cacheHitRate:number|null;
+  totalSource?:TotalSource|null;
   pairedCacheHitRate?:number|null;
-  knownCached?:number|null;
-  cachedRecords?:number;
-  knownInput?:number|null;
-  knownOutput?:number|null;
   knownTotal?:number|null;
+  knownInput?:number|null;
+  knownCached?:number|null;
+  knownUncached?:number|null;
+  knownOutput?:number|null;
+  knownThought?:number|null;
+  knownCachedWrite?:number|null;
+  knownUnincludedThought?:number|null;
   recordedRecords?:number;
   missingRecords?:number;
   snapshotRecords?:number;
+  legacyRecords?:number;
+  unrecoverableRawRecords?:number;
+  ambiguousCacheRecords?:number;
   inputRecords?:number;
+  cachedRecords?:number;
+  uncachedRecords?:number;
   outputRecords?:number;
+  totalRecords?:number;
+  thoughtRecords?:number;
+  cachedWriteRecords?:number;
   cancelledNoUsageRecords?:number;
 };
 type Counts=TokenCounts;
 type Context={used:number;size:number;source:'estimated'|'reported'|null};
-type Task=Counts & {taskId:string;taskTitle:string|null};
-type Attempt=Counts & {role:TokenRole;taskId:string|null;attempt:string|null;contextUsage:Context|null};
+type Task=Counts & {taskId:string;taskTitle:string|null;workspace?:TaskWorkspace|null};
+type Attempt=Counts & {
+  role:TokenRole;
+  taskId:string|null;
+  attempt:string|null;
+  contextUsage:Context|null;
+  threadTotal?:ThreadTotal|null;
+};
 type Model={provider:string|null;model:string|null};
 type ModelRow=Counts & Model;
+type WorkspaceRow=Counts & {workspace:TaskWorkspace};
 type Point=Attempt & Model & {
   at:number;
   offsetMs:number;
   source:'coordinator_call'|'coordinator_analysis'|'usage'|'worker_context_rollover'|'usage_snapshot'|'missing';
   tokenSource:'thread_delta'|'thread_delta_snapshot'|'response'|null;
+  cacheInclusion?:CacheInclusion|null;
+  thoughtInOutput?:boolean|null;
+  cachedWriteInInput?:boolean|null;
+  legacyCompat?:boolean;
+  unrecoverableRaw?:boolean;
 };
 type Breakdown={
   summary:Counts;
@@ -48,6 +85,7 @@ type Breakdown={
   byTask:Task[];
   byAttempt:Attempt[];
   byModel:ModelRow[];
+  byWorkspace?:WorkspaceRow[];
   timeline:Point[];
 };
 export type RetroTokens={
@@ -55,6 +93,7 @@ export type RetroTokens={
   input:number;
   cached:number;
   output:number;
+  total?:number|null;
   cacheHitRate:number;
   breakdown?:Breakdown|null;
 };
@@ -106,9 +145,41 @@ export function coverageDetail(row:TokenCounts,flat=false,prefix='已报 '):stri
 function pairedHitDetail(row:Counts):string{
   if(!hasPairedFallback(row))return '';
   const parts=['配对命中率 '+percent(row.pairedCacheHitRate)];
-  if(row.knownCached!=null)parts.push('已知缓存读取 '+row.knownCached);
+  if(row.knownCached!=null)parts.push('已知缓存读取 '+(row.cached==null?row.knownCached+'+':row.knownCached));
   if(row.cachedRecords!=null)parts.push(row.cachedRecords+'/'+row.records+' 条');
   return parts.join('，');
+}
+
+function totalSourceLabel(source?:TotalSource|null):string{
+  if(source==='reported')return 'CLI 上报';
+  if(source==='legacy_derived')return '历史兼容推导 (input+output)';
+  if(source==='mixed')return '混合 (CLI 上报 + 历史推导)';
+  return '';
+}
+
+function totalSourceShort(source?:TotalSource|null):string{
+  if(source==='reported')return 'CLI 上报';
+  if(source==='legacy_derived')return '历史估算';
+  if(source==='mixed')return '含历史估算';
+  return '';
+}
+
+export function compactCompatDetail(row?:TokenCounts|null):string{
+  if(!row)return '';
+  const notes:string[]=[];
+  const legacy=row.legacyRecords??0;
+  const unrec=row.unrecoverableRawRecords??0;
+  const amb=row.ambiguousCacheRecords??0;
+  if(legacy>0 && unrec===legacy){
+    notes.push('历史兼容估算 '+legacy+' 条（原始不可恢复）');
+  }else{
+    if(legacy>0)notes.push('历史兼容 '+legacy+' 条');
+    else if(row.totalSource==='legacy_derived')notes.push('历史兼容估算');
+    else if(row.totalSource==='mixed')notes.push('含历史估算');
+    if(unrec>0)notes.push('原始不可恢复 '+unrec+' 条');
+  }
+  if(amb>0)notes.push('模糊缓存 '+amb+' 条');
+  return notes.join('，');
 }
 
 function knownSubsetDetail(row:Counts):string{
@@ -116,17 +187,26 @@ function knownSubsetDetail(row:Counts):string{
   const coverage=coverageDetail(row,true);
   const {recorded}=coverageCounts(row);
   if(coverage)parts.push(coverage);
-  if(row.total==null && row.knownTotal!=null)parts.push('已知总量 '+row.knownTotal);
-  if(row.input==null && row.knownInput!=null)parts.push('已知输入 '+row.knownInput);
-  if(row.output==null && row.knownOutput!=null)parts.push('已知输出 '+row.knownOutput);
+  if(row.total==null && row.knownTotal!=null)parts.push('已知总量 '+row.knownTotal+'+');
+  if(row.input==null && row.knownInput!=null)parts.push('已知输入 '+row.knownInput+'+');
+  if(row.uncached==null && row.knownUncached!=null)parts.push('已知非缓存输入 '+row.knownUncached+'+');
+  if(row.output==null && row.knownOutput!=null)parts.push('已知输出 '+row.knownOutput+'+');
   const paired=hasPairedFallback(row);
   if(paired)parts.push('配对命中率 '+percent(row.pairedCacheHitRate));
   if(paired || (row.cached==null && row.knownCached!=null)){
-    if(row.knownCached!=null)parts.push('已知缓存读取 '+row.knownCached);
+    if(row.knownCached!=null)parts.push('已知缓存读取 '+row.knownCached+'+');
     if(row.cachedRecords!=null && (!coverage || row.cachedRecords!==recorded)){
       parts.push((coverage?'缓存 ':'')+row.cachedRecords+'/'+row.records+' 条');
     }
   }
+  if(row.thought==null && row.knownThought!=null && row.knownThought>0){
+    parts.push('已知思考 '+row.knownThought+'+');
+  }
+  if(row.cachedWrite==null && row.knownCachedWrite!=null && row.knownCachedWrite>0){
+    parts.push('已知缓存写入 '+row.knownCachedWrite+'+');
+  }
+  const compat=compactCompatDetail(row);
+  if(compat)parts.push(compat);
   return parts.join('，');
 }
 
@@ -142,20 +222,25 @@ function knownMetricValue(row:Counts,key:Metric):number|null{
   if(key==='total')return row.knownTotal??null;
   if(key==='input')return row.knownInput??null;
   if(key==='cached')return row.knownCached??null;
+  if(key==='uncached')return row.knownUncached??null;
   if(key==='output')return row.knownOutput??null;
   if(key==='cacheHitRate')return hasPairedFallback(row)?row.pairedCacheHitRate:null;
   return null;
 }
 
 function metricKnownFallback(row:Counts,key:Metric):string{
-  if(row[key]!=null)return '';
+  if(row[key]!=null){
+    if(key==='total' && row.totalSource)return totalSourceShort(row.totalSource);
+    return '';
+  }
   const known=knownMetricValue(row,key);
   if(known==null)return '';
   if(key==='cacheHitRate')return '配对 '+percent(known);
   if(key==='total'){
     const {recorded,missing,snapshots}=coverageCounts(row);
     const suffix=missing>0 || snapshots>0?' ('+recorded+'/'+row.records+' 条)':'';
-    return '已知 '+fmtTokens(known)+'+'+suffix;
+    const src=row.totalSource?' · '+totalSourceShort(row.totalSource):'';
+    return '已知 '+fmtTokens(known)+'+'+suffix+src;
   }
   return '已知 '+fmtTokens(known)+'+';
 }
@@ -167,20 +252,62 @@ function displayTotal(row:Counts):string{
 }
 
 function metricHighlight(row:Counts,key:Metric):string{
-  return row[key]!=null?metricValue(row,key):(metricKnownFallback(row,key) || '未知');
+  if(row[key]!=null)return metricValue(row,key);
+  return metricKnownFallback(row,key) || '未知';
 }
 
 function metricSortValue(row:Counts,key:Metric):number|null{
   return row[key]??knownMetricValue(row,key);
 }
 
-function usage(row:Counts){
-  const base=metrics.map(m=>m.label+' '+metricValue(row,m.key)).join(' / ');
-  const detail=knownSubsetDetail(row);
-  return detail?base+'（'+detail+'）':base;
+function thoughtSubLabel(row:Counts):string{
+  const notes:string[]=[];
+  if(row.thought==null && row.knownThought!=null && row.knownThought>0){
+    notes.push('已知 '+fmtTokens(row.knownThought)+'+');
+  }
+  if(row.unincludedThought!=null){
+    notes.push(row.unincludedThought>0?'独立于输出 '+fmtTokens(row.unincludedThought):'已含于输出');
+  }else if(row.knownUnincludedThought!=null && row.knownUnincludedThought>0){
+    notes.push('已知独立 '+fmtTokens(row.knownUnincludedThought)+'+');
+  }else{
+    notes.push('归属不明');
+  }
+  return notes.join(' · ');
 }
 
-export function fmtTokens(n:number|null){
+function extraBreakdownText(row:Counts,thoughtInOutput?:boolean|null):string{
+  const extras:string[]=[];
+  if(hasThoughtTokens(row)){
+    const val=row.thought!=null?String(row.thought):row.knownThought!=null?'已知 '+row.knownThought+'+':'未知';
+    const inclusion=thoughtInOutput===true?'，含于输出'
+      :thoughtInOutput===false?'，独立于输出'
+      :row.unincludedThought!=null && row.unincludedThought>0?'，独立 '+row.unincludedThought
+      :row.unincludedThought===0?'，含于输出'
+      :'，归属不明';
+    extras.push('思考 '+val+'（不重计'+inclusion+'）');
+  }
+  if(hasCachedWriteTokens(row)){
+    const val=row.cachedWrite!=null?String(row.cachedWrite):row.knownCachedWrite!=null?'已知 '+row.knownCachedWrite+'+':'未知';
+    extras.push('缓存写入 '+val+'（不重计）');
+  }
+  return extras.join(' / ');
+}
+
+function usage(row:Counts,thoughtInOutput?:boolean|null){
+  const base=metrics.map(m=>m.label+' '+metricValue(row,m.key)).join(' / ');
+  const extra=extraBreakdownText(row,thoughtInOutput);
+  const full=extra?base+' / '+extra:base;
+  const detail=knownSubsetDetail(row);
+  return detail?full+'（'+detail+'）':full;
+}
+
+function cachedWriteSubLabel(row:Counts):string{
+  return row.cachedWrite==null && row.knownCachedWrite!=null
+    ? '已知 '+fmtTokens(row.knownCachedWrite)+'+'
+    : '独立分项';
+}
+
+export function fmtTokens(n:number|null|undefined){
   if(n==null)return '未知';
   if(n>=1_000_000)return (n/1_000_000).toFixed(2)+'M';
   if(n>=1000)return (n/1000).toFixed(1)+'k';
@@ -188,27 +315,40 @@ export function fmtTokens(n:number|null){
 }
 
 export function tokenCard(tokens?:RetroTokens|null){
-  const row=tokens?.breakdown?.summary??tokens;
-  if(!row?.recorded){
-    const cancelled=row && 'cancelledNoUsageRecords' in row?(row.cancelledNoUsageRecords??0):0;
-    return {value:'未记录',sub:cancelled>0?'已忽略 '+cancelled+' 次无用量取消':''};
+  const summaryRow=tokens?.breakdown?.summary??null;
+  if(summaryRow){
+    if(!summaryRow.recorded){
+      const cancelled=summaryRow.cancelledNoUsageRecords??0;
+      return {value:'未记录',sub:cancelled>0?'已忽略 '+cancelled+' 次无用量取消':''};
+    }
+    const total=summaryRow.total;
+    const knownTotal=summaryRow.knownTotal??null;
+    const hit=hasPairedFallback(summaryRow)
+      ? '缓存命中 未知（配对 '+percent(summaryRow.pairedCacheHitRate)+'）'
+      : '缓存命中 '+percent(summaryRow.cacheHitRate);
+    const outputText=summaryRow.output!=null
+      ? '输出 '+fmtTokens(summaryRow.output)
+      : summaryRow.knownOutput!=null
+        ? '已知输出 '+fmtTokens(summaryRow.knownOutput)+'+'
+        : '输出 未知';
+    const coverage=total==null?coverageDetail(summaryRow):'';
+    const compat=compactCompatDetail(summaryRow);
+    return {
+      value:total!=null?fmtTokens(total):knownTotal!=null?'已知 '+fmtTokens(knownTotal)+'+':'未知',
+      sub:[coverage,compat,hit,outputText].filter(Boolean).join(' / ')
+    };
   }
-  const summaryRow='total' in row?row:null;
-  const total=summaryRow?summaryRow.total:
-    row.input!=null && row.output!=null?row.input+row.output:null;
-  const knownTotal=summaryRow?.knownTotal??null;
-  const hit=summaryRow && hasPairedFallback(summaryRow)
-    ? '缓存命中 未知（配对 '+percent(summaryRow.pairedCacheHitRate)+'）'
-    : '缓存命中 '+percent(row.cacheHitRate);
-  const outputText=row.output!=null
-    ? '输出 '+fmtTokens(row.output)
-    : summaryRow?.knownOutput!=null
-      ? '已知输出 '+fmtTokens(summaryRow.knownOutput)+'+'
-      : '输出 未知';
-  const coverage=summaryRow && total==null?coverageDetail(summaryRow):'';
+  if(!tokens?.recorded){
+    return {value:'未记录',sub:''};
+  }
+  const legacyTotal=tokens.total??null;
   return {
-    value:total!=null?fmtTokens(total):knownTotal!=null?'已知 '+fmtTokens(knownTotal)+'+':'数据不完整',
-    sub:[coverage,hit,outputText].filter(Boolean).join(' / ')
+    value:legacyTotal!=null?'已知 '+fmtTokens(legacyTotal)+'+':'未知',
+    sub:[
+      '旧版汇总',
+      tokens.input>0?'缓存命中 '+percent(tokens.cacheHitRate):'缓存命中 未知',
+      tokens.output!=null?'输出 '+fmtTokens(tokens.output):'输出 未知'
+    ].filter(Boolean).join(' / ')
   };
 }
 
@@ -219,7 +359,8 @@ function fallback(tokens?:RetroTokens|null){
       ? '本次会话未记录 Token 用量（已忽略 '+cancelled+' 次未产生用量的取消）。'
       : '本次会话未记录 Token 用量。';
   }
-  return '旧版仅有汇总，可能缺报。输入 '+(tokens.input??'未知')+' / 缓存读取 '+(tokens.cached??'未知')+
+  return '旧版仅有汇总，无法恢复逐轮原始数据。总量 '+(tokens.total!=null?'已知 '+tokens.total+'+':'未知')+
+    ' / 输入 '+(tokens.input??'未知')+' / 缓存读取 '+(tokens.cached??'未知')+
     ' / 输出 '+(tokens.output??'未知')+' / 命中率 '+percent(tokens.cacheHitRate);
 }
 
@@ -227,11 +368,15 @@ function summaryNote(row:Counts){
   const cancelled=row.cancelledNoUsageRecords??0;
   const cancelledText=cancelled>0?'已忽略 '+cancelled+' 次未产生用量的取消。':'';
   if(!row.recorded)return '本次会话未报告 Token 用量，仅有执行或上下文记录。'+cancelledText;
-  const parts=['输入已包含缓存读取。缺报的指标显示为未知。'];
+  const parts=['总量严格采用后端统计（优先 CLI 上报），思考与缓存写入仅作分项展示、不重复计入总量。输入在缓存包含关系明确时含缓存读取，缺失或包含不明项显示为未知。'];
+  if(row.totalSource)parts.push('总量来源：'+totalSourceLabel(row.totalSource)+'。');
   const coverage=coverageDetail(row);
   if(coverage)parts.push('记录覆盖：'+coverage+'。');
+  if((row.legacyRecords??0)>0)parts.push('含 '+row.legacyRecords+' 条历史兼容记录。');
+  if((row.unrecoverableRawRecords??0)>0)parts.push('含 '+row.unrecoverableRawRecords+' 条原始 CLI 数据不可恢复记录。');
+  if((row.ambiguousCacheRecords??0)>0)parts.push('含 '+row.ambiguousCacheRecords+' 条缓存包含关系不明记录（未向输入累加缓存）。');
   const detail=pairedHitDetail(row);
-  if(detail)parts.push('已上报缓存子集：'+detail+'。');
+  if(detail)parts.push('已上报明确配对缓存子集：'+detail+'。');
   if(cancelledText)parts.push(cancelledText);
   return parts.join('');
 }
@@ -245,6 +390,9 @@ function summaryHeaderBadge(summary:Counts):string{
   const notes:string[]=[];
   if(snapshots>0)notes.push(snapshots+' 快照');
   if(missing>0)notes.push('缺 '+missing+' 条');
+  if((summary.ambiguousCacheRecords??0)>0)notes.push(summary.ambiguousCacheRecords+' 模糊缓存');
+  if((summary.legacyRecords??0)>0)notes.push(summary.legacyRecords+' 历史兼容');
+  else if(summary.totalSource==='legacy_derived')notes.push('历史估算');
   return summary.records+' 条记录'+(notes.length?'（'+notes.join('，')+'）':'');
 }
 
@@ -258,9 +406,21 @@ function attemptLabel(row:Attempt,tasks:Map<string,string>){
 }
 
 function contextLabel(context:Context|null){
-  if(!context)return '上下文未记录';
+  if(!context)return '上下文窗口占用：未记录';
   const source=context.source==='estimated'?'估算':context.source==='reported'?'上报':'来源未知';
-  return '上下文 '+context.used+' / '+context.size+' ('+percent(context.used/context.size)+'，'+source+')';
+  return '上下文窗口占用 '+context.used+' / '+context.size+' ('+percent(context.used/context.size)+'，'+source+'，非消耗)';
+}
+
+function threadTotalLabel(threadTotal?:ThreadTotal|null):string{
+  if(!threadTotal)return '';
+  const parts:string[]=[];
+  if(threadTotal.total!=null)parts.push('总量 '+threadTotal.total);
+  if(threadTotal.input!=null)parts.push('输入 '+threadTotal.input);
+  if(threadTotal.cached!=null)parts.push('缓存读取 '+threadTotal.cached);
+  if(threadTotal.output!=null)parts.push('输出 '+threadTotal.output);
+  if(threadTotal.thought!=null && threadTotal.thought>0)parts.push('思考 '+threadTotal.thought);
+  if(!parts.length)return '';
+  return '线程累计（只读快照，不计入消耗加总）：'+parts.join(' / ');
 }
 
 const sourceLabels:Record<Point['source'],string>={
@@ -278,7 +438,24 @@ const tokenSourceLabels:Record<Exclude<Point['tokenSource'],null>,string>={
 };
 function sourceLabel(point:Point){
   const method=point.tokenSource?tokenSourceLabels[point.tokenSource]:null;
-  return [sourceLabels[point.source],method,point.provider??'服务商未知',point.model??'模型未知'].filter(Boolean).join(' / ');
+  const totalTag=point.totalSource==='reported'?'CLI 上报总量'
+    :point.totalSource==='legacy_derived'?'历史推导总量'
+    :null;
+  const cacheTag=point.cacheInclusion==='unknown'?'缓存包含不明':null;
+  const compatTag=point.legacyCompat
+    ?(point.unrecoverableRaw?'历史兼容（原始不可恢复）':'历史兼容')
+    :point.unrecoverableRaw
+      ?'原始数据不可恢复'
+      :null;
+  return [
+    sourceLabels[point.source],
+    method,
+    totalTag,
+    cacheTag,
+    compatTag,
+    point.provider??'服务商未知',
+    point.model??'模型未知'
+  ].filter(Boolean).join(' / ');
 }
 
 export function tokenMarkdown(tokens?:RetroTokens|null){
@@ -304,12 +481,16 @@ export function tokenMarkdown(tokens?:RetroTokens|null){
   }
   lines.push('','### 执行轮次');
   for(const r of b.byAttempt){
-    lines.push('- '+attemptLabel(r,tasks)+' ('+r.records+' 条记录) / '+usage(r)+' / '+contextLabel(r.contextUsage));
+    const tt=threadTotalLabel(r.threadTotal);
+    lines.push('- '+attemptLabel(r,tasks)+' ('+r.records+' 条记录) / '+usage(r)+' / '+contextLabel(r.contextUsage)+(tt?' / '+tt:''));
   }
-  lines.push('','### 调用增量与上下文趋势','上下文为窗口快照，不计入消耗。');
+  lines.push('','### 调用增量与上下文趋势','上下文窗口占用与线程累计均为只读快照，不计入单轮消耗加总。');
   for(const point of b.timeline){
-    lines.push('- +'+point.offsetMs+' ms / '+attemptLabel(point,tasks)+' / '+sourceLabel(point),
-      '  - '+usage(point)+' / '+contextLabel(point.contextUsage));
+    const tt=threadTotalLabel(point.threadTotal);
+    lines.push(
+      '- +'+point.offsetMs+' ms / '+attemptLabel(point,tasks)+' / '+sourceLabel(point),
+      '  - 单轮消耗：'+usage(point,point.thoughtInOutput)+' / '+contextLabel(point.contextUsage)+(tt?' / '+tt:'')
+    );
   }
   return lines.join('\n');
 }
@@ -445,7 +626,7 @@ function TokenTimeline(p:{points:()=>Point[];tasks:()=>Map<string,string>;compac
       </If>
     </View>
     <If when={page().some(point=>point.contextUsage)} else={<Text class={captionClass}>本页无上下文快照</Text>}>
-      <Text class={captionClass}>按记录顺序显示窗口占用率。灰线表示未记录。快照不计入用量。</Text>
+      <Text class={captionClass}>按记录顺序显示上下文窗口占用率。灰线表示未记录。窗口占用与线程累计均为只读快照，不计入消耗。</Text>
       <View class="rounded-lg bg-secondary/40 border border-border/60 pt-3 pr-3 pb-6" style={{paddingLeft:44}}>
         <Plot testID="token-context-plot"
           data={rows()}
@@ -493,8 +674,11 @@ function TokenTimeline(p:{points:()=>Point[];tasks:()=>Map<string,string>;compac
       <View class={nestedItemClass(p.compact())} style={nestedItemStyle(p.compact())}>
         <Text class="text-foreground" style={chatType.role}>{'#'+(start()+i()+1)+' +'+formatDuration(point().offsetMs)+' / '+attemptLabel(point(),p.tasks())}</Text>
         <Text class={captionClass}>{sourceLabel(point())}</Text>
-        <Text class={captionClass} style={tabular}>{usage(point())}</Text>
+        <Text class={captionClass} style={tabular}>{'单轮消耗：'+usage(point(),point().thoughtInOutput)}</Text>
         <Text class={captionClass} style={tabular}>{contextLabel(point().contextUsage)}</Text>
+        <If when={threadTotalLabel(point().threadTotal)}>
+          {label=><Text class={captionClass} style={tabular}>{label()}</Text>}
+        </If>
       </View>
     }</Each>
   </View>;
@@ -516,6 +700,20 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean;onPricesChange?:
           </If>
         </View>;
       }}</Each>
+      <If when={hasThoughtTokens(summary())}>
+        <View class="flex-1 gap-1" style={{minWidth:104}}>
+          <Text class={captionClass}>思考 (不重计)</Text>
+          <Text class={`${typeClass.title} text-foreground`} style={tabular}>{summary().thought!=null?String(summary().thought):'未知'}</Text>
+          <Text class={captionClass} style={tabular}>{thoughtSubLabel(summary())}</Text>
+        </View>
+      </If>
+      <If when={hasCachedWriteTokens(summary())}>
+        <View class="flex-1 gap-1" style={{minWidth:104}}>
+          <Text class={captionClass}>缓存写入 (不重计)</Text>
+          <Text class={`${typeClass.title} text-foreground`} style={tabular}>{summary().cachedWrite!=null?String(summary().cachedWrite):'未知'}</Text>
+          <Text class={captionClass} style={tabular}>{cachedWriteSubLabel(summary())}</Text>
+        </View>
+      </If>
     </View>
     <Text class={captionClass}>{summaryNote(summary())}</Text>
     <View class="gap-2">
@@ -526,6 +724,8 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean;onPricesChange?:
           const hints:string[]=[];
           const coverage=coverageDetail(r(),true);
           if(coverage)hints.push(coverage);
+          const compat=compactCompatDetail(r());
+          if(compat)hints.push(compat);
           if(hasPairedFallback(r()))hints.push('配对命中 '+percent(r().pairedCacheHitRate));
           return displayTotal(r())+' / '+percent(ratio())+(hints.length?' ('+hints.join('，')+')':'');
         };
@@ -555,6 +755,9 @@ function TokenDetails(p:{data:()=>Breakdown;compact:()=>boolean;onPricesChange?:
             <Text class="text-foreground" style={chatType.role}>{attemptLabel(run(),tasks())}</Text>
             <Text class={captionClass} style={tabular}>{run().records+' 条记录 / '+usage(run())}</Text>
             <Text class={captionClass} style={tabular}>{contextLabel(run().contextUsage)}</Text>
+            <If when={threadTotalLabel(run().threadTotal)}>
+              {label=><Text class={captionClass} style={tabular}>{label()}</Text>}
+            </If>
           </View>
         }</Each>
       </View>

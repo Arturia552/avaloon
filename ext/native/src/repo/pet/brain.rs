@@ -642,8 +642,7 @@ async fn invoke_pet_ai<T: DeserializeOwned>(
             .filter(|r| Path::new(r).is_dir())
             .map(PathBuf::from)
             .unwrap_or_else(|| exec_st.dir.clone());
-        let mut captured = Vec::new();
-        let mut has_valid_usage = false;
+        let mut capture = crate::process::UsageCapture::new().with_purpose("pet");
         let res = exec_st
             .agent
             .run_composer_predict_with_events_async(
@@ -655,24 +654,14 @@ async fn invoke_pet_ai<T: DeserializeOwned>(
                 schema,
                 PET_AI_TIMEOUT,
                 &exec_cancel,
-                |event| {
-                    if matches!(event["kind"].as_str(), Some("usage" | "turn_status")) {
-                        if event["kind"] == "usage"
-                            && (event["input"].is_u64()
-                                || event["cached"].is_u64()
-                                || event["output"].is_u64())
-                        {
-                            has_valid_usage = true;
-                        }
-                        captured.push(event);
-                    }
-                },
+                |event| capture.push(event),
             )
             .await;
 
-        let should_persist = has_valid_usage
-            || (!exec_cancel.is_cancelled() && res.is_ok() && !captured.is_empty());
-        if should_persist && let Some(req_id) = exec_req {
+        if capture.should_persist(res.is_ok(), exec_cancel.is_cancelled())
+            && let Some(req_id) = exec_req
+        {
+            let captured = capture.into_events();
             let persist_handle = tokio::task::spawn_blocking(move || {
                 let _ = exec_st.write_silent(|db| {
                     for ev in &captured {

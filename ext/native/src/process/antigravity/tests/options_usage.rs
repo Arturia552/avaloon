@@ -356,7 +356,19 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "input": 862_051,
             "cached": 775_969,
             "output": 8_633,
-            "inputIncludesCache": true
+            "total": 870_684,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "totalSource": "reported",
+            "cacheInclusion": "excluded",
+            "inputIncludesCache": true,
+            "rawUsage": {
+                "inputTokens": 86_082,
+                "cachedReadTokens": 775_969,
+                "outputTokens": 8_633,
+                "totalTokens": 870_684
+            }
         })]
     );
 
@@ -376,11 +388,23 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "input": 1_200,
             "cached": 200,
             "output": 100,
-            "inputIncludesCache": true
+            "total": 1_300,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "totalSource": "reported",
+            "cacheInclusion": "excluded",
+            "inputIncludesCache": true,
+            "rawUsage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 200,
+                "outputTokens": 100,
+                "totalTokens": 1_300
+            }
         })]
     );
 
-    // Non-inclusive agy acp response without totalTokens.
+    // Ambiguous cache inclusion without totalTokens must not add cached onto input.
     let without_total = collect_usage(json!({
         "usage": {
             "inputTokens": 1_000,
@@ -392,14 +416,24 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
         without_total,
         vec![json!({
             "kind": "usage",
-            "input": 1_200,
+            "input": null,
             "cached": 200,
             "output": 100,
-            "inputIncludesCache": true
+            "total": null,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "cacheInclusion": "unknown",
+            "rawUsage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 200,
+                "outputTokens": 100
+            }
         })]
     );
+    assert!(without_total[0].get("inputIncludesCache").is_none());
 
-    // Non-inclusive with thoughtTokens and cachedWriteTokens.
+    // Non-inclusive with thoughtTokens and cachedWriteTokens preserves authoritative total 1375.
     let non_inclusive_extra = collect_usage(json!({
         "usage": {
             "inputTokens": 1_000,
@@ -417,7 +451,23 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "input": 1_200,
             "cached": 200,
             "output": 100,
-            "inputIncludesCache": true
+            "total": 1_375,
+            "thought": 50,
+            "cachedWrite": 25,
+            "tokenSource": "response",
+            "totalSource": "reported",
+            "cacheInclusion": "excluded",
+            "inputIncludesCache": true,
+            "thoughtInOutput": false,
+            "cachedWriteInInput": false,
+            "rawUsage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 200,
+                "cachedWriteTokens": 25,
+                "outputTokens": 100,
+                "thoughtTokens": 50,
+                "totalTokens": 1_375
+            }
         })]
     );
 
@@ -437,7 +487,19 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "input": 1_200,
             "cached": 200,
             "output": 100,
-            "inputIncludesCache": true
+            "total": 1_300,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "totalSource": "reported",
+            "cacheInclusion": "included",
+            "inputIncludesCache": true,
+            "rawUsage": {
+                "inputTokens": 1_200,
+                "cachedReadTokens": 200,
+                "outputTokens": 100,
+                "totalTokens": 1_300
+            }
         })]
     );
 
@@ -459,7 +521,23 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "input": 1_200,
             "cached": 200,
             "output": 100,
-            "inputIncludesCache": true
+            "total": 1_375,
+            "thought": 50,
+            "cachedWrite": 25,
+            "tokenSource": "response",
+            "totalSource": "reported",
+            "cacheInclusion": "included",
+            "inputIncludesCache": true,
+            "thoughtInOutput": false,
+            "cachedWriteInInput": false,
+            "rawUsage": {
+                "inputTokens": 1_200,
+                "cachedReadTokens": 200,
+                "cachedWriteTokens": 25,
+                "outputTokens": 100,
+                "thoughtTokens": 50,
+                "totalTokens": 1_375
+            }
         })]
     );
 
@@ -479,11 +557,23 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "input": 1_000,
             "cached": 0,
             "output": 100,
-            "inputIncludesCache": true
+            "total": 1_100,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "totalSource": "reported",
+            "cacheInclusion": "included",
+            "inputIncludesCache": true,
+            "rawUsage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 0,
+                "outputTokens": 100,
+                "totalTokens": 1_100
+            }
         })]
     );
 
-    // Missing outputTokens cannot prove inclusive inputTokens; falls back to adding cached.
+    // Missing outputTokens leaves cache inclusion unknown while retaining authoritative total.
     let missing_output = collect_usage(json!({
         "usage": {
             "inputTokens": 1_000,
@@ -495,12 +585,23 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
         missing_output,
         vec![json!({
             "kind": "usage",
-            "input": 1_200,
+            "input": null,
             "cached": 200,
             "output": null,
-            "inputIncludesCache": true
+            "total": 1_200,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "totalSource": "reported",
+            "cacheInclusion": "unknown",
+            "rawUsage": {
+                "inputTokens": 1_000,
+                "cachedReadTokens": 200,
+                "totalTokens": 1_200
+            }
         })]
     );
+    assert!(missing_output[0].get("inputIncludesCache").is_none());
 
     // Missing cachedReadTokens must stay null and must not set inputIncludesCache.
     let missing_cached = collect_usage(json!({
@@ -516,7 +617,18 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "kind": "usage",
             "input": 1_000,
             "cached": null,
-            "output": 100
+            "output": 100,
+            "total": 1_100,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "totalSource": "reported",
+            "cacheInclusion": "unknown",
+            "rawUsage": {
+                "inputTokens": 1_000,
+                "outputTokens": 100,
+                "totalTokens": 1_100
+            }
         })]
     );
     assert!(missing_cached[0].get("inputIncludesCache").is_none());
@@ -534,7 +646,16 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "kind": "usage",
             "input": null,
             "cached": 200,
-            "output": 100
+            "output": 100,
+            "total": null,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "cacheInclusion": "unknown",
+            "rawUsage": {
+                "cachedReadTokens": 200,
+                "outputTokens": 100
+            }
         })]
     );
     assert!(missing_input[0].get("inputIncludesCache").is_none());
@@ -553,7 +674,17 @@ fn emit_prompt_usage_normalizes_non_inclusive_and_detects_inclusive_and_missing_
             "kind": "usage",
             "input": null,
             "cached": 1,
-            "output": 10
+            "output": 10,
+            "total": null,
+            "thought": null,
+            "cachedWrite": null,
+            "tokenSource": "response",
+            "cacheInclusion": "unknown",
+            "rawUsage": {
+                "inputTokens": u64::MAX,
+                "cachedReadTokens": 1,
+                "outputTokens": 10
+            }
         })]
     );
     assert!(overflow[0].get("inputIncludesCache").is_none());

@@ -301,7 +301,7 @@ pub(super) async fn route_message(
         } else {
             exec_st.dir.clone()
         };
-        let mut capture = UsageCapture::new();
+        let mut capture = UsageCapture::new().with_purpose("router");
         let res = exec_st
             .agent
             .run_composer_predict_with_events_async(
@@ -313,14 +313,7 @@ pub(super) async fn route_message(
                 ROUTER_SCHEMA,
                 ROUTER_TIMEOUT,
                 &exec_cancel,
-                |mut event| {
-                    if matches!(event["kind"].as_str(), Some("usage" | "turn_status")) {
-                        if event["kind"] == "usage" {
-                            event["purpose"] = json!("router");
-                        }
-                        capture.push(event);
-                    }
-                },
+                |event| capture.push(event),
             )
             .await;
         if capture.should_persist(res.is_ok(), exec_cancel.is_cancelled()) {

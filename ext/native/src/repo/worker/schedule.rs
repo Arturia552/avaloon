@@ -1425,7 +1425,6 @@ fn build_worker_event_saver(
     worker_model: Option<&str>,
     inputs: &[String],
     active_session_plan: &fork::TaskSessionPlan,
-    is_fresh: bool,
     abandoned_codex_threads: &HashSet<String>,
     initial_board_post_id: i64,
     model_override: bool,
@@ -1459,13 +1458,20 @@ fn build_worker_event_saver(
     };
     let save_provider = provider.to_owned();
     let save_is_resume = matches!(active_session_plan, fork::TaskSessionPlan::Resume(_));
-    let save_is_fresh = is_fresh;
+    let save_baseline_mode = match active_session_plan {
+        fork::TaskSessionPlan::New => process::CodexBaselineMode::Fresh,
+        fork::TaskSessionPlan::Resume(_) | fork::TaskSessionPlan::Fork { .. } => {
+            process::CodexBaselineMode::Inherited
+        }
+    };
+    let save_is_fresh = save_baseline_mode == process::CodexBaselineMode::Fresh;
     let save_abandoned = abandoned_codex_threads.clone();
     let save_fork_parent_thread =
         fork_parent.and_then(|parent| parent["thread"].as_str().map(str::to_owned));
-    let save_codex_fork_usage = fork_parent
-        .filter(|_| provider == "codex")
-        .map(|parent| parent["usage"].as_str().map(str::to_owned));
+    let save_codex_fork_usage = fork_parent.filter(|_| provider == "codex").map(|parent| {
+        process::CodexUsageCounters::from_json_value(&parent["usage"])
+            .map(|counters| counters.to_json().to_string())
+    });
     let save_model = if provider == "codex" {
         worker_model.map(str::to_owned)
     } else {
@@ -1482,8 +1488,10 @@ fn build_worker_event_saver(
     .map(str::to_owned);
     let save_inputs = json!(inputs);
     let save_board_post_id = initial_board_post_id;
-    let mut last_context_usage_id = None;
-    let mut codex_usage_base: Option<[Option<u64>; 3]> = None;
+    let mut context_usage_tracker = timeline::ContextUsageTracker::default();
+    let mut codex_turn_baseline: Option<process::CodexBaseline> = None;
+    let mut codex_persisted_usage: Option<process::CodexUsageCounters> = None;
+    let mut codex_usage_row_synced = false;
     move |db: &Connection, event: &mut Value| -> Result<()> {
         if event["kind"] == "turn_received" {
             lifecycle::acknowledge_task_inputs(db, &save_s, &save_tid, &save_attempt)?;
@@ -1528,7 +1536,7 @@ fn build_worker_event_saver(
                         model_override=CASE WHEN ?11 THEN excluded.model_override ELSE max(model_override,excluded.model_override) END,
                         effort_override=CASE WHEN ?11 THEN excluded.effort_override ELSE max(effort_override,excluded.effort_override) END,
                         session_model=CASE WHEN ?11 OR excluded.provider='codex' THEN excluded.session_model ELSE session_model END,
-                        usage=CASE WHEN ?11 THEN excluded.usage ELSE usage END",
+                        usage=CASE WHEN ?11 AND excluded.thread != thread THEN excluded.usage ELSE coalesce(usage,excluded.usage) END",
                 params![
                     save_attempt,
                     save_tid,
@@ -1543,7 +1551,9 @@ fn build_worker_event_saver(
                     save_is_fresh,
                 ],
             )?;
-            codex_usage_base = None;
+            codex_turn_baseline = None;
+            codex_persisted_usage = None;
+            codex_usage_row_synced = false;
             Ok(())
         } else if event["kind"] == "session_config" {
             if save_provider == "antigravity" {
@@ -1572,18 +1582,37 @@ fn build_worker_event_saver(
                 });
             }
             if save_provider == "codex" && event["threadTotal"].is_object() {
-                let base = match codex_usage_base {
-                    Some(base) => base,
-                    None => {
-                        let base = lifecycle::codex_usage_base(db, &save_attempt, save_is_fresh)?;
-                        codex_usage_base = Some(base);
-                        base
-                    }
-                };
-                if let Some(snapshot) =
-                    lifecycle::codex_usage_snapshot_from_base(base, &event["threadTotal"])
+                if let Some(observed) =
+                    process::CodexUsageCounters::from_json_value(&event["threadTotal"])
                 {
-                    event["usageSnapshot"] = snapshot;
+                    let baseline = match codex_turn_baseline {
+                        Some(base) => base,
+                        None => {
+                            let prev = lifecycle::load_codex_attempt_baseline(db, &save_attempt)?;
+                            let base = process::CodexBaseline::new(prev, save_baseline_mode);
+                            codex_turn_baseline = Some(base);
+                            codex_persisted_usage = prev;
+                            codex_usage_row_synced = false;
+                            base
+                        }
+                    };
+                    if let Some(snapshot) = process::build_codex_usage_snapshot(baseline, observed)
+                    {
+                        event["usageSnapshot"] = snapshot;
+                    }
+                    let next = match codex_persisted_usage {
+                        Some(prev) => prev.merge_baseline(observed),
+                        None => baseline.advance(observed),
+                    };
+                    let next_json = next.to_json();
+                    if !codex_usage_row_synced || codex_persisted_usage != Some(next) {
+                        lifecycle::save_codex_usage(db, &save_attempt, &next_json)?;
+                        codex_persisted_usage = Some(next);
+                        codex_usage_row_synced = true;
+                    }
+                    event["threadTotal"] = next_json;
+                } else if let Some(obj) = event.as_object_mut() {
+                    obj.remove("threadTotal");
                 }
             }
             log_context_usage(
@@ -1592,13 +1621,25 @@ fn build_worker_event_saver(
                 Some(&save_tid),
                 Some(&save_attempt),
                 event,
-                &mut last_context_usage_id,
+                &mut context_usage_tracker,
             )
         } else {
             if event["kind"] == "usage" {
                 if save_provider == "codex" {
-                    lifecycle::task_usage(db, &save_attempt, event, save_is_fresh)?;
-                    codex_usage_base = None;
+                    if lifecycle::is_codex_usage_duplicate(db, &save_s, event)? {
+                        return Ok(());
+                    }
+                    let (baseline, stored_usage) = match codex_turn_baseline.take() {
+                        Some(base) => (base, codex_persisted_usage.take()),
+                        None => {
+                            let prev = lifecycle::load_codex_attempt_baseline(db, &save_attempt)?;
+                            (process::CodexBaseline::new(prev, save_baseline_mode), prev)
+                        }
+                    };
+                    codex_usage_row_synced = false;
+                    lifecycle::task_usage(db, &save_attempt, event, baseline, stored_usage)?;
+                } else if event["total"].is_u64() && event["totalSource"].is_null() {
+                    event["totalSource"] = json!("reported");
                 }
                 stamp_worker_metering(event, &save_provider, &mut current_model);
                 if event["tokenSource"].is_null() {
@@ -1783,7 +1824,6 @@ async fn execute_worker_turns(
             worker.model.as_deref(),
             inputs,
             active_session_plan,
-            *is_fresh,
             abandoned_codex_threads,
             prompt_state.initial_board_post_id,
             model_override,

@@ -1,6 +1,9 @@
 use crate::{
     AgentConfig,
-    process::{AgentSession, Cancellation, Invocation, has_usage_counts, is_activity_event},
+    process::{
+        AgentSession, Cancellation, CodexBaseline, CodexUsageCounters, Invocation,
+        apply_codex_usage_delta, has_usage_counts, is_activity_event,
+    },
     repo::log,
 };
 use anyhow::Result;
@@ -8,7 +11,17 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Instant};
 
-const COUNTERS: [&str; 3] = ["input", "cached", "output"];
+const METER_COUNTERS: [&str; 6] = ["input", "cached", "output", "total", "thought", "cachedWrite"];
+const METER_OPTIONAL_META: [&str; 8] = [
+    "rawUsage",
+    "cacheInclusion",
+    "inputIncludesCache",
+    "thoughtInOutput",
+    "cachedWriteInInput",
+    "totalSource",
+    "threadTotal",
+    "usageSnapshot",
+];
 pub(super) const NATIVE_DIRECT_USAGE_PROTOCOL: &str = "native-v1";
 
 #[derive(Clone)]
@@ -57,6 +70,10 @@ impl Meter {
             AgentSession::Resume { .. } => "resume",
             AgentSession::Fork { .. } => "fork",
         };
+        let initial_thread = match session {
+            AgentSession::Resume { thread, .. } if !thread.is_empty() => Some(thread),
+            _ => None,
+        };
         let model = lead
             .model
             .as_deref()
@@ -65,8 +82,9 @@ impl Meter {
             call: json!({
                 "kind":"coordinator_call", "provider":lead.provider, "sessionMode":mode,
                 "model":model, "modelSource":model.map(|_| "configured"),
-                "thread":null, "turnId":null, "contextUsage":null,
-                "input":null, "cached":null, "output":null, "tokenSource":null,
+                "thread":initial_thread, "turnId":null, "contextUsage":null,
+                "input":null, "cached":null, "output":null,
+                "total":null, "thought":null, "cachedWrite":null, "tokenSource":null,
                 "promptBytes":{"system":args.system_prompt.map_or(0, str::len),
                     "prompt":args.prompt.len(), "schema":args.schema.map_or(0, str::len)}
             }),
@@ -77,7 +95,7 @@ impl Meter {
     }
 
     pub(super) fn with_thread(mut self, thread: Option<&str>) -> Self {
-        if let Some(thread) = thread {
+        if let Some(thread) = thread.filter(|s| !s.is_empty()) {
             self.call["thread"] = json!(thread);
         }
         self
@@ -85,7 +103,7 @@ impl Meter {
 
     fn observe_turn_identity(&mut self, event: &Value) {
         for key in ["thread", "turnId"] {
-            if event[key].is_string() {
+            if event[key].as_str().is_some_and(|s| !s.is_empty()) {
                 self.call[key] = event[key].clone();
             }
         }
@@ -102,12 +120,18 @@ impl Meter {
                 self.tools.clear();
                 self.has_activity = false;
                 self.call["promptBytes"] = json!({"correction":event["correctionBytes"]});
-                for key in ["input", "cached", "output", "contextUsage", "tokenSource"] {
+                for key in METER_COUNTERS {
+                    self.call[key] = Value::Null;
+                }
+                for key in ["contextUsage", "tokenSource", "turnId"] {
                     self.call[key] = Value::Null;
                 }
                 if let Some(obj) = self.call.as_object_mut() {
-                    obj.remove("inputIncludesCache");
-                    obj.remove("threadTotal");
+                    for key in METER_OPTIONAL_META {
+                        obj.remove(key);
+                    }
+                    obj.remove("noUsage");
+                    obj.remove("outcome");
                 }
                 return;
             }
@@ -137,33 +161,90 @@ impl Meter {
             }
             Some("context_usage") => {
                 self.observe_turn_identity(event);
-                let source = if self.call["provider"] == "codex" {
-                    "estimated"
-                } else {
-                    "reported"
-                };
-                self.call["contextUsage"] = json!({
-                    "used":event["used"], "size":event["size"], "source":source
+                let is_codex = self.call["provider"] == "codex";
+                let source = event["source"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(if is_codex { "estimated" } else { "reported" });
+                let mut ctx = json!({
+                    "used": event["used"],
+                    "size": event["size"],
+                    "source": source,
                 });
-                if event["threadTotal"].is_object() {
+                if let Some(origin) = event["origin"].as_str().filter(|s| !s.trim().is_empty()) {
+                    ctx["origin"] = json!(origin);
+                }
+                self.call["contextUsage"] = ctx;
+                if is_codex {
+                    if let Some(observed) = event
+                        .get("threadTotal")
+                        .and_then(CodexUsageCounters::from_json_value)
+                    {
+                        let merged = self
+                            .call
+                            .get("threadTotal")
+                            .and_then(CodexUsageCounters::from_json_value)
+                            .map_or(observed, |prev| prev.merge_baseline(observed));
+                        self.call["threadTotal"] = merged.to_json();
+                    }
+                } else if event["threadTotal"].is_object() {
                     self.call["threadTotal"] = event["threadTotal"].clone();
                 }
             }
             Some("usage" | "usage_partial") => {
                 self.observe_turn_identity(event);
-                self.call["tokenSource"] = if self.call["provider"] == "codex" {
+                let is_codex = self.call["provider"] == "codex";
+                self.call["tokenSource"] = if event["tokenSource"].is_string() {
+                    event["tokenSource"].clone()
+                } else if is_codex {
                     json!("thread_delta")
                 } else {
                     json!("response")
                 };
-                for key in COUNTERS {
-                    self.call[key] = json!(event[key].as_u64());
-                }
+                self.call["input"] = json!(event["input"].as_u64());
+                self.call["cached"] = json!(event["cached"].as_u64());
+                self.call["output"] = json!(event["output"].as_u64());
+                self.call["total"] = json!(event["total"].as_u64());
+                self.call["thought"] = json!(
+                    event["thought"]
+                        .as_u64()
+                        .or_else(|| event["reasoning"].as_u64())
+                );
+                self.call["cachedWrite"] = json!(event["cachedWrite"].as_u64());
                 if let Some(obj) = self.call.as_object_mut() {
-                    if let Some(flag) = event["inputIncludesCache"].as_bool() {
-                        obj.insert("inputIncludesCache".into(), json!(flag));
+                    obj.remove("usageSnapshot");
+                    if event["rawUsage"].is_object() {
+                        obj.insert("rawUsage".into(), event["rawUsage"].clone());
                     } else {
-                        obj.remove("inputIncludesCache");
+                        obj.remove("rawUsage");
+                    }
+                    for key in ["cacheInclusion", "totalSource"] {
+                        if let Some(val) = event[key].as_str() {
+                            obj.insert(key.into(), json!(val));
+                        } else {
+                            obj.remove(key);
+                        }
+                    }
+                    if !is_codex && event["total"].is_u64() && !obj.contains_key("totalSource") {
+                        obj.insert("totalSource".into(), json!("reported"));
+                    }
+                    for key in ["inputIncludesCache", "thoughtInOutput", "cachedWriteInInput"] {
+                        if let Some(flag) = event[key].as_bool() {
+                            obj.insert(key.into(), json!(flag));
+                        } else {
+                            obj.remove(key);
+                        }
+                    }
+                    if is_codex {
+                        let observed = event
+                            .get("threadTotal")
+                            .and_then(CodexUsageCounters::from_json_value)
+                            .unwrap_or_else(|| CodexUsageCounters::from_event(event));
+                        if observed.has_any() {
+                            obj.insert("threadTotal".into(), observed.to_json());
+                        }
+                    } else if event["threadTotal"].is_object() {
+                        obj.insert("threadTotal".into(), event["threadTotal"].clone());
                     }
                 }
                 return;
@@ -187,17 +268,14 @@ impl Meter {
         }
         if call["provider"] == "codex"
             && !has_usage_counts(&call)
-            && let Some(counts) = call
+            && let Some(totals) = call
                 .get("threadTotal")
-                .filter(|v| v.is_object())
-                .map(|thread_total| COUNTERS.map(|key| thread_total[key].as_u64()))
-                .filter(|counts| counts.iter().any(Option::is_some))
+                .and_then(CodexUsageCounters::from_json_value)
         {
-            for (key, value) in COUNTERS.into_iter().zip(counts) {
-                call[key] = json!(value);
-            }
+            totals.write_codex_fields(&mut call);
             call["tokenSource"] = json!("thread_delta_snapshot");
             call["usageSnapshot"] = json!(true);
+            call["rawUsage"] = totals.to_raw_codex_json();
         }
         if matches!(call["outcome"].as_str(), Some("cancelled" | "interrupted"))
             && !has_usage_counts(&call)
@@ -262,36 +340,57 @@ pub(super) fn record_call(
         }
     }
     if call["provider"] == "codex" {
-        let thread = call["thread"].as_str();
-        let turn = call["turnId"].as_str();
-        // Prefer an already recorded turn on replay, otherwise use the latest baseline.
-        let previous: Option<Value> = db
-            .query_row(
-                "SELECT event FROM timeline WHERE requirement=? AND task IS NULL
-             AND event->>'$.kind'='coordinator_call' AND event->>'$.provider'='codex'
-             AND event->>'$.thread'=? AND event->>'$.turnId' IS NOT NULL
-             ORDER BY (event->>'$.turnId'=?) DESC, id DESC LIMIT 1",
-                params![session, thread, turn],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(prev) = &previous
-            && prev["turnId"] == call["turnId"]
+        let thread = call["thread"].as_str().filter(|s| !s.is_empty());
+        let turn = call["turnId"].as_str().filter(|s| !s.is_empty());
+        let has_observed_usage = has_usage_counts(&call)
+            || call
+                .get("threadTotal")
+                .and_then(CodexUsageCounters::from_json_value)
+                .is_some();
+        let mut prev_baseline = CodexUsageCounters::default();
+        if let Some(thread) = thread
+            && (turn.is_some() || has_observed_usage)
         {
-            return Ok(());
-        }
-        let fresh =
-            previous.is_none() && matches!(call["sessionMode"].as_str(), Some("new" | "ephemeral"));
-        for key in COUNTERS {
-            let total = call[key].as_u64();
-            call["threadTotal"][key] = json!(total);
-            // A gap or rollback invalidates this delta only. Keep the new snapshot as the next baseline.
-            if !fresh {
-                let base = previous
-                    .as_ref()
-                    .and_then(|p| p["threadTotal"][key].as_u64());
-                call[key] = json!(total.zip(base).and_then(|(n, b)| n.checked_sub(b)));
+            let mut stmt = db.prepare_cached(
+                "SELECT event->>'$.turnId',
+                        CASE WHEN json_type(event, '$.threadTotal')='object'
+                             THEN event->>'$.threadTotal' END
+                 FROM timeline
+                 WHERE requirement=?1 AND task IS NULL
+                   AND event->>'$.kind'='coordinator_call'
+                   AND event->>'$.provider'='codex'
+                   AND event->>'$.thread'=?2
+                 ORDER BY id DESC",
+            )?;
+            let mut rows = stmt.query(params![session, thread])?;
+            while let Some(row) = rows.next()? {
+                if let Some(turn) = turn
+                    && row.get::<_, Option<String>>(0)?.as_deref() == Some(turn)
+                {
+                    return Ok(());
+                }
+                if has_observed_usage && !prev_baseline.has_all() {
+                    if let Some(raw) = row.get::<_, Option<String>>(1)?
+                        && let Some(counters) = CodexUsageCounters::from_json_str(&raw)
+                    {
+                        prev_baseline = prev_baseline.merge_older(counters);
+                    }
+                    if turn.is_none() && prev_baseline.has_all() {
+                        break;
+                    }
+                }
             }
+        }
+        if has_observed_usage {
+            let prev = prev_baseline.has_any().then_some(prev_baseline);
+            let baseline = if matches!(call["sessionMode"].as_str(), Some("new" | "ephemeral")) {
+                CodexBaseline::fresh(prev)
+            } else {
+                CodexBaseline::inherited(prev)
+            };
+            let _ = apply_codex_usage_delta(&mut call, baseline);
+        } else if let Some(obj) = call.as_object_mut() {
+            obj.remove("threadTotal");
         }
     }
     log(db, session, None, Some(token), &call)
@@ -348,14 +447,37 @@ pub(super) fn record_analysis(
             .filter(|first| calls.iter().all(|c| c[key] == first[key]))
             .map_or(Value::Null, |c| c[key].clone());
     }
-    if !calls.is_empty()
-        && calls
+    if !calls.is_empty() {
+        if calls
             .iter()
             .all(|c| c["inputIncludesCache"].as_bool() == Some(true))
-    {
-        summary["inputIncludesCache"] = json!(true);
+        {
+            summary["inputIncludesCache"] = json!(true);
+        }
+        for key in ["cacheInclusion", "totalSource"] {
+            if let Some(first) = calls[0][key].as_str()
+                && calls.iter().all(|c| c[key].as_str() == Some(first))
+            {
+                summary[key] = json!(first);
+            }
+        }
+        for key in ["thoughtInOutput", "cachedWriteInInput"] {
+            if let Some(first) = calls[0][key].as_bool()
+                && calls.iter().all(|c| c[key].as_bool() == Some(first))
+            {
+                summary[key] = json!(first);
+            }
+        }
     }
-    for key in ["input", "cached", "output", "toolCalls"] {
+    for key in [
+        "input",
+        "cached",
+        "output",
+        "total",
+        "thought",
+        "cachedWrite",
+        "toolCalls",
+    ] {
         let total = calls
             .iter()
             .try_fold(0u64, |n, c| n.checked_add(c[key].as_u64()?));
@@ -485,7 +607,7 @@ mod tests {
             let mixed = analysis(db, "s-usage", "tok-mixed")?.expect("mixed analysis exists");
             assert!(mixed.get("inputIncludesCache").is_none());
 
-            // 3. Codex call -> analysis must omit inputIncludesCache.
+            // 3. Codex call -> analysis propagates Codex inclusive metadata.
             let codex = AgentConfig {
                 provider: "codex".into(),
                 model: Some("gpt-5".into()),
@@ -505,7 +627,9 @@ mod tests {
             record_analysis(db, "s-usage", "tok-codex", 3, 50, "completed")?;
             let codex_summary =
                 analysis(db, "s-usage", "tok-codex")?.expect("codex analysis exists");
-            assert!(codex_summary.get("inputIncludesCache").is_none());
+            assert_eq!(codex_summary["inputIncludesCache"], json!(true));
+            assert_eq!(codex_summary["cacheInclusion"], json!("included"));
+            assert_eq!(codex_summary["thoughtInOutput"], json!(true));
 
             // 4. Empty calls -> analysis must omit inputIncludesCache.
             record_analysis(db, "s-usage", "tok-empty", 4, 10, "failed")?;

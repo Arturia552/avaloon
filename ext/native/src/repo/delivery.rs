@@ -360,7 +360,8 @@ impl Simplification {
         let commands = crate::validation::WorkerCommands::prepare(dir, base, cancel)?;
         let prompt =
             build_simplification_prompt(&[dir, root], base, head, commands.nsh_restrictions)?;
-        let mut capture = process::UsageCapture::from_agent_config(&agents.worker);
+        let mut capture =
+            process::UsageCapture::from_agent_config(&agents.worker).with_purpose("simplify");
         let run_res = st.agent.run_session(
             agents.worker,
             process::Invocation {
@@ -380,14 +381,14 @@ impl Simplification {
                 }
             },
         );
-        if capture.should_persist(run_res.is_ok(), cancel.is_cancelled()) {
-            let _ = st.write_silent(|db| {
-                for ev in capture.events() {
-                    log(db, &d.session, None, Some(&d.attempt), ev)?;
-                }
-                Ok(())
-            });
-        }
+        timeline::persist_usage_capture(
+            st,
+            &d.session,
+            &d.attempt,
+            &capture,
+            run_res.is_ok(),
+            cancel.is_cancelled(),
+        );
         run_res?;
         ensure!(
             git(&["rev-parse", "HEAD"])? == head,

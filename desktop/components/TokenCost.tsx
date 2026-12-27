@@ -1,52 +1,114 @@
 import {cleanup,computed,effect,signal,Storage,Text,View} from 'nsh';
 import {Action,AppInput,AppProgress,captionClass,chatType,layoutSpace,mobileMinimalCardSurface,tabular,typeClass,typeScale} from '../../shared/ui';
 
+export type TotalSource='reported'|'legacy_derived'|'mixed';
 export type TokenCostModel={
   provider:string|null;
   model:string|null;
   input:number|null;
   cached:number|null;
+  uncached?:number|null;
   output:number|null;
+  thought?:number|null;
+  cachedWrite?:number|null;
+  unincludedThought?:number|null;
+  knownThought?:number|null;
+  knownCachedWrite?:number|null;
   recorded?:boolean;
   records?:number;
+  missingRecords?:number;
+  snapshotRecords?:number;
+  ambiguousCacheRecords?:number;
+  legacyRecords?:number;
+  unrecoverableRawRecords?:number;
+  totalSource?:TotalSource|null;
 };
 
-export type TokenPrice={input:number;cached:number;output:number};
+export type TokenPrice={input:number;cached:number;output:number;cachedWrite?:number};
 export type TokenPrices=Record<string,TokenPrice>;
 const storageKey='token-prices-usd/v1';
 const decimal=/^(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i;
-const fields:{key:keyof TokenPrice;label:string}[]=[
+type BasePriceKey='input'|'cached'|'output';
+type PriceKey=BasePriceKey|'cachedWrite';
+const baseFields:{key:BasePriceKey;label:string}[]=[
   {key:'input',label:'普通输入'},
   {key:'cached',label:'缓存输入'},
   {key:'output',label:'输出'}
 ];
+const allFields:{key:PriceKey;label:string}[]=[...baseFields,{key:'cachedWrite',label:'缓存写入'}];
 
-function validPrice(price:TokenPrice|undefined){
-  return !!price && fields.every(({key})=>Number.isFinite(price[key]) && price[key]>=0);
+export function hasThoughtTokens(row?:{thought?:number|null;knownThought?:number|null}|null):boolean{
+  return !!row && ((row.thought!=null && row.thought>0) || (row.knownThought!=null && row.knownThought>0));
 }
 
-function validCount(value:number|null):value is number{
+export function hasCachedWriteTokens(row?:{cachedWrite?:number|null;knownCachedWrite?:number|null}|null):boolean{
+  return !!row && ((row.cachedWrite!=null && row.cachedWrite>0) || (row.knownCachedWrite!=null && row.knownCachedWrite>0));
+}
+
+function validPriceNumber(value:unknown):value is number{
+  return typeof value==='number' && Number.isFinite(value) && value>=0;
+}
+
+function validBasePrice(price:TokenPrice|undefined):price is TokenPrice{
+  return !!price && baseFields.every(({key})=>validPriceNumber(price[key]));
+}
+
+function validCount(value:number|null|undefined):value is number{
   return value!=null && Number.isSafeInteger(value) && value>=0;
 }
 
 export function estimateTokenCost(byModel:readonly TokenCostModel[],prices:TokenPrices){
-  const rows=byModel.map(({provider,model,input,cached,output,recorded,records})=>{
+  const rows=byModel.map(item=>{
+    const {
+      provider,model,input,cached,uncached,output,cachedWrite,unincludedThought,
+      recorded,records,missingRecords,snapshotRecords,ambiguousCacheRecords
+    }=item;
     const key=JSON.stringify([provider,model]);
     const label=(provider || '未知提供方')+' / '+(model || '未知模型');
     const editable=!!provider && !!model;
-    const price=editable && validPrice(prices[key])?prices[key]:undefined;
+    const price=editable && validBasePrice(prices[key])?prices[key]:undefined;
+    const hasCachedWrite=hasCachedWriteTokens(item);
+    const hasCachedWritePrice=!!price && validPriceNumber(price.cachedWrite);
     const issues:string[]=[];
     if(!editable)issues.push('提供方或模型缺失');
     else if(!price)issues.push('未配置单价');
+    else if(hasCachedWrite && !hasCachedWritePrice)issues.push('未配置缓存写入单价');
+
+    const hasGap=(missingRecords??0)>0
+      || (snapshotRecords??0)>0
+      || (ambiguousCacheRecords??0)>0;
+    const hasThought=hasThoughtTokens(item);
+    const thoughtIncomplete=unincludedThought===undefined?hasThought:!validCount(unincludedThought);
+    const extraThought=validCount(unincludedThought)?unincludedThought:0;
+
     let cost:number|null=null;
-    if(recorded===false || records===0 || !validCount(input) || !validCount(cached) || !validCount(output) || cached>input){
+    if(
+      recorded===false
+      || records===0
+      || hasGap
+      || !validCount(input)
+      || !validCount(cached)
+      || !validCount(output)
+      || !validCount(uncached)
+      || uncached!==input-cached
+      || ((cachedWrite!=null || hasCachedWrite) && !validCount(cachedWrite))
+    ){
       issues.push('用量不完整');
-    }else if(price){
-      const amount=((input-cached)*price.input+cached*price.cached+output*price.output)/1_000_000;
+    }else if(thoughtIncomplete){
+      issues.push(hasThought?'用量不完整（思考归属不明）':'用量不完整');
+    }else if(price && (!hasCachedWrite || hasCachedWritePrice)){
+      const writeTokens=hasCachedWrite && validCount(cachedWrite)?cachedWrite:0;
+      const writePrice=hasCachedWrite && validPriceNumber(price.cachedWrite)?price.cachedWrite:0;
+      const amount=(
+        uncached*price.input
+        + cached*price.cached
+        + writeTokens*writePrice
+        + (output+extraThought)*price.output
+      )/1_000_000;
       if(Number.isFinite(amount))cost=amount;
       else issues.push('费用超出范围');
     }
-    return {key,label,editable,price,cost,issue:issues.join(' / ')};
+    return {key,label,editable,needsCachedWrite:hasCachedWrite,price,cost,issue:issues.join(' / ')};
   });
   let total=0;
   for(const row of rows){
@@ -114,24 +176,45 @@ export function TokenCost(p:{
     <If when={prices()}>
       <Each of={estimate().rows} key={row=>row.key}>{row=>{
         const editing=signal(false);
-        const draft=signal({input:'',cached:'',output:''});
+        const draft=signal<Record<PriceKey,string>>({input:'',cached:'',output:'',cachedWrite:''});
         const error=signal('');
+        const activeFields=():{key:PriceKey;label:string}[]=>row().needsCachedWrite?allFields:baseFields;
         function edit(){
           const price=row().price;
-          draft.set({input:String(price?.input??''),cached:String(price?.cached??''),output:String(price?.output??'')});
+          draft.set({
+            input:String(price?.input??''),
+            cached:String(price?.cached??''),
+            output:String(price?.output??''),
+            cachedWrite:price && validPriceNumber(price.cachedWrite)?String(price.cachedWrite):''
+          });
           error.set('');
           editing.set(true);
         }
         async function save(){
           if(closed || saving())return;
           const values=draft();
+          const currentFields=activeFields();
           const next:TokenPrices={...prices()};
-          if(fields.every(({key})=>!values[key].trim())){
+          if(currentFields.every(({key})=>!values[key].trim())){
             delete next[row().key];
           }else{
-            const price={input:Number(values.input),cached:Number(values.cached),output:Number(values.output)};
-            if(!validPrice(price) || fields.some(({key})=>!decimal.test(values[key].trim()))){
-              error.set('三项单价均须非负，免费填 0');
+            const price:TokenPrice={
+              input:Number(values.input),
+              cached:Number(values.cached),
+              output:Number(values.output)
+            };
+            const existingPrice=row().price;
+            if(row().needsCachedWrite){
+              price.cachedWrite=Number(values.cachedWrite);
+            }else if(existingPrice && validPriceNumber(existingPrice.cachedWrite)){
+              price.cachedWrite=existingPrice.cachedWrite;
+            }
+            if(
+              currentFields.some(({key})=>!decimal.test(values[key].trim()))
+              || !validBasePrice(price)
+              || (price.cachedWrite!==undefined && !validPriceNumber(price.cachedWrite))
+            ){
+              error.set('各项单价均须非负，免费填 0');
               return;
             }
             next[row().key]=price;
@@ -159,9 +242,9 @@ export function TokenCost(p:{
             </If>
           </View>
           <If when={editing()}>
-            <Text class={captionClass}>每百万 Token 的美元单价仅存本机。清空三项后保存可移除单价。</Text>
+            <Text class={captionClass}>每百万 Token 的美元单价仅存本机。清空全部单价后保存可移除配置。</Text>
             <View class="flex-row flex-wrap gap-2">
-              <Each of={fields} key={field=>field.key}>{field=>
+              <Each of={activeFields()} key={field=>field.key}>{field=>
                 <View class="flex-1 gap-1" style={{minWidth:90}}>
                   <Text class={captionClass}>{field().label}</Text>
                   <AppInput autoCorrect={false} accessibilityLabel={row().label+' '+field().label+'单价'} readonly={saving()}

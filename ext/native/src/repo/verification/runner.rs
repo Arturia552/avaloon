@@ -1423,6 +1423,7 @@ where
                     st,
                     root,
                     s,
+                    run,
                     dir,
                     &failure,
                     &prior,

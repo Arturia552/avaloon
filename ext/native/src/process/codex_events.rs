@@ -1,5 +1,5 @@
 use super::{
-    command_error_tail,
+    CodexUsageCounters, command_error_tail,
     command_event::{CommandEvent, CommandOutcome, CommandOutputBuffer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -120,7 +120,7 @@ struct Stream {
 struct ContextUsageSnapshot {
     used: u64,
     size: u64,
-    thread_total: Option<[Option<u64>; 3]>,
+    thread_total: Option<CodexUsageCounters>,
 }
 
 pub(crate) struct CodexTurn<'a> {
@@ -134,7 +134,7 @@ pub(crate) struct CodexTurn<'a> {
     plan: String,
     answer: Option<(String, String)>,
     unphased: Option<(String, String)>,
-    usage: Option<[Option<u64>; 3]>,
+    usage: CodexUsageCounters,
     context_usage: Option<ContextUsageSnapshot>,
     received: bool,
     terminal: bool,
@@ -157,7 +157,7 @@ impl<'a> CodexTurn<'a> {
             plan: String::new(),
             answer: None,
             unphased: None,
-            usage: None,
+            usage: CodexUsageCounters::default(),
             context_usage: None,
             received: false,
             terminal: false,
@@ -243,14 +243,9 @@ impl<'a> CodexTurn<'a> {
             }
             "thread/tokenUsage/updated" => {
                 let usage = &p["tokenUsage"];
-                let total = &usage["total"];
-                let counts = [
-                    total["inputTokens"].as_u64(),
-                    total["cachedInputTokens"].as_u64(),
-                    total["outputTokens"].as_u64(),
-                ];
-                self.usage = Some(counts);
-                let thread_total = counts.iter().any(Option::is_some).then_some(counts);
+                let observed = CodexUsageCounters::from_codex_raw(&usage["total"]);
+                self.usage = self.usage.merge_baseline(observed);
+                let thread_total = self.usage.has_any().then_some(self.usage);
                 if let (Some(used), Some(size)) = (
                     usage["last"]["totalTokens"].as_u64(),
                     usage["modelContextWindow"].as_u64().filter(|n| *n > 0),
@@ -262,15 +257,17 @@ impl<'a> CodexTurn<'a> {
                     };
                     if self.context_usage != Some(snapshot) {
                         self.context_usage = Some(snapshot);
-                        let mut event = json!({"kind":"context_usage","used":used,"size":size});
-                        if let Some([input, cached, output]) = thread_total {
+                        let mut event = json!({
+                            "kind": "context_usage",
+                            "used": used,
+                            "size": size,
+                            "source": "estimated",
+                            "origin": "thread_token_usage",
+                        });
+                        if let Some(totals) = thread_total {
                             event["thread"] = json!(self.thread);
                             event["turnId"] = json!(self.turn);
-                            event["threadTotal"] = json!({
-                                "input": input,
-                                "cached": cached,
-                                "output": output,
-                            });
+                            event["threadTotal"] = totals.to_json();
                         }
                         emit(event);
                     }
@@ -329,21 +326,23 @@ impl<'a> CodexTurn<'a> {
                 emit(event.progress(&op, duration, Some(CommandOutcome::Cancelled)));
             }
         }
-        if let Some([input, cached, output]) = self.usage.take() {
+        let counts = std::mem::take(&mut self.usage);
+        if counts.has_any() {
             // Partial thread snapshots need a per-counter baseline before they can be logged.
-            let kind = if input.is_some() && cached.is_some() && output.is_some() {
+            let kind = if counts.has_core_counts() {
                 "usage"
             } else {
                 "usage_partial"
             };
-            emit(json!({
+            let mut event = json!({
                 "kind": kind,
                 "thread": self.thread,
                 "turnId": self.turn,
-                "input": input,
-                "cached": cached,
-                "output": output,
-            }));
+                "rawUsage": counts.to_raw_codex_json(),
+                "threadTotal": counts.to_json(),
+            });
+            counts.write_codex_fields(&mut event);
+            emit(event);
         }
         emit(json!({"kind":"turn_status","thread":self.thread,"turnId":self.turn,"status":status}));
     }

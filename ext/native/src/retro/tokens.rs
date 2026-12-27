@@ -7,25 +7,80 @@ enum RecordKind {
     Snapshot,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TotalSource {
+    Reported,
+    LegacyDerived,
+}
+
+#[derive(Default, Clone, Copy)]
+struct TotalSourceTracker {
+    reported: usize,
+    legacy_derived: usize,
+}
+
+impl TotalSourceTracker {
+    fn add(&mut self, source: Option<TotalSource>) {
+        match source {
+            Some(TotalSource::Reported) => self.reported += 1,
+            Some(TotalSource::LegacyDerived) => self.legacy_derived += 1,
+            None => {}
+        }
+    }
+
+    fn summary(self, total_overflow: bool) -> Option<&'static str> {
+        if total_overflow {
+            return None;
+        }
+        match (self.reported > 0, self.legacy_derived > 0) {
+            (true, false) => Some("reported"),
+            (false, true) => Some("legacy_derived"),
+            (true, true) => Some("mixed"),
+            (false, false) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TokenSample {
     input: Option<u64>,
     cached: Option<u64>,
+    uncached: Option<u64>,
     output: Option<u64>,
+    total: Option<u64>,
+    thought: Option<u64>,
+    cached_write: Option<u64>,
+    unincluded_thought: Option<u64>,
+    total_source: Option<TotalSource>,
     kind: RecordKind,
+    legacy_compat: bool,
+    unrecoverable_raw: bool,
+    ambiguous_cache: bool,
 }
 
 impl TokenSample {
     fn has_any(self) -> bool {
-        self.input.is_some() || self.cached.is_some() || self.output.is_some()
+        self.input.is_some()
+            || self.cached.is_some()
+            || self.output.is_some()
+            || self.total.is_some()
+            || self.thought.is_some()
+            || self.cached_write.is_some()
     }
+}
+
+struct NormalizedSample {
+    sample: TokenSample,
+    cache_inclusion: Option<&'static str>,
+    thought_in_output: Option<bool>,
+    cached_write_in_input: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordSource {
     CoordinatorCall { snapshot: bool },
     CoordinatorAnalysis,
-    Usage,
+    Usage { snapshot: bool },
     ContextSnapshot,
     Missing,
     CancelledNoUsage,
@@ -34,10 +89,12 @@ enum RecordSource {
 impl RecordSource {
     fn timeline_source(self) -> &'static str {
         match self {
-            Self::CoordinatorCall { snapshot: true } | Self::ContextSnapshot => "usage_snapshot",
+            Self::CoordinatorCall { snapshot: true }
+            | Self::Usage { snapshot: true }
+            | Self::ContextSnapshot => "usage_snapshot",
             Self::CoordinatorCall { snapshot: false } => "coordinator_call",
             Self::CoordinatorAnalysis => "coordinator_analysis",
-            Self::Usage => "usage",
+            Self::Usage { snapshot: false } => "usage",
             Self::Missing => "missing",
             Self::CancelledNoUsage => unreachable!("cancelled_no_usage is skipped before emission"),
         }
@@ -46,7 +103,9 @@ impl RecordSource {
     fn is_snapshot(self) -> bool {
         matches!(
             self,
-            Self::CoordinatorCall { snapshot: true } | Self::ContextSnapshot
+            Self::CoordinatorCall { snapshot: true }
+                | Self::Usage { snapshot: true }
+                | Self::ContextSnapshot
         )
     }
 }
@@ -112,9 +171,18 @@ struct Totals {
     records: usize,
     recorded_records: usize,
     snapshot_records: usize,
+    legacy_records: usize,
+    unrecoverable_raw_records: usize,
+    ambiguous_cache_records: usize,
     input: Counter,
     cached: Counter,
+    uncached: Counter,
     output: Counter,
+    total: Counter,
+    thought: Counter,
+    cached_write: Counter,
+    unincluded_thought: Counter,
+    total_source: TotalSourceTracker,
     paired: PairedCache,
 }
 
@@ -165,21 +233,26 @@ impl Totals {
                 self.snapshot_records += 1;
             }
         }
+        if sample.legacy_compat {
+            self.legacy_records += 1;
+        }
+        if sample.unrecoverable_raw {
+            self.unrecoverable_raw_records += 1;
+        }
+        if sample.ambiguous_cache {
+            self.ambiguous_cache_records += 1;
+        }
         self.input.add(sample.input);
         self.cached.add(sample.cached);
+        self.uncached.add(sample.uncached);
         self.output.add(sample.output);
-        self.paired.add(sample.input, sample.cached);
-    }
-
-    fn known_total(&self) -> Option<u64> {
-        if self.input.overflow || self.output.overflow {
-            return None;
-        }
-        match (self.input.known(), self.output.known()) {
-            (Some(i), Some(o)) => i.checked_add(o),
-            (Some(i), None) => Some(i),
-            (None, Some(o)) => Some(o),
-            (None, None) => None,
+        self.total.add(sample.total);
+        self.thought.add(sample.thought);
+        self.cached_write.add(sample.cached_write);
+        self.unincluded_thought.add(sample.unincluded_thought);
+        self.total_source.add(sample.total_source);
+        if sample.uncached.is_some() {
+            self.paired.add(sample.input, sample.cached);
         }
     }
 
@@ -187,26 +260,51 @@ impl Totals {
         let has_snapshot = self.snapshot_records > 0;
         let input = self.input.complete(self.records, has_snapshot);
         let cached = self.cached.complete(self.records, has_snapshot);
+        let uncached = self.uncached.complete(self.records, has_snapshot);
         let output = self.output.complete(self.records, has_snapshot);
+        let total = self.total.complete(self.records, has_snapshot);
+        let thought = self.thought.complete(self.records, has_snapshot);
+        let cached_write = self.cached_write.complete(self.records, has_snapshot);
+        let unincluded_thought = self.unincluded_thought.complete(self.records, has_snapshot);
+        let total_source = self.total_source.summary(self.total.overflow);
+        let cache_hit_rate = uncached
+            .and(input.zip(cached))
+            .and_then(|(i, c)| hit_rate(c, i));
+
         row["records"] = json!(self.records);
         row["recorded"] = json!(self.recorded());
         row["recordedRecords"] = json!(self.recorded_records);
         row["missingRecords"] = json!(self.records - self.recorded_records);
         row["snapshotRecords"] = json!(self.snapshot_records);
+        row["legacyRecords"] = json!(self.legacy_records);
+        row["unrecoverableRawRecords"] = json!(self.unrecoverable_raw_records);
+        row["ambiguousCacheRecords"] = json!(self.ambiguous_cache_records);
         row["input"] = json!(input);
         row["cached"] = json!(cached);
+        row["uncached"] = json!(uncached);
         row["output"] = json!(output);
-        row["total"] = json!(input.zip(output).and_then(|(i, o)| i.checked_add(o)));
-        row["uncached"] = json!(input.zip(cached).and_then(|(i, c)| i.checked_sub(c)));
-        row["cacheHitRate"] = json!(input.zip(cached).and_then(|(i, c)| hit_rate(c, i)));
+        row["total"] = json!(total);
+        row["thought"] = json!(thought);
+        row["cachedWrite"] = json!(cached_write);
+        row["unincludedThought"] = json!(unincluded_thought);
+        row["cacheHitRate"] = json!(cache_hit_rate);
+        row["totalSource"] = json!(total_source);
         row["pairedCacheHitRate"] = json!(self.paired.hit_rate());
         row["knownInput"] = json!(self.input.known());
         row["knownCached"] = json!(self.cached.known());
+        row["knownUncached"] = json!(self.uncached.known());
         row["knownOutput"] = json!(self.output.known());
-        row["knownTotal"] = json!(self.known_total());
+        row["knownTotal"] = json!(self.total.known());
+        row["knownThought"] = json!(self.thought.known());
+        row["knownCachedWrite"] = json!(self.cached_write.known());
+        row["knownUnincludedThought"] = json!(self.unincluded_thought.known());
         row["inputRecords"] = json!(self.input.present);
         row["cachedRecords"] = json!(self.cached.present);
+        row["uncachedRecords"] = json!(self.uncached.present);
         row["outputRecords"] = json!(self.output.present);
+        row["totalRecords"] = json!(self.total.present);
+        row["thoughtRecords"] = json!(self.thought.present);
+        row["cachedWriteRecords"] = json!(self.cached_write.present);
         row
     }
 }
@@ -283,6 +381,54 @@ fn context_usage_snapshot(event: &Value) -> Option<&Value> {
         .filter(|v| v.is_object() && crate::process::has_usage_counts(v))
 }
 
+fn is_usage_command_context(row: &Value) -> bool {
+    let ev = &row["event"];
+    if ev["kind"] != "context_usage" {
+        return false;
+    }
+    if ev["origin"].as_str() == Some("usage_command") {
+        return true;
+    }
+    let provider = ev["provider"].as_str().or(row["provider"].as_str());
+    ev["origin"].is_null()
+        && provider != Some("codex")
+        && ev["turnId"].is_null()
+        && context_usage_snapshot(ev).is_none()
+        && ev["threadTotal"].is_object()
+        && ev["threadTotal"]["total"].is_u64()
+        && ev["threadTotal"]["input"].is_null()
+        && ev["threadTotal"]["output"].is_null()
+}
+
+const THREAD_TOTAL_FIELDS: [(&str, &str); 6] = [
+    ("input", "input"),
+    ("cached", "cached"),
+    ("output", "output"),
+    ("thought", "thought"),
+    ("reasoning", "thought"),
+    ("total", "total"),
+];
+
+fn has_thread_total(event: &Value) -> bool {
+    event
+        .get("threadTotal")
+        .filter(|v| v.is_object())
+        .is_some_and(|raw| THREAD_TOTAL_FIELDS.iter().any(|(src, _)| raw[src].is_u64()))
+}
+
+fn thread_total_snapshot(event: &Value) -> Option<Value> {
+    let raw = event.get("threadTotal").filter(|v| v.is_object())?;
+    let mut out = serde_json::Map::new();
+    for (src, dst) in THREAD_TOTAL_FIELDS {
+        if !out.contains_key(dst)
+            && let Some(n) = raw[src].as_u64()
+        {
+            out.insert(dst.into(), json!(n));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
 fn is_auxiliary_usage(row: &Value) -> bool {
     matches!(
         row["event"]["purpose"].as_str(),
@@ -290,9 +436,15 @@ fn is_auxiliary_usage(row: &Value) -> bool {
     )
 }
 
+fn event_turn_key(ev: &Value) -> Option<(&str, &str)> {
+    Some((
+        ev["thread"].as_str().filter(|s| !s.is_empty())?,
+        ev["turnId"].as_str().filter(|s| !s.is_empty())?,
+    ))
+}
+
 fn row_turn_key(row: &Value) -> Option<(&str, &str)> {
-    let ev = &row["event"];
-    Some((ev["thread"].as_str()?, ev["turnId"].as_str()?))
+    event_turn_key(&row["event"])
 }
 
 fn is_non_antigravity_usage(row: &Value) -> bool {
@@ -322,8 +474,15 @@ struct Attempt<'a> {
     call: Option<&'a Value>,
     call_count: usize,
     non_aux_usages: Vec<&'a Value>,
+    aux_usages: Vec<&'a Value>,
     analysis: Option<&'a Value>,
+    /// Turn-scoped `context_usage` (excludes `/usage` refreshes).
     context: Option<&'a Value>,
+    /// Latest `context_usage` of any origin (including `/usage`) for display and `threadTotal`.
+    latest_context: Option<&'a Value>,
+    /// Latest snapshot `context_usage` per distinct `(thread, turnId)` so earlier interrupted turns are not lost.
+    snapshot_by_turn: HashMap<(&'a str, &'a str), &'a Value>,
+    uncovered_snapshot_ids: HashSet<i64>,
     context_covering_usage: Option<&'a Value>,
     turn: Option<&'a Value>,
     worker_anchor: Option<&'a Value>,
@@ -334,7 +493,10 @@ impl<'a> Attempt<'a> {
     fn observe(&mut self, row: &'a Value) {
         let ev = &row["event"];
         let kind = ev["kind"].as_str();
-        if row["provider"].is_string() && !(kind == Some("usage") && is_auxiliary_usage(row)) {
+        if row["provider"].is_string()
+            && !(kind == Some("usage") && is_auxiliary_usage(row))
+            && !is_usage_command_context(row)
+        {
             self.worker_anchor = Some(row);
         }
         if crate::process::is_activity_event(ev) {
@@ -346,23 +508,66 @@ impl<'a> Attempt<'a> {
                 self.call_count += 1;
             }
             Some("coordinator_analysis") if row["task"].is_null() => self.analysis = Some(row),
-            Some("usage") if !is_auxiliary_usage(row) => self.non_aux_usages.push(row),
-            Some("context_usage") => self.context = Some(row),
+            Some("usage") => {
+                if is_auxiliary_usage(row) {
+                    self.aux_usages.push(row);
+                } else {
+                    self.non_aux_usages.push(row);
+                }
+            }
+            Some("context_usage") => {
+                self.latest_context = Some(row);
+                if !is_usage_command_context(row) {
+                    self.context = Some(row);
+                    if context_usage_snapshot(ev).is_some()
+                        && let Some(turn_key) = row_turn_key(row)
+                    {
+                        self.snapshot_by_turn.insert(turn_key, row);
+                    }
+                }
+            }
             Some("turn_status") => self.turn = Some(row),
             _ => {}
         }
     }
 
     fn finalize_context_coverage(&mut self) {
-        if self.call.is_none()
-            && let Some(ctx) = self.context
-        {
-            self.context_covering_usage = self
-                .non_aux_usages
-                .iter()
-                .rev()
-                .copied()
-                .find(|u| usage_covers_context(u, ctx));
+        if self.call.is_none() {
+            if let Some(ctx) = self.context {
+                self.context_covering_usage = self
+                    .non_aux_usages
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|u| usage_covers_context(u, ctx));
+            }
+            if !self.snapshot_by_turn.is_empty() {
+                let mut covered_turns = HashSet::new();
+                let mut max_unkeyed_non_agy_id: Option<i64> = None;
+                for &u in self.non_aux_usages.iter().chain(self.aux_usages.iter()) {
+                    if let Some(key) = row_turn_key(u) {
+                        covered_turns.insert(key);
+                    }
+                    if u["event"]["turnId"].is_null()
+                        && is_non_antigravity_usage(u)
+                        && let Some(u_id) = u["id"].as_i64()
+                    {
+                        max_unkeyed_non_agy_id =
+                            Some(max_unkeyed_non_agy_id.map_or(u_id, |m| m.max(u_id)));
+                    }
+                }
+                for (&turn_key, &ctx) in &self.snapshot_by_turn {
+                    let covered = covered_turns.contains(&turn_key)
+                        || max_unkeyed_non_agy_id
+                            .zip(ctx["id"].as_i64())
+                            .is_some_and(|(u_id, c_id)| u_id >= c_id);
+                    if !covered
+                        && let Some(id) = ctx["id"].as_i64()
+                    {
+                        self.uncovered_snapshot_ids.insert(id);
+                    }
+                }
+            }
         }
     }
 
@@ -374,6 +579,7 @@ impl<'a> Attempt<'a> {
         self.call.is_some()
             || self.has_main_usage()
             || self.analysis.is_some()
+            || !self.uncovered_snapshot_ids.is_empty()
             || self
                 .context
                 .is_some_and(|r| context_usage_snapshot(&r["event"]).is_some())
@@ -412,7 +618,10 @@ impl<'a> Attempt<'a> {
             });
         }
         if kind == "usage" {
-            return Some(RecordSource::Usage);
+            return Some(RecordSource::Usage {
+                snapshot: row["event"]["usageSnapshot"] == true
+                    && crate::process::has_usage_counts(&row["event"]),
+            });
         }
         if let Some(summary) = self.analysis {
             return (!self.has_main_usage() && !attempt_has_call && summary["id"] == row["id"])
@@ -427,6 +636,13 @@ impl<'a> Attempt<'a> {
             } else {
                 RecordSource::Missing
             });
+        }
+        if kind == "context_usage"
+            && row["id"]
+                .as_i64()
+                .is_some_and(|id| self.uncovered_snapshot_ids.contains(&id))
+        {
+            return Some(RecordSource::ContextSnapshot);
         }
         if let Some(turn) = self.turn
             && turn["id"] == row["id"]
@@ -447,6 +663,66 @@ impl<'a> Attempt<'a> {
         }
         None
     }
+
+    fn effective_turn_event<'b>(&self, row: &'b Value, classified: RecordSource) -> &'b Value
+    where
+        'a: 'b,
+    {
+        let e = &row["event"];
+        // Only borrow a single sibling Codex turn_status when the attempt segment has one main usage.
+        if matches!(classified, RecordSource::Usage { .. })
+            && row["attempt"].is_string()
+            && !is_auxiliary_usage(row)
+            && self.non_aux_usages.len() == 1
+            && e["turnId"].is_null()
+            && is_non_antigravity_usage(row)
+        {
+            self.turn.map_or(e, |r| &r["event"])
+        } else {
+            e
+        }
+    }
+
+    fn fallback_context_row(
+        &self,
+        row: &Value,
+        classified: RecordSource,
+        include_usage_command: bool,
+    ) -> Option<&'a Value> {
+        if matches!(classified, RecordSource::Usage { .. }) {
+            if self
+                .context_covering_usage
+                .is_some_and(|u| u["id"] == row["id"])
+            {
+                return self.context;
+            }
+            if include_usage_command
+                && self.context.is_none()
+                && self.non_aux_usages.last().is_some_and(|u| u["id"] == row["id"])
+            {
+                return self.latest_context;
+            }
+            return None;
+        }
+        let e = &row["event"];
+        if (include_usage_command && classified == RecordSource::Missing)
+            || e["kind"] == "turn_status"
+            || (matches!(classified, RecordSource::CoordinatorCall { .. })
+                && e.get("contextUsage").is_some())
+            || (self.turn.is_none() && self.call.is_some_and(|r| r["id"] != row["id"]))
+        {
+            return None;
+        }
+        if include_usage_command {
+            self.latest_context
+        } else {
+            self.context
+        }
+    }
+}
+
+fn has_context_usage(event: &Value) -> bool {
+    event["used"].is_u64() && event["size"].as_u64().is_some_and(|n| n > 0)
 }
 
 fn context_usage(event: &Value, provider: Option<&str>) -> Option<Value> {
@@ -464,34 +740,193 @@ fn groups<K>(map: BTreeMap<K, Totals>, key: impl Fn(K) -> Value) -> Vec<Value> {
     map.into_iter().map(|(k, v)| v.fields(key(k))).collect()
 }
 
-fn normalize_counts(
+fn normalize_sample(
     usage: &Value,
     source: &str,
     provider: Option<&str>,
     token_source: Option<&str>,
-) -> (Option<u64>, Option<u64>, Option<u64>) {
+    kind: RecordKind,
+) -> NormalizedSample {
+    if source == "missing" || usage.is_null() {
+        return NormalizedSample {
+            sample: TokenSample {
+                input: None,
+                cached: None,
+                uncached: None,
+                output: None,
+                total: None,
+                thought: None,
+                cached_write: None,
+                unincluded_thought: None,
+                total_source: None,
+                kind,
+                legacy_compat: false,
+                unrecoverable_raw: false,
+                ambiguous_cache: false,
+            },
+            cache_inclusion: None,
+            thought_in_output: None,
+            cached_write_in_input: None,
+        };
+    }
+
     let raw_input = usage["input"].as_u64();
     let raw_cached = usage["cached"].as_u64();
     let output = usage["output"].as_u64();
-    let legacy_antigravity = source != "missing"
-        && source != "usage_snapshot"
-        && (provider == Some("antigravity")
-            || (provider.is_none() && token_source == Some("response")))
-        && usage["inputIncludesCache"].as_bool() != Some(true);
-    let (input, cached) = if legacy_antigravity {
+    let reported_total = usage["total"].as_u64();
+    let thought = usage["thought"]
+        .as_u64()
+        .or_else(|| usage["reasoning"].as_u64());
+    let cached_write = usage["cachedWrite"].as_u64();
+    let explicit_cache_inclusion = match usage["cacheInclusion"].as_str() {
+        Some("included") => Some("included"),
+        Some("excluded") => Some("excluded"),
+        Some("unknown") => Some("unknown"),
+        _ => None,
+    };
+    let explicit_input_includes_cache = usage["inputIncludesCache"].as_bool();
+    let has_raw_usage = usage.get("rawUsage").is_some_and(Value::is_object);
+
+    let is_codex = provider == Some("codex")
+        || matches!(token_source, Some("thread_delta" | "thread_delta_snapshot"));
+    let is_antigravity = provider == Some("antigravity")
+        || (provider.is_none() && token_source == Some("response"));
+
+    let legacy_antigravity = source != "usage_snapshot"
+        && is_antigravity
+        && explicit_cache_inclusion.is_none()
+        && explicit_input_includes_cache != Some(true);
+
+    let raw_input_present_in_raw = usage
+        .get("rawUsage")
+        .is_some_and(|raw| raw["inputTokens"].is_u64());
+    let ambiguous_cache = explicit_cache_inclusion == Some("unknown")
+        && raw_cached.is_some()
+        && (raw_input.is_some() || raw_input_present_in_raw);
+
+    let (input, cached, uncached, cache_inclusion) = if explicit_cache_inclusion == Some("unknown") {
+        if ambiguous_cache {
+            (None, raw_cached, None, Some("unknown"))
+        } else {
+            (raw_input, raw_cached, None, Some("unknown"))
+        }
+    } else if legacy_antigravity {
         match (raw_input, raw_cached) {
-            (Some(raw_input), Some(raw_cached)) => {
-                (raw_input.checked_add(raw_cached), Some(raw_cached))
+            (Some(ri), Some(rc)) => {
+                let norm_input = ri.checked_add(rc);
+                (
+                    norm_input,
+                    Some(rc),
+                    norm_input.and(Some(ri)),
+                    Some("excluded"),
+                )
             }
-            (raw_input, raw_cached) => (raw_input, raw_cached),
+            (ri, rc) => (ri, rc, None, Some("unknown")),
         }
     } else {
-        (
-            raw_input,
-            raw_cached.filter(|&n| raw_input.is_none_or(|i| n <= i)),
-        )
+        let valid_cached = raw_cached.filter(|&c| raw_input.is_none_or(|i| c <= i));
+        let uncached = raw_input.zip(valid_cached).and_then(|(i, c)| i.checked_sub(c));
+        let inclusion = explicit_cache_inclusion.or_else(|| {
+            if is_codex || explicit_input_includes_cache == Some(true) {
+                Some("included")
+            } else {
+                None
+            }
+        });
+        (raw_input, valid_cached, uncached, inclusion)
     };
-    (input, cached, output)
+
+    let thought_in_output = usage["thoughtInOutput"]
+        .as_bool()
+        .or_else(|| (is_codex && thought.is_some()).then_some(true));
+    let cached_write_in_input = usage["cachedWriteInInput"].as_bool();
+
+    let has_modern_total_field = has_raw_usage
+        || usage
+            .get("threadTotal")
+            .is_some_and(|tt| tt["total"].is_u64());
+    let can_legacy_derive_total = !has_modern_total_field
+        && !ambiguous_cache
+        && explicit_cache_inclusion != Some("unknown")
+        && !(source == "coordinator_analysis" && explicit_cache_inclusion.is_some());
+
+    let (total, total_source) = if let Some(t) = reported_total {
+        let ts = match usage["totalSource"].as_str() {
+            Some("legacy_derived") => TotalSource::LegacyDerived,
+            _ => TotalSource::Reported,
+        };
+        (Some(t), Some(ts))
+    } else if can_legacy_derive_total {
+        let blocks_derivation = (thought.is_some_and(|t| t > 0) && thought_in_output != Some(true))
+            || (cached_write.is_some_and(|c| c > 0) && cached_write_in_input != Some(true));
+        if blocks_derivation {
+            (None, None)
+        } else {
+            let derived = input.zip(output).and_then(|(i, o)| i.checked_add(o));
+            (derived, derived.map(|_| TotalSource::LegacyDerived))
+        }
+    } else {
+        (None, None)
+    };
+
+    let has_any = input.is_some()
+        || cached.is_some()
+        || output.is_some()
+        || total.is_some()
+        || thought.is_some()
+        || cached_write.is_some();
+
+    let unincluded_thought = if !has_any {
+        None
+    } else {
+        match thought {
+            Some(0) => Some(0),
+            Some(t) => match thought_in_output {
+                Some(true) => Some(0),
+                Some(false) => Some(t),
+                None => None,
+            },
+            None => {
+                let exact_io_total = reported_total.is_some()
+                    && input.zip(output).and_then(|(i, o)| i.checked_add(o)) == reported_total;
+                if is_codex || thought_in_output == Some(true) || has_raw_usage || exact_io_total {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    let legacy_compat = has_any
+        && (total_source == Some(TotalSource::LegacyDerived)
+            || legacy_antigravity
+            || (reported_total.is_none()
+                && !has_raw_usage
+                && explicit_cache_inclusion.is_none()));
+    let unrecoverable_raw =
+        has_any && (legacy_compat || ambiguous_cache || reported_total.is_none());
+
+    NormalizedSample {
+        sample: TokenSample {
+            input,
+            cached,
+            uncached,
+            output,
+            total,
+            thought,
+            cached_write,
+            unincluded_thought,
+            total_source,
+            kind,
+            legacy_compat,
+            unrecoverable_raw,
+            ambiguous_cache,
+        },
+        cache_inclusion,
+        thought_in_output,
+        cached_write_in_input,
+    }
 }
 
 fn key(row: &Value) -> (Option<&str>, Option<&str>) {
@@ -505,7 +940,7 @@ fn is_coordinator_capsule_call(event: &Value) -> bool {
 
 fn inline_rollover_tokens(event: &Value) -> Option<&Value> {
     let inline = event.get("tokens").filter(|v| v.is_object()).unwrap_or(event);
-    (inline["input"].is_u64() || inline["output"].is_u64()).then_some(inline)
+    crate::process::has_usage_counts(inline).then_some(inline)
 }
 
 #[derive(Clone, Copy)]
@@ -526,6 +961,102 @@ pub(super) struct TokenCollection {
     pub(super) fork_count: usize,
 }
 
+struct TimelineEntry<'a> {
+    at: &'a Value,
+    role: &'static str,
+    task: Option<&'a str>,
+    attempt: Option<&'a str>,
+    provider: Option<&'a str>,
+    model: Option<&'a str>,
+    source: &'static str,
+    token_source: Option<&'a str>,
+    normalized: NormalizedSample,
+    context: Option<Value>,
+    thread_total: Option<Value>,
+}
+
+type RunEntry = (Totals, Option<Value>, Option<Value>);
+
+struct SampleCollector<'a> {
+    task_workspaces: &'a HashMap<String, &'static str>,
+    origin: i64,
+    summary: Totals,
+    roles: BTreeMap<&'static str, Totals>,
+    tasks: BTreeMap<&'a str, Totals>,
+    runs: BTreeMap<(&'static str, Option<&'a str>, Option<&'a str>), RunEntry>,
+    models: BTreeMap<(Option<&'a str>, Option<&'a str>), Totals>,
+    workspace_buckets: BTreeMap<&'static str, ModelBucket<'a>>,
+    timeline: Vec<Value>,
+}
+
+impl<'a> SampleCollector<'a> {
+    fn new(task_workspaces: &'a HashMap<String, &'static str>, origin: i64) -> Self {
+        Self {
+            task_workspaces,
+            origin,
+            summary: Totals::default(),
+            roles: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            models: BTreeMap::new(),
+            workspace_buckets: BTreeMap::new(),
+            timeline: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, entry: TimelineEntry<'a>) {
+        let sample = entry.normalized.sample;
+        let (run_totals, latest_context, latest_thread_total) = self
+            .runs
+            .entry((entry.role, entry.task, entry.attempt))
+            .or_default();
+        let mut point = Totals::default();
+        for totals in [
+            &mut self.summary,
+            self.roles.entry(entry.role).or_default(),
+            run_totals,
+            self.models
+                .entry((entry.provider, entry.model))
+                .or_default(),
+            &mut point,
+        ] {
+            totals.add(sample);
+        }
+        if let Some(task) = entry.task {
+            self.tasks.entry(task).or_default().add(sample);
+            let ws = self.task_workspaces.get(task).copied().unwrap_or("worktree");
+            self.workspace_buckets
+                .entry(ws)
+                .or_default()
+                .add(entry.provider, entry.model, sample);
+        }
+        self.timeline.push(point.fields(json!({
+            "at": entry.at,
+            "offsetMs": entry.at.as_i64().map(|at| (at - self.origin).max(0)),
+            "role": entry.role,
+            "taskId": entry.task,
+            "attempt": entry.attempt,
+            "provider": entry.provider,
+            "model": entry.model,
+            "source": entry.source,
+            "tokenSource": entry.token_source,
+            "cacheInclusion": entry.normalized.cache_inclusion,
+            "thoughtInOutput": entry.normalized.thought_in_output,
+            "cachedWriteInInput": entry.normalized.cached_write_in_input,
+            "legacyCompat": sample.legacy_compat,
+            "unrecoverableRaw": sample.unrecoverable_raw,
+            "contextUsage": entry.context,
+            "threadTotal": entry.thread_total
+        })));
+        if entry.context.is_some() {
+            *latest_context = entry.context;
+        }
+        if entry.thread_total.is_some() {
+            *latest_thread_total = entry.thread_total;
+        }
+    }
+}
+
 pub(super) fn collect(
     rows: &[Value],
     titles: &HashMap<String, String>,
@@ -533,11 +1064,14 @@ pub(super) fn collect(
     builds: &HashSet<String>,
     origin: i64,
 ) -> TokenCollection {
+    type AttemptMeta<'a> = (Option<(&'a Value, Option<&'a str>)>, Option<&'a Value>);
+
     let mut attempt_segments: HashMap<(Option<&str>, Option<&str>), (usize, Option<RolloverTrigger>)> =
         HashMap::new();
     let mut fork_active_by_attempt: HashMap<(Option<&str>, Option<&str>), bool> = HashMap::new();
     let mut attempts_with_coord_rollover: HashSet<(Option<&str>, Option<&str>)> = HashSet::new();
     let mut attempts_with_inline_records: HashSet<(Option<&str>, Option<&str>)> = HashSet::new();
+    let mut attempt_meta: HashMap<(Option<&str>, Option<&str>), AttemptMeta<'_>> = HashMap::new();
     let mut row_segments: Vec<RowSegment> = Vec::with_capacity(rows.len());
     let mut attempts = HashMap::<(Option<&str>, Option<&str>, usize), Attempt>::new();
     let mut fork_count = 0_usize;
@@ -546,6 +1080,29 @@ pub(super) fn collect(
         let k = key(row);
         let ev = &row["event"];
         let kind = ev["kind"].as_str();
+        if !(kind == Some("usage") && is_auxiliary_usage(row)) {
+            let ctx_src = if kind == Some("context_usage") {
+                ev
+            } else {
+                &ev["contextUsage"]
+            };
+            let ctx_ref = has_context_usage(ctx_src)
+                .then(|| (ctx_src, ev["provider"].as_str().or(row["provider"].as_str())));
+            let tt_ref = if has_thread_total(ev) {
+                Some(ev)
+            } else {
+                ev.get("tokens").filter(|t| has_thread_total(t))
+            };
+            if ctx_ref.is_some() || tt_ref.is_some() {
+                let entry = attempt_meta.entry(k).or_default();
+                if ctx_ref.is_some() {
+                    entry.0 = ctx_ref;
+                }
+                if tt_ref.is_some() {
+                    entry.1 = tt_ref;
+                }
+            }
+        }
         if matches!(
             kind,
             Some("worker_context_rollover" | "coordinator_context_rollover")
@@ -601,19 +1158,46 @@ pub(super) fn collect(
         }
     }
 
-    let mut summary = Totals::default();
-    let mut paired_input = 0_u64;
-    let mut paired_cached = 0_u64;
-    let mut roles = BTreeMap::<_, Totals>::new();
-    let mut tasks = BTreeMap::<_, Totals>::new();
-    let mut runs = BTreeMap::<_, (Totals, Option<Value>)>::new();
-    let mut models = BTreeMap::<_, Totals>::new();
-    let mut workspace_buckets = BTreeMap::<&'static str, ModelBucket<'_>>::new();
+    // Pre-collect final Codex `(thread, turnId)` keys so final records always take priority over snapshots.
+    let mut final_turns: HashSet<(&str, &str)> = HashSet::new();
+    for (row, &row_seg) in rows.iter().zip(row_segments.iter()) {
+        if !matches!(
+            row["event"]["kind"].as_str(),
+            Some("coordinator_call" | "usage" | "coordinator_analysis")
+        ) {
+            continue;
+        }
+        let (task, attempt) = key(row);
+        let Some(run) = attempts.get(&(task, attempt, row_seg.seg)) else {
+            continue;
+        };
+        let Some(classified) = run.source(
+            row,
+            attempts_with_main_records.contains(&(task, attempt)),
+            attempts_with_call.contains(&(task, attempt)),
+        ) else {
+            continue;
+        };
+        if classified.is_snapshot()
+            || matches!(
+                classified,
+                RecordSource::Missing | RecordSource::CancelledNoUsage
+            )
+            || !crate::process::has_usage_counts(&row["event"])
+        {
+            continue;
+        }
+        let turn = run.effective_turn_event(row, classified);
+        if let Some(turn_key) = event_turn_key(turn) {
+            final_turns.insert(turn_key);
+        }
+    }
+
+    let mut collector = SampleCollector::new(task_workspaces, origin);
     let mut rollover_buckets = RolloverBuckets::default();
     let mut fork_bucket = ModelBucket::default();
     let mut legacy_coordinator_capsule_count = 0_usize;
     let mut cancelled_no_usage_records = 0_usize;
-    let mut timeline = Vec::new();
     let mut turns = HashSet::new();
 
     for (row, &row_seg) in rows.iter().zip(row_segments.iter()) {
@@ -646,50 +1230,50 @@ pub(super) fn collect(
                     .or_else(|| inline["model"].as_str())
                     .or(row["model"].as_str())
                     .filter(|m| !m.is_empty() && *m != "default");
-                let (input, cached, output) =
-                    normalize_counts(inline, "worker_context_rollover", provider, token_source);
-                let sample = TokenSample {
-                    input,
-                    cached,
-                    output,
-                    kind: RecordKind::Final,
+                let inline_snapshot = inline["usageSnapshot"] == true || e["usageSnapshot"] == true;
+                let inline_source = if inline_snapshot {
+                    "usage_snapshot"
+                } else {
+                    "worker_context_rollover"
                 };
-                if let (Some(i), Some(c)) = (input, cached) {
-                    paired_input = paired_input.saturating_add(i);
-                    paired_cached = paired_cached.saturating_add(c);
-                }
-                let (run_totals, _) = runs.entry((role, task, attempt)).or_default();
-                let mut point = Totals::default();
-                for totals in [
-                    &mut summary,
-                    roles.entry(role).or_default(),
-                    run_totals,
-                    models.entry((provider, model)).or_default(),
-                    &mut point,
-                ] {
-                    totals.add(sample);
-                }
-                let workspace = task.map(|id| task_workspaces.get(id).copied().unwrap_or("worktree"));
-                if let Some(task) = task {
-                    tasks.entry(task).or_default().add(sample);
-                }
-                if let Some(ws) = workspace {
-                    workspace_buckets
-                        .entry(ws)
-                        .or_default()
-                        .add(provider, model, sample);
-                }
+                let token_source = if inline_snapshot {
+                    Some("thread_delta_snapshot")
+                } else {
+                    token_source
+                };
+                let normalized = normalize_sample(
+                    inline,
+                    inline_source,
+                    provider,
+                    token_source,
+                    if inline_snapshot {
+                        RecordKind::Snapshot
+                    } else {
+                        RecordKind::Final
+                    },
+                );
+                let sample = normalized.sample;
+                let thread_total =
+                    thread_total_snapshot(inline).or_else(|| thread_total_snapshot(e));
                 rollover_buckets.add(
                     row_seg.rollover_trigger.unwrap_or(RolloverTrigger::Proactive),
                     provider,
                     model,
                     sample,
                 );
-                timeline.push(point.fields(json!({
-                    "at":row["at"], "offsetMs":row["at"].as_i64().map(|at| (at-origin).max(0)),
-                    "role":role, "taskId":task, "attempt":attempt, "provider":provider, "model":model,
-                    "source":"worker_context_rollover", "tokenSource":token_source, "contextUsage":Value::Null
-                })));
+                collector.record(TimelineEntry {
+                    at: &row["at"],
+                    role,
+                    task,
+                    attempt,
+                    provider,
+                    model,
+                    source: inline_source,
+                    token_source,
+                    normalized,
+                    context: None,
+                    thread_total,
+                });
             }
             continue;
         }
@@ -721,48 +1305,36 @@ pub(super) fn collect(
         let run_provider = row["provider"].as_str();
         let explicit_provider = e["provider"].as_str().or(run_provider);
         let explicit_token_source = e["tokenSource"].as_str();
-
-        // Local Codex emits one final usage before turn_status. ACP responses can have equal counts.
-        // Do not borrow a sibling Codex turn_status for Antigravity/response or auxiliary usage.
-        let turn = if classified == RecordSource::Usage
-            && attempt.is_some()
-            && !is_auxiliary_usage(row)
-            && e["turnId"].is_null()
-            && is_non_antigravity_usage(row)
-        {
-            run.turn.map_or(e, |r| &r["event"])
-        } else {
-            e
-        };
+        let turn = run.effective_turn_event(row, classified);
 
         let provider = explicit_provider.or_else(|| turn["turnId"].is_string().then_some("codex"));
-        let context = if e["kind"] == "context_usage" {
+        let usage = match classified {
+            RecordSource::Missing => &Value::Null,
+            RecordSource::ContextSnapshot => context_usage_snapshot(e).unwrap_or(&Value::Null),
+            _ => e,
+        };
+        let event_context = if e["kind"] == "context_usage" {
             context_usage(e, provider)
         } else {
-            context_usage(&e["contextUsage"], provider).or_else(|| {
-                if classified == RecordSource::Usage {
-                    let ctx = run.context?;
-                    return (run.context_covering_usage?["id"] == row["id"])
-                        .then(|| context_usage(&ctx["event"], provider))
-                        .flatten();
-                }
-                if e["kind"] == "turn_status" {
-                    return None;
-                }
-                if matches!(classified, RecordSource::CoordinatorCall { .. })
-                    && e.get("contextUsage").is_some()
-                {
-                    return None;
-                }
-                if run.turn.is_none() && run.call.is_some_and(|r| r["id"] != row["id"]) {
-                    return None;
-                }
-                context_usage(&run.context?["event"], provider)
-            })
+            context_usage(&e["contextUsage"], provider)
         };
+        let event_context_is_usage_cmd = if e["kind"] == "context_usage" {
+            is_usage_command_context(row)
+        } else {
+            e["contextUsage"]["origin"].as_str() == Some("usage_command")
+        };
+        let (turn_event_context, usage_cmd_context) = if event_context_is_usage_cmd {
+            (None, event_context)
+        } else {
+            (event_context, None)
+        };
+        let turn_context = turn_event_context.or_else(|| {
+            run.fallback_context_row(row, classified, false)
+                .and_then(|ctx| context_usage(&ctx["event"], provider))
+        });
 
-        let is_cancelled_no_usage = !crate::process::has_usage_counts(e)
-            && context.is_none()
+        let is_cancelled_no_usage = !crate::process::has_usage_counts(usage)
+            && turn_context.is_none()
             && e["toolCalls"].as_u64().unwrap_or(0) == 0
             && (e["noUsage"] == true
                 || (matches!(
@@ -777,23 +1349,30 @@ pub(super) fn collect(
         }
 
         if classified != RecordSource::Missing
-            && let (Some(thread), Some(id)) = (turn["thread"].as_str(), turn["turnId"].as_str())
-            && !turns.insert((thread, id))
+            && let Some(turn_key) = event_turn_key(turn)
         {
-            continue;
+            if (classified.is_snapshot() || !crate::process::has_usage_counts(usage))
+                && final_turns.contains(&turn_key)
+            {
+                continue;
+            }
+            if !turns.insert(turn_key) {
+                continue;
+            }
         }
 
-        let usage = match classified {
-            RecordSource::Missing => &Value::Null,
-            RecordSource::ContextSnapshot => context_usage_snapshot(e).unwrap_or(&Value::Null),
-            _ => e,
-        };
+        let associated_ctx_row = run.fallback_context_row(row, classified, true);
+        let context = turn_context
+            .or(usage_cmd_context)
+            .or_else(|| associated_ctx_row.and_then(|ctx| context_usage(&ctx["event"], provider)));
+        let thread_total = thread_total_snapshot(e)
+            .or_else(|| associated_ctx_row.and_then(|ctx| thread_total_snapshot(&ctx["event"])));
         let token_source = if classified.is_snapshot() {
             Some("thread_delta_snapshot")
         } else {
             explicit_token_source.or(match (classified, run_provider) {
-                (RecordSource::Usage, Some("codex")) => Some("thread_delta"),
-                (RecordSource::Usage, Some("antigravity")) => Some("response"),
+                (RecordSource::Usage { .. }, Some("codex")) => Some("thread_delta"),
+                (RecordSource::Usage { .. }, Some("antigravity")) => Some("response"),
                 _ => None,
             })
         };
@@ -806,38 +1385,8 @@ pub(super) fn collect(
         } else {
             RecordKind::Final
         };
-        let (run_totals, latest_context) = runs.entry((role, task, attempt)).or_default();
-        let (input, cached, output) = normalize_counts(usage, source, provider, token_source);
-        let sample = TokenSample {
-            input,
-            cached,
-            output,
-            kind: record_kind,
-        };
-        if let (Some(i), Some(c)) = (input, cached) {
-            paired_input = paired_input.saturating_add(i);
-            paired_cached = paired_cached.saturating_add(c);
-        }
-        let mut point = Totals::default();
-        for totals in [
-            &mut summary,
-            roles.entry(role).or_default(),
-            run_totals,
-            models.entry((provider, model)).or_default(),
-            &mut point,
-        ] {
-            totals.add(sample);
-        }
-        let workspace = task.map(|id| task_workspaces.get(id).copied().unwrap_or("worktree"));
-        if let Some(task) = task {
-            tasks.entry(task).or_default().add(sample);
-        }
-        if let Some(ws) = workspace {
-            workspace_buckets
-                .entry(ws)
-                .or_default()
-                .add(provider, model, sample);
-        }
+        let normalized = normalize_sample(usage, source, provider, token_source, record_kind);
+        let sample = normalized.sample;
         if is_coordinator_capsule_call(e) {
             let has_coord_rollover = attempts_with_coord_rollover.contains(&(task, attempt));
             if !has_coord_rollover {
@@ -853,43 +1402,67 @@ pub(super) fn collect(
         } else if row_seg.fork_active && task.is_some() {
             fork_bucket.add(provider, model, sample);
         }
-        timeline.push(point.fields(json!({
-            "at":row["at"], "offsetMs":row["at"].as_i64().map(|at| (at-origin).max(0)),
-            "role":role, "taskId":task, "attempt":attempt, "provider":provider, "model":model,
-            "source":source, "tokenSource":token_source, "contextUsage":context
-        })));
-        if context.is_some() {
-            *latest_context = context;
-        }
+        collector.record(TimelineEntry {
+            at: &row["at"],
+            role,
+            task,
+            attempt,
+            provider,
+            model,
+            source,
+            token_source,
+            normalized,
+            context,
+            thread_total,
+        });
     }
 
-    let by_workspace_rows: Vec<Value> = workspace_buckets
+    let by_workspace_rows: Vec<Value> = collector
+        .workspace_buckets
         .iter()
         .map(|(&ws, bucket)| bucket.totals.fields(json!({"workspace": ws})))
         .collect();
-    let by_workspace: HashMap<&'static str, Value> = workspace_buckets
+    let by_workspace: HashMap<&'static str, Value> = collector
+        .workspace_buckets
         .into_iter()
         .map(|(ws, bucket)| (ws, bucket.to_value()))
         .collect();
 
-    let mut summary_fields = summary.fields(json!({}));
+    let mut summary_fields = collector.summary.fields(json!({}));
     summary_fields["cancelledNoUsageRecords"] = json!(cancelled_no_usage_records);
 
     let mut tokens = json!({
-        "recorded":summary.recorded(), "input":summary.input.sum, "cached":summary.cached.sum,
-        "output":summary.output.sum, "cacheHitRate":hit_rate(paired_cached, paired_input).unwrap_or_default(),
+        "recorded":collector.summary.recorded(),
+        "input":collector.summary.input.sum,
+        "cached":collector.summary.cached.sum,
+        "output":collector.summary.output.sum,
+        "total":collector.summary.total.known(),
+        "cacheHitRate":collector.summary.paired.hit_rate().unwrap_or_default(),
         "breakdown":{
             "summary":summary_fields,
-            "byRole":groups(roles, |role| json!({"role":role})),
-            "byTask":groups(tasks, |id| json!({"taskId":id,"taskTitle":titles.get(id),"workspace":task_workspaces.get(id).copied()})),
-            "byAttempt":runs.into_iter().map(|((role, task, attempt), (totals, context))| {
-                totals.fields(json!({"role":role,"taskId":task,"attempt":attempt,"contextUsage":context}))
+            "byRole":groups(collector.roles, |role| json!({"role":role})),
+            "byTask":groups(collector.tasks, |id| json!({"taskId":id,"taskTitle":titles.get(id),"workspace":task_workspaces.get(id).copied()})),
+            "byAttempt":collector.runs.into_iter().map(|((role, task, attempt), (totals, context, thread_total))| {
+                let meta = attempt_meta.get(&(task, attempt));
+                let final_context = meta
+                    .and_then(|(c, _)| c.and_then(|(ev, prov)| context_usage(ev, prov)))
+                    .or(context);
+                let final_thread_total = meta
+                    .and_then(|(_, t)| t.and_then(thread_total_snapshot))
+                    .or(thread_total);
+                totals.fields(json!({
+                    "role":role,
+                    "taskId":task,
+                    "attempt":attempt,
+                    "contextUsage":final_context,
+                    "threadTotal":final_thread_total
+                }))
             }).collect::<Vec<_>>(),
-            "byModel":groups(models, |(provider,model)| json!({"provider":provider,"model":model})),
+            "byModel":groups(collector.models, |(provider,model)| json!({"provider":provider,"model":model})),
             "byWorkspace":by_workspace_rows
         }
     });
-    tokens["breakdown"]["timeline"] = Value::Array(timeline);
+    tokens["breakdown"]["timeline"] = Value::Array(collector.timeline);
 
     TokenCollection {
         tokens,

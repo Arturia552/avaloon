@@ -907,6 +907,9 @@ impl Analysis {
                 let mut guard = event_shared
                     .lock()
                     .expect("native loop state lock poisoned");
+                if guard.meter_finished {
+                    return;
+                }
                 let mut observed = provider::ObservedEvent::default();
                 provider::observe_event(&event, &mut observed);
                 if let Some(thread) = observed.thread {

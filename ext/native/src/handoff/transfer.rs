@@ -528,9 +528,14 @@ fn backfill_worker_metering_event(
         .filter(|p| !p.trim().is_empty())
         .or(run_provider);
     let default_field = match (parsed["kind"].as_str(), provider) {
-        (Some("usage"), Some("codex")) if parsed["tokenSource"].is_null() => {
-            Some(("tokenSource", "thread_delta"))
-        }
+        (Some("usage"), Some("codex")) if parsed["tokenSource"].is_null() => Some((
+            "tokenSource",
+            if parsed["usageSnapshot"] == true {
+                "thread_delta_snapshot"
+            } else {
+                "thread_delta"
+            },
+        )),
         (Some("usage"), Some("antigravity")) if parsed["tokenSource"].is_null() => {
             Some(("tokenSource", "response"))
         }

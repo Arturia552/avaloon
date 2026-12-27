@@ -60,11 +60,12 @@ pub(super) fn assess_verification_failure(
     st: &Arc<State>,
     root: &str,
     s: &str,
+    attempt: &str,
     dir: &Path,
     failure: &Value,
     prior: &[Value],
     cancel: &Cancellation,
-    report: impl FnMut(Value) + Send,
+    mut report: impl FnMut(Value) + Send,
 ) -> Result<FailureDecision> {
     let agents = st.read_snapshot(|db| crate::SessionRef::Repository(s).read_agents(db))?;
     let prompt =
@@ -77,7 +78,9 @@ pub(super) fn assess_verification_failure(
         crate::board_mcp::BoardTokenSpec::observer(root, s, "verification-assessor")
             .with_limits(st.board_limits()),
     )?;
-    let answer = process::runtime()?.block_on(st.agent.run_session_with_board_async(
+    let mut capture =
+        process::UsageCapture::from_agent_config(&agents.lead).with_purpose("verification_assess");
+    let answer_res = process::runtime()?.block_on(st.agent.run_session_with_board_async(
         agents.lead,
         process::Invocation {
             dir,
@@ -93,8 +96,23 @@ pub(super) fn assess_verification_failure(
         None,
         None,
         cancel,
-        report,
-    ))?;
+        |event| {
+            if let Some(event) = capture.observe_raw(event)
+                && let Some(cleaned) = sanitize_agent_event(&event)
+            {
+                report(cleaned);
+            }
+        },
+    ));
+    timeline::persist_usage_capture(
+        st,
+        s,
+        attempt,
+        &capture,
+        answer_res.is_ok(),
+        cancel.is_cancelled(),
+    );
+    let answer = answer_res?;
     let decision: FailureDecision = serde_json::from_str(&answer)?;
     ensure!(
         !decision.reason.trim().is_empty(),
@@ -1819,7 +1837,8 @@ pub(super) fn candidate(
                 requests: &requests,
                 tasks: &tasks,
             });
-            let mut capture = process::UsageCapture::from_agent_config(&agents.lead);
+            let mut capture =
+                process::UsageCapture::from_agent_config(&agents.lead).with_purpose("test_review");
             let answer_res = st.agent.call(
                 agents.lead,
                 process::Invocation {
@@ -1836,14 +1855,14 @@ pub(super) fn candidate(
                     }
                 },
             );
-            if capture.should_persist(answer_res.is_ok(), cancel.is_cancelled()) {
-                let _ = st.write_silent(|db| {
-                    for ev in capture.events() {
-                        log(db, &s, None, Some(&build_attempt), ev)?;
-                    }
-                    Ok(())
-                });
-            }
+            timeline::persist_usage_capture(
+                &st,
+                &s,
+                &build_attempt,
+                &capture,
+                answer_res.is_ok(),
+                cancel.is_cancelled(),
+            );
             let answer = answer_res?;
             ensure!(!cancel.is_cancelled(), "候选已替换");
             apply_test_review(&dir, head, serde_json::from_str(&answer)?, &cancel)

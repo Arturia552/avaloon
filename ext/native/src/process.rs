@@ -30,9 +30,10 @@ pub use agent::{
 };
 #[allow(unused_imports)]
 pub(crate) use agent::{
-    AgentSelection, SessionPurpose, UsageCapture, UsageNormalizer, has_usage_counts,
-    is_activity_event, probe_antigravity_status, probe_command, trim_explicit_model,
-    uses_system_prompt,
+    AgentSelection, CodexBaseline, CodexBaselineMode, CodexUsageCounters, SessionPurpose,
+    UsageCapture, UsageNormalizer, apply_codex_usage_delta, build_codex_usage_snapshot,
+    has_usage_counts, is_activity_event, probe_antigravity_status, probe_command,
+    trim_explicit_model, uses_system_prompt,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

@@ -195,73 +195,114 @@ pub(super) fn check_codex_worktree(
     Ok(())
 }
 
-const CODEX_COUNTERS: [&str; 3] = ["input", "cached", "output"];
-const CODEX_PREVIOUS_USAGE_SQL: &str = "SELECT coalesce(c.usage,(SELECT usage FROM task_runs WHERE provider='codex' AND thread=c.thread
-        AND rowid<c.rowid ORDER BY rowid DESC LIMIT 1))
-     FROM task_runs c WHERE attempt=? AND provider='codex'";
-
-fn codex_base_from_previous(previous: Option<&Value>, fresh: bool) -> [Option<u64>; 3] {
-    CODEX_COUNTERS.map(|key| match previous {
-        Some(prev) => prev[key].as_u64(),
-        None => fresh.then_some(0),
-    })
+pub(super) fn collect_codex_baseline_rows(
+    rows: &mut rusqlite::Rows<'_>,
+) -> Result<Option<process::CodexUsageCounters>> {
+    let mut merged = process::CodexUsageCounters::default();
+    while let Some(row) = rows.next()? {
+        let Some(raw) = row.get::<_, Option<String>>(0)? else {
+            continue;
+        };
+        let Some(counters) = process::CodexUsageCounters::from_json_str(&raw) else {
+            continue;
+        };
+        merged = merged.merge_older(counters);
+        if merged.has_all() {
+            break;
+        }
+    }
+    Ok(merged.has_any().then_some(merged))
 }
 
-fn codex_usage_deltas(totals: &Value, base: [Option<u64>; 3]) -> [Option<u64>; 3] {
-    std::array::from_fn(|i| {
-        totals[CODEX_COUNTERS[i]]
-            .as_u64()
-            .zip(base[i])
-            .and_then(|(n, b)| n.checked_sub(b))
-    })
+pub(super) fn load_codex_thread_baseline(
+    db: &Connection,
+    thread: &str,
+    before_rowid: Option<i64>,
+) -> Result<Option<process::CodexUsageCounters>> {
+    if thread.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT usage FROM task_runs
+         WHERE provider='codex' AND thread=?1 AND usage IS NOT NULL
+           AND (?2 IS NULL OR rowid < ?2)
+         ORDER BY rowid DESC",
+    )?;
+    let mut rows = stmt.query(params![thread, before_rowid])?;
+    collect_codex_baseline_rows(&mut rows)
 }
 
-pub(super) fn codex_usage_base(
+pub(super) fn load_codex_attempt_baseline(
     db: &Connection,
     attempt: &str,
-    fresh: bool,
-) -> Result<[Option<u64>; 3]> {
-    let previous: Option<Value> = db
-        .prepare_cached(CODEX_PREVIOUS_USAGE_SQL)?
-        .query_row([attempt], |r| r.get(0))
-        .optional()?
-        .flatten();
-    Ok(codex_base_from_previous(previous.as_ref(), fresh))
+) -> Result<Option<process::CodexUsageCounters>> {
+    let current: Option<(i64, String, Option<String>)> = db
+        .prepare_cached(
+            "SELECT rowid, thread, usage FROM task_runs WHERE attempt=?1 AND provider='codex'",
+        )?
+        .query_row([attempt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((rowid, thread, usage)) = current else {
+        return Ok(None);
+    };
+    let mut merged = usage
+        .as_deref()
+        .and_then(process::CodexUsageCounters::from_json_str)
+        .unwrap_or_default();
+    if !merged.has_all()
+        && let Some(older) = load_codex_thread_baseline(db, &thread, Some(rowid))?
+    {
+        merged = merged.merge_older(older);
+    }
+    Ok(merged.has_any().then_some(merged))
 }
 
-pub(super) fn codex_usage_snapshot_from_base(
-    base: [Option<u64>; 3],
-    thread_total: &Value,
-) -> Option<Value> {
-    let deltas = codex_usage_deltas(thread_total, base);
-    deltas.iter().any(Option::is_some).then(|| {
-        json!({
-            "tokenSource": "thread_delta_snapshot",
-            "input": deltas[0],
-            "cached": deltas[1],
-            "output": deltas[2],
-        })
-    })
+pub(super) fn is_codex_usage_duplicate(
+    db: &Connection,
+    session: &str,
+    event: &Value,
+) -> Result<bool> {
+    let Some(thread) = event["thread"].as_str().filter(|s| !s.trim().is_empty()) else {
+        return Ok(false);
+    };
+    let Some(turn_id) = event["turnId"].as_str().filter(|s| !s.trim().is_empty()) else {
+        return Ok(false);
+    };
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM timeline
+                 WHERE requirement=?1
+                   AND event->>'$.kind'='usage'
+                   AND event->>'$.thread'=?2
+                   AND event->>'$.turnId'=?3
+             )",
+        )?
+        .query_row(params![session, thread, turn_id], |r| r.get(0))?)
+}
+
+pub(super) fn save_codex_usage(db: &Connection, attempt: &str, usage_json: &Value) -> Result<()> {
+    db.prepare_cached("UPDATE task_runs SET usage=?1 WHERE attempt=?2 AND provider='codex'")?
+        .execute(params![usage_json.to_string(), attempt])?;
+    Ok(())
 }
 
 pub(super) fn task_usage(
     db: &Connection,
     attempt: &str,
     event: &mut Value,
-    fresh: bool,
+    baseline: process::CodexBaseline,
+    stored_usage: Option<process::CodexUsageCounters>,
 ) -> Result<()> {
-    let previous: Option<Value> = db
-        .prepare_cached(CODEX_PREVIOUS_USAGE_SQL)?
-        .query_row([attempt], |r| r.get(0))?;
-    db.execute(
-        "UPDATE task_runs SET usage=? WHERE attempt=?",
-        params![event.to_string(), attempt],
-    )?;
-    // Only a new thread starts at zero. Preserve the snapshot even when a delta is unknown.
-    let base = codex_base_from_previous(previous.as_ref(), fresh);
-    let deltas = codex_usage_deltas(event, base);
-    for (key, delta) in CODEX_COUNTERS.into_iter().zip(deltas) {
-        event[key] = json!(delta);
+    let outcome = process::apply_codex_usage_delta(event, baseline);
+    let persisted = match stored_usage {
+        Some(stored) => stored.merge_baseline(outcome.next_baseline),
+        None => outcome.next_baseline,
+    };
+    if persisted.has_any() {
+        let persisted_json = persisted.to_json();
+        save_codex_usage(db, attempt, &persisted_json)?;
+        event["threadTotal"] = persisted_json;
     }
     Ok(())
 }

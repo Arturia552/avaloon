@@ -330,6 +330,12 @@ impl<E> SessionRunner<'_, E> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsageQueryEmit {
+    EmitContext,
+    QuotaOnly,
+}
+
 impl<E: FnMut(Value)> SessionRunner<'_, E> {
     fn emit_usage(&mut self, used: u64, size: u64) {
         self.meta.emit_usage(&mut self.emit, used, size);
@@ -391,7 +397,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         let _ = pending.wait(GRACE).await;
     }
 
-    async fn query_usage(&mut self, limit: Duration) -> Result<Value> {
+    async fn query_usage(&mut self, limit: Duration, emit_mode: UsageQueryEmit) -> Result<Value> {
         ensure!(!self.cancel.is_cancelled(), "已停止");
         let params = json!({"sessionId": self.id, "prompt": [{"type": "text", "text": "/usage"}]});
         let (mut pending, frame) = self
@@ -434,7 +440,10 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             };
             if update["sessionUpdate"] == "usage_update" {
                 context = parse_context_usage(&update);
-            } else if meta.handle_update(&update, emit) {
+            } else if match emit_mode {
+                UsageQueryEmit::EmitContext => meta.handle_update(&update, emit),
+                UsageQueryEmit::QuotaOnly => meta.handle_update(&update, &mut |_| {}),
+            } {
             } else if update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["type"] == "text"
                 && let Some(chunk) = update["content"]["text"].as_str()
@@ -473,13 +482,21 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             "Antigravity /usage 未完成"
         );
         let data = parse_usage_report(&text)?;
-        if let Some((used, size)) = parse_context_usage(&data["context"]).or(context) {
-            (self.emit)(json!({
+        if emit_mode == UsageQueryEmit::EmitContext
+            && let Some((used, size)) = parse_context_usage(&data["context"]).or(context)
+        {
+            self.meta.last_usage = Some((used, size));
+            let mut event = json!({
                 "kind": "context_usage",
                 "used": used,
                 "size": size,
-                "threadTotal": data["threadTotal"],
-            }));
+                "source": "reported",
+                "origin": "usage_command",
+            });
+            if data["threadTotal"].is_object() {
+                event["threadTotal"] = data["threadTotal"].clone();
+            }
+            (self.emit)(event);
         }
         Ok(data)
     }
@@ -1919,7 +1936,9 @@ impl Manager {
                     && !runner.close_attempted()
                     && runner.meta.usage_command == Some(true)
                     && let Some(_refresh) = cache.begin_acp_refresh()
-                    && let Ok(data) = runner.query_usage(TURN_USAGE_TIMEOUT).await
+                    && let Ok(data) = runner
+                        .query_usage(TURN_USAGE_TIMEOUT, UsageQueryEmit::EmitContext)
+                        .await
                 {
                     let _ = cache.update(&data);
                 }
@@ -2474,7 +2493,9 @@ impl Manager {
                 && !runner.close_attempted()
                 && runner.meta.usage_command == Some(true)
                 && let Some(_refresh) = cache.begin_acp_refresh()
-                && let Ok(data) = runner.query_usage(TURN_USAGE_TIMEOUT).await
+                && let Ok(data) = runner
+                    .query_usage(TURN_USAGE_TIMEOUT, UsageQueryEmit::QuotaOnly)
+                    .await
             {
                 let _ = cache.update(&data);
             }
@@ -2648,7 +2669,9 @@ impl Manager {
             );
             let outcome = async {
                 runner.wait_for_usage_command().await?;
-                runner.query_usage(OPTIONS_TIMEOUT).await
+                runner
+                    .query_usage(OPTIONS_TIMEOUT, UsageQueryEmit::QuotaOnly)
+                    .await
             }
             .await;
             runner.close().await;

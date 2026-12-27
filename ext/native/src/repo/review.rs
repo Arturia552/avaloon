@@ -555,7 +555,7 @@ pub(super) fn spawn_advisory(
                     .with_limits(st.board_limits()),
             )?;
             let review_attempt = format!("review:{version}");
-            let mut capture = process::UsageCapture::new();
+            let mut capture = process::UsageCapture::new().with_purpose("review");
             let review_res = st.agent.review_with_events(
                 reviewer,
                 &dir,
@@ -573,23 +573,16 @@ pub(super) fn spawn_advisory(
                         Ok(())
                     })
                 },
-                |event| {
-                    if matches!(
-                        event["kind"].as_str(),
-                        Some("context_usage" | "usage" | "turn_status" | "thread")
-                    ) {
-                        capture.push(event);
-                    }
-                },
+                |event| capture.push(event),
             );
-            if capture.should_persist(review_res.is_ok(), cancel.is_cancelled()) {
-                let _ = st.write_silent(|db| {
-                    for ev in capture.events() {
-                        log(db, &session_id, None, Some(&review_attempt), ev)?;
-                    }
-                    Ok(())
-                });
-            }
+            timeline::persist_usage_capture(
+                &st,
+                &session_id,
+                &review_attempt,
+                &capture,
+                review_res.is_ok(),
+                cancel.is_cancelled(),
+            );
             let text = review_res?;
             drop(board_guard);
             project::check_candidate(&dir, &sha, &cancel)?;

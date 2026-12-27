@@ -577,6 +577,144 @@ pub(super) fn parse_usage_report(text: &str) -> Result<Value> {
     Ok(data)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheInclusion {
+    Included,
+    Excluded,
+    Unknown,
+}
+
+impl CacheInclusion {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Included => "included",
+            Self::Excluded => "excluded",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EquationMatch {
+    thought_in_output: Option<bool>,
+    cached_write_in_input: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedPromptUsage {
+    input: Option<u64>,
+    cache_inclusion: CacheInclusion,
+    thought_in_output: Option<bool>,
+    cached_write_in_input: Option<bool>,
+}
+
+fn optional_extra_choices(
+    value: Option<u64>,
+    can_be_included: bool,
+) -> [Option<(u64, Option<bool>)>; 2] {
+    match value {
+        Some(v) if v > 0 && can_be_included => [Some((0, Some(true))), Some((v, Some(false)))],
+        Some(v) if v > 0 => [Some((v, Some(false))), None],
+        _ => [Some((0, None)), None],
+    }
+}
+
+fn match_total_equations(
+    effective_input: u64,
+    cached: u64,
+    output: u64,
+    thought: Option<u64>,
+    cached_write: Option<u64>,
+    total: u64,
+) -> Vec<EquationMatch> {
+    let thought_choices = optional_extra_choices(
+        thought,
+        thought.is_some_and(|t| t <= output),
+    );
+    let cw_can_be_in_input = cached_write
+        .and_then(|cw| cached.checked_add(cw))
+        .is_some_and(|sum| sum <= effective_input);
+    let cw_choices = optional_extra_choices(cached_write, cw_can_be_in_input);
+    let mut matches = Vec::new();
+    for (thought_add, thought_in_output) in thought_choices.into_iter().flatten() {
+        for (cw_add, cached_write_in_input) in cw_choices.into_iter().flatten() {
+            let sum = effective_input
+                .checked_add(output)
+                .and_then(|n| n.checked_add(thought_add))
+                .and_then(|n| n.checked_add(cw_add));
+            if sum == Some(total) {
+                matches.push(EquationMatch {
+                    thought_in_output,
+                    cached_write_in_input,
+                });
+            }
+        }
+    }
+    matches
+}
+
+fn consensus_inclusion(
+    matches: &[EquationMatch],
+    pick: impl Fn(EquationMatch) -> Option<bool>,
+) -> Option<bool> {
+    let first = pick(*matches.first()?)?;
+    matches
+        .iter()
+        .all(|&m| pick(m) == Some(first))
+        .then_some(first)
+}
+
+fn resolve_antigravity_inclusions(
+    raw_input: Option<u64>,
+    cached: Option<u64>,
+    output: Option<u64>,
+    thought: Option<u64>,
+    cached_write: Option<u64>,
+    total: Option<u64>,
+) -> ResolvedPromptUsage {
+    let unknown = |input| ResolvedPromptUsage {
+        input,
+        cache_inclusion: CacheInclusion::Unknown,
+        thought_in_output: None,
+        cached_write_in_input: None,
+    };
+    let (Some(raw_input), Some(cached)) = (raw_input, cached) else {
+        return unknown(raw_input);
+    };
+    let equations_for = |eff_input: Option<u64>| match (eff_input, output, total) {
+        (Some(eff), Some(output), Some(total)) => {
+            match_total_equations(eff, cached, output, thought, cached_write, total)
+        }
+        _ => Vec::new(),
+    };
+    let resolved = |input, cache_inclusion, matches: &[EquationMatch]| ResolvedPromptUsage {
+        input,
+        cache_inclusion,
+        thought_in_output: consensus_inclusion(matches, |m| m.thought_in_output),
+        cached_write_in_input: consensus_inclusion(matches, |m| m.cached_write_in_input),
+    };
+    if cached == 0 {
+        let matches = equations_for(Some(raw_input));
+        return resolved(Some(raw_input), CacheInclusion::Included, &matches);
+    }
+    if cached > raw_input {
+        let input = raw_input.checked_add(cached);
+        let matches = equations_for(input);
+        return resolved(input, CacheInclusion::Excluded, &matches);
+    }
+    if output.is_none() || total.is_none() {
+        return unknown(None);
+    }
+    let incl_matches = equations_for(Some(raw_input));
+    let excl_input = raw_input.checked_add(cached);
+    let excl_matches = equations_for(excl_input);
+    match (!incl_matches.is_empty(), !excl_matches.is_empty()) {
+        (true, false) => resolved(Some(raw_input), CacheInclusion::Included, &incl_matches),
+        (false, true) => resolved(excl_input, CacheInclusion::Excluded, &excl_matches),
+        _ => unknown(None),
+    }
+}
+
 pub(super) fn emit_prompt_usage(result: &Value, emit: &mut impl FnMut(Value)) {
     let usage = &result["usage"];
     if !usage.is_object() {
@@ -588,38 +726,53 @@ pub(super) fn emit_prompt_usage(result: &Value, emit: &mut impl FnMut(Value)) {
     let total = usage["totalTokens"].as_u64();
     let thought = usage["thoughtTokens"].as_u64();
     let cached_write = usage["cachedWriteTokens"].as_u64();
+    if [raw_input, cached, output, total, thought, cached_write]
+        .iter()
+        .all(Option::is_none)
+    {
+        return;
+    }
 
-    let (input, input_includes_cache) = match (raw_input, cached) {
-        (Some(raw_input), Some(cached)) => {
-            let already_inclusive = match (total, output) {
-                (Some(total), Some(output)) if cached > 0 && cached <= raw_input => {
-                    let base_sum = raw_input
-                        .checked_add(output)
-                        .and_then(|n| n.checked_add(thought.unwrap_or(0)))
-                        .and_then(|n| n.checked_add(cached_write.unwrap_or(0)));
-                    let plus_cached = base_sum.and_then(|n| n.checked_add(cached));
-                    base_sum == Some(total) && plus_cached != Some(total)
-                }
-                _ => false,
-            };
-            let normalized = if already_inclusive {
-                Some(raw_input)
-            } else {
-                raw_input.checked_add(cached)
-            };
-            (normalized, normalized.is_some())
+    let mut raw_usage = serde_json::Map::new();
+    for (key, value) in [
+        ("inputTokens", raw_input),
+        ("cachedReadTokens", cached),
+        ("cachedWriteTokens", cached_write),
+        ("outputTokens", output),
+        ("thoughtTokens", thought),
+        ("totalTokens", total),
+    ] {
+        if let Some(v) = value {
+            raw_usage.insert(key.into(), json!(v));
         }
-        (raw_input, _) => (raw_input, false),
-    };
+    }
+
+    let resolved =
+        resolve_antigravity_inclusions(raw_input, cached, output, thought, cached_write, total);
 
     let mut event = json!({
         "kind": "usage",
-        "input": input,
+        "input": resolved.input,
         "cached": cached,
-        "output": output
+        "output": output,
+        "total": total,
+        "thought": thought,
+        "cachedWrite": cached_write,
+        "tokenSource": "response",
+        "cacheInclusion": resolved.cache_inclusion.as_str(),
+        "rawUsage": Value::Object(raw_usage),
     });
-    if input_includes_cache {
+    if resolved.cache_inclusion != CacheInclusion::Unknown && resolved.input.is_some() {
         event["inputIncludesCache"] = json!(true);
+    }
+    if total.is_some() {
+        event["totalSource"] = json!("reported");
+    }
+    if let Some(flag) = resolved.thought_in_output {
+        event["thoughtInOutput"] = json!(flag);
+    }
+    if let Some(flag) = resolved.cached_write_in_input {
+        event["cachedWriteInInput"] = json!(flag);
     }
     emit(event);
 }
@@ -752,6 +905,8 @@ pub(super) fn emit_context_usage(
         "kind": "context_usage",
         "used": used,
         "size": size,
+        "source": "reported",
+        "origin": "usage_update",
     }));
 }
 

@@ -17,7 +17,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     path::Path,
     process::Command,
@@ -78,10 +78,300 @@ pub struct Invocation<'a> {
     pub images: &'a [String],
 }
 
+const USAGE_COUNT_KEYS: [&str; 7] = [
+    "input",
+    "cached",
+    "output",
+    "total",
+    "thought",
+    "reasoning",
+    "cachedWrite",
+];
+
 pub(crate) fn has_usage_counts(event: &Value) -> bool {
-    ["input", "cached", "output"]
-        .iter()
-        .any(|key| event[key].is_u64())
+    USAGE_COUNT_KEYS.iter().any(|key| event[key].is_u64())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexBaselineMode {
+    /// New or ephemeral thread with no prior turns: missing prior baseline starts at 0.
+    Fresh,
+    /// Resumed or forked thread: missing prior baseline stays unknown (`None`).
+    Inherited,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CodexUsageCounters {
+    pub(crate) input: Option<u64>,
+    pub(crate) cached: Option<u64>,
+    pub(crate) output: Option<u64>,
+    pub(crate) thought: Option<u64>,
+    pub(crate) total: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CodexDeltaOutcome {
+    pub(crate) delta: CodexUsageCounters,
+    pub(crate) next_baseline: CodexUsageCounters,
+}
+
+impl CodexUsageCounters {
+    #[must_use]
+    pub(crate) fn zero() -> Self {
+        Self {
+            input: Some(0),
+            cached: Some(0),
+            output: Some(0),
+            thought: Some(0),
+            total: Some(0),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn has_any(self) -> bool {
+        self.input.is_some()
+            || self.cached.is_some()
+            || self.output.is_some()
+            || self.thought.is_some()
+            || self.total.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn has_all(self) -> bool {
+        self.input.is_some()
+            && self.cached.is_some()
+            && self.output.is_some()
+            && self.thought.is_some()
+            && self.total.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn has_core_counts(self) -> bool {
+        self.input.is_some() && self.cached.is_some() && self.output.is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn from_codex_raw(raw_total: &Value) -> Self {
+        Self {
+            input: raw_total["inputTokens"].as_u64(),
+            cached: raw_total["cachedInputTokens"].as_u64(),
+            output: raw_total["outputTokens"].as_u64(),
+            thought: raw_total["reasoningOutputTokens"].as_u64(),
+            total: raw_total["totalTokens"].as_u64(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_event(value: &Value) -> Self {
+        Self {
+            input: value["input"].as_u64(),
+            cached: value["cached"].as_u64(),
+            output: value["output"].as_u64(),
+            thought: value["thought"]
+                .as_u64()
+                .or_else(|| value["reasoning"].as_u64()),
+            total: value["total"].as_u64(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_json_str(raw: &str) -> Option<Self> {
+        let obj: Value = serde_json::from_str(raw).ok()?;
+        obj.is_object()
+            .then(|| Self::from_event(&obj))
+            .filter(|parsed| parsed.has_any())
+    }
+
+    #[must_use]
+    pub(crate) fn from_json_value(value: &Value) -> Option<Self> {
+        if value.is_object() {
+            let parsed = Self::from_event(value);
+            parsed.has_any().then_some(parsed)
+        } else {
+            Self::from_json_str(value.as_str()?)
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn to_json(self) -> Value {
+        json!({
+            "input": self.input,
+            "cached": self.cached,
+            "output": self.output,
+            "thought": self.thought,
+            "total": self.total,
+        })
+    }
+
+    pub(crate) fn write_codex_fields(self, event: &mut Value) {
+        event["input"] = json!(self.input);
+        event["cached"] = json!(self.cached);
+        event["output"] = json!(self.output);
+        event["thought"] = json!(self.thought);
+        event["total"] = json!(self.total);
+        event["inputIncludesCache"] = json!(true);
+        event["cacheInclusion"] = json!("included");
+        event["thoughtInOutput"] = json!(true);
+    }
+
+    #[must_use]
+    pub(crate) fn to_raw_codex_json(self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(v) = self.input {
+            map.insert("inputTokens".into(), json!(v));
+        }
+        if let Some(v) = self.cached {
+            map.insert("cachedInputTokens".into(), json!(v));
+        }
+        if let Some(v) = self.output {
+            map.insert("outputTokens".into(), json!(v));
+        }
+        if let Some(v) = self.thought {
+            map.insert("reasoningOutputTokens".into(), json!(v));
+        }
+        if let Some(v) = self.total {
+            map.insert("totalTokens".into(), json!(v));
+        }
+        Value::Object(map)
+    }
+
+    /// Merges a newly observed cumulative snapshot onto the existing baseline per counter.
+    /// Missing counters keep the prior baseline; lower counters replace it so future turns recover.
+    #[must_use]
+    pub(crate) fn merge_baseline(self, observed: Self) -> Self {
+        Self {
+            input: observed.input.or(self.input),
+            cached: observed.cached.or(self.cached),
+            output: observed.output.or(self.output),
+            thought: observed.thought.or(self.thought),
+            total: observed.total.or(self.total),
+        }
+    }
+
+    /// Fills missing counters from an older snapshot when scanning history newest-to-oldest.
+    #[must_use]
+    pub(crate) fn merge_older(self, older: Self) -> Self {
+        older.merge_baseline(self)
+    }
+
+    #[must_use]
+    pub(crate) fn delta_from(self, base: Self) -> Self {
+        Self {
+            input: self.input.zip(base.input).and_then(|(n, b)| n.checked_sub(b)),
+            cached: self
+                .cached
+                .zip(base.cached)
+                .and_then(|(n, b)| n.checked_sub(b)),
+            output: self
+                .output
+                .zip(base.output)
+                .and_then(|(n, b)| n.checked_sub(b)),
+            thought: self
+                .thought
+                .zip(base.thought)
+                .and_then(|(n, b)| n.checked_sub(b)),
+            total: self.total.zip(base.total).and_then(|(n, b)| n.checked_sub(b)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexBaseline {
+    previous: Option<CodexUsageCounters>,
+    mode: CodexBaselineMode,
+}
+
+impl CodexBaseline {
+    #[must_use]
+    pub(crate) fn new(previous: Option<CodexUsageCounters>, mode: CodexBaselineMode) -> Self {
+        Self {
+            previous: previous.filter(|prev| prev.has_any()),
+            mode,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn fresh(previous: Option<CodexUsageCounters>) -> Self {
+        Self::new(previous, CodexBaselineMode::Fresh)
+    }
+
+    #[must_use]
+    pub(crate) fn inherited(previous: Option<CodexUsageCounters>) -> Self {
+        Self::new(previous, CodexBaselineMode::Inherited)
+    }
+
+    #[must_use]
+    pub(crate) fn effective_base(self) -> CodexUsageCounters {
+        self.previous.unwrap_or_else(|| match self.mode {
+            CodexBaselineMode::Fresh => CodexUsageCounters::zero(),
+            CodexBaselineMode::Inherited => CodexUsageCounters::default(),
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn advance(self, observed: CodexUsageCounters) -> CodexUsageCounters {
+        self.previous
+            .map_or(observed, |prev| prev.merge_baseline(observed))
+    }
+
+    #[must_use]
+    pub(crate) fn apply(self, current: CodexUsageCounters) -> CodexDeltaOutcome {
+        CodexDeltaOutcome {
+            delta: current.delta_from(self.effective_base()),
+            next_baseline: self.advance(current),
+        }
+    }
+}
+
+pub(crate) fn apply_codex_usage_delta(
+    event: &mut Value,
+    baseline: CodexBaseline,
+) -> CodexDeltaOutcome {
+    let current = event
+        .get("threadTotal")
+        .and_then(CodexUsageCounters::from_json_value)
+        .unwrap_or_else(|| CodexUsageCounters::from_event(event));
+    let outcome = baseline.apply(current);
+    let token_source = if event["usageSnapshot"] == true {
+        "thread_delta_snapshot"
+    } else {
+        "thread_delta"
+    };
+    outcome.delta.write_codex_fields(event);
+    event["tokenSource"] = json!(token_source);
+    if let Some(obj) = event.as_object_mut() {
+        obj.remove("reasoning");
+        if outcome.delta.total.is_some() {
+            obj.insert("totalSource".into(), json!("reported"));
+        } else {
+            obj.remove("totalSource");
+        }
+        if outcome.next_baseline.has_any() {
+            obj.insert("threadTotal".into(), outcome.next_baseline.to_json());
+        } else {
+            obj.remove("threadTotal");
+        }
+        if obj.get("rawUsage").is_none_or(Value::is_null) && current.has_any() {
+            obj.insert("rawUsage".into(), current.to_raw_codex_json());
+        }
+    }
+    outcome
+}
+
+pub(crate) fn build_codex_usage_snapshot(
+    baseline: CodexBaseline,
+    current: CodexUsageCounters,
+) -> Option<Value> {
+    let delta = current.delta_from(baseline.effective_base());
+    if !delta.has_any() {
+        return None;
+    }
+    let mut snapshot = json!({ "tokenSource": "thread_delta_snapshot" });
+    delta.write_codex_fields(&mut snapshot);
+    if delta.total.is_some() {
+        snapshot["totalSource"] = json!("reported");
+    }
+    Some(snapshot)
 }
 
 pub(crate) fn is_activity_event(event: &Value) -> bool {
@@ -111,7 +401,8 @@ pub(crate) struct UsageNormalizer {
     model: Option<String>,
     codex_thread: Option<String>,
     codex_turn_id: Option<String>,
-    codex_base: [Option<u64>; 3],
+    codex_baseline: CodexBaseline,
+    codex_seen_turns: HashSet<(String, String)>,
 }
 
 impl UsageNormalizer {
@@ -151,23 +442,22 @@ impl UsageNormalizer {
             model: normalize_agy_model_key(model),
             codex_thread: None,
             codex_turn_id: None,
-            codex_base: [Some(0), Some(0), Some(0)],
+            codex_baseline: CodexBaseline::fresh(None),
+            codex_seen_turns: HashSet::new(),
         }
     }
 
-    fn observe_codex_thread(&mut self, event: &Value, always_reset_on_change: bool) {
+    fn observe_codex_thread(&mut self, event: &Value) {
         if self.cli != Cli::Codex {
             return;
         }
         let Some(thread) = event["thread"].as_str().filter(|t| !t.is_empty()) else {
             return;
         };
-        let changed = match self.codex_thread.as_deref() {
-            Some(prev) => prev != thread,
-            None => always_reset_on_change,
-        };
-        if changed {
-            self.codex_base = [Some(0), Some(0), Some(0)];
+        if let Some(prev) = self.codex_thread.as_deref()
+            && prev != thread
+        {
+            self.codex_baseline = CodexBaseline::fresh(None);
             self.codex_turn_id = None;
         }
         if self.codex_thread.as_deref() != Some(thread) {
@@ -195,13 +485,13 @@ impl UsageNormalizer {
                     self.model = Some(model.to_owned());
                 }
             }
-            "thread" => self.observe_codex_thread(event, true),
+            "thread" => self.observe_codex_thread(event),
             "turn_received" | "context_usage" => {
-                self.observe_codex_thread(event, false);
+                self.observe_codex_thread(event);
                 self.observe_codex_turn(event);
             }
             "turn_status" => {
-                self.observe_codex_thread(event, false);
+                self.observe_codex_thread(event);
                 self.codex_turn_id = None;
             }
             _ => {}
@@ -231,17 +521,38 @@ impl UsageNormalizer {
                 self.observe_metadata(kind, &event);
                 None
             }
-            Some(kind @ ("thread" | "context_usage" | "turn_status")) => {
+            Some("context_usage") => {
+                self.observe_metadata("context_usage", &event);
+                let mut out = self.stamp(event);
+                let is_codex = out["provider"].as_str().unwrap_or(self.provider) == "codex";
+                if out
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    out["source"] = json!(if is_codex { "estimated" } else { "reported" });
+                }
+                if is_codex
+                    && out["threadTotal"].is_object()
+                    && out.get("usageSnapshot").is_none_or(Value::is_null)
+                    && let Some(current) = CodexUsageCounters::from_json_value(&out["threadTotal"])
+                    && let Some(snapshot) = build_codex_usage_snapshot(self.codex_baseline, current)
+                {
+                    out["usageSnapshot"] = snapshot;
+                }
+                Some(out)
+            }
+            Some(kind @ ("thread" | "turn_status")) => {
                 self.observe_metadata(kind, &event);
                 Some(self.stamp(event))
             }
             Some("usage" | "usage_partial") => {
-                self.observe_codex_thread(&event, false);
+                self.observe_codex_thread(&event);
                 self.observe_codex_turn(&event);
                 let mut out = self.stamp(event);
                 out["kind"] = json!("usage");
-                let eff_provider = out["provider"].as_str().unwrap_or(self.provider);
-                if eff_provider == "codex" {
+                let is_codex = out["provider"].as_str().unwrap_or(self.provider) == "codex";
+                if is_codex {
                     for (key, value) in [
                         ("thread", self.codex_thread.as_deref()),
                         ("turnId", self.codex_turn_id.as_deref()),
@@ -255,20 +566,28 @@ impl UsageNormalizer {
                             out[key] = json!(val);
                         }
                     }
+                    if let (Some(thread), Some(turn_id)) = (
+                        out["thread"].as_str().filter(|s| !s.is_empty()),
+                        out["turnId"].as_str().filter(|s| !s.is_empty()),
+                    ) && !self
+                        .codex_seen_turns
+                        .insert((thread.to_owned(), turn_id.to_owned()))
+                    {
+                        self.codex_turn_id = None;
+                        return None;
+                    }
                     if out["tokenSource"].is_null() {
-                        for (idx, key) in ["input", "cached", "output"].iter().enumerate() {
-                            let cur = out[*key].as_u64();
-                            let delta = cur
-                                .zip(self.codex_base[idx])
-                                .and_then(|(n, b)| n.checked_sub(b));
-                            self.codex_base[idx] = cur;
-                            out[*key] = json!(delta);
-                        }
-                        out["tokenSource"] = json!("thread_delta");
+                        let outcome = apply_codex_usage_delta(&mut out, self.codex_baseline);
+                        self.codex_baseline = CodexBaseline::inherited(Some(outcome.next_baseline));
                     }
                     self.codex_turn_id = None;
-                } else if out["tokenSource"].is_null() {
-                    out["tokenSource"] = json!("response");
+                } else {
+                    if out["tokenSource"].is_null() {
+                        out["tokenSource"] = json!("response");
+                    }
+                    if out["total"].is_u64() && out["totalSource"].is_null() {
+                        out["totalSource"] = json!("reported");
+                    }
                 }
                 Some(out)
             }
@@ -298,18 +617,22 @@ impl UsageNormalizer {
 
 pub(crate) struct UsageCapture {
     normalizer: Option<UsageNormalizer>,
+    purpose: Option<&'static str>,
     events: Vec<Value>,
     context_usage_idx: Option<usize>,
     has_valid_usage: bool,
+    has_usage_snapshot: bool,
 }
 
 impl UsageCapture {
     pub(crate) fn new() -> Self {
         Self {
             normalizer: None,
+            purpose: None,
             events: Vec::new(),
             context_usage_idx: None,
             has_valid_usage: false,
+            has_usage_snapshot: false,
         }
     }
 
@@ -318,6 +641,12 @@ impl UsageCapture {
             normalizer: UsageNormalizer::from_agent_config(stored),
             ..Self::new()
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_purpose(mut self, purpose: &'static str) -> Self {
+        self.purpose = Some(purpose);
+        self
     }
 
     pub(crate) fn observe_raw(&mut self, event: Value) -> Option<Value> {
@@ -332,8 +661,20 @@ impl UsageCapture {
         None
     }
 
-    pub(crate) fn push(&mut self, event: Value) {
+    pub(crate) fn push(&mut self, mut event: Value) {
+        if !matches!(
+            event["kind"].as_str(),
+            Some("context_usage" | "usage" | "turn_status" | "thread")
+        ) {
+            return;
+        }
         if event["kind"] == "context_usage" {
+            if event
+                .get("usageSnapshot")
+                .is_some_and(|v| v.is_object() && has_usage_counts(v))
+            {
+                self.has_usage_snapshot = true;
+            }
             if let Some(idx) = self.context_usage_idx {
                 self.events[idx] = event;
             } else {
@@ -341,15 +682,24 @@ impl UsageCapture {
                 self.events.push(event);
             }
         } else {
-            if event["kind"] == "usage" && has_usage_counts(&event) {
-                self.has_valid_usage = true;
+            if event["kind"] == "usage" {
+                if let Some(purpose) = self.purpose
+                    && event.get("purpose").is_none_or(Value::is_null)
+                {
+                    event["purpose"] = json!(purpose);
+                }
+                if has_usage_counts(&event) {
+                    self.has_valid_usage = true;
+                }
             }
             self.events.push(event);
         }
     }
 
     pub(crate) fn should_persist(&self, succeeded: bool, cancelled: bool) -> bool {
-        self.has_valid_usage || (!cancelled && succeeded && !self.events.is_empty())
+        self.has_valid_usage
+            || self.has_usage_snapshot
+            || (!cancelled && succeeded && !self.events.is_empty())
     }
 
     pub(crate) fn events(&self) -> &[Value] {

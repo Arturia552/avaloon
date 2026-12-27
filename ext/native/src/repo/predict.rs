@@ -529,8 +529,7 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
         } else {
             exec_st.dir.clone()
         };
-        let mut captured = Vec::new();
-        let mut has_valid_usage = false;
+        let mut capture = process::UsageCapture::new().with_purpose("predict");
         let res = exec_st
             .agent
             .run_composer_predict_with_events_async(
@@ -542,23 +541,11 @@ async fn predict_async(st: &Arc<State>, body: &Value) -> Result<Value> {
                 schema,
                 PREDICT_TIMEOUT,
                 &exec_cancel,
-                |event| {
-                    if matches!(event["kind"].as_str(), Some("usage" | "turn_status")) {
-                        if event["kind"] == "usage"
-                            && (event["input"].is_u64()
-                                || event["cached"].is_u64()
-                                || event["output"].is_u64())
-                        {
-                            has_valid_usage = true;
-                        }
-                        captured.push(event);
-                    }
-                },
+                |event| capture.push(event),
             )
             .await;
-        let should_persist = has_valid_usage
-            || (!exec_cancel.is_cancelled() && res.is_ok() && !captured.is_empty());
-        if should_persist {
+        if capture.should_persist(res.is_ok(), exec_cancel.is_cancelled()) {
+            let captured = capture.into_events();
             let persist_handle = tokio::task::spawn_blocking(move || {
                 let _ = exec_st.write_silent(|db| {
                     for ev in &captured {

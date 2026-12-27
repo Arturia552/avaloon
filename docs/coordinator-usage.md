@@ -16,36 +16,49 @@ sqlite3 -readonly -header -csv $db ".read docs/coordinator-usage.sql"
 | 列 | 意义 |
 | --- | --- |
 | analyses / calls | 分析数与已记录的 Provider 调用数。不要再叠加 coordinator_call、任务 usage 或线程累计量。 |
-| input_tokens / avg_input | 已报告的总输入 token 合计和每次分析均值，包含缓存读取。对未带 `inputIncludesCache: true` 的历史 Antigravity 记录，若 `input` 与 `cached` 均非空，查询按 `input + cached` 规范化为总输入。 |
-| uncached_tokens / avg_uncached | 先逐次计算非缓存输入，再求和与均值。Codex 与带 `inputIncludesCache: true` 的新版 Antigravity 记录按 `input - cached` 计算（仅纳入两者齐全且 0 <= cached <= input 的分析）；未带 `inputIncludesCache: true` 的历史 Antigravity 记录在两者均非负时直接取原 `input`。 |
+| total_tokens / avg_total | 权威单轮总量合计与每次分析均值。优先取 CLI 上报的 `total`，仅对历史无 `total` 且缓存/思考归属明确的记录回退为 `input + output`；`cacheInclusion = 'unknown'` 的模糊记录不补算。 |
+| input_tokens / avg_input | 已报告的总输入 token 合计和每次分析均值，包含缓存读取。仅对未带 `cacheInclusion` 且未带 `inputIncludesCache: true` 的历史 Antigravity 记录按 `input + cached` 规范化；显式标为 `cacheInclusion = 'unknown'` 且存在 `cached` 时保持为空，防止重复累加。 |
+| uncached_tokens / avg_uncached | 先逐次计算非缓存输入，再求和与均值。Codex 与缓存包含关系明确的新版 Antigravity 记录按 `input - cached` 计算（仅纳入两者齐全且 0 <= cached <= input 的分析）；历史未标 `cacheInclusion`/`inputIncludesCache: true` 的 Antigravity 记录在两者均非负时直接取原 `input`；`cacheInclusion = 'unknown'` 时为空。 |
+| output_tokens / avg_output | 已报告的输出 token 合计与均值。 |
+| thought_tokens / cached_write_tokens | 思考/推理（Codex `reasoningOutputTokens` / agy `thoughtTokens`）与缓存写入（agy `cachedWriteTokens`）分项合计，绝不重复叠加到 `total_tokens`。 |
+| legacy_n | 缺少 CLI 原始 `total` 的历史兼容分析数，便于区分新版上报与历史推导样本。 |
 | tools / avg_tools | 对每次调用中可见的 command、search、tool、subagent_call 按 op 去重，再汇总。开始和完成只计一次。 |
 | duration_ms / avg_ms | 协调员分析从启动到返回的墙钟毫秒，含准备、重试和提交处理，不含此前排队或后续子任务时间。 |
 | failed / cancelled / failure_rate | 失败数、取消数及 failed / (completed + failed)。分母为零时为空。传输、校验、业务提交等错误都可能导致失败。纠错后成功只计一次成功。 |
 
 每个 `*_n` 是该指标有值的分析数。缺失值不补零，多次调用中任一项缺报会使该项汇总未知。消耗和耗时保留取消前已知的开销。比较时同时检查样本数、覆盖率和取消数。失败率无法判断回复语义是否正确，需另核对计划、任务和候选状态。
 
-Codex 按线程累计值做差，重复 turn 不再入账。恢复缺基线或计数回退时，对应增量未知。ACP 采集层按每次响应的 `inputTokens`、`cachedReadTokens` 和 `outputTokens`（及可选 `totalTokens`、`thoughtTokens`、`cachedWriteTokens`）记录，数值相同的独立响应仍分别计量。`agy acp` 实测返回的 `inputTokens` 为非缓存输入（不含 `cachedReadTokens`）：当 `inputTokens` 与 `cachedReadTokens` 均存在时，若同时提供 `totalTokens` 与 `outputTokens`，且 `cachedReadTokens > 0`、`cachedReadTokens <= inputTokens` 且 `inputTokens + outputTokens + thoughtTokens.unwrap_or(0) + cachedWriteTokens.unwrap_or(0) == totalTokens`（且不等于再加 `cachedReadTokens` 后的和），则保留上游已含缓存的总输入；否则按 `inputTokens + cachedReadTokens` 规范化为含缓存总输入，并在规范化成功时写入 `"inputIncludesCache": true`。协调员 `Meter` 将 `inputIncludesCache` 透传到 `coordinator_call`（纠错重置或后续未提供时清除），且仅在单次分析非空并全部调用均为 `inputIncludesCache: true` 时写入 `coordinator_analysis`。`cachedReadTokens` 缺失时不虚构为 0，保持 `cached = null` 且不设置 `inputIncludesCache: true`，未报告缓存量时无法推断非缓存输入。不同 Provider 的缓存和计费定义可能不同。上下文窗口占用和提示字节都不能替代实际 token。模型可能来自会话回报或配置，无法确定时保留 unknown。
+Codex 统一按 5 计数器（`input`/`cached`/`output`/`thought`/`total`）对线程累计值做差并按字段单调保留基线，重复 `(thread, turnId)` 不再入账，且固定 `cacheInclusion: "included"`、`inputIncludesCache: true`、`thoughtInOutput: true`。恢复或 Fork 缺基线、或计数回退时，仅对应计数器增量为未知，绝不默认按 0 扣减。ACP 采集层按每次响应的 `inputTokens`、`cachedReadTokens`、`cachedWriteTokens`、`outputTokens`、`thoughtTokens` 与 `totalTokens` 完整保留 `total`、`thought`、`cachedWrite` 与 `rawUsage` 快照，数值相同的独立响应仍分别计量。`agy acp` 缓存包含关系判定：`cached == 0` 记 `cacheInclusion: "included"`；`cached > raw_input` 记 `cacheInclusion: "excluded"` 并规范化为 `raw_input + cached`；`0 < cached <= raw_input` 仅当 `totalTokens` 与 `outputTokens` 均存在且在含缓存/不含缓存两组候选等式中唯一命中其一时，才判定 `cacheInclusion`、`thoughtInOutput` 与 `cachedWriteInInput` 并写入 `inputIncludesCache: true`；包含关系无法唯一证明时必须置 `cacheInclusion: "unknown"`、`input: null` 且省略 `inputIncludesCache`，严禁把 `cached` 叠加到 `input`，同时保留权威 `total` 与 `rawUsage`。`cachedReadTokens` 缺失时不虚构为 0，保持 `cached = null`、`cacheInclusion: "unknown"` 且不设置 `inputIncludesCache: true`。`/usage` 刷新产生的 `context_usage` 标注 `origin: "usage_command"`，与业务轮次 `usage_update` 严格区分。不同 Provider 的缓存和计费定义可能不同。上下文窗口占用和提示字节都不能替代实际 token。模型可能来自会话回报或配置，无法确定时保留 unknown。
 
 ## 会话复盘接口
 
-`/retrospective` 的 `metrics.tokens` 保留 `recorded`、`input`、`cached`、`output`、`cacheHitRate`。旧数值字段累加各自已知的值，缺报时可能只是部分用量。命中率只取输入和缓存均有效的记录，用缓存合计除以输入合计，无有效分母时旧字段返回 0。
+`/retrospective` 的 `metrics.tokens` 保留兼容字段 `recorded`、`input`、`cached`、`output`、`cacheHitRate`，并增量提供 `total`（已知总量合计，0 条已知时为 `null`）。旧数值字段累加各自已知的值，缺报时可能只是部分用量；顶层 `cacheHitRate` 复用 `summary` 的配对缓存统计，无有效分母时旧字段返回 0。
 
-前端可选读 `metrics.tokens.breakdown`。各视图使用同一批记录，不能跨视图相加。
+前端读 `metrics.tokens.breakdown`。各视图使用同一批规范化记录，不能跨视图相加，且满足严格对账不变量：`sum(byRole) == sum(byAttempt) == sum(byModel) == sum(timeline) == summary`，以及 `sum(byTask) == sum(byWorkspace) == byRole["worker"]`。
 
 | 字段 | 内容 |
 | --- | --- |
-| summary | 会话汇总 |
-| byRole[] | 按 role 分组，取值为 lead、worker、build、review（候选审查，attempt 为 `review:<version>`）、predict（输入预测，attempt 为 `predict:<request_id>`） |
-| byTask[] | 仅含有 taskId 的记录，附 taskTitle |
-| byAttempt[] | 按 role、taskId、attempt 分组，附最近一次有效的 contextUsage |
-| byModel[] | 按 provider、model 分组，历史记录缺失的标识为 null |
-| timeline[] | 按 at 和事件 ID 排序，at 为 Unix 毫秒，offsetMs 相对复盘起点。每条包含 role、taskId、attempt、provider、model、source、tokenSource 和 contextUsage |
+| summary | 会话汇总，附 `cancelledNoUsageRecords` |
+| byRole[] | 按 role 分组，取值为 `lead`、`worker`、`build`、`review`（候选审查，`review:<version>`）、`predict`（输入预测，`predict:<request_id>`）、`pet`（共生猫灵，`pet:<id>`）、`router`（意图路由，`router:<token>`） |
+| byTask[] | 仅含有 `taskId` 的记录，附 `taskTitle` 与 `workspace` |
+| byWorkspace[] | 按 `readonly`、`direct`、`worktree` 分组的任务汇总 |
+| byAttempt[] | 按 `role`、`taskId`、`attempt` 分组，附最近一次有效的 `contextUsage` 与只读 `threadTotal` |
+| byModel[] | 按 `provider`、`model` 分组，历史记录缺失的标识为 `null` |
+| timeline[] | 按 `at` 和事件 ID 排序，`at` 为 Unix 毫秒，`offsetMs` 相对复盘起点。每条包含 `role`、`taskId`、`attempt`、`provider`、`model`、`source`、`tokenSource`、`totalSource`、`cacheInclusion`、`thoughtInOutput`、`cachedWriteInInput`、`legacyCompat`、`unrecoverableRaw`、`contextUsage` 与可选 `threadTotal` |
 
-候选审查（`task = null, attempt = "review:<version>"`）与输入框预测（`task = null, attempt = "predict:<request_id>"`）产生的 `usage`、`context_usage`、`turn_status`、`thread` 事件计入会话总 Token、`byRole`、`byAttempt`、`byModel` 与 `timeline`，并在执行时间轴跨度生成中与协调员 `lead` 隔离，不归入协调员分析轮次或 `leadMs`。
+候选审查（`review:<version>`）、输入框预测（`predict:<request_id>`）、共生猫灵（`pet:<id>`）与意图路由（`router:<token>`）产生的计量事件计入会话总 Token、`byRole`、`byAttempt`、`byModel` 与 `timeline`，并在执行时间轴跨度生成中与协调员 `lead` 隔离，不归入协调员分析轮次或 `leadMs`。
 
-汇总和各行均含 `records`（包含缺报占位的记录数）、`recorded`（至少一项计数已报告，含真实零值）及可空的 `input`、`cached`、`output`、`total`、`uncached`、`cacheHitRate`，并增量提供配对子集统计字段 `pairedCacheHitRate`、`knownCached`、`cachedRecords`。原 `cached`、`uncached`、`cacheHitRate` 保持严格完整性语义：任一记录缺报会使该列汇总及依赖它的计算值为 null。`pairedCacheHitRate` 仅对规范化后 `input` 与 `cached` 均非空的配对记录子集计算 `cached / input`（四舍五入保留 3 位小数，无配对样本或配对输入合计为零时为 null）；`cachedRecords` 为规范化后 `cached` 非空的记录数，`knownCached` 为对应已知缓存读取 token 合计（`cachedRecords` 为 0 时为 null）。total 为 input + output，uncached 为 input - cached，命中率是 0 到 1 的比值，输入为零时为 null。历史兼容规则：对未带 `inputIncludesCache: true` 的历史 Antigravity 记录（非 `missing`，且 `provider == "antigravity"` 或 `provider` 缺失但 `tokenSource == "response"`），当 `input` 与 `cached` 均存在时规范化为 `input = raw_input + raw_cached`、`cached = raw_cached`（溢出时 `input` 为 null），不再因 `raw_cached > raw_input` 丢弃缓存，且对 `raw_cached <= raw_input` 的历史记录同样补算；`cached` 缺失时保持 `(raw_input, null)`。对带 `inputIncludesCache: true` 的新版 Antigravity 与 Codex 记录，沿用含缓存输入校验（`cached <= input`，超出时缓存按缺报处理），避免重复累加。`summary`、`byRole`、`byTask`、`byAttempt`、`byModel`、`timeline` 以及顶层兼容字段全部使用规范化后的计数。
+汇总和各行均含严格完整性字段与已知子集字段：
+- 覆盖与兼容计数：`records`、`recorded`、`recordedRecords`、`missingRecords`、`snapshotRecords`、`legacyRecords`、`unrecoverableRawRecords`、`ambiguousCacheRecords`、`inputRecords`、`cachedRecords`、`uncachedRecords`、`outputRecords`、`totalRecords`、`thoughtRecords`、`cachedWriteRecords` 与 `totalSource`（`"reported"` | `"legacy_derived"` | `"mixed"` | `null`）。
+- 严格完整字段（存在缺报、中断快照、溢出或任一记录该项缺失时为 `null`）：`total`、`input`、`cached`、`uncached`、`output`、`thought`、`cachedWrite`、`unincludedThought`、`cacheHitRate`。
+- 已知子集字段（0 条已知或溢出时为 `null`，不伪装为 0）：`knownTotal`、`knownInput`、`knownCached`、`knownUncached`、`knownOutput`、`knownThought`、`knownCachedWrite`、`knownUnincludedThought`、`pairedCacheHitRate`。
 
-同轮次的 source 优先取每条 coordinator_call，其次取 usage，仅剩分析汇总时取最后一条 coordinator_analysis。缺少用量但有上下文或执行记录时标为 missing。tokenSource 中 thread_delta 是已做差的线程增量，response 是单次响应，未知为 null。线程累计值和派生基线不参与加总。contextUsage 为 null 或含 used、size、source 的窗口快照，source 为 estimated、reported 或 null。
+口径规则：
+- **权威总量**：单轮 `total` 优先采用 CLI 上报 `total`（`totalSource: "reported"`），缓存、思考和缓存写入绝不重复叠加到 `total`。仅当历史记录缺少 `total` 且 `cacheInclusion != "unknown"`、无未归属的思考/缓存写入且 `input` 与 `output` 齐全时，兼容推导为 `input + output`（`totalSource: "legacy_derived"`，同时标记 `legacyCompat: true`、`unrecoverableRaw: true`）。
+- **模糊缓存包含关系**：当 `cacheInclusion == "unknown"` 且同时存在原始输入与缓存读取时，不将 `cached` 累加到 `input`，`input`/`uncached`/`cacheHitRate` 保持 `null` 且不纳入 `pairedCacheHitRate`，同时记 `ambiguousCacheRecords += 1`、`unrecoverableRaw: true`，仍保留权威 `total`（若 CLI 已上报）、`cached`、`output`、`thought`、`cachedWrite`。
+- **思考归属（`unincludedThought`）**：仅对已记录轮次判定（缺报记录保持 `null`）。Codex 的 `reasoningOutputTokens` 已包含在 `outputTokens` 内，`unincludedThought = 0`；Antigravity 当 `thoughtInOutput == false` 时 `unincludedThought = thought`，`thoughtInOutput == true` 或新版 `rawUsage` 明确无思考项时为 `0`，归属不明或历史 Antigravity 记录缺少原始 `rawUsage`/`thought` 时为 `null`，供费用估算准确计费且不重复计费。
+- **历史兼容**：对未带 `cacheInclusion` 且未带 `inputIncludesCache: true` 的历史 Antigravity 记录（非 `missing` / `usage_snapshot`），当 `input` 与 `cached` 均存在时规范化为 `input = raw_input + raw_cached`、`uncached = raw_input`、`cached = raw_cached`；所有缺乏原始 `total` / `rawUsage` / `cacheInclusion` 的历史记录均标 `legacyCompat: true`、`unrecoverableRaw: true`，在各维度透出 `legacyRecords` 与 `unrecoverableRawRecords`。
+- **`/usage` 刷新与去重**：`origin == "usage_command"`（及历史无 `origin` 但携带 `threadTotal.total` 的 Antigravity `context_usage`）仅更新 `byAttempt` / `timeline` 的 `contextUsage` 与只读 `threadTotal`，绝不判为 `missing`。同轮次 source 优先取每条 `coordinator_call`，其次取 `usage`，仅剩分析汇总时取最后一条 `coordinator_analysis`。Codex 同 `(thread, turnId)` 去重确保 `Final` 优先于 `usage_snapshot`，且仅在 attempt 分段内存在单条无 `turnId` 主 `usage` 时才借用同段 `turn_status` 标识；Antigravity/单次响应调用即使数值完全相同也逐条独立计入。线程累计 `threadTotal` 与窗口占用 `contextUsage` 严格独立，绝不参与消耗加总。
 
 ## 场景与复现
 

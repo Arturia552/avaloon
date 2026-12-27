@@ -8,7 +8,7 @@ import {
   buildRetroRuleDraft,formatMemoryTagsInput,normalizeRepoMemory,parseMemoryTagsInput,
   repoMemoryKindLabel,type RepoMemory,type RepoMemoryKind,type RepoMemoryTab
 } from '../store/repoMemoryStore';
-import {TokenAnalysis,coverageDetail,fmtTokens,hasPairedFallback,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenCounts,type TokenRole} from './TokenAnalysis';
+import {TokenAnalysis,compactCompatDetail,coverageDetail,fmtTokens,hasPairedFallback,roleLabel,tokenCard,tokenMarkdown,type RetroTokens,type TokenCounts,type TokenRole} from './TokenAnalysis';
 import {estimateTokenCost,formatTokenCost,type TokenCostModel,type TokenPrices} from './TokenCost';
 import {
   Action,AppDialog,AppInput,AppProgress,AppScroll,AppSelect,AppSheet,AppSwitch,AppTab,AppTabs,IconButton,StatusDot,StatusHint,Toolbar,
@@ -214,12 +214,16 @@ export function effectiveSleepMs(d:RetroData):number{
 }
 
 function formatCompactTokens(bucket?:RetroTokenBucket|null,detail=''):string{
-  const details=[bucket?.recorded && bucket.total==null?coverageDetail(bucket,true,''):'',detail].filter(Boolean).join('，');
+  const details=[
+    bucket?.recorded && bucket.total==null?coverageDetail(bucket,true,''):'',
+    bucket?.recorded?compactCompatDetail(bucket):'',
+    detail
+  ].filter(Boolean).join('，');
   const suffix=details?'（'+details+'）':'';
   if(!bucket?.recorded)return '未记录'+suffix;
   if(bucket.total!=null)return fmtTokens(bucket.total)+suffix;
   if(bucket.knownTotal!=null)return '已知 '+fmtTokens(bucket.knownTotal)+'+'+suffix;
-  return '数据不完整'+suffix;
+  return '未知'+suffix;
 }
 
 function formatCountedTokens(bucket:RetroTokenBucket|null|undefined,count:number,detail=''):string{
@@ -237,16 +241,24 @@ function formatBucketCacheHit(bucket?:RetroTokenBucket|null):string{
   if(!bucket?.recorded)return '';
   if(bucket.cacheHitRate!=null)return '缓存命中 '+formatPercentRate(bucket.cacheHitRate);
   if(hasPairedFallback(bucket))return '配对命中 '+formatPercentRate(bucket.pairedCacheHitRate);
-  return '';
+  return '缓存命中 未知';
+}
+
+function configuredCostEstimate(
+  byModel:readonly TokenCostModel[]|null|undefined,
+  prices:TokenPrices|null
+){
+  if(!prices || !Object.keys(prices).length || !byModel?.length)return null;
+  const estimate=estimateTokenCost(byModel,prices);
+  return estimate.total!=null || estimate.rows.some(row=>row.price!=null)?estimate:null;
 }
 
 export function estimateBucketCost(
   bucket:RetroTokenBucket|null|undefined,
   prices:TokenPrices|null
 ):string|null{
-  if(!prices || !Object.keys(prices).length || !bucket?.byModel?.length)return null;
-  const estimate=estimateTokenCost(bucket.byModel,prices);
-  return estimate.total==null?null:formatTokenCost(estimate.total);
+  const estimate=configuredCostEstimate(bucket?.byModel,prices);
+  return estimate?formatTokenCost(estimate.total):null;
 }
 
 export function activeWorkspaceBreakdown(d:RetroData):RetroWorkspaceBreakdown[]{
@@ -323,15 +335,19 @@ export function buildRetroMarkdown(d:RetroData,prices:TokenPrices|null=null):str
     lines.push('- 纯等待耗时 '+formatDuration(m.waitOnlyWallMs)+(sleepOnlyWallMs>0?' | 纯休眠耗时 '+formatDuration(sleepOnlyWallMs):'')+' | 空闲或未记录耗时 '+formatDuration(m.unobservedMs));
   }
   lines.push('',tokenMarkdown(m.tokens));
+  const sessionEstimate=configuredCostEstimate(m.tokens?.breakdown?.byModel,prices);
+  if(sessionEstimate){
+    lines.push('','### 预估费用 (USD)','- 合计：'+formatTokenCost(sessionEstimate.total));
+    for(const row of sessionEstimate.rows){
+      lines.push('- '+row.label+'：'+formatTokenCost(row.cost,row.issue));
+    }
+  }
   const workspaces=activeWorkspaceBreakdown(d);
   if(workspaces.length){
     lines.push('','## 工作区模式分布');
     for(const ws of workspaces){
       const costText=estimateBucketCost(ws.tokens,prices);
-      const tokenText=formatCompactTokens(
-        ws.tokens,
-        hasPairedFallback(ws.tokens)?`配对命中 ${formatPercentRate(ws.tokens.pairedCacheHitRate)}`:''
-      );
+      const tokenText=formatCompactTokens(ws.tokens,formatBucketCacheHit(ws.tokens));
       lines.push(
         `- ${workspaceLabel(ws.workspace)}：${ws.succeededTasks}/${ws.taskCount} 成功（${formatPercentRate(ws.successRate)}） | 活跃 ${formatDuration(ws.activeMs)}`
         +(ws.sleepMs>0?` | 休眠 ${formatDuration(ws.sleepMs)}`:'')
@@ -368,8 +384,9 @@ export function buildRetroMarkdown(d:RetroData,prices:TokenPrices|null=null):str
     lines.push(`- 75% 主动重开：${rm.proactiveCount} 次 | 超限恢复：${rm.compactRecoveryCount} 次${rm.forkCount?' | 线程派生：'+rm.forkCount+' 次':''}`);
     if(hasRollover){
       const costText=estimateBucketCost(rm.tokens,prices);
+      const rolloverHit=formatBucketCacheHit(rm.tokens);
       lines.push(
-        `- 重开 Token：${formatCountedTokens(rm.tokens,rm.totalCount)}`
+        `- 重开 Token：${formatCountedTokens(rm.tokens,rm.totalCount,rolloverHit)}`
         +`（主动重开 ${formatCountedTokens(rm.proactiveTokens,rm.proactiveCount)} / 超限恢复 ${formatCountedTokens(rm.compactRecoveryTokens,rm.compactRecoveryCount)}）`
         +(costText?' | 估算费用 '+costText:'')
       );
@@ -550,9 +567,8 @@ function WorkspaceBreakdownCard(p:{items:()=>RetroWorkspaceBreakdown[];prices:()
             const tokenSummary=computed(()=>{
               const t=ws().tokens;
               const base='Token '+formatCompactTokens(t);
-              const hit=!t?.recorded?'':
-                t.cacheHitRate!=null?' · 缓存命中 '+formatPercentRate(t.cacheHitRate):
-                hasPairedFallback(t)?' · 配对命中 '+formatPercentRate(t.pairedCacheHitRate):'';
+              const hitText=formatBucketCacheHit(t);
+              const hit=hitText?' · '+hitText:'';
               const usd=cost()?' · 估算 '+cost():'';
               return base+hit+usd;
             });
@@ -662,7 +678,8 @@ function ArchitectureMetricsSection(p:{data:()=>RetroData;prices:()=>TokenPrices
           const rolloverTokenLine=computed(()=>{
             const cur=rm();
             if(cur.totalCount<=0 && !cur.tokens?.recorded)return '未触发上下文重开';
-            return '重开 Token 成本 '+formatCountedTokens(cur.tokens,cur.totalCount,totalCost()?'估算 '+totalCost():'')
+            const rolloverDetails=[totalCost()?'估算 '+totalCost():'',formatBucketCacheHit(cur.tokens)].filter(Boolean).join('，');
+            return '重开 Token 成本 '+formatCountedTokens(cur.tokens,cur.totalCount,rolloverDetails)
               +' · 主动重开 '+formatCountedTokens(cur.proactiveTokens,cur.proactiveCount)
               +' / 超限恢复 '+formatCountedTokens(cur.compactRecoveryTokens,cur.compactRecoveryCount);
           });

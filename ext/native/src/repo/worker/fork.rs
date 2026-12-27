@@ -1,6 +1,7 @@
 //! Cross-task hot fork resolution and previous attempt session lookup.
 
 use super::super::*;
+use super::lifecycle;
 
 #[derive(Clone, Debug)]
 pub(super) struct CrossTaskFork {
@@ -223,20 +224,8 @@ pub(super) fn resolve_cross_task_fork(
             );
         }
         let codex_usage_str: Option<String> = if cli == process::Cli::Codex {
-            db.query_row(
-                "SELECT e.event->>'$.threadTotal'
-                 FROM timeline e
-                 WHERE e.requirement = ?1 AND e.task IS NULL
-                   AND e.event->>'$.kind' = 'coordinator_call'
-                   AND e.event->>'$.provider' = 'codex'
-                   AND e.event->>'$.thread' = ?2
-                   AND json_type(e.event, '$.threadTotal') = 'object'
-                 ORDER BY e.id DESC LIMIT 1",
-                params![s, saved.thread],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
+            load_coordinator_codex_baseline(db, s, &saved.thread)?
+                .map(|counters| counters.to_json().to_string())
         } else {
             None
         };
@@ -467,12 +456,37 @@ pub(super) fn resolve_attempt_task(
     .map_err(Into::into)
 }
 
+fn load_coordinator_codex_baseline(
+    db: &Connection,
+    requirement: &str,
+    thread: &str,
+) -> Result<Option<process::CodexUsageCounters>> {
+    if thread.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT e.event->>'$.threadTotal'
+         FROM timeline e
+         WHERE e.requirement = ?1 AND e.task IS NULL
+           AND e.event->>'$.thread' = ?2
+           AND json_type(e.event, '$.threadTotal') = 'object'
+           AND (
+               (e.event->>'$.kind' = 'coordinator_call' AND e.event->>'$.provider' = 'codex')
+               OR (e.event->>'$.kind' = 'context_usage'
+                   AND coalesce(e.event->>'$.provider', 'codex') = 'codex')
+           )
+         ORDER BY e.id DESC",
+    )?;
+    let mut rows = stmt.query(params![requirement, thread])?;
+    lifecycle::collect_codex_baseline_rows(&mut rows)
+}
+
 pub(super) fn load_previous_run(
     db: &Connection,
     requirement: &str,
     attempt: &str,
 ) -> Result<Option<Value>> {
-    Ok(rows(
+    let mut run = rows(
         db,
         "SELECT c.*,w.dir,w.base,w.task worktree_task,w.artifact,
                 coalesce(w.artifact,c.expected_head) checkpoint,
@@ -509,7 +523,22 @@ pub(super) fn load_previous_run(
          WHERE c.attempt=? AND t.requirement=?",
         params![attempt, requirement],
     )?
-    .pop())
+    .pop();
+    if let Some(ref mut run) = run
+        && run["provider"] == "codex"
+    {
+        let parsed = process::CodexUsageCounters::from_json_value(&run["usage"]);
+        let baseline = if parsed.is_some_and(process::CodexUsageCounters::has_all) {
+            parsed
+        } else {
+            lifecycle::load_codex_attempt_baseline(db, attempt)?
+        };
+        run["usage"] = match baseline {
+            Some(counters) => json!(counters.to_json().to_string()),
+            None => Value::Null,
+        };
+    }
+    Ok(run)
 }
 
 pub(super) fn resolve_previous_run(
