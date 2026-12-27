@@ -10,7 +10,6 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 | :--- | :--- | :--- |
 | Windows 桌面端 | `desktop/` + `ext/workbench-native` | 主工作台界面与进程内 Rust 原生扩展，负责本机与个人多 PC 联邦侧栏、代理 CLI 调度、SQLite（Schema 133）持久化、三档工作区与 Git worktree 管理、会话公告板与回环 MCP 服务（`board_mcp/`）、会话画布（`repo/canvas.rs`）、共生猫灵全栈引擎与 Win32 桌面传感器（`repo/pet.rs` / `pet_engine.rs` / `pet_desktop_sensor.rs`）、确定性团队 Watchdog（`repo/watchdog.rs`）、仓库级持久记忆（`repo/memory.rs` / `repo/memory_routes.rs`）、零域名局域网直连（Direct WS）、内置本地 Tunnel 入口（`127.0.0.1:8787`）与托管 `cloudflared`，以及个人多机连接池 `PeerPool` |
 | 手机原生工作台 | `mobile/` + `ext/workbench-mobile-native`（NSH 纯 TSX 原生应用） | Android / iOS 独立安装包，复用仓库工作台核心交互，支持单口令/扫码/局域网快速配对（自动识别设备类型）、多台个人 PC 切换、「原生对话」空闲切换、移动端检查器（`任务记录 / 公告板 / 代码改动 / 画布`）、非阻塞视觉证据与「仓库记忆」治理、共生猫灵原生 60fps 物理伴随与 `/pet/state` 离线缓存翻阅、全套个人远程操作（含次级菜单终端与跨机接力）、前台按需拉取（Pull）省电重连与 20 秒后台宽限本地通知、相册与文件分片上传、离线只读缓存 |
-| Web 预览模式 | `web/`（`nsh dev web --target web`） | 使用内存样例数据预览仓库工作台界面与交互 |
 
 > 说明：旧版独立无状态中继服务目录 `relay/` 已移除；远程连接统一由桌面端零域名局域网直连（Direct WS）与桌面端内置本地 Tunnel 入口（`127.0.0.1:8787` + 托管 `cloudflared`）承载。Rust 原生核心按薄门面拆分职责子模块：`repo/board.rs`（`board/{types,posts,attachments,sleep,tests}.rs`）、`repo/memory.rs` + `repo/memory_routes.rs`、`repo/pet.rs`（`pet/{types,store,forage,brain}.rs`）、`repo/coordinator.rs`（`coordinator/{escalation,native,tests}.rs`）与 `board_mcp.rs`（`board_mcp/{http,tools,tests}.rs`），前端公告板附件、视觉证据、仓库记忆与共生猫灵均由独立组件与 Store 模块承载。
 
@@ -85,7 +84,7 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
   - 公告板附件持久化为 `board_post_files` 快照（句柄 `board-file:<id>`），`/attachments/preview` 原生支持预览与缩放。公告板图片在帖子卡片内以自适应媒体网格展示并支持灯箱浏览。
   - 当当前会话版本的公告板存在图片附件（例如子任务执行 UI 验证后通过 `board_post` `attachments` 附带的页面截图）时，会话区候选处理卡片（`CandidateCard`）自动渲染紧凑、非阻塞的「视觉证据」条（`CandidateVisualEvidence`）：展示缩略图画廊、张数与帖子计数及最新帖摘要，支持灯箱看大图、一键「查看 `#<id>` / 查看原帖」跳转公告板定位，以及一键「带图返修」将原帖说明与截图快照自动带入主输入栏派发协调员返修。整个视觉验收通道绝不阻塞验证或合并。
 - **Diff 检查器**：支持多文件统一补丁折叠视图与单文件对比切换，支持中日韩字词级行内高亮，桌面端支持宽屏并排审查改动（不设 PR 式行内批次同行评审或通过/退回审批流）。
-- **会话区候选处理卡片与非阻塞顾问式 AI 代码审查（`candidateReview`）**：候选处理卡片（`CandidateCard`）仅在会话区展示，桌面端、Web 端与移动端共用一致的折叠与就地展开交互。默认收起为精简摘要与主交付操作，点击「查看改动」仍打开检查器「代码改动」或宽屏差异界面；在卡片内按需展开可就地查看非阻塞顾问式 AI 审查建议（`CandidateReview`）、冲突文件清单、交付错误日志详情、工作区状态与「刷新工作区」、验证、简化改动及桌面端跨机操作。开启 AI 代码审查开关后，候选合成时后台自动执行内置 AI `candidateReview`；该审查为纯非阻塞顾问通道，候选验证通过后直接进入 `artifact_ready` 可交付态，绝不锁定会话、也不阻塞合并操作，用户可在会话区候选卡片内就地展开按需勾选任意建议并点击「提交所选问题」派发协调员返修，或直接执行交付。
+- **会话区候选处理卡片与非阻塞顾问式 AI 代码审查（`candidateReview`）**：候选处理卡片（`CandidateCard`）仅在会话区展示，桌面端与移动端共用一致的折叠与就地展开交互。默认收起为精简摘要与主交付操作，点击「查看改动」仍打开检查器「代码改动」或宽屏差异界面；在卡片内按需展开可就地查看非阻塞顾问式 AI 审查建议（`CandidateReview`）、冲突文件清单、交付错误日志详情、工作区状态与「刷新工作区」、验证、简化改动及桌面端跨机操作。开启 AI 代码审查开关后，候选合成时后台自动执行内置 AI `candidateReview`；该审查为纯非阻塞顾问通道，候选验证通过后直接进入 `artifact_ready` 可交付态，绝不锁定会话、也不阻塞合并操作，用户可在会话区候选卡片内就地展开按需勾选任意建议并点击「提交所选问题」派发协调员返修，或直接执行交付。
 - **统一 `"引用到对话"` 代码与帖子反馈**：在 Diff 检查器或检查器 `"源码"` 标签页中划选代码行范围（或点击修改块引用按钮），生成携带文件路径、行号范围与代码片段的 `"引用到对话"` 芯片（`codeRefs`）挂入主会话输入框；在「公告板」点击「引用到对话」也可将帖子正文与截图带入主输入框，附带修改意见或追问统一交由协调员处理。
 - **源码浏览与桌面端轻量直改（`Mod+S`）**：桌面端右侧检查器提供 `"源码"` 标签页，保持左侧对话常驻可见的同时并排查阅当前候选工作区或本地工作区文件；在非规划、运行、构建、交付或迁移态下可直接编辑并按 `Mod+S` 保存源码（存在候选 worktree 时自动生成修订提交并更新候选 SHA、失效旧验证记录并保持 `artifact_ready` 态供重新验证或合并；否则直接写入本地工作区）。
 - **合并到分支**：工作台在隔离 worktree 中生成候选提交。选择「合并到分支」后，同一仓库的同一目标分支按顺序验证和合并。轮到该候选时，工作台读取目标分支最新的 HEAD。
@@ -195,14 +194,12 @@ Avalonz 是一款面向个人开发者的多设备 Git 仓库多代理工程工�
 ### 开发、验证与打包命令
 
 ```powershell
-# 桌面与 Web 预览开发
+# 桌面端开发
 nsh dev
-nsh dev web --target web
 
 # 全量检查与测试
 nsh check
 nsh test
-nsh check web
 npm ci --prefix mobile
 nsh check mobile
 nsh test mobile
@@ -218,7 +215,7 @@ nsh package --target ios --out dist/mobile mobile
 
 ## 8. Avalonz 共生猫灵（Phase 1 - Phase 3 完整能力）
 
-共生猫灵是面向 Windows 桌面端与移动端的本地优先只读研发伴灵（不侵入 `web/` 预览），以 60fps 原生 Rust 物理、零 Token 逗猫物理玩具与程序化矢量渲染承载多代理状态可视化，并由严格限流降级的轻量受控 AI 意识层提供多轮会话脉搏耳语、领地画像自动演化、全类型只读仓库寻宝与投喂灵感。
+共生猫灵是面向 Windows 桌面端与移动端的本地优先只读研发伴灵，以 60fps 原生 Rust 物理、零 Token 逗猫物理玩具与程序化矢量渲染承载多代理状态可视化，并由严格限流降级的轻量受控 AI 意识层提供多轮会话脉搏耳语、领地画像自动演化、全类型只读仓库寻宝与投喂灵感。
 
 ### 8.1 双层引擎、逗猫物理玩具、分身雷达与视觉表现
 

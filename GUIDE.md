@@ -94,11 +94,10 @@ Avalonz 内置严格只读的「共生猫灵」伴随体验（支持 Windows 桌
 
 桌面界面直接调用进程内 Rust 扩展。SQLite（Schema 133）保存仓库会话、聊天与公告板附件快照、任务、时间线事件与大输出独立存储（`timeline_outputs`，单条上限 524,288 字符）、公告板帖子与游标、会话画布（`session_canvases*`）、共生猫灵 5 张表（`pet_config` / `pet_profile` / `pet_repo_impressions` / `pet_gifts` / `pet_diary`）、仓库级持久记忆、会话交接胶囊与增量观察日志、6 张 FTS5 无损回查索引（`messages_fts` / `board_posts_fts` / `timeline_fts` / `timeline_outputs_fts` / `repo_memories_fts` / `session_canvases_fts`）以及交付记录。数据默认位于 NSH 应用数据目录，可在「设置」的「运行环境」查看路径，或在启动前用环境变量 `WORKBENCH_STATE` 指定独立目录。正常关窗时，在途任务或远程访问通过系统托盘继续运行。从托盘或开始菜单可以重新打开窗口。进程意外退出后可查看中断记录并重试。
 
-开发环境需要 NSH 0.11.0、Rust 和 Windows C++ 构建工具。在仓库根目录运行以下命令。浏览器预览使用内存仓库和模拟的 agy 选项。
+开发环境需要 NSH 0.11.0、Rust 和 Windows C++ 构建工具。在仓库根目录运行以下命令。
 
 ~~~powershell
 nsh dev
-nsh dev web --target web
 ~~~
 
 ## 验证与发行
@@ -108,7 +107,6 @@ nsh dev web --target web
 ~~~powershell
 nsh check
 nsh test
-nsh check web
 nsh build --release
 nsh package --target windows --out dist
 ~~~

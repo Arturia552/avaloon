@@ -5,7 +5,6 @@
   "scripts": {
     "start": "nsh dev",
     "desktop": "nsh dev",
-    "web": "nsh dev web --target web",
     "typecheck": "nsh check",
     "test": "nsh test",
     "build": "nsh build --release",

@@ -76,7 +76,6 @@ nsh check
 nsh test
 nsh check mobile
 nsh test mobile
-nsh check web
 nsh build --release
 ```
 
