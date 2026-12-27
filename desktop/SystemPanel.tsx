@@ -718,7 +718,7 @@ function SystemDetails(p:SystemProps){
               busyAction={authSupported()?p.auth?.busyAction('codex')??null:null}
               activeTasks={activeTasks()}
               loginModalOpen={!!p.loginModalOpenFor?.('codex')}
-              missing="Codex CLI"
+              missing="Codex"
               loginCmd="codex login"
               remote={p.remote}
               copying={copying()==='codex'}

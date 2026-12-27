@@ -1093,7 +1093,7 @@ async fn start_codex_login(st: &Arc<State>, mode: LoginMode) -> Result<PendingLo
         .connect(config)
         .await
         .map_err(|err| match err {
-            app_server::Error::NotInstalled => anyhow::anyhow!("未安装 Codex CLI"),
+            app_server::Error::NotInstalled => anyhow::anyhow!("未安装 Codex"),
             other => anyhow::anyhow!(other),
         })?;
 
@@ -1778,7 +1778,7 @@ async fn logout_async(st: &Arc<State>, body: &Value) -> Result<AuthStatusSnapsho
                 .connect(st.agent.codex_config())
                 .await
                 .map_err(|err| match err {
-                    app_server::Error::NotInstalled => anyhow::anyhow!("未安装 Codex CLI"),
+                    app_server::Error::NotInstalled => anyhow::anyhow!("未安装 Codex"),
                     other => anyhow::anyhow!(other),
                 })?;
             client

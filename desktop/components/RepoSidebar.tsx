@@ -495,7 +495,12 @@ function formatMobileActiveDetail(
   return branch?`分支 ${branch}`:'';
 }
 
-type MobileSidebarView='repos'|'active';
+export type MobileSidebarView='repos'|'active';
+export const MOBILE_SIDEBAR_VIEW_STORAGE_KEY='mobile-sidebar-view';
+
+export function parseStoredMobileSidebarView(raw:string|null):MobileSidebarView{
+  return raw?.trim()==='active'?'active':'repos';
+}
 type MobileActiveItem={
   key:string;
   root:string;
@@ -690,6 +695,8 @@ export function RepoSidebar(p:{
   onQuotaLogin?:(provider:QuotaProviderId)=>void;
   compact:()=>boolean;
   railCollapsed:()=>boolean;
+  mobileView?:()=>MobileSidebarView;
+  onMobileViewChange?:(view:MobileSidebarView)=>void;
   settingsOpen:()=>boolean;
   onOpenSettings:()=>void;
   onOpenSearch?:()=>void;
@@ -707,7 +714,12 @@ export function RepoSidebar(p:{
   const settingsActive=()=>p.settingsOpen();
   const phone=()=>isMobile && p.compact();
   const searchOpen=signal(false);
-  const mobileView=signal<MobileSidebarView>('repos');
+  const localMobileView=signal<MobileSidebarView>('repos');
+  const mobileView=():MobileSidebarView=>p.mobileView?p.mobileView():localMobileView();
+  function setMobileView(next:MobileSidebarView){
+    if(!p.mobileView)localMobileView.set(next);
+    p.onMobileViewChange?.(next);
+  }
   const filter=signal('');
   const query=computed(()=>filter().trim().toLowerCase());
   const searchTokens=computed(()=>query().split(/\s+/).filter(Boolean));
@@ -2108,7 +2120,7 @@ export function RepoSidebar(p:{
                     </View>
                     <View class="pt-1">
                       <Action variant="tonal" size="md" touch centered label="查看全部仓库"
-                        onPress={()=>{hapticSelection();mobileView.set('repos');}}/>
+                        onPress={()=>{hapticSelection();setMobileView('repos');}}/>
                     </View>
                   </View>
                 }>
@@ -2440,7 +2452,7 @@ export function RepoSidebar(p:{
                             onPress={()=>{
                               if(mobileView()==='repos')return;
                               hapticSelection();
-                              mobileView.set('repos');
+                              setMobileView('repos');
                             }}>
                             <Text
                               style={{...typeScale.label,fontWeight:mobileView()==='repos'?600:500,numberOfLines:1}}
@@ -2461,7 +2473,7 @@ export function RepoSidebar(p:{
                             onPress={()=>{
                               if(mobileView()==='active')return;
                               hapticSelection();
-                              mobileView.set('active');
+                              setMobileView('active');
                             }}>
                             <If when={mobileActiveGroups().dotTone}>
                               {tone=><View testID="sidebar-mobile-tab-active-dot" class="shrink-0">

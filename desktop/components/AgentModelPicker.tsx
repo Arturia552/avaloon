@@ -12,7 +12,7 @@ import {
 import type {RepoStore} from '../store/repoStore';
 
 export const AGENT_PROVIDERS:readonly Provider[]=['codex','antigravity'];
-export const providerLabels={codex:'Codex CLI',antigravity:'Antigravity'} satisfies Record<Provider,string>;
+export const providerLabels={codex:'Codex',antigravity:'Antigravity'} satisfies Record<Provider,string>;
 export const effortNames:Record<string,string>={
   none:'None',
   minimal:'Minimal',

@@ -83,7 +83,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotInstalled => f.write_str("未安装 Codex CLI"),
+            Self::NotInstalled => f.write_str("未安装 Codex"),
             Self::Startup(reason) => write!(f, "启动 Codex App Server 失败: {reason}"),
             Self::Protocol(reason) => write!(f, "Codex 协议错误: {reason}"),
             Self::Rpc(err) => write!(f, "Codex RPC 错误 {}: {}", err.code, err.message),

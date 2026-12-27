@@ -4,7 +4,7 @@
 
 ## 运行条件
 
-- 工作台需要 Git 和本机可执行的 Codex CLI。可用 `WORKBENCH_CODEX` 指定可执行文件路径。Windows 也会查找 PATH 中的 npm 安装，此时需要 Node.js。模拟协议回归使用 Node.js。
+- 工作台需要 Git 和本机可执行的 Codex。可用 `WORKBENCH_CODEX` 指定可执行文件路径。Windows 也会查找 PATH 中的 npm 安装，此时需要 Node.js。模拟协议回归使用 Node.js。
 - CLI 需要支持 stdio App Server、下表的请求与通知，以及 `multi_agent_v2`、`thread/fork.lastTurnId` 和 `turn/start.outputSchema`。0.177.3 是本次采样版本，尚未确定最低版本。旧版缺少能力时升级 CLI 并重启工作台。
 - 本机完成登录后再使用。切换账号后确认运行环境和额度，模型变更后在代理设置中刷新。图片需要当前模型声明支持 `image`。工作台数据库目录由 `WORKBENCH_STATE` 控制，CLI 的配置和会话目录由 `CODEX_HOME` 控制。
 
@@ -15,7 +15,7 @@
 | 项目和来源 | 现行链路 | 候选回归入口 |
 | --- | --- | --- |
 | 进程管理 `c03bc3b` | `state.rs` 持有共享 Manager。`process/codex.rs` 按命令、启动目录、环境和策略复用连接，并按 `LifecyclePolicy` 执行空闲回收与长驻老化平滑轮换。并发请求共享握手，按请求 ID 匹配响应。断线后已写入的请求结果未知，后续调用重建连接。 | `handshake_is_shared_and_responses_can_arrive_out_of_order`、`disconnect_fails_all_calls_without_replay_and_next_connect_rebuilds`、`lifecycle_policy_defaults_and_idle_ttl_recycles_and_rebuilds`、`active_rpc_and_subscription_prevent_idle_recycle`、`active_turn_holds_session_lease_until_unsubscribe`、`max_sessions_rotates_gracefully_and_exits_immediately_when_drained`、`max_age_rotates_gracefully_and_waits_for_session_and_subscription`、`cancel_thread_holds_lease_until_background_unsubscribe_completes` |
-| 权限与子代理 `223f089` | `process/codex_policy.rs` 不再在线程或轮次请求中强制覆盖 `sandbox`、`sandboxPolicy` 或 `approvalPolicy`，所有角色统一沿用本机 Codex CLI 的沙箱与审批配置，并由提示词职责约束与 MCP 权限隔离保障边界。只有经 `repo/coordinator/provider.rs` 调用的协调员分析才使用 `CodexPolicy::Coordinator`，搜索、MCP、插件、子代理和工具输出沿用用户配置。候选验证失败归因、测试用例审查、冲突解决复核和只读任务使用 `CodexPolicy::ReadOnly`，禁用子代理；源码问答与输入预测禁用搜索、MCP 和本机工具；写任务仅匹配 simplify 技能时开启子代理。 | `process::codex_policy::tests`、`validation::tests` |
+| 权限与子代理 `223f089` | `process/codex_policy.rs` 不再在线程或轮次请求中强制覆盖 `sandbox`、`sandboxPolicy` 或 `approvalPolicy`，所有角色统一沿用本机 Codex 的沙箱与审批配置，并由提示词职责约束与 MCP 权限隔离保障边界。只有经 `repo/coordinator/provider.rs` 调用的协调员分析才使用 `CodexPolicy::Coordinator`，搜索、MCP、插件、子代理和工具输出沿用用户配置。候选验证失败归因、测试用例审查、冲突解决复核和只读任务使用 `CodexPolicy::ReadOnly`，禁用子代理；源码问答与输入预测禁用搜索、MCP 和本机工具；写任务仅匹配 simplify 技能时开启子代理。 | `process::codex_policy::tests`、`validation::tests` |
 | 事件 `8c61191` | `process/codex_events.rs` 按线程、轮次、项目 ID 合并增量与快照。区分进度、阶段答复、最终答复、用量和终态。结构化答复须通过本地 Schema 校验，原始 JSON 不作为最终消息展示。 | `process::codex_events::tests`、`codex_image_schema_failure_and_broken_stream_recover_without_replay` |
 | 模型 `4f3d669` | `process/models.rs` 从 `config/read` 和分页 `model/list` 获取模型、强度、输入类型，按目录缓存 5 分钟。`/agent-options` 区分提供方，桌面与手机共用选择逻辑。 | `paginated_catalog_resolves_cli_defaults_and_validates_overrides`、`mobile/App.test.tsx`、`mobile/cache.test.ts` |
 | 账号与额度 `86c64c8` | `quota.rs` 使用 `account/read`、`account/rateLimits/read` 和账号通知。换号失效，缓存最长 60 秒，受重置时间约束。API Key 单独展示。过期、陈旧或专属模型窗口不触发全局额度冷却。 | `quota::tests`、`desktop/store/quotaStore.test.ts`、手机侧栏多窗口用例 |

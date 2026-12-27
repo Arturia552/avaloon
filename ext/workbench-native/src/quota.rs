@@ -298,7 +298,7 @@ impl QuotaCache {
         match self.session(st, config).await {
             Ok(session) => session.refresh(mode).await,
             Err(app_server::Error::NotInstalled) => {
-                ProviderQuota::unavailable(QuotaStatus::NotInstalled, false, "未安装 Codex CLI")
+                ProviderQuota::unavailable(QuotaStatus::NotInstalled, false, "未安装 Codex")
             }
             Err(_) => ProviderQuota::unavailable(QuotaStatus::Error, false, "Codex 服务不可用"),
         }

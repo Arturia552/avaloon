@@ -1153,7 +1153,7 @@ const previewAuth:Record<AuthProviderId,ProviderAuthStatus>={
     status:'authenticated',
     installed:true,
     authenticated:true,
-    version:'Codex CLI · 样例',
+    version:'Codex · 样例',
     authMode:'chatgpt',
     account:{email:'preview@avalonz.dev',plan:'pro'},
     canLogin:true,
@@ -1407,7 +1407,7 @@ const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestO
     });
   }
   if(route==='/agent-options'){
-    if(body.provider!=='antigravity')throw Error('网页预览未连接 Codex CLI，无法查询模型目录');
+    if(body.provider!=='antigravity')throw Error('网页预览未连接 Codex，无法查询模型目录');
     const model=body.model==null || body.model==='default'?previewAgyModels[0]:previewAgyModels.find(m=>m.id===body.model);
     const options:AgentOptions={
       models:previewAgyModels.map(({id,label})=>({id,label})),
@@ -1912,7 +1912,7 @@ const request:RequestFn=async <T,>(route:string,rawBody:object,options?:RequestO
     release,schema:0,git:'git · Web 预览',state:'Web 样式预览',
     codex:{
       ready:previewAuth.codex.authenticated,
-      version:'Codex CLI · 样例',
+      version:'Codex · 样例',
       ...(previewAuth.codex.authMode?{authMode:previewAuth.codex.authMode}:{}),
       ...(previewAuth.codex.account?{account:cloneJson(previewAuth.codex.account)}:{})
     },

@@ -1025,23 +1025,6 @@ export function RepositoryWorkbench(p:{
                 <If when={!hasMobileSessionMeta()}>
                   <RemoteStatusPill remote={p.remoteStatus} onPress={p.onRemoteSettings}/>
                 </If>
-                <If when={topbar.showMobileRepoMemory() && pendingMemoryCount()>0}>
-                  <View testID="mobile-header-pending-memory-island" class="items-center justify-center rounded-full overflow-hidden"
-                    style={{minHeight:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>
-                    <Button
-                      accessibilityLabel={`仓库记忆，${pendingMemoryCount()} 条提议待审核`}
-                      accessibilityHint="直达待审核仓库记忆提议"
-                      onPress={()=>p.onOpenRepoMemory?.({tab:'proposed'})}
-                      class={`flex-row items-center gap-1 px-3 rounded-full hover:bg-muted/60 active:bg-muted/80 ${focusRingClass}`}
-                      activeStyle={pressScale()}
-                      style={{minHeight:mobileIslandSize(),...pressTransition()}}>
-                      <Glyph name="skill" size={16} tone="warning"/>
-                      <Text class={`${typeClass.caption} font-semibold text-warning`} style={tabular}>
-                        {String(pendingMemoryBadge())}
-                      </Text>
-                    </Button>
-                  </View>
-                </If>
                 <If when={topbar.showMobileActionsIsland()}>
                   <View testID="mobile-header-actions-island" class="flex-row items-center rounded-full overflow-hidden"
                     style={{minHeight:mobileIslandSize(),minWidth:mobileIslandSize(),flexShrink:0,...mobileHeaderIslandSurface()}}>

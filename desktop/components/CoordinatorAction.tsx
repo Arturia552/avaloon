@@ -57,9 +57,15 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
               onPress={()=>{hapticImpact('light');void p.repo.wakeTask(p.task.id);}}/>
           </If>
           <If when={stop()}>
-            <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger"
-              size={p.detail?(p.touch?'lg':'md'):'sm'} centered={p.touch || !p.detail} touch={p.touch} fullWidth={p.detail && p.touch}
-              label="停止此任务"/>
+            <If when={p.detail} else={
+              <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger"
+                iconOnly icon="stop" size="sm" compact touch={p.touch}
+                label="停止此任务"/>
+            }>
+              <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger"
+                size={p.touch?'lg':'md'} centered={p.touch} touch={p.touch} fullWidth={p.touch}
+                label="停止此任务"/>
+            </If>
           </If>
           <If when={retry() || recover()}>
             <CoordinatorAction repo={p.repo} action="retry" task={p.task.id} variant={recover() && !p.detail?'tonal':'primary'}
@@ -90,7 +96,9 @@ export function TaskActions(p:{repo:RepoStore;task:TaskRow;touch:boolean;detail?
             onPress={()=>{hapticImpact('light');void p.repo.wakeTask(p.task.id);}}/>
         </If>
         <If when={stop()}>
-          <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger-chip" centered touch={p.touch} compact label="停止此任务"/>
+          <CoordinatorAction repo={p.repo} action="stop-task" task={p.task.id} variant="danger"
+            iconOnly icon="stop" size="sm" compact touch={p.touch}
+            label="停止此任务"/>
         </If>
         <If when={retry()}>
           <CoordinatorAction repo={p.repo} action="retry" task={p.task.id} variant="chip" centered touch={p.touch} compact label="重试"/>

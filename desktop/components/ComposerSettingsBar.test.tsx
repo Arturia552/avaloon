@@ -349,7 +349,7 @@ test('desktop pause/resume availability, quiet-bar agent summary, and mobile tou
   expect(formatQuietBarAgentSummary({
     lead:{provider:'codex',model:null,effort:null},
     worker:null
-  })).toBe('Codex CLI');
+  })).toBe('Codex');
 
   // Mobile hitSlop expands 28pt quiet-bar buttons to 44pt (iOS) / 48pt (Android) touch targets.
   expect(quietBarTouchHitSlop(28,44)).toEqual({top:8,bottom:8,left:2,right:2});

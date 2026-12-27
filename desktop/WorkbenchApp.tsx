@@ -16,7 +16,7 @@ import {ComposerPredictSettings} from './components/ComposerPredictSettings';
 import {PetInteractionSheet,feedPetFromClipboard} from './components/PetInteractionSheet';
 import {PetSettings} from './components/PetSettings';
 import {PetStageOverlay} from './components/PetStageOverlay';
-import {RepoSidebar} from './components/RepoSidebar';
+import {MOBILE_SIDEBAR_VIEW_STORAGE_KEY,parseStoredMobileSidebarView,RepoSidebar,type MobileSidebarView} from './components/RepoSidebar';
 import {RepoDialogs} from './components/RepoDialogs';
 import {RepoMemoryDialog,type RepoMemoryDialogRequest,type RepoMemorySourceTarget} from './components/RepoMemoryDialog';
 import {CommandPaletteDialog,type PaletteAction} from './components/CommandPaletteDialog';
@@ -358,6 +358,7 @@ export function WorkbenchApp(p:{
   const inspector=panelPreference(layout,'inspector',raw=>storedWidth(raw,320,Math.round(620*textScale())));
   const terminal=panelPreference(layout,TERMINAL_HEIGHT_STORAGE_KEY,parseStoredTerminalHeight);
   const folded=signal(false);
+  const mobileSidebarView=signal<MobileSidebarView>('repos');
   const searchOpen=signal(false);
   const settingsTab=signal<SettingsTab|null>(null);
   const runtimeMachinePref=signal<string|null>(null);
@@ -373,10 +374,23 @@ export function WorkbenchApp(p:{
 
   let closed=false;
   let foldedEdited=false;
+  let mobileSidebarViewEdited=false;
   cleanup(()=>{closed=true;});
   void p.layoutStorage?.read('folded').then(raw=>{
     if(!closed && !foldedEdited && raw==='1')folded.set(true);
   }).catch(()=>{});
+  if(mobile){
+    void p.layoutStorage?.read(MOBILE_SIDEBAR_VIEW_STORAGE_KEY).then(raw=>{
+      if(!closed && !mobileSidebarViewEdited)mobileSidebarView.set(parseStoredMobileSidebarView(raw));
+    }).catch(()=>{});
+  }
+  function setMobileSidebarView(next:MobileSidebarView){
+    mobileSidebarViewEdited=true;
+    mobileSidebarView.set(next);
+    if(mobile){
+      void p.layoutStorage?.write(MOBILE_SIDEBAR_VIEW_STORAGE_KEY,next).catch(()=>{});
+    }
+  }
 
   const railMin=()=>Math.round(224*textScale());
   const threadMin=()=>chatLayout.indent+22*chatType.body.fontSize*textScale()+48;
@@ -1685,6 +1699,8 @@ export function WorkbenchApp(p:{
     onQuotaLogin={provider=>openAuthLogin({provider,machineId:activeQuotaKey()})}
     compact={compact}
     railCollapsed={railCollapsed}
+    mobileView={mobile?mobileSidebarView:undefined}
+    onMobileViewChange={mobile?setMobileSidebarView:undefined}
     settingsOpen={settingsOpen}
     onOpenSettings={()=>openSidebarSettings('runtime')}
     onOpenSearch={!mobile?()=>searchOpen.set(true):undefined}

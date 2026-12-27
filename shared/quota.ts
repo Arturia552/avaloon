@@ -55,7 +55,7 @@ export function quotaProviderLabel(provider: QuotaProviderId): string {
 
 export function quotaProviderFullLabel(provider: QuotaProviderId): string {
   switch (provider) {
-    case 'codex': return 'Codex CLI';
+    case 'codex': return 'Codex';
     case 'antigravity': return 'Antigravity';
     default: return String(provider);
   }

@@ -28,7 +28,7 @@ web
 
 ## Capabilities and Constraints
 
-仓库工作台支持本机已登录的 Codex CLI（App Server）与 Antigravity CLI（ACP），可分别为协调员、子任务与候选审查员选择提供方、模型和推理强度。聊天上传与代理通过 `board_post` 附带的公告板附件均支持常见图片（PNG / JPEG / GIF / BMP / WebP）与 UTF-8 / 带 BOM 的 UTF-16 文本，单文件上限 8 MiB、单次最多 16 个、合计 32 MiB。
+仓库工作台支持本机已登录的 Codex（App Server）与 Antigravity CLI（ACP），可分别为协调员、子任务与候选审查员选择提供方、模型和推理强度。聊天上传与代理通过 `board_post` 附带的公告板附件均支持常见图片（PNG / JPEG / GIF / BMP / WebP）与 UTF-8 / 带 BOM 的 UTF-16 文本，单文件上限 8 MiB、单次最多 16 个、合计 32 MiB。
 
 任务支持三档工作区模式：`readonly`（只读模式，沿用本机 CLI 沙箱与审批配置，由职责约束不改文件、无候选）、`direct`（主工作区原地修改并保留 `direct_snapshot` 树快照，路径冲突的并发直改任务自动串行，默认不走候选合并；支持 `/coordinator` 的 `rollback-direct-task` 按 `direct_snapshot.paths` 经临时 `GIT_INDEX_FILE` 保护性回滚，保护真实暂存区与范围外改动，检测二次修改冲突返回 `ERR_DIRECT_ROLLBACK_CONFLICT` 并支持 `force: true` 强制回滚；支持 `promote-direct` 将受限二进制补丁应用至隔离 candidate worktree 进入验证与 AI 审查，冲突返回 `ERR_DELIVERY_CONFLICT`，任务快照暴露 `directSafety`）与 `worktree`（默认，独立 Git worktree 写代码与验证，自动合成候选进入 `artifact_ready` 可交付态；仅含非 `worktree` 任务的会话完成后直接收敛至 `completed`）。协调员决策协议为 `PROTOCOL_VERSION = 7`（向后兼容旧版 Decision / TaskSpec）：支持 `TaskSpec.forkFrom` 让子任务首次启动时从同会话已完成上游任务 `key`（需在 `dependsOn` 中或为同会话历史 `artifact_ready` 任务）或 `"coordinator"` 热派生会话线程，顶部注入跨任务切换头（上限 1,000 字符）且不继承上游 `source_artifact`，当源线程缺失/失效、跨提供方、缺派生锚点或首轮派生失败时自动优雅降级为新线程并记录 `cross_task_fork_fallback`；同时支持 `Decision.fanOut` 受控原生分片扇出（单轮最多 8 组、每组 1..=16 项，支持 `{target}`/`{key}`/`{index}`/`{paths}`/`{note}` 模板占位符，确定性展开为标准 `TaskSpec` 并统一校验 DAG，`direct` 模式禁止单组多元素无序并发直改）。
 
