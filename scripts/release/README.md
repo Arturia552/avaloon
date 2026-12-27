@@ -122,7 +122,7 @@ Android 仅在 `build-android` 中编译一次。预构建的 arm64-v8a APK 使�
 | 名称 | 类型与存放位置 | 是否必填 | 用途说明 |
 | --- | --- | --- | --- |
 | `WINDOWS_UPDATE_PRIVATE_KEY` | `release-windows` Environment Secret | 必填 | Windows 更新 Ed25519 PKCS#8 PEM 私钥原文（支持多行 PEM 或转义 `\n`） |
-| `WINDOWS_UPDATE_PUBLIC_KEY` | Repository Variable | 可选 | 64 位小写十六进制 Ed25519 公钥。审批前 `build-windows` 与审批后 `publish-windows` 均通过 `vars.WINDOWS_UPDATE_PUBLIC_KEY` 读取，因此必须配置为仓库级 Variable；未设置时打包使用源码 `ext/workbench-native/src/windows_update.rs` 内置公钥，签名阶段自动由私钥推导并验签；若配置，必须与私钥推导公钥完全一致 |
+| `WINDOWS_UPDATE_PUBLIC_KEY` | Repository Variable | 可选 | 64 位小写十六进制 Ed25519 公钥。审批前 `build-windows` 与审批后 `publish-windows` 均通过 `vars.WINDOWS_UPDATE_PUBLIC_KEY` 读取，因此必须配置为仓库级 Variable；未设置时打包使用源码 `ext/native/src/windows_update.rs` 内置公钥，签名阶段自动由私钥推导并验签；若配置，必须与私钥推导公钥完全一致 |
 | `ANDROID_KEYSTORE_BASE64` | `release-android` Environment Secret | 必填 | Android 正式签名 JKS/PKCS12 keystore 文件的 Base64 编码内容（工作流解码前会自动剔除换行与空白） |
 | `ANDROID_KEY_ALIAS` | `release-android` Environment Secret | 必填 | Android 正式签名密钥别名（例如 `avalonz`） |
 | `ANDROID_KEYSTORE_PASSWORD` | `release-android` Environment Secret | 必填 | Android keystore 与私钥使用同一密码，`apksigner` 从环境变量读取 |
@@ -145,7 +145,7 @@ base64 /path/to/avalonz-android-release.jks | tr -d '\n'
 `.github/workflows/release.yml` 固定以下构建与签名工具链版本：
 
 - NSH：`v0.11.0`
-- Rust：`1.100.1`（Android 构建附带 `aarch64-linux-android` 目标）
+- Rust：`1.101.0`（Android 构建附带 `aarch64-linux-android` 目标）
 - Node.js：`24`
 - Inno Setup：`6.4.3`（Windows 托管运行器如缺失则自动安装）
 - JDK：Temurin `17`
@@ -213,7 +213,7 @@ apksigner verify --print-certs <旧版线上Avalonz.apk>
 
 ### 4.2 核对 Windows 更新公钥一致性
 
-使用本地 Windows 私钥推导公钥，核对输出与 `ext/workbench-native/src/windows_update.rs` 中的默认内置公钥（或已设置的 Repository Variable `WINDOWS_UPDATE_PUBLIC_KEY`）一致：
+使用本地 Windows 私钥推导公钥，核对输出与 `ext/native/src/windows_update.rs` 中的默认内置公钥（或已设置的 Repository Variable `WINDOWS_UPDATE_PUBLIC_KEY`）一致：
 
 ```powershell
 node scripts/release/windows-signing.mjs pubkey "$env:USERPROFILE/avalonz-windows-update.pem"

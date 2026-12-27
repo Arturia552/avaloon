@@ -98,7 +98,7 @@ fn workspace() -> Result<PathBuf> {
     ];
     for start in starts.into_iter().flatten() {
         for root in start.ancestors() {
-            if root.join("ext/workbench-native/Cargo.toml").is_file()
+            if root.join("ext/native/Cargo.toml").is_file()
                 && fs::read(root.join("mobile/nsh.json"))
                     .ok()
                     .and_then(|v| serde_json::from_slice::<Value>(&v).ok())

@@ -2,7 +2,7 @@
 name = "workbench-native"
 version = "0.2.1"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.101"
 publish = false
 
 [dependencies]
@@ -20,8 +20,8 @@ tokio = { version = "1", features = ["sync", "macros", "rt-multi-thread", "proce
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 futures-util = { version = "0.3", features = ["sink"] }
-workbench-protocol = { path = "../workbench-protocol" }
-workbench-canvas = { path = "../workbench-canvas" }
+workbench-protocol = { path = "../protocol" }
+workbench-canvas = { path = "../canvas" }
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"

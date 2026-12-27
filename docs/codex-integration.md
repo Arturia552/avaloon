@@ -10,7 +10,7 @@
 
 ## 七项整合核查
 
-下表记录静态核查结果。Rust 路径相对 `ext/workbench-native/src/`。
+下表记录静态核查结果。Rust 路径相对 `ext/native/src/`。
 
 | 项目和来源 | 现行链路 | 候选回归入口 |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ Antigravity 保留 ACP、独立模型目录和清理逻辑。性能采样未打�
 
 ## 常驻进程回收与老化
 
-为控制常驻 `codex app-server` 进程的闲置内存占用与长驻老化风险，`ext/workbench-native/src/process/codex.rs` 为连接池实现了空闲回收与平滑排空轮换策略：
+为控制常驻 `codex app-server` 进程的闲置内存占用与长驻老化风险，`ext/native/src/process/codex.rs` 为连接池实现了空闲回收与平滑排空轮换策略：
 
 - 默认策略（`LifecyclePolicy::default()`）：`idle_ttl = 10 分钟`、`max_age = 4 小时`、`max_sessions = 100`。`Manager::default()` 自动采用默认值；测试可通过 `Manager::with_lifecycle` 注入毫秒级策略。
 - 会话租约与活跃判定：连接状态在单一 `Registry` 锁内维护 `last_active_at`、`active_sessions`、`total_sessions`、`draining` 与 `pending`/`subscribers`，并仅在持锁时判定空闲。`Status::Starting`、存在未释放 `SessionLease`（`active_sessions > 0`）、`pending` 非空或存在未关闭 `Subscription` 均视为活跃，阻止误回收。
@@ -69,9 +69,9 @@ Antigravity 保留 ACP、独立模型目录和清理逻辑。性能采样未打�
 以下命令留给候选阶段。在仓库根目录执行。默认测试使用临时数据，真实 CLI 用例单独启用。
 
 ```powershell
-$manifest = 'ext/workbench-native/Cargo.toml'
+$manifest = 'ext/native/Cargo.toml'
 cargo test --locked --manifest-path $manifest --lib -- codex process::models:: quota::tests validation::tests concurrent_analysis schema_migration antigravity
-cargo test --locked --manifest-path ext/workbench-mobile-native/Cargo.toml --lib codex_catalog
+cargo test --locked --manifest-path ext/mobile-native/Cargo.toml --lib codex_catalog
 nsh check
 nsh test
 nsh check mobile
@@ -83,7 +83,7 @@ nsh build --release
 
 ```powershell
 codex --version
-cargo test --locked --manifest-path ext/workbench-native/Cargo.toml --lib tests::live_codex_ -- --ignored --test-threads=1
+cargo test --locked --manifest-path ext/native/Cargo.toml --lib tests::live_codex_ -- --ignored --test-threads=1
 ```
 
 - `live_codex_coordinator_image` 检查账号与额度、图片能力、只读的绿色 PNG 识别和结构化结果。

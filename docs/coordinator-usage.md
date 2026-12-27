@@ -64,7 +64,7 @@ WHERE task IS NULL AND event->>'$.kind' IN ('coordinator_call','coordinator_anal
 ORDER BY id;
 ```
 
-固定场景见 [双 Provider 回归](../ext/workbench-native/src/tests/coordinator.rs)。模拟端使用固定答复和计数。候选阶段将同一组业务断言分别用于 Codex app-server 与 Antigravity ACP。
+固定场景见 [双 Provider 回归](../ext/native/src/tests/coordinator.rs)。模拟端使用固定答复和计数。候选阶段将同一组业务断言分别用于 Codex app-server 与 Antigravity ACP。
 
 1. 固定 api 和依赖它的 ui 两个任务。连续两次询问同一约束，中间重启。比较两轮发送文本的 UTF-8 长度和 promptBytes.contextAndHandoff。第二轮应省略未变任务，保留最新回复和具有新 ID 的重复问题。
 2. 模拟目标任务输入处理中断，重启后重新打开仓库。首轮重建线程和依赖，后续相同要求只传目标 ID 和新消息。两个独立输入都应入队，同一请求 ID 重放不再派发。

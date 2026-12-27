@@ -19,7 +19,7 @@ def seed(directory):
                     "user.email=fixture@example.invalid", "commit", "-qm", "fixture", "--allow-empty"], check=True)
     root = repo.resolve().as_posix()
     with sqlite3.connect(directory / "workbench.sqlite") as db:
-        sql = ROOT / "ext/workbench-native/src"
+        sql = ROOT / "ext/native/src"
         for script in ("schema.sql", "remote_schema.sql", "candidate_review.sql", "repo/build/schema.sql"):
             db.executescript((sql / script).read_text(encoding="utf-8"))
         db.execute("PRAGMA user_version=121")

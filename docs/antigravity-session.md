@@ -2,7 +2,7 @@
 
 ## 推荐最低版本底线（agy >= 1.6.2）
 
-工作台将 Antigravity CLI 的推荐最低版本底线统一定义为 `MIN_CLI_VERSION = "1.6.2"`（见 `ext/workbench-native/src/process/antigravity.rs`），要求本机安装 `agy >= 1.6.2` 以涵盖以下关键能力与修复：
+工作台将 Antigravity CLI 的推荐最低版本底线统一定义为 `MIN_CLI_VERSION = "1.6.2"`（见 `ext/native/src/process/antigravity.rs`），要求本机安装 `agy >= 1.6.2` 以涵盖以下关键能力与修复：
 
 - ADC token 自动刷新与会话鉴权稳定性；
 - ACP 流静默关闭挂死修复；
@@ -77,7 +77,7 @@ Antigravity CLI 自 1.5.31 起在 `available_commands_update` 中以 `usage` 声
 在仓库根目录按上表的单个测试名运行。真实 CLI 用例需本机已登录并具备相应模型权限。
 
 ```powershell
-$manifest = 'ext/workbench-native/Cargo.toml'
+$manifest = 'ext/native/Cargo.toml'
 cargo test --locked --manifest-path $manifest --lib invalid_acp_decision_creates_zero_tasks
 cargo test --locked --manifest-path $manifest --lib live_agy_coordinator_image -- --ignored
 cargo test --locked --manifest-path $manifest --lib live_cancel_ -- --ignored --test-threads=1
@@ -122,9 +122,9 @@ cargo test --locked --manifest-path $manifest --lib live_cancel_ -- --ignored --
 在仓库根目录复现定向用例。最后一条命令需要已登录的本机 agy。
 
 ```powershell
-cargo test --manifest-path ext/workbench-native/Cargo.toml --lib acp_
-cargo test --manifest-path ext/workbench-native/Cargo.toml --lib reopened_chats_dispatch_with_their_own_cli_arguments
-cargo test --manifest-path ext/workbench-native/Cargo.toml --lib live_acp_ -- --ignored
+cargo test --manifest-path ext/native/Cargo.toml --lib acp_
+cargo test --manifest-path ext/native/Cargo.toml --lib reopened_chats_dispatch_with_their_own_cli_arguments
+cargo test --manifest-path ext/native/Cargo.toml --lib live_acp_ -- --ignored
 ```
 
 ## 历史实测 - agy 1.5.20 的 stream-json 协议

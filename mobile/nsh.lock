@@ -4,7 +4,7 @@
     {
       "name": "workbench-mobile-native",
       "version": "0.1.0",
-      "path": "../ext/workbench-mobile-native",
+      "path": "../ext/mobile-native",
       "module": "workbench-mobile-native"
     }
   ]
