@@ -4,6 +4,7 @@
 
 pub mod app_sandbox;
 pub mod chart;
+pub mod patch;
 pub mod sandbox;
 pub mod svg;
 pub mod types;
@@ -12,6 +13,14 @@ pub use app_sandbox::{
     validate_react_canvas, validate_vue_canvas, wrap_react_sandbox, wrap_vue_sandbox,
 };
 pub use chart::prepare_chart_spec;
+pub use patch::{
+    AppliedCanvasPatch, CANVAS_DEFAULT_READ_CHARS, CANVAS_MAX_PATCH_EDITS, CANVAS_MAX_READ_CHARS,
+    CanvasDiffHunk, CanvasLineSlice, CanvasPatchEdit, ComposedInlineDiffReview,
+    DEFAULT_INLINE_DIFF_MAX_PREVIEW_LINES, INLINE_DIFF_DECORATION_ADDED,
+    INLINE_DIFF_DECORATION_DELETED_MARKER, INLINE_DIFF_PLACEMENT_ABOVE, InlineDiffBlockLayout,
+    InlineDiffDecision, InlineDiffDecorationRange, apply_canvas_patch_edits,
+    compose_inline_diff_review, compute_line_diff_hunks, count_canvas_lines, slice_canvas_lines,
+};
 pub use sandbox::{wrap_html_sandbox, wrap_mermaid_sandbox};
 pub use svg::sanitize_svg;
 pub use types::{
@@ -177,7 +186,201 @@ macro_rules! define_nsh_canvas_engine {
             }
         }
 
-        /// Native canvas sanitization, OXC compilation, sandboxing, chart normalization, and UTF-16 search module.
+        /// User decision for a single inline diff hunk (`"pending"`, `"accepted"`, or `"rejected"`).
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
+        pub enum InlineDiffDecision {
+            /// Awaiting user review.
+            #[default]
+            Pending,
+            /// Hunk accepted.
+            Accepted,
+            /// Hunk rejected.
+            Rejected,
+        }
+
+        impl From<InlineDiffDecision> for canvas_engine::InlineDiffDecision {
+            fn from(decision: InlineDiffDecision) -> Self {
+                match decision {
+                    InlineDiffDecision::Pending => Self::Pending,
+                    InlineDiffDecision::Accepted => Self::Accepted,
+                    InlineDiffDecision::Rejected => Self::Rejected,
+                }
+            }
+        }
+
+        impl From<canvas_engine::InlineDiffDecision> for InlineDiffDecision {
+            fn from(decision: canvas_engine::InlineDiffDecision) -> Self {
+                match decision {
+                    canvas_engine::InlineDiffDecision::Pending => Self::Pending,
+                    canvas_engine::InlineDiffDecision::Accepted => Self::Accepted,
+                    canvas_engine::InlineDiffDecision::Rejected => Self::Rejected,
+                }
+            }
+        }
+
+        /// Minimal contiguous line-level diff hunk returned by [`CanvasEngine::compute_line_diff_hunks`]
+        /// and consumed by [`CanvasEngine::compose_inline_diff_review`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct CanvasDiffHunk {
+            /// Deterministic hunk identifier (`"hunk-1"`, `"hunk-2"`, ...).
+            pub id: String,
+            /// 1-based inclusive start line in the base canvas.
+            pub base_start_line: usize,
+            /// 1-based inclusive end line in the base canvas (`base_start_line - 1` for pure insertion).
+            pub base_end_line: usize,
+            /// 1-based inclusive start line in the proposed canvas.
+            pub proposed_start_line: usize,
+            /// 1-based inclusive end line in the proposed canvas (`proposed_start_line - 1` for pure deletion).
+            pub proposed_end_line: usize,
+            /// Lines removed from the base canvas.
+            #[prop(default)]
+            pub removed_lines: Vec<String>,
+            /// Lines added in the proposed canvas.
+            #[prop(default)]
+            pub added_lines: Vec<String>,
+        }
+
+        impl From<canvas_engine::CanvasDiffHunk> for CanvasDiffHunk {
+            fn from(hunk: canvas_engine::CanvasDiffHunk) -> Self {
+                Self {
+                    id: hunk.id,
+                    base_start_line: hunk.base_start_line,
+                    base_end_line: hunk.base_end_line,
+                    proposed_start_line: hunk.proposed_start_line,
+                    proposed_end_line: hunk.proposed_end_line,
+                    removed_lines: hunk.removed_lines,
+                    added_lines: hunk.added_lines,
+                }
+            }
+        }
+
+        impl From<CanvasDiffHunk> for canvas_engine::CanvasDiffHunk {
+            fn from(hunk: CanvasDiffHunk) -> Self {
+                Self {
+                    id: hunk.id,
+                    base_start_line: hunk.base_start_line,
+                    base_end_line: hunk.base_end_line,
+                    proposed_start_line: hunk.proposed_start_line,
+                    proposed_end_line: hunk.proposed_end_line,
+                    removed_lines: hunk.removed_lines,
+                    added_lines: hunk.added_lines,
+                }
+            }
+        }
+
+        /// Pending inline diff review block layout for NSH `<Editor blocks>`.
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct InlineDiffBlockLayout {
+            /// Associated [`CanvasDiffHunk`] identifier.
+            pub hunk_id: String,
+            /// 1-based index of this hunk within the review session.
+            pub hunk_index: usize,
+            /// Total hunk count in the review session.
+            pub total_hunks: usize,
+            /// 0-based anchor line in `display_text`.
+            pub line: usize,
+            /// Editor block placement (`"above"`).
+            pub placement: String,
+            /// Exact block height in points.
+            pub height: usize,
+            /// 1-based start line in the base canvas.
+            pub base_start_line: usize,
+            /// 1-based end line in the base canvas.
+            pub base_end_line: usize,
+            /// Truncated preview of removed lines.
+            pub preview_removed_lines: Vec<String>,
+            /// Count of removed lines omitted beyond `preview_removed_lines`.
+            pub hidden_removed_count: usize,
+        }
+
+        impl From<canvas_engine::InlineDiffBlockLayout> for InlineDiffBlockLayout {
+            fn from(block: canvas_engine::InlineDiffBlockLayout) -> Self {
+                Self {
+                    hunk_id: block.hunk_id,
+                    hunk_index: block.hunk_index,
+                    total_hunks: block.total_hunks,
+                    line: block.line,
+                    placement: block.placement,
+                    height: block.height,
+                    base_start_line: block.base_start_line,
+                    base_end_line: block.base_end_line,
+                    preview_removed_lines: block.preview_removed_lines,
+                    hidden_removed_count: block.hidden_removed_count,
+                }
+            }
+        }
+
+        /// Editor highlight decoration span with 0-based lines and UTF-16 `end_column`.
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct InlineDiffDecorationRange {
+            /// Decoration kind (`"added"` or `"deleted_marker"`).
+            pub kind: String,
+            /// 0-based inclusive start line in `display_text`.
+            pub start_line: usize,
+            /// 0-based inclusive end line in `display_text`.
+            pub end_line: usize,
+            /// Exclusive UTF-16 code-unit end column on `end_line`.
+            pub end_column: usize,
+        }
+
+        impl From<canvas_engine::InlineDiffDecorationRange> for InlineDiffDecorationRange {
+            fn from(range: canvas_engine::InlineDiffDecorationRange) -> Self {
+                Self {
+                    kind: range.kind,
+                    start_line: range.start_line,
+                    end_line: range.end_line,
+                    end_column: range.end_column,
+                }
+            }
+        }
+
+        /// Complete inline diff review projection returned by [`CanvasEngine::compose_inline_diff_review`].
+        #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+        #[non_exhaustive]
+        pub struct ComposedInlineDiffReview {
+            /// Current editor display buffer text.
+            pub display_text: String,
+            /// Whether `display_text` differs from `base_content`.
+            pub has_changes: bool,
+            /// Number of pending hunks.
+            pub pending_count: usize,
+            /// Number of accepted hunks.
+            pub accepted_count: usize,
+            /// Number of rejected hunks.
+            pub rejected_count: usize,
+            /// Pending block layouts for `<Editor blocks>`.
+            pub blocks: Vec<InlineDiffBlockLayout>,
+            /// Decoration ranges for `<Editor decorations>`.
+            pub decorations: Vec<InlineDiffDecorationRange>,
+        }
+
+        impl From<canvas_engine::ComposedInlineDiffReview> for ComposedInlineDiffReview {
+            fn from(out: canvas_engine::ComposedInlineDiffReview) -> Self {
+                Self {
+                    display_text: out.display_text,
+                    has_changes: out.has_changes,
+                    pending_count: out.pending_count,
+                    accepted_count: out.accepted_count,
+                    rejected_count: out.rejected_count,
+                    blocks: out
+                        .blocks
+                        .into_iter()
+                        .map(InlineDiffBlockLayout::from)
+                        .collect(),
+                    decorations: out
+                        .decorations
+                        .into_iter()
+                        .map(InlineDiffDecorationRange::from)
+                        .collect(),
+                }
+            }
+        }
+
+        /// Native canvas sanitization, OXC compilation, sandboxing, chart normalization, UTF-16 search,
+        /// and inline diff review module.
         #[module]
         pub struct CanvasEngine;
 
@@ -230,6 +433,36 @@ macro_rules! define_nsh_canvas_engine {
             /// Computes the lowercase hex SHA-256 digest of UTF-8 text.
             pub fn sha256_hex(content: String) -> String {
                 canvas_engine::sha256_hex(content.as_bytes())
+            }
+
+            /// Computes minimal contiguous line-level diff hunks between `base` and `proposed`.
+            pub fn compute_line_diff_hunks(
+                base: String,
+                proposed: String,
+            ) -> Vec<CanvasDiffHunk> {
+                canvas_engine::compute_line_diff_hunks(&base, &proposed)
+                    .into_iter()
+                    .map(CanvasDiffHunk::from)
+                    .collect()
+            }
+
+            /// Synthesizes the inline diff review display buffer, pending blocks, and UTF-16 decorations.
+            pub fn compose_inline_diff_review(
+                base_content: String,
+                hunks: Vec<CanvasDiffHunk>,
+                decisions: Vec<InlineDiffDecision>,
+                max_preview_lines: Option<usize>,
+            ) -> ComposedInlineDiffReview {
+                let core_hunks: Vec<canvas_engine::CanvasDiffHunk> =
+                    hunks.into_iter().map(Into::into).collect();
+                let core_decisions: Vec<canvas_engine::InlineDiffDecision> =
+                    decisions.into_iter().map(Into::into).collect();
+                ComposedInlineDiffReview::from(canvas_engine::compose_inline_diff_review(
+                    &base_content,
+                    &core_hunks,
+                    &core_decisions,
+                    max_preview_lines,
+                ))
             }
         }
     };

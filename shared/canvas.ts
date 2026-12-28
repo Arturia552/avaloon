@@ -1,6 +1,11 @@
 import {
   getNativeCanvasEngine,
+  type NativeCanvasDiffHunk,
   type NativeCanvasTheme,
+  type NativeComposedInlineDiffReview,
+  type NativeInlineDiffBlockLayout,
+  type NativeInlineDiffDecision,
+  type NativeInlineDiffDecorationRange,
   type NativeSanitizedSvg,
   type NativeUtf16Range,
   type NativeWrappedAppSandbox,
@@ -32,8 +37,11 @@ export const CANVAS_ROUTES={
   list:'/canvas/list',
   get:'/canvas/get',
   save:'/canvas/save',
+  patch:'/canvas/patch',
   action:'/canvas/action',
-  cacheSvg:'/canvas/cache-svg'
+  cacheSvg:'/canvas/cache-svg',
+  inlineEdit:'/canvas/inline-edit',
+  inlineEditCancel:'/canvas/inline-edit/cancel'
 } as const;
 
 export type CanvasSummary={
@@ -99,6 +107,88 @@ export type CanvasSaveRequest={
   changeNote?:string|null;
   expectedVersion?:number;
   sourceMessageId?:number|null;
+};
+
+export type InlineDiffDecision=NativeInlineDiffDecision;
+export type CanvasDiffHunk=NativeCanvasDiffHunk;
+export type InlineDiffBlockPlacement='above';
+export type InlineDiffDecorationKind='added'|'deleted_marker';
+
+export type InlineDiffBlockLayout=Omit<NativeInlineDiffBlockLayout,'placement'> & {
+  placement:InlineDiffBlockPlacement;
+};
+
+export type InlineDiffDecorationRange=Omit<NativeInlineDiffDecorationRange,'kind'> & {
+  kind:InlineDiffDecorationKind;
+};
+
+export type ComposedInlineDiffReview=Omit<NativeComposedInlineDiffReview,'blocks'|'decorations'> & {
+  blocks:InlineDiffBlockLayout[];
+  decorations:InlineDiffDecorationRange[];
+  error?:string;
+};
+
+export type CanvasPatchEdit={
+  oldText?:string|null;
+  startLine?:number|null;
+  endLine?:number|null;
+  newText:string;
+  replaceAll?:boolean|null;
+};
+
+export type CanvasPatchRequest={
+  root:string;
+  requirement:string;
+  canvasId?:string;
+  slug?:string;
+  expectedVersion:number;
+  edits:CanvasPatchEdit[];
+  title?:string|null;
+  language?:string|null;
+  changeNote?:string|null;
+  sourceMessageId?:number|null;
+};
+
+export type CanvasPatchResponse=CanvasDetail & {
+  baseVersion:number;
+  totalLines:number;
+  appliedEdits:number;
+  replacementCount:number;
+  changed:boolean;
+  hunks:CanvasDiffHunk[];
+};
+
+export type CanvasInlineEditRequest={
+  root:string;
+  requirement:string;
+  canvasId:string;
+  startLine:number;
+  endLine:number;
+  instruction:string;
+  version?:number;
+  content?:string;
+  requestId?:string;
+};
+
+export type CanvasInlineEditResponse={
+  canvasId:string;
+  baseVersion:number;
+  summary:string;
+  proposedContent:string;
+  edits:CanvasPatchEdit[];
+  hunks:CanvasDiffHunk[];
+  unchanged:boolean;
+};
+
+export type CanvasInlineEditCancelRequest={
+  root:string;
+  requirement:string;
+  canvasId?:string;
+  requestId?:string;
+};
+
+export type CanvasInlineEditCancelResponse={
+  cancelled:boolean;
 };
 
 export type CanvasActionRequest={
@@ -1083,4 +1173,54 @@ export function findUtf16Matches(content:string,query:string):Utf16Range[]{
   const native=getNativeCanvasEngine();
   if(native)return native.findUtf16Matches(content,query);
   return findUtf16MatchesFallback(content,query);
+}
+
+export function computeLineDiffHunks(base:string,proposed:string):CanvasDiffHunk[]{
+  const native=getNativeCanvasEngine();
+  const compute=native?.computeLineDiffHunks;
+  if(!native || typeof compute!=='function')return [];
+  const res=compute.call(native,base,proposed);
+  return Array.isArray(res)?res:[];
+}
+
+export function composeInlineDiffReview(
+  baseContent:string,
+  hunks:CanvasDiffHunk[],
+  decisions:InlineDiffDecision[],
+  maxPreviewLines?:number
+):ComposedInlineDiffReview{
+  const native=getNativeCanvasEngine();
+  const compose=native?.composeInlineDiffReview;
+  if(!native || typeof compose!=='function'){
+    return {
+      displayText:baseContent,
+      hasChanges:false,
+      pendingCount:0,
+      acceptedCount:0,
+      rejectedCount:0,
+      blocks:[],
+      decorations:[],
+      error:'原生画布审阅引擎未就绪'
+    };
+  }
+  const raw=compose.call(native,baseContent,hunks,decisions,maxPreviewLines??null);
+  return {
+    displayText:typeof raw.displayText==='string'?raw.displayText:baseContent,
+    hasChanges:!!raw.hasChanges,
+    pendingCount:typeof raw.pendingCount==='number'?raw.pendingCount:0,
+    acceptedCount:typeof raw.acceptedCount==='number'?raw.acceptedCount:0,
+    rejectedCount:typeof raw.rejectedCount==='number'?raw.rejectedCount:0,
+    blocks:Array.isArray(raw.blocks)
+      ? raw.blocks.map(block=>({
+        ...block,
+        placement:'above' as const
+      }))
+      : [],
+    decorations:Array.isArray(raw.decorations)
+      ? raw.decorations.map(dec=>({
+        ...dec,
+        kind:(dec.kind==='deleted_marker'?'deleted_marker':'added') as InlineDiffDecorationKind
+      }))
+      : []
+  };
 }

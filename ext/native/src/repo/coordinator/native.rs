@@ -54,8 +54,9 @@ const NATIVE_TITLE_MAX_CHARS: usize = 80;
 const NATIVE_RECALL_HINT: &str = "提示：以上为结构化交接胶囊；如需查看胶囊水印前或被截断的历史对话、公告板帖子、验证/时间线日志或仓库记忆原文，可调用 context_search 检索并用 context_read 分页读取。";
 const NATIVE_READONLY_SYSTEM_PROMPT: &str = "\
 当前处于自动对话通道，请直接用自然语言清晰作答。\n\
-严格约束：严禁修改工作区任何文件，严禁执行写入、暂存、提交、切换分支或更改环境状态的命令；仅可只读查阅仓库、记忆与历史上下文，或通过画布工具（canvas_list / canvas_read / canvas_upsert）读写会话画布（支持 markdown/code/svg/chart/mermaid/html/react/vue 八类）。\n\
-当已通过 canvas_upsert 将大段内容（如 SVG/HTML/React/Vue/Mermaid/长代码）写入画布时，回复正文只需简明概述设计要点并引导查看画布，除非用户明确要求，不要在正文重复粘贴完整源码。\n\
+严格约束：严禁修改工作区任何文件，严禁执行写入、暂存、提交、切换分支或更改环境状态的命令；仅可只读查阅仓库、记忆与历史上下文，或通过画布工具（canvas_list / canvas_read / canvas_patch / canvas_upsert）读写会话画布（支持 markdown/code/svg/chart/mermaid/html/react/vue 八类）。\n\
+读写已有画布时：大画布优先用 canvas_read 传 startLine/endLine 按行读取；局部修改优先用 canvas_patch（传 expectedVersion），仅新建或整体重写时用 canvas_upsert。\n\
+当已通过 canvas_upsert 或 canvas_patch 将大段内容（如 SVG/HTML/React/Vue/Mermaid/长代码）写入画布时，回复正文只需简明概述设计要点或变更摘要并引导查看画布，除非用户明确要求，不要在正文重复粘贴完整源码。\n\
 若用户诉求实际需要修改代码、修 Bug、规划或执行开发任务，请先给出分析思路并提示用户明确下达修改/执行指令（下一轮将自动切入任务编排）。";
 
 fn is_image_attachment(attachment: &Value) -> bool {
@@ -236,7 +237,7 @@ fn format_native_canvas_index(canvases: &[canvas::CanvasSummary]) -> Option<Stri
         return None;
     }
     let mut out = String::from(
-        "当前会话活跃画布索引（最多 16 条，原生对话与编排模式共享，不含正文；可调用 canvas_read 分页读取、canvas_list 查看全部、canvas_upsert 创建或更新）：",
+        "当前会话活跃画布索引（最多 16 条，原生对话与编排模式共享，不含正文；大画布可调用 canvas_read 按行读取、canvas_list 查看全部，局部修改优先用 canvas_patch，仅新建或整体重写用 canvas_upsert）：",
     );
     for item in canvases.iter().take(NATIVE_CANVAS_INDEX_MAX_ITEMS) {
         out.push('\n');

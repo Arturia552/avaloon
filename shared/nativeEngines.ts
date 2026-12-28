@@ -538,6 +538,48 @@ export type NativePreparedChartSpec={
   spec?:unknown;
 };
 
+export type NativeInlineDiffDecision='pending'|'accepted'|'rejected';
+
+export type NativeCanvasDiffHunk={
+  id:string;
+  baseStartLine:number;
+  baseEndLine:number;
+  proposedStartLine:number;
+  proposedEndLine:number;
+  removedLines:string[];
+  addedLines:string[];
+};
+
+export type NativeInlineDiffBlockLayout={
+  hunkId:string;
+  hunkIndex:number;
+  totalHunks:number;
+  line:number;
+  placement:string;
+  height:number;
+  baseStartLine:number;
+  baseEndLine:number;
+  previewRemovedLines:string[];
+  hiddenRemovedCount:number;
+};
+
+export type NativeInlineDiffDecorationRange={
+  kind:string;
+  startLine:number;
+  endLine:number;
+  endColumn:number;
+};
+
+export type NativeComposedInlineDiffReview={
+  displayText:string;
+  hasChanges:boolean;
+  pendingCount:number;
+  acceptedCount:number;
+  rejectedCount:number;
+  blocks:NativeInlineDiffBlockLayout[];
+  decorations:NativeInlineDiffDecorationRange[];
+};
+
 export interface NativeCanvasEngine{
   sanitizeSvg(raw:string):NativeSanitizedSvg;
   wrapHtmlSandbox(raw:string,theme:NativeCanvasTheme):NativeWrappedHtmlSandbox;
@@ -547,6 +589,13 @@ export interface NativeCanvasEngine{
   prepareChartSpec(rawJson:string):NativePreparedChartSpec;
   findUtf16Matches(content:string,query:string):NativeUtf16Range[];
   sha256Hex?(content:string):string;
+  computeLineDiffHunks?(base:string,proposed:string):NativeCanvasDiffHunk[];
+  composeInlineDiffReview?(
+    baseContent:string,
+    hunks:NativeCanvasDiffHunk[],
+    decisions:NativeInlineDiffDecision[],
+    maxPreviewLines?:number|null
+  ):NativeComposedInlineDiffReview;
 }
 
 export interface NativeFederationSnapshotStore{

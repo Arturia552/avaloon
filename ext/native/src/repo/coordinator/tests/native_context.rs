@@ -489,7 +489,8 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
             "context_read",
             "canvas_list",
             "canvas_read",
-            "canvas_upsert"
+            "canvas_upsert",
+            "canvas_patch"
         ]
     );
 
@@ -502,7 +503,8 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
             "context_read",
             "canvas_list",
             "canvas_read",
-            "canvas_upsert"
+            "canvas_upsert",
+            "canvas_patch"
         ]
     );
 

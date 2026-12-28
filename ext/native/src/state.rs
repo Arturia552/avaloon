@@ -422,6 +422,42 @@ impl Drop for PredictSlotGuard {
     }
 }
 
+struct CanvasInlineEditSlot {
+    root: String,
+    request_id: Option<String>,
+    cancel: Cancellation,
+}
+
+/// RAII handle for an active per-canvas inline edit cancellation slot.
+pub(crate) struct CanvasInlineEditSlotGuard {
+    state: Arc<State>,
+    key: (String, String),
+    cancel: Cancellation,
+}
+
+impl CanvasInlineEditSlotGuard {
+    pub(crate) fn cancellation(&self) -> Cancellation {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for CanvasInlineEditSlotGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut slots = self
+            .state
+            .canvas_inline_edit_slots
+            .lock()
+            .expect("canvas inline edit slot lock poisoned");
+        if slots
+            .get(&self.key)
+            .is_some_and(|slot| slot.cancel.same_channel(&self.cancel))
+        {
+            slots.remove(&self.key);
+        }
+    }
+}
+
 struct PetSlot {
     cancel: Cancellation,
 }
@@ -474,6 +510,7 @@ pub struct State {
     pub(crate) auth_cache: crate::remote_storage::RemoteAuthCache,
     jobs: Mutex<Vec<Job>>,
     predict_slots: Mutex<HashMap<String, PredictSlot>>,
+    canvas_inline_edit_slots: Mutex<HashMap<(String, String), CanvasInlineEditSlot>>,
     pet_slots: Mutex<HashMap<String, PetSlot>>,
     worker_pool: Mutex<WorkerPool>,
     finished: Condvar,
@@ -1444,6 +1481,7 @@ impl State {
             auth_cache: crate::remote_storage::RemoteAuthCache::new(),
             jobs: Mutex::default(),
             predict_slots: Mutex::default(),
+            canvas_inline_edit_slots: Mutex::default(),
             pet_slots: Mutex::default(),
             worker_pool: Mutex::new(WorkerPool::new(max_global_workers)),
             finished: Condvar::new(),
@@ -1845,6 +1883,7 @@ impl State {
         }
         if key.is_none() {
             self.cancel_predict_session(owner);
+            self.cancel_canvas_inline_edit_session(owner);
         }
         self.finished.notify_all();
     }
@@ -1924,6 +1963,113 @@ impl State {
             .predict_slots
             .lock()
             .expect("predict slot lock poisoned")
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in drained {
+            slot.cancel.cancel();
+        }
+    }
+    /// Registers a per-canvas inline edit slot outside `jobs`, cancelling any prior slot for the same `(session, canvas_id)`.
+    pub(crate) fn begin_canvas_inline_edit(
+        self: &Arc<Self>,
+        root: &str,
+        session: &str,
+        canvas_id: &str,
+        request_id: Option<String>,
+    ) -> CanvasInlineEditSlotGuard {
+        let cancel = Cancellation::default();
+        let key = (session.to_owned(), canvas_id.to_owned());
+        let next = CanvasInlineEditSlot {
+            root: root.to_owned(),
+            request_id,
+            cancel: cancel.clone(),
+        };
+        let previous = self
+            .canvas_inline_edit_slots
+            .lock()
+            .expect("canvas inline edit slot lock poisoned")
+            .insert(key.clone(), next);
+        if let Some(prev) = previous {
+            prev.cancel.cancel();
+        }
+        CanvasInlineEditSlotGuard {
+            state: Arc::clone(self),
+            key,
+            cancel,
+        }
+    }
+    /// Explicitly cancels active canvas inline edit request(s) matching `root`, `session`, optional `canvas_id`, and optional `request_id`.
+    pub(crate) fn cancel_canvas_inline_edit(
+        &self,
+        root: &str,
+        session: &str,
+        canvas_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> bool {
+        let removed: Vec<CanvasInlineEditSlot> = {
+            let mut slots = self
+                .canvas_inline_edit_slots
+                .lock()
+                .expect("canvas inline edit slot lock poisoned");
+            if let Some(cid) = canvas_id {
+                let key = (session.to_owned(), cid.to_owned());
+                let matches = slots.get(&key).is_some_and(|slot| {
+                    slot.root == root
+                        && request_id
+                            .is_none_or(|wanted| slot.request_id.as_deref() == Some(wanted))
+                });
+                if matches {
+                    slots.remove(&key).into_iter().collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                let keys: Vec<(String, String)> = slots
+                    .iter()
+                    .filter(|((sess, _), slot)| {
+                        sess == session
+                            && slot.root == root
+                            && request_id
+                                .is_none_or(|wanted| slot.request_id.as_deref() == Some(wanted))
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                keys.into_iter().filter_map(|k| slots.remove(&k)).collect()
+            }
+        };
+        let cancelled = !removed.is_empty();
+        for slot in removed {
+            slot.cancel.cancel();
+        }
+        cancelled
+    }
+    /// Cancels all active canvas inline edit requests belonging to `session`.
+    pub(crate) fn cancel_canvas_inline_edit_session(&self, session: &str) -> bool {
+        let removed: Vec<CanvasInlineEditSlot> = {
+            let mut slots = self
+                .canvas_inline_edit_slots
+                .lock()
+                .expect("canvas inline edit slot lock poisoned");
+            let keys: Vec<(String, String)> = slots
+                .keys()
+                .filter(|(sess, _)| sess == session)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| slots.remove(&k)).collect()
+        };
+        let cancelled = !removed.is_empty();
+        for slot in removed {
+            slot.cancel.cancel();
+        }
+        cancelled
+    }
+    /// Cancels all active canvas inline edit requests across all sessions.
+    pub(crate) fn cancel_all_canvas_inline_edits(&self) {
+        let drained: Vec<CanvasInlineEditSlot> = self
+            .canvas_inline_edit_slots
+            .lock()
+            .expect("canvas inline edit slot lock poisoned")
             .drain()
             .map(|(_, slot)| slot)
             .collect();
@@ -2325,6 +2471,7 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         self.cancel_all_predicts();
+        self.cancel_all_canvas_inline_edits();
         self.cancel_all_pets();
         self.watchdog.shutdown();
         self.board_mcp.shutdown();

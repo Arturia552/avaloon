@@ -349,11 +349,11 @@ impl BoardTokenSpec {
     fn initialize_instructions(&self) -> String {
         match &self.principal {
             BoardPrincipal::Coordinator => format!(
-                "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose, context search/read, canvas list/read/upsert enabled).",
+                "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose, context search/read, canvas list/read with line-range slicing/upsert/patch enabled; prefer canvas_patch for targeted edits).",
                 self.requirement
             ),
             BoardPrincipal::Orchestrator => format!(
-                "Session board MCP for session {} as orchestration coordinator (board_read with cursor tracking, memory_read, memory_propose for user approval, context_search, context_read, canvas_list, canvas_read, canvas_upsert). Publish posts only through Decision.boardPosts.",
+                "Session board MCP for session {} as orchestration coordinator (board_read with cursor tracking, memory_read, memory_propose for user approval, context_search, context_read, canvas_list, canvas_read with line-range slicing, canvas_upsert, canvas_patch; prefer canvas_patch for targeted edits). Publish posts only through Decision.boardPosts.",
                 self.requirement
             ),
             BoardPrincipal::Worker {
@@ -367,12 +367,12 @@ impl BoardTokenSpec {
                     TaskWorkspace::Worktree => "worktree",
                 };
                 format!(
-                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read/propose, context search/read, canvas list/read/upsert enabled).",
+                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read/propose, context search/read, canvas list/read with line-range slicing/upsert/patch enabled; prefer canvas_patch for targeted edits).",
                     self.requirement
                 )
             }
             BoardPrincipal::NativeChat => format!(
-                "Session board MCP for session {} as native chat (board_read, memory_read, context_search, and context_read read-only; canvas_list, canvas_read, and canvas_upsert enabled).",
+                "Session board MCP for session {} as native chat (board_read, memory_read, context_search, and context_read read-only; canvas_list, canvas_read with line-range slicing, canvas_upsert, and canvas_patch enabled; prefer canvas_patch for targeted edits).",
                 self.requirement
             ),
             BoardPrincipal::Observer { actor_key } => format!(

@@ -13,7 +13,7 @@ use crate::{
             BoardSleepInput, MAX_BOARD_ATTACHMENTS, MAX_POST_BODY_CHARS, MAX_READ_LIMIT,
             MAX_SLEEP_REASON_CHARS,
         },
-        canvas::{self, CanvasKind, UpsertCanvasInput},
+        canvas::{self, CanvasKind, CanvasPatchEdit, PatchCanvasInput, UpsertCanvasInput},
         context_recall::{
             self, ContextReadRequest, ContextSearchQuery, RecallItemSource, RecallScope,
             RecallSearchScope, RecallSearchSource,
@@ -43,6 +43,7 @@ pub(crate) const BOARD_MCP_TOOL_NAMES: &[&str] = &[
     "canvas_list",
     "canvas_read",
     "canvas_upsert",
+    "canvas_patch",
 ];
 
 /// Maximum number of MCP `image` content blocks appended to a single `board_read` response.
@@ -554,7 +555,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
 
     tools.push(json!({
         "name": "canvas_read",
-        "description": "Read a session canvas by canvasId or slug with UTF-8 character pagination and version history metadata.",
+        "description": "Read a session canvas by canvasId or slug with 1-based line-range slicing (startLine/endLine/lineNumbers) or UTF-8 character pagination (offsetChars) and version history metadata.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -576,14 +577,28 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                 "offsetChars": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Zero-based UTF-8 character offset into the canvas content. Defaults to 0."
+                    "description": "Zero-based UTF-8 character offset into the canvas content. Defaults to 0. Mutually exclusive with startLine/endLine/lineNumbers when > 0."
+                },
+                "startLine": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional 1-based inclusive starting line number for line-range slicing. Mutually exclusive with offsetChars > 0."
+                },
+                "endLine": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional 1-based inclusive ending line number for line-range slicing (must be >= startLine when both are set). Mutually exclusive with offsetChars > 0."
+                },
+                "lineNumbers": {
+                    "type": "boolean",
+                    "description": "Whether to prefix each line with \"{n}| \" in line-range mode. Defaults to true when slicing by lines; setting it enables line-range mode."
                 },
                 "maxChars": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": canvas::MAX_READ_PAGE_CHARS,
                     "description": format!(
-                        "Maximum UTF-8 characters to return per page (1..={}, defaults to {}).",
+                        "Maximum UTF-8 characters to return per page or line slice (1..={}, defaults to {}).",
                         canvas::MAX_READ_PAGE_CHARS,
                         canvas::DEFAULT_READ_PAGE_CHARS
                     )
@@ -657,6 +672,100 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                 "openWorldHint": false
             }
         }));
+
+        tools.push(json!({
+            "name": "canvas_patch",
+            "description": format!(
+                "Apply 1..={} atomic non-overlapping edits (exact oldText replacement or 1-based startLine/endLine range edit/insertion) to an existing session canvas. Prefer canvas_patch over canvas_upsert for targeted edits. Requires expectedVersion >= 1, enforces {} KiB max content, SVG sanitization, OXC compile/import validation for react/vue, and shares the max {} writes per attempt/turn quota with canvas_upsert.",
+                workbench_canvas::CANVAS_MAX_PATCH_EDITS,
+                workbench_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
+                workbench_canvas::CANVAS_MAX_WRITES_PER_TURN
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "canvasId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Canvas ID. Provide either canvasId or slug."
+                    },
+                    "slug": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Canvas slug within the current session. Provide either canvasId or slug."
+                    },
+                    "expectedVersion": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Required optimistic lock version matching currentVersion (>= 1); fails with ERR_CANVAS_VERSION_CONFLICT if currentVersion differs."
+                    },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": workbench_canvas::CANVAS_MAX_PATCH_EDITS,
+                        "description": format!(
+                            "1..={} non-overlapping edits resolved against the base content and applied atomically.",
+                            workbench_canvas::CANVAS_MAX_PATCH_EDITS
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Exact text to locate and replace. Mutually exclusive with startLine/endLine."
+                                },
+                                "startLine": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Inclusive 1-based starting line number (paired with endLine; mutually exclusive with oldText)."
+                                },
+                                "endLine": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "description": "Inclusive 1-based ending line number (set endLine = startLine - 1 for pure insertion before startLine; 0 inserts before line 1). Mutually exclusive with oldText."
+                                },
+                                "newText": {
+                                    "type": "string",
+                                    "description": "Replacement or inserted text (use empty string \"\" to delete matched text or line range)."
+                                },
+                                "replaceAll": {
+                                    "type": "boolean",
+                                    "description": "Replace every non-overlapping occurrence of oldText (defaults to false; not supported in line-range mode)."
+                                }
+                            },
+                            "required": ["newText"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "Optional updated human-readable canvas title."
+                    },
+                    "language": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "description": "Optional updated syntax language identifier."
+                    },
+                    "changeNote": {
+                        "type": "string",
+                        "maxLength": 500,
+                        "description": "Optional concise summary of changes in this version."
+                    }
+                },
+                "required": ["expectedVersion", "edits"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        }));
     }
 
     for tool in &mut tools {
@@ -677,7 +786,7 @@ fn should_always_load(principal: &BoardPrincipal, tool_name: &str) -> bool {
         BoardPrincipal::Worker { .. } => {
             matches!(tool_name, "board_read" | "board_post" | "board_sleep")
         }
-        BoardPrincipal::NativeChat => tool_name == "canvas_upsert",
+        BoardPrincipal::NativeChat => matches!(tool_name, "canvas_upsert" | "canvas_patch"),
         BoardPrincipal::Observer { .. } => false,
     }
 }
@@ -811,6 +920,12 @@ struct CanvasReadToolArgs {
     offset_chars: usize,
     #[serde(alias = "max_chars")]
     max_chars: Option<usize>,
+    #[serde(default, alias = "start_line")]
+    start_line: Option<usize>,
+    #[serde(default, alias = "end_line")]
+    end_line: Option<usize>,
+    #[serde(default, alias = "line_numbers")]
+    line_numbers: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -826,6 +941,24 @@ struct CanvasUpsertToolArgs {
     change_note: Option<String>,
     #[serde(alias = "expected_version")]
     expected_version: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CanvasPatchToolArgs {
+    #[serde(default, alias = "canvas_id")]
+    canvas_id: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(alias = "expected_version")]
+    expected_version: i64,
+    edits: Vec<CanvasPatchEdit>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default, alias = "change_note")]
+    change_note: Option<String>,
 }
 
 pub(super) async fn handle_tools_call(
@@ -890,6 +1023,7 @@ pub(super) async fn handle_tools_call(
         "canvas_list" => exec_canvas_list(&st, &record, arguments),
         "canvas_read" => exec_canvas_read(&st, &record, arguments),
         "canvas_upsert" => exec_canvas_upsert(&st, &record, token_hash, arguments),
+        "canvas_patch" => exec_canvas_patch(&st, &record, token_hash, arguments),
         _ => unreachable!(),
     })
     .await;
@@ -1590,16 +1724,54 @@ fn exec_canvas_read(st: &Arc<State>, record: &BoardTokenSpec, arguments: Value) 
             canvas::MAX_READ_PAGE_CHARS
         )));
     }
+    let use_line_range =
+        args.start_line.is_some() || args.end_line.is_some() || args.line_numbers.is_some();
+    if use_line_range && args.offset_chars > 0 {
+        return Ok(tool_err(
+            "canvas_read 参数无效: offsetChars > 0 不能与 startLine/endLine/lineNumbers 同时使用",
+        ));
+    }
+    if let Some(start_line) = args.start_line
+        && start_line < 1
+    {
+        return Ok(tool_err("canvas_read 参数无效: startLine 必须 >= 1"));
+    }
+    if let Some(end_line) = args.end_line
+        && end_line < 1
+    {
+        return Ok(tool_err("canvas_read 参数无效: endLine 必须 >= 1"));
+    }
+    if let (Some(start_line), Some(end_line)) = (args.start_line, args.end_line)
+        && end_line < start_line
+    {
+        return Ok(tool_err(format!(
+            "canvas_read 参数无效: endLine ({end_line}) 不能小于 startLine ({start_line})"
+        )));
+    }
     let read_result = st.read_snapshot(|db| {
-        canvas::read_canvas_page(
-            db,
-            &record.root,
-            &record.requirement,
-            id_or_slug,
-            args.version,
-            args.offset_chars,
-            args.max_chars,
-        )
+        if use_line_range {
+            canvas::read_canvas_lines(
+                db,
+                &record.root,
+                &record.requirement,
+                id_or_slug,
+                args.version,
+                args.start_line,
+                args.end_line,
+                args.line_numbers,
+                args.max_chars,
+            )
+        } else {
+            canvas::read_canvas_page(
+                db,
+                &record.root,
+                &record.requirement,
+                id_or_slug,
+                args.version,
+                args.offset_chars,
+                args.max_chars,
+            )
+        }
     });
     match read_result {
         Ok(page) => tool_ok(serde_json::to_value(page)?),
@@ -1660,6 +1832,89 @@ fn exec_canvas_upsert(
             "canvas": detail.summary,
             "version": detail.version,
             "versions": detail.versions,
+            "writeCount": write_count,
+            "maxWritesPerTurn": max_writes,
+        })),
+        Err(err) => {
+            st.board_mcp.release_canvas_write(&write_key);
+            Ok(tool_err(err.to_string()))
+        }
+    }
+}
+
+fn exec_canvas_patch(
+    st: &Arc<State>,
+    record: &BoardTokenSpec,
+    token_hash: [u8; 32],
+    arguments: Value,
+) -> Result<Value> {
+    let Some((author_kind, author_key, author_attempt)) = record.canvas_author() else {
+        return Ok(tool_err(
+            "当前令牌无写入画布权限（仅协调员、worker 和原生对话可调用 canvas_patch）",
+        ));
+    };
+    let args: CanvasPatchToolArgs = match serde_json::from_value(arguments) {
+        Ok(args) => args,
+        Err(err) => return Ok(tool_err(format!("canvas_patch 参数无效: {err}"))),
+    };
+    if args
+        .canvas_id
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Ok(tool_err("canvas_patch 参数无效: canvasId 不能为空字符串"));
+    }
+    if args.slug.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Ok(tool_err("canvas_patch 参数无效: slug 不能为空字符串"));
+    }
+    let Some(id_or_slug) = args.canvas_id.or(args.slug) else {
+        return Ok(tool_err("canvas_patch 参数无效: 必须提供 canvasId 或 slug"));
+    };
+    if args.expected_version < 1 {
+        return Ok(tool_err("canvas_patch 参数无效: expectedVersion 必须 >= 1"));
+    }
+    if args.edits.is_empty() || args.edits.len() > workbench_canvas::CANVAS_MAX_PATCH_EDITS {
+        return Ok(tool_err(format!(
+            "ERR_CANVAS_PATCH_INVALID: edits 数量必须在 1..={} 之间",
+            workbench_canvas::CANVAS_MAX_PATCH_EDITS
+        )));
+    }
+
+    let write_key = record.canvas_write_key(token_hash);
+    let max_writes = workbench_canvas::CANVAS_MAX_WRITES_PER_TURN as u32;
+    let write_count = match st.board_mcp.try_reserve_canvas_write(&write_key, max_writes) {
+        Ok(count) => count,
+        Err(current) => {
+            return Ok(tool_err(format!(
+                "ERR_CANVAS_WRITE_LIMIT: 本轮/当前 attempt 写入画布次数已达上限 ({current}/{max_writes})"
+            )));
+        }
+    };
+
+    let input = PatchCanvasInput {
+        id_or_slug,
+        expected_version: args.expected_version,
+        edits: args.edits,
+        title: args.title,
+        language: args.language,
+        change_note: args.change_note,
+        author_kind,
+        author_key: author_key.to_owned(),
+        author_attempt: author_attempt.map(str::to_owned),
+        source_message_id: None,
+    };
+    let write_result = st.write(&record.root, |db| {
+        canvas::patch_canvas(db, &record.root, &record.requirement, &input)
+    });
+    match write_result {
+        Ok(patched) => tool_ok(json!({
+            "canvas": patched.detail.summary,
+            "version": patched.detail.version,
+            "previousVersion": patched.base_version,
+            "appliedEdits": patched.applied_edits,
+            "unchanged": !patched.changed,
+            "totalLines": patched.total_lines,
+            "versions": patched.detail.versions,
             "writeCount": write_count,
             "maxWritesPerTurn": max_writes,
         })),

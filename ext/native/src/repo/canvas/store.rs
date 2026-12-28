@@ -1,9 +1,9 @@
 //! SQLite CRUD, version retention/compression, SVG sanitization, render caching, and handoff sync.
 
 use super::types::{
-    CanvasAction, CanvasActionResult, CanvasAuthorKind, CanvasDetail, CanvasKind, CanvasReadPage,
-    CanvasSummary, CanvasTheme, CanvasVersionMeta, ExportedCanvas, ExportedCanvasVersion,
-    UpsertCanvasInput,
+    CanvasAction, CanvasActionResult, CanvasAuthorKind, CanvasDetail, CanvasKind,
+    CanvasPatchResult, CanvasReadPage, CanvasSummary, CanvasTheme, CanvasVersionMeta,
+    ExportedCanvas, ExportedCanvasVersion, PatchCanvasInput, UpsertCanvasInput,
 };
 use crate::state::{id as new_uuid, now};
 use anyhow::{Context, Result, bail, ensure};
@@ -11,9 +11,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{collections::HashMap, str::FromStr};
 use workbench_canvas::{
     CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES,
-    CANVAS_MAX_VERSIONS_PER_CANVAS, canvas_render_cache_key, compress_canvas_content,
-    decompress_canvas_content, sanitize_svg, sha256_hex, validate_react_canvas,
-    validate_vue_canvas,
+    CANVAS_MAX_VERSIONS_PER_CANVAS, apply_canvas_patch_edits, canvas_render_cache_key,
+    compress_canvas_content, compute_line_diff_hunks, count_canvas_lines,
+    decompress_canvas_content, sanitize_svg, sha256_hex, slice_canvas_lines,
+    validate_react_canvas, validate_vue_canvas,
 };
 
 const MAX_SLUG_CHARS: usize = 128;
@@ -421,6 +422,7 @@ pub(crate) fn read_canvas_page(
     let slice = detail.content[start_byte..end_byte].to_owned();
     let returned_chars = end_char - start_char;
     let has_more = end_char < total_chars;
+    let total_lines = count_canvas_lines(&detail.content);
     Ok(CanvasReadPage {
         summary: detail.summary,
         version: detail.version,
@@ -428,10 +430,203 @@ pub(crate) fn read_canvas_page(
         offset_chars: start_char,
         returned_chars,
         total_chars,
+        total_lines,
+        start_line: None,
+        end_line: None,
+        next_line: None,
+        line_numbers: None,
         next_offset: has_more.then_some(end_char),
         has_more,
         versions: detail.versions,
     })
+}
+
+/// Reads a 1-based line-range slice of a canvas version with optional `"{n}| "` line prefixes.
+#[allow(dead_code)]
+pub(crate) fn read_canvas_lines(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    id_or_slug: &str,
+    version: Option<i64>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    line_numbers: Option<bool>,
+    max_chars: Option<usize>,
+) -> Result<CanvasReadPage> {
+    let detail = get_canvas_by_id_or_slug(db, root, requirement, id_or_slug, version, None)?
+        .context("目标画布或指定版本不存在")?;
+    let slice = slice_canvas_lines(
+        &detail.content,
+        start_line,
+        end_line,
+        line_numbers,
+        max_chars,
+    )?;
+    let total_chars = detail.content.chars().count();
+    let offset_chars = match slice.start_line {
+        Some(start) if start >= 1 => detail
+            .content
+            .split('\n')
+            .take(start - 1)
+            .map(|line| line.chars().count() + 1)
+            .sum(),
+        _ => total_chars,
+    };
+
+    Ok(CanvasReadPage {
+        summary: detail.summary,
+        version: detail.version,
+        content: slice.content,
+        offset_chars,
+        returned_chars: slice.returned_chars,
+        total_chars,
+        total_lines: slice.total_lines,
+        start_line: slice.start_line,
+        end_line: slice.end_line,
+        next_line: slice.next_line,
+        line_numbers: Some(slice.line_numbers),
+        next_offset: None,
+        has_more: slice.has_more,
+        versions: detail.versions,
+    })
+}
+
+fn prepare_validated_content(
+    kind: CanvasKind,
+    author_kind: CanvasAuthorKind,
+    raw_content: &str,
+) -> Result<String> {
+    ensure!(
+        raw_content.len() <= CANVAS_MAX_CONTENT_BYTES,
+        "画布内容超过 512 KiB 上限"
+    );
+
+    if author_kind != CanvasAuthorKind::User {
+        match kind {
+            CanvasKind::React => {
+                validate_react_canvas(raw_content)?;
+            }
+            CanvasKind::Vue => {
+                validate_vue_canvas(raw_content)?;
+            }
+            _ => {}
+        }
+    }
+
+    if kind == CanvasKind::Svg {
+        let sanitized = sanitize_svg(raw_content);
+        ensure!(!sanitized.svg.is_empty(), "SVG 内容净化后为空");
+        ensure!(
+            sanitized.svg.len() <= CANVAS_MAX_CONTENT_BYTES,
+            "净化后的 SVG 超过 512 KiB 上限"
+        );
+        Ok(sanitized.svg)
+    } else {
+        Ok(raw_content.to_owned())
+    }
+}
+
+struct ExistingCanvasVersionWrite<'a> {
+    root: &'a str,
+    requirement: &'a str,
+    existing: &'a CanvasSummary,
+    kind: CanvasKind,
+    title: &'a str,
+    language: &'a Option<String>,
+    final_content: &'a str,
+    change_note: &'a Option<String>,
+    author_kind: CanvasAuthorKind,
+    author_key: &'a str,
+    author_attempt: Option<&'a str>,
+    validated_msg: Option<i64>,
+    timestamp: i64,
+}
+
+fn persist_existing_canvas_version(
+    db: &Connection,
+    write: &ExistingCanvasVersionWrite<'_>,
+) -> Result<(CanvasDetail, bool)> {
+    let existing = write.existing;
+    if existing.archived {
+        ensure!(
+            active_canvas_count(db, write.requirement)? < CANVAS_MAX_ACTIVE_PER_SESSION,
+            "ERR_CANVAS_LIMIT_EXCEEDED: 单会话活跃画布数已达上限 ({CANVAS_MAX_ACTIVE_PER_SESSION})"
+        );
+    }
+
+    let content_sha = sha256_hex(write.final_content.as_bytes());
+    let latest_sha: Option<String> = db
+        .prepare_cached(
+            "SELECT content_sha256 FROM session_canvas_versions
+             WHERE canvas_id = ?1 AND version = ?2",
+        )?
+        .query_row(params![existing.id, existing.current_version], |r| r.get(0))
+        .optional()?;
+
+    if latest_sha.as_deref() == Some(content_sha.as_str()) && existing.kind == write.kind {
+        if existing.title != write.title
+            || &existing.language != write.language
+            || existing.archived
+            || (write.validated_msg.is_some() && existing.source_message_id != write.validated_msg)
+        {
+            let next_msg = write.validated_msg.or(existing.source_message_id);
+            db.execute(
+                "UPDATE session_canvases
+                 SET title = ?1, language = ?2, archived = 0, source_message_id = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![write.title, write.language, next_msg, write.timestamp, existing.id],
+            )?;
+        }
+        let refreshed = load_summary_by_id(db, write.root, write.requirement, &existing.id)?
+            .context("更新画布后无法读取记录")?;
+        let detail = load_detail(db, refreshed, None, None)?.context("更新画布后无法读取版本内容")?;
+        return Ok((detail, false));
+    }
+
+    compress_previous_version(db, &existing.id, existing.current_version)?;
+    let next_version = existing.current_version + 1;
+    db.execute(
+        "INSERT INTO session_canvas_versions(
+            canvas_id, version, content, content_encoding, content_sha256,
+            change_note, author_kind, author_key, author_attempt, created_at
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            existing.id,
+            next_version,
+            write.final_content,
+            CANVAS_CONTENT_ENCODING_PLAIN,
+            content_sha,
+            write.change_note,
+            write.author_kind.as_str(),
+            write.author_key,
+            write.author_attempt,
+            write.timestamp,
+        ],
+    )?;
+    let next_msg = write.validated_msg.or(existing.source_message_id);
+    db.execute(
+        "UPDATE session_canvases
+         SET title = ?1, kind = ?2, language = ?3, current_version = ?4,
+             archived = 0, source_message_id = ?5, updated_at = ?6
+         WHERE id = ?7",
+        params![
+            write.title,
+            write.kind.as_str(),
+            write.language,
+            next_version,
+            next_msg,
+            write.timestamp,
+            existing.id,
+        ],
+    )?;
+    prune_old_versions(db, &existing.id, next_version)?;
+
+    let refreshed = load_summary_by_id(db, write.root, write.requirement, &existing.id)?
+        .context("更新画布后无法读取记录")?;
+    let detail = load_detail(db, refreshed, Some(next_version), None)?
+        .context("更新画布后无法读取新版本内容")?;
+    Ok((detail, true))
 }
 
 /// Creates or updates a session canvas by `slug` with SVG sanitization, SHA-256 deduplication,
@@ -450,35 +645,8 @@ pub(crate) fn upsert_canvas(
         normalize_optional_field(input.change_note.as_deref(), MAX_CHANGE_NOTE_CHARS, "变更说明")?;
     let author_key = input.author_key.trim();
     ensure!(!author_key.is_empty(), "画布作者标识不能为空");
-    ensure!(
-        input.content.len() <= CANVAS_MAX_CONTENT_BYTES,
-        "画布内容超过 512 KiB 上限"
-    );
 
-    if input.author_kind != CanvasAuthorKind::User {
-        match input.kind {
-            CanvasKind::React => {
-                validate_react_canvas(&input.content)?;
-            }
-            CanvasKind::Vue => {
-                validate_vue_canvas(&input.content)?;
-            }
-            _ => {}
-        }
-    }
-
-    let final_content = if input.kind == CanvasKind::Svg {
-        let sanitized = sanitize_svg(&input.content);
-        ensure!(!sanitized.svg.is_empty(), "SVG 内容净化后为空");
-        ensure!(
-            sanitized.svg.len() <= CANVAS_MAX_CONTENT_BYTES,
-            "净化后的 SVG 超过 512 KiB 上限"
-        );
-        sanitized.svg
-    } else {
-        input.content.clone()
-    };
-
+    let final_content = prepare_validated_content(input.kind, input.author_kind, &input.content)?;
     let content_sha = sha256_hex(final_content.as_bytes());
     let timestamp = now();
     let validated_msg = validate_source_message(db, requirement, input.source_message_id)?;
@@ -492,83 +660,25 @@ pub(crate) fn upsert_canvas(
                 existing.current_version
             );
         }
-        if existing.archived {
-            ensure!(
-                active_canvas_count(db, requirement)? < CANVAS_MAX_ACTIVE_PER_SESSION,
-                "ERR_CANVAS_LIMIT_EXCEEDED: 单会话活跃画布数已达上限 ({CANVAS_MAX_ACTIVE_PER_SESSION})"
-            );
-        }
-
-        let latest_sha: Option<String> = db
-            .prepare_cached(
-                "SELECT content_sha256 FROM session_canvas_versions
-                 WHERE canvas_id = ?1 AND version = ?2",
-            )?
-            .query_row(params![existing.id, existing.current_version], |r| r.get(0))
-            .optional()?;
-
-        if latest_sha.as_deref() == Some(content_sha.as_str()) && existing.kind == input.kind {
-            if existing.title != title
-                || existing.language != language
-                || existing.archived
-                || (validated_msg.is_some() && existing.source_message_id != validated_msg)
-            {
-                let next_msg = validated_msg.or(existing.source_message_id);
-                db.execute(
-                    "UPDATE session_canvases
-                     SET title = ?1, language = ?2, archived = 0, source_message_id = ?3, updated_at = ?4
-                     WHERE id = ?5",
-                    params![title, language, next_msg, timestamp, existing.id],
-                )?;
-            }
-            let refreshed = load_summary_by_id(db, root, requirement, &existing.id)?
-                .context("更新画布后无法读取记录")?;
-            return load_detail(db, refreshed, None, None)?
-                .context("更新画布后无法读取版本内容");
-        }
-
-        compress_previous_version(db, &existing.id, existing.current_version)?;
-        let next_version = existing.current_version + 1;
-        db.execute(
-            "INSERT INTO session_canvas_versions(
-                canvas_id, version, content, content_encoding, content_sha256,
-                change_note, author_kind, author_key, author_attempt, created_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                existing.id,
-                next_version,
-                final_content,
-                CANVAS_CONTENT_ENCODING_PLAIN,
-                content_sha,
-                change_note,
-                input.author_kind.as_str(),
+        let (detail, _) = persist_existing_canvas_version(
+            db,
+            &ExistingCanvasVersionWrite {
+                root,
+                requirement,
+                existing: &existing,
+                kind: input.kind,
+                title: &title,
+                language: &language,
+                final_content: &final_content,
+                change_note: &change_note,
+                author_kind: input.author_kind,
                 author_key,
-                input.author_attempt.as_deref(),
+                author_attempt: input.author_attempt.as_deref(),
+                validated_msg,
                 timestamp,
-            ],
+            },
         )?;
-        let next_msg = validated_msg.or(existing.source_message_id);
-        db.execute(
-            "UPDATE session_canvases
-             SET title = ?1, kind = ?2, language = ?3, current_version = ?4,
-                 archived = 0, source_message_id = ?5, updated_at = ?6
-             WHERE id = ?7",
-            params![
-                title,
-                input.kind.as_str(),
-                language,
-                next_version,
-                next_msg,
-                timestamp,
-                existing.id,
-            ],
-        )?;
-        prune_old_versions(db, &existing.id, next_version)?;
-
-        let refreshed = load_summary_by_id(db, root, requirement, &existing.id)?
-            .context("更新画布后无法读取记录")?;
-        return load_detail(db, refreshed, Some(next_version), None)?
-            .context("更新画布后无法读取新版本内容");
+        return Ok(detail);
     }
 
     if let Some(expected) = input.expected_version
@@ -623,6 +733,90 @@ pub(crate) fn upsert_canvas(
     let created = load_summary_by_id(db, root, requirement, &canvas_id)?
         .context("创建画布后无法读取记录")?;
     load_detail(db, created, Some(1), None)?.context("创建画布后无法读取初始版本")
+}
+
+/// Applies atomic non-overlapping edits to an existing canvas version (requires `expected_version >= 1`)
+/// and persists the patched version with full validation, SVG sanitization, SHA-256 deduplication,
+/// history compression, and 32-version retention.
+pub(crate) fn patch_canvas(
+    db: &Connection,
+    root: &str,
+    requirement: &str,
+    input: &PatchCanvasInput,
+) -> Result<CanvasPatchResult> {
+    ensure_session_in_root(db, root, requirement)?;
+    let needle = input.id_or_slug.trim();
+    ensure!(!needle.is_empty(), "必须提供 canvasId 或 slug");
+    ensure!(
+        input.expected_version >= 1,
+        "ERR_CANVAS_VERSION_CONFLICT: patch 操作必须提供 >= 1 的 expectedVersion"
+    );
+    let author_key = input.author_key.trim();
+    ensure!(!author_key.is_empty(), "画布作者标识不能为空");
+    let change_note =
+        normalize_optional_field(input.change_note.as_deref(), MAX_CHANGE_NOTE_CHARS, "变更说明")?;
+
+    let existing = match load_summary_by_id(db, root, requirement, needle)? {
+        Some(found) => found,
+        None => load_summary_by_slug(db, root, requirement, needle)?
+            .context("目标画布不存在或不属于当前会话")?,
+    };
+    if input.expected_version != existing.current_version {
+        bail!(
+            "ERR_CANVAS_VERSION_CONFLICT: 画布 `{}` 版本冲突，期望 v{}，当前为 v{}",
+            existing.slug,
+            input.expected_version,
+            existing.current_version
+        );
+    }
+
+    let title = match input.title.as_deref() {
+        Some(raw) => normalize_title(raw)?,
+        None => existing.title.clone(),
+    };
+    let language = match input.language.as_deref() {
+        Some(raw) => normalize_optional_field(Some(raw), MAX_LANGUAGE_CHARS, "语言标识")?,
+        None => existing.language.clone(),
+    };
+
+    let (base_content, _) = load_version_content(db, &existing.id, existing.current_version)?
+        .context("无法读取画布当前版本内容")?;
+    let applied = apply_canvas_patch_edits(&base_content, &input.edits)?;
+    let final_content =
+        prepare_validated_content(existing.kind, input.author_kind, &applied.content)?;
+    let hunks = compute_line_diff_hunks(&base_content, &final_content);
+    let total_lines = count_canvas_lines(&final_content);
+
+    let timestamp = now();
+    let validated_msg = validate_source_message(db, requirement, input.source_message_id)?;
+    let (detail, version_bumped) = persist_existing_canvas_version(
+        db,
+        &ExistingCanvasVersionWrite {
+            root,
+            requirement,
+            existing: &existing,
+            kind: existing.kind,
+            title: &title,
+            language: &language,
+            final_content: &final_content,
+            change_note: &change_note,
+            author_kind: input.author_kind,
+            author_key,
+            author_attempt: input.author_attempt.as_deref(),
+            validated_msg,
+            timestamp,
+        },
+    )?;
+
+    Ok(CanvasPatchResult {
+        detail,
+        base_version: existing.current_version,
+        total_lines,
+        applied_edits: applied.applied_edits,
+        replacement_count: applied.replacement_count,
+        changed: version_bumped,
+        hunks,
+    })
 }
 
 /// Applies a lifecycle action (`pin`, `unpin`, `archive`, `restore_archive`, `restore_version`, `delete`).

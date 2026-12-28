@@ -5,7 +5,13 @@ import {
   type CanvasActionResponse,
   type CanvasCacheSvgResponse,
   type CanvasDetail,
+  type CanvasInlineEditCancelRequest,
+  type CanvasInlineEditCancelResponse,
+  type CanvasInlineEditRequest,
+  type CanvasInlineEditResponse,
   type CanvasListResponse,
+  type CanvasPatchRequest,
+  type CanvasPatchResponse,
   type CanvasSaveRequest,
   type CanvasSummary,
   type CanvasTheme
@@ -17,6 +23,9 @@ const MAX_CANVAS_DETAIL_CACHE=32;
 const EMPTY_CANVASES:CanvasSummary[]=[];
 
 export type CanvasSaveInput=Omit<CanvasSaveRequest,'root'|'requirement'>;
+export type CanvasPatchInput=Omit<CanvasPatchRequest,'root'|'requirement'>;
+export type CanvasInlineEditInput=Omit<CanvasInlineEditRequest,'root'|'requirement'>;
+export type CanvasInlineEditCancelInput=Omit<CanvasInlineEditCancelRequest,'root'|'requirement'>;
 
 export type CanvasStoreDeps={
   request:RequestFn;
@@ -71,6 +80,30 @@ function toSummary(detail:CanvasDetail):CanvasSummary{
   };
 }
 
+function toDetail(patched:CanvasPatchResponse):CanvasDetail{
+  return {
+    ...toSummary(patched),
+    version:patched.version,
+    content:patched.content,
+    ...(patched.renderedSvg!==undefined?{renderedSvg:patched.renderedSvg}:{}),
+    versions:patched.versions
+  };
+}
+
+function isInlineEditCancelledError(err:unknown):boolean{
+  if(isAbortError(err))return true;
+  const msg=err instanceof Error && err.message?err.message:String(err??'');
+  return msg.includes('ERR_CANVAS_INLINE_EDIT_CANCELLED');
+}
+
+type ActiveInlineEdit={
+  ctrl:AbortController;
+  root:string;
+  requirement:string;
+  canvasId:string;
+  requestId:string;
+};
+
 export function createCanvasStore(deps:CanvasStoreDeps){
   const detailCache=signal<Record<string,CanvasDetail>>({});
   const detailOrder:string[]=[];
@@ -80,10 +113,13 @@ export function createCanvasStore(deps:CanvasStoreDeps){
   const listLoading=signal(false);
   const saving=signal(false);
   const acting=signal(false);
+  const inlineEditing=signal(false);
   const lastError=signal('');
 
   const inFlight=new Map<string,Promise<CanvasDetail|null>>();
+  const inlineEditControllers=new Map<string,ActiveInlineEdit>();
   const controllers=new Set<AbortController>();
+  let inlineEditSeq=0;
   let disposed=false;
 
   function trackController():AbortController{
@@ -320,6 +356,149 @@ export function createCanvasStore(deps:CanvasStoreDeps){
     }
   }
 
+  async function patch(input:CanvasPatchInput):Promise<CanvasPatchResponse|null>{
+    const root=deps.activeRepo(),rid=deps.requirement();
+    if(disposed || deps.isClosed() || !root || !rid || deps.disconnected())return null;
+    const ctrl=trackController();
+    saving.set(true);
+    lastError.set('');
+    try{
+      const patched=await deps.request<CanvasPatchResponse>(
+        CANVAS_ROUTES.patch,
+        {root,requirement:rid,...input},
+        {signal:ctrl.signal}
+      );
+      if(disposed || deps.isClosed() || !patched)return null;
+      const detail=toDetail(patched);
+      const summary=toSummary(detail);
+      batch(()=>{
+        putDetail(detailCacheKey(root,rid,detail.id,detail.version,undefined),detail);
+        putDetail(detailCacheKey(root,rid,detail.id,detail.version,'light'),detail);
+        putDetail(detailCacheKey(root,rid,detail.id,detail.version,'dark'),detail);
+        patchCanvasSummaryInSnapshot(root,summary);
+        const scope=sessionScopeKey(root,rid);
+        const archived=untracked(archivedLists)[scope];
+        if(archived){
+          const next=archived.filter(item=>item.id!==summary.id);
+          next.push(summary);
+          archivedLists.set({...untracked(archivedLists),[scope]:sortCanvases(next)});
+        }
+      });
+      void deps.refresh(root).catch(()=>{});
+      return patched;
+    }catch(e){
+      if(!isAbortError(e) && !disposed){
+        const msg=formatAccessError(e,'更新画布补丁失败');
+        lastError.set(msg);
+        deps.notify?.(msg,'danger');
+      }
+      return null;
+    }finally{
+      releaseController(ctrl);
+      if(!disposed)saving.set(false);
+    }
+  }
+
+  function inlineEditSlotKey(root:string,requirement:string,canvasId:string):string{
+    return `${root}\0${requirement}\0${canvasId}`;
+  }
+
+  async function inlineEdit(input:CanvasInlineEditInput):Promise<CanvasInlineEditResponse|null>{
+    const root=deps.activeRepo(),rid=deps.requirement();
+    if(disposed || deps.isClosed() || !root || !rid || !input.canvasId || deps.disconnected())return null;
+    const slotKey=inlineEditSlotKey(root,rid,input.canvasId);
+    const prev=inlineEditControllers.get(slotKey);
+    if(prev){
+      prev.ctrl.abort();
+      inlineEditControllers.delete(slotKey);
+    }
+    const requestId=input.requestId?.trim() || `inline-edit-${Date.now()}-${++inlineEditSeq}`;
+    const ctrl=trackController();
+    const entry:ActiveInlineEdit={ctrl,root,requirement:rid,canvasId:input.canvasId,requestId};
+    inlineEditControllers.set(slotKey,entry);
+    inlineEditing.set(true);
+    lastError.set('');
+    try{
+      const res=await deps.request<CanvasInlineEditResponse>(
+        CANVAS_ROUTES.inlineEdit,
+        {root,requirement:rid,...input,requestId},
+        {signal:ctrl.signal}
+      );
+      if(disposed || deps.isClosed() || ctrl.signal.aborted)return null;
+      return res??null;
+    }catch(e){
+      if(!ctrl.signal.aborted && !isInlineEditCancelledError(e) && !disposed){
+        const msg=formatAccessError(e,'AI 改写失败');
+        lastError.set(msg);
+        deps.notify?.(msg,'danger');
+      }
+      return null;
+    }finally{
+      releaseController(ctrl);
+      if(inlineEditControllers.get(slotKey)===entry){
+        inlineEditControllers.delete(slotKey);
+      }
+      if(!disposed)inlineEditing.set(inlineEditControllers.size>0);
+    }
+  }
+
+  async function cancelInlineEdit(canvasId?:string,requestId?:string):Promise<boolean>{
+    const root=deps.activeRepo(),rid=deps.requirement();
+    const normalizedCanvasId=canvasId?.trim() || undefined;
+    const normalizedRequestId=requestId?.trim() || undefined;
+    const matched:ActiveInlineEdit[]=[];
+
+    for(const [k,active] of inlineEditControllers.entries()){
+      if(normalizedCanvasId && active.canvasId!==normalizedCanvasId)continue;
+      if(normalizedRequestId && active.requestId!==normalizedRequestId)continue;
+      if(!normalizedCanvasId && !normalizedRequestId){
+        if(root && active.root!==root)continue;
+        if(rid && active.requirement!==rid)continue;
+      }
+      active.ctrl.abort();
+      inlineEditControllers.delete(k);
+      matched.push(active);
+    }
+    const abortedLocal=matched.length>0;
+    if(!disposed)inlineEditing.set(inlineEditControllers.size>0);
+
+    if(disposed || deps.isClosed() || deps.disconnected())return abortedLocal;
+
+    if(matched.length>0){
+      const results=await Promise.all(matched.map(async item=>{
+        try{
+          const res=await deps.request<CanvasInlineEditCancelResponse>(CANVAS_ROUTES.inlineEditCancel,{
+            root:item.root,
+            requirement:item.requirement,
+            canvasId:item.canvasId,
+            requestId:item.requestId
+          });
+          return !!res?.cancelled;
+        }catch{
+          return false;
+        }
+      }));
+      return results.some(Boolean) || abortedLocal;
+    }
+
+    if(!root || !rid)return false;
+    const payload:CanvasInlineEditCancelRequest={
+      root,
+      requirement:rid,
+      ...(normalizedCanvasId?{canvasId:normalizedCanvasId}:{}),
+      ...(normalizedRequestId?{requestId:normalizedRequestId}:{})
+    };
+    try{
+      const res=await deps.request<CanvasInlineEditCancelResponse>(
+        CANVAS_ROUTES.inlineEditCancel,
+        payload
+      );
+      return !!res?.cancelled;
+    }catch{
+      return false;
+    }
+  }
+
   async function runAction(
     canvasId:string,
     action:CanvasActionKind,
@@ -397,8 +576,20 @@ export function createCanvasStore(deps:CanvasStoreDeps){
   }
 
   function clear(){
+    const activeInlineEdits=[...inlineEditControllers.values()];
+    inlineEditControllers.clear();
     for(const ctrl of controllers)ctrl.abort();
     controllers.clear();
+    if(!deps.disconnected()){
+      for(const item of activeInlineEdits){
+        void deps.request<CanvasInlineEditCancelResponse>(CANVAS_ROUTES.inlineEditCancel,{
+          root:item.root,
+          requirement:item.requirement,
+          canvasId:item.canvasId,
+          requestId:item.requestId
+        }).catch(()=>{});
+      }
+    }
     inFlight.clear();
     detailOrder.length=0;
     batch(()=>{
@@ -406,6 +597,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
       archivedLists.set({});
       loadingKeys.set({});
       detailErrors.set({});
+      inlineEditing.set(false);
       lastError.set('');
     });
   }
@@ -426,11 +618,15 @@ export function createCanvasStore(deps:CanvasStoreDeps){
     detailError,
     loadDetail,
     save,
+    patch,
+    inlineEdit,
+    cancelInlineEdit,
     runAction,
     cacheMermaidSvg,
     listLoading,
     saving,
     acting,
+    inlineEditing,
     lastError,
     clear,
     dispose

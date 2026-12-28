@@ -71,7 +71,8 @@ async fn mcp_tools_roundtrip_permissions_three_workspaces_and_hooks() -> Result<
             "context_read",
             "canvas_list",
             "canvas_read",
-            "canvas_upsert"
+            "canvas_upsert",
+            "canvas_patch"
         ]
     );
 
@@ -124,7 +125,8 @@ async fn mcp_tools_roundtrip_permissions_three_workspaces_and_hooks() -> Result<
                 "context_read",
                 "canvas_list",
                 "canvas_read",
-                "canvas_upsert"
+                "canvas_upsert",
+                "canvas_patch"
             ]
         );
     }
@@ -502,7 +504,8 @@ async fn mcp_orchestrator_scopes_writes_and_advances_coordinator_cursor() -> Res
             "context_read",
             "canvas_list",
             "canvas_read",
-            "canvas_upsert"
+            "canvas_upsert",
+            "canvas_patch"
         ]
     );
     assert!(

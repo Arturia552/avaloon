@@ -3,7 +3,9 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
-pub(crate) use workbench_canvas::{CanvasAuthorKind, CanvasKind, CanvasTheme};
+pub(crate) use workbench_canvas::{
+    CanvasAuthorKind, CanvasDiffHunk, CanvasKind, CanvasPatchEdit, CanvasTheme,
+};
 
 /// Lightweight canvas summary carried in `/canvas/list` and `RepoSnapshot.canvases` (no body).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +57,7 @@ pub(crate) struct CanvasDetail {
     pub versions: Vec<CanvasVersionMeta>,
 }
 
-/// UTF-8 character-paginated canvas read slice used by MCP `canvas_read`.
+/// UTF-8 character- or line-paginated canvas read slice used by MCP `canvas_read`.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,9 +69,47 @@ pub(crate) struct CanvasReadPage {
     pub offset_chars: usize,
     pub returned_chars: usize,
     pub total_chars: usize,
+    pub total_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_numbers: Option<bool>,
     pub next_offset: Option<usize>,
     pub has_more: bool,
     pub versions: Vec<CanvasVersionMeta>,
+}
+
+/// Input accepted by [`super::patch_canvas`].
+#[derive(Debug, Clone)]
+pub(crate) struct PatchCanvasInput {
+    pub id_or_slug: String,
+    pub expected_version: i64,
+    pub edits: Vec<CanvasPatchEdit>,
+    pub title: Option<String>,
+    pub language: Option<String>,
+    pub change_note: Option<String>,
+    pub author_kind: CanvasAuthorKind,
+    pub author_key: String,
+    pub author_attempt: Option<String>,
+    pub source_message_id: Option<i64>,
+}
+
+/// Result returned by [`super::patch_canvas`] and `POST /canvas/patch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasPatchResult {
+    #[serde(flatten)]
+    pub detail: CanvasDetail,
+    pub base_version: i64,
+    pub total_lines: usize,
+    pub applied_edits: usize,
+    pub replacement_count: usize,
+    pub changed: bool,
+    pub hunks: Vec<CanvasDiffHunk>,
 }
 
 /// Input accepted by [`super::upsert_canvas`].

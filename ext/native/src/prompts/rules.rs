@@ -47,7 +47,8 @@ pub(super) const COORDINATOR_RECALL_RULES: &str = concat!(
 pub(super) const COORDINATOR_CANVAS_RULES: &str = concat!(
     "上下文中的 canvases 为当前会话活跃画布的轻量索引（最多 16 条，原生对话与编排模式共享，不含正文）。",
     "支持 markdown（文档）、code（独立代码片段）、svg（矢量图）、chart（声明式 Plot JSON 图表）、mermaid（流程图/时序图等）、html（单文件交互原型）、react（单文件 React 19 TSX/JSX 交互组件）与 vue（单文件 Vue 3 SFC 交互组件）八类画布；",
-    "你可调用 canvas_list 查看目录、canvas_read 读取内容和版本，直接调用 canvas_upsert 按稳定 slug 创建或更新画布，每轮最多写入 6 次。更新时可传入 expectedVersion 进行乐观锁校验。",
+    "你可调用 canvas_list 查看目录、canvas_read 读取内容和版本（大画布优先传 startLine/endLine 按行读取）；",
+    "局部修改已有画布时优先调用 canvas_patch（强制传 expectedVersion，支持精确文本替换与行区间编辑），仅新建或整体重写时直接调用 canvas_upsert 按稳定 slug 创建或更新画布，二者共享每轮最多写入 6 次配额。",
 );
 
 pub(super) const COORDINATOR_HISTORY_RULES: &str = concat!(
@@ -136,7 +137,8 @@ pub(super) const WORKER_MEMORY_PROTOCOL: &str = concat!(
 pub(super) const WORKER_CANVAS_PROTOCOL: &str = concat!(
     "会话画布共享协议（原生对话与编排模式共用）：",
     "当任务需要产出或更新结构化文档（markdown）、独立代码或配置模板（code）、矢量图（svg）、声明式数据图表（chart）、Mermaid 图（mermaid）、自包含交互原型（html）、单文件 React 19 组件（react，TSX/JSX 默认导出、支持 Tailwind v4 与合法 npm 包导入、禁止本地相对路径）或单文件 Vue 3 SFC 组件（vue，<template>/<script setup lang=\"ts\">/<style>、支持 Tailwind v4 与合法 npm 包导入、禁止本地相对路径）时，",
-    "可调用 canvas_list 查看画布目录、canvas_read 按 UTF-8 字符分页读取、canvas_upsert 按稳定 slug 写入新版本（单版本上限 512 KiB，支持 expectedVersion 乐观锁，单 attempt 最多写入 6 次）。",
+    "可调用 canvas_list 查看画布目录、canvas_read 读取内容和版本（大画布优先传 startLine/endLine 按行切片读取，也支持 offsetChars 按 UTF-8 字符分页）；",
+    "局部修改已有画布时优先调用 canvas_patch（强制传 expectedVersion，支持 oldText 精确替换或 startLine/endLine 行区间编辑），仅新建或整体重写时调用 canvas_upsert 按稳定 slug 写入新版本（单版本上限 512 KiB，二者共享单 attempt 最多写入 6 次配额）。",
     "提示词仅注入轻量活跃画布索引（最多 16 条，不含正文），更新前请按需读取确认版本。",
 );
 

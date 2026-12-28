@@ -1,10 +1,11 @@
-import {batch,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,signal,Text,View,type JSX} from 'nsh';
+import {batch,cleanup,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,signal,Text,untracked,View,type JSX} from 'nsh';
 import {DiffView} from 'nsh/base';
 import {
   canvasKindLabel,
   isWebSandboxKind,
   supportsViewportSwitch,
   type CanvasDetail,
+  type CanvasInlineEditResponse,
   type CanvasKind,
   type CanvasSummary,
   type CanvasTheme,
@@ -20,7 +21,7 @@ import {
 } from '../../shared/ui';
 import {CanvasStandaloneWindow,canOpenStandaloneCanvasWindow} from './canvas/CanvasStandaloneWindow';
 import {ChartCanvasView} from './canvas/ChartCanvasView';
-import {CodeCanvasView} from './canvas/CodeCanvasView';
+import {CodeCanvasView,type CodeCanvasInlineEditRequest} from './canvas/CodeCanvasView';
 import {MarkdownCanvasView} from './canvas/MarkdownCanvasView';
 import {SandboxWebCanvasView} from './canvas/SandboxWebCanvasView';
 import {SvgCanvasView} from './canvas/SvgCanvasView';
@@ -201,6 +202,23 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     void r.canvas.loadDetail(summary.id,{version:baseVer});
   });
 
+  let activeInlineCanvasId='';
+  let lastInlineContext=untracked(()=>`${selectedSummary()?.id??''}\0${selectedVersion()}\0${mode()}`);
+  let lastInlineCanvasId=untracked(()=>selectedSummary()?.id??'');
+  effect(()=>{
+    const curId=selectedSummary()?.id??'';
+    const nextContext=`${curId}\0${selectedVersion()}\0${mode()}`;
+    if(nextContext===lastInlineContext)return;
+    const prevId=lastInlineCanvasId;
+    lastInlineContext=nextContext;
+    lastInlineCanvasId=curId;
+    cancelInlineEdit(prevId);
+  });
+
+  cleanup(()=>{
+    cancelInlineEdit(lastInlineCanvasId);
+  });
+
   const canvasSelectItems=computed(()=>canvases().map(item=>({
     value:item.id,
     title:`${item.pinned?'[置顶] ':''}${item.title} (${canvasKindLabel(item.kind)} · v${item.currentVersion}${item.archived?' · 已归档':''})`
@@ -265,16 +283,17 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     }
   }
 
-  async function saveEditedContent(nextContent:string):Promise<boolean>{
+  async function saveEditedContent(nextContent:string,changeNote?:string):Promise<boolean>{
     const d=detail();
     if(!d)return false;
+    const note=changeNote?.trim() || '手动编辑保存';
     const saved=await r.canvas.save({
       slug:d.slug,
       title:d.title,
       kind:d.kind,
       ...(d.language?{language:d.language}:{}),
       content:nextContent,
-      changeNote:'手动编辑保存',
+      changeNote:note,
       expectedVersion:d.currentVersion
     });
     if(!saved)return false;
@@ -284,6 +303,38 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     });
     pushToast(`已保存为 v${saved.version}`,'success');
     return true;
+  }
+
+  async function requestInlineEdit(req:CodeCanvasInlineEditRequest):Promise<CanvasInlineEditResponse|null>{
+    const d=detail();
+    if(!d || !canEditCurrent())return null;
+    activeInlineCanvasId=d.id;
+    try{
+      const res=await r.canvas.inlineEdit({
+        canvasId:d.id,
+        version:d.version,
+        startLine:req.startLine,
+        endLine:req.endLine,
+        instruction:req.instruction,
+        content:req.content
+      });
+      if(!res){
+        const err=untracked(r.canvas.lastError);
+        if(err)throw new Error(err);
+      }
+      return res;
+    }finally{
+      if(activeInlineCanvasId===d.id && !untracked(r.canvas.inlineEditing)){
+        activeInlineCanvasId='';
+      }
+    }
+  }
+
+  function cancelInlineEdit(canvasId?:string){
+    if(!untracked(r.canvas.inlineEditing))return;
+    const targetId=activeInlineCanvasId || canvasId || untracked(detail)?.id || untracked(selectedSummary)?.id;
+    activeInlineCanvasId='';
+    void r.canvas.cancelInlineEdit(targetId || undefined);
   }
 
   async function togglePin(){
@@ -396,9 +447,12 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         language={d.language}
         label={'画布代码 '+d.title}
         editable={canEditCurrent()}
+        canInlineEdit={canEditCurrent()}
         saving={r.canvas.saving()}
         canQuote={!r.readOnly()}
         onSave={saveEditedContent}
+        onRequestInlineEdit={requestInlineEdit}
+        onCancelInlineEdit={()=>cancelInlineEdit(d.id)}
         onQuoteSelection={quoteCodeSelection}/>;
     }
     if(d.kind==='svg'){
@@ -708,10 +762,13 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                   language={loaded().language}
                   label={'画布代码 '+loaded().title}
                   editable={canEditCurrent()}
+                  canInlineEdit={canEditCurrent()}
                   saving={r.canvas.saving()}
                   canQuote={!r.readOnly()}
                   bottomInset={bottomPad()}
                   onSave={saveEditedContent}
+                  onRequestInlineEdit={requestInlineEdit}
+                  onCancelInlineEdit={()=>cancelInlineEdit(loaded().id)}
                   onQuoteSelection={quoteCodeSelection}/>
               </If>
               <If when={loaded().kind==='svg'}>
@@ -788,10 +845,13 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
                 language={sourceLanguageFor(loaded())}
                 label={'画布源码 '+loaded().title}
                 editable={canEditCurrent()}
+                canInlineEdit={canEditCurrent()}
                 saving={r.canvas.saving()}
                 canQuote={!r.readOnly()}
                 bottomInset={bottomPad()}
                 onSave={saveEditedContent}
+                onRequestInlineEdit={requestInlineEdit}
+                onCancelInlineEdit={()=>cancelInlineEdit(loaded().id)}
                 onQuoteSelection={quoteCodeSelection}/>
             </If>
 
@@ -858,7 +918,10 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         content={d().content}
         renderedSvg={d().renderedSvg??null}
         theme={theme()}
-        onClose={()=>standaloneOpen.set(false)}
+        onClose={()=>{
+          cancelInlineEdit(d().id);
+          standaloneOpen.set(false);
+        }}
         onRuntimeError={handleSandboxRuntimeError}
         onLinkClick={handleSandboxLinkClick}
         onMermaidSvg={svg=>{

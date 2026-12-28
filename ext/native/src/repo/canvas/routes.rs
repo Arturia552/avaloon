@@ -1,26 +1,42 @@
 //! HTTP/bridge route handlers for `/canvas/*`.
 
 use super::{
-    store::{
-        apply_canvas_action, cache_rendered_svg, get_canvas, list_canvases, upsert_canvas,
+    inline_edit::{
+        INLINE_EDIT_CANCEL_ROUTE, INLINE_EDIT_ROUTE, handle_inline_edit,
+        handle_inline_edit_cancel,
     },
-    types::{CanvasAction, CanvasAuthorKind, CanvasKind, CanvasTheme, UpsertCanvasInput},
+    store::{
+        apply_canvas_action, cache_rendered_svg, get_canvas, list_canvases, patch_canvas,
+        upsert_canvas,
+    },
+    types::{
+        CanvasAction, CanvasAuthorKind, CanvasKind, CanvasPatchEdit, CanvasTheme,
+        PatchCanvasInput, UpsertCanvasInput,
+    },
 };
 use crate::state::{State, field};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 pub(crate) const LIST_ROUTE: &str = "/canvas/list";
 pub(crate) const GET_ROUTE: &str = "/canvas/get";
 pub(crate) const SAVE_ROUTE: &str = "/canvas/save";
+pub(crate) const PATCH_ROUTE: &str = "/canvas/patch";
 pub(crate) const ACTION_ROUTE: &str = "/canvas/action";
 pub(crate) const CACHE_SVG_ROUTE: &str = "/canvas/cache-svg";
 
 pub(crate) fn is_route(path: &str) -> bool {
     matches!(
         path,
-        LIST_ROUTE | GET_ROUTE | SAVE_ROUTE | ACTION_ROUTE | CACHE_SVG_ROUTE
+        LIST_ROUTE
+            | GET_ROUTE
+            | SAVE_ROUTE
+            | PATCH_ROUTE
+            | ACTION_ROUTE
+            | CACHE_SVG_ROUTE
+            | INLINE_EDIT_ROUTE
+            | INLINE_EDIT_CANCEL_ROUTE
     )
 }
 
@@ -67,7 +83,7 @@ fn optional_theme(body: &Value) -> Result<Option<CanvasTheme>> {
     }
 }
 
-pub(crate) fn handle_route(st: &State, route: &str, body: &Value) -> Result<Value> {
+pub(crate) fn handle_route(st: &Arc<State>, route: &str, body: &Value) -> Result<Value> {
     ensure!(body.is_object(), "请求格式无效");
     let root = required_nonempty(body, "root")?;
     let requirement = required_nonempty(body, "requirement")?;
@@ -113,6 +129,31 @@ pub(crate) fn handle_route(st: &State, route: &str, body: &Value) -> Result<Valu
             let saved = st.write(root, |db| upsert_canvas(db, root, requirement, &input))?;
             Ok(serde_json::to_value(saved)?)
         }
+        PATCH_ROUTE => {
+            let id_or_slug = optional_str(body, "canvasId")?
+                .filter(|s| !s.trim().is_empty())
+                .or(optional_str(body, "slug")?.filter(|s| !s.trim().is_empty()))
+                .context("缺少字段 canvasId 或 slug")?;
+            let expected_version = optional_i64(body, "expectedVersion")?
+                .context("缺少字段 expectedVersion")?;
+            let edits_value = body.get("edits").context("缺少字段 edits")?.clone();
+            let edits: Vec<CanvasPatchEdit> =
+                serde_json::from_value(edits_value).context("字段 edits 格式无效")?;
+            let input = PatchCanvasInput {
+                id_or_slug,
+                expected_version,
+                edits,
+                title: optional_str(body, "title")?,
+                language: optional_str(body, "language")?,
+                change_note: optional_str(body, "changeNote")?,
+                author_kind: CanvasAuthorKind::User,
+                author_key: "user".to_owned(),
+                author_attempt: None,
+                source_message_id: optional_i64(body, "sourceMessageId")?,
+            };
+            let patched = st.write(root, |db| patch_canvas(db, root, requirement, &input))?;
+            Ok(serde_json::to_value(patched)?)
+        }
         ACTION_ROUTE => {
             let canvas_id = required_nonempty(body, "canvasId")?;
             let action = CanvasAction::from_str(required_nonempty(body, "action")?)?;
@@ -132,6 +173,8 @@ pub(crate) fn handle_route(st: &State, route: &str, body: &Value) -> Result<Valu
             })?;
             Ok(json!({ "ok": true, "svg": sanitized }))
         }
+        INLINE_EDIT_ROUTE => handle_inline_edit(st, body),
+        INLINE_EDIT_CANCEL_ROUTE => handle_inline_edit_cancel(st, body),
         _ => bail!("未知的画布路由: {route}"),
     }
 }
