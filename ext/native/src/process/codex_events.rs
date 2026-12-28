@@ -110,6 +110,8 @@ pub(super) fn consistent_ids(p: &Value, thread: &str, turn: &str) -> bool {
 #[derive(Default)]
 struct Stream {
     phase: Option<String>,
+    hidden: bool,
+    streamed_message: bool,
     command: Option<String>,
     text: String,
     command_output: CommandOutputBuffer,
@@ -132,6 +134,7 @@ pub(crate) struct CodexTurn<'a> {
     completed: HashSet<String>,
     warnings: HashSet<String>,
     plan: String,
+    active_message_item: Option<String>,
     answer: Option<(String, String)>,
     unphased: Option<(String, String)>,
     usage: CodexUsageCounters,
@@ -155,6 +158,7 @@ impl<'a> CodexTurn<'a> {
             completed: HashSet::new(),
             warnings: HashSet::new(),
             plan: String::new(),
+            active_message_item: None,
             answer: None,
             unphased: None,
             usage: CodexUsageCounters::default(),
@@ -162,6 +166,10 @@ impl<'a> CodexTurn<'a> {
             received: false,
             terminal: false,
         }
+    }
+
+    pub(super) fn is_structured(&self) -> bool {
+        self.validator.is_some()
     }
 
     pub(super) fn received(&mut self, emit: &mut impl FnMut(Value)) {
@@ -387,10 +395,29 @@ impl<'a> CodexTurn<'a> {
             return;
         }
         stream.text.push_str(delta);
+        if method == "item/agentMessage/delta" {
+            if stream.hidden || !matches!(stream.phase.as_deref(), None | Some("final_answer")) {
+                return;
+            }
+            if self
+                .active_message_item
+                .as_deref()
+                .is_some_and(|prev| prev != id)
+            {
+                emit(json!({"kind": "message_reset"}));
+            }
+            self.active_message_item = Some(id.to_owned());
+            stream.streamed_message = true;
+            emit(json!({
+                "kind": "message_delta",
+                "op": format!("codex:{}:item:{id}", self.turn),
+                "delta": delta,
+            }));
+            return;
+        }
         let kind = match method {
             "item/plan/delta" => "plan",
             "item/reasoning/summaryTextDelta" => "reasoning",
-            // Agent message visibility is only known at item completion.
             _ => return,
         };
         if stream
@@ -429,8 +456,17 @@ impl<'a> CodexTurn<'a> {
         match kind {
             "agentMessage" | "plan" | "reasoning" => {
                 if !done {
-                    self.streams.entry(id.into()).or_default().phase =
-                        item["phase"].as_str().map(str::to_owned);
+                    let stream = self.streams.entry(id.into()).or_default();
+                    stream.phase = item["phase"].as_str().map(str::to_owned);
+                    if kind == "agentMessage" {
+                        let moderated = matches!(
+                            item["moderation"]["display"]["mode"].as_str(),
+                            Some("hide" | "block")
+                        );
+                        if moderated || item["delivery"] == "async" {
+                            stream.hidden = true;
+                        }
+                    }
                     return;
                 }
                 let snapshot = if kind == "reasoning" {
@@ -453,10 +489,19 @@ impl<'a> CodexTurn<'a> {
                 let phase = item["phase"].as_str().or(stream.phase.as_deref());
                 let mut label = kind;
                 if kind == "agentMessage" {
+                    let mut reset_streamed = |active: &mut Option<String>| {
+                        if stream.streamed_message {
+                            if active.as_deref() == Some(id) {
+                                *active = None;
+                            }
+                            emit(json!({"kind": "message_reset"}));
+                        }
+                    };
                     if matches!(
                         item["moderation"]["display"]["mode"].as_str(),
                         Some("hide" | "block")
                     ) {
+                        reset_streamed(&mut self.active_message_item);
                         return;
                     }
                     label = match phase {
@@ -470,8 +515,12 @@ impl<'a> CodexTurn<'a> {
                             self.unphased = Some((op, text));
                             return;
                         }
-                        _ => return,
+                        _ => {
+                            reset_streamed(&mut self.active_message_item);
+                            return;
+                        }
                     };
+                    reset_streamed(&mut self.active_message_item);
                     if self.validator.is_some() && text.trim_start().starts_with(['{', '[']) {
                         return;
                     }

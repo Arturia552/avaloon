@@ -197,6 +197,9 @@ impl PromptEventState<'_> {
     fn flush_commentary(&mut self, emit: &mut impl FnMut(Value)) {
         let text = std::mem::take(&mut self.reply);
         self.message_id = None;
+        if !text.is_empty() {
+            emit(json!({"kind": "message_reset"}));
+        }
         if !self.structured {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
@@ -276,6 +279,12 @@ impl PromptEventState<'_> {
                             self.message_id = non_empty_str(value).map(str::to_owned);
                         }
                         self.reply.push_str(text);
+                        if !text.is_empty() {
+                            emit(json!({
+                                "kind": "message_delta",
+                                "delta": text,
+                            }));
+                        }
                         if !self.structured {
                             return;
                         }
@@ -1900,6 +1909,7 @@ impl Manager {
                                     &error.correction_detail(),
                                     policy,
                                 );
+                                (runner.emit)(json!({"kind": "message_reset"}));
                                 (runner.emit)(json!({
                                     "kind": "usage_request",
                                     "correctionBytes": correction.len(),
@@ -2313,6 +2323,7 @@ impl Manager {
                                         &error.correction_detail(),
                                         policy,
                                     );
+                                    (runner.emit)(json!({"kind": "message_reset"}));
                                     (runner.emit)(json!({
                                         "kind": "usage_request",
                                         "correctionBytes": correction.len(),

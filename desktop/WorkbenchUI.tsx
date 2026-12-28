@@ -1,4 +1,4 @@
-import {Animated,cleanup,Clipboard,computed,createAnimatedValue,createMotion,effect,Image,linkedSignal,motions,openUrl,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
+import {Animated,cleanup,Clipboard,computed,createAnimatedValue,createMotion,effect,fontScale,Image,lifecycle,linkedSignal,motions,openUrl,platform,reduceMotion,signal,Text,untracked,View,type CompositeAnimation,type JSX} from 'nsh';
 import {
   Button,
   type TextViewCodeAction,type TextViewCodeActionEvent,type TextViewCodeBlock,
@@ -8,7 +8,7 @@ import {canvasKindLabel,prepareChartSpec,type CanvasKind,type CanvasSummary} fro
 import {matchRanges} from './components/matchRanges';
 import {
   Action,AndroidCodeBlock,AppPopover,Collapsible,CompactIconButton,Glyph,Spinner,StatusHint,TextView,
-  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,usesAndroidPlainCodeBlock,
+  captionClass,chatType,color,easeOutCurve,focusRingClass,hapticImpact,hapticNotify,hapticSelection,isMotionActive,layoutSpace,mobileMinimalCardSurface,mobileTouchSize,mono,motion,pressScale,pressTransition,pushToast,radius,softShadow,space,spring,tabular,tooltip,typeClass,typeScale,userBubbleSurface,usesAndroidPlainCodeBlock,
   type SymbolName,type TextViewStyles
 } from '../shared/ui';
 import {prepareOutgoingSkills,splitLeadingSkills,type ChatSkill} from '../shared/skills';
@@ -762,11 +762,49 @@ function collectMarkdownGallery(
   }));
 }
 
+function StreamingCaret(p:{small?:boolean}){
+  const opacity=createAnimatedValue(0.88);
+  let disposed=false;
+  cleanup(()=>{disposed=true;});
+  effect(()=>{
+    if(reduceMotion() || lifecycle()!=='active' || !isMotionActive()){
+      let active=true;
+      queueMicrotask(()=>{if(active && !disposed)opacity.set(0.85);});
+      return ()=>{active=false;};
+    }
+    let active=true;
+    let loop:CompositeAnimation|null=null;
+    queueMicrotask(()=>{
+      if(!active || disposed)return;
+      opacity.set(0.92);
+      loop=Animated.loop(Animated.sequence([
+        Animated.timing(opacity,{toValue:0.28,duration:480,easing:'easeInOut',frameRate:30}),
+        Animated.timing(opacity,{toValue:0.92,duration:480,easing:'easeInOut',frameRate:30})
+      ]));
+      void loop.start();
+    });
+    return ()=>{
+      active=false;
+      loop?.stop();
+    };
+  });
+  const height=()=>Math.round((p.small?typeScale.label.fontSize:chatType.body.fontSize)*fontScale());
+  return <View testID="streaming-caret" accessible={false} class="bg-primary rounded-full"
+    style={{
+      width:2.5,
+      height:height(),
+      marginLeft:2,
+      opacity:reduceMotion()?0.85:opacity,
+      pointerEvents:'none'
+    }}/>;
+}
+
 export function ReportBody(p:{
   body?:string;
   document?:TextViewDocument;
   small?:boolean;
   streaming?:boolean;
+  finishing?:boolean;
   styles?:TextViewStyles;
   search?:MessageSearch;
   repo?:RepoStore;
@@ -777,6 +815,7 @@ export function ReportBody(p:{
 }){
   const markdown=computed(()=>p.body);
   const canPreviewBlock=()=>!!p.onPreviewCodeBlock && !p.streaming;
+  const showCaret=computed(()=>!!p.streaming && !p.finishing);
   const plainCodeBlock=()=>usesAndroidPlainCodeBlock();
   const interactionOptions=():MarkdownInteractionOptions=>({
     repo:p.repo,
@@ -786,6 +825,7 @@ export function ReportBody(p:{
     collectGallery:()=>collectMarkdownGallery(untracked(markdown),p.document,null,p.repo,p.repoRoot)
   });
   return <TextView selectable markdown={markdown()} document={p.document} options={p.streaming?streamingOptions:markdownOptions}
+    streamingCaret={showCaret()?<StreamingCaret small={p.small}/>:undefined}
     ref={p.search?.bind} searchMatches={p.search?.ranges()}
     styles={p.styles??markdownStyles(p.small)}
     renderCodeBlock={plainCodeBlock()?(block:TextViewCodeBlock)=>
@@ -896,7 +936,7 @@ function SendingSpinner(p:{active:boolean;rowKey?:string}){
 
 type MessageSearch={bind:(ref:TextViewRef)=>void;ranges:()=>ReturnType<typeof matchRanges>|undefined};
 
-export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;avatarLabel?:string;badge?:string;body:string;streaming?:boolean;outgoing?:boolean;skills?:ChatSkill[];task?:boolean;wide?:boolean;mobile?:boolean;time?:string;duration?:string;sending?:boolean;meta?:string;attachments?:(onLongPress?:()=>void)=>ReturnType<typeof View>|null;footerEnd?:()=>JSX.Element|null;onReuse?:()=>void;reuseDisabled?:boolean;hoverActions?:boolean;enter?:boolean;onEntered?:()=>void;initialSkill?:string;expandedSkill?:string;onSkillChange?:(name:string)=>void;repo?:RepoStore;repoRoot?:string;onPreview?:OpenPreviewFn;onAfterNavigate?:()=>void;canvases?:CanvasSummary[];activeCanvasId?:string;onOpenCanvas?:(canvasId:string)=>void;onPreviewCodeBlock?:(code:TextViewCodeBlock)=>void}){
+export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;avatarLabel?:string;badge?:string;body:string;streaming?:boolean;finishing?:boolean;outgoing?:boolean;skills?:ChatSkill[];task?:boolean;wide?:boolean;mobile?:boolean;time?:string;duration?:string;sending?:boolean;meta?:string;attachments?:(onLongPress?:()=>void)=>ReturnType<typeof View>|null;footerEnd?:()=>JSX.Element|null;onReuse?:()=>void;reuseDisabled?:boolean;hoverActions?:boolean;enter?:boolean;onEntered?:()=>void;initialSkill?:string;expandedSkill?:string;onSkillChange?:(name:string)=>void;repo?:RepoStore;repoRoot?:string;onPreview?:OpenPreviewFn;onAfterNavigate?:()=>void;canvases?:CanvasSummary[];activeCanvasId?:string;onOpenCanvas?:(canvasId:string)=>void;onPreviewCodeBlock?:(code:TextViewCodeBlock)=>void}){
   const localExpandedSkill=linkedSignal(()=>{
     void p.rowKey;
     return untracked(()=>p.initialSkill??'');
@@ -1213,17 +1253,19 @@ export function Message(p:{rowKey?:string;searchTokens?:string[];role:string;ava
           <If when={p.meta}>{meta=><Text class={captionClass} style={{numberOfLines:1,textOverflow:'ellipsis'}}>{meta()}</Text>}</If>
         </View>
       </View>
-      <ReportBody body={p.body} streaming={p.streaming} search={search} repo={p.repo} repoRoot={p.repoRoot} onPreview={p.onPreview} onAfterNavigate={p.onAfterNavigate} onPreviewCodeBlock={p.onPreviewCodeBlock}/>
+      <ReportBody body={p.body} streaming={p.streaming} finishing={p.finishing} search={search} repo={p.repo} repoRoot={p.repoRoot} onPreview={p.onPreview} onAfterNavigate={p.onAfterNavigate} onPreviewCodeBlock={p.streaming?undefined:p.onPreviewCodeBlock}/>
       {p.attachments?.()}
       <If when={!!p.canvases?.length && !!p.onOpenCanvas}>
         <MessageCanvasCards canvases={p.canvases!} activeCanvasId={p.activeCanvasId} mobile={p.mobile} onOpenCanvas={p.onOpenCanvas!}/>
       </If>
-      <View testID={tid('message-incoming-footer')} class="self-stretch flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-        {actionBar()}
-        <If when={!!p.footerEnd}>
-          <View class="shrink-0">{p.footerEnd?.()}</View>
-        </If>
-      </View>
+      <If when={!p.streaming || !!p.footerEnd}>
+        <View testID={tid('message-incoming-footer')} class="self-stretch flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+          <If when={!p.streaming}>{actionBar()}</If>
+          <If when={!!p.footerEnd}>
+            <View class="shrink-0">{p.footerEnd?.()}</View>
+          </If>
+        </View>
+      </If>
     </View>
   }>
     <View class="group self-stretch gap-1 items-end" style={{maxWidth:'100%',minWidth:0,...(reduceMotion()?{}:{opacity:enterOpacity,transform:[{translateY:enterLift}]})}}>

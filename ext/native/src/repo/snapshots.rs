@@ -251,7 +251,7 @@ pub(crate) fn snapshot_response(
         let seq: i64 = db.query_row("SELECT n FROM sequence", [], |r| r.get(0))?;
         let mut requirements = rows(
             db,
-            "SELECT id,goal,rev,state AS executionState,CASE WHEN state IN ('handed_off','handing_off') THEN state WHEN analyzing THEN 'planning' WHEN plan IS NOT NULL THEN 'ready' ELSE state END state,analysis,CASE WHEN analyzing THEN analysis_started_at END AS analysisStartedAt,plan,error,question AS 'question:json',candidate,CASE WHEN state='building' THEN candidate_run END AS candidateRun,dir,branch,base,skip_module_verification AS skipModuleVerification,skip_full_verification AS skipFullVerification,reviewer_enabled AS reviewerEnabled,reviewer_config AS 'reviewerConfig:json',handoff_to_pc AS handoffToPc,handoff_from_pc AS handoffFromPc,
+            "SELECT id,goal,rev,state AS executionState,CASE WHEN state IN ('handed_off','handing_off') THEN state WHEN analyzing THEN 'planning' WHEN plan IS NOT NULL THEN 'ready' ELSE state END state,analyzing,analysis,CASE WHEN analyzing THEN analysis_started_at END AS analysisStartedAt,plan,error,question AS 'question:json',candidate,CASE WHEN state='building' THEN candidate_run END AS candidateRun,dir,branch,base,skip_module_verification AS skipModuleVerification,skip_full_verification AS skipFullVerification,reviewer_enabled AS reviewerEnabled,reviewer_config AS 'reviewerConfig:json',handoff_to_pc AS handoffToPc,handoff_from_pc AS handoffFromPc,
              json_object('lead',json(lead_config),'worker',json(worker_config)) AS 'agents:json' FROM sessions WHERE root=? ORDER BY rowid",
             [root],
         )?;
@@ -279,11 +279,21 @@ pub(crate) fn snapshot_response(
                 r["question"] = Value::Null;
             }
             r["queuedMessages"] = serde_json::to_value(queued)?;
+            let is_analyzing = r
+                .as_object_mut()
+                .and_then(|obj| obj.remove("analyzing"))
+                .is_some_and(|v| v == 1);
             let native_live = r["analysis"]
                 .as_str()
                 .is_some_and(|token| st.is_native_analysis_live(&rid, Some(token)));
             r["nativeLive"] = json!(native_live);
             r["interrupting"] = json!(is_analysis_interrupting(st, &rid));
+            if is_analyzing
+                && let Some(analysis) = r["analysis"].as_str().filter(|s| !s.is_empty())
+                && let Some(live) = st.live_streams.snapshot(&rid, analysis)
+            {
+                r["liveStream"] = serde_json::to_value(live)?;
+            }
             if let Some(token) = r["candidateRun"].as_str() {
                 r["stopping"] = json!(st.candidate_stopping(&rid, token));
             }

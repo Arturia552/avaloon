@@ -5,6 +5,7 @@ import {canonicalAttachmentPath,createRepoStore,isRequirementActive,isTaskActive
 import {confirmAlert,hapticNotify,hapticSelection,pushToast} from '../shared/ui';
 import {codedError,formatAccessError,isAbortError,type RequestFn,type RequestOptions} from '../shared/request';
 import {getNativeTerminalClientEngine} from '../shared/nativeEngines';
+import type {ChatStreamEvent} from '../shared/stream';
 import {TERMINAL_ROUTES,type TerminalAttachResponse,type TerminalInputRequest,type TerminalInputResponse,type TerminalStreamEvent} from '../shared/terminal';
 import {PET_ROUTES,PET_TOPIC} from '../shared/pet';
 import {isAgentOptions} from '../shared/agents';
@@ -286,10 +287,13 @@ export function createWorkspaceConnection(options:{
   const lifetime=new AbortController();
   const listeners=new Set<(topic:string)=>void>();
   const terminalListeners=new Set<(event:TerminalStreamEvent)=>void>();
+  const streamListeners=new Set<(event:ChatStreamEvent)=>void>();
   const bufferedTopics=new Set<string>();
   const previewUrls=new Map<string,(()=>void)|null>();
   const dispatch=(topic:string)=>{for(const fn of listeners)fn(topic);};
   const dispatchTerminal=(event:TerminalStreamEvent)=>{for(const fn of terminalListeners)fn(event);};
+  const dispatchStream=(event:ChatStreamEvent)=>{for(const fn of streamListeners)fn(event);};
+  const clearStreams=()=>dispatchStream({kind:'clear',root:'*',requirement:'*',analysis:'',seq:0});
   function releaseTrackedPreviewUrl(url:string){
     const unbind=previewUrls.get(url);
     if(unbind===undefined)return;
@@ -426,6 +430,7 @@ export function createWorkspaceConnection(options:{
             }else if(event.status==='offline'){
               resetSession();
               online.set(false);
+              clearStreams();
               options.status('离线只读');
             }
             break;
@@ -434,6 +439,9 @@ export function createWorkspaceConnection(options:{
             break;
           case 'terminal':
             if(untracked(online))dispatchTerminal(event.terminal);
+            break;
+          case 'stream':
+            if(untracked(online) && isActive())dispatchStream(event.stream);
             break;
           case 'notice':{
             const {notice}=event;
@@ -545,6 +553,7 @@ export function createWorkspaceConnection(options:{
     }
     listeners.clear();
     terminalListeners.clear();
+    streamListeners.clear();
     flushCache();
   }
   cleanup(()=>dispose(true));
@@ -668,8 +677,9 @@ export function createWorkspaceConnection(options:{
   };
   const subscribe:NonNullable<RequestFn['subscribe']>=listener=>{listeners.add(listener);return ()=>listeners.delete(listener);};
   const subscribeTerminal:NonNullable<RequestFn['subscribeTerminal']>=listener=>{terminalListeners.add(listener);return ()=>terminalListeners.delete(listener);};
+  const subscribeStream:NonNullable<RequestFn['subscribeStream']>=listener=>{streamListeners.add(listener);return ()=>streamListeners.delete(listener);};
   return {
-    request:Object.assign(request,{subscribe,subscribeTerminal,foregroundRevision:()=>foregroundRevision()}),
+    request:Object.assign(request,{subscribe,subscribeTerminal,subscribeStream,foregroundRevision:()=>foregroundRevision()}),
     online:()=>online(),
     dispose:()=>dispose(false)
   };
@@ -745,6 +755,7 @@ export function Workspace(p:{binding:Binding;identity:Identity;remoteClient?:Rem
   const request=Object.assign(trackedRequest,{
     subscribe:rawRequest.subscribe,
     subscribeTerminal:rawRequest.subscribeTerminal,
+    subscribeStream:rawRequest.subscribeStream,
     foregroundRevision:rawRequest.foregroundRevision
   });
   const key=(group:string,name:string)=>'mobile-'+group+'/'+pc()+'/'+name;

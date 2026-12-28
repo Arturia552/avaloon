@@ -1010,8 +1010,13 @@ impl Client {
                         "thread/tokenUsage/updated" => {
                             turn.notify(&message.method, &message.params, emit);
                         }
+                        "item/agentMessage/delta" => {
+                            partial.observe(&message.method, &message.params);
+                            if !turn.is_structured() {
+                                turn.notify(&message.method, &message.params, emit);
+                            }
+                        }
                         "item/commandExecution/outputDelta"
-                        | "item/agentMessage/delta"
                         | "item/started"
                         | "item/completed" => {
                             partial.observe(&message.method, &message.params);

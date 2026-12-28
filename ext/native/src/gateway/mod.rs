@@ -1253,6 +1253,7 @@ async fn run_gateway(
     let (pair_tx, mut pair_rx) = mpsc::channel::<PairCompletion>(16);
     let mut feed = st.events.subscribe();
     let mut terminal_feed = st.terminal_events.subscribe();
+    let mut stream_feed = st.stream_events.subscribe();
     let mut coalescer = EventCoalescer::default();
     let mut tick = time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -1367,6 +1368,17 @@ async fn run_gateway(
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let _ = room.terminal_lagged(&st);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break None,
+                }
+            }
+            stream = stream_feed.recv() => {
+                match stream {
+                    Ok(evt) => {
+                        let _ = room.stream_event(&st, &evt);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = room.stream_lagged(&st);
                     }
                     Err(broadcast::error::RecvError::Closed) => break None,
                 }

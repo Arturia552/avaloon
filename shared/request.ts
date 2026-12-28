@@ -1,3 +1,4 @@
+import type {ChatStreamEvent} from './stream';
 import type {TerminalStreamEvent} from './terminal';
 
 export class RequestRejected extends Error {
@@ -42,6 +43,7 @@ export type RequestFn={
   subscribe?:(listener:(topic:string)=>void)=>()=>void;
   subscribeRemote?:(listener:()=>void)=>()=>void;
   subscribeTerminal?:(listener:(event:TerminalStreamEvent)=>void)=>()=>void;
+  subscribeStream?:(listener:(event:ChatStreamEvent)=>void)=>()=>void;
   foregroundRevision?:()=>number;
   pasteImage?:(bytes:Uint8Array,maxDimension?:number,options?:RequestOptions)=>Promise<PastedImageResponse>;
   pasteImageBlob?:(url:string,maxDimension?:number,options?:RequestOptions)=>Promise<PastedImageResponse|null>;

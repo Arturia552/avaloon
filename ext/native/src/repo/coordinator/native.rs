@@ -902,6 +902,9 @@ impl Analysis {
                 self.session.clone(),
             );
 
+            let event_st = Arc::clone(&self.st);
+            let event_root = self.root.clone();
+            let event_session = self.session.clone();
             let event_shared = Arc::clone(&shared);
             let event_tx = writer_tx.clone();
             let on_event = move |event: Value| {
@@ -910,6 +913,27 @@ impl Analysis {
                     .expect("native loop state lock poisoned");
                 if guard.meter_finished {
                     return;
+                }
+                match event["kind"].as_str() {
+                    Some("message_delta") => {
+                        let token = guard.token.clone();
+                        drop(guard);
+                        if let Some(delta) = event["delta"].as_str() {
+                            event_st
+                                .live_streams
+                                .push_delta(&event_root, &event_session, &token, delta);
+                        }
+                        return;
+                    }
+                    Some("message_reset") => {
+                        let token = guard.token.clone();
+                        drop(guard);
+                        event_st
+                            .live_streams
+                            .reset(&event_root, &event_session, &token);
+                        return;
+                    }
+                    _ => {}
                 }
                 let mut observed = provider::ObservedEvent::default();
                 provider::observe_event(&event, &mut observed);
@@ -985,6 +1009,7 @@ impl Analysis {
                                 guard.meter.finish("failed"),
                             )
                         };
+                        st.live_streams.clear(&root, &session, &token);
                         let _ = writer_tx.send(NativeWriterMsg::Event(Box::new(
                             NativeWriterEvent {
                                 token,
@@ -1044,6 +1069,7 @@ impl Analysis {
                             Err(anyhow::anyhow!("协调员事件写入任务异常退出: {e}"))
                         })?;
                     if !registered {
+                        st.live_streams.clear(&root, &session, &turn_token);
                         if let Some(thread) = provider_session.thread.take() {
                             cleanup(&st, Some((turn_lead.provider.clone(), thread)));
                         }
@@ -1069,7 +1095,8 @@ impl Analysis {
                         tokio::task::spawn_blocking(move || -> Result<(TurnCommitDecision, Session)> {
                             let gate = st_commit.gate("session", &session_commit);
                             let _guard = gate.lock().expect("session lock poisoned");
-                            let (decision, removed_thread) = st_commit.write(&root_commit, |db| {
+                            let (decision, removed_thread, reply_message_id) =
+                                st_commit.write(&root_commit, |db| {
                                 let r = analysis_session(
                                     db,
                                     &session_commit,
@@ -1115,14 +1142,14 @@ impl Analysis {
                                     None
                                 };
 
-                                match &outcome {
+                                let reply_message_id = match &outcome {
                                     NativeTurnOutcome::Completed { reply, .. } => {
-                                        insert_analysis_reply(db, &r, reply, None, None)?;
+                                        Some(insert_analysis_reply(db, &r, reply, None, None)?)
                                     }
                                     NativeTurnOutcome::Interrupted { partial_reply, .. } => {
-                                        insert_interrupted_reply(db, &r, partial_reply)?;
+                                        insert_interrupted_reply(db, &r, partial_reply)?
                                     }
-                                }
+                                };
                                 db.execute(
                                     "UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
                                      WHERE id=? AND analysis_state='running'",
@@ -1206,6 +1233,7 @@ impl Analysis {
                                             next_lead,
                                         },
                                         removed_thread,
+                                        reply_message_id,
                                     ))
                                 } else {
                                     db.execute(
@@ -1226,10 +1254,25 @@ impl Analysis {
                                             pure_stopped: was_pure_stop,
                                         },
                                         removed_thread,
+                                        reply_message_id,
                                     ))
                                 }
                             })?;
 
+                            if let Some(msg_id) = reply_message_id {
+                                st_commit.live_streams.done(
+                                    &root_commit,
+                                    &session_commit,
+                                    &turn_token,
+                                    Some(msg_id),
+                                );
+                            } else {
+                                st_commit.live_streams.clear(
+                                    &root_commit,
+                                    &session_commit,
+                                    &turn_token,
+                                );
+                            }
                             cleanup(&st_commit, removed_thread);
                             if let NativeTurnOutcome::Completed { reply, .. } = &outcome {
                                 crate::gateway::repo_notice(
@@ -1404,6 +1447,11 @@ impl Analysis {
                                                         ))
                                                     }
                                                 })?;
+                                            st_prep.live_streams.clear(
+                                                &root_prep,
+                                                &session_prep,
+                                                &token_prep,
+                                            );
                                             cleanup(&st_prep, removed_thread);
                                             return Ok((step, provider_session));
                                         }
@@ -1745,8 +1793,14 @@ impl Analysis {
                             self.synthesize_compact_capsule(true, previous_thread)
                                 .await?;
                         }
+                        self.st
+                            .live_streams
+                            .reset(&self.root, &self.session, &self.token);
                         continue;
                     }
+                    self.st
+                        .live_streams
+                        .clear(&self.root, &self.session, &self.token);
                     let st_record = Arc::clone(&self.st);
                     let session_record = self.session.clone();
                     let token_record = self.token.clone();

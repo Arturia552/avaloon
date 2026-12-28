@@ -17,6 +17,7 @@ import {
   type NativeFederationSnapshotStore,
   type NativeRepoSnapshotSummary
 } from '../../shared/nativeEngines';
+import type {ChatStreamEvent} from '../../shared/stream';
 import type {TerminalStreamEvent} from '../../shared/terminal';
 import {
   canonicalAttachmentPath,
@@ -120,6 +121,26 @@ function stripTerminalPeerId(event:TerminalStreamEvent):TerminalStreamEvent{
       return {kind:'closed',root:event.root,generation:event.generation};
     case 'resync':
       return {kind:'resync',root:event.root,generation:event.generation};
+  }
+}
+
+function stripStreamPeerId(event:ChatStreamEvent):ChatStreamEvent{
+  switch(event.kind){
+    case 'delta':
+      return {kind:'delta',root:event.root,requirement:event.requirement,analysis:event.analysis,seq:event.seq,delta:event.delta};
+    case 'reset':
+      return {kind:'reset',root:event.root,requirement:event.requirement,analysis:event.analysis,seq:event.seq};
+    case 'done':
+      return {
+        kind:'done',
+        root:event.root,
+        requirement:event.requirement,
+        analysis:event.analysis,
+        seq:event.seq,
+        ...(event.messageId!==undefined?{messageId:event.messageId}:{})
+      };
+    case 'clear':
+      return {kind:'clear',root:event.root,requirement:event.requirement,analysis:event.analysis,seq:event.seq};
   }
 }
 
@@ -320,6 +341,13 @@ export function createScopedPeerRequest(peerId:string,baseRequest:RequestFn):Req
       const isGlobalResync=event.kind==='resync' && event.root==='*' && !event.peerId;
       if(event.peerId!==peerId && !isGlobalResync)return;
       listener(stripTerminalPeerId(event));
+    });
+  }
+  if(baseRequest.subscribeStream){
+    fn.subscribeStream=listener=>baseRequest.subscribeStream!(event=>{
+      const isGlobalClear=event.kind==='clear' && event.root==='*' && !event.peerId;
+      if(event.peerId!==peerId && !isGlobalClear)return;
+      listener(stripStreamPeerId(event));
     });
   }
   if(baseRequest.imageThumbnail){

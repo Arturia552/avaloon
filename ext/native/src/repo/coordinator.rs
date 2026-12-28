@@ -27,7 +27,7 @@ use super::{
     next_pending_analysis_with_native_queue, pending_plan, prepare_attachments,
     publish_decision_board_posts, push_front_native_queue,
     record_confirmed_discussion_observation, record_plan_observation, repair_dependencies,
-    reply_excerpt, route_escalation_task_message, route_task_message, schedule,
+    reply_excerpt, route_escalation_task_message, route_task_message_returning_reply_id, schedule,
     validate_decision_board_posts_in_db, validate_merge_request, validate_schedule,
 };
 use crate::{
@@ -509,14 +509,21 @@ pub(super) fn analyze(
             }
             if let Err(error) = result {
                 analysis.fail_with_displaced(error, displaced_direct);
-            } else if let Some(input) = displaced_direct {
-                let gate = analysis.st.gate("session", &analysis.session);
-                let _guard = gate.lock().expect("session lock poisoned");
-                if let Err(e) = analysis.st.write(&analysis.root, |db| {
-                    push_front_native_queue(db, &input, None)?;
-                    Ok(())
-                }) {
-                    log::error!("回压未启动的直发消息到队首失败: {e}");
+            } else {
+                analysis.st.live_streams.clear(
+                    &analysis.root,
+                    &analysis.session,
+                    &analysis.token,
+                );
+                if let Some(input) = displaced_direct {
+                    let gate = analysis.st.gate("session", &analysis.session);
+                    let _guard = gate.lock().expect("session lock poisoned");
+                    if let Err(e) = analysis.st.write(&analysis.root, |db| {
+                        push_front_native_queue(db, &input, None)?;
+                        Ok(())
+                    }) {
+                        log::error!("回压未启动的直发消息到队首失败: {e}");
+                    }
                 }
             }
             if !run_outcome.pure_stopped
@@ -566,6 +573,7 @@ impl Analysis {
             PreTurnThreadPolicy::DiscardActive { .. } => self.provider_session.thread.take(),
         };
         tokio::task::spawn_blocking(move || -> Result<PreTurnInterruptAction> {
+            st.live_streams.clear(&root, &session, &token);
             let gate = st.gate("session", &session);
             let _guard = gate.lock().expect("session lock poisoned");
             let (action, removed_thread) = st.write(&root, |db| {
@@ -1358,6 +1366,11 @@ impl Analysis {
             }
             registered
         });
+        let structured_stream = matches!(
+            target,
+            AskSession::Main(prepared) if matches!(prepared.mode, PreparedMode::Coordinator(_))
+        );
+        let mut extractor = crate::repo::stream::DecisionMessageExtractor::new();
         let mut outcome = provider::invoke(
             &self.st.agent,
             lead,
@@ -1377,7 +1390,42 @@ impl Analysis {
                     if event["kind"] == "coordinator_call" {
                         let _ = event_tx.send(event.clone());
                     }
-                } else if !super::skip_agent_event(event) {
+                    return;
+                }
+                match event["kind"].as_str() {
+                    Some("message_delta") => {
+                        if let Some(delta) = event["delta"].as_str() {
+                            if structured_stream {
+                                let extracted = extractor.push(delta);
+                                if !extracted.is_empty() {
+                                    self.st.live_streams.push_delta(
+                                        &self.root,
+                                        &self.session,
+                                        &self.token,
+                                        &extracted,
+                                    );
+                                }
+                            } else if !delta.is_empty() {
+                                self.st.live_streams.push_delta(
+                                    &self.root,
+                                    &self.session,
+                                    &self.token,
+                                    delta,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    Some("message_reset") => {
+                        extractor.reset();
+                        self.st
+                            .live_streams
+                            .reset(&self.root, &self.session, &self.token);
+                        return;
+                    }
+                    _ => {}
+                }
+                if !super::skip_agent_event(event) {
                     let _ = event_tx.send(event.clone());
                 }
             },
@@ -1446,6 +1494,9 @@ impl Analysis {
             conflicts: conflicts_text,
         });
         let schema = protocol::review_repair_schema()?;
+        self.st
+            .live_streams
+            .reset(&self.root, &self.session, &self.token);
         let reply = self
             .ask_with_cancel(
                 AskSession::Main(prepared),
@@ -1469,7 +1520,12 @@ impl Analysis {
         context: &Value,
         input: &str,
         d: &mut Decision,
-    ) -> Result<(Vec<String>, Option<delivery::Pending>, Vec<board::BoardPost>)> {
+    ) -> Result<(
+        Vec<String>,
+        Option<delivery::Pending>,
+        Vec<board::BoardPost>,
+        Option<i64>,
+    )> {
         let s = &self.session;
         let mut pending = None;
         match d.intent {
@@ -1479,7 +1535,7 @@ impl Analysis {
             }
             _ => {}
         }
-        let mut reply_inserted = false;
+        let mut inserted_reply_id = None;
         let source = if let Some(round) = d.discussion.as_ref().filter(|r| r.started == Some(true))
         {
             let (mut plan, plan_source) = pending_plan(db, r)?;
@@ -1501,9 +1557,9 @@ impl Analysis {
         } else if self.kind.is_board_escalation()
             && matches!(d.intent, Intent::Execute | Intent::Plan)
         {
-            insert_analysis_reply(db, r, &d.message, None, None)?;
-            reply_inserted = true;
-            db.last_insert_rowid()
+            let id = insert_analysis_reply(db, r, &d.message, None, None)?;
+            inserted_reply_id = Some(id);
+            id
         } else {
             self.source
         };
@@ -1585,8 +1641,14 @@ impl Analysis {
         } else {
             &d.message
         };
-        self.record_reply(db, r, source, d, message, !reply_inserted)?;
-        Ok((stopped, pending, created_posts))
+        let recorded_reply_id =
+            self.record_reply(db, r, source, d, message, inserted_reply_id.is_none())?;
+        Ok((
+            stopped,
+            pending,
+            created_posts,
+            inserted_reply_id.or(recorded_reply_id),
+        ))
     }
 
     fn record_reply(
@@ -1597,7 +1659,7 @@ impl Analysis {
         d: &Decision,
         message: &str,
         insert_message: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         let s = &self.session;
         let mut question = d.question.as_ref().map(|q| json!(q));
         if d.intent == Intent::ClarifyTarget
@@ -1621,7 +1683,7 @@ impl Analysis {
                 s
             ],
         )?;
-        if insert_message {
+        let reply_id = if insert_message {
             let discussion = d.discussion.as_ref().map(|round| {
                 let mut value = json!(round);
                 if let Some(question) = &d.question {
@@ -1629,8 +1691,10 @@ impl Analysis {
                 }
                 value
             });
-            insert_analysis_reply(db, r, message, discussion, None)?;
-        }
+            Some(insert_analysis_reply(db, r, message, discussion, None)?)
+        } else {
+            None
+        };
         if let Some(version) = self.kind.review_version() {
             if matches!(d.intent, Intent::Reply) {
                 db.execute(
@@ -1649,7 +1713,7 @@ impl Analysis {
                 }
             }
         }
-        Ok(())
+        Ok(reply_id)
     }
 
     fn clear_running_message(&self, db: &Connection) -> Result<()> {
@@ -1664,6 +1728,7 @@ impl Analysis {
     ) {
         let s = &self.session;
         let root = &self.root;
+        self.st.live_streams.clear(root, s, &self.token);
         let error = if let Some(conflicts) = &self.repair_conflicts {
             let message = if matches!(*self.kind, AnalysisKind::ReviewFindings(_)) {
                 "审查已完成，返修任务尚未安排"

@@ -507,6 +507,8 @@ pub struct State {
     pub(crate) events: broadcast::Sender<String>,
     pub(crate) terminal_events: broadcast::Sender<crate::terminal::TerminalEvent>,
     pub(crate) terminals: crate::terminal::TerminalManager,
+    pub(crate) stream_events: broadcast::Sender<crate::repo::stream::StreamEvent>,
+    pub(crate) live_streams: crate::repo::stream::LiveStreams,
     pub(crate) auth_cache: crate::remote_storage::RemoteAuthCache,
     jobs: Mutex<Vec<Job>>,
     predict_slots: Mutex<HashMap<String, PredictSlot>>,
@@ -1447,6 +1449,8 @@ impl State {
         crate::uploads::sweep(&db, dir)?;
         let (terminal_events, _) = broadcast::channel(512);
         let terminals = crate::terminal::TerminalManager::new(terminal_events.clone());
+        let (stream_events, _) = broadcast::channel(512);
+        let live_streams = crate::repo::stream::LiveStreams::new(stream_events.clone());
         let dir = std::path::absolute(dir)?;
         let app_servers = Arc::new(crate::app_server::Manager::default());
         let acp_servers = Arc::new(crate::process::antigravity::Manager::default());
@@ -1478,6 +1482,8 @@ impl State {
             events,
             terminal_events,
             terminals,
+            stream_events,
+            live_streams,
             auth_cache: crate::remote_storage::RemoteAuthCache::new(),
             jobs: Mutex::default(),
             predict_slots: Mutex::default(),
@@ -1884,6 +1890,9 @@ impl State {
         if key.is_none() {
             self.cancel_predict_session(owner);
             self.cancel_canvas_inline_edit_session(owner);
+        }
+        if key.is_none() || key == Some("analysis") {
+            self.live_streams.clear_requirement(owner);
         }
         self.finished.notify_all();
     }

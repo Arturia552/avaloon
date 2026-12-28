@@ -793,7 +793,7 @@ pub(super) fn insert_analysis_reply(
     message: &str,
     discussion: Option<Value>,
     target: Option<&str>,
-) -> Result<()> {
+) -> Result<i64> {
     let s = field(r, "id")?;
     let created_at = now();
     let duration_ms = r["analysis_started_at"]
@@ -805,7 +805,7 @@ pub(super) fn insert_analysis_reply(
          VALUES(?,'lead',?,?,?,?,?,?)",
         params![s, message, discussion, target, created_at, duration_ms, steps],
     )?;
-    Ok(())
+    Ok(db.last_insert_rowid())
 }
 
 pub(super) fn insert_interrupted_reply(
@@ -1068,6 +1068,7 @@ pub(super) fn route_escalation_task_message(
     Ok((stop, msg_id))
 }
 
+#[cfg(test)]
 pub(super) fn route_task_message(
     db: &Connection,
     s: &str,
@@ -1075,6 +1076,16 @@ pub(super) fn route_task_message(
     target: &str,
     decision: &Decision,
 ) -> Result<Vec<String>> {
+    Ok(route_task_message_returning_reply_id(db, s, source, target, decision)?.0)
+}
+
+pub(super) fn route_task_message_returning_reply_id(
+    db: &Connection,
+    s: &str,
+    source: i64,
+    target: &str,
+    decision: &Decision,
+) -> Result<(Vec<String>, i64)> {
     ensure!(
         !decision.changes_tasks() && decision.discussion.is_none(),
         "指定任务消息不能派发、撤回任务或确认讨论摘要"
@@ -1173,8 +1184,8 @@ pub(super) fn route_task_message(
         Intent::Execute | Intent::Supplement => "补充要求已加入指定任务的下一轮输入。",
         _ => &decision.message,
     };
-    insert_analysis_reply(db, &r, answer, None, Some(target))?;
-    Ok(stop)
+    let reply_id = insert_analysis_reply(db, &r, answer, None, Some(target))?;
+    Ok((stop, reply_id))
 }
 
 pub(super) fn next_pending_analysis(st: &Arc<State>, s: &str, root: &str) -> Result<()> {

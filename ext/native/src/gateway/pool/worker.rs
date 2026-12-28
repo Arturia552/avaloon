@@ -1621,7 +1621,7 @@ async fn handle_inbound_json(
     scheduler: &mut OutboundClientScheduler,
     in_flight: &mut HashMap<String, InFlightEntry>,
     upgrade_notify: &Notify,
-    msg: Value,
+    mut msg: Value,
 ) {
     match msg.get("kind").and_then(Value::as_str) {
         Some("event") => {
@@ -1653,6 +1653,20 @@ async fn handle_inbound_json(
             {
                 let _ = st
                     .terminal_events
+                    .send(event.with_peer_id(Some(peer.pc_id.clone())));
+            }
+            return;
+        }
+        Some("stream") => {
+            if peer.role == "owner"
+                && let Some(raw_event) = msg.get_mut("event").map(Value::take)
+                && let Ok(event) =
+                    serde_json::from_value::<crate::repo::stream::StreamEvent>(raw_event)
+                && !event.root().is_empty()
+                && !event.requirement().is_empty()
+            {
+                let _ = st
+                    .stream_events
                     .send(event.with_peer_id(Some(peer.pc_id.clone())));
             }
             return;

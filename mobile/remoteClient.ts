@@ -1,12 +1,17 @@
 import {NativeRemoteClient} from 'workbench-mobile-native';
 import type {LanDiscoveredPeer,PairLink,RemoteNotice} from '../shared/remote-protocol';
 import {codedError,errorCode,RequestRejected} from '../shared/request';
+import {isChatStreamEvent,type ChatStreamEvent} from '../shared/stream';
 import {isTerminalStreamEvent,type TerminalStreamEvent} from '../shared/terminal';
 import type {OfflineCache} from './offlineCache';
 import type {ActiveRoute,Binding,Identity} from './session';
 
 type NativeRemoteBinding=Parameters<typeof NativeRemoteClient.openWorkspace>[0]['binding'];
 type NativeRemoteEvent=Awaited<ReturnType<NativeRemoteClient['nextEvents']>>[number];
+type NativeRemoteEventCompat=Omit<NativeRemoteEvent,'kind'|'stream'> & {
+  kind:NativeRemoteEvent['kind']|'stream';
+  stream?:unknown|null;
+};
 
 export type UploadBinaryFn=<T>(route:string,meta:object,bytes:Uint8Array,options?:{signal?:AbortSignal})=>Promise<T>;
 export type UploadFileFn=(file:File,uri:string,signal:AbortSignal)=>Promise<{handle:string}|null>;
@@ -38,6 +43,7 @@ export type WorkspaceClientEvent=
   | {kind:'binding';binding:Binding}
   | {kind:'topic';topic:string}
   | {kind:'terminal';terminal:TerminalStreamEvent}
+  | {kind:'stream';stream:ChatStreamEvent}
   | {kind:'notice';notice:RemoteNotice}
   | RemoteErrorEvent
   | {kind:'background'}
@@ -144,7 +150,8 @@ function mapErrorEvent(ev:NativeRemoteEvent):RemoteErrorEvent{
   };
 }
 
-function mapWorkspaceEvent(ev:NativeRemoteEvent):WorkspaceClientEvent|null{
+function mapWorkspaceEvent(rawEv:NativeRemoteEvent):WorkspaceClientEvent|null{
+  const ev=rawEv as NativeRemoteEventCompat;
   switch(ev.kind){
     case 'status':{
       if(ev.status!=='connecting' && ev.status!=='reconnecting' && ev.status!=='online' && ev.status!=='offline')return null;
@@ -162,10 +169,12 @@ function mapWorkspaceEvent(ev:NativeRemoteEvent):WorkspaceClientEvent|null{
       return typeof ev.topic==='string' && ev.topic?{kind:'topic',topic:ev.topic}:null;
     case 'terminal':
       return isTerminalStreamEvent(ev.terminal)?{kind:'terminal',terminal:ev.terminal}:null;
+    case 'stream':
+      return isChatStreamEvent(ev.stream)?{kind:'stream',stream:ev.stream}:null;
     case 'notice':
       return ev.notice?{kind:'notice',notice:ev.notice}:null;
     case 'error':
-      return mapErrorEvent(ev);
+      return mapErrorEvent(rawEv);
     case 'background':
       return {kind:'background'};
     case 'resume':

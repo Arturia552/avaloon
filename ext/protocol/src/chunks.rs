@@ -682,7 +682,7 @@ pub fn classify_json_priority(value: &Value) -> PriorityClass {
         Some("ping" | "pong" | "abort" | "presence" | "path_switch" | "notice_ack") => {
             return PriorityClass::P0Control;
         }
-        Some("terminal") => return PriorityClass::P1Interactive,
+        Some("terminal" | "stream") => return PriorityClass::P1Interactive,
         Some("chunk") => return PriorityClass::P2Bulk,
         _ => {}
     }

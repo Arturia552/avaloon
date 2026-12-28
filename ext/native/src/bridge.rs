@@ -99,6 +99,18 @@ fn terminal_recv_to_value(
     }
 }
 
+fn stream_recv_to_value(
+    event: std::result::Result<crate::repo::stream::StreamEvent, RecvError>,
+) -> Option<Value> {
+    match event {
+        Ok(evt) => serde_json::to_value(&evt).ok(),
+        Err(RecvError::Lagged(_)) => {
+            serde_json::to_value(crate::repo::stream::StreamEvent::lag_clear()).ok()
+        }
+        Err(RecvError::Closed) => None,
+    }
+}
+
 fn register_current_host_runtime() {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         process::register_host_runtime(handle);
@@ -1066,6 +1078,40 @@ impl Workbench {
                             break;
                         }
                         if let Some(value) = terminal_recv_to_value(event) {
+                            listener.post(value);
+                        }
+                    }
+                }
+            }
+        });
+        Stop::new(move || {
+            let _ = stop.send(());
+        })
+    }
+    /// Subscribes to live chat text stream events with minimal latency.
+    ///
+    /// Runs asynchronously without batching. If the broadcast channel lags, emits a synthetic
+    /// `{ kind: "clear", root: "*", requirement: "*", analysis: "", seq: 0 }` event so callers
+    /// can discard stale drafts and resync via `/snapshot`.
+    pub fn on_stream(cx: CallCx, listener: Callback<Value>) -> Stop {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let feed = SERVICE.get().map(|st| st.stream_events.subscribe());
+        cx.start(async move {
+            let mut feed = match feed {
+                Some(feed) => feed,
+                None => {
+                    let Ok(st) = bridge_state().await else { return };
+                    st.stream_events.subscribe()
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    event = feed.recv() => {
+                        if matches!(event, Err(RecvError::Closed)) {
+                            break;
+                        }
+                        if let Some(value) = stream_recv_to_value(event) {
                             listener.post(value);
                         }
                     }

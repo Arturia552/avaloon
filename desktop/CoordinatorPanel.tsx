@@ -106,7 +106,7 @@ export type ThreadRow=
   | {kind:MessagePart;key:string;message:RepoMessage;current:boolean;latestAssistant:boolean}
   | {kind:'planItem'|'planDetail';key:string;plan:TaskSpec;index:number;open:boolean}
   | {kind:'task';key:string;task:TaskRow}
-  | {kind:'empty'|'live'|'question'|'plan'|'planActions'|'board'|'error'|'candidate';key:string};
+  | {kind:'empty'|'live'|'stream'|'question'|'plan'|'planActions'|'board'|'error'|'candidate';key:string};
 type MessageRow=Extract<ThreadRow,{message:RepoMessage}>;
 type PlanRow=Extract<ThreadRow,{plan:TaskSpec}>;
 
@@ -407,7 +407,9 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
       if(!awaitingHydration && start<count){
         if(untracked(atEnd)){
           enteringMessages.clear();
-          for(const message of list.slice(start))enteringMessages.add(message);
+          for(const message of list.slice(start)){
+            if(!r.wasStreamedMessage(message))enteringMessages.add(message);
+          }
         }else{
           lastUnread+=count-start;
         }
@@ -594,6 +596,11 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     return ()=>{active=false;anim?.stop();};
   });
   const showLiveStatus=computed(()=>(req()?.state==='planning' || !!req()?.interrupting || r.interrupting()) && !r.discussing());
+  const activeLiveStream=r.liveStream;
+  const showLiveStream=computed(()=>{
+    const entry=activeLiveStream();
+    return !!entry && entry.text.trim().length>0 && !r.discussing();
+  });
   let lastUnreadCount=untracked(unread);
   effect(()=>{
     const count=unread();
@@ -909,6 +916,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const result:ThreadRow[]=[];
     if(isEmpty())result.push({kind:'empty',key:'empty'});
     if(showLiveStatus())result.push({kind:'live',key:'live'});
+    if(showLiveStream())result.push({kind:'stream',key:'stream'});
     if(activeQuestion())result.push({kind:'question',key:'question'});
     if(req()?.plan && (!discussionPlan() || currentDiscussion())){
       result.push({kind:'plan',key:'plan'});
@@ -1031,7 +1039,6 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
           wide={!p.compact()} mobile={r.mobile} hoverActions={!p.compact() && !row().latestAssistant} role="协调员"
           badge={interrupted()?'已中断':undefined}
           outgoing={outgoing()} sending={sending()} time={messageTime()} duration={showThinking()?undefined:replyDuration()}
-          streaming={row().current && !outgoing() && !interrupted() && (m().analysisState==='running' || showLiveStatus())}
           body={m().content} repo={r} onPreview={p.onPreview}
           canvases={messageCanvases()}
           activeCanvasId={activeCanvasId()}
@@ -1210,6 +1217,14 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             focused={!viewedTask()}
             duration={analysisStartedAt()==null?undefined:formatDuration(Math.max(0,now()-analysisStartedAt()!),true)}/>
         }</Each>
+      </If>
+      <If when={kind()==='stream'}>
+        <If when={activeLiveStream()}>{entry=>
+          <Message rowKey="stream"
+            wide={!p.compact()} mobile={r.mobile} role="协调员"
+            streaming finishing={entry().finishing}
+            body={entry().text} repo={r} onPreview={p.onPreview}/>
+        }</If>
       </If>
       <If when={kind()==='question'}>
         <If when={activeQuestion()}>{q=><View testID="repo-question-card" style={{minWidth:0,...(reduceMotion()?{}:{opacity:questionOpacity,transform:[{translateY:questionLift},{scale:questionScale}]})}}>
@@ -1487,6 +1502,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     let offset:number|undefined;
     let viewport=0,content=0,revision=0;
     let jumping=false;
+    let userDragging=false;
     const jump=()=>{
       revision++;
       jumping=!reduceMotion();
@@ -1539,12 +1555,14 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
 
     function followEnd(){
       const previous=offset??0;
-      if(!viewport || jumping || !untracked(atEnd) || content-previous-viewport<=bottomThreshold)return;
+      const streaming=untracked(showLiveStream);
+      const gap=streaming?1:bottomThreshold;
+      if(!viewport || jumping || userDragging || !untracked(atEnd) || content-previous-viewport<=gap)return;
       // Let native anchoring settle before correcting a gap left by a remeasured row.
       const current=revision;
       void scrollY.getValue().then(y=>{
-        if(!active() || revision!==current || !untracked(atEnd) || y<previous)return;
-        if(content-y-viewport>bottomThreshold)listRef?.scrollToEnd({animated:false});
+        if(!active() || revision!==current || userDragging || !untracked(atEnd) || y<previous)return;
+        if(content-y-viewport>gap)listRef?.scrollToEnd({animated:false});
       });
     }
     function onSize(height:number){
@@ -1558,13 +1576,22 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     function onScroll(y:number,height:number,view:number){
       if(!active() || view<=0)return;
       const nearEnd=height-y-view<=bottomThreshold;
+      const movedUp=offset!==undefined && y<offset-1;
+      const movedDown=offset!==undefined && y>offset;
       const moved=y!==offset;
-      if(nearEnd || (offset!==undefined && y<offset))jumping=false;
+      if(nearEnd || movedUp)jumping=false;
       offset=y;
       viewport=view;
       if(!moved && !nearEnd)return;
       revision++;
-      if(!jumping)setAtEnd(nearEnd);
+      if(movedUp && !nearEnd){
+        setAtEnd(false);
+        return;
+      }
+      if(!jumping){
+        if(nearEnd)setAtEnd(true);
+        else if(!untracked(showLiveStream) || userDragging || !movedDown)setAtEnd(false);
+      }
     }
     function onJumpEnd(y:number){
       if(!active() || !jumping)return;
@@ -1582,15 +1609,20 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
         }
       }} keyboardShouldPersistTaps="handled" scrollbar={platform.desktop}
       scrollValue={scrollY} scrollEventThrottle={64} alignment="top" initialScrollAtEnd={!matchKey()} estimatedItemSize={Math.round(88*textScale())}
-      maintainVisibleContentPosition={{autoscrollToBottomThreshold:bottomThreshold}}
+      maintainVisibleContentPosition={{autoscrollToBottomThreshold:bottomThreshold,animated:!reduceMotion()}}
       contentStyle={{paddingTop:threadPaddingTop(),paddingBottom:threadPaddingBottom(),paddingHorizontal:gutter()}}
       onLayout={e=>{viewport=e.bounds.size.height;}}
-      onScrollDragStart={e=>{jumping=false;offset=e.offset.y;revision++;}}
-      onScrollEnd={e=>onJumpEnd(e.offset.y)}
+      onScrollDragStart={e=>{userDragging=true;jumping=false;offset=e.offset.y;revision++;}}
+      onScrollDragEnd={e=>{
+        userDragging=false;
+        offset=e.offset.y;
+        if(viewport>0 && content-e.offset.y-viewport>bottomThreshold)setAtEnd(false);
+      }}
+      onScrollEnd={e=>{userDragging=false;onJumpEnd(e.offset.y);}}
       onContentSizeChange={e=>onSize(e.size.height)}
       onScroll={e=>onScroll(e.offset.y,e.contentSize.height,e.size.height)}
       onPrefetch={prefetchRange}>
-      {key=><View testID={'thread-row-'+key()} style={{minWidth:0,paddingBottom:key().startsWith('message:')?(r.mobile?space.sm:space.lg):space.xs}}>
+      {key=><View testID={'thread-row-'+key()} style={{minWidth:0,paddingBottom:key().startsWith('message:') || key()==='stream'?(r.mobile?space.sm:space.lg):space.xs}}>
         {renderRow(key)}
       </View>}
     </List>;

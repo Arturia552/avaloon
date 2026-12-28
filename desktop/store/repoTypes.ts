@@ -4,6 +4,7 @@ import type {
   CanvasActionKind,CanvasAuthorKind,CanvasDetail,CanvasKind,CanvasSummary,CanvasTheme,CanvasVersionMeta
 } from '../../shared/canvas';
 import type {ChoiceQuestion} from '../../shared/chat';
+import type {ChatStreamEvent,RequirementLiveStream} from '../../shared/stream';
 import type {TaskActivity,TaskSpec} from '../../shared/tasks';
 import type {
   PeerRole,
@@ -13,7 +14,7 @@ import type {CodeReference} from './diffReference';
 
 export type {
   CanvasActionKind,CanvasAuthorKind,CanvasDetail,CanvasKind,CanvasSummary,CanvasTheme,CanvasVersionMeta,
-  CodeReference,DiffSide,PeerRole,RemotePeerSummary
+  ChatStreamEvent,CodeReference,DiffSide,PeerRole,RemotePeerSummary,RequirementLiveStream
 };
 export type FederationBindings={
   isActiveMachine?:()=>boolean;
@@ -151,6 +152,7 @@ export type Requirement={
   planTasks?:TaskSpec[];discussionPlan?:boolean;analysisSteps?:AnalysisStep[];analysisGroups?:AnalysisGroup[];buildView?:BuildView|null;
   executionState?:string;candidateRun?:string|null;stopping?:boolean;canResume?:boolean;
   queuedMessages?:QueuedNativeMessage[];interrupting?:boolean;
+  liveStream?:RequirementLiveStream|null;
   sleepingCount?:number;restartSleepingRecovery?:boolean;
   skipVerification?:boolean;skipModuleVerification?:boolean;skipFullVerification?:boolean;
   reviewerEnabled?:boolean;reviewerConfig?:AgentConfig|null;

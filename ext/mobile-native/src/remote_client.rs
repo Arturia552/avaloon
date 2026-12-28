@@ -253,6 +253,8 @@ pub enum RemoteEventKind {
     Topic,
     /// Live terminal output/state/closed/resync event.
     Terminal,
+    /// Live chat stream delta/reset/done/clear event.
+    Stream,
     /// Remote notification delivered from the host PC.
     Notice,
     /// Six-digit SAS verification code during interactive pairing.
@@ -288,6 +290,9 @@ pub struct RemoteEvent {
     /// Terminal event payload when `kind == Terminal`.
     #[prop(skip_none)]
     pub terminal: Option<Value>,
+    /// Live chat stream event payload when `kind == Stream`.
+    #[prop(skip_none)]
+    pub stream: Option<Value>,
     /// Delivered notification when `kind == Notice`.
     #[prop(skip_none)]
     pub notice: Option<RemoteNotice>,
@@ -339,6 +344,14 @@ impl RemoteEvent {
         Self {
             kind: RemoteEventKind::Terminal,
             terminal: Some(event),
+            ..Self::default()
+        }
+    }
+
+    fn stream(event: Value) -> Self {
+        Self {
+            kind: RemoteEventKind::Stream,
+            stream: Some(event),
             ..Self::default()
         }
     }
@@ -958,6 +971,10 @@ enum LinkEvent {
         generation: u32,
         event: Value,
     },
+    Stream {
+        generation: u32,
+        event: Value,
+    },
     Notice {
         generation: u32,
         notice: RemoteNotice,
@@ -1415,6 +1432,11 @@ impl WorkspaceActor {
             LinkEvent::Terminal { generation, event } => {
                 if self.active_gen == Some(generation) {
                     let _ = self.event_tx.send(RemoteEvent::terminal(event));
+                }
+            }
+            LinkEvent::Stream { generation, event } => {
+                if self.active_gen == Some(generation) {
+                    let _ = self.event_tx.send(RemoteEvent::stream(event));
                 }
             }
             LinkEvent::Notice { generation, notice } => {
@@ -2350,6 +2372,11 @@ fn dispatch_workspace_action(
         "terminal" => {
             if let Some(event) = action.terminal {
                 let _ = event_tx.send(LinkEvent::Terminal { generation, event });
+            }
+        }
+        "stream" => {
+            if let Some(event) = action.stream {
+                let _ = event_tx.send(LinkEvent::Stream { generation, event });
             }
         }
         "notice" => {

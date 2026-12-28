@@ -1,6 +1,7 @@
 import {SourceFiles,Workbench,type Operation} from 'workbench-native';
 import {bytesToBase64,canonicalRepoFilePath} from '../shared/chat';
 import {errorCode,RequestRejected,type ImageThumbnailResult,type PastedImageResponse,type RequestFn,type RequestOptions} from '../shared/request';
+import {isChatStreamEvent} from '../shared/stream';
 import {isTerminalStreamEvent} from '../shared/terminal';
 
 type ValueWorkbench={
@@ -12,6 +13,7 @@ type ValueWorkbench={
   imageThumbnail?:(bytes:Uint8Array,maxDimension:number)=>Promise<ImageThumbnailResult|null>;
   pickedImageThumbnail?:(url:string,maxDimension:number)=>Promise<ImageThumbnailResult|null>;
   onTerminal?:(listener:(event:unknown)=>void)=>()=>void;
+  onStream?:(listener:(event:unknown)=>void)=>()=>void;
 };
 
 export type PickedImageWorkbench={
@@ -135,6 +137,12 @@ desktopRequest.subscribeTerminal=listener=>{
   if(typeof valueWorkbench.onTerminal!=='function')return ()=>{};
   return valueWorkbench.onTerminal(raw=>{
     if(isTerminalStreamEvent(raw))listener(raw);
+  });
+};
+desktopRequest.subscribeStream=listener=>{
+  if(typeof valueWorkbench.onStream!=='function')return ()=>{};
+  return valueWorkbench.onStream(raw=>{
+    if(isChatStreamEvent(raw))listener(raw);
   });
 };
 export function createPickedImageBridge(

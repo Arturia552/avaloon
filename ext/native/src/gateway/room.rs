@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     remote_storage::{self, Device, DeviceKind},
+    repo::stream::StreamEvent,
     state::{State, field, now},
     terminal::TerminalEvent,
 };
@@ -2851,6 +2852,72 @@ impl Room {
                         needs_pump,
                     )?;
                 }
+            }
+            Ok(())
+        });
+        Ok(())
+    }
+
+    pub(super) fn stream_event(&mut self, st: &State, event: &StreamEvent) -> Result<()> {
+        if event.peer_id().is_some() {
+            return Ok(());
+        }
+        self.push_stream_event(st, event)
+    }
+
+    pub(super) fn stream_lagged(&mut self, st: &State) -> Result<()> {
+        let event = StreamEvent::lag_clear();
+        self.push_stream_event(st, &event)
+    }
+
+    fn push_stream_event(&mut self, st: &State, event: &StreamEvent) -> Result<()> {
+        if !self
+            .peers
+            .values()
+            .any(|peer| !peer.background && matches!(peer.phase, Phase::Active(..)))
+        {
+            return Ok(());
+        }
+        let payload = json!({
+            "kind": "stream",
+            "event": event,
+        });
+        let (shared_large, inline_payload) =
+            if self.offload.is_some() && chunks::is_large_json(&payload) {
+                (Some(Arc::new(payload)), None)
+            } else {
+                (None, Some(payload))
+            };
+        let payload_ref = shared_large
+            .as_deref()
+            .or(inline_payload.as_ref())
+            .expect("stream payload present");
+        let root = event.root();
+        self.retain_peers(st, |out, offload, conn, peer, needs_pump| {
+            if peer.background {
+                return Ok(());
+            }
+            let caps = peer.caps;
+            if let Phase::Active(active) = &mut peer.phase
+                && remote_storage::visible_topic(
+                    st,
+                    &Device {
+                        id: &active.identity.device_id,
+                        public_key: &active.identity.public_key,
+                    },
+                    root,
+                )?
+            {
+                push_active_json(
+                    out,
+                    offload,
+                    conn,
+                    caps,
+                    active,
+                    payload_ref,
+                    shared_large.as_ref(),
+                    needs_pump,
+                )?;
             }
             Ok(())
         });

@@ -5,9 +5,64 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
-use serde_json::{Value, json};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde_json::{Map, Value, json};
 
 pub(crate) const PROTOCOL_VERSION: i64 = 7;
+
+const TOP_LEVEL_FIELD_PRIORITY: &[&str] = &["intent", "title", "message"];
+
+fn ordered_top_level_keys(properties: &Map<String, Value>) -> Vec<String> {
+    let mut keys = Vec::with_capacity(properties.len());
+    for &name in TOP_LEVEL_FIELD_PRIORITY {
+        if properties.contains_key(name) {
+            keys.push(name.to_owned());
+        }
+    }
+    for key in properties.keys() {
+        if !TOP_LEVEL_FIELD_PRIORITY.contains(&key.as_str()) {
+            keys.push(key.clone());
+        }
+    }
+    keys
+}
+
+struct OrderedProperties<'a>(&'a Map<String, Value>);
+
+impl Serialize for OrderedProperties<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for &name in TOP_LEVEL_FIELD_PRIORITY {
+            if let Some(value) = self.0.get(name) {
+                map.serialize_entry(name, value)?;
+            }
+        }
+        for (key, value) in self.0 {
+            if !TOP_LEVEL_FIELD_PRIORITY.contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct OrderedDecisionSchema<'a>(&'a Map<String, Value>);
+
+impl Serialize for OrderedDecisionSchema<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            if key == "properties"
+                && let Some(props) = value.as_object()
+            {
+                map.serialize_entry(key, &OrderedProperties(props))?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
 
 pub(super) struct DecisionProtocol {
     pub(super) schema: String,
@@ -116,8 +171,12 @@ impl DecisionProtocol {
             defs.remove("DecisionBoardPost");
             defs.remove("DecisionBoardPostKind");
         }
+        let root = doc.as_object_mut().unwrap();
+        let required = ordered_top_level_keys(root["properties"].as_object().unwrap());
+        root.insert("required".into(), json!(required));
+        let schema = serde_json::to_string(&OrderedDecisionSchema(doc.as_object().unwrap()))?;
         Ok(Self {
-            schema: doc.to_string(),
+            schema,
             validator: jsonschema::validator_for(&doc)?,
             route_by_id,
             allows_tasks,

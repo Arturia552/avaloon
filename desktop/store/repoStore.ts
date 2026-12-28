@@ -1,4 +1,4 @@
-import {batch,cleanup,computed,effect,linkedSignal,resource,signal,Storage,untracked} from 'nsh';
+import {batch,cleanup,computed,effect,linkedSignal,resource,signal,Storage,untracked,type Signal} from 'nsh';
 import {defaultAgents,normalizeAgentConfig,storedSelection,type AgentConfig,type AgentSelection,type SessionAgents} from '../../shared/agents';
 import type {ChatSkill} from '../../shared/skills';
 import {formatAccessError,type RequestFn} from '../../shared/request';
@@ -30,6 +30,7 @@ import {
   optimisticConflictPattern,sameWork,
   type RepoFederationBindings,type WorkItem
 } from './repo/snapshotSync';
+import {createStreamController,type LiveStreamEntry,type StreamController} from './repo/stream';
 
 export * from './repoTypes';
 export * from './repoSelectors';
@@ -39,6 +40,7 @@ export {applyRepoSnapshotResponse} from './repoSnapshot';
 export {MAX_CODE_REFS,type AddCodeRefResult};
 export {resolveMessagePreviewScope,messagePreviewCacheKey,type MessagePreviewScope,type MediaPlaybackOptions,type MediaPlaybackResult};
 export {isDisconnectErrorMessage,isDisconnectError,type RepoFederationBindings};
+export type {LiveStreamEntry};
 
 export type CandidateCardUiState={detailsExpanded:boolean;deliveryDetailError:DeliveryError|null};
 export type CandidateReviewUiState={editedFindings:string[];lastSubmittedCount:number};
@@ -95,7 +97,24 @@ export function createRepoStore(options:{
   const repos=signal<string[]>([]);
   const expandedRepos=signal<Record<string,boolean>>({});
   const activeRepo=signal('');
-  const snapshots=signal<Record<string,RepoSnapshot>>({});
+  const rawSnapshots=signal<Record<string,RepoSnapshot>>({});
+  let streamController:StreamController|undefined;
+  const snapshots:Signal<Record<string,RepoSnapshot>>=Object.assign(
+    ()=>rawSnapshots(),
+    {
+      set(next:Record<string,RepoSnapshot>){
+        const prev=untracked(rawSnapshots);
+        if(prev===next)return;
+        batch(()=>{
+          rawSnapshots.set(next);
+          streamController?.reconcileSnapshots(prev,next);
+        });
+      },
+      update(fn:(prev:Record<string,RepoSnapshot>)=>Record<string,RepoSnapshot>){
+        snapshots.set(fn(untracked(rawSnapshots)));
+      }
+    }
+  );
   const requirement=signal('');
   const workspacesRepo=signal('');
 
@@ -661,6 +680,18 @@ export function createRepoStore(options:{
     pruneMessagePreviews:attachments.pruneMessagePreviews
   });
 
+  const stream=createStreamController({
+    request,
+    peerId,
+    isClosed,
+    networkOffline,
+    activeRepo,
+    requirement,
+    snapshots:rawSnapshots,
+    refresh:snapshotSync.refresh
+  });
+  streamController=stream;
+
   const coordinatorActions=createCoordinatorActionsController({
     request,
     mobile,
@@ -772,6 +803,7 @@ export function createRepoStore(options:{
     optionsLifetime.abort();
     predictConfig.dispose();
     canvas.dispose();
+    stream.dispose();
     snapshotSync.dispose();
     draftsController.dispose();
     attachments.dispose();
@@ -802,7 +834,7 @@ export function createRepoStore(options:{
       return typeof res==='string'?res:(res?.content??'');
     },
     askSourceQuestion:(input:SourceSelection & {question:string})=>askSourceQuestion(request,input),
-    snapshot,repo,requirement,selectedRequirement,messages,queuedMessages,interrupting,activeQuestion,questionKey,
+    snapshot,repo,requirement,selectedRequirement,messages,liveStream:stream.activeLiveStream,liveStreamFor:stream.liveStreamFor,wasStreamedMessage:stream.wasStreamedMessage,queuedMessages,interrupting,activeQuestion,questionKey,
     sessionTasks,enabledSessionTasks,sessionTasksById,
     candidateCardState,setCandidateCardState,candidateReviewState,setCandidateReviewState,
     sessionHandedOff,reclaimSession:coordinatorActions.reclaimSession,

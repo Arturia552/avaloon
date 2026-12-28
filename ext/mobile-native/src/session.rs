@@ -130,7 +130,7 @@ pub struct RemoteNotice {
 /// Action returned by [`ClientSession::receive_raw`] or [`ClientSession::receive_binary`].
 #[derive(Clone, Default)]
 pub(crate) struct IncomingAction {
-    /// Action discriminant (`"noop"`, `"reply"`, `"pending"`, `"online"`, `"event"`, `"notice"`, `"terminal"`, `"rpc_reply"`).
+    /// Action discriminant (`"noop"`, `"reply"`, `"pending"`, `"online"`, `"event"`, `"notice"`, `"terminal"`, `"stream"`, `"rpc_reply"`).
     pub(crate) kind: String,
     /// Outbound text relay frames to send immediately when `kind == "reply"`.
     pub(crate) frames: Option<Vec<String>>,
@@ -151,6 +151,8 @@ pub(crate) struct IncomingAction {
     pub(crate) notice: Option<RemoteNotice>,
     /// Terminal event payload when `kind == "terminal"`.
     pub(crate) terminal: Option<Value>,
+    /// Live chat stream event payload when `kind == "stream"`.
+    pub(crate) stream: Option<Value>,
     /// Correlated RPC request identifier when `kind == "rpc_reply"`.
     pub(crate) id: Option<String>,
     /// Decoded JSON RPC result when `kind == "rpc_reply"` succeeds with JSON.
@@ -269,6 +271,14 @@ impl IncomingAction {
         }
     }
 
+    fn stream(event: Value) -> Self {
+        Self {
+            kind: "stream".to_owned(),
+            stream: Some(event),
+            ..Self::default()
+        }
+    }
+
     fn rpc_result(id: String, result: Value) -> Self {
         Self {
             kind: "rpc_reply".to_owned(),
@@ -340,6 +350,38 @@ fn is_valid_terminal_event(event: &Value) -> bool {
     }
 }
 
+fn is_valid_stream_event(event: &Value) -> bool {
+    let Some(obj) = event.as_object() else {
+        return false;
+    };
+    let root_ok = obj
+        .get("root")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let requirement_ok = obj
+        .get("requirement")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let analysis_ok = obj.get("analysis").and_then(Value::as_str).is_some();
+    let seq_ok = obj.get("seq").and_then(Value::as_u64).is_some();
+    if !root_ok
+        || !requirement_ok
+        || !analysis_ok
+        || !seq_ok
+        || !obj.get("peerId").is_none_or(Value::is_string)
+    {
+        return false;
+    }
+    match obj.get("kind").and_then(Value::as_str) {
+        Some("delta") => obj.get("delta").and_then(Value::as_str).is_some(),
+        Some("done") => obj
+            .get("messageId")
+            .is_none_or(|v| v.is_null() || v.as_i64().is_some() || v.as_u64().is_some()),
+        Some("reset" | "clear") => true,
+        _ => false,
+    }
+}
+
 fn dispatch_client_json(mut msg: Value) -> Result<IncomingAction, JsError> {
     let obj = msg
         .as_object_mut()
@@ -379,6 +421,15 @@ fn dispatch_client_json(mut msg: Value) -> Result<IncomingAction, JsError> {
                     return Err(js_err_code("ERR_INVALID_ARGUMENT", "无效的协议字段"));
                 }
                 Ok(IncomingAction::terminal(event))
+            }
+            Some("stream") => {
+                let event = obj
+                    .remove("event")
+                    .ok_or_else(|| js_err_code("ERR_INVALID_ARGUMENT", "缺少字段 event"))?;
+                if !is_valid_stream_event(&event) {
+                    return Err(js_err_code("ERR_INVALID_ARGUMENT", "无效的协议字段"));
+                }
+                Ok(IncomingAction::stream(event))
             }
             _ => Err(js_err_code("ERR_INVALID_ARGUMENT", "未知的业务消息")),
         };

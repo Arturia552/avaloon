@@ -15,6 +15,17 @@ import type {
 
 export const optimisticConflictPattern=/会话状态已由其他设备更新|角色配置已由其他设备更新|会话版本已更新|expectedRev|乐观锁/i;
 
+const lightweightSnapshots=new WeakSet<RepoSnapshot>();
+
+function markLightweightSnapshot(snap:RepoSnapshot|null):RepoSnapshot|null{
+  if(snap)lightweightSnapshots.add(snap);
+  return snap;
+}
+
+export function isLightweightSnapshot(snap:RepoSnapshot|undefined):boolean{
+  return !!snap && lightweightSnapshots.has(snap);
+}
+
 const disconnectErrorCodes=new Set(['ERR_SESSION_CLOSED','ERR_OFFLINE_UNCACHED']);
 const disconnectErrorPattern=/连接已断开|连接已切换|离线只读|网络已断开|连接已结束|未缓存，联网后可查看/;
 export function isDisconnectErrorMessage(message:string):boolean{
@@ -259,7 +270,7 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
     if(ingest.kind==='ignored')return undefined;
     if(!projectFull){
       if(ingest.kind==='unchanged' && prev)return prev;
-      const light=store.lightweightSnapshot(machineId,root) as RepoSnapshot|null;
+      const light=markLightweightSnapshot(store.lightweightSnapshot(machineId,root) as RepoSnapshot|null);
       fullProjectedRoots.delete(root);
       return light??undefined;
     }
@@ -397,12 +408,20 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
         if(store.ingestResponse(machineId,root,patchedFull).kind==='updated'){
           federation?.onSnapshotChange?.();
         }
-        const light=store.lightweightSnapshot(machineId,root) as RepoSnapshot|null;
-        storeSnapshot(root,light??patch(cur));
+        const light=markLightweightSnapshot(store.lightweightSnapshot(machineId,root) as RepoSnapshot|null);
+        if(light){
+          storeSnapshot(root,light);
+        }else{
+          const patched=patch(cur);
+          if(isLightweightSnapshot(cur))lightweightSnapshots.add(patched);
+          storeSnapshot(root,patched);
+        }
         return;
       }
     }
-    storeSnapshot(root,patch(cur));
+    const patched=patch(cur);
+    if(isLightweightSnapshot(cur))lightweightSnapshots.add(patched);
+    storeSnapshot(root,patched);
   }
 
   const repoReads=new Map<string,{gen:number;read:Promise<RepoSnapshot>}>();
@@ -893,7 +912,7 @@ export function createSnapshotSyncController(deps:SnapshotSyncDeps){
             if(wantFull.has(root))continue;
             fullProjectedRoots.delete(root);
             if(!(root in currentSnaps))continue;
-            const light=currentSnapshotStore().lightweightSnapshot(machineId,root) as RepoSnapshot|null;
+            const light=markLightweightSnapshot(currentSnapshotStore().lightweightSnapshot(machineId,root) as RepoSnapshot|null);
             if(!light)continue;
             applyStopFlags(light);
             nextSnaps??={...currentSnaps};

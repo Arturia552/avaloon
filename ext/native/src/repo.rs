@@ -42,6 +42,7 @@ mod routes;
 pub(crate) mod session_search;
 mod snapshots;
 mod source;
+pub(crate) mod stream;
 pub(crate) mod timeline;
 mod typecheck;
 pub(crate) mod verification;

@@ -6,8 +6,8 @@ use super::{
     ScheduleDependencyConflicts, analysis_session, board, candidate, cleanup,
     close_native_analysis_preserving_direct, insert_interrupted_reply, log_agent_event,
     native_queue, promote_interrupt_target_gated, provider, publish_decision_board_posts,
-    reply_excerpt, route_escalation_task_message, route_task_message, schedule, session::Session,
-    storage, usage, validate_schedule,
+    reply_excerpt, route_escalation_task_message, route_task_message_returning_reply_id, schedule,
+    session::Session, storage, usage, validate_schedule,
 };
 use crate::{
     AgentConfig, State,
@@ -69,6 +69,7 @@ struct OrchestrationLoopShared {
     provider_session: Session,
     meter: usage::Meter,
     meter_finished: bool,
+    extractor: crate::repo::stream::DecisionMessageExtractor,
     no_retry: bool,
     pure_stopped: bool,
     usage_recorded: bool,
@@ -238,6 +239,7 @@ impl Analysis {
             verify,
             created_posts,
             intervention_msg_id,
+            reply_msg_id,
             turn_decision,
             removed_thread,
         ) = st.write(&root, |db| {
@@ -254,19 +256,33 @@ impl Analysis {
                 )?;
                 self.clear_running_message(db)?;
             }
-            let (stopped, pending, verify, created_posts, intervention_msg_id) =
+            let (stopped, pending, verify, created_posts, intervention_msg_id, reply_msg_id) =
                 if let Some(target) = target.as_deref() {
-                    let (stopped, msg_id) = if self.kind.is_board_escalation() {
-                        route_escalation_task_message(db, &s, target, &d)?
-                    } else {
-                        (
-                            route_task_message(db, &s, self.source, target, &d)?,
-                            self.source,
-                        )
-                    };
+                    let (stopped, intervention_msg_id, reply_msg_id) =
+                        if self.kind.is_board_escalation() {
+                            let (stopped, msg_id) =
+                                route_escalation_task_message(db, &s, target, &d)?;
+                            (stopped, Some(msg_id), Some(msg_id))
+                        } else {
+                            let (stopped, reply_id) = route_task_message_returning_reply_id(
+                                db,
+                                &s,
+                                self.source,
+                                target,
+                                &d,
+                            )?;
+                            (stopped, Some(self.source), Some(reply_id))
+                        };
                     let created_posts =
                         publish_decision_board_posts(db, &s, None, &d.board_posts)?;
-                    (stopped, None, false, created_posts, Some(msg_id))
+                    (
+                        stopped,
+                        None,
+                        false,
+                        created_posts,
+                        intervention_msg_id,
+                        reply_msg_id,
+                    )
                 } else {
                     let raw_input = context["messages"]
                         .as_array()
@@ -277,12 +293,12 @@ impl Analysis {
                     } else {
                         raw_input.context("缺少用户消息")?
                     };
-                    let (stopped, pending, created_posts) =
+                    let (stopped, pending, created_posts, reply_id) =
                         self.apply(db, &r, context, input, &mut d)?;
                     let verify = !self.kind.is_board_escalation()
                         && matches!(d.intent, Intent::Execute)
                         && d.verify_existing(&r);
-                    (stopped, pending, verify, created_posts, None)
+                    (stopped, pending, verify, created_posts, None, reply_id)
                 };
             if let Some(event_id) = self.kind.escalation_event_id() {
                 db.execute(
@@ -386,10 +402,16 @@ impl Analysis {
                 verify,
                 created_posts,
                 intervention_msg_id,
+                reply_msg_id,
                 turn_decision,
                 removed_thread,
             ))
         })?;
+        if let Some(msg_id) = reply_msg_id {
+            st.live_streams.done(&root, &s, &self.token, Some(msg_id));
+        } else {
+            st.live_streams.clear(&root, &s, &self.token);
+        }
         self.repair_conflicts = None;
         if d.intent == Intent::Intervene
             && let (Some(task), Some(msg_id)) = (&target, intervention_msg_id)
@@ -555,6 +577,7 @@ impl Analysis {
                 provider_session: std::mem::take(&mut self.provider_session),
                 meter: initial_meter,
                 meter_finished: false,
+                extractor: crate::repo::stream::DecisionMessageExtractor::new(),
                 no_retry: false,
                 pure_stopped: run_outcome.pure_stopped,
                 usage_recorded: false,
@@ -568,6 +591,9 @@ impl Analysis {
                 self.session.clone(),
             );
 
+            let event_st = Arc::clone(&self.st);
+            let event_root = self.root.clone();
+            let event_session = self.session.clone();
             let event_shared = Arc::clone(&shared);
             let event_tx = writer_tx.clone();
             let on_event = move |event: Value| {
@@ -577,6 +603,42 @@ impl Analysis {
                 if guard.meter_finished {
                     return;
                 }
+                match event["kind"].as_str() {
+                    Some("message_delta") => {
+                        let extracted = event["delta"]
+                            .as_str()
+                            .map(|delta| guard.extractor.push(delta))
+                            .unwrap_or_default();
+                        let token = guard.token.clone();
+                        drop(guard);
+                        if !extracted.is_empty() {
+                            event_st.live_streams.push_delta(
+                                &event_root,
+                                &event_session,
+                                &token,
+                                &extracted,
+                            );
+                        }
+                        return;
+                    }
+                    Some("message_reset") => {
+                        guard.extractor.reset();
+                        let token = guard.token.clone();
+                        drop(guard);
+                        event_st
+                            .live_streams
+                            .reset(&event_root, &event_session, &token);
+                        return;
+                    }
+                    _ => {}
+                }
+                let correction_reset =
+                    (event["kind"] == "usage_request" && event["correctionBytes"].is_u64()).then(
+                        || {
+                            guard.extractor.reset();
+                            guard.token.clone()
+                        },
+                    );
                 let mut observed = provider::ObservedEvent::default();
                 provider::observe_event(&event, &mut observed);
                 if let Some(thread) = observed.thread
@@ -614,6 +676,12 @@ impl Analysis {
                         )));
                     }
                 });
+                drop(guard);
+                if let Some(reset_token) = correction_reset {
+                    event_st
+                        .live_streams
+                        .reset(&event_root, &event_session, &reset_token);
+                }
             };
 
             let cb_st = Arc::clone(&self.st);
@@ -649,6 +717,7 @@ impl Analysis {
                                 guard.meter.finish("failed"),
                             )
                         };
+                        st.live_streams.clear(&root, &session, &token);
                         let _ = writer_tx.send(OrchestrationWriterMsg::Event(Box::new(
                             OrchestrationWriterEvent {
                                 token,
@@ -711,6 +780,7 @@ impl Analysis {
                         Err(anyhow::anyhow!("协调员事件写入任务异常退出: {e}"))
                     })?;
                     if !registered {
+                        st.live_streams.clear(&root, &session, &turn_token);
                         if !turn_kind.is_board_escalation()
                             && let Some(thread) = provider_session.thread.take()
                         {
@@ -843,6 +913,7 @@ impl Analysis {
                                 }
                             }
                             NativeTurnOutcome::Interrupted { .. } => {
+                                st.live_streams.clear(&root, &session, &turn_token);
                                 let snapshot = {
                                     let PreparedMode::Coordinator(coord) = &prepared.mode else {
                                         unreachable!("orchestration loop requires coordinator mode");
@@ -1150,6 +1221,7 @@ impl Analysis {
                                     guard.thread_opened = false;
                                     guard.meter = next_meter;
                                     guard.meter_finished = false;
+                                    guard.extractor.reset();
                                     guard.provider_session = next_analysis.provider_session;
                                     guard.active_prepared = Some(next_prepared);
                                     guard.exit_action = OrchestrationLoopExit::Done;
@@ -1492,8 +1564,14 @@ impl Analysis {
                             self.synthesize_compact_capsule(false, previous_thread)
                                 .await?;
                         }
+                        self.st
+                            .live_streams
+                            .reset(&self.root, &self.session, &self.token);
                         continue;
                     }
+                    self.st
+                        .live_streams
+                        .clear(&self.root, &self.session, &self.token);
                     if !run_outcome.usage_recorded {
                         self.record_failed_turn_usage(final_turn_started, run_outcome)
                             .await;
