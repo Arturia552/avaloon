@@ -604,6 +604,7 @@ function sameInboxItem(x:CrossPcAttentionItem,y:CrossPcAttentionItem):boolean{
     x.key===y.key && x.pcId===y.pcId && x.pcName===y.pcName && x.isLocal===y.isLocal
     && x.root===y.root && x.repoName===y.repoName && x.requirementId===y.requirementId
     && x.title===y.title && x.badge===y.badge && x.tone===y.tone
+    && (x.detail??undefined)===(y.detail??undefined)
   );
 }
 
@@ -1428,10 +1429,17 @@ export function RepoSidebar(p:{
   });
 
   const stableInbox=computed<CrossPcAttentionItem[]>((previous:CrossPcAttentionItem[]|undefined)=>{
-    if(!federated() || !ps)return previous?.length===0?previous:[];
+    if(isMobile || !ps || p.railCollapsed() || !!query())return previous?.length===0?previous:[];
     const next=ps.attentionInbox();
     if(previous && sameInboxList(previous,next))return previous;
     return next;
+  });
+
+  const inboxTone=computed<'danger'|'warning'|'success'>(()=>{
+    const items=stableInbox();
+    if(items.some(item=>item.tone==='danger'))return 'danger';
+    if(items.some(item=>item.tone==='warning'))return 'warning';
+    return 'success';
   });
 
   const activeMachine=computed(()=>{
@@ -1782,6 +1790,88 @@ export function RepoSidebar(p:{
           style={{minHeight:0}}>
           <View class={phone()?'px-3 gap-1':p.compact()?'px-2 pt-1 pb-12 gap-1':'px-3 pt-1 pb-4 gap-1'}
             style={phone()?{paddingTop:phoneTopOverlayHeight()+space.sm,paddingBottom:phoneBottomOverlayHeight()+space.md}:undefined}>
+            <If when={!isMobile && !query() && stableInbox().length>0 ? ps : undefined}>
+              {psAcc=>{
+                const peerStore=psAcc();
+                const inboxTitle=()=>federated()?'跨机待办':'待处理';
+                return <View testID="cross-pc-inbox" class={`mb-1 rounded-[10px] bg-card ${layoutSpace.rowPad} border border-border`}>
+                  <Accordion multiple value={peerStore.inboxExpanded()?INBOX_ACCORDION_OPEN:INBOX_ACCORDION_CLOSED}
+                    onChange={e=>{
+                      const next=e.value.includes(INBOX_ACCORDION_ID);
+                      if(peerStore.inboxExpanded()!==next)peerStore.setInboxExpanded(next);
+                    }}>
+                    <AccordionItem value={INBOX_ACCORDION_ID}>
+                      <AccordionHeader>
+                        <AccordionTrigger accessibilityLabel={inboxTitle()}
+                          class={'w-full flex-row items-center justify-between gap-2 py-1 rounded-md '+focusRingClass}>
+                          <View class="flex-row items-center gap-2">
+                            <StatusDot tone={inboxTone()}/>
+                            <Text class={`${typeClass.caption} font-semibold text-foreground`}>{inboxTitle()}</Text>
+                          </View>
+                          <View class="shrink-0 flex-row items-center gap-2">
+                            <View class="px-2 rounded-full bg-muted/85">
+                              <Text class={`${typeClass.micro} font-semibold text-foreground`}>{String(stableInbox().length)}</Text>
+                            </View>
+                            <View style={chevronStyle(peerStore.inboxExpanded())}>
+                              <Glyph name="chevronRight" size={12} tone="muted"/>
+                            </View>
+                          </View>
+                        </AccordionTrigger>
+                      </AccordionHeader>
+                      <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel={inboxTitle()}>
+                        <View class="pt-2 gap-1">
+                          <Each of={stableInbox()} key={item=>item.key}>
+                            {item=>{
+                              const location=()=>federated()?item().pcName+' / '+item().repoName:item().repoName;
+                              const a11yLabel=()=>{
+                                const cur=item();
+                                const base=`${cur.title} - ${location()} - ${cur.badge}`;
+                                return cur.detail?`${base} - ${cur.detail}`:base;
+                              };
+                              return <Button testID={'inbox-item-'+item().pcId+'-'+item().requirementId}
+                                accessibilityLabel={a11yLabel()}
+                                onPress={sessionPress(()=>{
+                                  const cur=item();
+                                  hapticSelection();
+                                  p.onCloseDrawer();
+                                  void peerStore.selectMachineRequirement(cur.pcId,cur.root,cur.requirementId);
+                                })}
+                                class={'w-full flex-row items-center px-2 py-1 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent '+focusRingClass}
+                                activeStyle={pressScale()}
+                                style={{minWidth:0,...pressTransition()}}>
+                                <View class="flex-1 gap-1" style={{minWidth:0}}>
+                                  <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+                                    <View class="shrink-0"><StatusDot tone={item().tone}/></View>
+                                    <View class="flex-1" style={{minWidth:0}}>
+                                      <Text class={`${typeClass.caption} font-medium text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                        {item().title}
+                                      </Text>
+                                      <Text class={`${typeClass.micro} text-muted-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
+                                        {location()}
+                                      </Text>
+                                    </View>
+                                    <View class="shrink-0 px-2 rounded bg-muted/80">
+                                      <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>{item().badge}</Text>
+                                    </View>
+                                  </View>
+                                  <If when={item().detail}>
+                                    {detail=><Text
+                                      class={`pl-4 ${typeClass.micro} ${item().tone==='danger'?'text-destructive':'text-muted-foreground'}`}
+                                      style={{minWidth:0,numberOfLines:2,textOverflow:'ellipsis'}}>
+                                      {detail()}
+                                    </Text>}
+                                  </If>
+                                </View>
+                              </Button>;
+                            }}
+                          </Each>
+                        </View>
+                      </AccordionPanel>
+                    </AccordionItem>
+                  </Accordion>
+                </View>;
+              }}
+            </If>
             <If when={federated() ? ps : undefined}>
               {psAcc=>{
                 const peerStore=psAcc();
@@ -1991,66 +2081,6 @@ export function RepoSidebar(p:{
                   </View>;
                 };
                 return <View class="gap-2 pb-1">
-                  <If when={!query() && stableInbox().length>0}>
-                    <View testID="cross-pc-inbox" class={`rounded-[10px] bg-card ${layoutSpace.rowPad} border border-border`}>
-                      <Accordion multiple value={peerStore.inboxExpanded()?INBOX_ACCORDION_OPEN:INBOX_ACCORDION_CLOSED}
-                        onChange={e=>{
-                          const next=e.value.includes(INBOX_ACCORDION_ID);
-                          if(peerStore.inboxExpanded()!==next)peerStore.setInboxExpanded(next);
-                        }}>
-                        <AccordionItem value={INBOX_ACCORDION_ID}>
-                          <AccordionHeader>
-                            <AccordionTrigger accessibilityLabel="跨机待办"
-                              class={'w-full flex-row items-center justify-between gap-2 py-1 rounded-md '+focusRingClass}>
-                              <View class="flex-row items-center gap-2">
-                                <StatusDot tone="warning"/>
-                                <Text class={`${typeClass.caption} font-semibold text-foreground`}>跨机待办</Text>
-                              </View>
-                              <View class="shrink-0 flex-row items-center gap-2">
-                                <View class="px-2 rounded-full bg-muted/85">
-                                  <Text class={`${typeClass.micro} font-semibold text-foreground`}>{String(stableInbox().length)}</Text>
-                                </View>
-                                <View style={chevronStyle(peerStore.inboxExpanded())}>
-                                  <Glyph name="chevronRight" size={12} tone="muted"/>
-                                </View>
-                              </View>
-                            </AccordionTrigger>
-                          </AccordionHeader>
-                          <AccordionPanel reveal={revealAccordion()} revealSpring={spring.fluid} accessibilityLabel="跨机待办">
-                            <View class="pt-2 gap-1">
-                              <Each of={stableInbox()} key={item=>item.key}>
-                                {item=><Button testID={'inbox-item-'+item().pcId+'-'+item().requirementId}
-                                  accessibilityLabel={item().title+' - '+item().pcName+' - '+item().badge}
-                                  onPress={sessionPress(()=>{
-                                    const cur=item();
-                                    hapticSelection();
-                                    p.onCloseDrawer();
-                                    void peerStore.selectMachineRequirement(cur.pcId,cur.root,cur.requirementId);
-                                  })}
-                                  class={'flex-row items-center gap-2 px-2 py-1 rounded-lg bg-transparent hover:bg-muted/65 active:bg-accent '+focusRingClass}
-                                  activeStyle={pressScale()}
-                                  style={{minWidth:0,...pressTransition()}}>
-                                  <View class="shrink-0"><StatusDot tone={item().tone}/></View>
-                                  <View class="flex-1" style={{minWidth:0}}>
-                                    <Text class={`${typeClass.caption} font-medium text-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-                                      {item().title}
-                                    </Text>
-                                    <Text class={`${typeClass.micro} text-muted-foreground`} style={{minWidth:0,numberOfLines:1,textOverflow:'ellipsis'}}>
-                                      {item().pcName+' / '+item().repoName}
-                                    </Text>
-                                  </View>
-                                  <View class="shrink-0 px-2 rounded bg-muted/80">
-                                    <Text class={`${typeClass.micro} font-medium text-muted-foreground`}>{item().badge}</Text>
-                                  </View>
-                                </Button>}
-                              </Each>
-                            </View>
-                          </AccordionPanel>
-                        </AccordionItem>
-                      </Accordion>
-                    </View>
-                  </If>
-
                   <If when={!query()}>
                     <View testID="federated-machine-switcher" class="flex-row flex-wrap items-center gap-1">
                       <Each of={machineEntries()} key={m=>m.id}>

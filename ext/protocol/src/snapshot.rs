@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
     ops::ControlFlow,
+    sync::OnceLock,
 };
 
 /// Outcome classification produced by [`apply_repo_snapshot_response`].
@@ -148,10 +149,12 @@ pub struct CrossPcAttentionItem {
     pub requirement_id: String,
     /// Trimmed requirement title (or `"未命名会话"` when blank).
     pub title: String,
-    /// Localized attention badge (`"需处理"`, `"待回答"`, `"待确认计划"`, `"待审查合并"`).
+    /// Localized attention badge (`"需处理"`, `"Watchdog 暂停"`, `"待回答"`, `"公告板 @你"`, `"等待你回应"`, `"待确认计划"`, `"待审查合并"`).
     pub badge: String,
     /// Semantic UI tone (`"danger"`, `"warning"`, `"success"`).
     pub tone: String,
+    /// Concise single-line error or board/watchdog summary, when available.
+    pub detail: Option<String>,
 }
 
 /// Ranked cross-PC session search hit returned by [`FederationSnapshotStore::search_sessions`].
@@ -293,11 +296,22 @@ struct BoardPostsMergeOutput {
 }
 
 #[derive(Debug, Clone)]
+struct StoredAttentionEntry {
+    rank: u8,
+    requirement_id: String,
+    title: String,
+    badge: &'static str,
+    tone: &'static str,
+    detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 struct StoredRepoSnapshot {
     snapshot: Value,
     cursor: Option<i64>,
     after_timeline: i64,
     after_board_post: i64,
+    attention: OnceLock<Vec<StoredAttentionEntry>>,
 }
 
 /// Computes the monotonic max numeric message ID (`Some(0)` when empty, `None` if any message lacks a numeric ID).
@@ -860,12 +874,15 @@ impl FederationSnapshotStore {
             .machines
             .get_mut(pc_id)
             .and_then(|repos| repos.remove(root));
-        let prev_msg_len = prev_entry
+        let (prev_value, prev_attention) = match prev_entry {
+            Some(entry) => (Some(entry.snapshot), Some(entry.attention)),
+            None => (None, None),
+        };
+        let prev_msg_len = prev_value
             .as_ref()
-            .and_then(|entry| entry.snapshot.get("messages"))
+            .and_then(|snap| snap.get("messages"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        let prev_value = prev_entry.map(|entry| entry.snapshot);
 
         let outcome = apply_repo_snapshot_response(prev_value, response);
         let seq = outcome
@@ -906,6 +923,11 @@ impl FederationSnapshotStore {
             };
 
         if let Some(snapshot) = outcome.snapshot {
+            let attention = if outcome.kind == SnapshotMergeKind::Updated {
+                OnceLock::new()
+            } else {
+                prev_attention.unwrap_or_default()
+            };
             self.machines.entry(pc_id.to_owned()).or_default().insert(
                 root.to_owned(),
                 StoredRepoSnapshot {
@@ -913,6 +935,7 @@ impl FederationSnapshotStore {
                     cursor: outcome.cursor,
                     after_timeline: outcome.after_timeline,
                     after_board_post: outcome.after_board_post,
+                    attention,
                 },
             );
         } else if self
@@ -1129,8 +1152,9 @@ impl FederationSnapshotStore {
 
     /// Aggregates and priority-sorts cross-PC attention items across `machines`.
     ///
-    /// Priority order: `"需处理"` (0) -> `"待回答"` (1) -> `"待确认计划"` (2) -> `"待审查合并"` (3),
-    /// preserving machine/repo/requirement order within each priority tier.
+    /// Priority order: `"需处理"` / `"Watchdog 暂停"` (0) -> `"待回答"` / `"公告板 @你"` / `"等待你回应"` (1)
+    /// -> `"待确认计划"` (2) -> `"待审查合并"` (3), preserving machine/repo/requirement order within
+    /// each priority tier.
     #[must_use]
     pub fn attention_inbox(&self, machines: &[FederationMachineScope]) -> Vec<CrossPcAttentionItem> {
         let mut ranked: Vec<(u8, CrossPcAttentionItem)> = Vec::new();
@@ -1142,35 +1166,28 @@ impl FederationSnapshotStore {
                 let Some(entry) = repos.get(root) else {
                     continue;
                 };
-                let Some(reqs) = entry.snapshot.get("requirements").and_then(Value::as_array)
-                else {
+                let items = entry
+                    .attention
+                    .get_or_init(|| compute_repo_attention(&entry.snapshot));
+                if items.is_empty() {
                     continue;
-                };
+                }
                 let repo_name = repo_basename(root);
-                for req in reqs {
-                    let Some((rank, badge, tone)) = classify_attention(req) else {
-                        continue;
-                    };
-                    let req_id = req.get("id").and_then(Value::as_str).unwrap_or("");
-                    let title = req
-                        .get("goal")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim_matches(is_js_whitespace))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("未命名会话");
+                for item in items {
                     ranked.push((
-                        rank,
+                        item.rank,
                         CrossPcAttentionItem {
-                            key: format!("{}\0{}\0{}", machine.pc_id, root, req_id),
+                            key: format!("{}\0{}\0{}", machine.pc_id, root, item.requirement_id),
                             pc_id: machine.pc_id.clone(),
                             pc_name: machine.pc_name.clone(),
                             is_local: machine.is_local,
                             root: root.clone(),
                             repo_name: repo_name.to_owned(),
-                            requirement_id: req_id.to_owned(),
-                            title: title.to_owned(),
-                            badge: badge.to_owned(),
-                            tone: tone.to_owned(),
+                            requirement_id: item.requirement_id.clone(),
+                            title: item.title.clone(),
+                            badge: item.badge.to_owned(),
+                            tone: item.tone.to_owned(),
+                            detail: item.detail.clone(),
                         },
                     ));
                 }
@@ -1355,6 +1372,594 @@ fn is_requirement_active(state: &str) -> bool {
 fn is_requirement_handed_off(req: &Value) -> bool {
     let state = req.get("state").and_then(Value::as_str).unwrap_or("");
     matches!(state, "handed_off" | "handing_off") || is_js_truthy(req.get("handoffToPc"))
+}
+
+const ATTENTION_DETAIL_MAX_CHARS: usize = 96;
+const MAX_JS_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const INTERNAL_CONFLICT_LINE_PREFIXES: [&str; 2] =
+    ["[ERR_DELIVERY_CONFLICT]", "[ERR_DIRECT_ROLLBACK_CONFLICT]"];
+const DEFAULT_WATCHDOG_PAUSE_MESSAGE: &str = "团队协作已由 Watchdog 暂停，请人工介入处理。";
+
+struct BoardAttention {
+    rank: u8,
+    badge: &'static str,
+    tone: &'static str,
+    detail: Option<String>,
+}
+
+fn is_terminal_attention_state(state: &str) -> bool {
+    matches!(
+        state,
+        "merged" | "applied" | "completed" | "stopped" | "deleting"
+    )
+}
+
+fn single_line_excerpt(text: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in text.chars() {
+        if is_js_whitespace(ch) {
+            if char_count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if char_count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            char_count += 1;
+            pending_space = false;
+        }
+        if char_count == max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        char_count += 1;
+    }
+
+    if char_count == 0 {
+        return None;
+    }
+    if truncated {
+        let keep = max_chars.saturating_sub(1);
+        let cut_byte = out
+            .char_indices()
+            .nth(keep)
+            .map_or(out.len(), |(idx, _)| idx);
+        out.truncate(cut_byte);
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    Some(out)
+}
+
+fn first_valid_error_line(raw: &str) -> Option<String> {
+    for line in raw.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim_matches(is_js_whitespace);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if INTERNAL_CONFLICT_LINE_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
+            continue;
+        }
+        if let Some(excerpt) = single_line_excerpt(trimmed, ATTENTION_DETAIL_MAX_CHARS) {
+            return Some(excerpt);
+        }
+    }
+    None
+}
+
+fn json_number_or_zero(value: Option<&Value>) -> f64 {
+    match value.and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        Some(v) if v != 0.0 => v,
+        _ => 0.0,
+    }
+}
+
+fn json_safe_integer(value: &Value) -> Option<i64> {
+    let id = json_i64_id(value)?;
+    ((-MAX_JS_SAFE_INTEGER)..=MAX_JS_SAFE_INTEGER)
+        .contains(&id)
+        .then_some(id)
+}
+
+fn starts_with_ascii_ci<'a>(s: &'a str, needle: &str) -> Option<&'a str> {
+    if s.len() < needle.len() || !s.is_char_boundary(needle.len()) {
+        return None;
+    }
+    let (head, tail) = s.split_at(needle.len());
+    head.eq_ignore_ascii_case(needle).then_some(tail)
+}
+
+fn matches_watchdog_pause(text: &str) -> bool {
+    if text.len() < "watchdog".len() {
+        return false;
+    }
+    for (idx, ch) in text.char_indices() {
+        if !ch.eq_ignore_ascii_case(&'w') {
+            continue;
+        }
+        let Some(after_wd) = starts_with_ascii_ci(&text[idx..], "watchdog") else {
+            continue;
+        };
+        let rest_ws = after_wd.trim_start_matches(is_js_whitespace);
+        let had_ws = rest_ws.len() < after_wd.len();
+        if rest_ws.starts_with("已暂停") || rest_ws.starts_with("暂停通知") {
+            return true;
+        }
+        if had_ws && let Some(after_l3) = starts_with_ascii_ci(rest_ws, "l3") {
+            let after_l3_ws = after_l3.trim_start_matches(is_js_whitespace);
+            if after_l3_ws.starts_with("已暂停") || after_l3_ws.starts_with("暂停通知") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_watchdog_prefix(body: &str) -> &str {
+    let stripped = body
+        .strip_prefix('[')
+        .and_then(|after_bracket| starts_with_ascii_ci(after_bracket, "watchdog"))
+        .and_then(|after_wd| after_wd.find(']').map(|end| &after_wd[end + 1..]))
+        .map_or(body, |after_close| {
+            after_close.trim_start_matches(is_js_whitespace)
+        });
+    stripped.trim_matches(is_js_whitespace)
+}
+
+fn is_watchdog_pause_post(post: &Value) -> bool {
+    post.get("authorKind").and_then(Value::as_str) == Some("system")
+        && post
+            .get("body")
+            .and_then(Value::as_str)
+            .is_some_and(matches_watchdog_pause)
+}
+
+fn is_watchdog_paused_requirement(req: &Value, req_posts: &[&Value]) -> bool {
+    if is_requirement_handed_off(req) {
+        return false;
+    }
+    if req.get("state").and_then(Value::as_str) != Some("paused") {
+        return false;
+    }
+    if req
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(matches_watchdog_pause)
+    {
+        return true;
+    }
+    req_posts
+        .iter()
+        .rev()
+        .find(|post| post.get("authorKind").and_then(Value::as_str) == Some("system"))
+        .and_then(|post| post.get("body").and_then(Value::as_str))
+        .is_some_and(matches_watchdog_pause)
+}
+
+fn compute_watchdog_attention(req: &Value, req_posts: &[&Value]) -> Option<BoardAttention> {
+    if !is_watchdog_paused_requirement(req, req_posts) {
+        return None;
+    }
+    let watchdog_post = req_posts
+        .iter()
+        .rev()
+        .copied()
+        .find(|post| is_watchdog_pause_post(post));
+    let message = req
+        .get("error")
+        .and_then(Value::as_str)
+        .map(|s| s.trim_matches(is_js_whitespace))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            watchdog_post
+                .and_then(|post| post.get("body").and_then(Value::as_str))
+                .map(strip_watchdog_prefix)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_WATCHDOG_PAUSE_MESSAGE);
+    Some(BoardAttention {
+        rank: 0,
+        badge: "Watchdog 暂停",
+        tone: "danger",
+        detail: single_line_excerpt(message, ATTENTION_DETAIL_MAX_CHARS),
+    })
+}
+
+fn collect_quoted_board_post_ids(content: &str, out: &mut HashSet<i64>) {
+    let mut rest = content;
+    while let Some(pos) = rest.find("公告板") {
+        let before = &rest[..pos];
+        let after_label = &rest[pos + "公告板".len()..];
+        if before.ends_with("引用") || before.ends_with("请基于") {
+            let after_ws = after_label.trim_start_matches(is_js_whitespace);
+            if let Some(after_hash) = after_ws.strip_prefix('#') {
+                let digit_len = after_hash.bytes().take_while(u8::is_ascii_digit).count();
+                if digit_len > 0 {
+                    if let Ok(id) = after_hash[..digit_len].parse::<i64>()
+                        && id > 0
+                        && id <= MAX_JS_SAFE_INTEGER
+                    {
+                        out.insert(id);
+                    }
+                    rest = &after_hash[digit_len..];
+                    continue;
+                }
+            }
+        }
+        rest = after_label;
+    }
+}
+
+fn task_title(task: &Value) -> String {
+    if let Some(title) = task
+        .get("spec")
+        .and_then(|spec| spec.get("title"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return title.to_owned();
+    }
+    if let Some(def_raw) = task.get("definition").and_then(Value::as_str)
+        && let Ok(parsed) = serde_json::from_str::<Value>(def_raw)
+        && let Some(title) = parsed
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        return title.to_owned();
+    }
+    "未命名任务".to_owned()
+}
+
+fn compute_board_attention(
+    req: &Value,
+    req_id: &str,
+    req_tasks: &[(usize, &Value)],
+    req_posts: &[&Value],
+    messages: &[Value],
+) -> Option<BoardAttention> {
+    let state = req.get("state").and_then(Value::as_str).unwrap_or("");
+    if is_requirement_handed_off(req) || is_terminal_attention_state(state) {
+        return None;
+    }
+    if let Some(wd) = compute_watchdog_attention(req, req_posts) {
+        return Some(wd);
+    }
+
+    if !req_posts.is_empty() {
+        let mut superseded = HashSet::new();
+        let mut coordinator_replied_ids = HashSet::new();
+        let mut last_user_post_id = 0i64;
+        for &post in req_posts {
+            if let Some(sup) = post.get("supersedes").and_then(json_i64_id) {
+                superseded.insert(sup);
+            }
+            let post_id = post.get("id").and_then(json_i64_id);
+            match post.get("authorKind").and_then(Value::as_str) {
+                Some("user") => {
+                    if let Some(id) = post_id
+                        && id > last_user_post_id
+                    {
+                        last_user_post_id = id;
+                    }
+                }
+                Some("coordinator") => {
+                    if let (Some(id), Some(reply_to)) =
+                        (post_id, post.get("replyTo").and_then(json_i64_id))
+                        && id > reply_to
+                    {
+                        coordinator_replied_ids.insert(reply_to);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mention_candidates: Vec<(i64, &Value)> = req_posts
+            .iter()
+            .filter_map(|&post| {
+                if post.get("authorKind").and_then(Value::as_str) == Some("user") {
+                    return None;
+                }
+                let post_id = post.get("id").and_then(json_i64_id)?;
+                if post_id <= last_user_post_id
+                    || superseded.contains(&post_id)
+                    || coordinator_replied_ids.contains(&post_id)
+                    || is_watchdog_pause_post(post)
+                {
+                    return None;
+                }
+                let mentions_user =
+                    post.get("mentions")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("user")))
+                        });
+                mentions_user.then_some((post_id, post))
+            })
+            .collect();
+
+        if !mention_candidates.is_empty() {
+            let mut last_user_message_at = 0i64;
+            let mut quoted_post_ids = HashSet::new();
+            for msg in messages {
+                if msg.get("requirement").and_then(Value::as_str) != Some(req_id)
+                    || msg.get("role").and_then(Value::as_str) != Some("user")
+                {
+                    continue;
+                }
+                if let Some(created_at) = msg.get("createdAt").and_then(json_safe_integer)
+                    && created_at > last_user_message_at
+                {
+                    last_user_message_at = created_at;
+                }
+                if let Some(content) = msg.get("content").and_then(Value::as_str) {
+                    collect_quoted_board_post_ids(content, &mut quoted_post_ids);
+                }
+            }
+            if let Some((_, latest_mention)) =
+                mention_candidates.iter().rev().find(|&&(post_id, post)| {
+                    if quoted_post_ids.contains(&post_id) {
+                        return false;
+                    }
+                    let answered_by_msg = post
+                        .get("createdAt")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|created_at| {
+                            created_at.is_finite()
+                                && created_at > 0.0
+                                && (last_user_message_at as f64) > created_at
+                        });
+                    !answered_by_msg
+                })
+            {
+                let detail = latest_mention
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .and_then(|body| single_line_excerpt(body, ATTENTION_DETAIL_MAX_CHARS));
+                return Some(BoardAttention {
+                    rank: 1,
+                    badge: "公告板 @你",
+                    tone: "warning",
+                    detail,
+                });
+            }
+        }
+    }
+
+    if let Some(&(_, sleeping)) = req_tasks.iter().find(|(_, task)| {
+        is_js_truthy(task.get("enabled"))
+            && task.get("state").and_then(Value::as_str) == Some("sleeping")
+            && task
+                .get("view")
+                .and_then(|v| v.get("sleep"))
+                .and_then(|s| s.get("waitFor"))
+                .and_then(Value::as_array)
+                .is_some_and(|wait_for| {
+                    wait_for
+                        .iter()
+                        .any(|key| key.as_str().is_some_and(|s| s.eq_ignore_ascii_case("user")))
+                })
+    }) {
+        let reason = sleeping
+            .get("view")
+            .and_then(|v| v.get("sleep"))
+            .and_then(|s| s.get("reason"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let detail = match reason {
+            Some(text) => single_line_excerpt(text, ATTENTION_DETAIL_MAX_CHARS),
+            None => {
+                let title = task_title(sleeping);
+                single_line_excerpt(&title, ATTENTION_DETAIL_MAX_CHARS)
+            }
+        };
+        return Some(BoardAttention {
+            rank: 1,
+            badge: "等待你回应",
+            tone: "warning",
+            detail,
+        });
+    }
+
+    None
+}
+
+fn extract_attention_error_summary(
+    req: &Value,
+    req_id: &str,
+    req_tasks: &[(usize, &Value)],
+    timeline: &[Value],
+) -> Option<String> {
+    if let Some(err) = req
+        .get("error")
+        .and_then(Value::as_str)
+        .and_then(first_valid_error_line)
+    {
+        return Some(err);
+    }
+
+    struct FailedTask<'a> {
+        time: f64,
+        ordinal: f64,
+        index: usize,
+        task: &'a Value,
+    }
+
+    let mut failed_tasks: Vec<FailedTask<'_>> = req_tasks
+        .iter()
+        .filter_map(|&(index, task)| {
+            if !is_js_truthy(task.get("enabled")) {
+                return None;
+            }
+            if !matches!(
+                task.get("state").and_then(Value::as_str),
+                Some("failed" | "resume_failed")
+            ) {
+                return None;
+            }
+            let view = task.get("view");
+            let ended_at = json_number_or_zero(view.and_then(|v| v.get("endedAt")));
+            let started_at = json_number_or_zero(view.and_then(|v| v.get("startedAt")));
+            let time = ended_at.max(started_at);
+            let ordinal = json_number_or_zero(task.get("ordinal"));
+            Some(FailedTask {
+                time,
+                ordinal,
+                index,
+                task,
+            })
+        })
+        .collect();
+
+    if !failed_tasks.is_empty() {
+        failed_tasks.sort_by(|a, b| {
+            b.time
+                .total_cmp(&a.time)
+                .then_with(|| b.ordinal.total_cmp(&a.ordinal))
+                .then_with(|| b.index.cmp(&a.index))
+        });
+        for item in &failed_tasks {
+            if let Some(err) = item
+                .task
+                .get("error")
+                .and_then(Value::as_str)
+                .and_then(first_valid_error_line)
+            {
+                return Some(err);
+            }
+        }
+    }
+
+    for row in timeline.iter().rev() {
+        if row.get("requirement").and_then(Value::as_str) != Some(req_id) {
+            continue;
+        }
+        let Some(event) = row.get("event") else {
+            continue;
+        };
+        if event.get("kind").and_then(Value::as_str) != Some("error") {
+            continue;
+        }
+        if let Some(err) = event
+            .get("error")
+            .and_then(Value::as_str)
+            .and_then(first_valid_error_line)
+        {
+            return Some(err);
+        }
+    }
+
+    if !failed_tasks.is_empty() {
+        return Some(format!("{} 项任务失败", failed_tasks.len()));
+    }
+    None
+}
+
+fn compute_repo_attention(snap: &Value) -> Vec<StoredAttentionEntry> {
+    let Some(reqs) = snap.get("requirements").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if reqs.is_empty() {
+        return Vec::new();
+    }
+    let tasks = snap
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let board_posts = snap
+        .get("boardPosts")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let timeline = snap
+        .get("timeline")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let messages = snap
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+
+    let mut tasks_by_req: HashMap<&str, Vec<(usize, &Value)>> = HashMap::new();
+    for (index, task) in tasks.iter().enumerate() {
+        if let Some(rid) = task.get("requirement").and_then(Value::as_str) {
+            tasks_by_req.entry(rid).or_default().push((index, task));
+        }
+    }
+    let mut posts_by_req: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for post in board_posts {
+        if let Some(rid) = post.get("requirement").and_then(Value::as_str) {
+            posts_by_req.entry(rid).or_default().push(post);
+        }
+    }
+
+    let mut out = Vec::new();
+    for req in reqs {
+        let req_id = req.get("id").and_then(Value::as_str).unwrap_or("");
+        let req_tasks = tasks_by_req.get(req_id).map_or(&[][..], Vec::as_slice);
+        let req_posts = posts_by_req.get(req_id).map_or(&[][..], Vec::as_slice);
+        let base = classify_attention(req);
+
+        let chosen = match base {
+            Some((0, badge, tone)) => {
+                let detail = extract_attention_error_summary(req, req_id, req_tasks, timeline);
+                Some((0u8, badge, tone, detail))
+            }
+            Some((1, badge, tone)) => {
+                if let Some(wd) = compute_watchdog_attention(req, req_posts) {
+                    Some((wd.rank, wd.badge, wd.tone, wd.detail))
+                } else {
+                    Some((1u8, badge, tone, None))
+                }
+            }
+            other => {
+                if let Some(board) =
+                    compute_board_attention(req, req_id, req_tasks, req_posts, messages)
+                {
+                    Some((board.rank, board.badge, board.tone, board.detail))
+                } else {
+                    other.map(|(rank, badge, tone)| (rank, badge, tone, None))
+                }
+            }
+        };
+
+        if let Some((rank, badge, tone, detail)) = chosen {
+            let title = req
+                .get("goal")
+                .and_then(Value::as_str)
+                .map(|s| s.trim_matches(is_js_whitespace))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未命名会话");
+            out.push(StoredAttentionEntry {
+                rank,
+                requirement_id: req_id.to_owned(),
+                title: title.to_owned(),
+                badge,
+                tone,
+                detail,
+            });
+        }
+    }
+    out
 }
 
 fn classify_attention(req: &Value) -> Option<(u8, &'static str, &'static str)> {

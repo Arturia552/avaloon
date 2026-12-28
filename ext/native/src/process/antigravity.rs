@@ -51,7 +51,7 @@ use anyhow::{Context, Result, anyhow};
 #[allow(unused_imports)]
 use protocol::{
     SESSION_TITLE_MAX_CHARS, emit_prompt_usage, emit_session_title, is_rpc_error,
-    merge_eager_mcp_meta, parse_session_title, parse_usage_report, sanitize_session_title,
+    parse_session_title, parse_usage_report, sanitize_session_title,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

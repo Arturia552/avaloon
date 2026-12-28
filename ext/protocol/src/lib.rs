@@ -2275,6 +2275,9 @@ macro_rules! define_nsh_snapshot_engine {
             pub badge: String,
             /// Semantic UI tone.
             pub tone: String,
+            /// Concise single-line error or board/watchdog summary, when available.
+            #[prop(skip_none)]
+            pub detail: Option<String>,
         }
 
         impl From<snapshot_engine::CrossPcAttentionItem> for CrossPcAttentionItem {
@@ -2290,6 +2293,7 @@ macro_rules! define_nsh_snapshot_engine {
                     title: item.title,
                     badge: item.badge,
                     tone: item.tone,
+                    detail: item.detail,
                 }
             }
         }

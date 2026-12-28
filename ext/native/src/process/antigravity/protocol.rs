@@ -271,45 +271,8 @@ fn acp_mcp_servers(board_mcp: Option<&BoardMcpEndpoint>) -> Value {
     }
 }
 
-pub(super) fn merge_eager_mcp_meta(params: &mut Value, board_mcp: Option<&BoardMcpEndpoint>) {
-    let Some(endpoint) = board_mcp else {
-        return;
-    };
-    let Some(params_obj) = params.as_object_mut() else {
-        return;
-    };
-    let meta = params_obj
-        .entry("_meta")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if !meta.is_object() {
-        *meta = Value::Object(serde_json::Map::new());
-    }
-    let ag = meta
-        .as_object_mut()
-        .expect("_meta is object")
-        .entry("antigravity")
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if !ag.is_object() {
-        *ag = Value::Object(serde_json::Map::new());
-    }
-    let server_name = endpoint.server_name();
-    let eager = ag
-        .as_object_mut()
-        .expect("_meta.antigravity is object")
-        .entry("eagerMcpServers")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if let Some(list) = eager.as_array_mut() {
-        if !list.iter().any(|item| item.as_str() == Some(server_name)) {
-            list.push(Value::String(server_name.to_owned()));
-        }
-    } else {
-        *eager = json!([server_name]);
-    }
-}
-
 pub(super) fn attach_board_mcp(params: &mut Value, board_mcp: Option<&BoardMcpEndpoint>) {
     params["mcpServers"] = acp_mcp_servers(board_mcp);
-    merge_eager_mcp_meta(params, board_mcp);
 }
 
 

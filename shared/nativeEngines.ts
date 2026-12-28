@@ -448,6 +448,7 @@ export type NativeCrossPcAttentionItem={
   title:string;
   badge:string;
   tone:string;
+  detail?:string|null;
 };
 
 export type NativeFederatedSessionSearchHit=NativeSessionSearchHit & {

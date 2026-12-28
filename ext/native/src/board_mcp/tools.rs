@@ -2,8 +2,8 @@
 //! and repository memory tools.
 
 use super::http::{
-    BoardTokenSpec, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, McpHttpReply, jsonrpc_err,
-    jsonrpc_ok,
+    BoardPrincipal, BoardTokenSpec, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, McpHttpReply,
+    jsonrpc_err, jsonrpc_ok,
 };
 use crate::{
     files,
@@ -660,14 +660,26 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
     }
 
     for tool in &mut tools {
-        if matches!(
-            tool["name"].as_str(),
-            Some("board_read" | "board_post" | "board_sleep")
-        ) {
+        if tool["name"]
+            .as_str()
+            .is_some_and(|name| should_always_load(&record.principal, name))
+        {
             tool["_meta"] = json!({ "antigravity/alwaysLoad": true });
         }
     }
     tools
+}
+
+fn should_always_load(principal: &BoardPrincipal, tool_name: &str) -> bool {
+    match principal {
+        BoardPrincipal::Coordinator => matches!(tool_name, "board_read" | "board_post"),
+        BoardPrincipal::Orchestrator => tool_name == "board_read",
+        BoardPrincipal::Worker { .. } => {
+            matches!(tool_name, "board_read" | "board_post" | "board_sleep")
+        }
+        BoardPrincipal::NativeChat => tool_name == "canvas_upsert",
+        BoardPrincipal::Observer { .. } => false,
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
