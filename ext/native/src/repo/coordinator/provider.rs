@@ -21,7 +21,7 @@ pub(super) struct Outcome {
     pub session_model: Option<Option<String>>,
     pub reply: Result<String>,
     pub recovery: Option<Recovery>,
-    pub context_usage: Option<Value>,
+    pub context_usage: Value,
 }
 
 #[derive(Default)]
@@ -29,7 +29,6 @@ pub(super) struct ObservedEvent {
     pub thread: Option<String>,
     pub session_model: Option<Option<String>>,
     pub session_title: Option<String>,
-    pub context_usage: Option<Value>,
     pub no_retry: bool,
 }
 
@@ -53,7 +52,6 @@ pub(super) fn observe_event(event: &Value, observed: &mut ObservedEvent) {
                 observed.session_title = Some(title.to_owned());
             }
         }
-        Some("context_usage") => observed.context_usage = Some(event.clone()),
         Some("usage_request") if event["correctionBytes"].is_u64() => observed.no_retry = true,
         Some("turn_status") if event["status"] == "interrupted" => observed.no_retry = true,
         _ => {}
@@ -149,7 +147,8 @@ pub(super) async fn invoke(
             },
         )
         .await;
-    on_event(&meter.finish(usage::outcome(&reply, cancel)));
+    let mut call = meter.finish(usage::outcome(&reply, cancel));
+    on_event(&call);
     let recovery = reply.as_ref().err().and_then(|error| {
         if cancel.is_cancelled() || observed.no_retry {
             return None;
@@ -165,7 +164,7 @@ pub(super) async fn invoke(
         session_model: observed.session_model,
         reply,
         recovery,
-        context_usage: observed.context_usage,
+        context_usage: call["contextUsage"].take(),
     }
 }
 

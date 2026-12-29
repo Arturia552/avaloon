@@ -94,7 +94,7 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
         handoff_section: "",
         context: &context,
     };
-    let model = coordinator_model_context(&input, None, context::ContextWindow::default());
+    let model = context::test_model_context(&input, None, context::ContextWindow::default());
     let sections = coordinator_sections(&input, &model);
     let rules = &sections.prefix_and_skills;
     assert!(rules.contains("readonly"));
@@ -140,7 +140,7 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
     assert!(!rules.contains("handoff 写接口与分工"));
     assert!(!rules.contains("在 handoff 写清边界"));
 
-    let delta = coordinator_model_context(
+    let delta = context::test_model_context(
         &input,
         Some(model.snapshot),
         context::ContextWindow::default(),
@@ -163,7 +163,7 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
         ..input.clone()
     };
     let history_model =
-        coordinator_model_context(&history_input, None, context::ContextWindow::default());
+        context::test_model_context(&history_input, None, context::ContextWindow::default());
     let history_sections = coordinator_sections(&history_input, &history_model);
     let history_rules = &history_sections.prefix_and_skills;
     assert!(history_rules.contains("forkFrom 默认填 null，仅在紧接针对性已完成或前置上游任务"));
@@ -176,7 +176,7 @@ fn coordinator_task_rules_cover_workspace_modes_mixing_and_board_source_of_truth
         ..input
     };
     let esc_model =
-        coordinator_model_context(&esc_input, None, context::ContextWindow::default());
+        context::test_model_context(&esc_input, None, context::ContextWindow::default());
     let esc_sections = coordinator_sections(&esc_input, &esc_model);
     assert!(esc_sections.prefix_and_skills.contains("受控公告板升级处理"));
     assert!(esc_sections.prefix_and_skills.contains("严禁返回 merge"));
@@ -244,5 +244,99 @@ fn worker_handoff_extract_prompt_and_schema_enforce_readonly_tool_free_strict_js
         assert!(prompt.contains("verifiedFacts"), "{ws:?}");
         assert!(prompt.contains("acceptanceStatus"), "{ws:?}");
         assert!(prompt.contains("dead ends"), "{ws:?}");
+    }
+}
+
+#[test]
+fn request_estimate_counts_rendered_system_schema_and_image_blocks_once() {
+    let schema = r#"{"type":"object"}"#;
+    let images = ["文件/图.png".to_owned()];
+    let codex = request_tokens("codex", None, "规则\n内容", Some(schema), &images);
+    assert_eq!(codex, 5 + schema.len() as u64 + 1_024);
+    assert_eq!(
+        request_tokens("codex", Some(" 规则 "), "内容", Some(schema), &images),
+        codex
+    );
+    assert_eq!(
+        request_tokens("antigravity", Some("规则"), "内容", Some(schema), &images),
+        4 + acp_schema_instruction(schema).chars().count() as u64 + 1_024
+    );
+    assert_eq!(
+        request_tokens(
+            "antigravity",
+            Some(COORDINATOR_SLIM_RESUME_HEADER),
+            "续",
+            Some(schema),
+            &[]
+        ),
+        COORDINATOR_SLIM_RESUME_HEADER.chars().count() as u64 + 1
+    );
+    assert_eq!(
+        request_tokens("codex", None, "附件：\n- a.txt", None, &[]),
+        11
+    );
+}
+
+#[test]
+fn worker_budget_keeps_current_inputs_and_checks_flat_split_and_fork_requests() {
+    let content = "原始要求".repeat(500);
+    let instruction = "本轮要求".repeat(500);
+    let message = json!({
+        "content":content, "taskInputs":[{"id":2, "instruction":instruction}],
+        "attachments":[{"sourceMessageId":2,"path":"work/data.txt"}]
+    });
+    let skills = [SkillReference::new("custom", "技能".repeat(500))];
+    let spec = json!({"key":"t", "title":"实现", "delivery":"完整交付"}).to_string();
+    let images = ["image.png".to_owned()];
+    for provider in ["codex", "antigravity"] {
+        for (mode, fork) in [
+            (WorkerSessionMode::Fresh, ""),
+            (WorkerSessionMode::Resume, ""),
+            (WorkerSessionMode::Fresh, "跨任务切换"),
+        ] {
+            let input = WorkerPrompt {
+                mode,
+                budget_mode: WorkerBudgetMode::Compact,
+                workspace: crate::repo::TaskWorkspace::Worktree,
+                nsh_restrictions: true,
+                skills: &skills,
+                handoff_section: "",
+                rollover_section: "",
+                cross_task_fork_section: fork,
+                pinned_memories: None,
+                board_context: None,
+                active_canvases: &[],
+                source_message: &message,
+                task_spec_json: &spec,
+            };
+            let (system, prompt, _) =
+                worker_invocation_prompt(provider, input.clone(), &images, None).unwrap();
+            assert_eq!(system.is_some(), provider == "antigravity");
+            assert!(
+                system
+                    .as_deref()
+                    .unwrap_or(&prompt)
+                    .contains(&skills[0].body)
+            );
+            assert!(prompt.contains(&instruction));
+            assert!(prompt.contains("work/data.txt"));
+            assert_eq!(prompt.contains(&content), mode == WorkerSessionMode::Fresh);
+            assert_eq!(
+                prompt.contains("完整交付"),
+                mode == WorkerSessionMode::Fresh
+            );
+            assert!(prompt.contains(fork));
+            let tokens = request_tokens(provider, system.as_deref(), &prompt, None, &images);
+            let exact = RequestBudget(tokens);
+            let mut long = input.clone();
+            long.handoff_section = "可裁剪交接";
+            let (_, fitted, _) =
+                worker_invocation_prompt(provider, long, &images, Some(exact)).unwrap();
+            assert_eq!(fitted, prompt);
+            let error =
+                worker_invocation_prompt(provider, input, &images, Some(RequestBudget(tokens - 1)))
+                    .unwrap_err();
+            assert!(error.to_string().contains("请求预算不足"));
+        }
     }
 }

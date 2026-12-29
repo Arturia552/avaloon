@@ -169,51 +169,42 @@ fn prune_superseded_context_usage(
     inserted_id: i64,
     event: &Value,
 ) -> Result<()> {
-    let new_has_snapshot = event["usageSnapshot"].is_object();
-    let new_is_usage_command = event["origin"].as_str() == Some("usage_command");
-    let new_turn_id = event["turnId"].as_str().filter(|id| !id.trim().is_empty());
-    // Keep context_usage isolated across rollover segments and protect interrupt usageSnapshots
-    // and non-command usage_update records from being overwritten by weaker updates.
+    if event["sampledAt"].as_i64().is_some_and(|at| at > now())
+        || (event["source"] != "unknown"
+            && (!event["used"].is_u64() || !event["size"].as_u64().is_some_and(|s| s > 0)))
+    {
+        return Ok(());
+    }
+    // Retain independent totals and interrupt snapshots when a window becomes unknown.
     db.prepare_cached(
         "DELETE FROM timeline
          WHERE requirement=?1 AND task IS ?2 AND attempt IS ?3
-           AND json_extract(event,'$.kind')='context_usage'
-           AND id < ?4
+           AND event->>'$.kind'='context_usage' AND id < ?4
            AND id > coalesce((
                SELECT max(r.id) FROM timeline r
                WHERE r.requirement=?1 AND r.task IS ?2 AND r.attempt IS ?3
-                 AND json_extract(r.event,'$.kind') IN ('worker_context_rollover','coordinator_context_rollover')
+                 AND r.event->>'$.kind' IN ('worker_context_rollover','coordinator_context_rollover','cross_task_fork_fallback')
                  AND r.id < ?4
            ), 0)
-           AND (NOT ?5 OR event->>'$.origin'='usage_command')
-           AND (
-               json_type(event,'$.usageSnapshot') IS NOT 'object'
-               OR (
-                   ?6
-                   AND (
-                       ?7 IS NULL
-                       OR event->>'$.turnId' IS NULL
-                       OR event->>'$.turnId' = ?7
-                   )
-               )
-           )",
+           AND event->>'$.provider' IS ?5 AND event->>'$.thread' IS ?6
+           AND event->>'$.turnId' IS ?7 AND event->>'$.model' IS ?8
+           AND event->>'$.origin' IS ?9 AND event->>'$.source' IS ?10
+           AND coalesce(event->>'$.sampledAt',0) <= ?11
+           AND (json_type(event,'$.usageSnapshot') IS NOT 'object' OR ?12)
+           AND (json_type(event,'$.threadTotal') IS NOT 'object' OR ?13)",
     )?
     .execute(params![
-        s,
-        t,
-        attempt,
-        inserted_id,
-        new_is_usage_command,
-        new_has_snapshot,
-        new_turn_id,
+        s, t, attempt, inserted_id, event["provider"].as_str(), event["thread"].as_str(),
+        event["turnId"].as_str(), event["model"].as_str(), event["origin"].as_str(),
+        event["source"].as_str(), event["sampledAt"].as_i64().unwrap_or(0),
+        event["usageSnapshot"].is_object(), event["threadTotal"].is_object(),
     ])?;
     Ok(())
 }
 
 #[derive(Default)]
 pub(super) struct ContextUsageTracker {
-    last_id: Option<i64>,
-    last_snapshot_turn: Option<Option<String>>,
+    latest: Value,
 }
 
 pub(super) fn persist_usage_capture(
@@ -242,41 +233,20 @@ pub(super) fn log_context_usage(
     e: &Value,
     tracker: &mut ContextUsageTracker,
 ) -> Result<()> {
-    db.prepare_cached("INSERT INTO timeline(requirement,task,attempt,at,event) VALUES(?,?,?,?,?)")?
-        .execute(params![s, t, attempt, now(), e])?;
-    let inserted_id = db.last_insert_rowid();
-    let new_has_snapshot = e["usageSnapshot"].is_object();
-    let new_is_usage_command = e["origin"].as_str() == Some("usage_command");
-    if new_has_snapshot && !new_is_usage_command {
-        let turn_key = e["turnId"].as_str().filter(|id| !id.trim().is_empty());
-        if let Some(prev_id) = tracker.last_id
-            && tracker
-                .last_snapshot_turn
-                .as_ref()
-                .is_some_and(|prev_turn| prev_turn.as_deref() == turn_key)
-        {
-            db.prepare_cached("DELETE FROM timeline WHERE id=?1")?
-                .execute([prev_id])?;
-        } else {
-            prune_superseded_context_usage(db, s, t, attempt, inserted_id, e)?;
-            tracker.last_snapshot_turn = Some(turn_key.map(str::to_owned));
-        }
-        tracker.last_id = Some(inserted_id);
-    } else if new_is_usage_command {
-        prune_superseded_context_usage(db, s, t, attempt, inserted_id, e)?;
-        tracker.last_snapshot_turn = None;
-    } else {
-        if let Some(prev) = tracker.last_id.replace(inserted_id) {
-            db.prepare_cached(
-                "DELETE FROM timeline WHERE id=?1
-                 AND json_type(event,'$.usageSnapshot') IS NOT 'object'",
-            )?
-            .execute([prev])?;
-        }
-        tracker.last_snapshot_turn = None;
+    let prev = &tracker.latest;
+    if crate::prompts::context::compatible_usage(prev, e)
+        && e["sampledAt"].as_i64() < prev["sampledAt"].as_i64()
+        && !e["usageSnapshot"].is_object()
+        && !e["threadTotal"].is_object()
+        && e["origin"] == prev["origin"]
+    {
+        return Ok(());
     }
+    log(db, s, t, attempt, e)?;
+    tracker.latest.clone_from(e);
     Ok(())
 }
+
 pub(super) fn log_agent_event(
     st: &State,
     root: &str,

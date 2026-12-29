@@ -1,3 +1,4 @@
+use crate::prompts::context::{compatible_usage, prefer_window, window_status};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -455,6 +456,9 @@ fn is_non_antigravity_usage(row: &Value) -> bool {
 }
 
 fn usage_covers_context(usage: &Value, ctx: &Value) -> bool {
+    if !compatible_usage(&usage["event"], &ctx["event"]) {
+        return false;
+    }
     let after_or_same = usage["id"]
         .as_i64()
         .zip(ctx["id"].as_i64())
@@ -462,10 +466,15 @@ fn usage_covers_context(usage: &Value, ctx: &Value) -> bool {
     if let Some(ctx_turn) = row_turn_key(ctx) {
         row_turn_key(usage) == Some(ctx_turn)
             || (usage["event"]["turnId"].is_null()
-                && is_non_antigravity_usage(usage)
-                && after_or_same)
+                && if is_non_antigravity_usage(usage) {
+                    after_or_same
+                } else {
+                    usage["event"]["thread"] == ctx_turn.0
+                })
     } else {
         after_or_same
+            || (ctx["event"]["thread"].is_string()
+                && ctx["event"]["thread"] == usage["event"]["thread"])
     }
 }
 
@@ -478,8 +487,7 @@ struct Attempt<'a> {
     analysis: Option<&'a Value>,
     /// Turn-scoped `context_usage` (excludes `/usage` refreshes).
     context: Option<&'a Value>,
-    /// Latest `context_usage` of any origin (including `/usage`) for display and `threadTotal`.
-    latest_context: Option<&'a Value>,
+    contexts: Vec<&'a Value>,
     /// Latest snapshot `context_usage` per distinct `(thread, turnId)` so earlier interrupted turns are not lost.
     snapshot_by_turn: HashMap<(&'a str, &'a str), &'a Value>,
     uncovered_snapshot_ids: HashSet<i64>,
@@ -516,13 +524,21 @@ impl<'a> Attempt<'a> {
                 }
             }
             Some("context_usage") => {
-                self.latest_context = Some(row);
+                self.contexts.push(row);
                 if !is_usage_command_context(row) {
-                    self.context = Some(row);
+                    if self
+                        .context
+                        .is_none_or(|prev| prefer_window(ev, &prev["event"]))
+                    {
+                        self.context = Some(row);
+                    }
                     if context_usage_snapshot(ev).is_some()
                         && let Some(turn_key) = row_turn_key(row)
                     {
-                        self.snapshot_by_turn.insert(turn_key, row);
+                        let prev = self.snapshot_by_turn.entry(turn_key).or_insert(row);
+                        if prefer_window(ev, &prev["event"]) {
+                            *prev = row;
+                        }
                     }
                 }
             }
@@ -631,6 +647,11 @@ impl<'a> Attempt<'a> {
             && ctx["id"] == row["id"]
             && self.context_covering_usage.is_none()
         {
+            if context_usage_snapshot(&ctx["event"]).is_none()
+                && row_turn_key(ctx).is_some_and(|key| self.snapshot_by_turn.contains_key(&key))
+            {
+                return None;
+            }
             return Some(if context_usage_snapshot(&ctx["event"]).is_some() {
                 RecordSource::ContextSnapshot
             } else {
@@ -683,28 +704,88 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    fn context_for(&self, anchor: &Value, commands: bool) -> Option<&'a Value> {
+        let mut selected = None;
+        for &row in &self.contexts {
+            let event = &row["event"];
+            if !compatible_usage(anchor, event)
+                || (!commands && is_usage_command_context(row) && event["source"] != "unknown")
+            {
+                continue;
+            }
+            if selected.is_none_or(|prev: &Value| prefer_window(event, &prev["event"])) {
+                selected = Some(row);
+            }
+        }
+        selected
+    }
+
+    fn total_for(&self, anchor: &Value) -> Option<Value> {
+        self.contexts
+            .iter()
+            .map(|row| &row["event"])
+            .filter(|ev| has_thread_total(ev) && compatible_usage(anchor, ev))
+            .max_by_key(|ev| ev["sampledAt"].as_i64())
+            .and_then(thread_total_snapshot)
+    }
+
+    fn final_usage(&self) -> (Option<Value>, Option<Value>) {
+        if let Some(row) = self.call.or(self.analysis) {
+            let ev = &row["event"];
+            let ctx = ev
+                .get("contextUsage")
+                .or_else(|| self.context_for(ev, true).map(|r| &r["event"]));
+            return (
+                ctx.and_then(|sample| context_usage(sample, ev["provider"].as_str())),
+                thread_total_snapshot(ev).or_else(|| {
+                    ctx.filter(|c| c.is_object())
+                        .and_then(thread_total_snapshot)
+                }),
+            );
+        }
+        let usage = self.non_aux_usages.last().map(|r| &r["event"]);
+        let turn = self.turn.map(|r| &r["event"]);
+        let anchor = usage
+            .filter(|u| {
+                turn.is_none_or(|t| {
+                    compatible_usage(u, t) && (!t["turnId"].is_string() || u["turnId"].is_string())
+                })
+            })
+            .or(turn)
+            .unwrap_or(&Value::Null);
+        let selected = self.context_for(anchor, true);
+        let context = selected.and_then(|r| context_usage(&r["event"], r["provider"].as_str()));
+        let total = usage
+            .filter(|u| compatible_usage(u, anchor))
+            .and_then(thread_total_snapshot)
+            .or_else(|| selected.and_then(|row| self.total_for(&row["event"])));
+        (context, total)
+    }
+
     fn fallback_context_row(
         &self,
         row: &Value,
         classified: RecordSource,
         include_usage_command: bool,
     ) -> Option<&'a Value> {
-        if matches!(classified, RecordSource::Usage { .. }) {
-            if self
-                .context_covering_usage
-                .is_some_and(|u| u["id"] == row["id"])
-            {
-                return self.context;
-            }
-            if include_usage_command
-                && self.context.is_none()
-                && self.non_aux_usages.last().is_some_and(|u| u["id"] == row["id"])
-            {
-                return self.latest_context;
-            }
-            return None;
-        }
         let e = &row["event"];
+        if matches!(classified, RecordSource::Usage { .. }) {
+            if is_auxiliary_usage(row) {
+                return None;
+            }
+            let ctx = self.context_for(e, include_usage_command)?;
+            return (row_turn_key(row).is_some() && row_turn_key(row) == row_turn_key(ctx)
+                || self
+                    .context_covering_usage
+                    .is_some_and(|u| u["id"] == row["id"])
+                || (include_usage_command
+                    && is_usage_command_context(ctx)
+                    && self
+                        .non_aux_usages
+                        .last()
+                        .is_some_and(|u| u["id"] == row["id"])))
+            .then_some(ctx);
+        }
         if (include_usage_command && classified == RecordSource::Missing)
             || e["kind"] == "turn_status"
             || (matches!(classified, RecordSource::CoordinatorCall { .. })
@@ -713,27 +794,30 @@ impl<'a> Attempt<'a> {
         {
             return None;
         }
-        if include_usage_command {
-            self.latest_context
-        } else {
-            self.context
-        }
+        self.context_for(e, include_usage_command)
     }
 }
 
-fn has_context_usage(event: &Value) -> bool {
-    event["used"].is_u64() && event["size"].as_u64().is_some_and(|n| n > 0)
-}
-
 fn context_usage(event: &Value, provider: Option<&str>) -> Option<Value> {
+    if event["source"] == "unknown" {
+        return None;
+    }
     let used = event["used"].as_u64()?;
     let size = event["size"].as_u64().filter(|n| *n > 0)?;
+    let provider = event["provider"].as_str().or(provider);
     let source = event["source"].as_str().or(match provider {
         Some("codex") => Some("estimated"),
         Some("antigravity") => Some("reported"),
         _ => None,
     });
-    Some(json!({"used":used,"size":size,"source":source}))
+    let mut out = json!({"used":used,"size":size,"source":source,"provider":provider,
+        "status":window_status(event, crate::state::now())});
+    for key in ["origin", "thread", "turnId", "model", "sampledAt"] {
+        if !event[key].is_null() {
+            out[key] = event[key].clone();
+        }
+    }
+    Some(out)
 }
 
 fn groups<K>(map: BTreeMap<K, Totals>, key: impl Fn(K) -> Value) -> Vec<Value> {
@@ -975,15 +1059,13 @@ struct TimelineEntry<'a> {
     thread_total: Option<Value>,
 }
 
-type RunEntry = (Totals, Option<Value>, Option<Value>);
-
 struct SampleCollector<'a> {
     task_workspaces: &'a HashMap<String, &'static str>,
     origin: i64,
     summary: Totals,
     roles: BTreeMap<&'static str, Totals>,
     tasks: BTreeMap<&'a str, Totals>,
-    runs: BTreeMap<(&'static str, Option<&'a str>, Option<&'a str>), RunEntry>,
+    runs: BTreeMap<(&'static str, Option<&'a str>, Option<&'a str>), Totals>,
     models: BTreeMap<(Option<&'a str>, Option<&'a str>), Totals>,
     workspace_buckets: BTreeMap<&'static str, ModelBucket<'a>>,
     timeline: Vec<Value>,
@@ -1006,7 +1088,7 @@ impl<'a> SampleCollector<'a> {
 
     fn record(&mut self, entry: TimelineEntry<'a>) {
         let sample = entry.normalized.sample;
-        let (run_totals, latest_context, latest_thread_total) = self
+        let run_totals = self
             .runs
             .entry((entry.role, entry.task, entry.attempt))
             .or_default();
@@ -1048,12 +1130,6 @@ impl<'a> SampleCollector<'a> {
             "contextUsage": entry.context,
             "threadTotal": entry.thread_total
         })));
-        if entry.context.is_some() {
-            *latest_context = entry.context;
-        }
-        if entry.thread_total.is_some() {
-            *latest_thread_total = entry.thread_total;
-        }
     }
 }
 
@@ -1064,14 +1140,11 @@ pub(super) fn collect(
     builds: &HashSet<String>,
     origin: i64,
 ) -> TokenCollection {
-    type AttemptMeta<'a> = (Option<(&'a Value, Option<&'a str>)>, Option<&'a Value>);
-
     let mut attempt_segments: HashMap<(Option<&str>, Option<&str>), (usize, Option<RolloverTrigger>)> =
         HashMap::new();
     let mut fork_active_by_attempt: HashMap<(Option<&str>, Option<&str>), bool> = HashMap::new();
     let mut attempts_with_coord_rollover: HashSet<(Option<&str>, Option<&str>)> = HashSet::new();
     let mut attempts_with_inline_records: HashSet<(Option<&str>, Option<&str>)> = HashSet::new();
-    let mut attempt_meta: HashMap<(Option<&str>, Option<&str>), AttemptMeta<'_>> = HashMap::new();
     let mut row_segments: Vec<RowSegment> = Vec::with_capacity(rows.len());
     let mut attempts = HashMap::<(Option<&str>, Option<&str>, usize), Attempt>::new();
     let mut fork_count = 0_usize;
@@ -1080,29 +1153,6 @@ pub(super) fn collect(
         let k = key(row);
         let ev = &row["event"];
         let kind = ev["kind"].as_str();
-        if !(kind == Some("usage") && is_auxiliary_usage(row)) {
-            let ctx_src = if kind == Some("context_usage") {
-                ev
-            } else {
-                &ev["contextUsage"]
-            };
-            let ctx_ref = has_context_usage(ctx_src)
-                .then(|| (ctx_src, ev["provider"].as_str().or(row["provider"].as_str())));
-            let tt_ref = if has_thread_total(ev) {
-                Some(ev)
-            } else {
-                ev.get("tokens").filter(|t| has_thread_total(t))
-            };
-            if ctx_ref.is_some() || tt_ref.is_some() {
-                let entry = attempt_meta.entry(k).or_default();
-                if ctx_ref.is_some() {
-                    entry.0 = ctx_ref;
-                }
-                if tt_ref.is_some() {
-                    entry.1 = tt_ref;
-                }
-            }
-        }
         if matches!(
             kind,
             Some("worker_context_rollover" | "coordinator_context_rollover")
@@ -1132,6 +1182,15 @@ pub(super) fn collect(
             fork_active_by_attempt.insert(k, true);
         } else if kind == Some("cross_task_fork_fallback") {
             fork_active_by_attempt.insert(k, false);
+            let state = attempt_segments.entry(k).or_default();
+            state.0 += 1;
+            state.1 = None;
+            row_segments.push(RowSegment {
+                seg: state.0,
+                rollover_trigger: None,
+                fork_active: false,
+            });
+            continue;
         }
         let seg = attempt_segments.get(&k).copied().unwrap_or((0, None));
         let fork_active = fork_active_by_attempt.get(&k).copied().unwrap_or(false);
@@ -1314,7 +1373,8 @@ pub(super) fn collect(
             _ => e,
         };
         let event_context = if e["kind"] == "context_usage" {
-            context_usage(e, provider)
+            run.context_for(e, false)
+                .and_then(|ctx| context_usage(&ctx["event"], provider))
         } else {
             context_usage(&e["contextUsage"], provider)
         };
@@ -1366,7 +1426,7 @@ pub(super) fn collect(
             .or(usage_cmd_context)
             .or_else(|| associated_ctx_row.and_then(|ctx| context_usage(&ctx["event"], provider)));
         let thread_total = thread_total_snapshot(e)
-            .or_else(|| associated_ctx_row.and_then(|ctx| thread_total_snapshot(&ctx["event"])));
+            .or_else(|| associated_ctx_row.and_then(|ctx| run.total_for(&ctx["event"])));
         let token_source = if classified.is_snapshot() {
             Some("thread_delta_snapshot")
         } else {
@@ -1442,14 +1502,11 @@ pub(super) fn collect(
             "summary":summary_fields,
             "byRole":groups(collector.roles, |role| json!({"role":role})),
             "byTask":groups(collector.tasks, |id| json!({"taskId":id,"taskTitle":titles.get(id),"workspace":task_workspaces.get(id).copied()})),
-            "byAttempt":collector.runs.into_iter().map(|((role, task, attempt), (totals, context, thread_total))| {
-                let meta = attempt_meta.get(&(task, attempt));
-                let final_context = meta
-                    .and_then(|(c, _)| c.and_then(|(ev, prov)| context_usage(ev, prov)))
-                    .or(context);
-                let final_thread_total = meta
-                    .and_then(|(_, t)| t.and_then(thread_total_snapshot))
-                    .or(thread_total);
+            "byAttempt":collector.runs.into_iter().map(|((role, task, attempt), totals)| {
+                let seg = attempt_segments.get(&(task, attempt)).map_or(0, |s| s.0);
+                let (final_context, final_thread_total) = attempts.get(&(task, attempt, seg))
+                    .filter(|state| state.call.is_some() || !attempts_with_call.contains(&(task, attempt)))
+                    .map(Attempt::final_usage).unwrap_or_default();
                 totals.fields(json!({
                     "role":role,
                     "taskId":task,
@@ -1507,6 +1564,123 @@ mod tests {
             "model": model,
             "event": event
         })
+    }
+
+    #[test]
+    fn by_attempt_uses_final_segment_and_keeps_spend_across_boundaries() {
+        let worker = |id, event| {
+            row(
+                id,
+                Some("task"),
+                Some("a"),
+                id,
+                Some("antigravity"),
+                None,
+                event,
+            )
+        };
+        for kind in ["cross_task_fork_fallback", "worker_context_rollover"] {
+            let mut rows = vec![
+                worker(
+                    1,
+                    json!({"kind":"context_usage","used":90,"size":100,
+                    "threadTotal":{"total":800},"origin":"usage_update"}),
+                ),
+                worker(2, json!({"kind":"usage","total":4})),
+                worker(3, json!({"kind":kind})),
+                worker(4, json!({"kind":"usage","thread":"new","total":5})),
+            ];
+            let read = |rows: &[Value]| collect(rows, &HashMap::new(), &HashSet::new(), 1);
+            let tokens = read(&rows);
+            let current = &tokens["breakdown"]["byAttempt"][0];
+            assert_eq!(current["total"], 9);
+            assert!(current["contextUsage"].is_null());
+            assert!(current["threadTotal"].is_null());
+            assert!(tokens["breakdown"]["timeline"][1]["contextUsage"].is_null());
+            rows.push(worker(5,json!({"kind":"context_usage","provider":"antigravity",
+                "origin":"usage_update","source":"reported","thread":"new","sampledAt":20,"used":0,"size":100})));
+            rows.push(worker(6,json!({"kind":"context_usage","provider":"antigravity",
+                "origin":"usage_command","source":"reported","thread":"new","sampledAt":30,"used":60,
+                "size":100,"threadTotal":{"total":1000}})));
+            rows.push(worker(
+                7,
+                json!({"kind":"context_usage","provider":"antigravity","thread":"new",
+                "source":"unknown","sampledAt":10}),
+            ));
+            let tokens = read(&rows);
+            for item in [
+                &tokens["breakdown"]["byAttempt"][0],
+                &tokens["breakdown"]["timeline"][1],
+            ] {
+                assert_eq!(item["contextUsage"]["used"], 0);
+                assert_eq!(item["contextUsage"]["origin"], "usage_update");
+                assert_eq!(item["contextUsage"]["status"], "expired");
+                assert_eq!(item["threadTotal"]["total"], 1000);
+            }
+            assert_eq!(tokens["total"], 9);
+        }
+    }
+
+    #[test]
+    fn invalidation_retains_only_the_interrupted_turn_spend_and_total() {
+        let worker = |id, event| row(id, Some("task"), Some("a"), id, Some("codex"), None, event);
+        let rows = [
+            worker(
+                1,
+                json!({"kind":"context_usage","provider":"codex","thread":"t","turnId":"u",
+                "source":"estimated","origin":"thread_token_usage","sampledAt":1,"used":90,"size":100,
+                "threadTotal":{"total":900},"usageSnapshot":{"total":8,"input":7,"output":1}}),
+            ),
+            worker(
+                2,
+                json!({"kind":"context_usage","provider":"codex","thread":"t","turnId":"u",
+                "source":"unknown","origin":"thread_token_usage","sampledAt":2}),
+            ),
+        ];
+        let tokens = collect(&rows, &HashMap::new(), &HashSet::new(), 1);
+        let breakdown = &tokens["breakdown"];
+        assert_eq!(breakdown["timeline"].as_array().unwrap().len(), 1);
+        for item in [&breakdown["timeline"][0], &breakdown["byAttempt"][0]] {
+            assert!(item["contextUsage"].is_null());
+            assert_eq!(item["threadTotal"]["total"], 900);
+            assert_eq!(item["total"], 8);
+        }
+    }
+
+    #[test]
+    fn repair_missing_window_does_not_reuse_legacy_decision() {
+        let rows = [
+            row(
+                1,
+                None,
+                Some("a"),
+                1,
+                None,
+                None,
+                json!({"kind":"coordinator_call","purpose":"decision",
+                "provider":"antigravity","contextUsage":{"used":33,"size":100},"total":5}),
+            ),
+            row(
+                2,
+                None,
+                Some("a"),
+                2,
+                None,
+                None,
+                json!({"kind":"coordinator_call","purpose":"repair",
+                "provider":"antigravity","contextUsage":null,"total":2}),
+            ),
+        ];
+        let tokens = collect(&rows, &HashMap::new(), &HashSet::new(), 1);
+        let breakdown = &tokens["breakdown"];
+        assert_eq!(breakdown["timeline"][0]["contextUsage"]["used"], 33);
+        assert_eq!(
+            breakdown["timeline"][0]["contextUsage"]["status"],
+            "unknown"
+        );
+        assert!(breakdown["timeline"][1]["contextUsage"].is_null());
+        assert!(breakdown["byAttempt"][0]["contextUsage"].is_null());
+        assert_eq!(tokens["total"], 7);
     }
 
     #[test]

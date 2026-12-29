@@ -338,7 +338,11 @@ impl Client {
             .await;
     }
 
-    pub(super) async fn read_terminal(&self, thread: &str, id: &str) -> Option<&'static str> {
+    pub(super) async fn read_terminal(
+        &self,
+        thread: &str,
+        id: &str,
+    ) -> Option<(&'static str, Value)> {
         let reply = self
             .request(
                 "thread/read",
@@ -546,12 +550,15 @@ impl Client {
                         silence_sleep.as_mut().reset(deadline);
                         silence_armed = true;
                     }
-                    if let Some(reply) = turn.notify(&message.method, &message.params, emit) {
+                    if let Some(reply) =
+                        turn.notify_at(&message.method, &message.params, message.received_at, emit)
+                    {
                         return reply;
                     }
                 }
             }
         };
+        let mut polled_error = Value::Null;
         let status = {
             let interrupt = self.interrupt(thread, id, &mut events, &mut turn, emit);
             tokio::pin!(interrupt);
@@ -567,7 +574,8 @@ impl Client {
                     // Keep the original RPC and event stream alive during the recheck.
                     let poll = async {
                         loop {
-                            if let Some(status) = self.read_terminal(thread, id).await {
+                            if let Some((status, error)) = self.read_terminal(thread, id).await {
+                                polled_error = error;
                                 return Some(status);
                             }
                             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -590,6 +598,7 @@ impl Client {
                 .draining = true;
             self.0.lifecycle_notify.notify_one();
         }
+        turn.observe_failure(&polled_error);
         turn.finish(status.unwrap_or("unknown"), emit);
         match stop_reason {
             TurnStopReason::Cancelled => {
@@ -659,13 +668,17 @@ impl Client {
             }
             match message.method.as_str() {
                 "thread/tokenUsage/updated" | "item/commandExecution/outputDelta" => {
-                    turn.notify(&message.method, &message.params, emit);
+                    turn.notify_at(&message.method, &message.params, message.received_at, emit);
                 }
                 "item/completed" if message.params["item"]["type"] == "commandExecution" => {
                     turn.notify(&message.method, &message.params, emit);
                 }
+                "error" if message.params["willRetry"] != true => {
+                    turn.observe_failure(&message.params["error"]);
+                }
                 "turn/completed" => {
                     if let Some(status) = terminal_status(&message.params["turn"], thread, id) {
+                        turn.observe_failure(&message.params["turn"]["error"]);
                         return Some(status);
                     }
                 }
@@ -857,7 +870,9 @@ impl Client {
                         }
                         partial.observe(&message.method, &message.params);
                     }
-                    if let Some(reply) = turn.notify(&message.method, &message.params, emit) {
+                    if let Some(reply) =
+                        turn.notify_at(&message.method, &message.params, message.received_at, emit)
+                    {
                         return reply.map(|reply| NativeTurnOutcome::Completed {
                             reply,
                             message_id: None,
@@ -1008,7 +1023,15 @@ impl Client {
                     }
                     match message.method.as_str() {
                         "thread/tokenUsage/updated" => {
-                            turn.notify(&message.method, &message.params, emit);
+                            turn.notify_at(
+                                &message.method,
+                                &message.params,
+                                message.received_at,
+                                emit,
+                            );
+                        }
+                        "error" if message.params["willRetry"] != true => {
+                            turn.observe_failure(&message.params["error"]);
                         }
                         "item/agentMessage/delta" => {
                             partial.observe(&message.method, &message.params);
@@ -1026,6 +1049,7 @@ impl Client {
                             if let Some(status) =
                                 terminal_status(&message.params["turn"], thread, id)
                             {
+                                turn.observe_failure(&message.params["turn"]["error"]);
                                 partial.observe_turn_completed(
                                     thread,
                                     id,
@@ -1184,6 +1208,7 @@ impl Client {
             let message = Message {
                 method: method.into(),
                 params: value["params"].take(),
+                received_at: crate::state::now(),
             };
             if let Some(id) = value.get("id") {
                 if !id.is_string() && !id.is_i64() && !id.is_u64() {

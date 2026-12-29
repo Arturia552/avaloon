@@ -35,9 +35,9 @@ use crate::{
     board_mcp::BoardTokenSpec,
     process::{AgentSession, Cancellation, CodexPolicy, Invocation, NativeTurnControl},
     prompts::{
-        CoordinatorPrompt,
+        CoordinatorPrompt, RequestBudget,
         context::{ContextSnapshot, ContextWindow},
-        coordinator_model_context,
+        coordinator_model_context, request_tokens,
     },
     state::NativeInterruptTarget,
 };
@@ -1014,10 +1014,10 @@ impl Analysis {
 
     #[cfg(test)]
     fn prepare(&mut self, recovery: Option<provider::Recovery>) -> Result<Prepared> {
-        match self.prepare_step(recovery, true)? {
+        match self.prepare_step(recovery, None)? {
             PrepareStep::Ready(prepared) => Ok(prepared),
             PrepareStep::RebuildCapsule(_) => {
-                unreachable!("capsule_rebuilt=true never requests RebuildCapsule")
+                unreachable!("test preparation requires a ready request")
             }
         }
     }
@@ -1025,7 +1025,7 @@ impl Analysis {
     fn prepare_step(
         &mut self,
         recovery: Option<provider::Recovery>,
-        capsule_rebuilt: bool,
+        rebuilt_budget: Option<RequestBudget>,
     ) -> Result<PrepareStep> {
         let st = &self.st;
         let s = &self.session;
@@ -1112,7 +1112,7 @@ impl Analysis {
         } else {
             String::new()
         };
-        let (lead, mut session, confirmed, prev_wm) = st.read(|db| {
+        let (lead, session, confirmed, prev_wm) = st.read(|db| {
             let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
             if recovery.is_some() || self.kind.is_board_escalation() {
                 return Ok((
@@ -1137,14 +1137,12 @@ impl Analysis {
             context: &context,
         };
         let protocol = DecisionProtocol::new(&input)?;
-        let window = if recovery == Some(provider::Recovery::Compact) {
-            ContextWindow {
-                size: 16_000,
-                used: 0,
-            }
-        } else {
-            session.window()
-        };
+        let window = session.window();
+        let budget = RequestBudget::for_turn(
+            window,
+            rebuilt_budget,
+            recovery == Some(provider::Recovery::Compact),
+        );
         let confirmed_message_id = confirmed
             .as_ref()
             .map_or(0, ContextSnapshot::max_message_id);
@@ -1160,13 +1158,16 @@ impl Analysis {
         let seen_observation_ids = confirmed
             .as_ref()
             .map_or_else(Vec::new, ContextSnapshot::seen_observation_ids);
-        let model = coordinator_model_context(&input, confirmed, window);
-        if model.rebuild
-            && !capsule_rebuilt
-            && recovery.is_none()
-            && !self.kind.is_board_escalation()
-            && session.thread.is_some()
-        {
+        let model = coordinator_model_context(
+            &input,
+            confirmed,
+            window,
+            budget,
+            &lead.provider,
+            &protocol.schema,
+            &images,
+        )?;
+        if model.rebuild {
             let allow_llm_extract = session.allows_hot_capsule_extract(crate::state::now());
             if allow_llm_extract {
                 let gate = st.gate("session", s);
@@ -1192,9 +1193,6 @@ impl Analysis {
                 seen_capsule_version,
                 seen_observation_ids,
             })));
-        }
-        if model.rebuild {
-            session = Session::default();
         }
         log::debug!("协调员上下文字符数 {:?}", model.lengths());
         let (system_prompt, prompt, prompt_bytes) = model.invocation_prompt(&lead.provider, &input);
@@ -1318,6 +1316,27 @@ impl Analysis {
                     false,
                 ),
             };
+        let tokens = request_tokens(&lead.provider, system_prompt, prompt, schema, images);
+        let budget = match target {
+            // Repair runs before the first commit has copied the lead into Session.
+            AskSession::Main(_) => RequestBudget::for_window(ContextWindow::read(
+                &self.provider_session.usage,
+                &lead.provider,
+                self.provider_session.thread.as_deref(),
+                lead.model.as_deref(),
+                crate::state::now(),
+            )),
+            AskSession::Capsule { hot_session, .. } => {
+                let window = hot_session.window();
+                // Hot extraction runs above 75%, using the separate 92% headroom policy.
+                ensure!(
+                    window.allows_hot_capsule_extract(),
+                    "热提取窗口已失效或余量不足"
+                );
+                RequestBudget(window.size.saturating_sub(window.used))
+            }
+        };
+        budget.check(tokens)?;
         let (board_endpoint, _board_guard) = match board_token_spec {
             Some(spec) => {
                 let (endpoint, guard) = self.st.register_board_token(spec)?;
@@ -1463,9 +1482,7 @@ impl Analysis {
             if let Some(model) = outcome.session_model.take() {
                 self.provider_session.observed_session_model = Some(model);
             }
-            if let Some(usage) = outcome.context_usage.take() {
-                self.provider_session.usage = usage;
-            }
+            self.provider_session.usage = outcome.context_usage.take();
         }
         ensure!(!cancel.is_cancelled() && !self.cancel.is_cancelled(), "已停止");
         Ok(outcome)

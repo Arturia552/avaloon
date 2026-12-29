@@ -276,10 +276,21 @@ pub(super) fn attach_board_mcp(params: &mut Value, board_mcp: Option<&BoardMcpEn
 }
 
 
-pub(super) fn parse_context_usage(update: &Value) -> Option<(u64, u64)> {
+#[derive(Clone, Copy)]
+pub(super) struct ContextUsage {
+    pub(super) used: u64,
+    pub(super) size: u64,
+    pub(super) sampled_at: i64,
+}
+
+pub(super) fn parse_context_usage(update: &Value, sampled_at: i64) -> Option<ContextUsage> {
     let used = update["used"].as_u64()?;
     let size = update["size"].as_u64().filter(|&size| size > 0)?;
-    Some((used, size))
+    Some(ContextUsage {
+        used,
+        size,
+        sampled_at,
+    })
 }
 
 fn quota_reset_time(raw: &str) -> Option<jiff::Timestamp> {
@@ -460,9 +471,6 @@ pub(super) fn parse_usage_report(text: &str) -> Result<Value> {
         }
     }
 
-    let quota_lines = quota_lines.context("Antigravity /usage 响应无效")?;
-    ensure!(!quota_lines.is_empty(), "Antigravity 账号额度不可用");
-
     let mut data = json!({});
     for line in session_lines.into_iter().flatten() {
         if let Some(context) = line.strip_prefix("- Context: ")
@@ -472,6 +480,7 @@ pub(super) fn parse_usage_report(text: &str) -> Result<Value> {
                 .split_whitespace()
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
+            && size > 0
         {
             data["context"] = json!({"used": used, "size": size});
         }
@@ -485,6 +494,17 @@ pub(super) fn parse_usage_report(text: &str) -> Result<Value> {
         }
     }
 
+    let quota = parse_quota_lines(quota_lines.unwrap_or_default());
+    if !data["context"].is_object() && !data["threadTotal"].is_object() {
+        return quota;
+    }
+    if let Ok(Value::Object(fields)) = quota {
+        data.as_object_mut().expect("session report").extend(fields);
+    }
+    Ok(data)
+}
+
+fn parse_quota_lines(quota_lines: Vec<&str>) -> Result<Value> {
     let mut groups = Vec::new();
     let mut notes = Vec::new();
     for line in quota_lines {
@@ -533,7 +553,7 @@ pub(super) fn parse_usage_report(text: &str) -> Result<Value> {
         !groups.is_empty() || !notes.is_empty(),
         "Antigravity 账号额度不可用"
     );
-    data["groups"] = Value::Array(groups);
+    let mut data = json!({"groups": groups});
     if !notes.is_empty() {
         data["description"] = Value::String(notes.join("; "));
     }
@@ -856,21 +876,24 @@ pub(super) fn parse_session_title(update: &Value) -> Option<String> {
 
 pub(super) fn emit_context_usage(
     emit: &mut impl FnMut(Value),
-    last_usage: &mut Option<(u64, u64)>,
-    used: u64,
-    size: u64,
+    sample: Option<ContextUsage>,
+    origin: &str,
+    thread_total: &Value,
 ) {
-    if size == 0 || *last_usage == Some((used, size)) {
-        return;
+    let mut event = json!({"kind": "context_usage", "origin": origin});
+    if let Some(sample) = sample {
+        event["used"] = json!(sample.used);
+        event["size"] = json!(sample.size);
+        event["source"] = json!("reported");
+        event["sampledAt"] = json!(sample.sampled_at);
+    } else {
+        event["source"] = json!("unknown");
+        event["sampledAt"] = json!(crate::state::now());
     }
-    *last_usage = Some((used, size));
-    emit(json!({
-        "kind": "context_usage",
-        "used": used,
-        "size": size,
-        "source": "reported",
-        "origin": "usage_update",
-    }));
+    if thread_total.is_object() {
+        event["threadTotal"] = thread_total.clone();
+    }
+    emit(event);
 }
 
 pub(super) fn emit_session_title(

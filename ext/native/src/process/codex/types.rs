@@ -109,6 +109,7 @@ pub enum Route {
 pub struct Message {
     pub method: String,
     pub params: Value,
+    pub(super) received_at: i64,
 }
 
 impl Message {

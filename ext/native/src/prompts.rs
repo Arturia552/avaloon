@@ -51,9 +51,9 @@ use rules::{
 
 #[allow(unused_imports)]
 pub(crate) use truncate::{
-    SkillReference, SplitPrompt, budget_prior_verification_logs,
+    RequestBudget, SkillReference, SplitPrompt, budget_prior_verification_logs,
     compact_verification_diagnostics_vec, compact_verification_summary,
-    extract_verification_key_tail, take_suffix_chars, truncate_chars_counted,
+    extract_verification_key_tail, request_tokens, take_suffix_chars, truncate_chars_counted,
     truncate_head_tail_counted, truncate_history_messages, truncate_verification_log,
     truncate_verification_logs,
 };

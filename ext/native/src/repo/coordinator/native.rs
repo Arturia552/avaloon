@@ -18,8 +18,8 @@ use crate::{
     },
     prompts::{
         HISTORY_MESSAGE_MAX_CHARS, HISTORY_MESSAGES_TOTAL_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
-        format_canvas_index_line, format_memory_item_line, truncate_chars_counted,
-        truncate_history_messages,
+        RequestBudget, format_canvas_index_line, format_memory_item_line, request_tokens,
+        truncate_chars_counted, truncate_history_messages,
     },
     repo::AnalysisKind,
     state::{NativeInterruptTarget, one, rows},
@@ -540,7 +540,7 @@ pub(super) fn build_native_fallback_prompt_with_canvases(
     current_prompt: String,
     compact: bool,
 ) -> (String, bool) {
-    build_native_fallback_prompt_full(
+    let (prompt, history, _) = build_native_fallback_prompt_full(
         repo_memory,
         active_canvases,
         None,
@@ -550,7 +550,9 @@ pub(super) fn build_native_fallback_prompt_with_canvases(
         completed_tasks,
         current_prompt,
         compact,
-    )
+        u64::MAX,
+    );
+    (prompt, history)
 }
 
 #[expect(
@@ -567,7 +569,8 @@ fn build_native_fallback_prompt_full(
     completed_tasks: &[Value],
     current_prompt: String,
     compact: bool,
-) -> (String, bool) {
+    mut remaining: u64,
+) -> (String, bool, bool) {
     let wm_message_id = session_capsule.map_or(0, |rec| rec.watermarks.message_id);
     let wm_timeline_id = session_capsule.map_or(0, |rec| rec.watermarks.timeline_id);
     if wm_message_id > 0 {
@@ -622,43 +625,60 @@ fn build_native_fallback_prompt_full(
         }
     }
     truncate_history_messages(&mut history, None, per_message, latest_lead, total_budget);
-    let mut sections = Vec::new();
-    if let Some(memory_block) = format_native_repo_memory(repo_memory) {
-        sections.push(memory_block);
+    let capsule = session_capsule.map(|record| format_native_capsule(record, compact));
+    let mut has_section = !current_prompt.is_empty();
+    for block in [capsule.as_ref(), constraints_block.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        remaining =
+            remaining.saturating_sub(block.chars().count() as u64 + 2 * u64::from(has_section));
+        has_section = true;
     }
-    if let Some(canvas_block) = format_native_canvas_index(active_canvases) {
-        sections.push(canvas_block);
-    }
-    let mut has_history = false;
-    if let Some(anchor_block) = anchor_block {
-        has_history = true;
-        sections.push(anchor_block);
-    }
-    if let Some(record) = session_capsule {
-        has_history = true;
-        sections.push(format_native_capsule(record, compact));
-    }
-    if let Some(constraints_block) = constraints_block {
-        has_history = true;
-        sections.push(constraints_block);
-    }
-    if let Some(history_block) = format_native_history(&history) {
-        has_history = true;
-        sections.push(history_block);
-    }
-    if let Some(tasks_block) = format_native_completed_tasks(
+    let mut fits = |block: &String| {
+        let cost = block.chars().count() as u64 + 2 * u64::from(has_section);
+        if cost > remaining {
+            return false;
+        }
+        remaining -= cost;
+        has_section = true;
+        true
+    };
+    let standalone_anchor = compact && history.is_empty() && completed_tasks.is_empty();
+    let memory = format_native_repo_memory(repo_memory).filter(&mut fits);
+    let history = format_native_history(&history).filter(&mut fits);
+    let tasks = format_native_completed_tasks(
         completed_tasks,
         compact,
         wm_timeline_id,
         tasks_budget_override,
-    ) {
-        has_history = true;
-        sections.push(tasks_block);
-    }
-    if !current_prompt.is_empty() {
-        sections.push(current_prompt);
-    }
-    (sections.join("\n\n"), has_history)
+    )
+    .filter(&mut fits);
+    let has_history =
+        capsule.is_some() || constraints_block.is_some() || history.is_some() || tasks.is_some();
+    let anchor_block = anchor_block
+        .filter(|_| has_history || standalone_anchor)
+        .filter(&mut fits);
+    let has_history = has_history || anchor_block.is_some();
+    let canvases = format_native_canvas_index(active_canvases).filter(fits);
+    let sent_memory = memory.is_some();
+    let current = (!current_prompt.is_empty()).then_some(current_prompt);
+    let sections = [
+        memory,
+        canvases,
+        anchor_block,
+        capsule,
+        constraints_block,
+        history,
+        tasks,
+        current,
+    ];
+    let prompt = sections
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (prompt, has_history, sent_memory)
 }
 
 fn native_direct_title(db: &Connection, session_id: &str) -> Result<Option<String>> {
@@ -882,13 +902,13 @@ impl Analysis {
         mut native_control: Option<NativeTurnControl>,
     ) -> Result<NativeRunOutcome> {
         let mut recovery = None;
-        let mut capsule_rebuilt = false;
+        let mut rebuilt_budget = None;
         loop {
             ensure!(!self.cancel.is_cancelled(), "已停止");
             let mut blocking = self.clone_for_blocking();
             blocking.provider_session = std::mem::take(&mut self.provider_session);
             let (step, provider_session) = tokio::task::spawn_blocking(move || {
-                let step = blocking.prepare_native_direct_step(recovery, capsule_rebuilt)?;
+                let step = blocking.prepare_native_direct_step(recovery, rebuilt_budget)?;
                 Ok::<_, anyhow::Error>((step, blocking.provider_session))
             })
             .await
@@ -897,8 +917,8 @@ impl Analysis {
             let prepared = match step {
                 PrepareStep::Ready(prepared) => prepared,
                 PrepareStep::RebuildCapsule(plan) => {
+                    rebuilt_budget = Some(RequestBudget::rebuilt(plan.hot_session.window()));
                     self.extract_and_save_capsule(*plan).await?;
-                    capsule_rebuilt = true;
                     continue;
                 }
             };
@@ -1027,9 +1047,6 @@ impl Analysis {
                 if let Some(title) = observed.session_title {
                     guard.session_title = Some(title);
                 }
-                if let Some(usage) = observed.context_usage {
-                    guard.provider_session.usage = usage;
-                }
                 if observed.no_retry {
                     guard.no_retry = true;
                 }
@@ -1120,6 +1137,7 @@ impl Analysis {
                         let mut guard = shared.lock().expect("native loop state lock poisoned");
                         guard.meter_finished = true;
                         let call_event = guard.meter.finish(meter_outcome);
+                        guard.provider_session.usage = call_event["contextUsage"].clone();
                         let _ = writer_tx.send(NativeWriterMsg::Event(Box::new(
                             NativeWriterEvent {
                                 token: guard.token.clone(),
@@ -1592,10 +1610,16 @@ impl Analysis {
                                             } else {
                                                 (next_prepared.prompt, None)
                                             };
-                                        if provider_session.thread.is_some()
-                                            && provider_session.window().should_rebuild(
-                                                next_prompt.chars().count() as u64,
-                                            )
+                                        let window = provider_session.window_for(&lead_prep);
+                                        let tokens = request_tokens(
+                                            &lead_prep.provider,
+                                            None,
+                                            &next_prompt,
+                                            None,
+                                            &next_prepared.images,
+                                        );
+                                        if window.should_rebuild(tokens)
+                                            || tokens > RequestBudget::for_window(window).0
                                         {
                                             return Ok((
                                                 NativeRouteCheck::Degrade,
@@ -1844,7 +1868,7 @@ impl Analysis {
                                 ..Session::default()
                             };
                             recovery = None;
-                            capsule_rebuilt = false;
+                            rebuilt_budget = None;
                             continue;
                         }
                     }
@@ -1863,6 +1887,9 @@ impl Analysis {
                             provider::recovery(&error, final_resumed, final_thread_opened)
                     {
                         recovery = Some(next_recovery);
+                        rebuilt_budget.get_or_insert_with(|| {
+                            RequestBudget::rebuilt(self.provider_session.window())
+                        });
                         let previous_thread = self.provider_session.thread.take();
                         let auto_title = self.provider_session.auto_title.take();
                         self.provider_session = Session {
@@ -1917,10 +1944,10 @@ impl Analysis {
         &mut self,
         recovery: Option<provider::Recovery>,
     ) -> Result<Prepared> {
-        match self.prepare_native_direct_step(recovery, true)? {
+        match self.prepare_native_direct_step(recovery, None)? {
             PrepareStep::Ready(prepared) => Ok(prepared),
             PrepareStep::RebuildCapsule(_) => {
-                unreachable!("capsule_rebuilt=true never requests RebuildCapsule")
+                unreachable!("test preparation requires a ready request")
             }
         }
     }
@@ -1928,7 +1955,7 @@ impl Analysis {
     pub(super) fn prepare_native_direct_step(
         &mut self,
         recovery: Option<provider::Recovery>,
-        capsule_rebuilt: bool,
+        rebuilt_budget: Option<RequestBudget>,
     ) -> Result<PrepareStep> {
         let st = &self.st;
         let s = &self.session;
@@ -2095,27 +2122,19 @@ impl Analysis {
             current_message["content"].as_str().unwrap_or(""),
             &text_attachments,
         );
-        let (resumed_prompt, resumed_memory_updates) = if session.thread.is_some() {
+        let window = session.window();
+        let budget = RequestBudget::for_turn(window, rebuilt_budget, compact);
+        let system = session
+            .thread
+            .is_none()
+            .then_some(NATIVE_READONLY_SYSTEM_PROMPT);
+        let estimate = |prompt: &str| request_tokens(&lead.provider, system, prompt, None, &images);
+        let (prompt, sync_mode) = if session.thread.is_some() {
             let (delta_items, updates) = diff_native_repo_memory(&session, &repo_memory);
             let supplement = format_native_repo_memory_supplement(&delta_items);
-            (
-                Some(prepend_native_repo_memory_supplement(
-                    supplement,
-                    current_prompt.clone(),
-                )),
-                Some(updates),
-            )
-        } else {
-            (None, None)
-        };
-        if recovery.is_none() && !capsule_rebuilt && session.thread.is_some() {
-            let current_chars = resumed_prompt
-                .as_deref()
-                .unwrap_or(&current_prompt)
-                .chars()
-                .count() as u64;
-            let window = session.window();
-            if window.should_rebuild(current_chars) {
+            let resumed = prepend_native_repo_memory_supplement(supplement, current_prompt.clone());
+            let tokens = estimate(&resumed);
+            if window.should_rebuild(tokens) {
                 let allow_llm_extract = session.allows_hot_capsule_extract(crate::state::now());
                 if allow_llm_extract {
                     let gate = st.gate("session", s);
@@ -2148,14 +2167,13 @@ impl Analysis {
                     seen_observation_ids: Vec::new(),
                 })));
             }
-        }
-        let (prompt, sync_mode) = if session.thread.is_some() {
-            if let Some(updates) = resumed_memory_updates {
+            if tokens <= budget.0 {
                 apply_native_repo_memory_updates(&mut session, updates);
+                (resumed, "resume")
+            } else {
+                (current_prompt, "resume")
             }
-            (resumed_prompt.unwrap_or(current_prompt), "resume")
         } else {
-            record_full_native_repo_memory(&mut session, &repo_memory);
             session.seen_capsule_version = session_capsule
                 .as_ref()
                 .map_or(0, |rec| rec.version.max(0));
@@ -2164,6 +2182,7 @@ impl Analysis {
                 || !history.is_empty()
                 || !completed_tasks.is_empty()
                 || compact;
+            let compact = compact || rebuilt_budget.is_some();
             let workspace_anchor = if should_inject_workspace_anchor {
                 let snapshot = st.read_snapshot(|db| {
                     super::super::compaction_facts::collect_repo_facts_snapshot(
@@ -2181,7 +2200,8 @@ impl Analysis {
             } else {
                 None
             };
-            let (prompt, has_history) = build_native_fallback_prompt_full(
+            let remaining = budget.0.saturating_sub(estimate(&current_prompt));
+            let (prompt, has_history, sent_memory) = build_native_fallback_prompt_full(
                 &repo_memory,
                 &active_canvases,
                 workspace_anchor.as_deref(),
@@ -2191,9 +2211,16 @@ impl Analysis {
                 &completed_tasks,
                 current_prompt,
                 compact,
+                remaining,
             );
+            if sent_memory {
+                record_full_native_repo_memory(&mut session, &repo_memory);
+            } else {
+                session.native_repo_memory_tracked = true;
+            }
             (prompt, if has_history { "fallback" } else { "direct" })
         };
+        budget.check(estimate(&prompt))?;
         let gate = st.gate("session", s);
         let _guard = gate.lock().expect("session lock poisoned");
         let removed = st.write_silent(|db| {

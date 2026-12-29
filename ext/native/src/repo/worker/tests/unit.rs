@@ -201,3 +201,66 @@ mod session_purpose_tests {
         }
     }
 }
+
+#[test]
+fn previous_run_isolates_failed_forks_and_rollovers_and_orders_samples() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let st = State::open(dir.path())?;
+    st.write_silent(|db| {
+        seed_workspace_session(
+            db,
+            "root",
+            "base",
+            "win",
+            &[("w", TaskWorkspace::Readonly, &[], &[])],
+        )?;
+        db.execute(
+            "INSERT INTO task_runs(attempt,task,thread,untracked,inputs,provider,session_model)
+                    VALUES('a','win-w','t','','[]','antigravity','m')",
+            [],
+        )?;
+        let push = |e: Value| log(db, "win", Some("win-w"), Some("a"), &e);
+        let load = || load_previous_run(db, "win", "a")?.context("missing run");
+        let at = crate::state::now() - 1000;
+        let sample = |n: i64, used: u64| {
+            json!({"kind":"context_usage","provider":"antigravity",
+            "thread":"t","model":"m","origin":"usage_update","source":"reported",
+            "sampledAt":at+n,"used":used,"size":100})
+        };
+        push(json!({"kind":"context_usage","used":80,"size":100,"updatedAt":at}))?;
+        assert!(!rollover::run_context_window(&load()?).known());
+        push(sample(0, 90))?;
+        push(json!({"kind":"cross_task_fork_fallback","reason":"fork_runtime_failed"}))?;
+        assert!(load()?["last_context_usage"].is_null());
+        push(sample(20, 0))?;
+        push(sample(10, 55))?;
+        let mut command = sample(30, 99);
+        command["origin"] = json!("usage_command");
+        command["threadTotal"] = json!({"total":20});
+        push(command)?;
+        let mut other = sample(40, 89);
+        other["thread"] = json!("other");
+        push(other)?;
+        let run = load()?;
+        assert_eq!(run["last_context_usage"]["sampledAt"], at + 20);
+        assert_eq!(rollover::run_context_window(&run).size, 100);
+        assert!(!rollover::run_context_window_for(&run, Some("changed")).known());
+        push(
+            json!({"kind":"context_usage","provider":"antigravity","thread":"t","model":"m",
+            "source":"unknown","sampledAt":at+50}),
+        )?;
+        assert!(!rollover::run_context_window(&load()?).known());
+        push(json!({"kind":"worker_context_rollover"}))?;
+        assert!(load()?["last_context_usage"].is_null());
+        push(sample(60, 15))?;
+        assert_eq!(rollover::run_context_window(&load()?).used, 15);
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM timeline WHERE event->>'$.kind'='context_usage'
+            AND event->>'$.origin'='usage_update' AND event->>'$.thread'='t'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 4);
+        Ok(())
+    })
+}

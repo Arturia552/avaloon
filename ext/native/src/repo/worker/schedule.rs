@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::{direct, events, fork, lifecycle, rollover};
+use crate::prompts::RequestBudget;
 
 pub(crate) fn can_resume_tasks(db: &Connection, s: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -1392,7 +1393,17 @@ async fn prepare_workspace(
     }
 }
 
-fn stamp_worker_metering(event: &mut Value, provider: &str, current_model: &mut Option<String>) {
+fn stamp_worker_metering(
+    event: &mut Value,
+    provider: &str,
+    current_model: Option<&str>,
+    thread: Option<&str>,
+) {
+    if event["thread"].is_null()
+        && let Some(thread) = thread
+    {
+        event["thread"] = json!(thread);
+    }
     if event
         .get("provider")
         .and_then(Value::as_str)
@@ -1401,11 +1412,8 @@ fn stamp_worker_metering(event: &mut Value, provider: &str, current_model: &mut 
         event["provider"] = json!(provider);
     }
     if let Some(model) = process::trim_explicit_model(event["model"].as_str()) {
-        if current_model.as_deref() != Some(model) {
-            *current_model = Some(model.to_owned());
-        }
         event["model"] = json!(model);
-    } else if let Some(model) = current_model.as_deref() {
+    } else if let Some(model) = current_model {
         event["model"] = json!(model);
     } else if let Some(obj) = event.as_object_mut() {
         obj.remove("model");
@@ -1488,6 +1496,10 @@ fn build_worker_event_saver(
     .map(str::to_owned);
     let save_inputs = json!(inputs);
     let save_board_post_id = initial_board_post_id;
+    let mut current_thread = match active_session_plan {
+        fork::TaskSessionPlan::Resume(run) => run["thread"].as_str().map(str::to_owned),
+        _ => None,
+    };
     let mut context_usage_tracker = timeline::ContextUsageTracker::default();
     let mut codex_turn_baseline: Option<process::CodexBaseline> = None;
     let mut codex_persisted_usage: Option<process::CodexUsageCounters> = None;
@@ -1504,6 +1516,7 @@ fn build_worker_event_saver(
             )
         } else if event["kind"] == "thread" {
             let thread = field(event, "thread")?;
+            current_thread = Some(thread.to_owned());
             if save_provider == "codex" && !save_is_resume {
                 ensure!(
                     !save_abandoned.contains(thread)
@@ -1556,6 +1569,8 @@ fn build_worker_event_saver(
             codex_usage_row_synced = false;
             Ok(())
         } else if event["kind"] == "session_config" {
+            current_model =
+                process::trim_explicit_model(event["model"].as_str()).map(str::to_owned);
             if save_provider == "antigravity" {
                 db.execute(
                     "UPDATE task_runs SET model_override=?,effort_override=?,session_model=? WHERE attempt=?",
@@ -1569,11 +1584,27 @@ fn build_worker_event_saver(
             }
             Ok(())
         } else if event["kind"] == "context_usage" {
-            stamp_worker_metering(event, &save_provider, &mut current_model);
-            if event
-                .get("source")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
+            if event["provider"]
+                .as_str()
+                .is_some_and(|p| p != save_provider)
+                || current_thread
+                    .as_deref()
+                    .zip(event["thread"].as_str())
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Ok(());
+            }
+            stamp_worker_metering(
+                event,
+                &save_provider,
+                current_model.as_deref(),
+                current_thread.as_deref(),
+            );
+            if event["sampledAt"].is_null()
+                && event
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
             {
                 event["source"] = json!(if save_provider == "codex" {
                     "estimated"
@@ -1641,7 +1672,12 @@ fn build_worker_event_saver(
                 } else if event["total"].is_u64() && event["totalSource"].is_null() {
                     event["totalSource"] = json!("reported");
                 }
-                stamp_worker_metering(event, &save_provider, &mut current_model);
+                stamp_worker_metering(
+                    event,
+                    &save_provider,
+                    current_model.as_deref(),
+                    current_thread.as_deref(),
+                );
                 if event["tokenSource"].is_null() {
                     event["tokenSource"] = json!(if save_provider == "codex" {
                         "thread_delta"
@@ -1747,6 +1783,7 @@ async fn handle_cross_task_fork_fallback(
         allowed_user_skills,
         repair,
         crate::prompts::WorkerBudgetMode::Normal,
+        prompt_state.rebuilt_budget,
         "",
         "重建降级新会话提示词任务异常退出",
     )
@@ -1869,6 +1906,7 @@ async fn execute_worker_turns(
                 events::run_with_worker_events(event_tx, event_writer, |event_tx| {
                     let received = &mut received;
                     let mut observed_model: Option<String> = None;
+                    let mut current_turn: Option<String> = None;
                     let report = move |mut event: Value| {
                         if matches!(
                             event["kind"].as_str(),
@@ -1889,9 +1927,17 @@ async fn execute_worker_turns(
                         }
                         if event["kind"] == "turn_received" {
                             *received = true;
+                            current_turn = event["turnId"].as_str().map(str::to_owned);
                             if !has_inputs && initial_board_post_id == 0 {
                                 return;
                             }
+                        } else if event["kind"] == "context_usage"
+                            && current_turn
+                                .as_deref()
+                                .zip(event["turnId"].as_str())
+                                .is_some_and(|(a, b)| a != b)
+                        {
+                            return;
                         }
                         event_tx.push(event);
                     };
@@ -2481,6 +2527,13 @@ async fn run_scheduled_task(
         ),
         _ => String::new(),
     };
+    let window = match &active_session_plan {
+        fork::TaskSessionPlan::Resume(run) | fork::TaskSessionPlan::Fork { run, .. } => {
+            rollover::run_context_window_for(run, worker.model.as_deref())
+        }
+        fork::TaskSessionPlan::New => Default::default(),
+    };
+    let initial_budget = (!window.known()).then(|| RequestBudget::for_window(window));
     let (images, system_prompt, prompt, initial_board_post_id) = {
         let st = Arc::clone(st);
         let root = root.to_owned();
@@ -2519,6 +2572,7 @@ async fn run_scheduled_task(
                     Some(existing_skills),
                     session_mode,
                     crate::prompts::WorkerBudgetMode::Normal,
+                    initial_budget,
                     is_fresh,
                     "",
                     &cross_task_fork_header,
@@ -2529,6 +2583,7 @@ async fn run_scheduled_task(
         .context("构建任务提示词任务异常退出")??
     };
     let mut prompt_state = rollover::ActivePromptState {
+        rebuilt_budget: RequestBudget::rebuilt(window),
         images,
         system_prompt,
         prompt,

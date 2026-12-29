@@ -26,6 +26,127 @@ fn read_log_lines(path: &Path) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn usage_is_settled_before_each_callback_even_with_cached_quota() -> Result<()> {
+    let server = acp_server(
+        r#"
+        assert.equal(method, 'session/prompt');
+        const update = update => send({method:'session/update', params:{sessionId:params.sessionId, update}});
+        const window = (used, turnId) => update({sessionUpdate:'usage_update', used, size:100, turnId});
+        const message = (text, turnId) => update({sessionUpdate:'agent_message_chunk', turnId, content:{type:'text',text}});
+        const prompt = params.prompt[0].text;
+        if (prompt === '/usage') {
+            if (state.turn === 1) message('### Session\n- Context: 72 / 100\n- Total tokens: 5000');
+            else {
+                assert.equal(state.turn, 2);
+                window(31);
+                update({sessionUpdate:'usage_update', used:999, size:0});
+            }
+            return send({id,result:{stopReason:'end_turn',usage:{totalTokens:999}}});
+        }
+        state.turn = (state.turn || 0) + 1;
+        assert.equal(prompt, String(state.turn));
+        const turnId = state.turn > 2 ? 't' + state.turn : undefined;
+        if (state.turn === 1 || state.turn === 5) {
+            update({sessionUpdate:'available_commands_update',
+                availableCommands:state.turn === 1 ? [{name:'usage'}] : []});
+        }
+        if (state.turn > 1) window(98);
+        if (state.turn === 5) {
+            update({sessionUpdate:'config_option_update',configOptions:[{id:'model',currentValue:'m2'}]});
+        }
+        message('reply', state.turn === 3 ? turnId : undefined);
+        if (state.turn === 3) {
+            window(75);
+            window(0);
+            window(0);
+        }
+        if (state.turn === 4) window(0, turnId);
+        if (state.turn >= 4) window(97, 't3');
+        send({id,result:{stopReason:'end_turn',turnId,usage:{totalTokens:11}}});
+        if (state.turn === 6) window(23, turnId);
+    "#,
+    );
+    let cache = crate::quota::AntigravityCache::new(tokio::sync::broadcast::channel(4).0);
+    cache.update(&json!({"groups":[{"buckets":[{"remaining_fraction":0.05}]}]}))?;
+    assert!(cache.begin_acp_refresh(false).is_none());
+    let events = Mutex::new(Vec::<Value>::new());
+    let mut index = 0;
+    let (_sender, control) = NativeTurnControl::channel();
+    let (result, _) = Manager::new()
+        .execute_native_loop_with_watchdog(
+            server,
+            Path::new("."),
+            agy_req("1", None, None),
+            AgentSession::New,
+            None,
+            control,
+            &Cancellation::default(),
+            Some(&cache),
+            None,
+            PromptWatchdog::disabled(),
+            |e| events.lock().unwrap().push(e),
+            |outcome| {
+                assert!(matches!(outcome, NativeTurnOutcome::Completed { ref reply, .. } if reply == "reply"));
+                let recorded = std::mem::take(&mut *events.lock().unwrap());
+                let windows: Vec<_> = recorded.iter().filter(|e| e["kind"] == "context_usage").collect();
+                let usage: Vec<_> = recorded.iter().filter(|e| e["kind"] == "usage").collect();
+                assert_eq!(usage.len(), 1);
+                assert_eq!(usage[0]["total"], 11);
+                for event in windows.iter().chain(&usage) {
+                    assert_eq!(event["provider"], "antigravity");
+                    assert_eq!(event["thread"], ORIGINAL);
+                    assert!(event["sampledAt"].is_i64());
+                }
+                index += 1;
+                let received = recorded.iter().find(|e| e["kind"] == "turn_received").unwrap();
+                assert_eq!(received["thread"], ORIGINAL);
+                assert_eq!(received["turnId"].as_str(), (index == 3).then_some("t3"));
+                let last = windows.last().expect("window before commit");
+                match index {
+                    1 => {
+                        assert_eq!(last["used"], 72);
+                        assert_eq!(last["origin"], "usage_command");
+                        assert_eq!(last["threadTotal"]["total"], 5000);
+                        assert!(last["turnId"].is_null());
+                    }
+                    2 => assert_eq!(last["used"], 31),
+                    3 => {
+                        assert_eq!(windows.len(), 2);
+                        assert_eq!(windows[0]["used"], 75);
+                        assert_eq!(last["used"], 0);
+                    }
+                    4 => {
+                        assert_eq!(last["used"], 0);
+                        assert_eq!(last["turnId"], "t4");
+                    }
+                    5 => {
+                        assert_eq!(last["source"], "unknown");
+                        assert_eq!(last["model"], "m2");
+                        assert!(last.get("used").is_none() && last.get("size").is_none());
+                        assert_eq!(last["turnId"], "t5");
+                    }
+                    _ => {
+                        assert_eq!(last["turnId"], "t6");
+                        assert_eq!(last["model"], "m2");
+                        assert_eq!(last["used"], 23);
+                    }
+                }
+                assert!(windows.iter().all(|e| e["used"] != 97 && e["used"] != 98));
+                std::future::ready(Ok(if index == 6 {
+                    NativeNextTurn::Stop
+                } else {
+                    NativeNextTurn::Continue(agy_req(&(index + 1).to_string(), None, None))
+                }))
+            },
+        )
+        .await;
+    result?;
+    assert_eq!(index, 6);
+    assert!(cache.cached_low_quota(10));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn native_loop_interrupt_continues_in_place_without_session_close_and_collects_partial_reply()
 -> Result<()> {
     let tmp = tempfile::tempdir()?;

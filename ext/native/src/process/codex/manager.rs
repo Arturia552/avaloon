@@ -7,7 +7,7 @@ use super::{
 use crate::process::{
     AgentSession, BoardMcpEndpoint, Cancellation, Cli, CodexPolicy, Invocation, LifecyclePolicy,
     NativeNextTurn, NativeTurnControl, NativeTurnOutcome, NativeTurnRequest, RoleConfig,
-    SessionPurpose, StopTarget, TaskControl, codex_policy::CodexRequest,
+    SessionPurpose, StopTarget, TaskControl, codex_policy::CodexRequest, trim_explicit_model,
 };
 use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
@@ -21,6 +21,23 @@ use tokio::{
     sync::{Notify, mpsc, watch},
     time::{Instant, timeout},
 };
+
+fn with_usage_model<'a>(
+    model: Option<&'a str>,
+    emit: &'a mut impl FnMut(Value),
+) -> impl FnMut(Value) + 'a {
+    move |mut event| {
+        if let Some(model) = model
+            && matches!(
+                event["kind"].as_str(),
+                Some("context_usage" | "usage" | "usage_partial")
+            )
+        {
+            event["model"] = json!(model);
+        }
+        emit(event);
+    }
+}
 
 #[derive(Clone, Copy)]
 enum AcquireMode {
@@ -355,6 +372,9 @@ impl Manager {
             if persistent {
                 emit(json!({"kind":"thread","thread":thread}));
             }
+            let model = trim_explicit_model(request.turn["model"].as_str())
+                .or_else(|| trim_explicit_model(result["model"].as_str()))
+                .map(str::to_owned);
             client
                 .run_turn(
                     thread,
@@ -363,7 +383,7 @@ impl Manager {
                     watchdog,
                     control,
                     cancel,
-                    &mut emit,
+                    &mut with_usage_model(model.as_deref(), &mut emit),
                 )
                 .await
         }
@@ -596,8 +616,11 @@ impl Manager {
                 emit(json!({"kind":"thread","thread":thread}));
             }
             let mut turn_params = request.turn;
+            let mut model = trim_explicit_model(result["model"].as_str()).map(str::to_owned);
             loop {
                 ensure!(!cancel.is_cancelled(), "已停止");
+                let requested =
+                    trim_explicit_model(turn_params["model"].as_str()).map(str::to_owned);
                 let mut outcome = client
                     .run_native_turn(
                         thread,
@@ -606,9 +629,20 @@ impl Manager {
                         watchdog,
                         &mut control,
                         cancel,
-                        &mut emit,
+                        &mut with_usage_model(requested.as_deref().or(model.as_deref()), &mut emit),
                     )
                     .await?;
+                if requested.is_some()
+                    && !matches!(
+                        outcome,
+                        NativeTurnOutcome::Interrupted {
+                            transmitted: false,
+                            ..
+                        }
+                    )
+                {
+                    model = requested;
+                }
                 if structured
                     && let NativeTurnOutcome::Interrupted { partial_reply, .. } = &mut outcome
                 {

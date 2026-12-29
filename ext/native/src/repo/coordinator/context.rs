@@ -1,10 +1,10 @@
 use super::{
     BOARD_POST_ITEM_MAX_CHARS, COORDINATOR_VERIFICATION_ITEM_MAX_CHARS, CoordinatorMode,
     CoordinatorPrompt, CoordinatorScene, HISTORY_MESSAGE_MAX_CHARS, LATEST_LEAD_MESSAGE_MAX_CHARS,
-    PLAN_TASKS_TOTAL_CHARS, VERIFICATION_LOG_MAX_CHARS, budget_discussion, budget_history,
-    budget_plan, budget_question, budget_task, budget_tasks, cap_field, coordinator_system_digest,
-    is_non_user_message, truncate_head_tail_counted, truncate_verification_log,
-    truncate_verification_logs,
+    PLAN_TASKS_TOTAL_CHARS, RequestBudget, VERIFICATION_LOG_MAX_CHARS, budget_discussion,
+    budget_history, budget_plan, budget_question, budget_task, budget_tasks, cap_field,
+    coordinator_system_digest, is_non_user_message, request_tokens, truncate_head_tail_counted,
+    truncate_verification_log, truncate_verification_logs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,22 +121,155 @@ pub(crate) struct ContextWindow {
     pub used: u64,
 }
 
+const WINDOW_TTL_MS: i64 = 300_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WindowStatus {
+    Reported,
+    Estimated,
+    Expired,
+    Unknown,
+}
+
+fn sample_time(event: &Value, now: i64) -> Option<i64> {
+    event["sampledAt"]
+        .as_i64()
+        .filter(|at| *at > 0 && *at <= now)
+}
+
+fn attributed(event: &Value) -> bool {
+    event["thread"]
+        .as_str()
+        .is_some_and(|t| !t.trim().is_empty())
+        && (event["provider"] == "antigravity"
+            || (event["provider"] == "codex"
+                && event["turnId"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty())))
+}
+
+pub(crate) fn window_status(event: &Value, now: i64) -> WindowStatus {
+    let Some(at) = sample_time(event, now) else {
+        return WindowStatus::Unknown;
+    };
+    if !attributed(event) || ContextWindow::parse(event).is_none() {
+        return WindowStatus::Unknown;
+    }
+    let status = match (
+        event["provider"].as_str(),
+        event["source"].as_str(),
+        event["origin"].as_str(),
+    ) {
+        (Some("codex"), Some("estimated"), Some("thread_token_usage")) => WindowStatus::Estimated,
+        (Some("antigravity"), Some("reported"), Some("usage_update" | "usage_command")) => {
+            WindowStatus::Reported
+        }
+        _ => return WindowStatus::Unknown,
+    };
+    if now - at > WINDOW_TTL_MS {
+        WindowStatus::Expired
+    } else {
+        status
+    }
+}
+
+pub(crate) fn compatible_usage(a: &Value, b: &Value) -> bool {
+    ["provider", "thread", "model", "turnId"].iter().all(|key| {
+        a[*key]
+            .as_str()
+            .zip(b[*key].as_str())
+            .is_none_or(|(left, right)| left == right)
+    })
+}
+
+// Compare samples only after selecting the active thread and turn.
+pub(crate) fn prefer_window(next: &Value, prev: &Value) -> bool {
+    if prev.is_null() {
+        return true;
+    }
+    let now = crate::state::now();
+    let at = sample_time(next, now);
+    let previous_at = sample_time(prev, now);
+    if next["source"] == "unknown" {
+        return attributed(next)
+            && at.is_some()
+            && at >= previous_at
+            && compatible_usage(next, prev);
+    }
+    if ContextWindow::parse(next).is_none() {
+        return false;
+    }
+    let usable = |v: &Value| window_status(v, now) != WindowStatus::Unknown;
+    if prev["source"] != "unknown" && usable(prev) != usable(next) {
+        return usable(next);
+    }
+    if at.is_none() != previous_at.is_none() {
+        return at.is_some();
+    }
+    if prev["source"] != "unknown"
+        && ContextWindow::parse(prev).is_some()
+        && compatible_usage(next, prev)
+    {
+        match (next["origin"].as_str(), prev["origin"].as_str()) {
+            (Some("usage_command"), Some("usage_update")) => return false,
+            (Some("usage_update"), Some("usage_command")) => return true,
+            _ => {}
+        }
+    }
+    at >= previous_at
+}
+
 impl ContextWindow {
-    /// Returns whether adding `current_chars` reaches the 75% proactive thread rebuild threshold.
+    fn parse(event: &Value) -> Option<Self> {
+        Some(Self {
+            used: event["used"].as_u64()?,
+            size: event["size"].as_u64().filter(|size| *size > 0)?,
+        })
+    }
+
+    pub(crate) fn known(self) -> bool {
+        self.size > 0
+    }
+
+    pub(crate) fn read(
+        event: &Value,
+        provider: &str,
+        thread: Option<&str>,
+        model: Option<&str>,
+        now: i64,
+    ) -> Self {
+        if event["provider"] != provider
+            || event["thread"].as_str() != thread
+            || crate::process::trim_explicit_model(model).is_some_and(|m| event["model"] != m)
+            || !matches!(
+                window_status(event, now),
+                WindowStatus::Reported | WindowStatus::Estimated
+            )
+        {
+            return Self::default();
+        }
+        Self::parse(event).unwrap_or_default()
+    }
+
+    pub(crate) fn input_ceiling(self) -> u64 {
+        (u128::from(self.size) * 3 / 4) as u64
+    }
+
+    /// Returns whether the request reaches the 75% proactive thread rebuild threshold.
     #[must_use]
-    pub(crate) fn should_rebuild(self, current_chars: u64) -> bool {
-        if self.size == 0 {
+    pub(crate) fn should_rebuild(self, request_tokens: u64) -> bool {
+        if !self.known() {
             return false;
         }
-        let threshold = ((u128::from(self.size) * 3) / 4) as u64;
-        self.used.saturating_add(current_chars) >= threshold
+        self.used.saturating_add(request_tokens) >= self.input_ceiling()
     }
 
     /// Returns whether the live hot thread still has headroom (`used < 92%` of `size`) for a
     /// prefixed-handoff capsule extraction turn before rebuilding.
     #[must_use]
     pub(crate) fn allows_hot_capsule_extract(self) -> bool {
-        if self.size == 0 {
+        if !self.known() {
             return false;
         }
         let ceiling = ((u128::from(self.size) * 92) / 100) as u64;
@@ -194,6 +327,7 @@ struct Budget {
     workspace_snapshot: usize,
     capsule: usize,
     observations: usize,
+    canvases: usize,
     handoff: usize,
 }
 
@@ -204,7 +338,7 @@ impl Budget {
         let escalation = input.mode == CoordinatorMode::BoardEscalation;
         let planning = input.mode == CoordinatorMode::PlanFromDiscussion || input.grill_active;
         let share = |percent: usize| available * percent / 100;
-        Self {
+        let mut budget = Self {
             history: if review {
                 0
             } else if escalation {
@@ -255,8 +389,31 @@ impl Budget {
                 )
             },
             observations: share(14).clamp(800, OBSERVATIONS_CONTEXT_MAX_CHARS),
+            canvases: share(8),
             handoff: share(6).min(super::HANDOFF_MAX_CHARS),
+        };
+        let allocations = [
+            &mut budget.history,
+            &mut budget.tasks,
+            &mut budget.target,
+            &mut budget.plan,
+            &mut budget.discussion,
+            &mut budget.verification,
+            &mut budget.board,
+            &mut budget.repo_memory,
+            &mut budget.workspace_snapshot,
+            &mut budget.capsule,
+            &mut budget.observations,
+            &mut budget.canvases,
+            &mut budget.handoff,
+        ];
+        let total: usize = allocations.iter().map(|item| **item).sum();
+        if total > available {
+            for item in allocations {
+                *item = *item * available / total;
+            }
         }
+        budget
     }
 }
 
@@ -1423,7 +1580,12 @@ fn project_repo_memory(
     }
 }
 
-fn project_canvases(model: &mut Value, next: &mut ContextSnapshot, incremental: bool) {
+fn project_canvases(
+    model: &mut Value,
+    next: &mut ContextSnapshot,
+    incremental: bool,
+    limit: usize,
+) {
     let mut present = HashSet::new();
     if let Some(Value::Array(items)) = model.get_mut("canvases") {
         if items.len() > CANVASES_CONTEXT_MAX_ITEMS {
@@ -1447,6 +1609,7 @@ fn project_canvases(model: &mut Value, next: &mut ContextSnapshot, incremental: 
             key.and_then(|id| next.canvases.get(id))
                 .is_none_or(|old| *old != digest(item))
         });
+        retain_prioritized(items, limit);
         for item in items.iter() {
             if let Some(id) = item["id"]
                 .as_str()
@@ -1535,40 +1698,75 @@ pub(crate) fn coordinator_schema_digest(input: &CoordinatorPrompt<'_>) -> String
     }))
 }
 
-pub(crate) fn coordinator_model_context(
+#[cfg(test)]
+pub(crate) fn test_model_context(
     input: &CoordinatorPrompt<'_>,
     confirmed: Option<ContextSnapshot>,
     window: ContextWindow,
 ) -> ModelContext {
-    let mut payload = input.context.clone();
-    let has_current_message = input.mode != CoordinatorMode::BoardEscalation;
-    let current = if has_current_message {
-        payload["messages"]
-            .as_array()
-            .and_then(|items| items.last())
-            .map_or(0, chars) as u64
-    } else {
-        0
+    coordinator_model_context(
+        input,
+        confirmed,
+        window,
+        RequestBudget::for_window(window),
+        "codex",
+        "",
+        &[],
+    )
+    .unwrap()
+}
+
+pub(crate) fn coordinator_model_context(
+    input: &CoordinatorPrompt<'_>,
+    confirmed: Option<ContextSnapshot>,
+    window: ContextWindow,
+    budget: RequestBudget,
+    provider: &str,
+    schema: &str,
+    images: &[String],
+) -> anyhow::Result<ModelContext> {
+    let estimate = |model: &ModelContext| {
+        let (system, prompt, _) = model.invocation_prompt(provider, input);
+        request_tokens(provider, system.as_deref(), &prompt, Some(schema), images)
     };
-    // Reserve a quarter for rules, tools and output. Estimate one token per character.
-    let size = if window.size == 0 {
-        32_000
-    } else {
-        window.size
-    };
-    let ceiling = ((u128::from(size) * 3) / 4) as u64;
-    let rebuild = confirmed.is_some() && window.should_rebuild(current);
-    let used = if rebuild { 0 } else { window.used };
-    let available = ceiling.saturating_sub(used).saturating_sub(current);
-    // Stable tiers avoid re-sending long fields for small changes in usage.
-    let available = available.min(if rebuild { 24_000 } else { 96_000 }) as usize;
-    let tier = if available < 4_000 {
+    // Project from the same confirmed snapshot on each pass. Only the sent projection
+    // may advance digests. The minimum includes rules, current input and JSON overhead.
+    let minimum = project_context(input, confirmed.clone(), 0);
+    let fixed = estimate(&minimum);
+    let available = budget.0.saturating_sub(fixed).min(96_000) as usize;
+    let mut tier = if available < 4_000 {
         available
     } else {
         available / 4_000 * 4_000
     };
+    let (mut model, tokens) = loop {
+        if tier == 0 {
+            break (minimum, fixed);
+        }
+        let model = project_context(input, confirmed.clone(), tier);
+        let tokens = estimate(&model);
+        if tokens <= budget.0 || (confirmed.is_some() && window.should_rebuild(tokens)) {
+            break (model, tokens);
+        }
+        tier /= 2;
+    };
+    if confirmed.is_some() && window.should_rebuild(tokens) {
+        model = project_context(input, None, 0);
+        model.rebuild = true;
+    } else {
+        budget.check(tokens)?;
+    }
+    Ok(model)
+}
+
+fn project_context(
+    input: &CoordinatorPrompt<'_>,
+    confirmed: Option<ContextSnapshot>,
+    tier: usize,
+) -> ModelContext {
+    let mut payload = input.context.clone();
+    let has_current_message = input.mode != CoordinatorMode::BoardEscalation;
     let budget = Budget::new(input, tier);
-    let confirmed = confirmed.filter(|_| !rebuild);
     let incremental = confirmed.is_some();
     let mut snapshot = confirmed.unwrap_or_default();
     let watermarks = capsule_watermarks(&payload);
@@ -1637,10 +1835,7 @@ pub(crate) fn coordinator_model_context(
         incremental,
     );
     project_repo_memory(&mut payload, &mut snapshot, &budget, incremental);
-    project_canvases(&mut payload, &mut snapshot, incremental);
-    if let Some(post) = payload.pointer_mut("/escalation/post") {
-        cap_field(post, "body", BOARD_POST_ITEM_MAX_CHARS);
-    }
+    project_canvases(&mut payload, &mut snapshot, incremental, budget.canvases);
 
     let has_capsule = input
         .context
@@ -1690,7 +1885,7 @@ pub(crate) fn coordinator_model_context(
         payload,
         handoff,
         snapshot,
-        rebuild,
+        rebuild: false,
         slim_resume,
     }
 }
@@ -1753,6 +1948,163 @@ mod tests {
             handoff_section: "迁移摘要\n既有子任务进展：\n重复进展",
             context,
         }
+    }
+
+    #[test]
+    fn section_floors_share_one_cap_even_under_tiny_budgets() {
+        let context = json!({"targetTask":{"id":"t"}});
+        let mut req = input(&context);
+        for mode in [
+            CoordinatorMode::Normal,
+            CoordinatorMode::BoardEscalation,
+            CoordinatorMode::ReviewFindings,
+            CoordinatorMode::PlanFromDiscussion,
+        ] {
+            req.mode = mode;
+            for available in [0, 1, 512, 4_000, 12_000, 24_000, 96_000] {
+                let b = Budget::new(&req, available);
+                let sum = b.history
+                    + b.tasks
+                    + b.target
+                    + b.plan
+                    + b.discussion
+                    + b.verification
+                    + b.board
+                    + b.repo_memory
+                    + b.workspace_snapshot
+                    + b.capsule
+                    + b.observations
+                    + b.canvases
+                    + b.handoff;
+                assert!(sum <= available, "{mode:?} {sum} > {available}");
+            }
+        }
+    }
+
+    #[test]
+    fn projected_increment_crosses_threshold_only_with_final_request() {
+        let context = json!({"messages":[{"id":1,"role":"user","content":"继续"}]});
+        let mut req = input(&context);
+        req.handoff_section = "";
+        let schema = r#"{"type":"object"}"#;
+        let images = ["a.png".to_owned()];
+        let snapshot = project_context(&req, None, 0).snapshot;
+        for provider in ["codex", "antigravity"] {
+            let delta = project_context(&req, Some(snapshot.clone()), 0);
+            assert!(delta.slim_resume);
+            let (system, prompt, _) = delta.invocation_prompt(provider, &req);
+            let tokens =
+                request_tokens(provider, system.as_deref(), &prompt, Some(schema), &images);
+            for slack in [0, 1] {
+                let window = ContextWindow {
+                    size: 100_000,
+                    used: 75_000 - tokens - slack,
+                };
+                let budget = RequestBudget::for_window(window);
+                assert_eq!(budget.0, tokens + slack);
+                let model = coordinator_model_context(
+                    &req,
+                    Some(snapshot.clone()),
+                    window,
+                    budget,
+                    provider,
+                    schema,
+                    &images,
+                )
+                .unwrap();
+                assert_eq!(model.rebuild, slack == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rebuilt_request_rechecks_rules_images_and_immutable_escalation() {
+        let body = "当前公告".repeat(800);
+        let context = json!({
+            "escalation":{"postId":4,"post":{"id":4,"body":body}},
+            "messages":[{"id":1,"content":"旧消息".repeat(3000)}],
+            "tasks":[{"id":"t","summary":"历史".repeat(3000)}],
+            "repoMemory":{"items":[{"id":"m","body":"记忆".repeat(2000)}]},
+            "board":{"posts":[{"id":4,"body":body},{"id":5,"body":"旧帖".repeat(2000)}]}
+        });
+        let mut req = input(&context);
+        req.mode = CoordinatorMode::BoardEscalation;
+        let skills = [super::super::SkillReference::new(
+            "review",
+            "规则".repeat(200),
+        )];
+        req.skills = &skills;
+        let schema = "s".repeat(900);
+        let images = ["a.png".to_owned()];
+        let unknown = ContextWindow::default();
+        assert_eq!(RequestBudget::for_window(unknown).0, 24_000);
+        let cap = RequestBudget::rebuilt(ContextWindow {
+            size: 100_000,
+            used: 90_000,
+        });
+        assert_eq!(cap.0, 16_000);
+        assert_eq!(
+            RequestBudget::rebuilt(ContextWindow {
+                size: 8_000,
+                used: 7_500
+            })
+            .0,
+            6_000
+        );
+        let model =
+            coordinator_model_context(&req, None, unknown, cap, "antigravity", &schema, &images)
+                .unwrap();
+        let (system, prompt, _) = model.invocation_prompt("antigravity", &req);
+        assert!(system.as_deref().unwrap().contains(&skills[0].body));
+        assert_eq!(model.payload["escalation"]["post"]["body"], body);
+        assert_eq!(prompt.matches(&body).count(), 1);
+        assert!(
+            request_tokens(
+                "antigravity",
+                system.as_deref(),
+                &prompt,
+                Some(&schema),
+                &images
+            ) <= cap.0
+        );
+        let huge_schema = "s".repeat(16_000);
+        let error = coordinator_model_context(
+            &req,
+            None,
+            unknown,
+            cap,
+            "antigravity",
+            &huge_schema,
+            &images,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("请求预算不足"));
+    }
+
+    #[test]
+    fn estimated_window_requires_ownership_and_a_current_sample() {
+        let mut event = json!({"provider":"codex","model":"m","thread":"t","turnId":"turn",
+            "sampledAt":1000,"source":"estimated","origin":"thread_token_usage","used":0,"size":100});
+        let read = |e: &Value| ContextWindow::read(e, "codex", Some("t"), Some("m"), 1001);
+        assert!(read(&event).known());
+        assert_eq!(window_status(&event, 301001), WindowStatus::Expired);
+        assert!(!ContextWindow::read(&event, "codex", Some("other"), Some("m"), 1001).known());
+        for key in [
+            "used",
+            "size",
+            "thread",
+            "model",
+            "turnId",
+            "sampledAt",
+            "source",
+            "origin",
+        ] {
+            let mut missing = event.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(!read(&missing).known(), "{key}");
+        }
+        event["sampledAt"] = json!(1002);
+        assert!(!read(&event).known());
     }
 
     #[test]
@@ -1833,7 +2185,7 @@ mod tests {
 
         let mut req = input(&context);
         req.handoff_section = "[跨机接力上下文]\n基线提交：abc\n候选改动统计：\n 1 file changed\n\n会话交接胶囊（水印: msg#2 / post#10 / tl#20）：\n重复胶囊正文";
-        let full = coordinator_model_context(&req, None, ContextWindow::default());
+        let full = test_model_context(&req, None, ContextWindow::default());
         assert!(!full.rebuild);
         assert_eq!(full.payload["sessionCapsule"]["version"], 1);
         assert_eq!(full.payload["observations"].as_array().unwrap().len(), 2);
@@ -1876,7 +2228,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"id": 5, "role": "user", "content": "继续推进"}));
-        let unchanged = coordinator_model_context(
+        let unchanged = test_model_context(
             &input(&context),
             Some(full.snapshot.clone()),
             ContextWindow {
@@ -1908,7 +2260,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"id": 6, "role": "user", "content": "同步观察"}));
-        let obs_delta = coordinator_model_context(
+        let obs_delta = test_model_context(
             &input(&context),
             Some(unchanged.snapshot),
             ContextWindow {
@@ -1935,7 +2287,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"id": 7, "role": "user", "content": "清空测试"}));
-        let cleared = coordinator_model_context(
+        let cleared = test_model_context(
             &input(&context),
             Some(obs_delta.snapshot),
             ContextWindow {
@@ -1950,7 +2302,7 @@ mod tests {
         assert_eq!(cleared.payload["removedObservationIds"], json!([2, 3]));
 
         // Reaching 75% triggers rebuild with full fresh projection (not incremental).
-        let rebuilt = coordinator_model_context(
+        let rebuilt = test_model_context(
             &input(&context),
             Some(cleared.snapshot),
             ContextWindow {
@@ -1982,7 +2334,7 @@ mod tests {
             "tasks": [],
             "targetTask": null
         });
-        let compact = coordinator_model_context(
+        let compact = test_model_context(
             &input(&huge_ctx),
             None,
             ContextWindow {
@@ -2019,7 +2371,7 @@ mod tests {
         assert!(legacy_v6_with_mem.system_digest.is_empty());
         assert!(legacy_v6_with_mem.schema_digest.is_empty());
         assert_eq!(legacy_v6_with_mem.max_message_id(), 1);
-        let migrated = coordinator_model_context(
+        let migrated = test_model_context(
             &input(&huge_ctx),
             Some(legacy_v6_with_mem),
             ContextWindow {
@@ -2038,7 +2390,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"id": 12, "role": "user", "content": "再继续"}));
-        let slimmed_after_migration = coordinator_model_context(
+        let slimmed_after_migration = test_model_context(
             &input(&follow_up_ctx),
             Some(migrated.snapshot),
             ContextWindow {

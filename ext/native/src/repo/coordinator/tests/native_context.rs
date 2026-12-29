@@ -524,3 +524,101 @@ fn coordinator_and_native_inject_scoped_board_mcp_tokens_support_recall_and_revo
     }
     Ok(())
 }
+
+#[test]
+fn native_window_uses_sample_time_and_rejects_model_changes_and_missing_reports() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let st = State::open(tmp.path())?;
+    let thread = uuid::Uuid::new_v4().to_string();
+    let lead = AgentConfig {
+        provider: "antigravity".into(),
+        model: Some("m1".into()),
+        effort: None,
+    };
+    let changed = AgentConfig {
+        model: Some("m2".into()),
+        ..lead.clone()
+    };
+    st.write_silent(|db| {
+        db.execute("INSERT INTO projects VALUES('root')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,analyzing,analysis)
+                    VALUES('win','root','','main','base',1,'token')",
+            [],
+        )?;
+        let mut session = Session::default();
+        session.thread = Some(thread.clone());
+        let at = crate::state::now() - 1000;
+        session.usage = json!({"provider":"antigravity","model":"m1","thread":thread,
+            "sampledAt":at,"used":0,"size":100,"source":"reported","origin":"usage_update"});
+        session.commit_native_turn(db, "win", "token", 1, &lead)?;
+        let mut loaded = Session::load_native(db, "win", 2, &lead)?;
+        assert_eq!(loaded.usage["updatedAt"], at);
+        assert!(loaded.window().known());
+        assert_eq!(loaded.window().used, 0);
+        assert!(loaded.allows_hot_capsule_extract(at + 300_000));
+        assert!(!loaded.allows_hot_capsule_extract(at + 300_001));
+        assert!(!loaded.window_for(&changed).known());
+        let switched = Session::load_native(db, "win", 2, &changed)?;
+        assert_eq!(switched.thread.as_deref(), Some(thread.as_str()));
+        assert!(!switched.window().known());
+        loaded.usage = Value::Null;
+        loaded.commit_native_turn(db, "win", "token", 2, &lead)?;
+        let missing = Session::load_native(db, "win", 3, &lead)?;
+        assert!(missing.usage["updatedAt"].is_null());
+        assert!(!missing.window().known());
+        Ok(())
+    })
+}
+
+#[test]
+fn native_rebuild_fits_history_around_current_message_and_text_attachment() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let st = State::open(tmp.path())?;
+    let current = "完整输入".repeat(3_800);
+    let source = st.write("root", |db| {
+        db.execute("INSERT INTO projects VALUES('root')", [])?;
+        db.execute(
+            "INSERT INTO sessions(id,root,goal,branch,base,analyzing,analysis)
+             VALUES('budget','root','','main','base',1,'token')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content) VALUES('budget','lead',?)",
+            ["旧回复".repeat(1_000)],
+        )?;
+        db.execute(
+            "INSERT INTO messages(requirement,role,content,attachments)
+             VALUES('budget','user',?,?)",
+            params![
+                current,
+                json!([{"path":"work/notes.txt","name":"notes.txt"}]).to_string()
+            ],
+        )?;
+        Ok(db.last_insert_rowid())
+    })?;
+    let mut analysis = Analysis {
+        st,
+        session: "budget".into(),
+        root: "root".into(),
+        token: "token".into(),
+        source,
+        kind: Arc::new(AnalysisKind::Normal),
+        cancel: Cancellation::default(),
+        provider_session: Session::default(),
+        repair_conflicts: None,
+    };
+    let budget = RequestBudget::rebuilt(ContextWindow::default());
+    let PrepareStep::Ready(prepared) = analysis.prepare_native_direct_step(None, Some(budget))?
+    else {
+        anyhow::bail!("expected a fresh request");
+    };
+    let PreparedMode::NativeDirect { prompt, .. } = prepared.mode else {
+        anyhow::bail!("expected native prompt");
+    };
+    assert_eq!(prompt, format!("{current}\n\n附件：\n- work/notes.txt"));
+    assert!(prepared.images.is_empty());
+    let err = analysis.prepare_native_direct_step(Some(provider::Recovery::Compact), None);
+    assert!(err.is_err_and(|e| e.to_string().contains("请求预算不足")));
+    Ok(())
+}

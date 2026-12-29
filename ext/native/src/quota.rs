@@ -591,8 +591,14 @@ impl AntigravityCache {
         *self.round.lock().expect("Antigravity round lock") = Arc::default();
     }
 
-    pub(crate) fn begin_acp_refresh(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    pub(crate) fn begin_acp_refresh(
+        &self,
+        need_window: bool,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.refresh.try_lock().ok()?;
+        if need_window {
+            return Some(guard);
+        }
         let latest = self.latest.lock().expect("Antigravity quota lock");
         if latest
             .as_ref()

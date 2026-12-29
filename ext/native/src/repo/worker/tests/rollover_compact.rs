@@ -164,7 +164,9 @@ fn proactive_75_percent_resume_runs_hot_extract_reloads_full_inputs_and_replaces
             "s_hot",
             Some("s_hot-work"),
             Some(prev_attempt),
-            &json!({"kind": "context_usage", "used": 78_000, "size": 100_000}),
+            &json!({"kind": "context_usage", "used": 78_000, "size": 100_000,
+                "provider":"codex", "thread":"th-old-75", "turnId":"prior",
+                "sampledAt":crate::state::now(),"source":"estimated","origin":"thread_token_usage"}),
         )?;
         log(
             db,
@@ -526,4 +528,36 @@ fn runtime_compact_recovery_preserves_worktree_diff_board_and_live_correction_vi
         }
         Ok(())
     })
+}
+
+#[test]
+fn proactive_worker_estimate_includes_split_rules_and_image_at_fork_threshold() {
+    let mut state = rollover::ActivePromptState {
+        rebuilt_budget: crate::prompts::RequestBudget::COMPACT,
+        images: vec!["a.png".into()],
+        system_prompt: Some("规则".repeat(500)),
+        prompt: "任务".repeat(500),
+        initial_board_post_id: 0,
+        effective_skills: vec![],
+        has_inputs: false,
+    };
+    let run = json!({
+        "provider":"antigravity","thread":"parent","session_model":"m",
+        "last_context_usage":{
+            "provider":"antigravity","model":"m","thread":"parent",
+            "sampledAt":crate::state::now(),"source":"reported","origin":"usage_update",
+            "used":4476,"size":10000
+        }
+    });
+    let window = rollover::run_context_window_for(&run, Some("m"));
+    assert!(!window.exceeds_cross_task_fork_limit());
+    assert!(!window.should_rebuild(3023));
+    assert!(window.should_rebuild(state.tokens("antigravity")));
+    assert!(!rollover::run_context_window_for(&run, Some("other")).known());
+    state.images.clear();
+    assert!(!window.should_rebuild(state.tokens("antigravity")));
+    state
+        .prompt
+        .insert_str(0, &state.system_prompt.take().unwrap());
+    assert_eq!(state.tokens("codex"), 2000);
 }

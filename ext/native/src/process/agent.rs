@@ -161,6 +161,28 @@ impl CodexUsageCounters {
         }
     }
 
+    pub(super) fn is_window_fill(self, usage: &Value, used: u64, size: u64) -> bool {
+        let filled = Self {
+            total: Some(size),
+            ..Self::zero()
+        };
+        let last = &usage["last"];
+        used <= size
+            && self == filled
+            && usage["total"]
+                .get("cacheWriteInputTokens")
+                .is_none_or(|n| n == 0)
+            && [
+                "inputTokens",
+                "cachedInputTokens",
+                "cacheWriteInputTokens",
+                "outputTokens",
+                "reasoningOutputTokens",
+            ]
+            .iter()
+            .all(|key| last.get(key).is_none_or(|n| n == 0))
+    }
+
     #[must_use]
     pub(crate) fn from_event(value: &Value) -> Self {
         Self {
@@ -399,8 +421,8 @@ pub(crate) struct UsageNormalizer {
     cli: Cli,
     provider: &'static str,
     model: Option<String>,
-    codex_thread: Option<String>,
-    codex_turn_id: Option<String>,
+    thread: Option<String>,
+    turn_id: Option<String>,
     codex_baseline: CodexBaseline,
     codex_seen_turns: HashSet<(String, String)>,
 }
@@ -440,59 +462,54 @@ impl UsageNormalizer {
             cli,
             provider,
             model: normalize_agy_model_key(model),
-            codex_thread: None,
-            codex_turn_id: None,
+            thread: None,
+            turn_id: None,
             codex_baseline: CodexBaseline::fresh(None),
             codex_seen_turns: HashSet::new(),
         }
     }
 
-    fn observe_codex_thread(&mut self, event: &Value) {
-        if self.cli != Cli::Codex {
-            return;
-        }
+    fn observe_thread(&mut self, event: &Value) {
         let Some(thread) = event["thread"].as_str().filter(|t| !t.is_empty()) else {
             return;
         };
-        if let Some(prev) = self.codex_thread.as_deref()
+        if let Some(prev) = self.thread.as_deref()
             && prev != thread
         {
-            self.codex_baseline = CodexBaseline::fresh(None);
-            self.codex_turn_id = None;
+            if self.cli == Cli::Codex {
+                self.codex_baseline = CodexBaseline::fresh(None);
+            }
+            self.turn_id = None;
         }
-        if self.codex_thread.as_deref() != Some(thread) {
-            self.codex_thread = Some(thread.to_owned());
+        if self.thread.as_deref() != Some(thread) {
+            self.thread = Some(thread.to_owned());
         }
     }
 
-    fn observe_codex_turn(&mut self, event: &Value) {
-        if self.cli != Cli::Codex {
-            return;
-        }
+    fn observe_turn(&mut self, event: &Value) {
         if let Some(turn_id) = event["turnId"].as_str().filter(|id| !id.is_empty())
-            && self.codex_turn_id.as_deref() != Some(turn_id)
+            && self.turn_id.as_deref() != Some(turn_id)
         {
-            self.codex_turn_id = Some(turn_id.to_owned());
+            self.turn_id = Some(turn_id.to_owned());
         }
     }
 
     fn observe_metadata(&mut self, kind: &str, event: &Value) {
         match kind {
             "usage_request" | "session_config" => {
-                if let Some(model) = trim_explicit_model(event["model"].as_str())
-                    && self.model.as_deref() != Some(model)
-                {
-                    self.model = Some(model.to_owned());
+                let model = trim_explicit_model(event["model"].as_str());
+                if kind == "session_config" || model.is_some() {
+                    self.model = model.map(str::to_owned);
                 }
             }
-            "thread" => self.observe_codex_thread(event),
+            "thread" => self.observe_thread(event),
             "turn_received" | "context_usage" => {
-                self.observe_codex_thread(event);
-                self.observe_codex_turn(event);
+                self.observe_thread(event);
+                self.observe_turn(event);
             }
             "turn_status" => {
-                self.observe_codex_thread(event);
-                self.codex_turn_id = None;
+                self.observe_thread(event);
+                self.turn_id = None;
             }
             _ => {}
         }
@@ -522,13 +539,30 @@ impl UsageNormalizer {
                 None
             }
             Some("context_usage") => {
+                if event["provider"]
+                    .as_str()
+                    .is_some_and(|p| p != self.provider)
+                    || self
+                        .thread
+                        .as_deref()
+                        .zip(event["thread"].as_str())
+                        .is_some_and(|(a, b)| a != b)
+                    || self
+                        .turn_id
+                        .as_deref()
+                        .zip(event["turnId"].as_str())
+                        .is_some_and(|(a, b)| a != b)
+                {
+                    return None;
+                }
                 self.observe_metadata("context_usage", &event);
                 let mut out = self.stamp(event);
                 let is_codex = out["provider"].as_str().unwrap_or(self.provider) == "codex";
-                if out
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .is_none_or(|s| s.trim().is_empty())
+                if out["sampledAt"].is_null()
+                    && out
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
                 {
                     out["source"] = json!(if is_codex { "estimated" } else { "reported" });
                 }
@@ -547,15 +581,15 @@ impl UsageNormalizer {
                 Some(self.stamp(event))
             }
             Some("usage" | "usage_partial") => {
-                self.observe_codex_thread(&event);
-                self.observe_codex_turn(&event);
+                self.observe_thread(&event);
+                self.observe_turn(&event);
                 let mut out = self.stamp(event);
                 out["kind"] = json!("usage");
                 let is_codex = out["provider"].as_str().unwrap_or(self.provider) == "codex";
                 if is_codex {
                     for (key, value) in [
-                        ("thread", self.codex_thread.as_deref()),
-                        ("turnId", self.codex_turn_id.as_deref()),
+                        ("thread", self.thread.as_deref()),
+                        ("turnId", self.turn_id.as_deref()),
                     ] {
                         if out
                             .get(key)
@@ -573,14 +607,14 @@ impl UsageNormalizer {
                         .codex_seen_turns
                         .insert((thread.to_owned(), turn_id.to_owned()))
                     {
-                        self.codex_turn_id = None;
+                        self.turn_id = None;
                         return None;
                     }
                     if out["tokenSource"].is_null() {
                         let outcome = apply_codex_usage_delta(&mut out, self.codex_baseline);
                         self.codex_baseline = CodexBaseline::inherited(Some(outcome.next_baseline));
                     }
-                    self.codex_turn_id = None;
+                    self.turn_id = None;
                 } else {
                     if out["tokenSource"].is_null() {
                         out["tokenSource"] = json!("response");
@@ -619,7 +653,6 @@ pub(crate) struct UsageCapture {
     normalizer: Option<UsageNormalizer>,
     purpose: Option<&'static str>,
     events: Vec<Value>,
-    context_usage_idx: Option<usize>,
     has_valid_usage: bool,
     has_usage_snapshot: bool,
 }
@@ -630,7 +663,6 @@ impl UsageCapture {
             normalizer: None,
             purpose: None,
             events: Vec::new(),
-            context_usage_idx: None,
             has_valid_usage: false,
             has_usage_snapshot: false,
         }
@@ -675,12 +707,28 @@ impl UsageCapture {
             {
                 self.has_usage_snapshot = true;
             }
-            if let Some(idx) = self.context_usage_idx {
-                self.events[idx] = event;
-            } else {
-                self.context_usage_idx = Some(self.events.len());
-                self.events.push(event);
+            if let Some(index) = self
+                .events
+                .iter()
+                .enumerate()
+                .rev()
+                .take_while(|(_, e)| !matches!(e["kind"].as_str(), Some("thread" | "turn_status")))
+                .find_map(|(i, e)| {
+                    (e["kind"] == "context_usage"
+                        && ["provider", "thread", "turnId", "model", "origin", "source"]
+                            .iter()
+                            .all(|k| e[*k] == event[*k])
+                        && e["usageSnapshot"].is_object() == event["usageSnapshot"].is_object()
+                        && e["threadTotal"].is_object() == event["threadTotal"].is_object())
+                    .then_some(i)
+                })
+            {
+                if !crate::prompts::context::prefer_window(&event, &self.events[index]) {
+                    return;
+                }
+                self.events.remove(index);
             }
+            self.events.push(event);
         } else {
             if event["kind"] == "usage" {
                 if let Some(purpose) = self.purpose

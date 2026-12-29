@@ -13,6 +13,29 @@ use tokio::{
     runtime::Handle,
 };
 
+#[test]
+fn capture_keeps_prior_totals_and_ignores_late_turn_invalidation() {
+    let mut capture = UsageCapture::from_agent_config(&crate::AgentConfig {
+        provider: "codex".into(),
+        model: Some("gpt".into()),
+        effort: None,
+    });
+    capture.observe_raw(json!({"kind":"turn_received","thread":"t","turnId":"new"}));
+    capture.observe_raw(json!({"kind":"context_usage","thread":"t","turnId":"new",
+        "sampledAt":20,"used":0,"size":100,"source":"estimated","origin":"thread_token_usage",
+        "threadTotal":{"input":9,"output":1,"total":10}}));
+    for turn in ["old", "new"] {
+        capture.observe_raw(json!({"kind":"context_usage","thread":"t","turnId":turn,
+            "sampledAt":21,"source":"unknown","origin":"thread_token_usage"}));
+    }
+    let events = capture.events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["sampledAt"], 20);
+    assert_eq!(events[0]["threadTotal"]["total"], 10);
+    assert_eq!(events[1]["turnId"], "new");
+    assert_eq!(events[1]["source"], "unknown");
+}
+
 mod watchdog_tests {
     use super::*;
 

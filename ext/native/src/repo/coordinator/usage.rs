@@ -4,6 +4,7 @@ use crate::{
         AgentSession, Cancellation, CodexBaseline, CodexUsageCounters, Invocation,
         apply_codex_usage_delta, has_usage_counts, is_activity_event,
     },
+    prompts::context::{compatible_usage, prefer_window},
     repo::log,
 };
 use anyhow::Result;
@@ -102,6 +103,10 @@ impl Meter {
     }
 
     fn observe_turn_identity(&mut self, event: &Value) {
+        if !compatible_usage(&self.call["contextUsage"], event) {
+            self.call["contextUsage"] = Value::Null;
+            self.call["threadTotal"] = Value::Null;
+        }
         for key in ["thread", "turnId"] {
             if event[key].as_str().is_some_and(|s| !s.is_empty()) {
                 self.call[key] = event[key].clone();
@@ -136,6 +141,9 @@ impl Meter {
                 return;
             }
             Some("usage_request" | "session_config") => {
+                if !compatible_usage(&self.call["contextUsage"], event) {
+                    self.call["contextUsage"] = Value::Null;
+                }
                 if let Some(model) = event["model"]
                     .as_str()
                     .filter(|m| !m.is_empty() && *m != "default")
@@ -160,21 +168,33 @@ impl Meter {
                 }
             }
             Some("context_usage") => {
-                self.observe_turn_identity(event);
+                if !compatible_usage(&self.call, event) {
+                    return;
+                }
                 let is_codex = self.call["provider"] == "codex";
-                let source = event["source"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(if is_codex { "estimated" } else { "reported" });
                 let mut ctx = json!({
+                    "provider": self.call["provider"],
                     "used": event["used"],
                     "size": event["size"],
-                    "source": source,
+                    "source": event["source"],
                 });
-                if let Some(origin) = event["origin"].as_str().filter(|s| !s.trim().is_empty()) {
-                    ctx["origin"] = json!(origin);
+                for key in ["thread", "turnId", "model", "origin", "sampledAt"] {
+                    if !event[key].is_null() {
+                        ctx[key] = event[key].clone();
+                    }
                 }
-                self.call["contextUsage"] = ctx;
+                if ctx["model"].is_null() {
+                    ctx["model"] = self.call["model"].clone();
+                }
+                let previous = &self.call["contextUsage"];
+                if prefer_window(&ctx, previous) {
+                    self.observe_turn_identity(event);
+                    self.call["contextUsage"] = ctx;
+                } else if self.call["threadTotal"].is_object()
+                    && event["sampledAt"].as_i64() < previous["sampledAt"].as_i64()
+                {
+                    return;
+                }
                 if is_codex {
                     if let Some(observed) = event
                         .get("threadTotal")
@@ -279,7 +299,7 @@ impl Meter {
         }
         if matches!(call["outcome"].as_str(), Some("cancelled" | "interrupted"))
             && !has_usage_counts(&call)
-            && call["contextUsage"].is_null()
+            && (call["contextUsage"].is_null() || call["contextUsage"]["source"] == "unknown")
             && !self.has_activity
         {
             call["noUsage"] = json!(true);
@@ -429,10 +449,25 @@ pub(super) fn record_analysis(
         return Ok(());
     }
     let calls = calls(db, session, token)?;
+    let ended_with_rollover = db
+        .query_row(
+            "SELECT event->>'$.kind'='coordinator_context_rollover'
+             FROM timeline WHERE requirement=? AND task IS NULL AND attempt=?
+               AND event->>'$.kind' IN ('coordinator_call','coordinator_context_rollover')
+             ORDER BY id DESC LIMIT 1",
+            params![session, token],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let last = calls.last().filter(|_| !ended_with_rollover);
     let mut summary = json!({
         "kind":"coordinator_analysis", "sourceMessage":source, "calls":calls.len(),
         "durationMs":duration_ms, "outcome":outcome, "promptBytes":{},
-        "contextUsage":calls.last().map(|c| &c["contextUsage"])
+        "contextUsage":last.map(|c| &c["contextUsage"]),
+        "thread":last.map(|c| &c["thread"]),
+        "turnId":last.map(|c| &c["turnId"]),
+        "threadTotal":last.map(|c| &c["threadTotal"])
     });
     for key in [
         "provider",
@@ -533,6 +568,54 @@ mod tests {
             [session],
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn repair_without_window_clears_decision_and_preserves_business_usage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = State::open(dir.path())?;
+        let config = antigravity_config();
+        let inv = sample_invocation();
+        st.write_silent(|db| {
+            seed_session(db, "repair")?;
+            let mut meter = Meter::new(&config, AgentSession::New, &inv);
+            for ev in [
+                json!({"kind":"thread","thread":"t"}),
+                json!({"kind":"context_usage","thread":"t","origin":"usage_update",
+                    "source":"reported","sampledAt":20,"used":0,"size":100}),
+                json!({"kind":"context_usage","thread":"t","origin":"usage_command","source":"reported",
+                    "sampledAt":25,"used":88,"size":100,"threadTotal":{"total":400}}),
+                json!({"kind":"context_usage","thread":"t","source":"unknown","sampledAt":10}),
+                json!({"kind":"context_usage","thread":"other","source":"unknown","sampledAt":30}),
+                json!({"kind":"usage","total":4})
+            ] {
+                meter.observe(&ev, &mut |_| {});
+            }
+            let decision = meter.finish("completed");
+            assert_eq!(decision["contextUsage"]["used"], 0);
+            assert_eq!(decision["contextUsage"]["sampledAt"], 20);
+            assert_eq!(decision["threadTotal"]["total"], 400);
+            let meta = CallMeta::Decision { modules: json!({}), sync_mode: "full" };
+            record_call(db, "repair", "a", &decision, &meta)?;
+            record_call(db, "repair", "b", &decision, &meta)?;
+            log(db, "repair", None, Some("b"), &json!({"kind":"coordinator_context_rollover"}))?;
+            record_analysis(db, "repair", "b", 1, 10, "failed")?;
+            let rolled = analysis(db, "repair", "b")?.expect("analysis");
+            assert!(rolled["contextUsage"].is_null());
+            assert!(rolled["threadTotal"].is_null());
+            assert_eq!(rolled["total"], 4);
+            let mut repair = Meter::new(&config, AgentSession::New, &inv).with_thread(Some("t"));
+            repair.observe(&json!({"kind":"usage","total":5}), &mut |_| {});
+            let meta = CallMeta::Repair { sync_mode: None };
+            record_call(db, "repair", "a", &repair.finish("completed"), &meta)?;
+            record_analysis(db, "repair", "a", 1, 10, "completed")?;
+            let summary = analysis(db, "repair", "a")?.expect("analysis");
+            assert!(summary["contextUsage"].is_null());
+            assert_eq!(summary["total"], 9);
+            meter.observe(&json!({"kind":"usage_request","correctionBytes":20}), &mut |_| {});
+            assert!(meter.finish("completed")["contextUsage"].is_null());
+            Ok(())
+        })
     }
 
     #[test]

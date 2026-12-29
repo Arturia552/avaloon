@@ -18,9 +18,6 @@ struct NativeContextSnapshot {
 }
 
 pub(crate) const NATIVE_DIRECT_PROTOCOL_VERSION: i64 = -1;
-/// Prompt-cache TTL threshold (5 minutes) beyond which a warm thread's provider prefix cache
-/// is treated as cold and 75% proactive rebuild skips the extra LLM capsule extraction turn.
-pub(crate) const HOT_CAPSULE_CACHE_TTL_MS: i64 = 300_000;
 
 fn explicit_setting(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty() && *v != "default")
@@ -39,7 +36,7 @@ pub(super) struct Session {
     pub thread: Option<String>,
     pub last_message_id: i64,
     pub seen_capsule_version: i64,
-    pub updated_at: Option<i64>,
+    pub provider: String,
     pub usage: Value,
     pub session_model: Option<String>,
     pub observed_session_model: Option<Option<String>>,
@@ -51,7 +48,7 @@ pub(super) struct Session {
 }
 
 struct CommittedSessionMeta {
-    updated_at: i64,
+    usage: Value,
     session_model: Option<String>,
     model_override: bool,
     effort_override: bool,
@@ -66,7 +63,6 @@ impl Session {
             .or_else(|| explicit_setting(saved.model.as_deref()).map(str::to_owned));
         let auto_title = non_empty_auto_title(&usage);
         let seen_capsule_version = usage["seenCapsuleVersion"].as_i64().unwrap_or(0).max(0);
-        let updated_at = usage.get("updatedAt").and_then(Value::as_i64);
         let model_override = usage["modelOverride"] == true;
         let effort_override = usage["effortOverride"] == true;
         let (native_repo_memories, native_repo_memory_tracked) =
@@ -85,7 +81,7 @@ impl Session {
             thread: Some(saved.thread),
             last_message_id: saved.last_message_id.max(0),
             seen_capsule_version,
-            updated_at,
+            provider: saved.provider,
             usage,
             session_model,
             observed_session_model: None,
@@ -156,7 +152,13 @@ impl Session {
                 ..Self::default()
             });
         }
-        Self::from_saved(db, id, saved)
+        let changed =
+            explicit_setting(saved.model.as_deref()) != explicit_setting(lead.model.as_deref());
+        let mut session = Self::from_saved(db, id, saved)?;
+        if changed {
+            session.usage = Value::Null;
+        }
+        Ok(session)
     }
 
     pub fn load_native_auto_title(db: &Connection, id: &str) -> Result<Option<String>> {
@@ -166,18 +168,33 @@ impl Session {
         Self::native_auto_title(db, id, &saved)
     }
 
+    fn window_at(&self, now: i64) -> ContextWindow {
+        ContextWindow::read(
+            &self.usage,
+            &self.provider,
+            self.thread.as_deref(),
+            self.session_model.as_deref(),
+            now,
+        )
+    }
+
     pub fn window(&self) -> ContextWindow {
-        ContextWindow {
-            size: self.usage["size"].as_u64().unwrap_or_default(),
-            used: self.usage["used"].as_u64().unwrap_or_default(),
+        self.window_at(crate::state::now())
+    }
+
+    pub fn window_for(&self, lead: &AgentConfig) -> ContextWindow {
+        let model = explicit_setting(lead.model.as_deref());
+        if self.provider != lead.provider
+            || self.model_override != model.is_some()
+            || model.is_some_and(|m| self.usage["model"] != m)
+        {
+            return ContextWindow::default();
         }
+        self.window()
     }
 
     pub fn allows_hot_capsule_extract(&self, now_ms: i64) -> bool {
-        self.window().allows_hot_capsule_extract()
-            && self
-                .updated_at
-                .is_none_or(|updated_at| now_ms.saturating_sub(updated_at) <= HOT_CAPSULE_CACHE_TTL_MS)
+        self.window_at(now_ms).allows_hot_capsule_extract()
     }
 
     pub fn mode(&self) -> AgentSession<'_> {
@@ -231,13 +248,20 @@ impl Session {
                 }
             }),
         };
-        let updated_at = crate::state::now();
+
         let model_override = explicit_model.is_some();
         let effort_override = explicit_effort.is_some();
         let mut usage = json!({
             "used": self.usage["used"],
             "size": self.usage["size"],
-            "updatedAt": updated_at,
+            "updatedAt": self.usage["sampledAt"],
+            "sampledAt": self.usage["sampledAt"],
+            "source": self.usage["source"],
+            "origin": self.usage["origin"],
+            "provider": self.usage["provider"],
+            "model": self.usage["model"],
+            "thread": self.usage["thread"],
+            "turnId": self.usage["turnId"],
             "sessionModel": session_model,
             "modelOverride": model_override,
             "effortOverride": effort_override,
@@ -260,7 +284,7 @@ impl Session {
             "分析已被替换"
         );
         Ok(Some(CommittedSessionMeta {
-            updated_at,
+            usage,
             session_model,
             model_override,
             effort_override,
@@ -286,7 +310,8 @@ impl Session {
             serde_json::to_value(snapshot)?,
         )? {
             self.last_message_id = last_message_id;
-            self.updated_at = Some(meta.updated_at);
+            self.provider.clone_from(&lead.provider);
+            self.usage = meta.usage;
             self.session_model = meta.session_model;
             self.model_override = meta.model_override;
             self.effort_override = meta.effort_override;
@@ -315,7 +340,8 @@ impl Session {
             snapshot,
         )? {
             self.last_message_id = last_message_id;
-            self.updated_at = Some(meta.updated_at);
+            self.provider.clone_from(&lead.provider);
+            self.usage = meta.usage;
             self.session_model = meta.session_model;
             self.model_override = meta.model_override;
             self.effort_override = meta.effort_override;

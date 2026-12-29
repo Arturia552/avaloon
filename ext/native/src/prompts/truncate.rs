@@ -948,6 +948,80 @@ pub(super) fn append_skills(prefix: &mut String, skills: &[SkillReference], rule
     }
 }
 
+// Estimate one token per Unicode scalar in the rendered model input. Paths and metadata
+// already in the prompt count as text. Image blocks use a fixed allowance, excluding
+// transport paths/base64, RPC framing and provider-injected tools or hidden instructions.
+pub(crate) fn request_tokens(
+    provider: &str,
+    system: Option<&str>,
+    prompt: &str,
+    schema: Option<&str>,
+    images: &[String],
+) -> u64 {
+    let system = system.map(str::trim).filter(|s| !s.is_empty());
+    let split = crate::process::uses_system_prompt(provider);
+    let schema_tokens = match schema {
+        None => 0,
+        Some(_) if split && system.is_some_and(super::is_coordinator_slim_resume_system_prompt) => {
+            0
+        }
+        Some(schema) if split => super::acp_schema_instruction(schema).chars().count(),
+        Some(schema) => schema.chars().count(),
+    };
+    let separator = usize::from(!split && system.is_some() && !prompt.is_empty());
+    let text = prompt.chars().count()
+        + system.map_or(0, |s| s.chars().count())
+        + separator
+        + schema_tokens;
+    (text as u64).saturating_add((images.len() as u64).saturating_mul(1_024))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RequestBudget(pub(crate) u64);
+
+impl RequestBudget {
+    pub(crate) const COMPACT: Self = Self(12_000);
+
+    pub(crate) fn for_window(window: super::context::ContextWindow) -> Self {
+        if !window.known() {
+            // Independent request cap. No occupancy estimate or threshold for an unknown thread.
+            return Self(24_000);
+        }
+        // Reserve the output quarter once, before subtracting trusted history.
+        Self(window.input_ceiling().saturating_sub(window.used))
+    }
+
+    pub(crate) fn for_turn(
+        window: super::context::ContextWindow,
+        rebuilt: Option<Self>,
+        compact: bool,
+    ) -> Self {
+        let budget = rebuilt.unwrap_or_else(|| Self::for_window(window));
+        if compact {
+            budget.min(Self::COMPACT)
+        } else {
+            budget
+        }
+    }
+
+    pub(crate) fn rebuilt(window: super::context::ContextWindow) -> Self {
+        if window.known() {
+            Self(window.input_ceiling().min(16_000))
+        } else {
+            Self(16_000)
+        }
+    }
+
+    pub(crate) fn check(self, tokens: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            tokens <= self.0,
+            "请求预算不足，保留当前输入和必要规则后预计需要 {tokens} token，可用 {} token",
+            self.0
+        );
+        Ok(())
+    }
+}
+
 /// Split system-level static constraints and per-turn user payload for ACP `systemPrompt.append`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SplitPrompt {

@@ -309,7 +309,11 @@ pub(super) fn terminal_status(turn: &Value, thread: &str, id: &str) -> Option<&'
     }
 }
 
-pub(super) fn read_terminal_status(reply: &Value, thread: &str, id: &str) -> Option<&'static str> {
+pub(super) fn read_terminal_status(
+    reply: &Value,
+    thread: &str,
+    id: &str,
+) -> Option<(&'static str, Value)> {
     let snapshot = &reply["thread"];
     if snapshot["id"] != thread
         || !consistent_ids(reply, thread, id)
@@ -325,7 +329,7 @@ pub(super) fn read_terminal_status(reply: &Value, thread: &str, id: &str) -> Opt
     if matches.next().is_some() {
         return None;
     }
-    terminal_status(turn, thread, id)
+    Some((terminal_status(turn, thread, id)?, turn["error"].clone()))
 }
 
 pub(super) fn confirmed_thread<'a>(

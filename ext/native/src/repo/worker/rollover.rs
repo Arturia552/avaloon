@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::{direct, fork, lifecycle, schedule};
+use crate::prompts::{RequestBudget, request_tokens};
 
 pub(crate) const MAX_WORKER_COMPACT_RECOVERIES: usize = 2;
 
@@ -22,11 +23,32 @@ const WORKER_ROLLOVER_NORMAL_SUMMARY_MAX_CHARS: usize = 2_400;
 const WORKER_ROLLOVER_COMPACT_SUMMARY_MAX_CHARS: usize = 1_050;
 
 pub(super) fn run_context_window(run: &Value) -> crate::prompts::context::ContextWindow {
-    let usage = &run["last_context_usage"];
-    crate::prompts::context::ContextWindow {
-        size: usage["size"].as_u64().unwrap_or_default(),
-        used: usage["used"].as_u64().unwrap_or_default(),
+    if run["provider"] == "codex"
+        && run["last_turn"].is_string()
+        && run["last_turn"] != run["last_context_usage"]["turnId"]
+    {
+        return Default::default();
     }
+    crate::prompts::context::ContextWindow::read(
+        &run["last_context_usage"],
+        run["provider"].as_str().unwrap_or_default(),
+        run["thread"].as_str(),
+        run["session_model"].as_str(),
+        crate::state::now(),
+    )
+}
+
+pub(super) fn run_context_window_for(
+    run: &Value,
+    model: Option<&str>,
+) -> crate::prompts::context::ContextWindow {
+    let model = process::trim_explicit_model(model);
+    if model.is_some_and(|m| run["last_context_usage"]["model"] != m)
+        || (model.is_none() && run["model_override"] == 1)
+    {
+        return Default::default();
+    }
+    run_context_window(run)
 }
 
 pub(super) fn parse_worker_handoff_summary(
@@ -2472,6 +2494,7 @@ pub(super) async fn rebuild_fresh_prompt_bundle(
     allowed_user_skills: &HashSet<String>,
     repair: Option<&Value>,
     budget_mode: crate::prompts::WorkerBudgetMode,
+    budget: RequestBudget,
     rollover_section: &str,
     join_err: &'static str,
 ) -> Result<(Vec<String>, Option<String>, String, i64, Vec<String>, bool)> {
@@ -2505,6 +2528,7 @@ pub(super) async fn rebuild_fresh_prompt_bundle(
             None,
             crate::prompts::WorkerSessionMode::Fresh,
             budget_mode,
+            Some(budget),
             true,
             &rollover_section,
             "",
@@ -2536,6 +2560,7 @@ pub(super) fn build_worker_prompt_bundle(
     existing_effective_skills: Option<Vec<String>>,
     session_mode: crate::prompts::WorkerSessionMode,
     budget_mode: crate::prompts::WorkerBudgetMode,
+    budget: Option<RequestBudget>,
     is_fresh: bool,
     rollover_section: &str,
     cross_task_fork_section: &str,
@@ -2633,7 +2658,7 @@ pub(super) fn build_worker_prompt_bundle(
     } else {
         String::new()
     };
-    let (mut board_context, pinned_memories, active_canvases) = st.read(|db| {
+    let (board_context, pinned_memories, active_canvases) = st.read(|db| {
         let board_context = board::worker_board_context(db, s, tid)?;
         let mut memory_query = memory::MemoryRecallQuery::default();
         memory_query.push_text(&spec.title);
@@ -2678,20 +2703,10 @@ pub(super) fn build_worker_prompt_bundle(
         let active_canvases = crate::repo::canvas::list_active_index_for_prompt(db, s, 16)?;
         Ok((board_context, pinned_memories, active_canvases))
     })?;
-    let upper_post_ids = board_context.displayed_upper_post_ids(budget_mode);
-    crate::prompts::trim_worker_board_mentions(
-        &mut board_context.unread_mentions,
-        budget_mode,
-        &upper_post_ids,
-    );
-    let initial_board_post_id = board_context
-        .unread_mentions
-        .last()
-        .map_or(0, |post| post.id);
     let task_spec_json = serde_json::to_string(spec)?;
-    let (system_prompt, prompt) = crate::prompts::worker_invocation_prompt(
+    let (system_prompt, prompt, initial_board_post_id) = crate::prompts::worker_invocation_prompt(
         provider,
-        &crate::prompts::WorkerPrompt {
+        crate::prompts::WorkerPrompt {
             mode: session_mode,
             budget_mode,
             workspace: spec.workspace,
@@ -2706,7 +2721,9 @@ pub(super) fn build_worker_prompt_bundle(
             source_message: &message,
             task_spec_json: &task_spec_json,
         },
-    );
+        &images,
+        budget,
+    )?;
     Ok((
         images,
         system_prompt,
@@ -2718,6 +2735,7 @@ pub(super) fn build_worker_prompt_bundle(
 }
 
 pub(super) struct ActivePromptState {
+    pub(super) rebuilt_budget: RequestBudget,
     pub(super) images: Vec<String>,
     pub(super) system_prompt: Option<String>,
     pub(super) prompt: String,
@@ -2727,6 +2745,16 @@ pub(super) struct ActivePromptState {
 }
 
 impl ActivePromptState {
+    pub(super) fn tokens(&self, provider: &str) -> u64 {
+        request_tokens(
+            provider,
+            self.system_prompt.as_deref(),
+            &self.prompt,
+            None,
+            &self.images,
+        )
+    }
+
     pub(super) fn apply_rebuilt(
         &mut self,
         rebuilt: (Vec<String>, Option<String>, String, i64, Vec<String>, bool),
@@ -2777,12 +2805,12 @@ pub(super) async fn maybe_run_proactive_rollover(
         ..
     } = active_session_plan
     {
-        let window = run_context_window(run);
-        let current_chars = prompt_state.prompt.chars().count() as u64;
+        let window = run_context_window_for(run, worker.model.as_deref());
+        let tokens = prompt_state.tokens(provider);
         let exceeds_fork_limit = window.exceeds_cross_task_fork_limit();
-        let exceeds_rebuild = window.should_rebuild(current_chars);
+        let exceeds_rebuild = window.should_rebuild(tokens);
         if !exceeds_fork_limit && !exceeds_rebuild {
-            return Ok(());
+            return RequestBudget::for_window(window).check(tokens);
         }
         let parent_thread = run["thread"]
             .as_str()
@@ -2802,7 +2830,7 @@ pub(super) async fn maybe_run_proactive_rollover(
             detail: fork::format_parent_context_too_large_detail(
                 &origin.source_label,
                 window,
-                (!exceeds_fork_limit).then_some(current_chars),
+                (!exceeds_fork_limit).then_some(tokens),
             ),
         };
         let fallback_stage = match spec.workspace {
@@ -2856,6 +2884,7 @@ pub(super) async fn maybe_run_proactive_rollover(
             allowed_user_skills,
             repair,
             crate::prompts::WorkerBudgetMode::Normal,
+            prompt_state.rebuilt_budget,
             "",
             "重建降级新会话提示词任务异常退出",
         )
@@ -2864,34 +2893,17 @@ pub(super) async fn maybe_run_proactive_rollover(
         return Ok(());
     }
 
-    let proactive_rollover = match active_session_plan {
-        fork::TaskSessionPlan::Resume(run) => {
-            let window = run_context_window(run);
-            let current_chars = prompt_state.prompt.chars().count() as u64;
-            window
-                .should_rebuild(current_chars)
-                .then(|| (window, run.clone(), false))
-        }
-        fork::TaskSessionPlan::Fork {
-            run,
-            cross_task: None,
-            ..
-        } => {
-            let window = run_context_window(run);
-            let current_chars = prompt_state.prompt.chars().count() as u64;
-            window
-                .should_rebuild(current_chars)
-                .then(|| (window, run.clone(), true))
-        }
-        fork::TaskSessionPlan::Fork {
-            cross_task: Some(_),
-            ..
-        }
-        | fork::TaskSessionPlan::New => None,
+    let (run, was_fork) = match active_session_plan {
+        fork::TaskSessionPlan::Resume(run) => (run, false),
+        fork::TaskSessionPlan::Fork { run, .. } => (run, true),
+        fork::TaskSessionPlan::New => return Ok(()),
     };
-    let Some((window, prev_run, was_fork)) = proactive_rollover else {
-        return Ok(());
-    };
+    let window = run_context_window_for(run, worker.model.as_deref());
+    let tokens = prompt_state.tokens(provider);
+    if !window.should_rebuild(tokens) {
+        return RequestBudget::for_window(window).check(tokens);
+    }
+    let prev_run = run.clone();
     let prev_task = prev_run["task"].as_str().map(str::to_owned);
     let prev_attempt = prev_run["attempt"].as_str().map(str::to_owned);
     let prev_thread = prev_run["thread"].as_str().map(str::to_owned);
@@ -2905,10 +2917,16 @@ pub(super) async fn maybe_run_proactive_rollover(
             .or_else(|| process::trim_explicit_model(worker.model.as_deref()))
             .map(str::to_owned);
     let mut extracted_summary: Option<crate::prompts::WorkerHandoffSummary> = None;
-    if allow_hot_extract {
+    let extraction = if allow_hot_extract {
+        let prompt = crate::prompts::worker_handoff_extract_prompt(spec.workspace);
+        let schema = crate::prompts::worker_handoff_schema()?;
+        let tokens = request_tokens(provider, None, &prompt, Some(&schema), &[]);
+        (tokens <= window.size.saturating_sub(window.used)).then_some((prompt, schema))
+    } else {
+        None
+    };
+    if let Some((extract_prompt, extract_schema)) = extraction {
         lifecycle::set_task_stage_async(st, root, s, tid, attempt, "提炼上下文交接摘要").await?;
-        let extract_prompt = crate::prompts::worker_handoff_extract_prompt(spec.workspace);
-        let extract_schema = crate::prompts::worker_handoff_schema()?;
         let extract_session = process::AgentSession::Resume {
             thread: field(&prev_run, "thread")?,
             session_model: prev_run["session_model"].as_str(),
@@ -3216,6 +3234,7 @@ pub(super) async fn maybe_run_proactive_rollover(
         allowed_user_skills,
         repair,
         crate::prompts::WorkerBudgetMode::Normal,
+        prompt_state.rebuilt_budget,
         &rollover_section,
         "重建交接任务提示词任务异常退出",
     )
@@ -3412,6 +3431,7 @@ pub(super) async fn run_compact_recovery(
         allowed_user_skills,
         repair,
         crate::prompts::WorkerBudgetMode::Compact,
+        prompt_state.rebuilt_budget.min(RequestBudget::COMPACT),
         &rollover_section,
         "重建超限恢复提示词任务异常退出",
     )

@@ -46,6 +46,75 @@ fn server(body: &str) -> Config {
 }
 
 #[tokio::test]
+async fn usage_queued_before_turn_start_keeps_model_and_last_trusted_counts() -> anyhow::Result<()>
+{
+    use crate::process::{Invocation, RoleConfig, Subagents};
+
+    let config = server(
+        r#"
+        const threadId = '283efe9a-38da-4fa6-91df-caf472044b13', turnId = 'turn-1';
+        if (method === 'thread/start') return send({id,result:{thread:{id:threadId},model:'model-a'}});
+        if (method === 'thread/unsubscribe') return send({id,result:{}});
+        assert.equal(method, 'turn/start');
+        const sample = (total, used) => send({method:'thread/tokenUsage/updated',params:{
+            threadId, turnId, tokenUsage:{modelContextWindow:100, total,last:{totalTokens:used}}
+        }});
+        sample({totalTokens:30}, 20);
+        sample({totalTokens:100,inputTokens:0,cachedInputTokens:0,outputTokens:0,reasoningOutputTokens:0}, 70);
+        send({id,result:{threadId,turn:{id:turnId,status:'inProgress'}}});
+        send({method:'error',params:{threadId,turnId,willRetry:false,error:{codexErrorInfo:'contextWindowExceeded'}}});
+        "#,
+    );
+    let policy = CodexPolicy::Worker(Subagents::Disabled);
+    let request = policy.request(
+        &RoleConfig::default(),
+        &Invocation {
+            dir: &config.cwd,
+            system_prompt: None,
+            prompt: "run",
+            schema: None,
+            images: &[],
+        },
+        AgentSession::New,
+        None,
+        None,
+    )?;
+    let mut events = Vec::new();
+    let error = Manager::default()
+        .execute(
+            config,
+            policy,
+            request,
+            None,
+            &Cancellation::default(),
+            |event| {
+                if matches!(
+                    event["kind"].as_str(),
+                    Some("usage" | "usage_partial" | "context_usage")
+                ) {
+                    events.push(event);
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("contextWindowExceeded"));
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["used"], 20);
+    assert_eq!(events[1]["source"], "unknown");
+    assert_eq!(events[2]["kind"], "usage_partial");
+    assert_eq!(events[2]["total"], 30);
+    assert_eq!(events[2]["sampledAt"], events[0]["sampledAt"]);
+    for event in events {
+        assert_eq!(event["model"], "model-a");
+        assert_eq!(event["turnId"], "turn-1");
+        assert_eq!(event["thread"], "283efe9a-38da-4fa6-91df-caf472044b13");
+        assert!(event["sampledAt"].is_i64());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn worker_rejects_unconfirmed_resume_and_fork_before_turn() -> anyhow::Result<()> {
     use crate::process::{AgentSession, Invocation, RoleConfig, Subagents};
     let config = server(

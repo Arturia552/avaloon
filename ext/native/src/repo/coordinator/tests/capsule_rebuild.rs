@@ -183,7 +183,9 @@ fn coordinator_75_percent_rebuild_runs_hot_capsule_extract_and_trims_watermark_t
              VALUES('coord_75','codex',?1,?2)",
             params![
                 hot_thread,
-                json!({"used": 76_000, "size": 100_000}).to_string()
+                json!({"used": 76_000, "size": 100_000, "provider":"codex", "thread":hot_thread,
+                    "turnId":"decision", "sampledAt":crate::state::now(),
+                    "source":"estimated", "origin":"thread_token_usage"}).to_string()
             ],
         )?;
         Ok((msg1, msg2, p1.id, p2.id, obs1.id, obs2.id))

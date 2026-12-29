@@ -16,6 +16,7 @@ use crate::{
         AgentSession, CodexPolicy, Invocation, NativeNextTurn, NativeTurnControl,
         NativeTurnOutcome, NativeTurnRequest,
     },
+    prompts::RequestBudget,
     repo::{AnalysisKind, session as load_session, session_closed_for_tasks, task_analysis_paused},
     state::NativeInterruptTarget,
 };
@@ -457,14 +458,14 @@ impl Analysis {
         run_outcome: &mut RunOutcome,
     ) -> Result<()> {
         let mut recovery = None;
-        let mut capsule_rebuilt = false;
+        let mut rebuilt_budget = None;
         let mut pre_prepared: Option<Prepared> = None;
         let mut pending_capsule_plan: Option<HotCapsulePlan> = None;
         loop {
             ensure!(!self.cancel.is_cancelled(), "已停止");
             if let Some(plan) = pending_capsule_plan.take() {
+                rebuilt_budget = Some(RequestBudget::rebuilt(plan.hot_session.window()));
                 self.extract_and_save_capsule(plan).await?;
-                capsule_rebuilt = true;
                 continue;
             }
             let prepared = if let Some(ready) = pre_prepared.take() {
@@ -473,7 +474,7 @@ impl Analysis {
                 let mut blocking = self.clone_for_blocking();
                 blocking.provider_session = std::mem::take(&mut self.provider_session);
                 let (step, provider_session) = tokio::task::spawn_blocking(move || {
-                    let step = blocking.prepare_step(recovery, capsule_rebuilt)?;
+                    let step = blocking.prepare_step(recovery, rebuilt_budget)?;
                     Ok::<_, anyhow::Error>((step, blocking.provider_session))
                 })
                 .await
@@ -482,8 +483,8 @@ impl Analysis {
                 match step {
                     PrepareStep::Ready(prepared) => prepared,
                     PrepareStep::RebuildCapsule(plan) => {
+                        rebuilt_budget = Some(RequestBudget::rebuilt(plan.hot_session.window()));
                         self.extract_and_save_capsule(*plan).await?;
-                        capsule_rebuilt = true;
                         continue;
                     }
                 }
@@ -650,9 +651,6 @@ impl Analysis {
                 if let Some(model) = observed.session_model {
                     guard.provider_session.observed_session_model = Some(model);
                 }
-                if let Some(usage) = observed.context_usage {
-                    guard.provider_session.usage = usage;
-                }
                 if observed.no_retry {
                     guard.no_retry = true;
                 }
@@ -751,6 +749,7 @@ impl Analysis {
                             .expect("orchestration loop state lock poisoned");
                         guard.meter_finished = true;
                         let call_event = guard.meter.finish(meter_outcome);
+                        guard.provider_session.usage = call_event["contextUsage"].clone();
                         let _ = writer_tx.send(OrchestrationWriterMsg::Event(Box::new(
                             OrchestrationWriterEvent {
                                 token: guard.token.clone(),
@@ -1131,7 +1130,7 @@ impl Analysis {
                             provider_session: Session::default(),
                             repair_conflicts: None,
                         };
-                        match next_analysis.prepare_step(None, false)? {
+                        match next_analysis.prepare_step(None, None)? {
                             PrepareStep::RebuildCapsule(plan) => {
                                 let mut guard = shared_blocking
                                     .lock()
@@ -1361,7 +1360,7 @@ impl Analysis {
                             self.provider_session = Session::default();
                             run_outcome.usage_recorded = false;
                             recovery = None;
-                            capsule_rebuilt = false;
+                            rebuilt_budget = None;
                             continue;
                         }
                         OrchestrationLoopExit::RunPreparedNextTurn {
@@ -1376,7 +1375,7 @@ impl Analysis {
                             self.provider_session = provider_session;
                             run_outcome.usage_recorded = false;
                             recovery = None;
-                            capsule_rebuilt = false;
+                            rebuilt_budget = None;
                             pre_prepared = Some(*prepared);
                             continue;
                         }
@@ -1391,7 +1390,7 @@ impl Analysis {
                             self.provider_session = Session::default();
                             run_outcome.usage_recorded = false;
                             recovery = None;
-                            capsule_rebuilt = false;
+                            rebuilt_budget = None;
                             pending_capsule_plan = Some(*plan);
                             continue;
                         }
@@ -1460,7 +1459,7 @@ impl Analysis {
                                         self.provider_session = Session::default();
                                         run_outcome.usage_recorded = false;
                                         recovery = None;
-                                        capsule_rebuilt = false;
+                                        rebuilt_budget = None;
                                         native_control = repair_control;
                                         continue;
                                     }
@@ -1528,7 +1527,7 @@ impl Analysis {
                                     self.provider_session = Session::default();
                                     run_outcome.usage_recorded = false;
                                     recovery = None;
-                                    capsule_rebuilt = false;
+                                    rebuilt_budget = None;
                                     native_control = repair_control;
                                     let st = Arc::clone(&self.st);
                                     let root = self.root.clone();
@@ -1558,6 +1557,9 @@ impl Analysis {
                             provider::recovery(&error, final_resumed, final_thread_opened)
                     {
                         recovery = Some(next_recovery);
+                        rebuilt_budget.get_or_insert_with(|| {
+                            RequestBudget::rebuilt(self.provider_session.window())
+                        });
                         let previous_thread = self.provider_session.thread.take();
                         self.provider_session = Session::default();
                         if next_recovery == provider::Recovery::Compact {

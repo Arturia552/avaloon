@@ -70,14 +70,14 @@ pub(super) fn log_cross_task_fork_fallback(
 pub(super) fn format_parent_context_too_large_detail(
     source_label: &str,
     window: crate::prompts::context::ContextWindow,
-    added_prompt_chars: Option<u64>,
+    added_request_tokens: Option<u64>,
 ) -> String {
-    if let Some(current_chars) = added_prompt_chars
+    if let Some(request_tokens) = added_request_tokens
         && window.size > 0
     {
         return format!(
-            "{source_label}上下文已用 {}/{} tokens（叠加当前提示词约 {} 字符后达到 75% 重建阈值），已降级为新开会话",
-            window.used, window.size, current_chars
+            "{source_label}上下文已用 {}/{} tokens（叠加当前请求约 {} tokens 后达到 75% 重建阈值），已降级为新开会话",
+            window.used, window.size, request_tokens
         );
     }
     if window.size > 0 {
@@ -210,32 +210,11 @@ pub(super) fn resolve_cross_task_fork(
         }
         let usage = coordinator::storage::load_usage(db, s, &saved.provider, &saved.thread)?
             .unwrap_or_default();
-        let used = usage["used"].as_u64().unwrap_or(0);
-        let size = usage["size"].as_u64().unwrap_or(0);
-        let window = crate::prompts::context::ContextWindow { size, used };
-        if window.exceeds_cross_task_fork_limit() {
-            return make_fallback(
-                "coordinator",
-                "parent_context_too_large",
-                Some(saved.provider),
-                None,
-                None,
-                format_parent_context_too_large_detail("协调员会话", window, None),
-            );
-        }
         let codex_usage_str: Option<String> = if cli == process::Cli::Codex {
             load_coordinator_codex_baseline(db, s, &saved.thread)?
                 .map(|counters| counters.to_json().to_string())
         } else {
             None
-        };
-        let last_context_usage = if size > 0 || used > 0 {
-            json!({
-                "used": used,
-                "size": size,
-            })
-        } else {
-            Value::Null
         };
         let session_model = usage["sessionModel"]
             .as_str()
@@ -253,12 +232,23 @@ pub(super) fn resolve_cross_task_fork(
             "model_override": i64::from(usage["modelOverride"] == true),
             "effort_override": i64::from(usage["effortOverride"] == true),
             "last_turn": last_turn,
-            "last_context_usage": last_context_usage,
+            "last_context_usage": usage,
             "usage": codex_usage_str,
             "already_resumed": 0,
             "task": Value::Null,
             "attempt": Value::Null,
         });
+        let window = super::rollover::run_context_window_for(&run, worker.model.as_deref());
+        if window.exceeds_cross_task_fork_limit() {
+            return make_fallback(
+                "coordinator",
+                "parent_context_too_large",
+                Some(saved.provider),
+                None,
+                None,
+                format_parent_context_too_large_detail("协调员会话", window, None),
+            );
+        }
         return Ok(CrossTaskForkResolution::Fork {
             run,
             origin: CrossTaskFork {
@@ -387,7 +377,7 @@ pub(super) fn resolve_cross_task_fork(
     } else {
         format!("上游任务 {fork_target}")
     };
-    let window = super::rollover::run_context_window(&run);
+    let window = super::rollover::run_context_window_for(&run, worker.model.as_deref());
     if window.exceeds_cross_task_fork_limit() {
         return make_fallback(
             "task",
@@ -505,16 +495,12 @@ pub(super) fn load_previous_run(
                    AND e.event->>'$.kind'='turn_status' AND e.event->>'$.thread'=c.thread
                    AND (e.event->>'$.status'='completed'
                         OR (c.provider='codex' AND e.event->>'$.status' IN ('failed','interrupted')))
-                 ORDER BY e.id DESC LIMIT 1) last_turn,
-                (SELECT e.event FROM timeline e
-                 WHERE e.requirement=t.requirement AND e.task=c.task AND e.attempt=c.attempt
-                   AND e.event->>'$.kind'='context_usage'
                    AND e.id > coalesce((
                        SELECT max(r.id) FROM timeline r
                        WHERE r.requirement=t.requirement AND r.task=c.task AND r.attempt=c.attempt
-                         AND r.event->>'$.kind'='worker_context_rollover'
+                         AND r.event->>'$.kind' IN ('worker_context_rollover','cross_task_fork_fallback')
                    ), 0)
-                 ORDER BY e.id DESC LIMIT 1) AS 'last_context_usage:json',
+                 ORDER BY e.id DESC LIMIT 1) last_turn,
                 t.enabled,t.current_attempt,t.dir task_dir,
                 coalesce(t.definition->>'$.workspace','worktree') prev_workspace
          FROM task_runs c
@@ -524,6 +510,60 @@ pub(super) fn load_previous_run(
         params![attempt, requirement],
     )?
     .pop();
+    if let Some(run) = &mut run {
+        let mut stmt = db.prepare_cached(
+            "SELECT event FROM timeline
+             WHERE requirement=?1 AND task=?2 AND attempt=?3
+               AND event->>'$.kind' IN ('context_usage','usage','turn_status')
+               AND coalesce(event->>'$.purpose','') NOT IN ('merge','merge_resolve','merge_review','commit_correction')
+               AND (event->>'$.thread' IS NULL OR event->>'$.thread'=?4)
+               AND (event->>'$.provider' IS NULL OR event->>'$.provider'=?5)
+               AND id > coalesce((
+                   SELECT max(id) FROM timeline
+                   WHERE requirement=?1 AND task=?2 AND attempt=?3
+                     AND event->>'$.kind' IN ('worker_context_rollover','cross_task_fork_fallback')
+               ), 0)
+             ORDER BY id",
+        )?;
+        let events = stmt.query_map(
+            params![
+                requirement,
+                run["task"],
+                attempt,
+                run["thread"],
+                run["provider"]
+            ],
+            |row| row.get::<_, Value>(0),
+        )?;
+        let mut samples = Vec::new();
+        let mut turn = None;
+        for event in events {
+            let event = event?;
+            if event["kind"] == "context_usage" {
+                samples.push(event);
+            } else if let Some(id) = event["turnId"].as_str() {
+                turn = Some(id.to_owned());
+            }
+        }
+        let mut selected = Value::Null;
+        for sample in samples {
+            if turn
+                .as_deref()
+                .zip(sample["turnId"].as_str())
+                .is_some_and(|(a, b)| a != b)
+                || run["session_model"]
+                    .as_str()
+                    .zip(sample["model"].as_str())
+                    .is_some_and(|(a, b)| a != b)
+            {
+                continue;
+            }
+            if crate::prompts::context::prefer_window(&sample, &selected) {
+                selected = sample;
+            }
+        }
+        run["last_context_usage"] = selected;
+    }
     if let Some(ref mut run) = run
         && run["provider"] == "codex"
     {

@@ -7,8 +7,8 @@ use super::{
         SessionOptions, apply_effort_defaults, open_probe_session, snapshot_matches_target,
     },
     protocol::{
-        SchemaInstructionMode, StructuredReplyError, append_stopped, appends_stopped,
-        attach_board_mcp, emit_prompt_usage, is_rpc_error, map_request_error, parse_context_usage,
+        ContextUsage, SchemaInstructionMode, StructuredReplyError, append_stopped, appends_stopped,
+        attach_board_mcp, is_rpc_error, map_request_error, parse_context_usage,
         parse_structured_reply, parse_usage_command_available, parse_usage_report, prepare_prompt,
         prompt_stopped, user_blocks,
     },
@@ -43,6 +43,7 @@ const GRACE: Duration = Duration::from_millis(500);
 pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const TURN_USAGE_TIMEOUT: Duration = Duration::from_secs(6);
+const USAGE_UPDATE_GRACE: Duration = Duration::from_millis(50);
 const REASONING_COALESCE_INTERVAL: Duration = Duration::from_millis(120);
 const CLEAN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -243,19 +244,22 @@ impl PromptEventState<'_> {
                     emit(progress);
                 }
             }
-            SessionEvent::Update(update) => {
+            SessionEvent::Update(mut update) => {
                 if meta.handle_update(&update, emit) {
                     return;
                 }
                 let kind = update["sessionUpdate"].as_str();
-                if !self.received
-                    && matches!(
-                        kind,
-                        Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
-                    )
-                {
-                    self.received = true;
-                    emit(json!({"kind": "turn_received"}));
+                if matches!(
+                    kind,
+                    Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
+                ) {
+                    meta.observe_activity(&update);
+                    if !self.received {
+                        self.received = true;
+                        let mut received = json!({"kind": "turn_received"});
+                        meta.stamp(&mut received);
+                        emit(received);
+                    }
                 }
                 if matches!(kind, Some("tool_call" | "tool_call_update")) {
                     if kind == Some("tool_call") {
@@ -288,6 +292,10 @@ impl PromptEventState<'_> {
                         if !self.structured {
                             return;
                         }
+                        update
+                            .as_object_mut()
+                            .expect("message chunk")
+                            .remove("sampledAt");
                     } else if kind == Some("agent_thought_chunk") {
                         self.reasoning.push(text, emit);
                         return;
@@ -339,17 +347,7 @@ impl<E> SessionRunner<'_, E> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UsageQueryEmit {
-    EmitContext,
-    QuotaOnly,
-}
-
 impl<E: FnMut(Value)> SessionRunner<'_, E> {
-    fn emit_usage(&mut self, used: u64, size: u64) {
-        self.meta.emit_usage(&mut self.emit, used, size);
-    }
-
     fn emit_session_title(&mut self, title: String) {
         self.meta.emit_session_title(&mut self.emit, title);
     }
@@ -395,19 +393,22 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
         Ok(())
     }
 
-    async fn cancel_prompt_silent(&self, pending: &mut InFlight) {
+    async fn cancel_prompt_silent(&mut self, pending: &mut InFlight) {
         if pending.try_cancel() {
             return;
         }
-        let _ = self
-            .client()
-            .notify("session/cancel", json!({"sessionId": self.id}))
-            .await;
-        let _ = pending.wait(GRACE).await;
+        let _ = timeout(
+            GRACE,
+            self.client()
+                .notify("session/cancel", json!({"sessionId": self.id})),
+        )
+        .await;
+        self.meta.query_unconfirmed = !pending.wait(GRACE).await.as_ref().is_ok_and(prompt_stopped);
     }
 
-    async fn query_usage(&mut self, limit: Duration, emit_mode: UsageQueryEmit) -> Result<Value> {
+    async fn query_usage(&mut self, limit: Duration) -> Result<(Value, Option<ContextUsage>)> {
         ensure!(!self.cancel.is_cancelled(), "已停止");
+        let until = tokio::time::Instant::now() + limit;
         let params = json!({"sessionId": self.id, "prompt": [{"type": "text", "text": "/usage"}]});
         let (mut pending, frame) = self
             .client()
@@ -419,7 +420,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => None,
-                res = timeout(limit, &mut send) => Some(res),
+                res = tokio::time::timeout_at(until, &mut send) => Some(res),
             }
         };
         match send_res {
@@ -436,29 +437,32 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             }
         }
         let mut text = String::new();
-        let mut context = None;
+        let mut report_time = None;
+        // Untagged command notifications can fill a gap but cannot replace a business sample.
+        if let Some(turn) = &mut self.meta.turn {
+            turn.accept_untagged = turn.native.is_none();
+        }
         let cancel = self.cancel;
         let cancelled = cancel.cancelled();
         tokio::pin!(cancelled);
-        let deadline = tokio::time::sleep_until(tokio::time::Instant::now() + limit);
+        let deadline = tokio::time::sleep_until(until);
         tokio::pin!(deadline);
         let mut sub_open = true;
         let mut handle = |meta: &mut SessionMeta, emit: &mut E, event: SessionEvent| {
             let SessionEvent::Update(update) = event else {
                 return;
             };
-            if update["sessionUpdate"] == "usage_update" {
-                context = parse_context_usage(&update);
-            } else if match emit_mode {
-                UsageQueryEmit::EmitContext => meta.handle_update(&update, emit),
-                UsageQueryEmit::QuotaOnly => meta.handle_update(&update, &mut |_| {}),
-            } {
-            } else if update["sessionUpdate"] == "agent_message_chunk"
+            if update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["type"] == "text"
                 && let Some(chunk) = update["content"]["text"].as_str()
                 && text.len() < FRAME_LIMIT
             {
+                if text.is_empty() {
+                    report_time = update["sampledAt"].as_i64();
+                }
                 text.push_str(chunk);
+            } else {
+                meta.handle_update(&update, emit);
             }
         };
         let result = loop {
@@ -491,23 +495,8 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             "Antigravity /usage 未完成"
         );
         let data = parse_usage_report(&text)?;
-        if emit_mode == UsageQueryEmit::EmitContext
-            && let Some((used, size)) = parse_context_usage(&data["context"]).or(context)
-        {
-            self.meta.last_usage = Some((used, size));
-            let mut event = json!({
-                "kind": "context_usage",
-                "used": used,
-                "size": size,
-                "source": "reported",
-                "origin": "usage_command",
-            });
-            if data["threadTotal"].is_object() {
-                event["threadTotal"] = data["threadTotal"].clone();
-            }
-            (self.emit)(event);
-        }
-        Ok(data)
+        let context = report_time.and_then(|time| parse_context_usage(&data["context"], time));
+        Ok((data, context))
     }
 
     async fn request_options(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -840,7 +829,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             .await
             .map_err(|err| map_request_error("session/prompt", err))?;
         ensure!(prompt_stopped(&result), "Antigravity 未确认停止");
-        emit_prompt_usage(&result, &mut self.emit);
+        self.meta.prompt_usage(&result, &mut self.emit);
         Ok(())
     }
 
@@ -971,7 +960,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 if !prompt_stopped(&value) {
                     return false;
                 }
-                emit_prompt_usage(&value, &mut self.emit);
+                self.meta.prompt_usage(&value, &mut self.emit);
             }
             !control.missing_terminal && appends_stopped(&mut control.outstanding).await
         };
@@ -1291,7 +1280,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 events.handle(&mut self.emit, &mut self.meta, event);
             }
         }
-        let result = result.inspect(|result| emit_prompt_usage(result, &mut self.emit));
+        let result = result.inspect(|result| self.meta.prompt_usage(result, &mut self.emit));
         let cancelled = !timed_out
             && (self.cancel.is_cancelled()
                 || self
@@ -1344,8 +1333,116 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             self.apply_meta_event(&mut updated, event);
         }
         if updated.is_array() {
+            let previous = options.current_model.clone();
             options.update(&json!({"configOptions": updated}));
+            if previous != options.current_model {
+                (self.emit)(json!({"kind": "session_config", "model": options.current_model}));
+            }
         }
+    }
+
+    fn begin_turn(&mut self, options: &mut SessionOptions, fresh: bool) {
+        // Only a new session has no previous prompt whose notifications may still arrive.
+        self.drain_idle_meta(options);
+        self.meta.begin_turn(options, fresh);
+    }
+
+    fn end_turn(&mut self, options: &mut SessionOptions) {
+        self.drain_idle_meta(options);
+        *options = self.meta.turn.take().expect("active prompt").options;
+    }
+
+    fn begin_correction(&mut self, options: &mut SessionOptions, correction: &str) -> Result<()> {
+        self.drain_idle_meta(options);
+        let turn = self.meta.turn.as_ref().expect("active prompt");
+        let mut event = Value::Null;
+        self.meta.emit_usage(
+            &mut |sample| event = sample,
+            turn.native,
+            "usage_update",
+            &Value::Null,
+        );
+        let window = prompts::context::ContextWindow::read(
+            &event,
+            "antigravity",
+            Some(&self.id),
+            turn.options.current_model.as_deref(),
+            crate::state::now(),
+        );
+        prompts::RequestBudget::for_window(window).check(correction.chars().count() as u64)?;
+        *options = self.meta.turn.take().expect("active prompt").options;
+        (self.emit)(json!({"kind": "usage_request", "correctionBytes": correction.len()}));
+        self.begin_turn(options, false);
+        Ok(())
+    }
+
+    async fn finish_usage(
+        &mut self,
+        options: &mut SessionOptions,
+        quota: Option<&crate::quota::AntigravityCache>,
+    ) {
+        self.drain_idle_meta(options);
+        // A terminal RPC reply can arrive just before its final session/update.
+        let deadline = tokio::time::sleep(USAGE_UPDATE_GRACE);
+        tokio::pin!(deadline);
+        while self.meta.usage_command != Some(true)
+            && self
+                .meta
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.native.is_none())
+            && !self.close_attempted()
+        {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => break,
+                _ = &mut deadline => break,
+                event = self.sub.recv() => match event {
+                    Some(event) => self.apply_meta_event(&mut Value::Null, event),
+                    None => break,
+                },
+            }
+        }
+        let turn = self.meta.turn.as_ref().expect("active prompt");
+        let need_window = turn.native.is_none();
+        let model = turn.options.current_model.clone();
+        let mut command = None;
+        let mut thread_total = Value::Null;
+        if !self.cancel.is_cancelled()
+            && !self.close_attempted()
+            && self.meta.usage_command == Some(true)
+        {
+            let refresh = quota.and_then(|cache| cache.begin_acp_refresh(need_window));
+            if (refresh.is_some() || (quota.is_none() && need_window))
+                && let Ok((mut data, context)) = self.query_usage(TURN_USAGE_TIMEOUT).await
+            {
+                command = context;
+                thread_total = data["threadTotal"].take();
+                if let Some(cache) = quota
+                    && data["groups"].is_array()
+                {
+                    let _ = cache.update(&data);
+                }
+            }
+        }
+        self.drain_idle_meta(options);
+        let turn = self.meta.turn.as_ref().expect("active prompt");
+        if turn.options.current_model != model {
+            command = None;
+        }
+        if turn.native.is_none() || thread_total.is_object() {
+            self.meta.emit_usage(
+                &mut self.emit,
+                turn.native.or(command),
+                if turn.native.is_none() && (command.is_some() || thread_total.is_object()) {
+                    "usage_command"
+                } else {
+                    "usage_update"
+                },
+                &thread_total,
+            );
+        }
+        *options = self.meta.turn.take().expect("active prompt").options;
     }
 
     async fn native_interrupt_prompt(
@@ -1390,7 +1487,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
             }
             match reply {
                 Some(Ok(result)) if result.is_object() && prompt_stopped(&result) => {
-                    emit_prompt_usage(&result, &mut self.emit);
+                    self.meta.prompt_usage(&result, &mut self.emit);
                     true
                 }
                 _ => false,
@@ -1632,7 +1729,7 @@ impl<E: FnMut(Value)> SessionRunner<'_, E> {
                 events.handle(&mut self.emit, &mut self.meta, event);
             }
         }
-        let result = result.inspect(|result| emit_prompt_usage(result, &mut self.emit));
+        let result = result.inspect(|result| self.meta.prompt_usage(result, &mut self.emit));
         let cancelled = !timed_out
             && (self.cancel.is_cancelled()
                 || result
@@ -1863,9 +1960,6 @@ impl Manager {
                 if !matches!(session, AgentSession::Ephemeral) {
                     (runner.emit)(json!({"kind": "thread", "thread": runner.id}));
                 }
-                for (used, size) in early.usages {
-                    runner.emit_usage(used, size);
-                }
                 for title in early.session_titles {
                     runner.emit_session_title(title);
                 }
@@ -1894,6 +1988,10 @@ impl Manager {
                     }));
                 }
                 let (prompt_blocks, validator) = prompt.into_parts(system_prompt_injected);
+                runner.begin_turn(
+                    &mut options,
+                    matches!(session, AgentSession::New | AgentSession::Ephemeral),
+                );
                 let (reply, message_id) = runner
                     .prompt(prompt_blocks, &cwd, validator.is_some())
                     .await?;
@@ -1910,11 +2008,7 @@ impl Manager {
                                     policy,
                                 );
                                 (runner.emit)(json!({"kind": "message_reset"}));
-                                (runner.emit)(json!({
-                                    "kind": "usage_request",
-                                    "correctionBytes": correction.len(),
-                                }));
-                                runner.meta.last_usage = None;
+                                runner.begin_correction(&mut options, &correction)?;
                                 let (fixed, fixed_message_id) = runner
                                     .prompt(
                                         vec![json!({"type": "text", "text": correction})],
@@ -1941,17 +2035,7 @@ impl Manager {
                         "status": "completed",
                     }));
                 }
-                if let Some(cache) = quota
-                    && !cancel.is_cancelled()
-                    && !runner.close_attempted()
-                    && runner.meta.usage_command == Some(true)
-                    && let Some(_refresh) = cache.begin_acp_refresh()
-                    && let Ok(data) = runner
-                        .query_usage(TURN_USAGE_TIMEOUT, UsageQueryEmit::EmitContext)
-                        .await
-                {
-                    let _ = cache.update(&data);
-                }
+                runner.finish_usage(&mut options, quota).await;
                 Ok(reply)
             }
             .await;
@@ -2224,12 +2308,9 @@ impl Manager {
                 event,
             );
             runner.watchdog = watchdog;
-            let loop_result: Result<bool> = async {
+            let loop_result: Result<()> = async {
                 if !is_ephemeral {
                     (runner.emit)(json!({"kind": "thread", "thread": runner.id}));
-                }
-                for (used, size) in early.usages {
-                    runner.emit_usage(used, size);
                 }
                 for title in early.session_titles {
                     runner.emit_session_title(title);
@@ -2259,6 +2340,7 @@ impl Manager {
                 let mut schema_sent = matches!(session, AgentSession::Resume { .. });
                 let (mut prompt_blocks, mut validator) = prompt.into_parts(system_prompt_injected);
                 let session_id = runner.id.clone();
+                let mut fresh = matches!(session, AgentSession::New | AgentSession::Ephemeral);
                 loop {
                     ensure!(!cancel.is_cancelled(), "已停止");
                     if let Some(bytes) = schema_bytes {
@@ -2269,6 +2351,8 @@ impl Manager {
                         }));
                     }
                     let structured = validator.is_some();
+                    runner.begin_turn(&mut options, fresh);
+                    fresh = false;
                     let raw_outcome = runner
                         .prompt_native(prompt_blocks, &cwd, structured, &mut control)
                         .await?;
@@ -2324,11 +2408,7 @@ impl Manager {
                                         policy,
                                     );
                                     (runner.emit)(json!({"kind": "message_reset"}));
-                                    (runner.emit)(json!({
-                                        "kind": "usage_request",
-                                        "correctionBytes": correction.len(),
-                                    }));
-                                    runner.meta.last_usage = None;
+                                    runner.begin_correction(&mut options, &correction)?;
                                     let fixed_outcome = runner
                                         .prompt_native(
                                             vec![json!({"type": "text", "text": correction})],
@@ -2394,6 +2474,12 @@ impl Manager {
                         (interrupted @ NativeTurnOutcome::Interrupted { .. }, _) => interrupted,
                     };
                     control.clear_pending();
+                    if matches!(outcome, NativeTurnOutcome::Completed { .. }) {
+                        runner.finish_usage(&mut options, quota).await;
+                        ensure!(!cancel.is_cancelled(), "已停止");
+                    } else {
+                        runner.end_turn(&mut options);
+                    }
                     let confirmed = !matches!(
                         outcome,
                         NativeTurnOutcome::Interrupted {
@@ -2401,12 +2487,11 @@ impl Manager {
                             ..
                         }
                     );
-                    let completed = matches!(outcome, NativeTurnOutcome::Completed { .. });
                     match on_turn_done(outcome).await? {
-                        NativeNextTurn::Stop => break Ok(completed),
+                        NativeNextTurn::Stop => break Ok(()),
                         NativeNextTurn::Continue(next_req) => {
                             ensure!(
-                                confirmed,
+                                confirmed && !runner.meta.query_unconfirmed,
                                 "未能确认 Antigravity 轮次已停止，无法原位热接续"
                             );
                             ensure!(!cancel.is_cancelled(), "已停止");
@@ -2488,7 +2573,6 @@ impl Manager {
                                     )
                                 }) => prepared.context("准备 Antigravity 提示词任务异常退出")??,
                             };
-                            runner.meta.last_usage = None;
                             schema_bytes = next_prompt.validator.is_some().then(|| {
                                 next_prompt.schema_instruction.as_ref().map_or(0, String::len)
                             });
@@ -2498,23 +2582,10 @@ impl Manager {
                 }
             }
             .await;
-            if matches!(loop_result, Ok(true))
-                && let Some(cache) = quota
-                && !cancel.is_cancelled()
-                && !runner.close_attempted()
-                && runner.meta.usage_command == Some(true)
-                && let Some(_refresh) = cache.begin_acp_refresh()
-                && let Ok(data) = runner
-                    .query_usage(TURN_USAGE_TIMEOUT, UsageQueryEmit::QuotaOnly)
-                    .await
-            {
-                let _ = cache.update(&data);
-            }
             runner.close().await;
             drop(lease);
             ensure!(!cancel.is_cancelled(), "已停止");
-            loop_result?;
-            Ok(())
+            loop_result
         }
         .await;
         (result, ephemeral)
@@ -2680,9 +2751,9 @@ impl Manager {
             );
             let outcome = async {
                 runner.wait_for_usage_command().await?;
-                runner
-                    .query_usage(OPTIONS_TIMEOUT, UsageQueryEmit::QuotaOnly)
-                    .await
+                let (data, _) = runner.query_usage(OPTIONS_TIMEOUT).await?;
+                ensure!(data["groups"].is_array(), "Antigravity 账号额度不可用");
+                Ok(data)
             }
             .await;
             runner.close().await;

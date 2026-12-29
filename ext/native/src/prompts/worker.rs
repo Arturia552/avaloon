@@ -14,8 +14,7 @@ use super::{
         WORKER_COMPACT_BOARD_PINNED_CHARS, WORKER_COMPACT_BOARD_POST_MAX_CHARS,
         WORKER_COMPACT_HANDOFF_MAX_CHARS, WORKER_COMPACT_PINNED_MEMORIES_CHARS,
         WORKER_COMPACT_PRIOR_MESSAGE_MAX_CHARS, WORKER_COMPACT_PRIOR_TOTAL_CHARS,
-        WORKER_COMPACT_ROLLOVER_MAX_CHARS, WORKER_COMPACT_SOURCE_CONTENT_MAX_CHARS,
-        WORKER_COMPACT_TASK_INPUT_MAX_CHARS, WORKER_CROSS_TASK_FORK_MAX_CHARS,
+        WORKER_COMPACT_ROLLOVER_MAX_CHARS, WORKER_CROSS_TASK_FORK_MAX_CHARS,
         WORKER_FORK_FANOUT_PROTOCOL, WORKER_MEMORY_DISTILL_RULES, WORKER_MEMORY_PROTOCOL,
         WORKER_NSH_CONSTRAINTS,
         WORKER_ROLLOVER_MAX_CHARS, WORKER_ROLLOVER_RECALL_HINT, WORKER_TEST_SCOPE_RULE,
@@ -153,13 +152,10 @@ pub(crate) struct CandidateSimplifyPrompt<'a> {
 
 fn worker_source_message(source: &Value, budget_mode: WorkerBudgetMode) -> Cow<'_, Value> {
     let compact = budget_mode == WorkerBudgetMode::Compact;
-    if !compact && !source["priorTaskInputs"].is_array() {
+    if !source["priorTaskInputs"].is_array() {
         return Cow::Borrowed(source);
     }
     let mut message = source.clone();
-    if compact {
-        cap_field(&mut message, "content", WORKER_COMPACT_SOURCE_CONTENT_MAX_CHARS);
-    }
     let linked: HashSet<_> = source["attachments"]
         .as_array()
         .into_iter()
@@ -191,26 +187,7 @@ fn worker_source_message(source: &Value, budget_mode: WorkerBudgetMode) -> Cow<'
         });
         prior.reverse();
     }
-    if compact
-        && let Some(inputs) = message["taskInputs"].as_array_mut()
-    {
-        cap_compact_task_inputs(inputs);
-    }
     Cow::Owned(message)
-}
-
-fn cap_compact_task_inputs(inputs: &mut [Value]) {
-    for input in inputs {
-        if input["correction"].is_object() {
-            continue;
-        }
-        let used = cap_field(input, "instruction", WORKER_COMPACT_TASK_INPUT_MAX_CHARS / 2);
-        cap_field(
-            input,
-            "content",
-            WORKER_COMPACT_TASK_INPUT_MAX_CHARS.saturating_sub(used),
-        );
-    }
 }
 
 /// Formats a single lightweight [`crate::repo::canvas::CanvasSummary`] index line (no body).
@@ -951,11 +928,7 @@ fn worker_instructions(input: &WorkerPrompt<'_>) -> (String, String) {
     }
 }
 
-fn worker_resume_delta_message(
-    source: &Value,
-    budget_mode: WorkerBudgetMode,
-) -> (Option<Value>, bool) {
-    let compact = budget_mode == WorkerBudgetMode::Compact;
+fn worker_resume_delta_message(source: &Value) -> (Option<Value>, bool) {
     let task_inputs = source
         .get("taskInputs")
         .and_then(Value::as_array)
@@ -967,11 +940,7 @@ fn worker_resume_delta_message(
         .collect();
     let mut delta = Map::new();
     if let Some(inputs) = task_inputs {
-        let mut cloned = inputs.clone();
-        if compact {
-            cap_compact_task_inputs(&mut cloned);
-        }
-        delta.insert("taskInputs".into(), Value::Array(cloned));
+        delta.insert("taskInputs".into(), Value::Array(inputs.clone()));
     }
     if let Some(ids) = source
         .get("correctionIds")
@@ -1088,7 +1057,7 @@ fn worker_sections(input: &WorkerPrompt<'_>) -> PromptSections {
             }
             WorkerSessionMode::Resume => {
                 let (resume_delta, has_resume_attachments) =
-                    worker_resume_delta_message(input.source_message, input.budget_mode);
+                    worker_resume_delta_message(input.source_message);
                 let has_inputs = input
                     .source_message
                     .get("taskInputs")
@@ -1183,12 +1152,56 @@ pub(super) fn worker_prompt_parts(input: &WorkerPrompt<'_>) -> SplitPrompt {
     worker_sections(input).into_split()
 }
 
-#[must_use]
 pub(crate) fn worker_invocation_prompt(
     provider: &str,
-    input: &WorkerPrompt<'_>,
-) -> (Option<String>, String) {
-    worker_sections(input).into_invocation(provider)
+    mut input: WorkerPrompt<'_>,
+    images: &[String],
+    budget: Option<super::RequestBudget>,
+) -> anyhow::Result<(Option<String>, String, i64)> {
+    let mut board = input.board_context.cloned();
+    loop {
+        if let Some(ctx) = &mut board {
+            let upper = ctx.displayed_upper_post_ids(input.budget_mode);
+            trim_worker_board_mentions(&mut ctx.unread_mentions, input.budget_mode, &upper);
+        }
+        let (system, prompt) = worker_sections(&WorkerPrompt {
+            board_context: board.as_ref(),
+            ..input
+        })
+        .into_invocation(provider);
+        let tokens = super::request_tokens(provider, system.as_deref(), &prompt, None, images);
+        // A trusted warm thread must get the proactive rollover decision before clipping.
+        if let Some(budget) = budget
+            && tokens > budget.0
+        {
+            if input.budget_mode == WorkerBudgetMode::Normal {
+                input.budget_mode = WorkerBudgetMode::Compact;
+                continue;
+            }
+            if input.pinned_memories.is_some()
+                || !input.active_canvases.is_empty()
+                || !input.handoff_section.is_empty()
+            {
+                input.pinned_memories = None;
+                input.active_canvases = &[];
+                input.handoff_section = "";
+                continue;
+            }
+            if let Some(ctx) = &mut board
+                && (!ctx.unread_mentions.is_empty() || !ctx.upstream_handoffs.is_empty())
+            {
+                ctx.unread_mentions.clear();
+                ctx.upstream_handoffs.clear();
+                continue;
+            }
+            budget.check(tokens)?;
+        }
+        let last_post = board
+            .as_ref()
+            .and_then(|ctx| ctx.unread_mentions.last())
+            .map_or(0, |post| post.id);
+        return Ok((system, prompt, last_post));
+    }
 }
 
 #[must_use]

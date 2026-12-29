@@ -3,8 +3,9 @@
 use super::{
     options::SessionOptions,
     protocol::{
-        MIN_CLI_VERSION, Prompt, attach_board_mcp, emit_context_usage, emit_session_title,
-        map_request_error, parse_context_usage, parse_session_title, parse_usage_command_available,
+        ContextUsage, MIN_CLI_VERSION, Prompt, attach_board_mcp, emit_context_usage,
+        emit_prompt_usage, emit_session_title, map_request_error, parse_context_usage,
+        parse_session_title, parse_usage_command_available,
     },
     runner::{PromptWatchdog, SessionRunner, TurnControl},
     server::{Config, InFlight, Manager, SessionEvent, SessionLease, Subscription},
@@ -12,7 +13,7 @@ use super::{
 use super::super::{AgentSession, BoardMcpEndpoint, Cancellation};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 pub(crate) type EphemeralCleanup = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -22,7 +23,6 @@ pub(super) const OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Default)]
 pub(super) struct EarlySessionUpdates {
     pub(super) usage_command: Option<bool>,
-    pub(super) usages: Vec<(u64, u64)>,
     pub(super) session_titles: Vec<String>,
 }
 
@@ -69,7 +69,7 @@ impl OpenedSession {
     ) -> (SessionRunner<'a, E>, SessionOptions, EarlySessionUpdates, bool) {
         let runner = SessionRunner {
             lease,
-            id: self.id,
+            id: self.id.clone(),
             sub: self.sub,
             board_mcp,
             cancel,
@@ -77,6 +77,7 @@ impl OpenedSession {
             watchdog: PromptWatchdog::disabled(),
             emit,
             meta: SessionMeta {
+                thread: self.id,
                 usage_command: self.early.usage_command,
                 ..SessionMeta::default()
             },
@@ -104,13 +105,126 @@ impl OpenedSession {
 #[derive(Default)]
 pub(super) struct SessionMeta {
     pub(super) usage_command: Option<bool>,
-    pub(super) last_usage: Option<(u64, u64)>,
+    pub(super) turn: Option<TurnUsage>,
+    pub(super) query_unconfirmed: bool,
+    thread: String,
     pub(super) last_session_title: Option<String>,
 }
 
+#[derive(Default)]
+pub(super) struct TurnUsage {
+    pub(super) options: SessionOptions,
+    pub(super) native: Option<ContextUsage>,
+    turn_id: Option<String>,
+    pub(super) accept_untagged: bool,
+    tagged: HashMap<String, ContextUsage>,
+}
+
+fn turn_id(value: &Value) -> Option<&str> {
+    value["turnId"].as_str().filter(|id| !id.is_empty())
+}
+
 impl SessionMeta {
-    pub(super) fn emit_usage(&mut self, emit: &mut impl FnMut(Value), used: u64, size: u64) {
-        emit_context_usage(emit, &mut self.last_usage, used, size);
+    pub(super) fn begin_turn(&mut self, options: &mut SessionOptions, fresh: bool) {
+        self.turn = Some(TurnUsage {
+            options: std::mem::take(options),
+            accept_untagged: fresh,
+            ..Default::default()
+        });
+    }
+
+    pub(super) fn observe_activity(&mut self, update: &Value) {
+        if let Some(turn) = &mut self.turn {
+            turn.accept_untagged = true;
+            if turn.turn_id.is_none()
+                && let Some(id) = turn_id(update)
+            {
+                turn.turn_id = Some(id.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn stamp(&self, event: &mut Value) {
+        event["provider"] = json!("antigravity");
+        event["thread"] = json!(self.thread);
+        if let Some(turn) = &self.turn {
+            event["turnId"] = json!(turn.turn_id);
+            event["model"] = json!(turn.options.current_model);
+        }
+    }
+
+    pub(super) fn emit_usage(
+        &self,
+        emit: &mut impl FnMut(Value),
+        sample: Option<ContextUsage>,
+        origin: &str,
+        total: &Value,
+    ) {
+        emit_context_usage(
+            &mut |mut event| {
+                self.stamp(&mut event);
+                emit(event);
+            },
+            sample,
+            origin,
+            total,
+        );
+    }
+
+    pub(super) fn prompt_usage(&mut self, result: &Value, emit: &mut impl FnMut(Value)) {
+        if let Some(turn) = &mut self.turn {
+            let mut identified = false;
+            if let Some(id) = turn_id(result) {
+                if turn
+                    .turn_id
+                    .as_deref()
+                    .is_some_and(|observed| observed != id)
+                {
+                    turn.native = None;
+                }
+                identified = turn.turn_id.is_none();
+                turn.turn_id = Some(id.to_owned());
+            }
+            if let Some(id) = &turn.turn_id
+                && let Some(sample) = turn.tagged.remove(id)
+            {
+                self.record_native(sample, emit);
+            } else if identified && let Some(sample) = turn.native {
+                self.emit_usage(emit, Some(sample), "usage_update", &Value::Null);
+            }
+        }
+        emit_prompt_usage(result, &mut |mut event| {
+            self.stamp(&mut event);
+            event["sampledAt"] = result["sampledAt"].clone();
+            emit(event);
+        });
+    }
+
+    fn record_native(&mut self, sample: ContextUsage, emit: &mut impl FnMut(Value)) {
+        let turn = self.turn.as_mut().expect("active prompt");
+        if turn.native.is_some_and(|last| {
+            last.sampled_at > sample.sampled_at
+                || (last.used, last.size) == (sample.used, sample.size)
+        }) {
+            return;
+        }
+        turn.native = Some(sample);
+        self.emit_usage(emit, Some(sample), "usage_update", &Value::Null);
+    }
+
+    fn sample(&self, update: &Value) -> Option<ContextUsage> {
+        let turn = self.turn.as_ref()?;
+        let model = update["modelId"]
+            .as_str()
+            .or_else(|| update["model"].as_str());
+        if model.is_some_and(|m| Some(m) != turn.options.current_model.as_deref())
+            || turn_id(update)
+                .zip(turn.turn_id.as_deref())
+                .is_some_and(|(a, b)| a != b)
+        {
+            return None;
+        }
+        parse_context_usage(update, update["sampledAt"].as_i64()?)
     }
 
     pub(super) fn emit_session_title(&mut self, emit: &mut impl FnMut(Value), title: String) {
@@ -124,8 +238,29 @@ impl SessionMeta {
                 true
             }
             Some("usage_update") => {
-                if let Some((used, size)) = parse_context_usage(update) {
-                    self.emit_usage(emit, used, size);
+                if let Some(sample) = self.sample(update)
+                    && let Some(turn) = &mut self.turn
+                {
+                    if let Some(id) = turn_id(update)
+                        && turn.turn_id.is_none()
+                    {
+                        turn.tagged.insert(id.to_owned(), sample);
+                    } else if turn.accept_untagged || turn_id(update).is_some() {
+                        turn.tagged.clear();
+                        self.record_native(sample, emit);
+                    }
+                }
+                true
+            }
+            Some("config_option_update") if self.turn.is_some() => {
+                let turn = self.turn.as_mut().expect("active prompt");
+                let previous = turn.options.current_model.clone();
+                turn.options.update(update);
+                if previous != turn.options.current_model {
+                    turn.native = None;
+                    turn.tagged.clear();
+                    turn.accept_untagged = false;
+                    emit(json!({"kind": "session_config", "model": turn.options.current_model}));
                 }
                 true
             }
@@ -151,11 +286,6 @@ pub(super) fn apply_open_event(
     match update["sessionUpdate"].as_str() {
         Some("available_commands_update") => {
             early.usage_command = Some(parse_usage_command_available(&update));
-        }
-        Some("usage_update") => {
-            if let Some(usage) = parse_context_usage(&update) {
-                early.usages.push(usage);
-            }
         }
         Some("session_info_update") => {
             if let Some(title) = parse_session_title(&update) {

@@ -1302,13 +1302,19 @@ impl Client {
                 if session_id.is_empty() {
                     continue;
                 }
-                let Some(update) = params
+                let Some(mut update) = params
                     .get_mut("update")
                     .map(Value::take)
                     .filter(Value::is_object)
                 else {
                     continue;
                 };
+                if matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("usage_update" | "agent_message_chunk")
+                ) {
+                    update["sampledAt"] = json!(crate::state::now());
+                }
                 self.dispatch_session_event(session_id, SessionEvent::Update(update));
             }
         }
@@ -1439,6 +1445,11 @@ impl Client {
                     && result.as_ref().is_ok_and(super::prompt_stopped)
                 {
                     result = Err(Error::BoardAppendInactive);
+                }
+                if pending.method == "session/prompt"
+                    && let Ok(Value::Object(fields)) = &mut result
+                {
+                    fields.insert("sampledAt".into(), json!(crate::state::now()));
                 }
                 registry.last_active_at = Instant::now();
                 (Some(pending.reply), registry.is_idle())
@@ -1831,7 +1842,25 @@ mod tests {
         sub_a.bind_session(&sid_a);
         sub_b.bind_session(&sid_b);
 
-        let early_a = sub_a.drain_buffered();
+        let payload = |mut event: SessionEvent| {
+            if let SessionEvent::Update(update) = &mut event
+                && matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("usage_update" | "agent_message_chunk")
+                )
+            {
+                assert!(update["sampledAt"].is_i64());
+                update.as_object_mut().unwrap().remove("sampledAt");
+            }
+            event
+        };
+        let drain = |sub: &mut Subscription| {
+            sub.drain_buffered()
+                .into_iter()
+                .map(payload)
+                .collect::<Vec<_>>()
+        };
+        let early_a = drain(&mut sub_a);
         assert_eq!(
             early_a,
             vec![
@@ -1846,7 +1875,7 @@ mod tests {
                 })),
             ]
         );
-        let early_b = sub_b.drain_buffered();
+        let early_b = drain(&mut sub_b);
         assert_eq!(
             early_b,
             vec![
@@ -1861,7 +1890,7 @@ mod tests {
                 })),
             ]
         );
-        let early_c = sub_c.drain_buffered();
+        let early_c = drain(&mut sub_c);
         assert_eq!(
             early_c,
             vec![SessionEvent::Update(json!({
@@ -1877,21 +1906,30 @@ mod tests {
             .expect("emit_live");
 
         assert_eq!(
-            timeout(TEST_TIMEOUT, sub_a.recv()).await.expect("a"),
+            timeout(TEST_TIMEOUT, sub_a.recv())
+                .await
+                .expect("a")
+                .map(payload),
             Some(SessionEvent::Update(json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "live-a"}
             })))
         );
         assert_eq!(
-            timeout(TEST_TIMEOUT, sub_b.recv()).await.expect("b"),
+            timeout(TEST_TIMEOUT, sub_b.recv())
+                .await
+                .expect("b")
+                .map(payload),
             Some(SessionEvent::Update(json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "live-b"}
             })))
         );
         assert_eq!(
-            timeout(TEST_TIMEOUT, sub_c.recv()).await.expect("c"),
+            timeout(TEST_TIMEOUT, sub_c.recv())
+                .await
+                .expect("c")
+                .map(payload),
             Some(SessionEvent::Update(json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "live-c"}
