@@ -49,6 +49,8 @@ const NATIVE_COMPACT_REPO_MEMORY_MAX_ITEMS: usize = memory::DEFAULT_WORKER_PINNE
 const NATIVE_COMPACT_REPO_MEMORY_MAX_CHARS: usize = memory::DEFAULT_CONTEXT_MAX_CHARS / 3;
 const NATIVE_KEY_CONSTRAINTS_MAX_CHARS: usize = 1_200;
 const NATIVE_COMPACT_KEY_CONSTRAINTS_MAX_CHARS: usize = 600;
+const NATIVE_WORKSPACE_ANCHOR_MAX_CHARS: usize = 1_000;
+const NATIVE_COMPACT_WORKSPACE_ANCHOR_MAX_CHARS: usize = 500;
 const NATIVE_CANVAS_INDEX_MAX_ITEMS: usize = 16;
 const NATIVE_TITLE_MAX_CHARS: usize = 80;
 const NATIVE_RECALL_HINT: &str = "提示：以上为结构化交接胶囊；如需查看胶囊水印前或被截断的历史对话、公告板帖子、验证/时间线日志或仓库记忆原文，可调用 context_search 检索并用 context_read 分页读取。";
@@ -283,6 +285,64 @@ fn format_native_capsule(
     format!("{rendered}\n{NATIVE_RECALL_HINT}")
 }
 
+fn load_native_key_observations(
+    db: &Connection,
+    requirement: &str,
+) -> Result<Vec<capsule::SessionObservation>> {
+    let mut items = capsule::load_active_protected_observations(db, requirement)?;
+    let existing_ids: std::collections::HashSet<i64> = items.iter().map(|obs| obs.id).collect();
+    let active = capsule::load_active_observations(db, requirement)?;
+    let mut latest_by_ref: std::collections::HashMap<(capsule::ObservationSourceType, &str), i64> =
+        std::collections::HashMap::new();
+    for obs in &active {
+        if let Some(source_ref) = obs.source_ref.as_deref() {
+            latest_by_ref
+                .entry((obs.source_type, source_ref))
+                .and_modify(|max_id| *max_id = (*max_id).max(obs.id))
+                .or_insert(obs.id);
+        }
+    }
+    let has_board_pitfall = active.iter().any(|obs| {
+        obs.superseded_by_capsule_version.is_none()
+            && obs.priority == capsule::ObservationPriority::High
+            && obs.kind == capsule::ObservationKind::Pitfall
+            && obs.source_type == capsule::ObservationSourceType::BoardPost
+            && !existing_ids.contains(&obs.id)
+    });
+    let superseded_post_ids = if has_board_pitfall {
+        capsule::load_superseded_board_post_ids(db, requirement)?
+    } else {
+        std::collections::HashSet::new()
+    };
+    for obs in &active {
+        if existing_ids.contains(&obs.id)
+            || obs.superseded_by_capsule_version.is_some()
+            || obs.priority != capsule::ObservationPriority::High
+            || obs.kind != capsule::ObservationKind::Pitfall
+        {
+            continue;
+        }
+        if let Some(source_ref) = obs.source_ref.as_deref()
+            && latest_by_ref.get(&(obs.source_type, source_ref)) != Some(&obs.id)
+        {
+            continue;
+        }
+        if obs.source_type == capsule::ObservationSourceType::BoardPost
+            && capsule::parse_board_post_ref_id(obs.source_ref.as_deref())
+                .is_some_and(|pid| superseded_post_ids.contains(&pid))
+        {
+            continue;
+        }
+        items.push(obs.clone());
+    }
+    items.sort_by(|a, b| {
+        capsule::observation_retention_rank(a)
+            .cmp(&capsule::observation_retention_rank(b))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(items)
+}
+
 fn format_native_key_constraints(
     observations: &[capsule::SessionObservation],
     session_capsule: Option<&capsule::SessionCapsuleRecord>,
@@ -298,6 +358,7 @@ fn format_native_key_constraints(
             .constraints
             .iter()
             .chain(&record.capsule.decisions)
+            .chain(&record.capsule.pitfalls)
         {
             let norm: String = item.split_whitespace().collect::<Vec<_>>().join(" ");
             if !norm.is_empty() {
@@ -307,7 +368,10 @@ fn format_native_key_constraints(
     }
     let mut candidates = Vec::new();
     for obs in observations {
-        if !capsule::is_protected_observation(obs) {
+        let is_active_high_pitfall = obs.superseded_by_capsule_version.is_none()
+            && obs.priority == capsule::ObservationPriority::High
+            && obs.kind == capsule::ObservationKind::Pitfall;
+        if !capsule::is_protected_observation(obs) && !is_active_high_pitfall {
             continue;
         }
         let clean: String = obs.content.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -316,6 +380,7 @@ fn format_native_key_constraints(
         }
         let label = match obs.kind {
             capsule::ObservationKind::Constraint => "约束",
+            capsule::ObservationKind::Pitfall => "踩坑/阻塞",
             _ => "裁决",
         };
         candidates.push((label, clean));
@@ -478,6 +543,7 @@ pub(super) fn build_native_fallback_prompt_with_canvases(
     build_native_fallback_prompt_full(
         repo_memory,
         active_canvases,
+        None,
         session_capsule,
         &[],
         history,
@@ -489,11 +555,12 @@ pub(super) fn build_native_fallback_prompt_with_canvases(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "assembles native fallback prompt across repo memory, canvases, capsule, active high-priority constraints, history, completed tasks, and current message"
+    reason = "assembles native fallback prompt across repo memory, canvases, workspace anchor, capsule, active high-priority constraints/pitfalls, history, completed tasks, and current message"
 )]
 fn build_native_fallback_prompt_full(
     repo_memory: &memory::MemoryContextSlice,
     active_canvases: &[canvas::CanvasSummary],
+    workspace_anchor: Option<&str>,
     session_capsule: Option<&capsule::SessionCapsuleRecord>,
     key_constraints: &[capsule::SessionObservation],
     mut history: Vec<Value>,
@@ -506,6 +573,15 @@ fn build_native_fallback_prompt_full(
     if wm_message_id > 0 {
         history.retain(|m| m["id"].as_i64().is_none_or(|id| id > wm_message_id));
     }
+    let anchor_cap = if compact {
+        NATIVE_COMPACT_WORKSPACE_ANCHOR_MAX_CHARS
+    } else {
+        NATIVE_WORKSPACE_ANCHOR_MAX_CHARS
+    };
+    let anchor_block = workspace_anchor
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars_counted(s, anchor_cap).0.into_owned());
     let constraints_block =
         format_native_key_constraints(key_constraints, session_capsule, compact);
     let constraints_chars = constraints_block
@@ -554,6 +630,10 @@ fn build_native_fallback_prompt_full(
         sections.push(canvas_block);
     }
     let mut has_history = false;
+    if let Some(anchor_block) = anchor_block {
+        has_history = true;
+        sections.push(anchor_block);
+    }
     if let Some(record) = session_capsule {
         has_history = true;
         sections.push(format_native_capsule(record, compact));
@@ -1861,6 +1941,7 @@ impl Analysis {
         } + 1) as i64;
         let inherited_auto_title = self.provider_session.auto_title.take();
         let (
+            session_row,
             lead,
             mut session,
             mut current_message,
@@ -1870,7 +1951,7 @@ impl Analysis {
             repo_memory,
             active_canvases,
         ) = st.read(|db| {
-            self.current(db)?;
+            let session_row = self.current(db)?;
             let lead = crate::SessionRef::Repository(s).read_agents(db)?.lead;
             let session = if recovery.is_some() {
                 let auto_title = match inherited_auto_title {
@@ -1996,6 +2077,7 @@ impl Analysis {
                 (Vec::new(), Vec::new(), repo_memory, Vec::new())
             };
             Ok((
+                session_row,
                 lead,
                 session,
                 current_message,
@@ -2077,11 +2159,32 @@ impl Analysis {
             session.seen_capsule_version = session_capsule
                 .as_ref()
                 .map_or(0, |rec| rec.version.max(0));
-            let key_constraints =
-                st.read(|db| capsule::load_active_protected_observations(db, s))?;
+            let key_constraints = st.read(|db| load_native_key_observations(db, s))?;
+            let should_inject_workspace_anchor = session_capsule.is_some()
+                || !history.is_empty()
+                || !completed_tasks.is_empty()
+                || compact;
+            let workspace_anchor = if should_inject_workspace_anchor {
+                let snapshot = st.read_snapshot(|db| {
+                    super::super::compaction_facts::collect_repo_facts_snapshot(
+                        db,
+                        &self.root,
+                        s,
+                        &session_row,
+                        compact,
+                    )
+                })?;
+                Some(super::super::compaction_facts::format_repo_facts_block(
+                    &snapshot,
+                    compact,
+                ))
+            } else {
+                None
+            };
             let (prompt, has_history) = build_native_fallback_prompt_full(
                 &repo_memory,
                 &active_canvases,
+                workspace_anchor.as_deref(),
                 session_capsule.as_ref(),
                 &key_constraints,
                 history,

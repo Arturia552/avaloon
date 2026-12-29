@@ -437,10 +437,16 @@ pub struct SessionCapsule {
     /// Confirmed product, architectural, or workflow decisions currently in effect.
     #[serde(default)]
     pub decisions: Vec<String>,
-    /// Hard constraints, contracts, invariants, and verified facts that must be preserved.
+    /// Hard constraints, contracts, and invariants that must be preserved.
     #[serde(default)]
     pub constraints: Vec<String>,
-    /// Completed milestones, delivered tasks, and verified progress.
+    /// Verified objective facts and passed verification evidence.
+    #[serde(default)]
+    pub verified_facts: Vec<String>,
+    /// Active acceptance criteria and verification status (`[已验证]` / `[失败]` / `[未验证]`).
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    /// Completed milestones and delivered task progress.
     #[serde(default)]
     pub progress: Vec<String>,
     /// Known pitfalls, failed attempts, active blockers, or verification failures.
@@ -619,6 +625,15 @@ pub fn is_protected_observation(obs: &SessionObservation) -> bool {
         )
 }
 
+/// Active (unabsorbed) high-priority pitfalls receive protection in the current compaction round
+/// without being reloaded from absorbed history on future revisions.
+fn is_active_protected_observation(obs: &SessionObservation) -> bool {
+    is_protected_observation(obs)
+        || (obs.superseded_by_capsule_version.is_none()
+            && obs.priority == ObservationPriority::High
+            && obs.kind == ObservationKind::Pitfall)
+}
+
 /// Numeric retention rank for ordering observations under tight prompt or compaction budgets
 /// (smaller values are retained first).
 #[must_use]
@@ -626,18 +641,13 @@ pub fn observation_retention_rank(obs: &SessionObservation) -> u8 {
     match (obs.priority, obs.kind) {
         (ObservationPriority::High, ObservationKind::Constraint) => 0,
         (ObservationPriority::High, ObservationKind::Decision) => 1,
-        (ObservationPriority::High, _) | (ObservationPriority::Normal, ObservationKind::Constraint) => {
-            2
-        }
-        (
-            ObservationPriority::Normal,
-            ObservationKind::Decision
-            | ObservationKind::Fact
-            | ObservationKind::Pitfall
-            | ObservationKind::OpenItem,
-        ) => 3,
+        (ObservationPriority::High, ObservationKind::Pitfall) => 2,
+        (ObservationPriority::High, _)
+        | (ObservationPriority::Normal, ObservationKind::Constraint) => 3,
+        (ObservationPriority::Normal, ObservationKind::Decision | ObservationKind::Pitfall) => 4,
+        (ObservationPriority::Normal, ObservationKind::Fact | ObservationKind::OpenItem) => 5,
         (ObservationPriority::Normal, ObservationKind::Progress)
-        | (ObservationPriority::Low, _) => 4,
+        | (ObservationPriority::Low, _) => 6,
     }
 }
 
@@ -835,6 +845,8 @@ impl SupersededRefs {
         for bucket in [
             &mut capsule.decisions,
             &mut capsule.constraints,
+            &mut capsule.verified_facts,
+            &mut capsule.acceptance_criteria,
             &mut capsule.progress,
             &mut capsule.pitfalls,
             &mut capsule.open_items,
@@ -1240,6 +1252,11 @@ pub fn merge_capsule_preserving_newer(
 
     merge_bucket_preserving_newer(&mut extracted.decisions, &latest.capsule.decisions);
     merge_bucket_preserving_newer(&mut extracted.constraints, &latest.capsule.constraints);
+    merge_bucket_preserving_newer(&mut extracted.verified_facts, &latest.capsule.verified_facts);
+    merge_bucket_preserving_newer(
+        &mut extracted.acceptance_criteria,
+        &latest.capsule.acceptance_criteria,
+    );
     merge_bucket_preserving_newer(&mut extracted.progress, &latest.capsule.progress);
     merge_bucket_preserving_newer(&mut extracted.pitfalls, &latest.capsule.pitfalls);
     merge_bucket_preserving_newer(&mut extracted.open_items, &latest.capsule.open_items);
@@ -1554,7 +1571,7 @@ fn reflect_observations_detailed(
             superseded_active_ids.push(obs.id);
             continue;
         }
-        tracked.push_observation(obs, is_protected_observation(obs), Some(obs.id));
+        tracked.push_observation(obs, is_active_protected_observation(obs), Some(obs.id));
     }
 
     if let Some(ref prev) = raw_existing {
@@ -1669,6 +1686,8 @@ struct TrackedCapsule {
     goal: String,
     decisions: Vec<TrackedItem>,
     constraints: Vec<TrackedItem>,
+    verified_facts: Vec<TrackedItem>,
+    acceptance_criteria: Vec<TrackedItem>,
     progress: Vec<TrackedItem>,
     pitfalls: Vec<TrackedItem>,
     open_items: Vec<TrackedItem>,
@@ -1681,6 +1700,8 @@ impl TrackedCapsule {
             goal,
             decisions: Vec::new(),
             constraints: Vec::new(),
+            verified_facts: Vec::new(),
+            acceptance_criteria: Vec::new(),
             progress: Vec::new(),
             pitfalls: Vec::new(),
             open_items: Vec::new(),
@@ -1703,17 +1724,27 @@ impl TrackedCapsule {
         for item in &capsule.pitfalls {
             tracked
                 .pitfalls
-                .push(TrackedItem::plain(item.clone(), false, 2));
+                .push(TrackedItem::plain(item.clone(), true, 2));
+        }
+        for item in &capsule.acceptance_criteria {
+            tracked
+                .acceptance_criteria
+                .push(TrackedItem::plain(item.clone(), false, 3));
+        }
+        for item in &capsule.verified_facts {
+            tracked
+                .verified_facts
+                .push(TrackedItem::plain(item.clone(), false, 3));
         }
         for item in &capsule.open_items {
             tracked
                 .open_items
-                .push(TrackedItem::plain(item.clone(), false, 2));
+                .push(TrackedItem::plain(item.clone(), false, 4));
         }
         for item in &capsule.progress {
             tracked
                 .progress
-                .push(TrackedItem::plain(item.clone(), false, 3));
+                .push(TrackedItem::plain(item.clone(), false, 5));
         }
         tracked
     }
@@ -1734,11 +1765,12 @@ impl TrackedCapsule {
             protected,
             rank,
             track_obs_id,
-            is_protected_observation(obs),
+            protected || is_protected_observation(obs),
         );
         match obs.kind {
             ObservationKind::Decision => self.decisions.push(entry),
-            ObservationKind::Constraint | ObservationKind::Fact => self.constraints.push(entry),
+            ObservationKind::Constraint => self.constraints.push(entry),
+            ObservationKind::Fact => self.verified_facts.push(entry),
             ObservationKind::Pitfall => self.pitfalls.push(entry),
             ObservationKind::Progress => self.progress.push(entry),
             ObservationKind::OpenItem => self.open_items.push(entry),
@@ -1749,31 +1781,43 @@ impl TrackedCapsule {
         for item in &prev.decisions {
             if !superseded.is_capsule_line_superseded(item) {
                 self.decisions
-                    .push(TrackedItem::plain(item.clone(), false, 2));
+                    .push(TrackedItem::plain(item.clone(), false, 4));
             }
         }
         for item in &prev.constraints {
             if !superseded.is_capsule_line_superseded(item) {
                 self.constraints
-                    .push(TrackedItem::plain(item.clone(), false, 2));
+                    .push(TrackedItem::plain(item.clone(), false, 3));
+            }
+        }
+        for item in &prev.verified_facts {
+            if !superseded.is_capsule_line_superseded(item) {
+                self.verified_facts
+                    .push(TrackedItem::plain(item.clone(), false, 5));
+            }
+        }
+        for item in &prev.acceptance_criteria {
+            if !superseded.is_capsule_line_superseded(item) {
+                self.acceptance_criteria
+                    .push(TrackedItem::plain(item.clone(), false, 5));
             }
         }
         for item in &prev.progress {
             if !superseded.is_capsule_line_superseded(item) {
                 self.progress
-                    .push(TrackedItem::plain(item.clone(), false, 3));
+                    .push(TrackedItem::plain(item.clone(), false, 6));
             }
         }
         for item in &prev.pitfalls {
             if !superseded.is_capsule_line_superseded(item) {
                 self.pitfalls
-                    .push(TrackedItem::plain(item.clone(), false, 2));
+                    .push(TrackedItem::plain(item.clone(), false, 4));
             }
         }
         for item in &prev.open_items {
             if !superseded.is_capsule_line_superseded(item) {
                 self.open_items
-                    .push(TrackedItem::plain(item.clone(), false, 2));
+                    .push(TrackedItem::plain(item.clone(), false, 5));
             }
         }
     }
@@ -1784,6 +1828,8 @@ impl TrackedCapsule {
         for bucket in [
             &mut self.decisions,
             &mut self.constraints,
+            &mut self.verified_facts,
+            &mut self.acceptance_criteria,
             &mut self.progress,
             &mut self.pitfalls,
             &mut self.open_items,
@@ -1797,6 +1843,12 @@ impl TrackedCapsule {
             goal: self.goal.clone(),
             decisions: self.decisions.iter().map(|i| i.text.clone()).collect(),
             constraints: self.constraints.iter().map(|i| i.text.clone()).collect(),
+            verified_facts: self.verified_facts.iter().map(|i| i.text.clone()).collect(),
+            acceptance_criteria: self
+                .acceptance_criteria
+                .iter()
+                .map(|i| i.text.clone())
+                .collect(),
             progress: self.progress.iter().map(|i| i.text.clone()).collect(),
             pitfalls: self.pitfalls.iter().map(|i| i.text.clone()).collect(),
             open_items: self.open_items.iter().map(|i| i.text.clone()).collect(),
@@ -1844,70 +1896,108 @@ impl TrackedCapsule {
         dedup_tracked_bucket(bucket);
     }
 
-    fn pop_non_protected_low_value(&mut self, min_keep: usize, stats: &mut ConvergenceStats) -> bool {
-        let buckets: [&mut Vec<TrackedItem>; 3] = [
-            &mut self.progress,
-            &mut self.open_items,
-            &mut self.pitfalls,
-        ];
-        for bucket in buckets {
-            if bucket.len() <= min_keep {
-                continue;
-            }
-            if let Some(pos) = bucket.iter().rposition(|item| !item.protected) {
-                bucket.remove(pos);
-                stats.omitted_total += 1;
-                return true;
-            }
+    fn pop_from_bucket(
+        bucket: &mut Vec<TrackedItem>,
+        min_keep: usize,
+        is_key: bool,
+        non_protected_only: bool,
+        stats: &mut ConvergenceStats,
+    ) -> bool {
+        if bucket.len() <= min_keep {
+            return false;
         }
-        false
+        let pos = if non_protected_only {
+            bucket.iter().rposition(|item| !item.protected)
+        } else {
+            Some(bucket.len() - 1)
+        };
+        let Some(pos) = pos else {
+            return false;
+        };
+        bucket.remove(pos);
+        stats.omitted_total += 1;
+        if is_key {
+            stats.omitted_key += 1;
+        }
+        true
     }
 
-    fn pop_non_protected(&mut self, min_keep: usize, stats: &mut ConvergenceStats) -> bool {
-        // Prune low-value progress -> open_items -> pitfalls -> non-protected decisions -> non-protected constraints.
-        let buckets: [(&mut Vec<TrackedItem>, bool); 5] = [
-            (&mut self.progress, false),
-            (&mut self.open_items, false),
-            (&mut self.pitfalls, false),
-            (&mut self.decisions, true),
-            (&mut self.constraints, true),
-        ];
-        for (bucket, is_key) in buckets {
-            if bucket.len() <= min_keep {
-                continue;
+    fn pop_tier3_non_protected(&mut self, min_keep: usize, stats: &mut ConvergenceStats) -> bool {
+        Self::pop_from_bucket(&mut self.verified_facts, min_keep, false, true, stats)
+            || Self::pop_from_bucket(&mut self.acceptance_criteria, min_keep, true, true, stats)
+    }
+
+    fn pop_tier4_balanced(
+        &mut self,
+        min_keep: usize,
+        non_protected_only: bool,
+        stats: &mut ConvergenceStats,
+    ) -> bool {
+        let p_avail = if self.pitfalls.len() > min_keep {
+            if non_protected_only {
+                self.pitfalls.iter().filter(|i| !i.protected).count()
+            } else {
+                self.pitfalls.len()
             }
-            if let Some(pos) = bucket.iter().rposition(|item| !item.protected) {
-                bucket.remove(pos);
-                stats.omitted_total += 1;
-                if is_key {
-                    stats.omitted_key += 1;
+        } else {
+            0
+        };
+        let d_avail = if self.decisions.len() > min_keep {
+            if non_protected_only {
+                self.decisions.iter().filter(|i| !i.protected).count()
+            } else {
+                self.decisions.len()
+            }
+        } else {
+            0
+        };
+        match (p_avail > 0, d_avail > 0) {
+            (false, false) => false,
+            (true, false) => Self::pop_from_bucket(
+                &mut self.pitfalls,
+                min_keep,
+                true,
+                non_protected_only,
+                stats,
+            ),
+            (false, true) => Self::pop_from_bucket(
+                &mut self.decisions,
+                min_keep,
+                true,
+                non_protected_only,
+                stats,
+            ),
+            (true, true) => {
+                if p_avail >= d_avail {
+                    Self::pop_from_bucket(
+                        &mut self.pitfalls,
+                        min_keep,
+                        true,
+                        non_protected_only,
+                        stats,
+                    )
+                } else {
+                    Self::pop_from_bucket(
+                        &mut self.decisions,
+                        min_keep,
+                        true,
+                        non_protected_only,
+                        stats,
+                    )
                 }
-                return true;
             }
         }
-        false
     }
 
     fn pop_any(&mut self, min_keep: usize, stats: &mut ConvergenceStats) -> bool {
-        // Prune progress -> open_items -> pitfalls -> decisions -> constraints last.
-        let buckets: [(&mut Vec<TrackedItem>, bool); 5] = [
-            (&mut self.progress, false),
-            (&mut self.open_items, false),
-            (&mut self.pitfalls, false),
-            (&mut self.decisions, true),
-            (&mut self.constraints, true),
-        ];
-        for (bucket, is_key) in buckets {
-            if bucket.len() > min_keep {
-                bucket.pop();
-                stats.omitted_total += 1;
-                if is_key {
-                    stats.omitted_key += 1;
-                }
-                return true;
-            }
-        }
-        false
+        // Strict reverse-priority order:
+        // progress -> open_items -> verified_facts -> acceptance_criteria -> pitfalls/decisions -> constraints.
+        Self::pop_from_bucket(&mut self.progress, min_keep, false, false, stats)
+            || Self::pop_from_bucket(&mut self.open_items, min_keep, false, false, stats)
+            || Self::pop_from_bucket(&mut self.verified_facts, min_keep, false, false, stats)
+            || Self::pop_from_bucket(&mut self.acceptance_criteria, min_keep, true, false, stats)
+            || self.pop_tier4_balanced(min_keep, false, stats)
+            || Self::pop_from_bucket(&mut self.constraints, min_keep, true, false, stats)
     }
 
     fn collect_absorbed_ids(&self) -> Vec<i64> {
@@ -1916,6 +2006,8 @@ impl TrackedCapsule {
             &self.constraints,
             &self.decisions,
             &self.pitfalls,
+            &self.acceptance_criteria,
+            &self.verified_facts,
             &self.open_items,
             &self.progress,
         ] {
@@ -1936,6 +2028,8 @@ impl TrackedCapsule {
         RetainedModelBuckets {
             constraints: self.constraints.iter().any(|i| i.from_model),
             decisions: self.decisions.iter().any(|i| i.from_model),
+            verified_facts: self.verified_facts.iter().any(|i| i.from_model),
+            acceptance_criteria: self.acceptance_criteria.iter().any(|i| i.from_model),
             pitfalls: self.pitfalls.iter().any(|i| i.from_model),
             open_items: self.open_items.iter().any(|i| i.from_model),
             progress: self.progress.iter().any(|i| i.from_model),
@@ -1951,6 +2045,15 @@ impl TrackedCapsule {
         self.rendered_chars() <= effective_limit
     }
 
+    fn finish(
+        self,
+        stats: ConvergenceStats,
+    ) -> (SessionCapsule, Vec<i64>, ConvergenceStats, RetainedModelBuckets) {
+        let absorbed = self.collect_absorbed_ids();
+        let model_buckets = self.retained_model_buckets();
+        (self.to_session_capsule(), absorbed, stats, model_buckets)
+    }
+
     fn converge(
         mut self,
         mode: CapsuleBudgetMode,
@@ -1960,13 +2063,9 @@ impl TrackedCapsule {
         let budget = mode.max_chars();
         let mut stats = ConvergenceStats::default();
         if self.rendered_chars() <= budget {
-            let absorbed = self.collect_absorbed_ids();
-            let model_buckets = self.retained_model_buckets();
-            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+            return self.finish(stats);
         }
 
-        // Phase 1: trim goal and low-value progress/open_items/pitfalls first before touching
-        // any decisions or constraints.
         let (t1_goal, t1_item, t1_std, t1_minor) = match mode {
             CapsuleBudgetMode::Normal => (300, 240, 12, 10),
             CapsuleBudgetMode::Compact => (180, 140, 6, 5),
@@ -1975,52 +2074,151 @@ impl TrackedCapsule {
             CapsuleBudgetMode::Normal => (200, 140),
             CapsuleBudgetMode::Compact => (120, 90),
         };
+
+        // Tier 1: trim goal and progress first, popping progress down to 0 before other buckets.
         self.goal = truncate_utf8_chars(&self.goal, t1_goal);
         Self::cap_non_protected_bucket(&mut self.progress, t1_std, t1_item, false, &mut stats);
-        Self::cap_non_protected_bucket(&mut self.open_items, t1_minor, t1_item, false, &mut stats);
-        Self::cap_non_protected_bucket(&mut self.pitfalls, t1_minor, t1_item, false, &mut stats);
         if self.fits(budget, omission_reserve, &stats) {
-            let absorbed = self.collect_absorbed_ids();
-            let model_buckets = self.retained_model_buckets();
-            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+            return self.finish(stats);
         }
+        Self::cap_non_protected_bucket(&mut self.progress, usize::MAX, t2_item, false, &mut stats);
+        while !self.fits(budget, omission_reserve, &stats)
+            && Self::pop_from_bucket(&mut self.progress, 0, false, true, &mut stats)
+        {}
+        if self.fits(budget, omission_reserve, &stats) {
+            return self.finish(stats);
+        }
+
+        // Tier 2: tighten and prune open_items before touching facts, acceptance, pitfalls, decisions, or constraints.
         self.goal = truncate_utf8_chars(&self.goal, t2_goal);
-        for bucket in [&mut self.progress, &mut self.open_items, &mut self.pitfalls] {
-            Self::cap_non_protected_bucket(bucket, usize::MAX, t2_item, false, &mut stats);
+        Self::cap_non_protected_bucket(&mut self.open_items, t1_minor, t1_item, false, &mut stats);
+        if self.fits(budget, omission_reserve, &stats) {
+            return self.finish(stats);
         }
+        Self::cap_non_protected_bucket(
+            &mut self.open_items,
+            usize::MAX,
+            t2_item,
+            false,
+            &mut stats,
+        );
         while !self.fits(budget, omission_reserve, &stats)
-            && self.pop_non_protected_low_value(1, &mut stats)
+            && Self::pop_from_bucket(&mut self.open_items, 1, false, true, &mut stats)
         {}
         while !self.fits(budget, omission_reserve, &stats)
-            && self.pop_non_protected_low_value(0, &mut stats)
+            && Self::pop_from_bucket(&mut self.open_items, 0, false, true, &mut stats)
         {}
         if self.fits(budget, omission_reserve, &stats) {
-            let absorbed = self.collect_absorbed_ids();
-            let model_buckets = self.retained_model_buckets();
-            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+            return self.finish(stats);
         }
 
-        // Phase 2: trim and prune non-protected decisions before non-protected constraints.
-        Self::cap_non_protected_bucket(&mut self.decisions, t1_std, t1_item, true, &mut stats);
+        // Tier 3: truncate verified_facts and acceptance_criteria item lengths first, then pop as needed.
+        Self::cap_non_protected_bucket(
+            &mut self.verified_facts,
+            usize::MAX,
+            t1_item,
+            false,
+            &mut stats,
+        );
         if !self.fits(budget, omission_reserve, &stats) {
-            Self::cap_non_protected_bucket(&mut self.decisions, usize::MAX, t2_item, true, &mut stats);
+            Self::cap_non_protected_bucket(
+                &mut self.acceptance_criteria,
+                usize::MAX,
+                t1_item,
+                true,
+                &mut stats,
+            );
         }
         if !self.fits(budget, omission_reserve, &stats) {
-            Self::cap_non_protected_bucket(&mut self.constraints, t1_std, t1_item, true, &mut stats);
+            Self::cap_non_protected_bucket(
+                &mut self.verified_facts,
+                usize::MAX,
+                t2_item,
+                false,
+                &mut stats,
+            );
         }
         if !self.fits(budget, omission_reserve, &stats) {
-            Self::cap_non_protected_bucket(&mut self.constraints, usize::MAX, t2_item, true, &mut stats);
+            Self::cap_non_protected_bucket(
+                &mut self.acceptance_criteria,
+                usize::MAX,
+                t2_item,
+                true,
+                &mut stats,
+            );
         }
-        while !self.fits(budget, omission_reserve, &stats) && self.pop_non_protected(1, &mut stats) {}
-        while !self.fits(budget, omission_reserve, &stats) && self.pop_non_protected(0, &mut stats) {}
+        while !self.fits(budget, omission_reserve, &stats)
+            && self.pop_tier3_non_protected(1, &mut stats)
+        {}
+        while !self.fits(budget, omission_reserve, &stats)
+            && self.pop_tier3_non_protected(0, &mut stats)
+        {}
         if self.fits(budget, omission_reserve, &stats) {
-            let absorbed = self.collect_absorbed_ids();
-            let model_buckets = self.retained_model_buckets();
-            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+            return self.finish(stats);
         }
 
-        // Phase 3: protected items alone exceed budget; drop oldest protected items first to keep
-        // remaining protected constraints/decisions untruncated whenever possible.
+        // Tier 4: pitfalls and decisions share equal protection; shorten lengths before balanced popping.
+        Self::cap_non_protected_bucket(&mut self.pitfalls, usize::MAX, t1_item, true, &mut stats);
+        if !self.fits(budget, omission_reserve, &stats) {
+            Self::cap_non_protected_bucket(
+                &mut self.decisions,
+                usize::MAX,
+                t1_item,
+                true,
+                &mut stats,
+            );
+        }
+        if !self.fits(budget, omission_reserve, &stats) {
+            Self::cap_non_protected_bucket(
+                &mut self.pitfalls,
+                usize::MAX,
+                t2_item,
+                true,
+                &mut stats,
+            );
+        }
+        if !self.fits(budget, omission_reserve, &stats) {
+            Self::cap_non_protected_bucket(
+                &mut self.decisions,
+                usize::MAX,
+                t2_item,
+                true,
+                &mut stats,
+            );
+        }
+        while !self.fits(budget, omission_reserve, &stats)
+            && self.pop_tier4_balanced(1, true, &mut stats)
+        {}
+        while !self.fits(budget, omission_reserve, &stats)
+            && self.pop_tier4_balanced(0, true, &mut stats)
+        {}
+        if self.fits(budget, omission_reserve, &stats) {
+            return self.finish(stats);
+        }
+
+        // Tier 5: non-protected constraints are touched last.
+        Self::cap_non_protected_bucket(&mut self.constraints, t1_std, t1_item, true, &mut stats);
+        if !self.fits(budget, omission_reserve, &stats) {
+            Self::cap_non_protected_bucket(
+                &mut self.constraints,
+                usize::MAX,
+                t2_item,
+                true,
+                &mut stats,
+            );
+        }
+        while !self.fits(budget, omission_reserve, &stats)
+            && Self::pop_from_bucket(&mut self.constraints, 1, true, true, &mut stats)
+        {}
+        while !self.fits(budget, omission_reserve, &stats)
+            && Self::pop_from_bucket(&mut self.constraints, 0, true, true, &mut stats)
+        {}
+        if self.fits(budget, omission_reserve, &stats) {
+            return self.finish(stats);
+        }
+
+        // Phase 3: protected items alone exceed budget; drop oldest items in reverse-priority order
+        // so remaining protected constraints/decisions/pitfalls stay untruncated whenever possible.
         let p3_goal = match mode {
             CapsuleBudgetMode::Normal => 120,
             CapsuleBudgetMode::Compact => 80,
@@ -2028,9 +2226,7 @@ impl TrackedCapsule {
         self.goal = truncate_utf8_chars(&self.goal, p3_goal);
         while !self.fits(budget, omission_reserve, &stats) && self.pop_any(1, &mut stats) {}
         if self.fits(budget, omission_reserve, &stats) {
-            let absorbed = self.collect_absorbed_ids();
-            let model_buckets = self.retained_model_buckets();
-            return (self.to_session_capsule(), absorbed, stats, model_buckets);
+            return self.finish(stats);
         }
 
         // Phase 4: hard-guarantee convergence for oversized individual items.
@@ -2039,6 +2235,8 @@ impl TrackedCapsule {
             for bucket in [
                 &mut self.progress,
                 &mut self.open_items,
+                &mut self.verified_facts,
+                &mut self.acceptance_criteria,
                 &mut self.pitfalls,
                 &mut self.decisions,
                 &mut self.constraints,
@@ -2050,9 +2248,7 @@ impl TrackedCapsule {
                 break;
             }
         }
-        let absorbed = self.collect_absorbed_ids();
-        let model_buckets = self.retained_model_buckets();
-        (self.to_session_capsule(), absorbed, stats, model_buckets)
+        self.finish(stats)
     }
 }
 
@@ -2060,6 +2256,8 @@ impl TrackedCapsule {
 struct RetainedModelBuckets {
     constraints: bool,
     decisions: bool,
+    verified_facts: bool,
+    acceptance_criteria: bool,
     pitfalls: bool,
     open_items: bool,
     progress: bool,
@@ -2169,8 +2367,32 @@ fn collect_board_signals_tracked(
 fn collect_task_signals_tracked(
     db: &Connection,
     requirement: &str,
+    current_rev: Option<i64>,
+    current_candidate: Option<&str>,
     tracked: &mut TrackedCapsule,
 ) -> Result<()> {
+    let latest_verification_passed = db
+        .prepare_cached(
+            "SELECT event FROM timeline
+             WHERE requirement = ?1
+               AND json_valid(event)
+               AND json_extract(event, '$.kind') = 'verification'
+             ORDER BY id DESC
+             LIMIT 1",
+        )?
+        .query_row([requirement], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|val| {
+            let status = val["status"].as_str().unwrap_or("");
+            super::compaction_facts::verification_event_matches_session(
+                &val,
+                current_rev,
+                current_candidate,
+            ) && status != "unverified"
+                && (val["passed"].as_bool().unwrap_or(false) || status == "passed")
+        });
+
     let mut stmt = db.prepare_cached(
         "SELECT t.id, t.plan_key, t.definition, t.state, t.stage, t.error,
                 (SELECT json_extract(e.event, '$.text')
@@ -2198,16 +2420,49 @@ fn collect_task_signals_tracked(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     for (plan_key, definition, state, stage, error, summary) in rows {
-        let title = serde_json::from_str::<Value>(&definition)
-            .ok()
+        let parsed_def = serde_json::from_str::<Value>(&definition).ok();
+        let title = parsed_def
+            .as_ref()
             .and_then(|v| v["title"].as_str().map(normalize_single_line))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| plan_key.clone());
+        let delivery = parsed_def
+            .as_ref()
+            .and_then(|v| v["delivery"].as_str().map(normalize_single_line))
+            .filter(|s| !s.is_empty());
         let label = if title == plan_key {
             plan_key
         } else {
             format!("{plan_key}({title})")
         };
+        let accept_tag = match state.as_str() {
+            "failed" | "resume_failed" | "inspect" => "[失败]",
+            "merged" | "applied" => "[已验证]",
+            "artifact_ready" if latest_verification_passed => "[已验证]",
+            _ => "[未验证]",
+        };
+        let accept_line = if let Some(delivery) = delivery {
+            format!(
+                "{accept_tag} 任务 {label}：{}",
+                truncate_utf8_chars(&delivery, 180)
+            )
+        } else if accept_tag == "[失败]"
+            && let Some(err) = error
+                .as_deref()
+                .map(normalize_single_line)
+                .filter(|s| !s.is_empty())
+        {
+            format!(
+                "{accept_tag} 任务 {label}：{}",
+                truncate_utf8_chars(&err, 160)
+            )
+        } else {
+            format!("{accept_tag} 任务 {label} [{state}]")
+        };
+        tracked
+            .acceptance_criteria
+            .push(TrackedItem::plain(accept_line, false, 3));
+
         match state.as_str() {
             "artifact_ready" | "merged" | "applied" => {
                 let detail = summary
@@ -2219,7 +2474,7 @@ fn collect_task_signals_tracked(
                 tracked.progress.push(TrackedItem::plain(
                     format!("任务 {label} [{state}]{detail}"),
                     false,
-                    3,
+                    5,
                 ));
             }
             "failed" | "resume_failed" | "inspect" => {
@@ -2233,14 +2488,14 @@ fn collect_task_signals_tracked(
                 tracked
                     .pitfalls
                     .push(TrackedItem::plain(line.clone(), false, 2));
-                tracked.open_items.push(TrackedItem::plain(line, false, 2));
+                tracked.open_items.push(TrackedItem::plain(line, false, 4));
             }
             _ => {
                 let stg = normalize_single_line(&stage);
                 tracked.open_items.push(TrackedItem::plain(
                     format!("任务 {label} [{state}/{stg}]"),
                     false,
-                    2,
+                    4,
                 ));
             }
         }
@@ -2298,8 +2553,8 @@ fn collect_timeline_and_message_signals_tracked(
                     } else {
                         truncate_utf8_chars(&cmd, 120)
                     };
-                    tracked.progress.push(TrackedItem::plain(
-                        format!("[tl#{tl_id}] 未完整验证：{detail}"),
+                    tracked.acceptance_criteria.push(TrackedItem::plain(
+                        format!("[未验证] [tl#{tl_id}] 未完整验证：{detail}"),
                         false,
                         3,
                     ));
@@ -2309,8 +2564,13 @@ fn collect_timeline_and_message_signals_tracked(
                     } else {
                         truncate_utf8_chars(&cmd, 120)
                     };
-                    tracked.progress.push(TrackedItem::plain(
+                    tracked.verified_facts.push(TrackedItem::plain(
                         format!("[tl#{tl_id}] 验证通过：{detail}"),
+                        false,
+                        3,
+                    ));
+                    tracked.acceptance_criteria.push(TrackedItem::plain(
+                        format!("[已验证] [tl#{tl_id}] 验证通过：{detail}"),
                         false,
                         3,
                     ));
@@ -2333,7 +2593,12 @@ fn collect_timeline_and_message_signals_tracked(
                     tracked
                         .pitfalls
                         .push(TrackedItem::plain(line.clone(), false, 2));
-                    tracked.open_items.push(TrackedItem::plain(line, false, 2));
+                    tracked.acceptance_criteria.push(TrackedItem::plain(
+                        format!("[失败] {line}"),
+                        false,
+                        3,
+                    ));
+                    tracked.open_items.push(TrackedItem::plain(line, false, 4));
                 }
             }
             "integration_conflict" => {
@@ -2504,7 +2769,7 @@ pub(crate) fn finalize_extracted_capsule(
             }
             // Important observations (High priority or Constraint) must survive explicitly in the capsule.
             if obs.priority == ObservationPriority::High || obs.kind == ObservationKind::Constraint {
-                tracked.push_observation(obs, false, Some(obs.id));
+                tracked.push_observation(obs, is_active_protected_observation(obs), Some(obs.id));
             } else {
                 summarized_candidates.push((obs.id, obs.kind));
             }
@@ -2521,11 +2786,21 @@ pub(crate) fn finalize_extracted_capsule(
     for item in extracted.pitfalls {
         tracked.pitfalls.push(TrackedItem::from_model(item, 2));
     }
+    for item in extracted.acceptance_criteria {
+        tracked
+            .acceptance_criteria
+            .push(TrackedItem::from_model(item, 3));
+    }
+    for item in extracted.verified_facts {
+        tracked
+            .verified_facts
+            .push(TrackedItem::from_model(item, 3));
+    }
     for item in extracted.open_items {
-        tracked.open_items.push(TrackedItem::from_model(item, 2));
+        tracked.open_items.push(TrackedItem::from_model(item, 4));
     }
     for item in extracted.progress {
-        tracked.progress.push(TrackedItem::from_model(item, 3));
+        tracked.progress.push(TrackedItem::from_model(item, 5));
     }
 
     let (converged, mut absorbed_ids, _, retained_model) = tracked.converge(mode, 0);
@@ -2538,7 +2813,11 @@ pub(crate) fn finalize_extracted_capsule(
             ObservationKind::Progress => retained_model.progress,
             ObservationKind::OpenItem => retained_model.open_items,
             ObservationKind::Fact => {
-                retained_model.constraints || retained_model.decisions || retained_model.progress
+                retained_model.verified_facts
+                    || retained_model.acceptance_criteria
+                    || retained_model.constraints
+                    || retained_model.decisions
+                    || retained_model.progress
             }
         };
         if bucket_retained {
@@ -2561,10 +2840,15 @@ pub(crate) fn synthesize_deterministic_capsule_with_absorbed(
     mode: CapsuleBudgetMode,
 ) -> Result<(SessionCapsule, Vec<i64>)> {
     ensure_session_exists(db, requirement)?;
-    let (goal, session_error): (String, Option<String>) = db.query_row(
-        "SELECT goal, error FROM sessions WHERE id = ?1",
+    let (goal, session_error, current_rev, current_candidate): (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    ) = db.query_row(
+        "SELECT goal, error, rev, candidate FROM sessions WHERE id = ?1",
         [requirement],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let superseded = SupersededRefs::load(db, requirement)?;
     let existing = load_capsule_raw(db, requirement)?;
@@ -2613,7 +2897,7 @@ pub(crate) fn synthesize_deterministic_capsule_with_absorbed(
         {
             covered_board_post_ids.insert(pid);
         }
-        tracked.push_observation(obs, is_protected_observation(obs), Some(obs.id));
+        tracked.push_observation(obs, is_active_protected_observation(obs), Some(obs.id));
     }
 
     collect_board_signals_tracked(
@@ -2624,7 +2908,13 @@ pub(crate) fn synthesize_deterministic_capsule_with_absorbed(
         None,
         false,
     )?;
-    collect_task_signals_tracked(db, requirement, &mut tracked)?;
+    collect_task_signals_tracked(
+        db,
+        requirement,
+        current_rev,
+        current_candidate.as_deref(),
+        &mut tracked,
+    )?;
     collect_timeline_and_message_signals_tracked(
         db,
         requirement,
@@ -2677,6 +2967,8 @@ fn sanitize_capsule_in_place(capsule: &mut SessionCapsule) {
     capsule.goal = normalize_single_line(&capsule.goal);
     dedup_clean_vec(&mut capsule.decisions);
     dedup_clean_vec(&mut capsule.constraints);
+    dedup_clean_vec(&mut capsule.verified_facts);
+    dedup_clean_vec(&mut capsule.acceptance_criteria);
     dedup_clean_vec(&mut capsule.progress);
     dedup_clean_vec(&mut capsule.pitfalls);
     dedup_clean_vec(&mut capsule.open_items);
@@ -2695,7 +2987,7 @@ fn format_capsule_omission_footer(stats: ConvergenceStats) -> String {
     }
     if stats.omitted_key > 0 {
         format!(
-            "\n（受预算限制已省略 {} 条胶囊条目，含 {} 条约束/裁决，可调用 context_search / context_read 回查）",
+            "\n（受预算限制已省略 {} 条胶囊条目，含 {} 条约束/裁决/错误路径/验收条件，可调用 context_search / context_read 回查）",
             stats.omitted_total, stats.omitted_key
         )
     } else {
@@ -2717,10 +3009,12 @@ fn render_capsule_raw(capsule: &SessionCapsule) -> String {
     if !capsule.goal.is_empty() {
         let _ = write!(out, "\n目标：{}", capsule.goal);
     }
-    let sections: [(&str, &[String]); 5] = [
+    let sections: [(&str, &[String]); 7] = [
         ("硬性约束与契约", &capsule.constraints),
         ("已确认决策", &capsule.decisions),
-        ("已知踩坑与阻塞", &capsule.pitfalls),
+        ("已排查错误路径与阻塞（切勿重蹈）", &capsule.pitfalls),
+        ("验收条件与验证状态", &capsule.acceptance_criteria),
+        ("已验证事实", &capsule.verified_facts),
         ("待办与未决事项", &capsule.open_items),
         ("当前进展", &capsule.progress),
     ];
@@ -2740,7 +3034,7 @@ fn render_capsule_raw(capsule: &SessionCapsule) -> String {
 /// `mode.max_chars()` (`5000` for Normal, `2400` for Compact).
 #[must_use]
 pub fn format_capsule_for_prompt(capsule: &SessionCapsule, mode: CapsuleBudgetMode) -> String {
-    const OMISSION_FOOTER_RESERVE: usize = 76;
+    const OMISSION_FOOTER_RESERVE: usize = 88;
     let tracked = TrackedCapsule::from_capsule_for_prompt(capsule);
     let (bounded, _, stats, _) = tracked.converge(mode, OMISSION_FOOTER_RESERVE);
     let mut rendered = render_capsule_raw(&bounded);
@@ -2790,6 +3084,8 @@ mod tests {
             goal: "实现 Schema 131".into(),
             decisions: vec!["采用独立 FTS5 虚表".into()],
             constraints: vec!["禁止外部内容表导致级联删损坏".into()],
+            verified_facts: vec!["cargo check --tests 已通过".into()],
+            acceptance_criteria: vec!["[已验证] Schema 131 迁移幂等".into()],
             progress: vec!["已完成迁移脚本".into()],
             pitfalls: vec!["trigram 短词需回退".into()],
             open_items: vec!["补齐单元测试".into()],
@@ -2877,6 +3173,12 @@ mod tests {
                     .collect(),
                 constraints: (0..40)
                     .map(|i| format!("硬性约束 #{i}：{}", "不可破坏的协议边界".repeat(30)))
+                    .collect(),
+                verified_facts: (0..20)
+                    .map(|i| format!("已验证事实 #{i}：{}", "验证命令输出证据".repeat(25)))
+                    .collect(),
+                acceptance_criteria: (0..20)
+                    .map(|i| format!("[未验证] 验收 #{i}：{}", "模块交付与验收边界".repeat(25)))
                     .collect(),
                 progress: (0..40)
                     .map(|i| format!("进展 #{i}：{}", "已完成模块清单".repeat(30)))

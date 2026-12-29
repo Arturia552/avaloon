@@ -41,6 +41,7 @@ pub(super) const COORDINATOR_MEMORY_RULES: &str = concat!(
 
 pub(super) const COORDINATOR_RECALL_RULES: &str = concat!(
     "上下文中的 sessionCapsule 是截至 watermarks（messageId/postId/timelineId）提炼的结构化会话交接胶囊，observations 是胶囊后记录的高信号增量观察条目；水印前的历史消息、公告板旧帖与验证记录不再重复内联。",
+    "workspaceSnapshot 是当前工作区环境、Git 状态、运行约束与验收状态的确定性快照（增量轮次未变更时省略，变更时整体替换）。",
     "如需核对被截断内容或水印前的完整历史消息、公告板帖子、验证/时间线日志、当前会话胶囊或仓库记忆原文，请调用回环 MCP 的 context_search（支持 FTS5 trigram 与短词检索）定位条目，再调用 context_read 按字符偏移分页读取无损原文。",
 );
 
@@ -252,6 +253,7 @@ pub(super) const COORDINATOR_INCREMENTAL_NOTICE: &str = concat!(
     "board 按帖子 id 增量更新，supersededPostIds 表示已失效或被替代的旧帖，wokenTaskIds 表示已结束休眠的任务。",
     "repoMemory 按记忆 id 增量更新，removedIds 表示已失效、归档或移除的仓库记忆。",
     "canvases 按 id 增量更新，removedCanvasIds 表示已归档或移除的画布。",
+    "workspaceSnapshot 变更时整体替换（未变更则省略，null 表示清空）。",
     "sessionCapsule 变更时整体替换（null 表示清空），observations 按 id 增量更新，removedObservationIds 表示已被胶囊吸收或移除的观察条目。",
     "targetTask 变更只切换本轮目标，最新消息为本轮需求。"
 );

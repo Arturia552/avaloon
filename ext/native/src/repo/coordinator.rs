@@ -300,6 +300,8 @@ fn parse_extracted_capsule(raw: &str) -> Result<capsule::SessionCapsule> {
     let has_content = !parsed.goal.trim().is_empty()
         || !parsed.decisions.is_empty()
         || !parsed.constraints.is_empty()
+        || !parsed.verified_facts.is_empty()
+        || !parsed.acceptance_criteria.is_empty()
         || !parsed.progress.is_empty()
         || !parsed.pitfalls.is_empty()
         || !parsed.open_items.is_empty();
@@ -1028,8 +1030,9 @@ impl Analysis {
         let st = &self.st;
         let s = &self.session;
         let source = self.source;
+        let compact = recovery == Some(provider::Recovery::Compact);
         ensure!(!self.cancel.is_cancelled(), "已停止");
-        let (mut context, user_texts, has_handoff_from) = st.read(|db| {
+        let (mut context, session_row, user_texts, has_handoff_from) = st.read(|db| {
             let r = self.current(db)?;
             let has_handoff_from = r["handoff_from_pc"]
                 .as_str()
@@ -1053,8 +1056,19 @@ impl Analysis {
                     |row| row.get(0),
                 )?
                 .collect::<rusqlite::Result<_>>()?;
-            Ok((context, user_texts, has_handoff_from))
+            Ok((context, r, user_texts, has_handoff_from))
         })?;
+        let workspace_facts = st.read_snapshot(|db| {
+            super::compaction_facts::collect_repo_facts_snapshot(
+                db,
+                &self.root,
+                s,
+                &session_row,
+                compact,
+            )
+        })?;
+        context["workspaceSnapshot"] =
+            super::compaction_facts::repo_facts_to_json(&workspace_facts, compact);
         let image_dir = tempfile::tempdir()?;
         let mut images = vec![];
         for message in context["messages"].as_array_mut().context("缺少仓库消息")? {

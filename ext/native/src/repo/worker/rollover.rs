@@ -5,11 +5,21 @@ use super::{direct, fork, lifecycle, schedule};
 
 pub(crate) const MAX_WORKER_COMPACT_RECOVERIES: usize = 2;
 
-const WORKER_ROLLOVER_STATUS_MAX_CHARS: usize = 800;
-const WORKER_ROLLOVER_DIFF_MAX_CHARS: usize = 1_200;
-const WORKER_COMPACT_STATUS_MAX_CHARS: usize = 350;
-const WORKER_COMPACT_DIFF_MAX_CHARS: usize = 550;
+const WORKER_ROLLOVER_STATUS_MAX_CHARS: usize = 450;
+const WORKER_ROLLOVER_DIFF_MAX_CHARS: usize = 550;
+const WORKER_ROLLOVER_DIFF_SYMBOLS_MAX_CHARS: usize = 550;
+const WORKER_COMPACT_STATUS_MAX_CHARS: usize = 200;
+const WORKER_COMPACT_DIFF_MAX_CHARS: usize = 220;
+const WORKER_COMPACT_DIFF_SYMBOLS_MAX_CHARS: usize = 220;
+const WORKER_ROLLOVER_READONLY_STATUS_MAX_LINES: usize = 12;
+const WORKER_COMPACT_READONLY_STATUS_MAX_LINES: usize = 6;
+const DIRECT_GIT_DIFF_MAX_PATHS: usize = 40;
 const WORKER_ROLLOVER_TIMELINE_EVENTS: usize = 12;
+const WORKER_ROLLOVER_FILES_SCAN_LIMIT: usize = 200;
+const WORKER_ROLLOVER_COMMANDS_SCAN_LIMIT: usize = 400;
+const WORKER_HANDOFF_SUMMARY_HEAD_MAX_CHARS: usize = 220;
+const WORKER_ROLLOVER_NORMAL_SUMMARY_MAX_CHARS: usize = 2_400;
+const WORKER_ROLLOVER_COMPACT_SUMMARY_MAX_CHARS: usize = 1_050;
 
 pub(super) fn run_context_window(run: &Value) -> crate::prompts::context::ContextWindow {
     let usage = &run["last_context_usage"];
@@ -53,6 +63,192 @@ fn format_timeline_files_event(files: &[Value], max_chars: usize) -> String {
         .into_owned()
 }
 
+pub(super) struct WorkspaceRolloverSnapshot {
+    pub(super) environment_header: String,
+    pub(super) workspace_state: String,
+}
+
+fn normalize_single_line(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn short_sha_8(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(8).collect())
+}
+
+fn short_ref(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 12 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        &trimmed[..8]
+    } else {
+        trimmed
+    }
+}
+
+fn bound_status_lines(raw: &str, max_lines: usize, max_chars: usize) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() || max_lines == 0 || max_chars == 0 {
+        return String::new();
+    }
+    let total = lines.len();
+    let mut out = String::new();
+    let mut kept = 0usize;
+    for &line in lines.iter().take(max_lines) {
+        let sep = usize::from(!out.is_empty());
+        let used = out.chars().count();
+        let remaining = max_chars.saturating_sub(used + sep);
+        if remaining == 0 {
+            break;
+        }
+        let clipped = if line.chars().count() <= remaining {
+            line.to_owned()
+        } else if kept == 0 || remaining >= 24 {
+            crate::prompts::truncate_chars_counted(line, remaining)
+                .0
+                .into_owned()
+        } else {
+            break;
+        };
+        if sep > 0 {
+            out.push('\n');
+        }
+        out.push_str(&clipped);
+        kept += 1;
+    }
+    let omitted = total.saturating_sub(kept);
+    if omitted > 0 {
+        let suffix = format!("\n... (+{omitted} more)");
+        if out.chars().count() + suffix.chars().count() <= max_chars {
+            out.push_str(&suffix);
+        }
+    }
+    crate::prompts::truncate_chars_counted(&out, max_chars)
+        .0
+        .into_owned()
+}
+
+async fn run_git_readonly_bytes_async(
+    dir: &Path,
+    args: &[&str],
+    cancel: &Cancellation,
+) -> Option<Vec<u8>> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push("--no-optional-locks");
+    full_args.extend_from_slice(args);
+    project::git_bytes_cancellable_async(dir, &full_args, cancel)
+        .await
+        .ok()
+}
+
+async fn run_git_readonly_async(
+    dir: &Path,
+    args: &[&str],
+    cancel: &Cancellation,
+) -> Option<String> {
+    let bytes = run_git_readonly_bytes_async(dir, args, cancel).await?;
+    Some(
+        String::from_utf8_lossy(&bytes)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned(),
+    )
+}
+
+fn run_git_readonly_bytes_sync(
+    dir: &Path,
+    args: &[&str],
+    cancel: &Cancellation,
+) -> Option<Vec<u8>> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push("--no-optional-locks");
+    full_args.extend_from_slice(args);
+    project::git_bytes_cancellable(dir, &full_args, cancel).ok()
+}
+
+fn run_git_readonly_sync(dir: &Path, args: &[&str], cancel: &Cancellation) -> Option<String> {
+    let bytes = run_git_readonly_bytes_sync(dir, args, cancel)?;
+    Some(
+        String::from_utf8_lossy(&bytes)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned(),
+    )
+}
+
+fn resolve_git_branch_display(
+    live_branch: Option<&str>,
+    session_branch: Option<&str>,
+) -> Option<String> {
+    let live = live_branch.map(str::trim).filter(|s| !s.is_empty());
+    let session = session_branch.map(str::trim).filter(|s| !s.is_empty());
+    match (live, session) {
+        (Some("HEAD"), Some(sb)) => Some(format!("{sb} (detached)")),
+        (Some("HEAD"), None) => Some("HEAD (detached)".to_owned()),
+        (Some(lb), _) => Some(lb.to_owned()),
+        (None, Some(sb)) => Some(sb.to_owned()),
+        (None, None) => None,
+    }
+}
+
+fn format_worker_environment_header(
+    workspace_mode: &str,
+    dir: &Path,
+    branch: Option<&str>,
+    head: Option<&str>,
+    base: &str,
+    nsh_restrictions: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "- 平台：{}/{} | 模式：{workspace_mode} | 目录：{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        dir.display()
+    );
+    let mut git_parts = Vec::new();
+    if let Some(branch) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+        git_parts.push(format!("分支 {branch}"));
+    }
+    if let Some(head) = head.and_then(short_sha_8) {
+        git_parts.push(format!("HEAD {head}"));
+    }
+    let base_trimmed = base.trim();
+    if !base_trimmed.is_empty() {
+        git_parts.push(format!("基线 {}", short_ref(base_trimmed)));
+    }
+    if !git_parts.is_empty() {
+        let _ = write!(out, "\n- Git：{}", git_parts.join(" | "));
+    }
+    let nsh_note = if nsh_restrictions {
+        "nsh_restrictions=true（禁止直接运行 nsh 检查/构建）"
+    } else {
+        "nsh_restrictions=false"
+    };
+    let mode_note = match workspace_mode {
+        "readonly" => "只读模式（严禁修改文件）",
+        "direct" => "主工作区原地读写（保留无关改动，不提交/不合并）",
+        _ => "隔离工作区（测试留待候选阶段，不自行合并）",
+    };
+    let _ = write!(out, "\n- 约束：{nsh_note} | {mode_note}");
+    out
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "workspace state snapshot spans worktree git commands, direct tree diffs, and readonly fallback"
@@ -65,65 +261,214 @@ pub(super) async fn collect_workspace_rollover_state(
     attempt: &str,
     dir: &Path,
     base: &str,
+    nsh_restrictions: bool,
     previous_task: Option<&str>,
     previous_attempt: Option<&str>,
     workspace: &schedule::WorkerWorkspace,
     budget_mode: crate::prompts::WorkerBudgetMode,
     cancel: &Cancellation,
-) -> Result<String> {
+) -> Result<WorkspaceRolloverSnapshot> {
     use std::fmt::Write as _;
-    let (status_cap, diff_cap) = match budget_mode {
-        crate::prompts::WorkerBudgetMode::Normal => (
-            WORKER_ROLLOVER_STATUS_MAX_CHARS,
-            WORKER_ROLLOVER_DIFF_MAX_CHARS,
-        ),
-        crate::prompts::WorkerBudgetMode::Compact => (
-            WORKER_COMPACT_STATUS_MAX_CHARS,
-            WORKER_COMPACT_DIFF_MAX_CHARS,
-        ),
+    let (status_cap, diff_cap, symbols_cap, max_symbol_files, max_symbols_per_file, ro_lines) =
+        match budget_mode {
+            crate::prompts::WorkerBudgetMode::Normal => (
+                WORKER_ROLLOVER_STATUS_MAX_CHARS,
+                WORKER_ROLLOVER_DIFF_MAX_CHARS,
+                WORKER_ROLLOVER_DIFF_SYMBOLS_MAX_CHARS,
+                12usize,
+                4usize,
+                WORKER_ROLLOVER_READONLY_STATUS_MAX_LINES,
+            ),
+            crate::prompts::WorkerBudgetMode::Compact => (
+                WORKER_COMPACT_STATUS_MAX_CHARS,
+                WORKER_COMPACT_DIFF_MAX_CHARS,
+                WORKER_COMPACT_DIFF_SYMBOLS_MAX_CHARS,
+                6usize,
+                3usize,
+                WORKER_COMPACT_READONLY_STATUS_MAX_LINES,
+            ),
+        };
+    let session_branch: Option<String> = {
+        let st = Arc::clone(st);
+        let s = s.to_owned();
+        tokio::task::spawn_blocking(move || {
+            st.read(|db| {
+                Ok(db
+                    .query_row("SELECT branch FROM sessions WHERE id = ?1", [&s], |r| {
+                        r.get::<_, Option<String>>(0)
+                    })
+                    .optional()?
+                    .flatten())
+            })
+        })
+        .await
+        .context("读取会话分支信息任务异常退出")??
     };
+
     match workspace {
         schedule::WorkerWorkspace::Readonly => {
-            Ok("只读工作区模式（未修改仓库文件），以下结合前序调研与执行摘要续作。".to_owned())
-        }
-        schedule::WorkerWorkspace::Worktree { start_head, .. } => {
-            let status = project::git_cancellable_async(
-                dir,
-                &[
-                    "--no-optional-locks",
-                    "status",
-                    "--short",
-                    "--untracked-files=normal",
-                ],
-                cancel,
-            )
-            .await
-            .unwrap_or_default();
-            let diff_since_start = project::git_cancellable_async(
-                dir,
-                &["--no-optional-locks", "diff", "--stat", start_head, "--"],
-                cancel,
-            )
-            .await
-            .unwrap_or_default();
-            let diff_since_base = if !base.is_empty() && base != start_head.as_str() {
-                project::git_cancellable_async(
+            let is_git_repo =
+                run_git_readonly_async(dir, &["rev-parse", "--is-inside-work-tree"], cancel)
+                    .await
+                    .is_some_and(|out| out.trim() == "true");
+            ensure!(!cancel.is_cancelled(), "任务已停止");
+            let (branch, head, status_short) = if is_git_repo {
+                let live_branch =
+                    run_git_readonly_async(dir, &["rev-parse", "--abbrev-ref", "HEAD"], cancel)
+                        .await;
+                let head = run_git_readonly_async(dir, &["rev-parse", "HEAD"], cancel)
+                    .await
+                    .and_then(|s| short_sha_8(&s));
+                let status = run_git_readonly_async(
                     dir,
-                    &[
-                        "--no-optional-locks",
-                        "diff",
-                        "--stat",
-                        base,
-                        start_head,
-                        "--",
-                    ],
+                    &["status", "--short", "--untracked-files=normal"],
                     cancel,
                 )
                 .await
-                .unwrap_or_default()
+                .unwrap_or_default();
+                ensure!(!cancel.is_cancelled(), "任务已停止");
+                (
+                    resolve_git_branch_display(live_branch.as_deref(), session_branch.as_deref()),
+                    head,
+                    status,
+                )
             } else {
-                String::new()
+                (None, None, String::new())
             };
+            let environment_header = format_worker_environment_header(
+                "readonly",
+                dir,
+                branch.as_deref(),
+                head.as_deref(),
+                base,
+                nsh_restrictions,
+            );
+            let mut out = String::new();
+            if is_git_repo {
+                let mut refs = Vec::new();
+                if let Some(ref b) = branch {
+                    refs.push(format!("分支 {b}"));
+                }
+                if let Some(ref h) = head {
+                    refs.push(format!("HEAD {h}"));
+                }
+                if refs.is_empty() {
+                    out.push_str("只读工作区模式（未修改仓库文件）。\n");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "只读工作区模式（未修改仓库文件；{}）。",
+                        refs.join("，")
+                    );
+                }
+                let bounded_status = bound_status_lines(&status_short, ro_lines, status_cap);
+                if bounded_status.is_empty() {
+                    out.push_str("git status: 当前无未提交改动。");
+                } else {
+                    let _ = write!(out, "git status --short（只读参考）：\n{bounded_status}");
+                }
+            } else {
+                out.push_str("只读工作区模式（未修改仓库文件），以下结合前序调研与执行摘要续作。");
+            }
+            Ok(WorkspaceRolloverSnapshot {
+                environment_header,
+                workspace_state: out.trim().to_owned(),
+            })
+        }
+        schedule::WorkerWorkspace::Worktree { start_head, .. } => {
+            let is_git_repo =
+                run_git_readonly_async(dir, &["rev-parse", "--is-inside-work-tree"], cancel)
+                    .await
+                    .is_some_and(|out| out.trim() == "true");
+            ensure!(!cancel.is_cancelled(), "任务已停止");
+            let (branch, head, status, diff_since_start, diff_u0_start, diff_since_base, diff_u0_base) =
+                if is_git_repo {
+                    let live_branch = run_git_readonly_async(
+                        dir,
+                        &["rev-parse", "--abbrev-ref", "HEAD"],
+                        cancel,
+                    )
+                    .await;
+                    let head = run_git_readonly_async(dir, &["rev-parse", "HEAD"], cancel)
+                        .await
+                        .and_then(|s| short_sha_8(&s));
+                    let status = run_git_readonly_async(
+                        dir,
+                        &["status", "--short", "--untracked-files=normal"],
+                        cancel,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let diff_since_start = run_git_readonly_async(
+                        dir,
+                        &["diff", "--stat", start_head, "--"],
+                        cancel,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let diff_u0_start = run_git_readonly_async(
+                        dir,
+                        &["diff", "-U0", start_head, "--"],
+                        cancel,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let (diff_since_base, diff_u0_base) =
+                        if !base.is_empty() && base != start_head.as_str() {
+                            let stat = run_git_readonly_async(
+                                dir,
+                                &["diff", "--stat", base, start_head, "--"],
+                                cancel,
+                            )
+                            .await
+                            .unwrap_or_default();
+                            let u0 = if diff_u0_start.trim().is_empty() {
+                                run_git_readonly_async(
+                                    dir,
+                                    &["diff", "-U0", base, start_head, "--"],
+                                    cancel,
+                                )
+                                .await
+                                .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            (stat, u0)
+                        } else {
+                            (String::new(), String::new())
+                        };
+                    ensure!(!cancel.is_cancelled(), "任务已停止");
+                    (
+                        resolve_git_branch_display(
+                            live_branch.as_deref(),
+                            session_branch.as_deref(),
+                        ),
+                        head,
+                        status,
+                        diff_since_start,
+                        diff_u0_start,
+                        diff_since_base,
+                        diff_u0_base,
+                    )
+                } else {
+                    (
+                        None,
+                        None,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    )
+                };
+            let environment_header = format_worker_environment_header(
+                "worktree",
+                dir,
+                branch.as_deref(),
+                head.as_deref(),
+                base,
+                nsh_restrictions,
+            );
             let mut out = String::new();
             let status = status.trim();
             if status.is_empty() {
@@ -132,9 +477,9 @@ pub(super) async fn collect_workspace_rollover_state(
                 let (clipped, _) = crate::prompts::truncate_head_tail_counted(status, status_cap);
                 let _ = writeln!(out, "git status --short:\n{clipped}");
             }
+            let short_head = short_ref(start_head);
             let diff_since_start = diff_since_start.trim();
             if !diff_since_start.is_empty() {
-                let short_head = &start_head[..start_head.len().min(8)];
                 let (clipped, _) =
                     crate::prompts::truncate_head_tail_counted(diff_since_start, diff_cap);
                 let _ = writeln!(
@@ -142,10 +487,35 @@ pub(super) async fn collect_workspace_rollover_state(
                     "相对本轮起点 ({short_head}) 的差异统计 (git diff --stat):\n{clipped}"
                 );
             }
+            let symbols_from_start = compaction_facts::extract_diff_symbol_summary(
+                &diff_u0_start,
+                max_symbol_files,
+                max_symbols_per_file,
+                symbols_cap,
+            );
+            if !symbols_from_start.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "关键改动符号摘要 (git diff -U0 {short_head}..工作区):\n{symbols_from_start}"
+                );
+            } else if !diff_u0_base.trim().is_empty() {
+                let symbols_from_base = compaction_facts::extract_diff_symbol_summary(
+                    &diff_u0_base,
+                    max_symbol_files,
+                    max_symbols_per_file,
+                    symbols_cap,
+                );
+                if !symbols_from_base.is_empty() {
+                    let short_base = short_ref(base);
+                    let _ = writeln!(
+                        out,
+                        "前序已提交关键改动符号摘要 (git diff -U0 {short_base}..{short_head}):\n{symbols_from_base}"
+                    );
+                }
+            }
             let diff_since_base = diff_since_base.trim();
             if !diff_since_base.is_empty() {
-                let short_base = &base[..base.len().min(8)];
-                let short_head = &start_head[..start_head.len().min(8)];
+                let short_base = short_ref(base);
                 let base_cap = if diff_since_start.is_empty() {
                     diff_cap
                 } else {
@@ -158,7 +528,10 @@ pub(super) async fn collect_workspace_rollover_state(
                     "前序已提交相对基线 ({short_base}..{short_head}) 的差异统计 (git diff --stat):\n{clipped}"
                 );
             }
-            Ok(out.trim().to_owned())
+            Ok(WorkspaceRolloverSnapshot {
+                environment_header,
+                workspace_state: out.trim().to_owned(),
+            })
         }
         schedule::WorkerWorkspace::Direct(baseline) => {
             let st = Arc::clone(st);
@@ -166,6 +539,8 @@ pub(super) async fn collect_workspace_rollover_state(
             let s = s.to_owned();
             let tid = tid.to_owned();
             let attempt = attempt.to_owned();
+            let dir = dir.to_path_buf();
+            let base = base.to_owned();
             let before_tree = baseline.before_tree.clone();
             let snapshot_id = baseline.snapshot_id;
             let baseline_paths = baseline.paths.clone();
@@ -174,45 +549,157 @@ pub(super) async fn collect_workspace_rollover_state(
             let previous_task = previous_task.map(str::to_owned);
             let previous_attempt = previous_attempt.map(str::to_owned);
             let cancel = cancel.clone();
-            let max_chars = status_cap + diff_cap;
-            tokio::task::spawn_blocking(move || -> Result<String> {
+            tokio::task::spawn_blocking(move || -> Result<WorkspaceRolloverSnapshot> {
                 ensure!(!cancel.is_cancelled(), "任务已停止");
-                let snapshot_gate = st.gate("direct-snapshot", &root);
-                let _snapshot_guard = snapshot_gate.lock().expect("direct snapshot lock poisoned");
-                ensure!(!cancel.is_cancelled(), "任务已停止");
-                let repo_root = Path::new(&root);
-                let current_tree = project::snapshot_working_tree(repo_root)?;
-                let base_scope = if baseline_paths.is_none()
-                    && direct::has_concurrent_direct_activity(
-                        &st,
-                        &root,
-                        &tid,
-                        &attempt,
-                        snapshot_id,
-                    )? {
-                    clip_paths
-                } else {
-                    baseline_paths
+                let changed = {
+                    let snapshot_gate = st.gate("direct-snapshot", &root);
+                    let _snapshot_guard =
+                        snapshot_gate.lock().expect("direct snapshot lock poisoned");
+                    ensure!(!cancel.is_cancelled(), "任务已停止");
+                    let repo_root = Path::new(&root);
+                    let current_tree = project::snapshot_working_tree(repo_root)?;
+                    let base_scope = if baseline_paths.is_none()
+                        && direct::has_concurrent_direct_activity(
+                            &st,
+                            &root,
+                            &tid,
+                            &attempt,
+                            snapshot_id,
+                        )? {
+                        clip_paths
+                    } else {
+                        baseline_paths
+                    };
+                    let scope_paths = direct::expand_direct_turn_scope(
+                        repo_root,
+                        base_scope,
+                        turn_before_tree.as_deref(),
+                        &current_tree,
+                    )?;
+                    project::diff_trees_name_status(
+                        repo_root,
+                        &before_tree,
+                        &current_tree,
+                        scope_paths.as_deref(),
+                    )?
                 };
-                let scope_paths = direct::expand_direct_turn_scope(
+                ensure!(!cancel.is_cancelled(), "任务已停止");
+
+                let repo_root = Path::new(&root);
+                let is_git_repo = run_git_readonly_sync(
                     repo_root,
-                    base_scope,
-                    turn_before_tree.as_deref(),
-                    &current_tree,
-                )?;
-                let changed = project::diff_trees_name_status(
-                    repo_root,
-                    &before_tree,
-                    &current_tree,
-                    scope_paths.as_deref(),
-                )?;
-                if !changed.is_empty() {
-                    let formatted = format_tree_file_changes(&changed, max_chars);
-                    return Ok(format!(
-                        "主工作区相对 DirectBaseline 的已变更文件：\n{formatted}"
-                    ));
-                }
-                if let Some(prev_att) = previous_attempt.as_deref()
+                    &["rev-parse", "--is-inside-work-tree"],
+                    &cancel,
+                )
+                .is_some_and(|out| out.trim() == "true");
+                let (branch, head) = if is_git_repo {
+                    let live_branch = run_git_readonly_sync(
+                        repo_root,
+                        &["rev-parse", "--abbrev-ref", "HEAD"],
+                        &cancel,
+                    );
+                    let head = run_git_readonly_sync(repo_root, &["rev-parse", "HEAD"], &cancel)
+                        .and_then(|s| short_sha_8(&s));
+                    (
+                        resolve_git_branch_display(
+                            live_branch.as_deref(),
+                            session_branch.as_deref(),
+                        ),
+                        head,
+                    )
+                } else {
+                    (None, None)
+                };
+                let environment_header = format_worker_environment_header(
+                    "direct",
+                    &dir,
+                    branch.as_deref(),
+                    head.as_deref(),
+                    &base,
+                    nsh_restrictions,
+                );
+
+                let workspace_state = if !changed.is_empty() {
+                    let formatted = format_tree_file_changes(&changed, status_cap);
+                    let mut out = format!(
+                        "主工作区相对 DirectBaseline 的已变更文件：\n{formatted}\n"
+                    );
+                    if is_git_repo {
+                        let candidate_paths: Vec<&str> = changed
+                            .iter()
+                            .map(|f| f.path.as_str())
+                            .filter(|p| !p.is_empty())
+                            .take(DIRECT_GIT_DIFF_MAX_PATHS)
+                            .collect();
+                        if !candidate_paths.is_empty() {
+                            let mut ls_args = Vec::with_capacity(candidate_paths.len() + 3);
+                            ls_args.extend_from_slice(&["ls-files", "-z", "--"]);
+                            ls_args.extend_from_slice(&candidate_paths);
+                            let tracked_paths: Vec<String> =
+                                run_git_readonly_bytes_sync(repo_root, &ls_args, &cancel)
+                                    .map(|bytes| {
+                                        bytes
+                                            .split(|&b| b == 0)
+                                            .filter(|chunk| !chunk.is_empty())
+                                            .map(|chunk| {
+                                                String::from_utf8_lossy(chunk).into_owned()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                            if !tracked_paths.is_empty() {
+                                let mut stat_args: Vec<&str> = Vec::with_capacity(tracked_paths.len() + 4);
+                                stat_args.extend_from_slice(&["diff", "--stat"]);
+                                if head.is_some() {
+                                    stat_args.push("HEAD");
+                                }
+                                stat_args.push("--");
+                                stat_args.extend(tracked_paths.iter().map(String::as_str));
+                                if let Some(raw_stat) =
+                                    run_git_readonly_sync(repo_root, &stat_args, &cancel)
+                                {
+                                    let trimmed = raw_stat.trim();
+                                    if !trimmed.is_empty() {
+                                        let (clipped, _) =
+                                            crate::prompts::truncate_head_tail_counted(
+                                                trimmed, diff_cap,
+                                            );
+                                        let _ = writeln!(
+                                            out,
+                                            "已跟踪改动文件差异统计 (git diff --stat):\n{clipped}"
+                                        );
+                                    }
+                                }
+
+                                let mut u0_args: Vec<&str> = Vec::with_capacity(tracked_paths.len() + 4);
+                                u0_args.extend_from_slice(&["diff", "-U0"]);
+                                if head.is_some() {
+                                    u0_args.push("HEAD");
+                                }
+                                u0_args.push("--");
+                                u0_args.extend(tracked_paths.iter().map(String::as_str));
+                                if let Some(raw_u0) =
+                                    run_git_readonly_sync(repo_root, &u0_args, &cancel)
+                                {
+                                    let symbols = compaction_facts::extract_diff_symbol_summary(
+                                        &raw_u0,
+                                        max_symbol_files,
+                                        max_symbols_per_file,
+                                        symbols_cap,
+                                    );
+                                    if !symbols.is_empty() {
+                                        let _ = writeln!(
+                                            out,
+                                            "已跟踪改动符号摘要 (git diff -U0):\n{symbols}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ensure!(!cancel.is_cancelled(), "任务已停止");
+                    out.trim().to_owned()
+                } else if let Some(prev_att) = previous_attempt.as_deref()
                     && prev_att != attempt
                 {
                     let source_task = previous_task.as_deref().unwrap_or(&tid);
@@ -232,13 +719,22 @@ pub(super) async fn collect_workspace_rollover_state(
                     if let Some(Value::Array(items)) = prev_files
                         && !items.is_empty()
                     {
-                        let formatted = format_timeline_files_event(&items, max_chars);
-                        return Ok(format!(
+                        let formatted =
+                            format_timeline_files_event(&items, status_cap + diff_cap);
+                        format!(
                             "主工作区本轮基线后暂无新增改动；前序轮次改动文件：\n{formatted}"
-                        ));
+                        )
+                    } else {
+                        "主工作区相对 DirectBaseline 暂无新增改动。".to_owned()
                     }
-                }
-                Ok("主工作区相对 DirectBaseline 暂无新增改动。".to_owned())
+                } else {
+                    "主工作区相对 DirectBaseline 暂无新增改动。".to_owned()
+                };
+
+                Ok(WorkspaceRolloverSnapshot {
+                    environment_header,
+                    workspace_state,
+                })
             })
             .await
             .context("采集主工作区交接差异任务异常退出")?
@@ -260,7 +756,600 @@ fn latest_task_summary(db: &Connection, s: &str, task: &str) -> Result<Option<St
         .flatten())
 }
 
-fn load_attempt_activity_bullets(
+pub(super) struct DedupedErrorEntry {
+    fingerprint: String,
+    count: usize,
+    command: Option<String>,
+    exit_code: Option<i64>,
+    tail: String,
+    last_id: i64,
+}
+
+pub(super) struct AggregatedFileChange {
+    path: String,
+    kind: String,
+}
+
+pub(super) struct VerificationCommandStatus {
+    command: String,
+    passed: bool,
+    exit_code: i64,
+    detail: Option<String>,
+    last_id: i64,
+}
+
+#[derive(Default)]
+pub(super) struct AttemptTimelineFacts {
+    deduped_errors: Vec<DedupedErrorEntry>,
+    changed_files: Vec<AggregatedFileChange>,
+    verification_commands: Vec<VerificationCommandStatus>,
+    process_tail: Vec<(u8, String)>,
+}
+
+fn format_error_tail(raw: &str, max_chars: usize) -> String {
+    let norm = normalize_single_line(raw);
+    if norm.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    if norm.chars().count() <= max_chars {
+        return norm;
+    }
+    if max_chars <= 3 {
+        return crate::prompts::take_suffix_chars(&norm, max_chars).to_owned();
+    }
+    let suffix = crate::prompts::take_suffix_chars(&norm, max_chars - 3).trim_start();
+    format!("...{suffix}")
+}
+
+fn command_program_name(token: &str) -> String {
+    let trimmed = token.trim_matches(['"', '\'', '`']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+        if let Some(stripped) = lower.strip_suffix(ext) {
+            return stripped.to_owned();
+        }
+    }
+    lower
+}
+
+fn is_verification_script_name(name: &str) -> bool {
+    let clean = name.trim_matches(['"', '\'']).to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "test" | "check" | "lint" | "typecheck" | "type-check" | "build" | "verify" | "tsc"
+            | "clippy" | "e2e"
+    ) || clean.starts_with("test:")
+        || clean.starts_with("check:")
+        || clean.starts_with("lint:")
+        || clean.starts_with("typecheck:")
+        || clean.starts_with("build:")
+        || clean.starts_with("verify:")
+}
+
+fn segment_is_verification_command(segment: &str) -> bool {
+    let raw_tokens: Vec<&str> = segment.split_whitespace().collect();
+    if raw_tokens.is_empty() {
+        return false;
+    }
+    let mut idx = 0usize;
+    while idx < raw_tokens.len() {
+        let tok = raw_tokens[idx];
+        let prog = command_program_name(tok);
+        if (tok.contains('=') && !tok.starts_with('-'))
+            || matches!(prog.as_str(), "env" | "time" | "npx" | "pnpx" | "bunx")
+        {
+            idx += 1;
+            continue;
+        }
+        if prog == "timeout" {
+            idx += 2;
+            continue;
+        }
+        break;
+    }
+    if idx >= raw_tokens.len() {
+        return false;
+    }
+    let prog = command_program_name(raw_tokens[idx]);
+    let args = &raw_tokens[idx + 1..];
+    let first_arg = args
+        .iter()
+        .copied()
+        .find(|a| !a.starts_with('-'))
+        .map(|a| a.trim_matches(['"', '\'']).to_ascii_lowercase());
+
+    match prog.as_str() {
+        "tsc" | "eslint" | "biome" | "oxlint" | "vitest" | "jest" | "mocha" | "playwright"
+        | "cypress" | "pytest" | "mypy" | "pyright" | "flake8" | "tox" | "golangci-lint"
+        | "ctest" | "rustc" | "stylelint" | "hadolint" | "shellcheck" => true,
+        "cargo" => {
+            let cargo_sub = args
+                .iter()
+                .copied()
+                .find(|a| !a.starts_with('-') && !a.starts_with('+'))
+                .map(|a| a.trim_matches(['"', '\'']).to_ascii_lowercase());
+            match cargo_sub.as_deref() {
+                Some("check" | "test" | "clippy" | "build" | "nextest" | "miri" | "doc") => true,
+                Some("fmt") => args.contains(&"--check"),
+                _ => false,
+            }
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => match first_arg.as_deref() {
+            Some("test" | "t" | "check" | "lint" | "typecheck" | "type-check" | "build"
+            | "verify") => true,
+            Some("run") => args
+                .iter()
+                .skip_while(|&&a| a != "run")
+                .nth(1)
+                .is_some_and(|script| is_verification_script_name(script)),
+            Some(other) if prog == "yarn" => is_verification_script_name(other),
+            _ => false,
+        },
+        "deno" => matches!(
+            first_arg.as_deref(),
+            Some("test" | "check" | "lint" | "compile")
+        ),
+        "go" => matches!(first_arg.as_deref(), Some("test" | "vet" | "build")),
+        "ruff" => matches!(first_arg.as_deref(), Some("check")),
+        "python" | "python3" | "py" => args
+            .windows(2)
+            .any(|w| {
+                w[0] == "-m"
+                    && matches!(
+                        w[1].trim_matches(['"', '\'']).to_ascii_lowercase().as_str(),
+                        "pytest" | "unittest" | "mypy" | "pyright" | "ruff" | "flake8"
+                    )
+            }),
+        "uv" => {
+            first_arg.as_deref() == Some("run")
+                && args
+                    .iter()
+                    .skip_while(|&&a| a != "run")
+                    .nth(1)
+                    .is_some_and(|next| {
+                        matches!(
+                            command_program_name(next).as_str(),
+                            "pytest" | "mypy" | "pyright" | "ruff" | "flake8" | "python"
+                                | "python3"
+                        )
+                    })
+        }
+        "mvn" | "mvnw" | "gradle" | "gradlew" => args.iter().any(|a| {
+            matches!(
+                a.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(),
+                "test" | "verify" | "check" | "compile" | "test-compile" | "build" | "package"
+            )
+        }),
+        "make" | "just" => first_arg
+            .as_deref()
+            .is_some_and(is_verification_script_name),
+        "nsh" => matches!(
+            first_arg.as_deref(),
+            Some("check" | "test" | "build" | "lint")
+        ),
+        "dotnet" => matches!(first_arg.as_deref(), Some("test" | "build")),
+        _ => false,
+    }
+}
+
+fn is_verification_command(command: &str) -> bool {
+    let stripped = viewmodel::strip_shell_wrapper(command);
+    if stripped.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    let bytes = stripped.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b';' if !in_single && !in_double => {
+                if segment_is_verification_command(&stripped[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            b'&' | b'|' if !in_single && !in_double && bytes.get(i + 1) == Some(&bytes[i]) => {
+                if segment_is_verification_command(&stripped[start..i]) {
+                    return true;
+                }
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    segment_is_verification_command(&stripped[start..])
+}
+
+fn scan_attempt_errors_and_failed_commands(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    tail_cap: usize,
+) -> Result<Vec<DedupedErrorEntry>> {
+    let mut raw_rows = rows(
+        db,
+        "SELECT id, event AS 'event:json' FROM timeline
+         WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
+           AND json_extract(event, '$.kind') IN ('error', 'command')
+         ORDER BY id DESC LIMIT ?4",
+        params![s, task, attempt, WORKER_ROLLOVER_COMMANDS_SCAN_LIMIT as i64],
+    )?;
+    raw_rows.reverse();
+
+    struct CoalescedCommand {
+        id: i64,
+        command: Option<String>,
+        outcome: Option<String>,
+        exit_code: Option<i64>,
+        explicit_error: Option<String>,
+        output: Option<String>,
+        text: Option<String>,
+    }
+
+    enum CoalescedEvent {
+        Error { id: i64, text: String },
+        Command(CoalescedCommand),
+    }
+
+    let mut events: Vec<CoalescedEvent> = Vec::new();
+    let mut cmd_index_by_op: HashMap<String, usize> = HashMap::new();
+
+    for row in raw_rows {
+        let row_id = row["id"].as_i64().unwrap_or_default();
+        let ev = &row["event"];
+        match ev["kind"].as_str() {
+            Some("error") => {
+                let text = ev["error"]
+                    .as_str()
+                    .or_else(|| ev["text"].as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                events.push(CoalescedEvent::Error {
+                    id: row_id,
+                    text: text.to_owned(),
+                });
+            }
+            Some("command") => {
+                let cmd_raw = ev["command"].as_str().unwrap_or("").trim();
+                let cmd_clean = viewmodel::strip_shell_wrapper(cmd_raw);
+                let command = (!cmd_clean.is_empty()).then_some(cmd_clean);
+                let outcome = ev["outcome"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let exit_code = ev["exit"]
+                    .as_i64()
+                    .or_else(|| ev["rawExitCode"].as_i64());
+                let explicit_error = ev["error"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let output = ev["output"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let text = ev["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let is_terminal = outcome.is_some() || exit_code.is_some();
+
+                if let Some(op) = ev["op"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(&idx) = cmd_index_by_op.get(op)
+                        && let CoalescedEvent::Command(existing) = &mut events[idx]
+                    {
+                        existing.id = row_id;
+                        if command.is_some() {
+                            existing.command = command;
+                        }
+                        if is_terminal {
+                            existing.outcome = outcome;
+                            existing.exit_code = exit_code;
+                            existing.explicit_error = explicit_error;
+                            existing.output = output;
+                            existing.text = text;
+                        } else {
+                            if explicit_error.is_some() {
+                                existing.explicit_error = explicit_error;
+                            }
+                            if output.is_some() {
+                                existing.output = output;
+                            }
+                            if text.is_some() {
+                                existing.text = text;
+                            }
+                        }
+                        continue;
+                    }
+                    let idx = events.len();
+                    cmd_index_by_op.insert(op.to_owned(), idx);
+                }
+                events.push(CoalescedEvent::Command(CoalescedCommand {
+                    id: row_id,
+                    command,
+                    outcome,
+                    exit_code,
+                    explicit_error,
+                    output,
+                    text,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let mut by_fp: HashMap<String, usize> = HashMap::new();
+    let mut deduped: Vec<DedupedErrorEntry> = Vec::new();
+    for event in events {
+        let (id, command, exit_code, detail) = match event {
+            CoalescedEvent::Error { id, text } => (id, None, None, text),
+            CoalescedEvent::Command(cmd) => {
+                // Evaluate failure only on the coalesced terminal state so cancelled/declined/
+                // no_match/success completions supersede intermediate progress error details.
+                let is_failed = match cmd.outcome.as_deref() {
+                    Some("failed") => true,
+                    Some(_) => false,
+                    None => match cmd.exit_code {
+                        Some(0) => false,
+                        Some(_) => true,
+                        None => cmd.explicit_error.is_some(),
+                    },
+                };
+                if !is_failed {
+                    continue;
+                }
+                let detail = cmd
+                    .explicit_error
+                    .or(cmd.output)
+                    .or(cmd.text)
+                    .unwrap_or_default();
+                if cmd.command.is_none() && detail.is_empty() {
+                    continue;
+                }
+                (cmd.id, cmd.command, cmd.exit_code, detail)
+            }
+        };
+        let fallback_text = exit_code
+            .map(|c| format!("exit={c}"))
+            .unwrap_or_else(|| "failed".to_owned());
+        let fp_text = if detail.trim().is_empty() {
+            fallback_text.as_str()
+        } else {
+            detail.as_str()
+        };
+        let fp = compaction_facts::error_fingerprint(command.as_deref(), fp_text);
+        let tail = format_error_tail(&detail, tail_cap);
+        if let Some(&idx) = by_fp.get(&fp) {
+            deduped[idx].count += 1;
+            deduped[idx].last_id = id;
+            if command.is_some() {
+                deduped[idx].command = command;
+            }
+            if exit_code.is_some() {
+                deduped[idx].exit_code = exit_code;
+            }
+            if !tail.is_empty() {
+                deduped[idx].tail = tail;
+            }
+        } else {
+            let idx = deduped.len();
+            by_fp.insert(fp.clone(), idx);
+            deduped.push(DedupedErrorEntry {
+                fingerprint: fp,
+                count: 1,
+                command,
+                exit_code,
+                tail,
+                last_id: id,
+            });
+        }
+    }
+    deduped.sort_by(|a, b| b.last_id.cmp(&a.last_id));
+    Ok(deduped)
+}
+
+fn scan_attempt_changed_files(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+) -> Result<Vec<AggregatedFileChange>> {
+    let mut file_rows = rows(
+        db,
+        "SELECT event AS 'event:json' FROM timeline
+         WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
+           AND json_extract(event, '$.kind') = 'files'
+         ORDER BY id DESC LIMIT ?4",
+        params![s, task, attempt, WORKER_ROLLOVER_FILES_SCAN_LIMIT as i64],
+    )?;
+    file_rows.reverse();
+
+    let mut files: Vec<AggregatedFileChange> = Vec::new();
+    let mut idx_by_path: HashMap<String, usize> = HashMap::new();
+    for row in file_rows {
+        let ev = &row["event"];
+        if ev["replace"].as_bool() == Some(true) {
+            files.clear();
+            idx_by_path.clear();
+        }
+        let Some(items) = ev["files"].as_array() else {
+            continue;
+        };
+        for f in items {
+            let Some(path) = f["path"].as_str().map(str::trim).filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            let kind = f["kind"]
+                .as_str()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .unwrap_or("update");
+            let key = path.replace('\\', "/");
+            if let Some(&idx) = idx_by_path.get(&key) {
+                files[idx].kind = kind.to_owned();
+            } else {
+                let idx = files.len();
+                idx_by_path.insert(key, idx);
+                files.push(AggregatedFileChange {
+                    path: path.to_owned(),
+                    kind: kind.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn scan_attempt_verification_commands(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+) -> Result<Vec<VerificationCommandStatus>> {
+    let mut cmd_rows = rows(
+        db,
+        "SELECT id, event AS 'event:json' FROM timeline
+         WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
+           AND json_extract(event, '$.kind') = 'command'
+         ORDER BY id DESC LIMIT ?4",
+        params![s, task, attempt, WORKER_ROLLOVER_COMMANDS_SCAN_LIMIT as i64],
+    )?;
+    cmd_rows.reverse();
+
+    struct SettledCmd {
+        id: i64,
+        command: String,
+        outcome: Option<String>,
+        exit_code: Option<i64>,
+        detail: Option<String>,
+    }
+
+    let mut settled: Vec<SettledCmd> = Vec::new();
+    let mut idx_by_op: HashMap<String, usize> = HashMap::new();
+
+    for row in cmd_rows {
+        let row_id = row["id"].as_i64().unwrap_or_default();
+        let ev = &row["event"];
+        let raw_cmd = ev["command"].as_str().unwrap_or("").trim();
+        let outcome = ev["outcome"].as_str().map(str::to_owned);
+        let exit_code = ev["exit"]
+            .as_i64()
+            .or_else(|| ev["rawExitCode"].as_i64());
+        let detail = ev["error"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ev["output"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
+        if let Some(op) = ev["op"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(&idx) = idx_by_op.get(op) {
+                settled[idx].id = row_id;
+                if !raw_cmd.is_empty() {
+                    settled[idx].command = raw_cmd.to_owned();
+                }
+                if outcome.is_some() {
+                    settled[idx].outcome = outcome;
+                }
+                if exit_code.is_some() {
+                    settled[idx].exit_code = exit_code;
+                }
+                if detail.is_some() {
+                    settled[idx].detail = detail;
+                }
+            } else {
+                let idx = settled.len();
+                idx_by_op.insert(op.to_owned(), idx);
+                settled.push(SettledCmd {
+                    id: row_id,
+                    command: raw_cmd.to_owned(),
+                    outcome,
+                    exit_code,
+                    detail,
+                });
+            }
+        } else {
+            settled.push(SettledCmd {
+                id: row_id,
+                command: raw_cmd.to_owned(),
+                outcome,
+                exit_code,
+                detail,
+            });
+        }
+    }
+
+    let mut by_sig: HashMap<String, usize> = HashMap::new();
+    let mut statuses: Vec<VerificationCommandStatus> = Vec::new();
+    for item in settled {
+        if item.outcome.is_none() && item.exit_code.is_none() {
+            continue;
+        }
+        if matches!(
+            item.outcome.as_deref(),
+            Some("no_match" | "cancelled" | "declined")
+        ) {
+            continue;
+        }
+        let stripped = viewmodel::strip_shell_wrapper(&item.command);
+        if stripped.is_empty() || !is_verification_command(&stripped) {
+            continue;
+        }
+        let (passed, exit_code) = match item.outcome.as_deref() {
+            Some("success") => (true, 0),
+            Some("failed") => (false, item.exit_code.unwrap_or(1)),
+            Some(_) => continue,
+            None => match item.exit_code {
+                Some(0) => (true, 0),
+                Some(code) => (false, code),
+                None => continue,
+            },
+        };
+        let sig = normalize_single_line(&stripped);
+        let detail = (!passed)
+            .then(|| item.detail.as_deref().map(|d| format_error_tail(d, 64)))
+            .flatten()
+            .filter(|d| !d.is_empty());
+        let status = VerificationCommandStatus {
+            command: sig.clone(),
+            passed,
+            exit_code,
+            detail,
+            last_id: item.id,
+        };
+        if let Some(&idx) = by_sig.get(&sig) {
+            statuses[idx] = status;
+        } else {
+            let idx = statuses.len();
+            by_sig.insert(sig, idx);
+            statuses.push(status);
+        }
+    }
+    statuses.sort_by(|a, b| b.last_id.cmp(&a.last_id));
+    Ok(statuses)
+}
+
+fn load_attempt_process_tail(
     db: &Connection,
     s: &str,
     task: &str,
@@ -271,7 +1360,7 @@ fn load_attempt_activity_bullets(
         db,
         "SELECT event AS 'event:json' FROM timeline
          WHERE requirement = ?1 AND task = ?2 AND attempt = ?3
-           AND json_extract(event, '$.kind') IN ('plan','commentary','partial_answer','final_answer','command','files','error')
+           AND json_extract(event, '$.kind') IN ('plan','commentary','partial_answer','final_answer')
          ORDER BY id DESC LIMIT ?4",
         params![s, task, attempt, WORKER_ROLLOVER_TIMELINE_EVENTS as i64],
     )?;
@@ -279,84 +1368,212 @@ fn load_attempt_activity_bullets(
     let mut bullets = Vec::new();
     for row in events {
         let ev = &row["event"];
-        let (priority, line) = match ev["kind"].as_str() {
-            Some("command") => {
-                let cmd = ev["command"].as_str().unwrap_or("").trim();
-                if cmd.is_empty() {
-                    continue;
-                }
-                let status = if let Some(outcome) = ev["outcome"].as_str() {
-                    outcome.to_owned()
-                } else if let Some(code) = ev["exit"].as_i64() {
-                    format!("exit={code}")
-                } else {
-                    "running".to_owned()
-                };
-                let err = ev["error"].as_str().map(str::trim).unwrap_or("");
-                if err.is_empty() {
-                    (2u8, format!("命令 `{cmd}` ({status})"))
-                } else {
-                    (0u8, format!("命令 `{cmd}` ({status}): {err}"))
-                }
-            }
-            Some("files") => {
-                let Some(files) = ev["files"].as_array() else {
-                    continue;
-                };
-                let names: Vec<String> = files
-                    .iter()
-                    .filter_map(|f| {
-                        let path = f["path"].as_str()?;
-                        let kind = f["kind"].as_str().unwrap_or("update");
-                        Some(format!("{kind}:{path}"))
-                    })
-                    .take(8)
-                    .collect();
-                if names.is_empty() {
-                    continue;
-                }
-                (1u8, format!("记录文件变更：{}", names.join(", ")))
-            }
-            Some("error") => {
-                let text = ev["error"]
-                    .as_str()
-                    .or_else(|| ev["text"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if text.is_empty() {
-                    continue;
-                }
-                (0u8, format!("错误：{text}"))
-            }
-            Some(kind @ ("plan" | "commentary" | "partial_answer" | "final_answer")) => {
-                let text = ev["text"].as_str().map(str::trim).unwrap_or("");
-                if text.is_empty() {
-                    continue;
-                }
-                let (rank, label) = match kind {
-                    "plan" => (2u8, "计划"),
-                    "final_answer" => (1u8, "阶段结论"),
-                    _ => (3u8, "进展"),
-                };
-                (rank, format!("{label}：{text}"))
-            }
-            _ => continue,
+        let Some(kind @ ("plan" | "commentary" | "partial_answer" | "final_answer")) =
+            ev["kind"].as_str()
+        else {
+            continue;
         };
+        let text = ev["text"].as_str().map(str::trim).unwrap_or("");
+        if text.is_empty() {
+            continue;
+        }
+        let (rank, label) = match kind {
+            "final_answer" => (0u8, "阶段结论"),
+            "plan" => (1u8, "计划"),
+            _ => (2u8, "进展"),
+        };
+        let line = format!("{label}：{text}");
         let (clipped, _) = crate::prompts::truncate_chars_counted(&line, item_cap);
-        bullets.push((priority, format!("- {clipped}")));
+        bullets.push((rank, format!("- {clipped}")));
     }
     Ok(bullets)
 }
 
-fn load_worker_rollover_constraints(
+fn scan_attempt_timeline(
+    db: &Connection,
+    s: &str,
+    task: &str,
+    attempt: &str,
+    item_cap: usize,
+) -> Result<AttemptTimelineFacts> {
+    let tail_cap = item_cap.saturating_sub(64).max(64);
+    Ok(AttemptTimelineFacts {
+        deduped_errors: scan_attempt_errors_and_failed_commands(db, s, task, attempt, tail_cap)?,
+        changed_files: scan_attempt_changed_files(db, s, task, attempt)?,
+        verification_commands: scan_attempt_verification_commands(db, s, task, attempt)?,
+        process_tail: load_attempt_process_tail(db, s, task, attempt, item_cap)?,
+    })
+}
+
+fn format_deduped_error_lines(entries: &[DedupedErrorEntry], item_cap: usize) -> Vec<String> {
+    let cmd_cap = (item_cap / 3).clamp(40, 80);
+    entries
+        .iter()
+        .map(|entry| {
+            let prefix = format!("[fp:{} x{}]", entry.fingerprint, entry.count);
+            let line = if let Some(ref cmd) = entry.command {
+                let (cmd_short, _) = crate::prompts::truncate_chars_counted(cmd, cmd_cap);
+                let exit_label = entry
+                    .exit_code
+                    .map(|c| format!("exit={c}"))
+                    .unwrap_or_else(|| "failed".to_owned());
+                if entry.tail.is_empty() {
+                    format!("{prefix} 命令 `{cmd_short}` ({exit_label})")
+                } else {
+                    format!("{prefix} 命令 `{cmd_short}` ({exit_label}): {}", entry.tail)
+                }
+            } else {
+                format!("{prefix} 错误：{}", entry.tail)
+            };
+            let (clipped, _) = crate::prompts::truncate_chars_counted(&line, item_cap);
+            format!("- {clipped}")
+        })
+        .collect()
+}
+
+fn build_worker_acceptance_anchor(
     db: &Connection,
     s: &str,
     tid: &str,
-) -> Result<Vec<String>> {
-    let protected = capsule::load_valid_protected_observations(db, s)?;
-    if protected.is_empty() {
-        return Ok(Vec::new());
+    attempt: &str,
+    spec: &TaskSpec,
+    repair: Option<&Value>,
+    verification_commands: &[VerificationCommandStatus],
+    budget_mode: crate::prompts::WorkerBudgetMode,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    let (delivery_cap, corr_cap, repair_cap, cmd_limit, cmd_cap, detail_cap, total_cap) =
+        match budget_mode {
+            crate::prompts::WorkerBudgetMode::Normal => (320, 80, 200, 5usize, 96, 48, 850),
+            crate::prompts::WorkerBudgetMode::Compact => (150, 48, 110, 3usize, 64, 32, 400),
+        };
+    let mut out = String::new();
+    let delivery_raw = normalize_single_line(if spec.delivery.trim().is_empty() {
+        &spec.title
+    } else {
+        &spec.delivery
+    });
+    if !delivery_raw.is_empty() {
+        let (clipped, _) = crate::prompts::truncate_chars_counted(&delivery_raw, delivery_cap);
+        let _ = writeln!(out, "- 交付目标 (delivery)：{clipped}");
     }
+
+    let current_inputs = lifecycle::current_attempt_task_inputs(db, s, tid, attempt)?;
+    let open_corrections: Vec<String> = current_inputs
+        .iter()
+        .filter(|m| m["correction"].is_object() && m["correction"]["result"].is_null())
+        .filter_map(|m| {
+            let id = m["id"].as_i64()?;
+            let text = m["instruction"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .or_else(|| m["content"].as_str().map(str::trim).filter(|t| !t.is_empty()));
+            let item = match text {
+                Some(t) => {
+                    let norm = normalize_single_line(t);
+                    let (clipped, _) = crate::prompts::truncate_chars_counted(&norm, corr_cap);
+                    format!("#{id}({clipped})")
+                }
+                None => format!("#{id}"),
+            };
+            Some(item)
+        })
+        .collect();
+    if !open_corrections.is_empty() {
+        let _ = writeln!(
+            out,
+            "- 未闭环修正 (correctionIds)：{}",
+            open_corrections.join("；")
+        );
+    }
+
+    if let Some(repair_obj) = repair.filter(|v| v.is_object()) {
+        let mut parts = Vec::new();
+        if let Some(reason) = repair_obj["reason"]
+            .as_str()
+            .map(normalize_single_line)
+            .filter(|t| !t.is_empty())
+        {
+            parts.push(reason);
+        }
+        if let Some(cmd) = repair_obj["failedCommand"]
+            .as_str()
+            .or_else(|| repair_obj["command"].as_str())
+            .map(normalize_single_line)
+            .filter(|t| !t.is_empty())
+        {
+            parts.push(format!("cmd=`{cmd}`"));
+        }
+        if let Some(code) = repair_obj["exitCode"].as_i64() {
+            parts.push(format!("exit={code}"));
+        }
+        if let Some(case) = repair_obj["firstFailedCase"]
+            .as_str()
+            .or_else(|| {
+                repair_obj["failedCases"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+            })
+            .map(normalize_single_line)
+            .filter(|t| !t.is_empty())
+        {
+            parts.push(format!("case={case}"));
+        }
+        if let Some(fp) = repair_obj["errorFingerprint"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            parts.push(format!("fp={fp}"));
+        }
+        if !parts.is_empty() {
+            let joined = parts.join(" | ");
+            let (clipped, _) = crate::prompts::truncate_chars_counted(&joined, repair_cap);
+            let _ = writeln!(out, "- 返修目标 (verificationRepair)：{clipped}");
+        }
+    }
+
+    if verification_commands.is_empty() {
+        out.push_str("- 本轮验证命令：[未观察到验证命令]");
+    } else {
+        out.push_str("- 本轮验证命令最新状态：\n");
+        for cmd in verification_commands.iter().take(cmd_limit) {
+            let tag = if cmd.passed {
+                "[PASS exit=0]".to_owned()
+            } else {
+                format!("[FAIL exit={}]", cmd.exit_code)
+            };
+            let (cmd_short, _) = crate::prompts::truncate_chars_counted(&cmd.command, cmd_cap);
+            if let Some(ref detail) = cmd.detail
+                && !cmd.passed
+            {
+                let (d_short, _) = crate::prompts::truncate_chars_counted(detail, detail_cap);
+                let _ = writeln!(out, "  - {tag} `{cmd_short}`: {d_short}");
+            } else {
+                let _ = writeln!(out, "  - {tag} `{cmd_short}`");
+            }
+        }
+    }
+
+    Ok(crate::prompts::truncate_chars_counted(out.trim(), total_cap)
+        .0
+        .into_owned())
+}
+
+struct WorkerProtectedObservations {
+    constraints: Vec<String>,
+    active_pitfalls: Vec<String>,
+}
+
+fn load_worker_rollover_protected_observations(
+    db: &Connection,
+    s: &str,
+    tid: &str,
+) -> Result<WorkerProtectedObservations> {
+    let protected = capsule::load_valid_protected_observations(db, s)?;
+    let active_obs = capsule::load_active_observations(db, s)?;
     let already_in_board: HashSet<i64> = board::worker_board_context(db, s, tid)
         .map(|ctx| {
             ctx.active_contracts
@@ -368,28 +1585,83 @@ fn load_worker_rollover_constraints(
                 .collect()
         })
         .unwrap_or_default();
-    let mut items = Vec::new();
+    let superseded_post_ids: HashSet<i64> = db
+        .prepare_cached(
+            "SELECT p.id FROM board_posts p
+             WHERE p.requirement = ?1
+               AND EXISTS(
+                   SELECT 1 FROM board_posts newer
+                   WHERE newer.requirement = p.requirement AND newer.supersedes = p.id
+               )",
+        )?
+        .query_map([s], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut constraints = Vec::new();
     let mut seen = HashSet::new();
-    let mut ordered = protected;
-    ordered.sort_by(|a, b| {
+    let mut ordered_protected = protected;
+    ordered_protected.sort_by(|a, b| {
         capsule::observation_retention_rank(a)
             .cmp(&capsule::observation_retention_rank(b))
             .then_with(|| b.id.cmp(&a.id))
     });
-    for obs in ordered {
+    for obs in ordered_protected {
         if obs.source_type == capsule::ObservationSourceType::BoardPost
             && capsule::parse_board_post_ref_id(obs.source_ref.as_deref())
                 .is_some_and(|pid| already_in_board.contains(&pid))
         {
             continue;
         }
-        let clean: String = obs.content.split_whitespace().collect::<Vec<_>>().join(" ");
-        if clean.is_empty() || !seen.insert(clean.to_lowercase()) {
+        let clean = normalize_single_line(&obs.content);
+        if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+            constraints.push(clean);
+        }
+    }
+
+    // Active (unabsorbed) High + Pitfall observations only; never resurrect absorbed historical pitfalls.
+    let mut newest_by_source_ref: HashMap<(capsule::ObservationSourceType, String), i64> =
+        HashMap::new();
+    for obs in &active_obs {
+        if let Some(ref source_ref) = obs.source_ref {
+            newest_by_source_ref
+                .entry((obs.source_type, source_ref.clone()))
+                .and_modify(|max_id| *max_id = (*max_id).max(obs.id))
+                .or_insert(obs.id);
+        }
+    }
+    let mut active_high_pitfalls: Vec<capsule::SessionObservation> = active_obs
+        .into_iter()
+        .filter(|obs| {
+            obs.superseded_by_capsule_version.is_none()
+                && obs.priority == capsule::ObservationPriority::High
+                && obs.kind == capsule::ObservationKind::Pitfall
+        })
+        .collect();
+    active_high_pitfalls.sort_by(|a, b| b.id.cmp(&a.id));
+
+    let mut active_pitfalls = Vec::new();
+    for obs in active_high_pitfalls {
+        if let Some(ref source_ref) = obs.source_ref
+            && newest_by_source_ref.get(&(obs.source_type, source_ref.clone())) != Some(&obs.id)
+        {
             continue;
         }
-        items.push(clean);
+        if obs.source_type == capsule::ObservationSourceType::BoardPost
+            && capsule::parse_board_post_ref_id(obs.source_ref.as_deref())
+                .is_some_and(|pid| superseded_post_ids.contains(&pid) || already_in_board.contains(&pid))
+        {
+            continue;
+        }
+        let clean = normalize_single_line(&obs.content);
+        if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+            active_pitfalls.push(clean);
+        }
     }
-    Ok(items)
+
+    Ok(WorkerProtectedObservations {
+        constraints,
+        active_pitfalls,
+    })
 }
 
 fn format_priority_rollover_section(
@@ -454,46 +1726,142 @@ fn format_prioritized_worker_handoff_summary(
     summary: &crate::prompts::WorkerHandoffSummary,
     max_chars: usize,
 ) -> String {
-    let raw = crate::prompts::format_worker_handoff_summary(summary, usize::MAX);
-    if raw.chars().count() <= max_chars {
-        return raw;
+    if max_chars == 0 {
+        return String::new();
     }
-    // Preserve key findings, pitfalls, and remaining steps ahead of completed-work details.
     let mut out = String::new();
     let mut remaining = max_chars;
-    let main = summary.summary.trim();
+
+    // Always tighten the headline summary to <= 220 chars so it cannot crowd out structured anchors.
+    let main = normalize_single_line(&summary.summary);
     if !main.is_empty() && remaining > 24 {
         let prefix = "阶段进展：";
-        let cap = (remaining.min(360)).saturating_sub(prefix.chars().count() + 1);
-        let (clipped, len) = crate::prompts::truncate_chars_counted(main, cap);
+        let head_cap = WORKER_HANDOFF_SUMMARY_HEAD_MAX_CHARS
+            .min(remaining.saturating_sub(prefix.chars().count() + 1));
+        let (clipped, len) = crate::prompts::truncate_chars_counted(&main, head_cap);
         if len > 0 {
             let line = format!("{prefix}{clipped}\n");
             remaining = remaining.saturating_sub(line.chars().count());
             out.push_str(&line);
         }
     }
-    let sections: [(&str, &[String], Option<&str>); 4] = [
-        ("关键结论与约束：", &summary.key_findings, Some("关键结论与约束")),
-        ("已知踩坑或阻塞：", &summary.pitfalls, Some("踩坑或阻塞")),
-        ("剩余待办：", &summary.remaining, Some("待办")),
-        ("已完成：", &summary.completed, Some("已完成项")),
-    ];
-    for (heading, items, omit_label) in sections {
-        let cleaned: Vec<String> = items
+
+    // Reserve guaranteed floor budgets for the five high-signal buckets so no single verbose list
+    // can starve pitfalls, acceptance status, verified facts, or remaining steps; `completed` is last.
+    struct ProtectedBucket<'a> {
+        heading: &'a str,
+        omit_label: &'a str,
+        weight: usize,
+        lines: Vec<String>,
+        full_cost: usize,
+        floor: usize,
+    }
+
+    let clean_items = |items: &[String]| -> Vec<String> {
+        items
             .iter()
-            .map(|s| s.trim())
+            .map(|s| normalize_single_line(s))
             .filter(|s| !s.is_empty())
             .map(|s| format!("- {s}"))
-            .collect();
-        if cleaned.is_empty() || remaining == 0 {
+            .collect()
+    };
+
+    let mut protected = [
+        ProtectedBucket {
+            heading: "关键结论与约束：",
+            omit_label: "关键结论与约束",
+            weight: 22,
+            lines: clean_items(&summary.key_findings),
+            full_cost: 0,
+            floor: 0,
+        },
+        ProtectedBucket {
+            heading: "已知踩坑或阻塞：",
+            omit_label: "踩坑或阻塞",
+            weight: 22,
+            lines: clean_items(&summary.pitfalls),
+            full_cost: 0,
+            floor: 0,
+        },
+        ProtectedBucket {
+            heading: "验收条件与验证状态：",
+            omit_label: "验收项",
+            weight: 20,
+            lines: clean_items(&summary.acceptance_status),
+            full_cost: 0,
+            floor: 0,
+        },
+        ProtectedBucket {
+            heading: "已验证事实：",
+            omit_label: "已验证事实",
+            weight: 18,
+            lines: clean_items(&summary.verified_facts),
+            full_cost: 0,
+            floor: 0,
+        },
+        ProtectedBucket {
+            heading: "剩余待办：",
+            omit_label: "待办",
+            weight: 18,
+            lines: clean_items(&summary.remaining),
+            full_cost: 0,
+            floor: 0,
+        },
+    ];
+
+    let mut total_weight = 0usize;
+    for bucket in &mut protected {
+        if bucket.lines.is_empty() {
             continue;
         }
-        let block = format_priority_rollover_section(heading, &cleaned, remaining, omit_label);
+        let heading_cost = bucket.heading.chars().count() + 1;
+        let items_cost: usize = bucket.lines.iter().map(|l| l.chars().count() + 1).sum();
+        bucket.full_cost = heading_cost + items_cost;
+        total_weight += bucket.weight;
+    }
+    if total_weight > 0 {
+        for bucket in &mut protected {
+            if bucket.lines.is_empty() {
+                continue;
+            }
+            let min_usable = bucket.heading.chars().count() + 16;
+            let share = (remaining * bucket.weight) / total_weight;
+            let floor = share.min(bucket.full_cost);
+            bucket.floor = if floor >= min_usable { floor } else { 0 };
+        }
+    }
+
+    for idx in 0..protected.len() {
+        if protected[idx].lines.is_empty() || remaining == 0 {
+            continue;
+        }
+        let reserved_for_later: usize = protected[idx + 1..].iter().map(|b| b.floor).sum();
+        let avail = remaining.saturating_sub(reserved_for_later);
+        let block = format_priority_rollover_section(
+            protected[idx].heading,
+            &protected[idx].lines,
+            avail,
+            Some(protected[idx].omit_label),
+        );
         if !block.is_empty() {
             remaining = remaining.saturating_sub(block.chars().count());
             out.push_str(&block);
         }
     }
+
+    let completed_lines = clean_items(&summary.completed);
+    if !completed_lines.is_empty() && remaining > 0 {
+        let block = format_priority_rollover_section(
+            "已完成：",
+            &completed_lines,
+            remaining,
+            Some("已完成项"),
+        );
+        if !block.is_empty() {
+            out.push_str(&block);
+        }
+    }
+
     let trimmed = out.trim();
     if trimmed.is_empty() {
         crate::prompts::format_worker_handoff_summary(summary, max_chars)
@@ -506,7 +1874,7 @@ fn format_prioritized_worker_handoff_summary(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "synthesizes deterministic rollover summary from key constraints, delivered mentions, task timeline summaries, and activity events"
+    reason = "synthesizes deterministic rollover summary from constraints/pitfalls, delivered mentions, deduped errors, files, summary, and process tail"
 )]
 pub(super) fn build_deterministic_worker_summary(
     db: &Connection,
@@ -519,25 +1887,72 @@ pub(super) fn build_deterministic_worker_summary(
     attempt_start_board_watermark: i64,
     include_delivered_mentions: bool,
     budget_mode: crate::prompts::WorkerBudgetMode,
+    summary_budget: usize,
+    preloaded_facts: Option<&AttemptTimelineFacts>,
 ) -> Result<String> {
-    let (constraints_cap, summary_cap, item_cap, total_cap) = match budget_mode {
-        crate::prompts::WorkerBudgetMode::Normal => (900, 1_200, 220, 2_500),
-        crate::prompts::WorkerBudgetMode::Compact => (450, 550, 140, 1_100),
+    let (
+        base_constraints_cap,
+        base_mentions_cap,
+        base_errors_cap,
+        base_files_cap,
+        base_summary_cap,
+        item_cap,
+        base_total,
+    ) = match budget_mode {
+        crate::prompts::WorkerBudgetMode::Normal => (
+            700,
+            500,
+            800,
+            420,
+            550,
+            220,
+            WORKER_ROLLOVER_NORMAL_SUMMARY_MAX_CHARS,
+        ),
+        crate::prompts::WorkerBudgetMode::Compact => (
+            300,
+            240,
+            380,
+            200,
+            240,
+            140,
+            WORKER_ROLLOVER_COMPACT_SUMMARY_MAX_CHARS,
+        ),
     };
+    let total_cap = summary_budget.min(base_total);
+    if total_cap == 0 {
+        return Ok(String::new());
+    }
+    let scale_cap = |cap: usize| -> usize {
+        if total_cap >= base_total {
+            cap
+        } else {
+            (cap.saturating_mul(total_cap) / base_total).min(total_cap)
+        }
+    };
+    let constraints_cap = scale_cap(base_constraints_cap);
+    let mentions_cap = scale_cap(base_mentions_cap);
+    let errors_cap = scale_cap(base_errors_cap);
+    let files_cap = scale_cap(base_files_cap);
+    let summary_cap = scale_cap(base_summary_cap);
     let mut out = String::new();
     let mut remaining = total_cap;
 
-    // 1. Highest priority: still-valid non-board-duplicated high-priority session constraints/decisions.
-    let key_constraints: Vec<String> = load_worker_rollover_constraints(db, s, tid)?
-        .into_iter()
-        .map(|text| format!("- {text}"))
-        .collect();
-    if !key_constraints.is_empty() {
+    // 1. Highest priority: still-valid constraints/decisions and active (unabsorbed) high pitfalls.
+    let protected = load_worker_rollover_protected_observations(db, s, tid)?;
+    let mut key_lines =
+        Vec::with_capacity(protected.constraints.len() + protected.active_pitfalls.len());
+    for text in protected.constraints {
+        key_lines.push(format!("- {text}"));
+    }
+    for text in protected.active_pitfalls {
+        key_lines.push(format!("- [活跃踩坑] {text}"));
+    }
+    if !key_lines.is_empty() {
         let block = format_priority_rollover_section(
-            "关键约束与裁决（优先保留）：",
-            &key_constraints,
+            "关键约束与活跃高优踩坑（优先保留）：",
+            &key_lines,
             constraints_cap.min(remaining),
-            Some("关键约束"),
+            Some("关键约束与踩坑"),
         );
         if !block.is_empty() {
             remaining = remaining.saturating_sub(block.chars().count());
@@ -606,7 +2021,7 @@ pub(super) fn build_deterministic_worker_summary(
                 let block = format_priority_rollover_section(
                     "本轮此前已投递的公告板提及（新线程须继续落实）：",
                     &carried,
-                    remaining,
+                    mentions_cap.min(remaining),
                     Some("公告板提及"),
                 );
                 if !block.is_empty() {
@@ -617,7 +2032,84 @@ pub(super) fn build_deterministic_worker_summary(
         }
     }
 
-    // 3. Third priority: prior attempt or task summary.
+    let owned_primary = if preloaded_facts.is_none() {
+        match source_attempt {
+            Some(att) => Some(scan_attempt_timeline(db, s, source_task, att, item_cap)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let primary_facts = preloaded_facts.or(owned_primary.as_ref());
+    let fallback_facts = if let Some((fb_task, fb_att)) = fallback_source
+        && (Some(fb_att) != source_attempt || fb_task != source_task)
+        && primary_facts.is_none_or(|f| {
+            f.deduped_errors.is_empty() || f.changed_files.is_empty() || f.process_tail.is_empty()
+        })
+    {
+        Some(scan_attempt_timeline(db, s, fb_task, fb_att, item_cap)?)
+    } else {
+        None
+    };
+
+    // 3. Third priority: full-attempt deduplicated error paths and failed commands.
+    let error_entries = primary_facts
+        .filter(|f| !f.deduped_errors.is_empty())
+        .map(|f| f.deduped_errors.as_slice())
+        .or_else(|| {
+            fallback_facts
+                .as_ref()
+                .filter(|f| !f.deduped_errors.is_empty())
+                .map(|f| f.deduped_errors.as_slice())
+        })
+        .unwrap_or(&[]);
+    if remaining > 24 && !error_entries.is_empty() {
+        let error_lines = format_deduped_error_lines(error_entries, item_cap);
+        let block = format_priority_rollover_section(
+            "本轮错误路径与失败命令（按指纹去重）：",
+            &error_lines,
+            errors_cap.min(remaining),
+            Some("错误路径"),
+        );
+        if !block.is_empty() {
+            remaining = remaining.saturating_sub(block.chars().count());
+            out.push_str(&block);
+        }
+    }
+
+    // 4. Fourth priority: full-attempt aggregated and deduplicated file changes.
+    let file_entries = primary_facts
+        .filter(|f| !f.changed_files.is_empty())
+        .map(|f| f.changed_files.as_slice())
+        .or_else(|| {
+            fallback_facts
+                .as_ref()
+                .filter(|f| !f.changed_files.is_empty())
+                .map(|f| f.changed_files.as_slice())
+        })
+        .unwrap_or(&[]);
+    if remaining > 24 && !file_entries.is_empty() {
+        let file_lines: Vec<String> = file_entries
+            .iter()
+            .map(|f| {
+                let raw = format!("[{}] {}", f.kind, f.path);
+                let (clipped, _) = crate::prompts::truncate_chars_counted(&raw, item_cap);
+                format!("- {clipped}")
+            })
+            .collect();
+        let block = format_priority_rollover_section(
+            "本轮累计文件变更汇总：",
+            &file_lines,
+            files_cap.min(remaining),
+            Some("文件变更"),
+        );
+        if !block.is_empty() {
+            remaining = remaining.saturating_sub(block.chars().count());
+            out.push_str(&block);
+        }
+    }
+
+    // 5. Fifth priority: prior attempt or task summary.
     let mut latest_summary = match source_attempt {
         Some(att) => lifecycle::latest_attempt_summary(db, s, source_task, att)?,
         None => None,
@@ -653,53 +2145,51 @@ pub(super) fn build_deterministic_worker_summary(
         }
     }
 
-    // 4. Lowest priority: recent activity bullets (errors/files/final answers ahead of routine commentary).
-    if remaining > 24 {
-        let mut bullets = match source_attempt {
-            Some(att) => load_attempt_activity_bullets(db, s, source_task, att, item_cap)?,
-            None => Vec::new(),
-        };
-        if bullets.is_empty()
-            && let Some((fb_task, fb_att)) = fallback_source
-            && (Some(fb_att) != source_attempt || fb_task != source_task)
-        {
-            bullets = load_attempt_activity_bullets(db, s, fb_task, fb_att, item_cap)?;
-        }
-        if !bullets.is_empty() {
-            let mut indexed: Vec<(usize, u8, String)> = bullets
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (rank, line))| (idx, rank, line))
-                .collect();
-            indexed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
-            let heading = "近期执行轨迹：";
-            let heading_chars = heading.chars().count() + 1;
-            if remaining > heading_chars + 16 {
-                let mut avail = remaining - heading_chars;
-                let mut chosen: Vec<(usize, String)> = Vec::new();
-                let mut omitted = 0usize;
-                for (idx, _, line) in indexed {
-                    let cost = line.chars().count() + 1;
-                    if cost <= avail {
-                        avail -= cost;
-                        chosen.push((idx, line));
-                    } else {
-                        omitted += 1;
-                    }
+    // 6. Lowest priority: recent 12-event process tail window (final_answer > plan > commentary).
+    let tail_bullets = primary_facts
+        .filter(|f| !f.process_tail.is_empty())
+        .map(|f| f.process_tail.as_slice())
+        .or_else(|| {
+            fallback_facts
+                .as_ref()
+                .filter(|f| !f.process_tail.is_empty())
+                .map(|f| f.process_tail.as_slice())
+        })
+        .unwrap_or(&[]);
+    if remaining > 24 && !tail_bullets.is_empty() {
+        let mut indexed: Vec<(usize, u8, &str)> = tail_bullets
+            .iter()
+            .enumerate()
+            .map(|(idx, (rank, line))| (idx, *rank, line.as_str()))
+            .collect();
+        indexed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+        let heading = "近期过程尾窗：";
+        let heading_chars = heading.chars().count() + 1;
+        if remaining > heading_chars + 16 {
+            let mut avail = remaining - heading_chars;
+            let mut chosen: Vec<(usize, &str)> = Vec::new();
+            let mut omitted = 0usize;
+            for (idx, _, line) in indexed {
+                let cost = line.chars().count() + 1;
+                if cost <= avail {
+                    avail -= cost;
+                    chosen.push((idx, line));
+                } else {
+                    omitted += 1;
                 }
-                if !chosen.is_empty() {
-                    chosen.sort_unstable_by_key(|(idx, _)| *idx);
-                    out.push_str(heading);
+            }
+            if !chosen.is_empty() {
+                chosen.sort_unstable_by_key(|(idx, _)| *idx);
+                out.push_str(heading);
+                out.push('\n');
+                for (_, line) in chosen {
+                    out.push_str(line);
                     out.push('\n');
-                    for (_, line) in chosen {
-                        out.push_str(&line);
-                        out.push('\n');
-                    }
-                    if omitted > 0 {
-                        let note = format!("（另有 {omitted} 条过程轨迹因预算省略）\n");
-                        if note.chars().count() <= avail {
-                            out.push_str(&note);
-                        }
+                }
+                if omitted > 0 {
+                    let note = format!("（另有 {omitted} 条过程尾窗因预算省略）\n");
+                    if note.chars().count() <= avail {
+                        out.push_str(&note);
                     }
                 }
             }
@@ -708,7 +2198,12 @@ pub(super) fn build_deterministic_worker_summary(
 
     let trimmed = out.trim();
     if trimmed.is_empty() {
-        Ok("暂无前序文字摘要，请结合当前工作区状态、公告板上下文与任务定义直接续作。".to_owned())
+        Ok(crate::prompts::truncate_chars_counted(
+            "暂无前序文字摘要，请结合当前工作区状态、公告板上下文与任务定义直接续作。",
+            total_cap,
+        )
+        .0
+        .into_owned())
     } else {
         Ok(crate::prompts::truncate_chars_counted(trimmed, total_cap)
             .0
@@ -1496,7 +2991,7 @@ pub(super) async fn maybe_run_proactive_rollover(
         }
     }
 
-    let workspace_state = collect_workspace_rollover_state(
+    let ws_snapshot = collect_workspace_rollover_state(
         st,
         root,
         s,
@@ -1504,6 +2999,7 @@ pub(super) async fn maybe_run_proactive_rollover(
         attempt,
         dir,
         base,
+        nsh_restrictions,
         prev_task.as_deref(),
         prev_attempt.as_deref(),
         workspace,
@@ -1511,58 +3007,6 @@ pub(super) async fn maybe_run_proactive_rollover(
         cancel,
     )
     .await?;
-    let handoff_summary = if let Some(mut extracted) = extracted_summary.clone() {
-        let extra_constraints = {
-            let st = Arc::clone(st);
-            let s = s.to_owned();
-            let tid = tid.to_owned();
-            tokio::task::spawn_blocking(move || {
-                st.read(|db| load_worker_rollover_constraints(db, &s, &tid))
-            })
-            .await
-            .context("读取交接关键约束任务异常退出")??
-        };
-        if !extra_constraints.is_empty() {
-            let mut merged = Vec::with_capacity(extra_constraints.len() + extracted.key_findings.len());
-            let mut seen = HashSet::new();
-            for item in extra_constraints
-                .into_iter()
-                .chain(extracted.key_findings.into_iter())
-            {
-                let clean: String = item.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
-                    merged.push(clean);
-                }
-            }
-            extracted.key_findings = merged;
-        }
-        format_prioritized_worker_handoff_summary(&extracted, 2_500)
-    } else {
-        let st = Arc::clone(st);
-        let s = s.to_owned();
-        let tid = tid.to_owned();
-        let task_key = spec.key.clone();
-        let source_task = prev_task.clone().unwrap_or_else(|| tid.clone());
-        let prev_att = prev_attempt.clone();
-        tokio::task::spawn_blocking(move || {
-            st.read(|db| {
-                build_deterministic_worker_summary(
-                    db,
-                    &s,
-                    &tid,
-                    &task_key,
-                    &source_task,
-                    prev_att.as_deref(),
-                    None,
-                    attempt_start_board_watermark,
-                    false,
-                    crate::prompts::WorkerBudgetMode::Normal,
-                )
-            })
-        })
-        .await
-        .context("构建确定性交接摘要任务异常退出")??
-    };
     let rollover_source = if extracted_summary.is_some() {
         "hot_extract"
     } else {
@@ -1594,10 +3038,92 @@ pub(super) async fn maybe_run_proactive_rollover(
             "原线程达 75% 阈值，已降级为确定性交接摘要",
         )
     };
+    let (acceptance_anchor, handoff_summary) = {
+        let st = Arc::clone(st);
+        let s = s.to_owned();
+        let tid = tid.to_owned();
+        let attempt = attempt.to_owned();
+        let spec = spec.clone();
+        let repair = repair.cloned();
+        let source_task = prev_task.clone().unwrap_or_else(|| tid.clone());
+        let prev_att = prev_attempt.clone();
+        let extracted_opt = extracted_summary.clone();
+        let env_header = ws_snapshot.environment_header.clone();
+        let ws_state = ws_snapshot.workspace_state.clone();
+        tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+            st.read(|db| {
+                let timeline_facts = match prev_att.as_deref() {
+                    Some(att) => Some(scan_attempt_timeline(db, &s, &source_task, att, 220)?),
+                    None => None,
+                };
+                let verify_cmds = timeline_facts
+                    .as_ref()
+                    .map_or(&[][..], |f| f.verification_commands.as_slice());
+                let acceptance_anchor = build_worker_acceptance_anchor(
+                    db,
+                    &s,
+                    &tid,
+                    &attempt,
+                    &spec,
+                    repair.as_ref(),
+                    verify_cmds,
+                    crate::prompts::WorkerBudgetMode::Normal,
+                )?;
+                let summary_budget = crate::prompts::worker_rollover_summary_budget(
+                    reason_label,
+                    &env_header,
+                    &ws_state,
+                    &acceptance_anchor,
+                    crate::prompts::WorkerBudgetMode::Normal,
+                )
+                .min(WORKER_ROLLOVER_NORMAL_SUMMARY_MAX_CHARS);
+                let handoff_summary = if let Some(mut extracted) = extracted_opt {
+                    let protected = load_worker_rollover_protected_observations(db, &s, &tid)?;
+                    let merge_dedup = |extra: Vec<String>, target: &mut Vec<String>| {
+                        if extra.is_empty() {
+                            return;
+                        }
+                        let mut merged = Vec::with_capacity(extra.len() + target.len());
+                        let mut seen = HashSet::new();
+                        for item in extra.into_iter().chain(std::mem::take(target)) {
+                            let clean = normalize_single_line(&item);
+                            if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                                merged.push(clean);
+                            }
+                        }
+                        *target = merged;
+                    };
+                    merge_dedup(protected.constraints, &mut extracted.key_findings);
+                    merge_dedup(protected.active_pitfalls, &mut extracted.pitfalls);
+                    format_prioritized_worker_handoff_summary(&extracted, summary_budget)
+                } else {
+                    build_deterministic_worker_summary(
+                        db,
+                        &s,
+                        &tid,
+                        &spec.key,
+                        &source_task,
+                        prev_att.as_deref(),
+                        None,
+                        attempt_start_board_watermark,
+                        false,
+                        crate::prompts::WorkerBudgetMode::Normal,
+                        summary_budget,
+                        timeline_facts.as_ref(),
+                    )?
+                };
+                Ok((acceptance_anchor, handoff_summary))
+            })
+        })
+        .await
+        .context("构建交接验收锚点与摘要任务异常退出")??
+    };
     let rollover_section =
         crate::prompts::format_worker_rollover_section(&crate::prompts::WorkerRolloverSection {
             reason_label,
-            workspace_state: &workspace_state,
+            environment_header: &ws_snapshot.environment_header,
+            workspace_state: &ws_snapshot.workspace_state,
+            acceptance_anchor: &acceptance_anchor,
             handoff_summary: &handoff_summary,
             budget_mode: crate::prompts::WorkerBudgetMode::Normal,
         });
@@ -1740,7 +3266,7 @@ pub(super) async fn run_compact_recovery(
         .rebind_task_control(s, tid, attempt)
         .ok_or_else(|| anyhow::anyhow!("任务已停止"))?;
     lifecycle::attach_stop_recorder(&mut rebound, st, tid, attempt, provider);
-    let workspace_state = collect_workspace_rollover_state(
+    let ws_snapshot = collect_workspace_rollover_state(
         st,
         root,
         s,
@@ -1748,6 +3274,7 @@ pub(super) async fn run_compact_recovery(
         attempt,
         dir,
         base,
+        nsh_restrictions,
         origin_prev_task,
         origin_prev_attempt,
         workspace,
@@ -1755,43 +3282,71 @@ pub(super) async fn run_compact_recovery(
         cancel,
     )
     .await?;
-    let handoff_summary = {
+    let reason_label = format!(
+        "上下文超限触发紧凑恢复（第 {compact_recoveries}/{MAX_WORKER_COMPACT_RECOVERIES} 次）"
+    );
+    let (acceptance_anchor, handoff_summary) = {
         let st = Arc::clone(st);
         let s = s.to_owned();
         let tid = tid.to_owned();
-        let task_key = spec.key.clone();
+        let spec = spec.clone();
+        let repair = repair.cloned();
         let attempt = attempt.to_owned();
         let fb_task = origin_prev_task.map(str::to_owned);
         let fb_attempt = origin_prev_attempt.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
+        let reason_label_for_budget = reason_label.clone();
+        let env_header = ws_snapshot.environment_header.clone();
+        let ws_state = ws_snapshot.workspace_state.clone();
+        tokio::task::spawn_blocking(move || -> Result<(String, String)> {
             st.read(|db| {
-                let fallback = fb_attempt
-                    .as_deref()
-                    .map(|att| (fb_task.as_deref().unwrap_or(&tid), att));
-                build_deterministic_worker_summary(
+                let attempt_facts = scan_attempt_timeline(db, &s, &tid, &attempt, 140)?;
+                let acceptance_anchor = build_worker_acceptance_anchor(
                     db,
                     &s,
                     &tid,
-                    &task_key,
+                    &attempt,
+                    &spec,
+                    repair.as_ref(),
+                    &attempt_facts.verification_commands,
+                    crate::prompts::WorkerBudgetMode::Compact,
+                )?;
+                let summary_budget = crate::prompts::worker_rollover_summary_budget(
+                    &reason_label_for_budget,
+                    &env_header,
+                    &ws_state,
+                    &acceptance_anchor,
+                    crate::prompts::WorkerBudgetMode::Compact,
+                )
+                .min(WORKER_ROLLOVER_COMPACT_SUMMARY_MAX_CHARS);
+                let fallback = fb_attempt
+                    .as_deref()
+                    .map(|att| (fb_task.as_deref().unwrap_or(&tid), att));
+                let handoff_summary = build_deterministic_worker_summary(
+                    db,
+                    &s,
+                    &tid,
+                    &spec.key,
                     &tid,
                     Some(&attempt),
                     fallback,
                     attempt_start_board_watermark,
                     true,
                     crate::prompts::WorkerBudgetMode::Compact,
-                )
+                    summary_budget,
+                    Some(&attempt_facts),
+                )?;
+                Ok((acceptance_anchor, handoff_summary))
             })
         })
         .await
         .context("合成超限紧凑交接摘要任务异常退出")??
     };
-    let reason_label = format!(
-        "上下文超限触发紧凑恢复（第 {compact_recoveries}/{MAX_WORKER_COMPACT_RECOVERIES} 次）"
-    );
     let rollover_section =
         crate::prompts::format_worker_rollover_section(&crate::prompts::WorkerRolloverSection {
             reason_label: &reason_label,
-            workspace_state: &workspace_state,
+            environment_header: &ws_snapshot.environment_header,
+            workspace_state: &ws_snapshot.workspace_state,
+            acceptance_anchor: &acceptance_anchor,
             handoff_summary: &handoff_summary,
             budget_mode: crate::prompts::WorkerBudgetMode::Compact,
         });

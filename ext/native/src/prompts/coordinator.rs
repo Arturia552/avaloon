@@ -599,17 +599,21 @@ pub(crate) fn session_capsule_extract_prompt(
     native: bool,
 ) -> String {
     let role_hint = if native {
-        "当前为原生对话会话，请提炼本线程迄今已讨论的目标、已确认结论、硬性约束、已完成进展、已知踩坑与待办事项。"
+        "当前为原生对话会话，请提炼本线程迄今已讨论的目标、已确认结论、硬性约束、已验证事实、验收状态、已排查错误路径/踩坑、已完成进展与待办事项。"
     } else {
-        "当前为仓库协调员会话，请提炼本线程迄今的目标、已确认决策、硬性约束与契约、已完成进展、已知踩坑或阻塞以及待办事项。"
+        "当前为仓库协调员会话，请提炼本线程迄今的目标、已确认决策、硬性约束与契约、已验证事实、验收条件与验证状态、已排查错误路径或阻塞、已完成进展以及待办事项。"
     };
     format!(
         "当前会话上下文即将达到重建阈值，系统将在新线程中接续对话。\n\
          {role_hint}\n\
          要求：\n\
          - 仅基于当前线程已有上下文提炼，不要调用任何工具、命令、MCP、插件、联网搜索或读取/修改工作区文件。{READ_ONLY_RULES}{READ_ONLY_VERIFICATION}\n\
-         - 严格按给定的 JSON Schema 输出 SessionCapsule 对象，不加说明或代码围栏。\n\
-         - 条目简洁去重，优先保留不可违背的约束、关键决策、踩坑结论与未决事项，整体控制在 4500 字以内。\n\
+         - 严格按给定的 JSON Schema 输出 SessionCapsule 对象（含 goal、decisions、constraints、verifiedFacts、acceptanceCriteria、progress、pitfalls、openItems、watermarks），不加说明或代码围栏。\n\
+         - 严禁写成会议纪要式泛化总结（如「讨论了方案」「做了修改」）；每条必须保留精确文件路径、符号名、命令与退出码、报错原文或错误指纹（如有）。\n\
+         - pitfalls 必须保留已排除方案（dead ends）及排除原因、真实报错原文/错误指纹与当前阻塞，确保新线程不重复踩坑。\n\
+         - 严格区分已验证事实与未验证推测：verifiedFacts 仅填写带精确文件/符号/命令输出或验证证据的客观事实，未验证推测与待核实假设禁止写入 verifiedFacts（放入 openItems 并标明待核实）。\n\
+         - acceptanceCriteria 逐项列出当前生效的验收条件或交付边界，并以 [已验证] / [失败] / [未验证] 标注状态（附对应命令、用例或失败依据）。\n\
+         - 条目简洁去重，优先保留不可违背的约束、关键决策、已排查错误路径与验收状态，整体控制在 4500 字以内。\n\
          - watermarks 固定填写 {{\"messageId\":{},\"postId\":{},\"timelineId\":{}}}。",
         watermarks.message_id, watermarks.post_id, watermarks.timeline_id
     )

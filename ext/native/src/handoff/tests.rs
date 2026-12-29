@@ -272,6 +272,8 @@ fn handoff_exports_and_restores_capsule_observations_with_remapping_and_legacy_c
             goal: "跨机胶囊迁移测试".into(),
             decisions: vec!["采用水印 floor 映射".into()],
             constraints: vec![format!("[board#{} coordinator] 契约：导出包向后兼容", p1.id)],
+            verified_facts: vec![],
+            acceptance_criteria: vec![],
             progress: vec![format!("[tl#{tl_verify}] 验证通过：cargo check --tests")],
             pitfalls: vec![],
             open_items: vec!["[msg#11] 核对首条需求".into()],

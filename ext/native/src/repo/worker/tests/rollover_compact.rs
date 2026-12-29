@@ -67,10 +67,14 @@ fn proactive_75_percent_resume_runs_hot_extract_reloads_full_inputs_and_replaces
                         .context("hot extraction must pass structured JSON schema")?;
                     let schema_doc: Value = serde_json::from_str(schema_str)?;
                     ensure!(schema_doc["properties"].get("remaining").is_some());
+                    ensure!(schema_doc["properties"].get("verifiedFacts").is_some());
+                    ensure!(schema_doc["properties"].get("acceptanceStatus").is_some());
                     ensure!(inv.prompt.contains("不要调用任何工具"));
                     Ok(json!({
                         "summary": "已完成 step1 核心实现",
                         "completed": ["已提交 step1.txt"],
+                        "verifiedFacts": ["step1.txt 已提交到 worktree HEAD"],
+                        "acceptanceStatus": ["[未验证] step2.txt 尚未实现"],
                         "keyFindings": ["保留日志前缀约束"],
                         "pitfalls": ["避免重复修改 step1"],
                         "remaining": ["新增 step2.txt 并回报修正"]
@@ -84,7 +88,11 @@ fn proactive_75_percent_resume_runs_hot_extract_reloads_full_inputs_and_replaces
                     );
                     ensure!(board_mcp.is_some(), "fresh worker turn must attach board MCP");
                     ensure!(control.is_some(), "fresh worker turn must keep TaskControl");
+                    ensure!(inv.prompt.contains("真实环境与约束"));
+                    ensure!(inv.prompt.contains("当前生效验收条件与验证状态"));
                     ensure!(inv.prompt.contains("已完成 step1 核心实现"));
+                    ensure!(inv.prompt.contains("step1.txt 已提交到 worktree HEAD"));
+                    ensure!(inv.prompt.contains("[未验证] step2.txt 尚未实现"));
                     ensure!(inv.prompt.contains("step1.txt"));
                     ensure!(inv.prompt.contains("context_search"));
                     ensure!(inv.prompt.contains("context_read"));
@@ -369,6 +377,8 @@ fn runtime_compact_recovery_preserves_worktree_diff_board_and_live_correction_vi
 
                 ensure!(round == 1, "unexpected round {round}");
                 ensure!(matches!(session, process::AgentSession::New));
+                ensure!(inv.prompt.contains("真实环境与约束"));
+                ensure!(inv.prompt.contains("当前生效验收条件与验证状态"));
                 ensure!(inv.prompt.contains("part1.txt"));
                 ensure!(inv.prompt.contains("tracked.txt"));
                 ensure!(inv.prompt.contains("已修改 part1.txt 与 tracked.txt"));

@@ -73,7 +73,7 @@ pub(crate) use worker::{
     merge_conflict_prompt, merge_review_prompt, test_review_prompt, trim_worker_board_mentions,
     verification_failure_prompt, worker_board_mention_cost, worker_board_mention_prompt,
     worker_board_upper_post_ids, worker_correction_prompt, worker_handoff_extract_prompt,
-    worker_handoff_schema, worker_invocation_prompt,
+    worker_handoff_schema, worker_invocation_prompt, worker_rollover_summary_budget,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

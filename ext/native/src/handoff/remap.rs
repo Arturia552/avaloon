@@ -161,6 +161,8 @@ pub(super) fn remap_capsule_inline_refs(
     for bucket in [
         &mut capsule.decisions,
         &mut capsule.constraints,
+        &mut capsule.verified_facts,
+        &mut capsule.acceptance_criteria,
         &mut capsule.progress,
         &mut capsule.pitfalls,
         &mut capsule.open_items,

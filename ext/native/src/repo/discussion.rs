@@ -253,6 +253,18 @@ pub(super) fn compact_session_capsule(record: &capsule::SessionCapsuleRecord) ->
     if !record.capsule.constraints.is_empty() {
         map.insert("constraints".into(), json!(record.capsule.constraints));
     }
+    if !record.capsule.verified_facts.is_empty() {
+        map.insert(
+            "verifiedFacts".into(),
+            json!(record.capsule.verified_facts),
+        );
+    }
+    if !record.capsule.acceptance_criteria.is_empty() {
+        map.insert(
+            "acceptanceCriteria".into(),
+            json!(record.capsule.acceptance_criteria),
+        );
+    }
     if !record.capsule.progress.is_empty() {
         map.insert("progress".into(), json!(record.capsule.progress));
     }

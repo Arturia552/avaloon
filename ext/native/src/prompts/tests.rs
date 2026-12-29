@@ -191,7 +191,15 @@ fn worker_handoff_extract_prompt_and_schema_enforce_readonly_tool_free_strict_js
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
     let required = schema["required"].as_array().expect("required array");
-    for key in ["summary", "completed", "keyFindings", "pitfalls", "remaining"] {
+    for key in [
+        "summary",
+        "completed",
+        "verifiedFacts",
+        "acceptanceStatus",
+        "keyFindings",
+        "pitfalls",
+        "remaining",
+    ] {
         assert!(
             required.iter().any(|v| v == key),
             "missing required field {key} in {schema}"
@@ -200,11 +208,20 @@ fn worker_handoff_extract_prompt_and_schema_enforce_readonly_tool_free_strict_js
 
     let empty = WorkerHandoffSummary::default();
     assert!(!empty.has_content());
-    let parsed: WorkerHandoffSummary = serde_json::from_str(
+    let legacy: WorkerHandoffSummary = serde_json::from_str(
         r#"{"summary":"已完成接口","completed":["新增 handler"],"keyFindings":["保持幂等"],"pitfalls":["避免锁重入"],"remaining":["补齐测试"]}"#,
+    )
+    .expect("parse legacy handoff summary without new fields");
+    assert!(legacy.has_content());
+    assert!(legacy.verified_facts.is_empty());
+    assert!(legacy.acceptance_status.is_empty());
+    let parsed: WorkerHandoffSummary = serde_json::from_str(
+        r#"{"summary":"已完成接口","completed":["新增 handler"],"verifiedFacts":["cargo check exit=0"],"acceptanceStatus":["[已验证] handler 签名"],"keyFindings":["保持幂等"],"pitfalls":["避免锁重入"],"remaining":["补齐测试"]}"#,
     )
     .expect("parse valid handoff summary");
     assert!(parsed.has_content());
+    assert_eq!(parsed.verified_facts, vec!["cargo check exit=0"]);
+    assert_eq!(parsed.acceptance_status, vec!["[已验证] handler 签名"]);
     assert!(
         serde_json::from_str::<WorkerHandoffSummary>(
             r#"{"summary":"x","completed":[],"keyFindings":[],"pitfalls":[],"remaining":[],"extra":1}"#
@@ -224,5 +241,8 @@ fn worker_handoff_extract_prompt_and_schema_enforce_readonly_tool_free_strict_js
         assert!(prompt.contains(READ_ONLY_RULES), "{ws:?}");
         assert!(prompt.contains(READ_ONLY_VERIFICATION), "{ws:?}");
         assert!(prompt.contains("JSON Schema"), "{ws:?}");
+        assert!(prompt.contains("verifiedFacts"), "{ws:?}");
+        assert!(prompt.contains("acceptanceStatus"), "{ws:?}");
+        assert!(prompt.contains("dead ends"), "{ws:?}");
     }
 }

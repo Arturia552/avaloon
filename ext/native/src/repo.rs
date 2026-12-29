@@ -22,6 +22,7 @@ mod candidate;
 pub(crate) mod canvas;
 pub mod capsule;
 pub(crate) mod commit;
+pub(crate) mod compaction_facts;
 pub mod context_recall;
 pub(crate) mod coordinator;
 pub(crate) mod corrections;

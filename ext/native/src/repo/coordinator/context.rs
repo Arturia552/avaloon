@@ -19,6 +19,8 @@ const REPO_MEMORY_REVIEW_CONTEXT_MAX_CHARS: usize = 3_000;
 const REPO_MEMORY_ESCALATION_CONTEXT_MAX_CHARS: usize = 4_000;
 const OBSERVATIONS_CONTEXT_MAX_CHARS: usize = 4_000;
 const CANVASES_CONTEXT_MAX_ITEMS: usize = 16;
+const WORKSPACE_SNAPSHOT_MAX_CHARS: usize = 1_600;
+const WORKSPACE_SNAPSHOT_COMPACT_MAX_CHARS: usize = 700;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -67,6 +69,8 @@ pub(crate) struct ContextSnapshot {
     repo_memory: RepoMemorySnapshot,
     #[serde(default)]
     canvases: BTreeMap<String, String>,
+    #[serde(default)]
+    workspace_snapshot: String,
     #[serde(default)]
     session_capsule: String,
     #[serde(default)]
@@ -187,6 +191,7 @@ struct Budget {
     verification: usize,
     board: usize,
     repo_memory: usize,
+    workspace_snapshot: usize,
     capsule: usize,
     observations: usize,
     handoff: usize,
@@ -235,6 +240,11 @@ impl Budget {
                 share(10).clamp(512, REPO_MEMORY_ESCALATION_CONTEXT_MAX_CHARS)
             } else {
                 share(15).clamp(512, REPO_MEMORY_CONTEXT_MAX_CHARS)
+            },
+            workspace_snapshot: if available <= 12_000 {
+                WORKSPACE_SNAPSHOT_COMPACT_MAX_CHARS
+            } else {
+                WORKSPACE_SNAPSHOT_MAX_CHARS
             },
             capsule: if available <= 12_000 {
                 crate::repo::capsule::COMPACT_CAPSULE_MAX_CHARS
@@ -418,6 +428,20 @@ fn remove_empty_capsule_list(capsule: &mut Value, field: &str) {
     }
 }
 
+fn capsule_list_len(capsule: &Value, field: &str) -> usize {
+    capsule
+        .get(field)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+fn is_key_capsule_field(field: &str) -> bool {
+    matches!(
+        field,
+        "constraints" | "decisions" | "pitfalls" | "acceptanceCriteria"
+    )
+}
+
 fn pop_capsule_list_item_from(
     capsule: &mut Value,
     fields: &[&str],
@@ -439,6 +463,8 @@ fn pop_capsule_list_item_from(
             return Some(match field {
                 "progress" => "progress",
                 "openItems" => "openItems",
+                "verifiedFacts" => "verifiedFacts",
+                "acceptanceCriteria" => "acceptanceCriteria",
                 "pitfalls" => "pitfalls",
                 "decisions" => "decisions",
                 _ => "constraints",
@@ -448,18 +474,37 @@ fn pop_capsule_list_item_from(
     None
 }
 
+fn pop_capsule_tier4_balanced(capsule: &mut Value, min_keep: usize) -> Option<&'static str> {
+    let p_len = capsule_list_len(capsule, "pitfalls");
+    let d_len = capsule_list_len(capsule, "decisions");
+    match (p_len > min_keep, d_len > min_keep) {
+        (false, false) => None,
+        (true, false) => pop_capsule_list_item_from(capsule, &["pitfalls"], min_keep),
+        (false, true) => pop_capsule_list_item_from(capsule, &["decisions"], min_keep),
+        (true, true) => {
+            if p_len >= d_len {
+                pop_capsule_list_item_from(capsule, &["pitfalls"], min_keep)
+            } else {
+                pop_capsule_list_item_from(capsule, &["decisions"], min_keep)
+            }
+        }
+    }
+}
+
 fn pop_capsule_list_item(capsule: &mut Value, min_keep: usize) -> Option<&'static str> {
     pop_capsule_list_item_from(
         capsule,
-        &["progress", "openItems", "pitfalls", "decisions", "constraints"],
+        &["progress", "openItems", "verifiedFacts", "acceptanceCriteria"],
         min_keep,
     )
+    .or_else(|| pop_capsule_tier4_balanced(capsule, min_keep))
+    .or_else(|| pop_capsule_list_item_from(capsule, &["constraints"], min_keep))
 }
 
 fn attach_capsule_omission_metadata(
     capsule: &mut Value,
     mut omitted_total: usize,
-    omitted_key: usize,
+    mut omitted_key: usize,
     max_chars: usize,
 ) {
     if omitted_total == 0 {
@@ -481,18 +526,32 @@ fn attach_capsule_omission_metadata(
         }
     };
     write_meta(capsule, omitted_total, omitted_key, true);
-    let low_value = ["progress", "openItems", "pitfalls"];
+    // Drain Tier 1 (progress) to 0 before Tier 2 (openItems) and Tier 3; never drop Tier 4/5 for metadata.
     while chars(capsule) > max_chars
-        && pop_capsule_list_item_from(capsule, &low_value, 1).is_some()
+        && pop_capsule_list_item_from(capsule, &["progress"], 0).is_some()
     {
         omitted_total += 1;
         write_meta(capsule, omitted_total, omitted_key, true);
     }
-    while chars(capsule) > max_chars
-        && pop_capsule_list_item_from(capsule, &low_value, 0).is_some()
-    {
-        omitted_total += 1;
-        write_meta(capsule, omitted_total, omitted_key, true);
+    for min_keep in [1, 0] {
+        while chars(capsule) > max_chars
+            && pop_capsule_list_item_from(capsule, &["openItems"], min_keep).is_some()
+        {
+            omitted_total += 1;
+            write_meta(capsule, omitted_total, omitted_key, true);
+        }
+    }
+    let tier3 = ["verifiedFacts", "acceptanceCriteria"];
+    for min_keep in [1, 0] {
+        while chars(capsule) > max_chars
+            && let Some(field) = pop_capsule_list_item_from(capsule, &tier3, min_keep)
+        {
+            omitted_total += 1;
+            if is_key_capsule_field(field) {
+                omitted_key += 1;
+            }
+            write_meta(capsule, omitted_total, omitted_key, true);
+        }
     }
     if chars(capsule) > max_chars {
         write_meta(capsule, omitted_total, omitted_key, false);
@@ -519,56 +578,87 @@ fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
     } else {
         (300, 240, 12, 10)
     };
+    let (t2_goal, t2_item) = if compact { (120, 90) } else { (200, 140) };
     let mut omitted_total = 0usize;
     let mut omitted_key = 0usize;
 
-    // Phase 1: trim goal and low-value progress/openItems/pitfalls first, preserving constraints & decisions.
+    // Tier 1: trim goal and progress first, popping progress down to 0 before other buckets.
     cap_field(capsule, "goal", t1_goal);
-    for (field, cap) in [
-        ("progress", t1_std),
-        ("openItems", t1_minor),
-        ("pitfalls", t1_minor),
-    ] {
-        omitted_total += cap_capsule_list(capsule, field, cap, t1_item);
-    }
+    omitted_total += cap_capsule_list(capsule, "progress", t1_std, t1_item);
     if chars(capsule) <= max_chars {
         attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
         return;
     }
-
-    // Phase 2: aggressively tighten and prune low-value buckets before touching constraints/decisions.
-    let (t2_goal, t2_item) = if compact { (120, 90) } else { (200, 140) };
-    cap_field(capsule, "goal", t2_goal);
-    for field in ["progress", "openItems", "pitfalls"] {
-        cap_capsule_list(capsule, field, usize::MAX, t2_item);
-    }
-    let low_value = ["progress", "openItems", "pitfalls"];
-    while chars(capsule) > max_chars && pop_capsule_list_item_from(capsule, &low_value, 1).is_some()
-    {
-        omitted_total += 1;
-    }
-    while chars(capsule) > max_chars && pop_capsule_list_item_from(capsule, &low_value, 0).is_some()
-    {
-        omitted_total += 1;
-    }
-    if chars(capsule) <= max_chars {
-        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
-        return;
-    }
-
-    // Phase 3: constraints and decisions alone exceed budget; prune decisions before constraints.
-    let dropped_decisions = cap_capsule_list(capsule, "decisions", t1_std, t1_item);
-    omitted_total += dropped_decisions;
-    omitted_key += dropped_decisions;
-    if chars(capsule) <= max_chars {
-        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
-        return;
-    }
-    cap_capsule_list(capsule, "decisions", usize::MAX, t2_item);
-    let decisions_only = ["decisions"];
+    cap_capsule_list(capsule, "progress", usize::MAX, t2_item);
     while chars(capsule) > max_chars
-        && pop_capsule_list_item_from(capsule, &decisions_only, 1).is_some()
+        && pop_capsule_list_item_from(capsule, &["progress"], 0).is_some()
     {
+        omitted_total += 1;
+    }
+    if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+        return;
+    }
+
+    // Tier 2: tighten and prune openItems before touching facts, acceptance, pitfalls, decisions, or constraints.
+    cap_field(capsule, "goal", t2_goal);
+    omitted_total += cap_capsule_list(capsule, "openItems", t1_minor, t1_item);
+    if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+        return;
+    }
+    cap_capsule_list(capsule, "openItems", usize::MAX, t2_item);
+    for min_keep in [1, 0] {
+        while chars(capsule) > max_chars
+            && pop_capsule_list_item_from(capsule, &["openItems"], min_keep).is_some()
+        {
+            omitted_total += 1;
+        }
+    }
+    if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+        return;
+    }
+
+    // Tier 3: shorten verifiedFacts and acceptanceCriteria item lengths first, then pop as needed.
+    cap_capsule_list(capsule, "verifiedFacts", usize::MAX, t1_item);
+    if chars(capsule) > max_chars {
+        cap_capsule_list(capsule, "acceptanceCriteria", usize::MAX, t1_item);
+    }
+    if chars(capsule) > max_chars {
+        cap_capsule_list(capsule, "verifiedFacts", usize::MAX, t2_item);
+    }
+    if chars(capsule) > max_chars {
+        cap_capsule_list(capsule, "acceptanceCriteria", usize::MAX, t2_item);
+    }
+    let tier3 = ["verifiedFacts", "acceptanceCriteria"];
+    for min_keep in [1, 0] {
+        while chars(capsule) > max_chars
+            && let Some(field) = pop_capsule_list_item_from(capsule, &tier3, min_keep)
+        {
+            omitted_total += 1;
+            if is_key_capsule_field(field) {
+                omitted_key += 1;
+            }
+        }
+    }
+    if chars(capsule) <= max_chars {
+        attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+        return;
+    }
+
+    // Tier 4: pitfalls and decisions share equal protection; shorten lengths before balanced popping.
+    cap_capsule_list(capsule, "pitfalls", usize::MAX, t1_item);
+    if chars(capsule) > max_chars {
+        cap_capsule_list(capsule, "decisions", usize::MAX, t1_item);
+    }
+    if chars(capsule) > max_chars {
+        cap_capsule_list(capsule, "pitfalls", usize::MAX, t2_item);
+    }
+    if chars(capsule) > max_chars {
+        cap_capsule_list(capsule, "decisions", usize::MAX, t2_item);
+    }
+    while chars(capsule) > max_chars && pop_capsule_tier4_balanced(capsule, 1).is_some() {
         omitted_total += 1;
         omitted_key += 1;
     }
@@ -576,6 +666,8 @@ fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
         attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
         return;
     }
+
+    // Tier 5: touch constraints last, preserving at least 1 item per remaining key bucket first.
     let dropped_constraints = cap_capsule_list(capsule, "constraints", t1_std, t1_item);
     omitted_total += dropped_constraints;
     omitted_key += dropped_constraints;
@@ -589,7 +681,7 @@ fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
             break;
         };
         omitted_total += 1;
-        if matches!(field, "decisions" | "constraints") {
+        if is_key_capsule_field(field) {
             omitted_key += 1;
         }
     }
@@ -598,9 +690,17 @@ fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
         return;
     }
 
-    for (goal_cap, item_cap) in [(100, 72), (64, 44)] {
+    for (goal_cap, item_cap) in [(100, 140), (80, 90), (64, 44)] {
         cap_field(capsule, "goal", goal_cap);
-        for field in ["decisions", "constraints", "progress", "pitfalls", "openItems"] {
+        for field in [
+            "progress",
+            "openItems",
+            "verifiedFacts",
+            "acceptanceCriteria",
+            "pitfalls",
+            "decisions",
+            "constraints",
+        ] {
             cap_capsule_list(capsule, field, usize::MAX, item_cap);
         }
         while chars(capsule) > max_chars {
@@ -608,7 +708,7 @@ fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
                 break;
             };
             omitted_total += 1;
-            if matches!(field, "decisions" | "constraints") {
+            if is_key_capsule_field(field) {
                 omitted_key += 1;
             }
         }
@@ -617,6 +717,107 @@ fn budget_session_capsule(capsule: &mut Value, max_chars: usize) {
         }
     }
     attach_capsule_omission_metadata(capsule, omitted_total, omitted_key, max_chars);
+}
+
+fn budget_workspace_snapshot(snapshot: &mut Value, max_chars: usize) {
+    if chars(snapshot) <= max_chars {
+        return;
+    }
+    let compact = max_chars <= WORKSPACE_SNAPSHOT_COMPACT_MAX_CHARS;
+    let (t1_block, t1_items, t1_item_chars) = if compact {
+        (180, 4, 90)
+    } else {
+        (360, 8, 140)
+    };
+    cap_field(snapshot, "statusShort", t1_block);
+    cap_field(snapshot, "candidateDiffStat", t1_block);
+    cap_capsule_list(snapshot, "acceptanceItems", t1_items, t1_item_chars);
+    remove_empty_capsule_list(snapshot, "acceptanceItems");
+    if chars(snapshot) <= max_chars {
+        return;
+    }
+
+    let (t2_block, t2_item_chars) = if compact { (100, 64) } else { (180, 96) };
+    cap_field(snapshot, "statusShort", t2_block);
+    cap_field(snapshot, "candidateDiffStat", t2_block);
+    cap_capsule_list(snapshot, "acceptanceItems", usize::MAX, t2_item_chars);
+    if chars(snapshot) <= max_chars {
+        return;
+    }
+
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.remove("statusShort");
+    }
+    if chars(snapshot) <= max_chars {
+        return;
+    }
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.remove("candidateDiffStat");
+    }
+    if chars(snapshot) <= max_chars {
+        return;
+    }
+
+    while chars(snapshot) > max_chars {
+        let popped = if let Some(Value::Array(items)) = snapshot.get_mut("acceptanceItems")
+            && !items.is_empty()
+        {
+            items.pop();
+            Some(items.is_empty())
+        } else {
+            None
+        };
+        match popped {
+            Some(true) => remove_empty_capsule_list(snapshot, "acceptanceItems"),
+            Some(false) => {}
+            None => break,
+        }
+    }
+    if chars(snapshot) <= max_chars {
+        return;
+    }
+
+    for field_cap in [80, 40] {
+        for key in ["root", "branch", "base", "candidate"] {
+            cap_field(snapshot, key, field_cap);
+        }
+        if chars(snapshot) <= max_chars {
+            break;
+        }
+    }
+}
+
+fn project_workspace_snapshot(
+    model: &mut Value,
+    next: &mut ContextSnapshot,
+    budget: &Budget,
+    incremental: bool,
+) {
+    let has_snapshot = model
+        .get("workspaceSnapshot")
+        .is_some_and(Value::is_object);
+    if !has_snapshot {
+        if !next.workspace_snapshot.is_empty() {
+            if incremental {
+                model["workspaceSnapshot"] = Value::Null;
+            }
+            next.workspace_snapshot.clear();
+        } else if incremental && let Some(fields) = model.as_object_mut() {
+            fields.remove("workspaceSnapshot");
+        }
+        return;
+    }
+    let snapshot = model
+        .get_mut("workspaceSnapshot")
+        .expect("workspaceSnapshot object checked");
+    budget_workspace_snapshot(snapshot, budget.workspace_snapshot);
+    let current_digest = digest(snapshot);
+    if incremental && next.workspace_snapshot == current_digest {
+        if let Some(fields) = model.as_object_mut() {
+            fields.remove("workspaceSnapshot");
+        }
+    }
+    next.workspace_snapshot = current_digest;
 }
 
 fn project_session_capsule(
@@ -654,14 +855,17 @@ fn project_session_capsule(
 }
 
 fn observation_priority_rank(item: &Value) -> u8 {
-    let priority = item["priority"].as_str();
+    let priority = item["priority"].as_str().unwrap_or("normal");
     let kind = item["kind"].as_str();
     match (priority, kind) {
-        (Some("high"), Some("constraint")) => 0,
-        (Some("high"), Some("decision")) => 1,
-        (Some("high"), _) | (_, Some("constraint")) => 2,
-        (Some("low"), _) | (_, Some("progress")) => 4,
-        _ => 3,
+        ("high", Some("constraint")) => 0,
+        ("high", Some("decision")) => 1,
+        ("high", Some("pitfall")) => 2,
+        ("high", _) | ("normal", Some("constraint")) => 3,
+        ("normal", Some("decision" | "pitfall")) => 4,
+        ("normal", Some("fact" | "open_item")) => 5,
+        ("normal", Some("progress")) | ("low", _) => 6,
+        _ => 5,
     }
 }
 
@@ -708,7 +912,7 @@ fn project_observations(
             if let Some(id) = item["id"].as_i64() {
                 present.insert(id);
             }
-            let per_item = if observation_priority_rank(item) <= 1 {
+            let per_item = if observation_priority_rank(item) <= 2 {
                 protected_per_item
             } else {
                 normal_per_item
@@ -1357,7 +1561,7 @@ pub(crate) fn coordinator_model_context(
     let used = if rebuild { 0 } else { window.used };
     let available = ceiling.saturating_sub(used).saturating_sub(current);
     // Stable tiers avoid re-sending long fields for small changes in usage.
-    let available = available.min(if rebuild { 16_000 } else { 96_000 }) as usize;
+    let available = available.min(if rebuild { 24_000 } else { 96_000 }) as usize;
     let tier = if available < 4_000 {
         available
     } else {
@@ -1390,6 +1594,7 @@ pub(crate) fn coordinator_model_context(
         budget_tasks(plan, &Value::Null, budget.plan, |_| true);
     }
     project_session(&mut payload, &mut snapshot, &budget);
+    project_workspace_snapshot(&mut payload, &mut snapshot, &budget, incremental);
     project_session_capsule(&mut payload, &mut snapshot, &budget, incremental);
     project_board(
         &mut payload,

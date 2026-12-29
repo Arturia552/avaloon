@@ -53,15 +53,21 @@ pub(crate) enum WorkerBudgetMode {
 )]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct WorkerHandoffSummary {
-    /// Current overall goal and progress achieved so far.
+    /// Current overall goal and progress achieved so far (concise, objective, <= 220 chars).
     pub summary: String,
-    /// Concrete completed edits, analyses, or verified facts.
+    /// Concrete completed edits, analyses, or delivered artifacts.
     #[serde(default)]
     pub completed: Vec<String>,
-    /// Key decisions, constraints, interfaces, or contracts established.
+    /// Verified facts backed by observed files, commands, or exit codes (never unverified assumptions).
+    #[serde(default)]
+    pub verified_facts: Vec<String>,
+    /// Per-item acceptance status tagged `[已验证]`, `[失败]`, or `[未验证]` against delivery, correctionIds, and verificationRepair.
+    #[serde(default)]
+    pub acceptance_status: Vec<String>,
+    /// Key decisions, constraints, interfaces, symbols, or contracts established.
     #[serde(default)]
     pub key_findings: Vec<String>,
-    /// Known pitfalls, failed attempts, or open blockers to avoid repeating.
+    /// Known pitfalls, dead ends, failed commands with exit codes/error fingerprints, or open blockers to avoid repeating.
     #[serde(default)]
     pub pitfalls: Vec<String>,
     /// Immediate remaining steps required to satisfy delivery.
@@ -74,6 +80,8 @@ impl WorkerHandoffSummary {
     pub(crate) fn has_content(&self) -> bool {
         !self.summary.trim().is_empty()
             || self.completed.iter().any(|s| !s.trim().is_empty())
+            || self.verified_facts.iter().any(|s| !s.trim().is_empty())
+            || self.acceptance_status.iter().any(|s| !s.trim().is_empty())
             || self.key_findings.iter().any(|s| !s.trim().is_empty())
             || self.pitfalls.iter().any(|s| !s.trim().is_empty())
             || self.remaining.iter().any(|s| !s.trim().is_empty())
@@ -88,7 +96,9 @@ pub(crate) fn worker_handoff_schema() -> anyhow::Result<String> {
 #[derive(Debug, Clone)]
 pub(crate) struct WorkerRolloverSection<'a> {
     pub reason_label: &'a str,
+    pub environment_header: &'a str,
     pub workspace_state: &'a str,
+    pub acceptance_anchor: &'a str,
     pub handoff_summary: &'a str,
     pub budget_mode: WorkerBudgetMode,
 }
@@ -663,10 +673,12 @@ pub(crate) fn format_worker_handoff_summary(
         let _ = writeln!(out, "阶段进展：{main}");
     }
     for (label, items) in [
-        ("已完成", &summary.completed),
         ("关键结论与约束", &summary.key_findings),
         ("已知踩坑或阻塞", &summary.pitfalls),
+        ("验收条件与验证状态", &summary.acceptance_status),
+        ("已验证事实", &summary.verified_facts),
         ("剩余待办", &summary.remaining),
+        ("已完成", &summary.completed),
     ] {
         let cleaned: Vec<&str> = items
             .iter()
@@ -686,31 +698,92 @@ pub(crate) fn format_worker_handoff_summary(
         .into_owned()
 }
 
-/// Formats the worker rollover context block with workspace diff/status, handoff summary,
-/// and lossless recall instructions bounded by [`WorkerBudgetMode`].
-#[must_use]
-pub(crate) fn format_worker_rollover_section(input: &WorkerRolloverSection<'_>) -> String {
-    let total_budget = match input.budget_mode {
+const WORKER_ROLLOVER_SUMMARY_HEADING: &str = "交接摘要：\n";
+
+fn format_worker_rollover_prefix(
+    reason_label: &str,
+    environment_header: &str,
+    workspace_state: &str,
+    acceptance_anchor: &str,
+    budget_mode: WorkerBudgetMode,
+) -> (String, usize) {
+    let total_budget = match budget_mode {
         WorkerBudgetMode::Normal => WORKER_ROLLOVER_MAX_CHARS,
         WorkerBudgetMode::Compact => WORKER_COMPACT_ROLLOVER_MAX_CHARS,
     };
-    let (workspace_cap, summary_cap) = match input.budget_mode {
-        WorkerBudgetMode::Normal => (2_000, 2_500),
-        WorkerBudgetMode::Compact => (950, 1_100),
+    let (env_cap, workspace_cap, acceptance_cap) = match budget_mode {
+        WorkerBudgetMode::Normal => (520, 1_500, 850),
+        WorkerBudgetMode::Compact => (340, 640, 400),
     };
+    let (reason_clipped, _) = truncate_chars_counted(reason_label.trim(), 120);
     let mut out = format!(
-        "上下文交接续作（{}，当前工作区现场已保留，请先核对现场状态并直接续作剩余部分，避免重复已完成工作）：\n",
-        input.reason_label.trim()
+        "上下文交接续作（{reason_clipped}，当前工作区现场已保留，请先核对现场状态并直接续作剩余部分，避免重复已完成工作）：\n"
     );
-    let workspace = input.workspace_state.trim();
+    let env = environment_header.trim();
+    if !env.is_empty() {
+        let (clipped, _) = truncate_chars_counted(env, env_cap);
+        let _ = writeln!(out, "真实环境与约束：\n{clipped}");
+    }
+    let workspace = workspace_state.trim();
     if !workspace.is_empty() {
         let (clipped, _) = truncate_head_tail_counted(workspace, workspace_cap);
         let _ = writeln!(out, "当前工作区状态与差异：\n{clipped}");
     }
+    let acceptance = acceptance_anchor.trim();
+    if !acceptance.is_empty() {
+        let (clipped, _) = truncate_chars_counted(acceptance, acceptance_cap);
+        let _ = writeln!(out, "当前生效验收条件与验证状态：\n{clipped}");
+    }
+    (out, total_budget)
+}
+
+/// Computes the exact remaining character budget available for `handoff_summary` inside
+/// [`format_worker_rollover_section`] after deducting the intro, truncated deterministic anchors,
+/// summary heading, and trailing recall hint.
+#[must_use]
+pub(crate) fn worker_rollover_summary_budget(
+    reason_label: &str,
+    environment_header: &str,
+    workspace_state: &str,
+    acceptance_anchor: &str,
+    budget_mode: WorkerBudgetMode,
+) -> usize {
+    let (prefix, total_budget) = format_worker_rollover_prefix(
+        reason_label,
+        environment_header,
+        workspace_state,
+        acceptance_anchor,
+        budget_mode,
+    );
+    let reserved = WORKER_ROLLOVER_SUMMARY_HEADING.chars().count()
+        + 1
+        + WORKER_ROLLOVER_RECALL_HINT.chars().count();
+    total_budget.saturating_sub(prefix.chars().count() + reserved)
+}
+
+/// Formats the worker rollover context block with deterministic environment/workspace/acceptance
+/// anchors, handoff summary, and lossless recall instructions bounded by [`WorkerBudgetMode`].
+#[must_use]
+pub(crate) fn format_worker_rollover_section(input: &WorkerRolloverSection<'_>) -> String {
+    let (mut out, total_budget) = format_worker_rollover_prefix(
+        input.reason_label,
+        input.environment_header,
+        input.workspace_state,
+        input.acceptance_anchor,
+        input.budget_mode,
+    );
     let summary = input.handoff_summary.trim();
     if !summary.is_empty() {
-        let (clipped, _) = truncate_head_tail_counted(summary, summary_cap);
-        let _ = writeln!(out, "交接摘要：\n{clipped}");
+        let reserved = WORKER_ROLLOVER_SUMMARY_HEADING.chars().count()
+            + 1
+            + WORKER_ROLLOVER_RECALL_HINT.chars().count();
+        let avail = total_budget.saturating_sub(out.chars().count() + reserved);
+        if avail > 0 {
+            let (clipped, _) = truncate_chars_counted(summary, avail);
+            if !clipped.is_empty() {
+                let _ = writeln!(out, "{WORKER_ROLLOVER_SUMMARY_HEADING}{clipped}");
+            }
+        }
     }
     out.push_str(WORKER_ROLLOVER_RECALL_HINT);
     if out.chars().count() <= total_budget {
@@ -722,7 +795,7 @@ pub(crate) fn format_worker_rollover_section(input: &WorkerRolloverSection<'_>) 
             .strip_suffix(WORKER_ROLLOVER_RECALL_HINT)
             .unwrap_or(&out)
             .trim_end();
-        let (clipped_body, _) = truncate_head_tail_counted(body, body_cap);
+        let (clipped_body, _) = truncate_chars_counted(body, body_cap);
         format!("{clipped_body}\n{WORKER_ROLLOVER_RECALL_HINT}")
     }
 }
@@ -733,13 +806,13 @@ pub(crate) fn format_worker_rollover_section(input: &WorkerRolloverSection<'_>) 
 pub(crate) fn worker_handoff_extract_prompt(workspace: crate::repo::TaskWorkspace) -> String {
     let mode_hint = match workspace {
         crate::repo::TaskWorkspace::Readonly => {
-            "当前为只读调研任务，请提炼本线程迄今已查明的事实结论、关键证据与文件线索、已排除的误区以及尚未核查的剩余项。"
+            "当前为只读调研任务，请提炼本线程迄今已查明的事实结论、精确文件与符号证据、已排除方案（dead ends）以及尚未核查的剩余项。"
         }
         crate::repo::TaskWorkspace::Direct => {
-            "当前为主工作区原地读写任务，请提炼本线程迄今已完成的改动与验证结果、关键接口约束、已知踩坑或阻塞以及待完成的剩余步骤。"
+            "当前为主工作区原地读写任务，请提炼本线程迄今已完成的改动与真实命令验证结果、关键接口约束、已排除方案或失败路径以及待完成的剩余步骤。"
         }
         crate::repo::TaskWorkspace::Worktree => {
-            "当前为隔离工作区开发任务，请提炼本线程迄今已完成的改动、关键实现决策与接口约定、已知踩坑或未解决的问题以及待完成的剩余步骤。"
+            "当前为隔离工作区开发任务，请提炼本线程迄今已完成的改动与符号定位、关键实现决策与接口约定、已排除方案或失败路径以及待完成的剩余步骤。"
         }
     };
     format!(
@@ -748,7 +821,11 @@ pub(crate) fn worker_handoff_extract_prompt(workspace: crate::repo::TaskWorkspac
          要求：\n\
          - 仅基于当前线程已有上下文提炼，不要调用任何工具、命令、MCP、插件、联网搜索或读取/修改工作区文件。{READ_ONLY_RULES}{READ_ONLY_VERIFICATION}\n\
          - 严格按给定的 JSON Schema 输出结构化交接摘要对象，不加说明或代码围栏。\n\
-         - 条目简洁去重，优先保留尚未提交/正在进行的改动意图、关键约束、踩坑结论与明确下一步，整体控制在 3000 字以内。"
+         - 严禁输出会议纪要式泛化总结或空洞套话（如“推进了重构”“优化了逻辑”）；`summary` 须控制在 220 字以内，只客观陈述当前阶段与焦点。\n\
+         - 必须保留高信噪比工程细节：精确文件路径、关键符号名（函数/结构体/接口/配置键）、实际执行过的命令与退出码、报错指纹或关键报错行、已排除方案（dead ends）及排除原因。\n\
+         - 严格区分已验证事实与未验证项：仅将本线程亲眼读取文件或观察到命令输出与退出码确认的结论写入 `verifiedFacts`，未验证推测不得写入 `verifiedFacts`。\n\
+         - 逐项对照 `delivery`、`correctionIds` 与 `verificationRepair` 填写 `acceptanceStatus`，每条以 `[已验证]`、`[失败]` 或 `[未验证]` 开头并附简明依据（命令/退出码/文件路径或缺失项）。\n\
+         - 条目去重精炼：`keyFindings` 留约束与接口，`pitfalls` 留失败命令/报错指纹/dead ends/阻塞，`remaining` 留可执行下一步，`completed` 简述已完成项，整体控制在 3000 字以内。"
     )
 }
 

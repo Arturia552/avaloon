@@ -271,6 +271,8 @@ async fn handoff_transfers_capsule_and_observations_remaps_watermarks_and_priori
             goal: "结构化胶囊跨机接力".into(),
             decisions: vec!["跨机迁移优先注入结构化胶囊".into()],
             constraints: vec![format!("[board#{} coordinator] 核心契约已摘要收敛", p1.id)],
+            verified_facts: vec![],
+            acceptance_criteria: vec![],
             progress: vec!["core 任务已完成底座交付".into()],
             pitfalls: vec!["避免重复硬截断旧公告板长帖".into()],
             open_items: vec!["目标机继续完成剩余联调".into()],

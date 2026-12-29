@@ -131,6 +131,9 @@ fn capsule_constraint_keys(capsule: &repo::capsule::SessionCapsule) -> HashSet<S
         .constraints
         .iter()
         .chain(&capsule.decisions)
+        .chain(&capsule.pitfalls)
+        .chain(&capsule.verified_facts)
+        .chain(&capsule.acceptance_criteria)
         .map(|raw| {
             raw.split_whitespace()
                 .collect::<Vec<_>>()
