@@ -1,4 +1,4 @@
-import {cleanup,computed,effect,lifecycle,linkedSignal,platform,Text,View,windowSize} from 'nsh';
+import {computed,effect,lifecycle,linkedSignal,platform,Text,View,windowSize,type ComponentHostProps,type JSX,type PressEvent} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,Glyph,Spinner,StatusDot,
@@ -282,29 +282,19 @@ function OptionSettingSwitch(p:{
 /** Guards mobile/Android sheet activation so synthetic clicks without pointer down cannot open the sheet. */
 export function createMobileOptionsTriggerPress(session:()=>string|null,activate:()=>void){
   let pressed:string|null=null;
-  let release:ReturnType<typeof setTimeout>|undefined;
-  function reset(){
-    clearTimeout(release);
-    release=undefined;
-    pressed=null;
-  }
   effect(()=>{
     session();
-    return reset;
+    return ()=>{pressed=null;};
   });
-  cleanup(reset);
   return {
     onPressDown(){
-      reset();
       pressed=session();
     },
-    onPressUp(){
-      // A release can precede onPress, but cancellation also ends with onPressUp.
-      if(pressed!==null && release===undefined)release=setTimeout(reset,0);
-    },
-    onPress(){
+    onPress(e:PressEvent){
+      // Android can dispatch onPress in a later turn than onPressUp. Synthetic clicks have no tap count.
+      if(e.clickCount===0)return;
       const key=pressed;
-      reset();
+      pressed=null;
       if(key!==null && key===session())activate();
     }
   };
@@ -335,16 +325,6 @@ export function ExecutionOptionsTrigger(p:{
     if(p.open===undefined)localOpen.set(next);
     p.onOpenChange?.(next);
   };
-  const mobileTriggerPress=createMobileOptionsTriggerPress(
-    ()=>{
-      const key=r.draftKey();
-      const isOpen=open();
-      const delivered=s.isDelivered();
-      return useSheet() && !isOpen && !delivered?key:null;
-    },
-    ()=>{hapticSelection();setOpen(true);}
-  );
-
   const summary=computed(()=>resolveExecutionOptionsSummary({
     hasRequirement:s.hasRequirement(),
     skipModuleVerification:s.skipModuleVerification(),
@@ -352,7 +332,9 @@ export function ExecutionOptionsTrigger(p:{
     reviewerEnabled:s.reviewerEnabled()
   }));
   const busy=computed(()=>s.skipBusy() || s.reviewerBusy());
-  const visualHeight=()=>p.embedded?(mobileTouchSize()??44):touch?28:26;
+  const embeddedHeight=36;
+  const embeddedInset=((mobileTouchSize()??44)-embeddedHeight)/2;
+  const visualHeight=()=>p.embedded?embeddedHeight:touch?28:26;
   const popoverWidth=()=>Math.min(DESKTOP_OPTIONS_POPOVER_WIDTH,Math.max(0,windowSize().width-space.md*2));
 
   const bothSkipped=computed(()=>s.skipModuleVerification() && s.skipFullVerification());
@@ -381,7 +363,8 @@ export function ExecutionOptionsTrigger(p:{
   const isMuted=()=>summary().tone==='muted';
   const hasLabel=()=>triggerLabel().length>0;
   const triggerHitSlop=()=>{
-    if(!touch || p.embedded)return undefined;
+    if(p.embedded)return hasLabel()?{top:embeddedInset,bottom:embeddedInset}:embeddedInset;
+    if(!touch)return undefined;
     const base=quietBarTouchHitSlop(visualHeight());
     if(!base || hasLabel())return base;
     const target=mobileTouchSize();
@@ -389,20 +372,31 @@ export function ExecutionOptionsTrigger(p:{
     return {...base,right:Math.max(base.right,target-visualHeight()-base.left)};
   };
 
-  function triggerButton(press?:{onPressDown?:()=>void;onPressUp?:()=>void;onPress?:()=>void}){
+  function Trigger(props:ComponentHostProps & {children:JSX.Element}){
+    if(!useSheet())return <Button {...props} expanded={open()} hasPopup>{props.children}</Button>;
+    const press=createMobileOptionsTriggerPress(
+      ()=>{
+        void r.newRequirementSeq();
+        return !open() && !s.isDelivered()?r.draftKey():null;
+      },
+      ()=>{hapticSelection();setOpen(true);}
+    );
+    return <View {...props} role="button" accessible focusable
+      accessibilityState={{expanded:open(),hasPopup:true}}
+      hitSlop={triggerHitSlop()}
+      onPressDown={press.onPressDown}
+      onPress={press.onPress}>
+      {props.children}
+    </View>;
+  }
+
+  function triggerButton(){
     const hideDescendants=android();
-    return <Button
+    return <Trigger
       testID="composer-options-trigger"
-      accessible={hideDescendants?true:undefined}
-      expanded={open()}
-      hasPopup
       accessibilityLabel={triggerA11yLabel()}
       accessibilityHint={triggerHint()}
       tooltip={!open() && !hasLabel()?tooltip(triggerHint()):undefined}
-      hitSlop={triggerHitSlop()}
-      onPressDown={press?.onPressDown}
-      onPressUp={press?.onPressUp}
-      onPress={press?.onPress}
       class={`group flex-row items-center rounded-lg shrink-0 ${focusRingClass}`}
       classList={{
         'gap-1 px-2':hasLabel(),
@@ -416,8 +410,11 @@ export function ExecutionOptionsTrigger(p:{
       }}
       activeStyle={pressScale()}
       style={{
-        minHeight:visualHeight(),minWidth:hasLabel() && !p.embedded?undefined:visualHeight(),
-        maxWidth:p.embedded?'100%':undefined,
+        minWidth:!hasLabel()?visualHeight():p.embedded?mobileTouchSize():undefined,
+        ...(p.embedded?{
+          height:embeddedHeight,maxWidth:'100%' as const,
+          marginVertical:embeddedInset,marginHorizontal:hasLabel()?0:embeddedInset
+        }:{minHeight:visualHeight()}),
         borderRadius:p.embedded && !hasLabel()?visualHeight()/2:radius.md,flexShrink:0,...pressTransition()
       }}>
       <View
@@ -455,7 +452,7 @@ export function ExecutionOptionsTrigger(p:{
           {triggerLabel()}
         </Text>
       </If>
-    </Button>;
+    </Trigger>;
   }
 
   function desktopBody(){
@@ -561,7 +558,7 @@ export function ExecutionOptionsTrigger(p:{
     </AppPopover>
   }>
     <>
-      {triggerButton(mobileTriggerPress)}
+      {triggerButton()}
       <AppSheet
         side="bottom"
         surface="canvas"
