@@ -52,16 +52,16 @@ test('consecutive routine operations fold by category while all commands fold in
   expect(summary.attentionCount).toBe(3);
   expect(summary.routineCount).toBe(11);
   expect(summary.hasFilterToggle).toBe(true);
-  expect(summary.defaultFilter).toBe('attention');
+  expect(summary.defaultFilter).toBe('all');
   expect(summary.attentionFilterLabel).toBe('需关注');
   expect(summary.attentionEntries.map(e=>
     e.kind==='group'
       ? `group:${e.items[0].key}:${e.label}:${e.count}:${e.state}`
       : `item:${e.item.key}`
   )).toEqual([
-    'group:7:命令执行:1:failed',
+    'group:11:命令执行:1:declined',
     'group:10:命令执行:1:running',
-    'group:11:命令执行:1:declined'
+    'group:7:命令执行:1:failed'
   ]);
 
   expect(summary.allEntries.map(entry=>
@@ -69,29 +69,29 @@ test('consecutive routine operations fold by category while all commands fold in
       ? `${entry.label}[${entry.state}]${entry.totalDuration!=null?` (${entry.totalDuration}ms)`:''}`
       : `${entry.item.key}:${entry.item.state}`
   )).toEqual([
-    '1:success',
-    '工具调用 x2[success] (13ms)',
-    '文件操作 x3[success] (78ms)',
-    '命令执行[failed] (1500ms)',
-    '文件操作 x2[success] (59ms)',
-    '命令执行[running]',
-    '命令执行[declined]',
+    '命令执行 x2[success] (21ms)',
     '命令执行[no_match] (19ms)',
-    '命令执行 x2[success] (21ms)'
+    '命令执行[declined]',
+    '命令执行[running]',
+    '文件操作 x2[success] (59ms)',
+    '命令执行[failed] (1500ms)',
+    '文件操作 x3[success] (78ms)',
+    '工具调用 x2[success] (13ms)',
+    '1:success'
   ]);
 
-  const fileGroup=summary.allEntries[2];
+  const fileGroup=summary.allEntries[6];
   expect(fileGroup.kind).toBe('group');
   if(fileGroup.kind==='group'){
     expect(fileGroup.key).toBe('group:file:4');
     expect(fileGroup.items.map(item=>item.title)).toEqual([
-      'components/RepoInspectorTasks.tsx',
+      'DESIGN.md',
       'components/inspectorShared.tsx',
-      'DESIGN.md'
+      'components/RepoInspectorTasks.tsx'
     ]);
   }
 
-  const failedCmdGroup=summary.allEntries[3];
+  const failedCmdGroup=summary.allEntries[5];
   expect(failedCmdGroup.kind).toBe('group');
   if(failedCmdGroup.kind==='group'){
     expect(failedCmdGroup.key).toBe('group:command:7');
@@ -128,10 +128,10 @@ test('single and non-success commands always fold into level-1 command groups wh
   const summary=summarizeTaskOperations(commands);
 
   // Single routine file & tool stay item entries; single routine command folds to count=1 group.
-  expect(summary.allEntries[0].kind).toBe('item');
-  expect(summary.allEntries[1].kind).toBe('item');
+  expect(summary.allEntries[13].kind).toBe('item');
+  expect(summary.allEntries[12].kind).toBe('item');
 
-  const singleRoutineCmd=summary.allEntries[2];
+  const singleRoutineCmd=summary.allEntries[11];
   expect(singleRoutineCmd.kind).toBe('group');
   if(singleRoutineCmd.kind==='group'){
     expect(singleRoutineCmd.label).toBe('命令执行');
@@ -151,20 +151,20 @@ test('single and non-success commands always fold into level-1 command groups wh
       ? `${entry.category}:${entry.label}:${entry.count}:${entry.state}:${operationStateMeta(entry).label}`
       : `item:${entry.item.category}:${entry.item.key}`
   )).toEqual([
-    'item:file:f1',
-    'item:tool:t1',
+    'item:tool:t_run',
+    'item:file:f_err',
+    'command:命令执行 x2:2:success:成功',
+    'command:命令执行:1:cancelled:已取消',
+    'command:命令执行:1:no_match:无匹配',
+    'command:命令执行:1:success:异常',
+    'command:命令执行:1:success:审查拦截',
+    'command:命令执行:1:declined:已拒绝',
+    'command:命令执行:1:running:运行中',
     'command:命令执行:1:success:成功',
     'command:命令执行:1:failed:失败',
     'command:命令执行:1:success:成功',
-    'command:命令执行:1:running:运行中',
-    'command:命令执行:1:declined:已拒绝',
-    'command:命令执行:1:success:审查拦截',
-    'command:命令执行:1:success:异常',
-    'command:命令执行:1:no_match:无匹配',
-    'command:命令执行:1:cancelled:已取消',
-    'command:命令执行 x2:2:success:成功',
-    'item:file:f_err',
-    'item:tool:t_run'
+    'item:tool:t1',
+    'item:file:f1'
   ]);
 
   // Every command entry in allEntries and attentionEntries is a group without raw command text in its label.
@@ -182,13 +182,13 @@ test('single and non-success commands always fold into level-1 command groups wh
       ? `group:${entry.items[0].key}:${entry.label}:${entry.count}:${operationStateMeta(entry).label}`
       : `item:${entry.item.category}:${entry.item.key}`
   )).toEqual([
-    'group:c2:命令执行:1:失败',
-    'group:c4:命令执行:1:运行中',
-    'group:c5:命令执行:1:已拒绝',
-    'group:c6:命令执行:1:审查拦截',
-    'group:c7:命令执行:1:异常',
+    'item:tool:t_run',
     'item:file:f_err',
-    'item:tool:t_run'
+    'group:c7:命令执行:1:异常',
+    'group:c6:命令执行:1:审查拦截',
+    'group:c5:命令执行:1:已拒绝',
+    'group:c4:命令执行:1:运行中',
+    'group:c2:命令执行:1:失败'
   ]);
 });
 
@@ -222,7 +222,7 @@ test('sliceOperationEntries counts attention items folded inside hidden command 
   expect(compactWindow.truncated).toBe(true);
   expect(compactWindow.entries.length).toBe(DEFAULT_OPERATION_WINDOW);
   expect(compactWindow.hiddenCount).toBe(5);
-  expect(compactWindow.hiddenAttentionCount).toBe(3);
+  expect(compactWindow.hiddenAttentionCount).toBe(0);
 
   const expandedWindow=sliceOperationEntries(summary.allEntries,true);
   expect(expandedWindow.truncated).toBe(false);

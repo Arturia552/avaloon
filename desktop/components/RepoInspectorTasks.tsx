@@ -1140,6 +1140,7 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   const commands=computed(()=>{
     const v=view();
     if(v!==undefined)return v.commands;
+    // Match view.commands: updates replace the original slot in launch order.
     const out:TaskCommand[]=[];
     const byOp=new Map<string,number>();
     for(const row of events()){
@@ -1187,15 +1188,12 @@ function TaskDetailView(p:{repo:RepoStore;task:()=>TaskRow;docked:boolean;now:()
   const operationSummary=computed(()=>summarizeTaskOperations(commands()));
   const cmdFilter=computed<OperationFilterMode>(()=>{
     const sum=operationSummary();
-    if(!sum.hasFilterToggle)return sum.defaultFilter;
-    return cmdFilterOverride()??sum.defaultFilter;
+    return sum.hasFilterToggle ? cmdFilterOverride()??sum.defaultFilter : 'all';
   });
   const operationWindow=computed(()=>{
     const sum=operationSummary();
-    if(cmdFilter()==='attention'){
-      return sliceOperationEntries(sum.attentionEntries,true);
-    }
-    return sliceOperationEntries(sum.allEntries,showAllEntries());
+    const attention=cmdFilter()==='attention';
+    return sliceOperationEntries(attention?sum.attentionEntries:sum.allEntries,attention || showAllEntries());
   });
   const filterButtonHeight=()=>compact()?(mobileTouchSize()?28:24):24;
   const filterButtonHitSlop=()=>compact()?operationRowHitSlop(filterButtonHeight(),2):undefined;

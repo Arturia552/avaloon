@@ -488,7 +488,8 @@ function createOperationGroup(items:NormalizedTaskOperation[]):OperationGroupEnt
 
   return {
     kind:'group',
-    key:'group:'+category+':'+first.key,
+    // Keep the group key stable as newer operations join at the front.
+    key:'group:'+category+':'+items[items.length-1].key,
     category,
     label:items.length===1
       ? CATEGORY_GROUP_LABELS[category]
@@ -554,8 +555,8 @@ export function summarizeTaskOperations(commands:readonly TaskCommand[]):TaskOpe
   let issueCount=0;
   let runningCount=0;
 
-  for(const cmd of commands){
-    const item=normalizeTaskOperation(cmd);
+  for(let i=commands.length-1;i>=0;i--){
+    const item=normalizeTaskOperation(commands[i]);
     items.push(item);
     counts[item.category]+=1;
     if(item.isIssue)issueCount+=1;
@@ -572,13 +573,8 @@ export function summarizeTaskOperations(commands:readonly TaskCommand[]):TaskOpe
   const totalCount=items.length;
   const attentionCount=attentionEntries.length;
   const routineCount=totalCount-attentionCount;
-  const hasFilterToggle=attentionCount>0 && routineCount>0;
-  const defaultFilter:OperationFilterMode=hasFilterToggle?'attention':'all';
-  const attentionFilterLabel=issueCount>0 && runningCount===0
-    ? '仅异常'
-    : issueCount===0 && runningCount>0
-      ? '运行中'
-      : '需关注';
+  const hasFilterToggle=issueCount>0 && routineCount>0;
+  const attentionFilterLabel=runningCount>0?'需关注':'仅异常';
 
   return {
     totalCount,
@@ -589,7 +585,7 @@ export function summarizeTaskOperations(commands:readonly TaskCommand[]):TaskOpe
     counts,
     breakdownText:formatCategoryBreakdown(counts),
     hasFilterToggle,
-    defaultFilter,
+    defaultFilter:'all',
     attentionFilterLabel,
     items,
     attentionEntries,

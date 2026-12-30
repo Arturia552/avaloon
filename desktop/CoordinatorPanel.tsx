@@ -1118,10 +1118,10 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
     const t=computed(()=>row().plan);
     const idx=()=>row().index;
     const open=()=>row().open;
-    const delivery=()=>t().delivery??'';
+    const preview=computed(()=>(t().delivery??'').trimStart().split(/[\r\n]/,1)[0]?.trimEnd());
     return <View class={r.mobile?'overflow-hidden':'rounded-[10px] bg-card border border-border'}
       style={{minWidth:0,...(r.mobile?mobileMinimalCardSurface({tone:'default',radius:16,shadow:false}):{})}}>
-      <If when={!!delivery().trim()} else={
+      <If when={!!preview()} else={
         <View class={`flex-row items-start ${layoutSpace.inlineGap} ${r.mobile?'':'rounded-[9px] '}${layoutSpace.rowPad}`} style={{minWidth:0}}>
           <Text class="shrink-0 text-muted-foreground font-medium" style={{...chatType.meta,lineHeight:typeScale.label.lineHeight,...tabular,minWidth:16}}>
             {(idx()+1)+'.'}
@@ -1161,7 +1161,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
             </View>
             <If when={!open()}>
               <Text testID={'plan-task-delivery-'+t().key} class={captionClass}
-                style={{numberOfLines:2,textOverflow:'ellipsis'}}>{delivery()}</Text>
+                style={{numberOfLines:2}}>{preview()}</Text>
             </If>
           </View>
           <View class="shrink-0 justify-center" style={{
