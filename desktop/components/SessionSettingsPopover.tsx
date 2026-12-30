@@ -1,4 +1,4 @@
-import {computed,lifecycle,linkedSignal,platform,Text,View,windowSize} from 'nsh';
+import {cleanup,computed,effect,lifecycle,linkedSignal,platform,Text,View,windowSize} from 'nsh';
 import {Button} from 'nsh/base';
 import {
   APP_SHEET_DETENTS,AppPopover,AppScroll,AppSheet,AppSheetHeader,AppSwitch,Glyph,Spinner,StatusDot,
@@ -148,7 +148,7 @@ export function resolveExecutionOptionsSummary(input:{
   const hint=details.length
     ? '执行选项 · '+details.join(' · ')
     : hasRequirement
-      ? '执行选项 · 配置 AI 代码审查与跳过验证'
+      ? '执行选项 · 配置 AI 代码审查与验证控制'
       : '执行选项 · 配置 AI 代码审查';
 
   return {label,tone,active,accessibilityLabel,hint};
@@ -190,6 +190,7 @@ function OptionSettingSwitch(p:{
   const inSheet=!!p.inSheet;
   const activeWarning=()=>!!p.warningTone && p.checked;
   const activeLead=()=>!p.warningTone && p.checked;
+  const switchLabel=()=>platform.os==='android'?p.label.replace(/跳过/g,'免'):p.label;
   const rowContent=()=><>
     <View class="flex-1 gap-1" style={{minWidth:0}}>
       <View class="flex-row items-center gap-2" style={{minWidth:0}}>
@@ -225,7 +226,7 @@ function OptionSettingSwitch(p:{
       <AppSwitch
         checked={p.checked}
         disabled={p.disabled}
-        accessibilityLabel={p.label}
+        accessibilityLabel={switchLabel()}
         onChange={e=>p.onChange(e.checked)}/>
     </View>
   </>;
@@ -278,6 +279,37 @@ function OptionSettingSwitch(p:{
   </View>;
 }
 
+/** Guards mobile/Android sheet activation so synthetic clicks without pointer down cannot open the sheet. */
+export function createMobileOptionsTriggerPress(session:()=>string|null,activate:()=>void){
+  let pressed:string|null=null;
+  let release:ReturnType<typeof setTimeout>|undefined;
+  function reset(){
+    clearTimeout(release);
+    release=undefined;
+    pressed=null;
+  }
+  effect(()=>{
+    session();
+    return reset;
+  });
+  cleanup(reset);
+  return {
+    onPressDown(){
+      reset();
+      pressed=session();
+    },
+    onPressUp(){
+      // A release can precede onPress, but cancellation also ends with onPressUp.
+      if(pressed!==null && release===undefined)release=setTimeout(reset,0);
+    },
+    onPress(){
+      const key=pressed;
+      reset();
+      if(key!==null && key===session())activate();
+    }
+  };
+}
+
 /** Quiet-bar trigger and desktop popover / mobile bottom sheet for execution options. */
 export function ExecutionOptionsTrigger(p:{
   repo:RepoStore;
@@ -289,6 +321,7 @@ export function ExecutionOptionsTrigger(p:{
   const r=p.repo;
   const s=p.controls??createSessionSettingsControls(r);
   const touch=!platform.desktop;
+  const android=()=>platform.os==='android';
   const useSheet=()=>r.mobile || touch;
   const localOpen=linkedSignal(()=>{
     void r.draftKey();
@@ -302,6 +335,15 @@ export function ExecutionOptionsTrigger(p:{
     if(p.open===undefined)localOpen.set(next);
     p.onOpenChange?.(next);
   };
+  const mobileTriggerPress=createMobileOptionsTriggerPress(
+    ()=>{
+      const key=r.draftKey();
+      const isOpen=open();
+      const delivered=s.isDelivered();
+      return useSheet() && !isOpen && !delivered?key:null;
+    },
+    ()=>{hapticSelection();setOpen(true);}
+  );
 
   const summary=computed(()=>resolveExecutionOptionsSummary({
     hasRequirement:s.hasRequirement(),
@@ -314,8 +356,26 @@ export function ExecutionOptionsTrigger(p:{
   const popoverWidth=()=>Math.min(DESKTOP_OPTIONS_POPOVER_WIDTH,Math.max(0,windowSize().width-space.md*2));
 
   const bothSkipped=computed(()=>s.skipModuleVerification() && s.skipFullVerification());
-  const triggerLabel=computed(()=>bothSkipped()?'跳过模块 · 全量':summary().label);
-  const triggerA11yLabel=computed(()=>bothSkipped()?'执行选项，跳过模块与全量':summary().accessibilityLabel);
+  const triggerLabel=computed(()=>{
+    if(android()){
+      if(bothSkipped())return '免模块 · 全量';
+      if(s.skipModuleVerification())return '免模块';
+      if(s.skipFullVerification())return '免全量';
+    }
+    return bothSkipped()?'跳过模块 · 全量':summary().label;
+  });
+  const triggerA11yLabel=computed(()=>{
+    if(android()){
+      if(bothSkipped())return '执行选项，免模块与全量验证';
+      if(s.skipModuleVerification())return '执行选项，免模块检查';
+      if(s.skipFullVerification())return '执行选项，免全量测试';
+    }
+    return bothSkipped()?'执行选项，跳过模块与全量':summary().accessibilityLabel;
+  });
+  const triggerHint=computed(()=>{
+    const hint=summary().hint;
+    return android()?hint.replace(/跳过/g,'免'):hint;
+  });
   const isWarning=()=>summary().tone==='warning';
   const isLead=()=>summary().tone==='lead';
   const isMuted=()=>summary().tone==='muted';
@@ -329,16 +389,20 @@ export function ExecutionOptionsTrigger(p:{
     return {...base,right:Math.max(base.right,target-visualHeight()-base.left)};
   };
 
-  function triggerButton(onPress?:()=>void){
+  function triggerButton(press?:{onPressDown?:()=>void;onPressUp?:()=>void;onPress?:()=>void}){
+    const hideDescendants=android();
     return <Button
       testID="composer-options-trigger"
+      accessible={hideDescendants?true:undefined}
       expanded={open()}
       hasPopup
       accessibilityLabel={triggerA11yLabel()}
-      accessibilityHint={summary().hint}
-      tooltip={!open() && !hasLabel()?tooltip(summary().hint):undefined}
+      accessibilityHint={triggerHint()}
+      tooltip={!open() && !hasLabel()?tooltip(triggerHint()):undefined}
       hitSlop={triggerHitSlop()}
-      onPress={onPress}
+      onPressDown={press?.onPressDown}
+      onPressUp={press?.onPressUp}
+      onPress={press?.onPress}
       class={`group flex-row items-center rounded-lg shrink-0 ${focusRingClass}`}
       classList={{
         'gap-1 px-2':hasLabel(),
@@ -356,7 +420,11 @@ export function ExecutionOptionsTrigger(p:{
         maxWidth:p.embedded?'100%':undefined,
         borderRadius:p.embedded && !hasLabel()?visualHeight()/2:radius.md,flexShrink:0,...pressTransition()
       }}>
-      <View accessible={false} class="shrink-0">
+      <View
+        accessible={false}
+        importantForAccessibility={hideDescendants?'no-hide-descendants':undefined}
+        accessibilityElementsHidden={hideDescendants||undefined}
+        class="shrink-0">
         <If when={busy()} else={
           <If when={isWarning()} else={
             <If when={isLead()} else={
@@ -373,6 +441,9 @@ export function ExecutionOptionsTrigger(p:{
       </View>
       <If when={hasLabel()}>
         <Text
+          accessible={hideDescendants?false:undefined}
+          importantForAccessibility={hideDescendants?'no-hide-descendants':undefined}
+          accessibilityElementsHidden={hideDescendants||undefined}
           class={typeClass.caption+' font-medium'}
           classList={{
             'text-warning':isWarning(),
@@ -490,7 +561,7 @@ export function ExecutionOptionsTrigger(p:{
     </AppPopover>
   }>
     <>
-      {triggerButton(()=>{hapticSelection();setOpen(true);})}
+      {triggerButton(mobileTriggerPress)}
       <AppSheet
         side="bottom"
         surface="canvas"

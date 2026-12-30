@@ -137,7 +137,8 @@ export function CandidateActions(p:{repo:RepoStore;delivery:'merge'|null;touch:b
     if(!current)return {lead:null,leadItem:null,secondary:[],items:[]};
     const exec=current.executionState??current.state;
     const active=running();
-    const mergeLabel=skipFullVerificationOf(current)?'跳过验证并合并':'合并到分支';
+    const skipMergeLabel=platform.os==='android'?'免验证并合并':'跳过验证并合并';
+    const mergeLabel=skipFullVerificationOf(current)?skipMergeLabel:'合并到分支';
     if(exec==='building'){
       if(!active)return {lead:null,leadItem:null,secondary:[],items:[]};
       const label=active==='resume'

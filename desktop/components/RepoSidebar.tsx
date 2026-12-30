@@ -293,8 +293,9 @@ function SidebarSearchSnippet(p:{hit:SessionSearchHit;tokens:readonly string[];i
 }
 
 function MobileSessionRow(p:{label:string;hint:string;trailingStatus?:string;tone:SemanticTone;pulse?:boolean;dotTestID?:string;current:boolean;compact:boolean;disabled:boolean;searchHit?:SessionSearchHit;searchTokens?:readonly string[];onPressDown:()=>void;onPress:(e:PressEvent)=>void}){
+  const android=platform.os==='android';
   const statusClass=()=>p.tone==='danger'?'text-destructive font-medium':p.tone==='warning'?'text-warning font-medium':'text-muted-foreground';
-  return <View role="button" accessible focusable accessibilityLabel={sessionButtonLabel(p.label)} accessibilityHint={p.hint}
+  return <View role="button" accessible focusable accessibilityLabel={sessionButtonLabel(p.label)} accessibilityHint={sessionButtonLabel(p.hint)}
     accessibilityState={{selected:p.current}} disabled={p.disabled} onPressDown={p.onPressDown} onPress={p.onPress}
     class={sidebarListRowClass('session',{mobile:true,compact:p.compact,nested:true})}
     activeStyle={pressScale()}
@@ -303,7 +304,11 @@ function MobileSessionRow(p:{label:string;hint:string;trailingStatus?:string;ton
       ...(p.compact && p.current?{backgroundColor:color.surfaceSubtle,borderRadius:12}:{}),
       ...pressTransition()
     }}>
-    <View class="flex-1 gap-1" style={{minWidth:0}}>
+    <View
+      importantForAccessibility={android?'no-hide-descendants':undefined}
+      accessibilityElementsHidden={android||undefined}
+      class="flex-1 gap-1"
+      style={{minWidth:0}}>
       <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
         <View testID={p.dotTestID} class="shrink-0"><StatusDot tone={p.tone} pulse={p.pulse}/></View>
         <Text class="flex-1 text-foreground" style={{...typeScale.label,minWidth:0,flexShrink:1,fontWeight:p.current?600:500,numberOfLines:1,textOverflow:'ellipsis'}}>{p.label}</Text>
@@ -333,6 +338,7 @@ function MobileActiveSessionRow(p:{
   onPressDown:()=>void;
   onPress:(e:PressEvent)=>void;
 }){
+  const android=platform.os==='android';
   const statusClass=()=>{
     if(p.tone==='danger')return 'text-destructive font-medium';
     if(p.tone==='warning')return 'text-warning font-medium';
@@ -342,7 +348,7 @@ function MobileActiveSessionRow(p:{
   };
   return <View testID={p.testID} role="button" accessible focusable
     accessibilityLabel={sessionButtonLabel(p.label)}
-    accessibilityHint={p.repoName+'，'+p.hint}
+    accessibilityHint={sessionButtonLabel(p.repoName+'，'+p.hint)}
     accessibilityState={{selected:p.current}}
     disabled={p.disabled}
     onPressDown={p.onPressDown}
@@ -355,7 +361,11 @@ function MobileActiveSessionRow(p:{
       ...(p.current?{backgroundColor:color.selected}:{}),
       ...pressTransition()
     }}>
-    <View class="flex-1 gap-1" style={{minWidth:0}}>
+    <View
+      importantForAccessibility={android?'no-hide-descendants':undefined}
+      accessibilityElementsHidden={android||undefined}
+      class="flex-1 gap-1"
+      style={{minWidth:0}}>
       <View class={`flex-row items-center ${layoutSpace.inlineGap}`} style={{minWidth:0}}>
         <View testID={p.dotTestID} class="shrink-0">
           <StatusDot tone={p.tone} activity={p.activity}/>

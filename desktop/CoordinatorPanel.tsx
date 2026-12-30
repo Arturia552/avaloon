@@ -1300,7 +1300,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
               <If when={!skipFullVerification()} else={
                 <View class={cardActionRow}>
                   <CoordinatorAction repo={r} action="merge" variant="primary" size={p.compact()?'lg':'md'} fullWidth={p.compact()} centered touch={p.compact()}
-                    label="跳过验证并合并" disabled={mergeQuestionDisabled()}/>
+                    label={platform.os==='android'?'免验证并合并':'跳过验证并合并'} disabled={mergeQuestionDisabled()}/>
                 </View>
               }>
                 <AppInput keyboardType="ascii-capable" autoCorrect={false} spellCheck={false} accessibilityLabel="候选验证命令" placeholder="验证命令" value={testCommand()}
@@ -1310,7 +1310,7 @@ export function CoordinatorPanel(p:{repo:RepoStore;compact:()=>boolean;gutter:()
                     busy={r.actionBusy('test-and-merge')} busyLabel="正在验证并合并" disabled={r.busy() || mergeQuestionDisabled() || !testCommand().trim()}
                     onPress={()=>void r.sendCoordinator('test-and-merge',testCommand())}/>
                   <SkipVerificationAndMerge repo={r} candidate={q().mergeCandidate} touch={p.compact()}
-                    label="跳过验证并合并" disabled={mergeQuestionDisabled()}/>
+                    label={platform.os==='android'?'免验证并合并':'跳过验证并合并'} disabled={mergeQuestionDisabled()}/>
                 </View>
               </If>
             </If>
