@@ -618,7 +618,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         tools.push(json!({
             "name": "canvas_upsert",
             "description": format!(
-                "Create or update a session canvas by slug (markdown, code, svg, chart, mermaid, html, react, or vue). Enforces {} KiB max content, optimistic expectedVersion lock, SVG sanitization, OXC compile/import validation for react/vue, and max {} writes per attempt/turn.",
+                "Create or update a session canvas by slug (markdown, code, svg, chart, mermaid, html, react, or vue). Enforces {} KiB max content, optimistic expectedVersion lock, chart JSON validation, SVG sanitization, OXC compile/import validation for react/vue, and max {} writes per attempt/turn.",
                 avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
                 avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
             ),
@@ -649,7 +649,15 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
                     },
                     "content": {
                         "type": "string",
-                        "description": "Full UTF-8 canvas body (max 512 KiB). For kind='chart', pass valid declarative Plot JSON spec; for kind='html', pass a self-contained HTML document; for kind='react', pass a single-file React 19 TSX/JSX component with a default export (Tailwind v4 available; use bare npm imports like react, lucide-react, recharts, framer-motion, clsx, tailwind-merge; no relative local imports); for kind='vue', pass a single-file Vue 3 SFC (<template>, <script setup lang=\"ts\"> or <script>, optional <style>; Tailwind v4 available; use bare npm imports like vue, lucide-vue-next, @vueuse/core; no relative local imports)."
+                        "description": "Full UTF-8 canvas body (max 512 KiB). Format specs and hard sandbox limits by kind: \
+(1) markdown: GFM Markdown with math formulas (native rendered, no HTML/JS execution). \
+(2) code: standalone source code or config template (syntax highlighted via `language`, not executed). \
+(3) chart: custom declarative JSON spec (NOT Vega-Lite/Chart.js/ECharts; invalid specs fail with ERR_CANVAS_CHART_INVALID). Top-level object requires `chartType` ('bar'|'line'|'area'|'pie'|'sankey'|'treemap') and non-empty `data` array, plus optional `title`, `subtitle`, and `options` (`{stacked?: boolean, curve?: 'linear'|'natural'|'stepAfter', innerRadius?: number|'45%'}`). Per-type fields: bar/line/area use `xField` (default 'x'), `yField` (default 'y', finite number), optional `seriesField`; pie uses `labelField` (default 'label') and `valueField` (default 'value', positive number); sankey requires acyclic positive flows via node `data` (`labelField`, default 'name') + `links` (`[{source, target, value}]`, optional `sourceField`/`targetField`/`valueField`) or flat `data` (`[{source, target, value}]`); treemap uses `idField` (default 'id'), `parentField` (default 'parent'), `valueField` (default 'value', >=0), optional `labelField`. Minimal examples: bar `{\"chartType\":\"bar\",\"title\":\"Q1\",\"xField\":\"month\",\"yField\":\"rev\",\"seriesField\":\"region\",\"data\":[{\"month\":\"Jan\",\"rev\":120,\"region\":\"CN\"}],\"options\":{\"stacked\":false}}`; pie `{\"chartType\":\"pie\",\"labelField\":\"name\",\"valueField\":\"val\",\"data\":[{\"name\":\"A\",\"val\":60}],\"options\":{\"innerRadius\":\"45%\"}}`; sankey `{\"chartType\":\"sankey\",\"data\":[{\"name\":\"In\"},{\"name\":\"Out\"}],\"links\":[{\"source\":\"In\",\"target\":\"Out\",\"value\":10}]}`; treemap `{\"chartType\":\"treemap\",\"idField\":\"id\",\"parentField\":\"parent\",\"valueField\":\"size\",\"data\":[{\"id\":\"root\"},{\"id\":\"a\",\"parent\":\"root\",\"size\":40}]}`. \
+(4) svg: single-pass whitelist sanitizer strips `<script>`, `<foreignObject>`, `<iframe>`/`<object>`/`<embed>`/media/forms, SMIL animations (`<animate*>`/`<set>`), `on*` event attrs, `<!DOCTYPE>`/entities, external `href`/`xlink:href`, and non-local CSS `url()`/`@import` (only local `#id` fragments and raster `data:image/(png|jpeg|gif|webp);base64,...` on `<image>` allowed). \
+(5) mermaid: Mermaid diagram source rendered in a CDN-backed WebView (`cdn.jsdelivr.net`, `securityLevel: 'strict'`, 12s CDN load timeout, in-memory ephemeral storage, SVG render cache). \
+(6) html: self-contained HTML/CSS/JS document in a strict offline WebView (`connect-src 'none'`; NO external CDN, Tailwind CDN, network fetches, or frames; strips `<base>` and restricted `<meta http-equiv>`; ephemeral in-memory `localStorage`/`sessionStorage` only; `indexedDB`/`caches`/`document.cookie` disabled). Inline all CSS and JS. \
+(7) react: single-file React 19 TSX/JSX component compiled via OXC. MUST include a default export (`export default`, else ERR_CANVAS_COMPILE). CDN sandbox (`esm.sh`/`cdn.jsdelivr.net`, 12s timeout) with Tailwind CSS v4 and core import map (`react`, `react-dom/client`, `lucide-react`, `recharts`, `framer-motion`, `clsx`, `tailwind-merge`; other valid bare npm specifiers resolve via `esm.sh`). NO local relative/absolute imports (`./`, `../`, `/`) and NO dynamic expression `import(...)`. Ephemeral in-memory storage only (no persistent `indexedDB`/`caches`/`cookie`). \
+(8) vue: single-file Vue 3 SFC (`<template>`, `<script setup lang=\"ts\">` or `<script>`, optional `<style>`) compiled via OXC. Same CDN + Tailwind v4 + core map (`vue`, `lucide-vue-next`, `@vueuse/core`, `clsx`, `tailwind-merge`) + no relative/absolute/dynamic imports + ephemeral in-memory storage only. Hard limits: `<style scoped>` is NOT isolated (injected as global CSS with warning), CSS preprocessors (`scss`/`less`/etc.) are NOT precompiled, and bare generic `defineProps<T>()` without `withDefaults(defineProps<T>(), {...})` fails with ERR_CANVAS_COMPILE (use runtime object/array `defineProps` or `withDefaults`). Prefer `react` or `html` unless Vue is explicitly requested."
                     },
                     "changeNote": {
                         "type": "string",
@@ -676,7 +684,7 @@ pub(super) fn tool_definitions(record: &BoardTokenSpec) -> Vec<Value> {
         tools.push(json!({
             "name": "canvas_patch",
             "description": format!(
-                "Apply 1..={} atomic non-overlapping edits (exact oldText replacement or 1-based startLine/endLine range edit/insertion) to an existing session canvas. Prefer canvas_patch over canvas_upsert for targeted edits. Requires expectedVersion >= 1, enforces {} KiB max content, SVG sanitization, OXC compile/import validation for react/vue, and shares the max {} writes per attempt/turn quota with canvas_upsert.",
+                "Apply 1..={} atomic non-overlapping edits (exact oldText replacement or 1-based startLine/endLine range edit/insertion) to an existing session canvas. Prefer canvas_patch over canvas_upsert for targeted edits. Requires expectedVersion >= 1, enforces {} KiB max content, chart JSON validation, SVG sanitization, OXC compile/import validation for react/vue, and shares the max {} writes per attempt/turn quota with canvas_upsert.",
                 avaloon_canvas::CANVAS_MAX_PATCH_EDITS,
                 avaloon_canvas::CANVAS_MAX_CONTENT_BYTES / 1024,
                 avaloon_canvas::CANVAS_MAX_WRITES_PER_TURN
@@ -786,7 +794,10 @@ fn should_always_load(principal: &BoardPrincipal, tool_name: &str) -> bool {
         BoardPrincipal::Worker { .. } => {
             matches!(tool_name, "board_read" | "board_post" | "board_sleep")
         }
-        BoardPrincipal::NativeChat => matches!(tool_name, "canvas_upsert" | "canvas_patch"),
+        BoardPrincipal::NativeChat => matches!(
+            tool_name,
+            "canvas_list" | "canvas_read" | "canvas_upsert" | "canvas_patch"
+        ),
         BoardPrincipal::Observer { .. } => false,
     }
 }
@@ -1828,13 +1839,17 @@ fn exec_canvas_upsert(
         canvas::upsert_canvas(db, &record.root, &record.requirement, &input)
     });
     match write_result {
-        Ok(detail) => tool_ok(json!({
-            "canvas": detail.summary,
-            "version": detail.version,
-            "versions": detail.versions,
-            "writeCount": write_count,
-            "maxWritesPerTurn": max_writes,
-        })),
+        Ok(detail) => {
+            st.board_mcp
+                .record_canvas_write_id(&write_key, &detail.summary.id);
+            tool_ok(json!({
+                "canvas": detail.summary,
+                "version": detail.version,
+                "versions": detail.versions,
+                "writeCount": write_count,
+                "maxWritesPerTurn": max_writes,
+            }))
+        }
         Err(err) => {
             st.board_mcp.release_canvas_write(&write_key);
             Ok(tool_err(err.to_string()))
@@ -1907,17 +1922,21 @@ fn exec_canvas_patch(
         canvas::patch_canvas(db, &record.root, &record.requirement, &input)
     });
     match write_result {
-        Ok(patched) => tool_ok(json!({
-            "canvas": patched.detail.summary,
-            "version": patched.detail.version,
-            "previousVersion": patched.base_version,
-            "appliedEdits": patched.applied_edits,
-            "unchanged": !patched.changed,
-            "totalLines": patched.total_lines,
-            "versions": patched.detail.versions,
-            "writeCount": write_count,
-            "maxWritesPerTurn": max_writes,
-        })),
+        Ok(patched) => {
+            st.board_mcp
+                .record_canvas_write_id(&write_key, &patched.detail.summary.id);
+            tool_ok(json!({
+                "canvas": patched.detail.summary,
+                "version": patched.detail.version,
+                "previousVersion": patched.base_version,
+                "appliedEdits": patched.applied_edits,
+                "unchanged": !patched.changed,
+                "totalLines": patched.total_lines,
+                "versions": patched.detail.versions,
+                "writeCount": write_count,
+                "maxWritesPerTurn": max_writes,
+            }))
+        }
         Err(err) => {
             st.board_mcp.release_canvas_write(&write_key);
             Ok(tool_err(err.to_string()))

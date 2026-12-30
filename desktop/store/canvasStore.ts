@@ -5,6 +5,8 @@ import {
   type CanvasActionResponse,
   type CanvasCacheSvgResponse,
   type CanvasDetail,
+  type CanvasExportRepoRequest,
+  type CanvasExportRepoResponse,
   type CanvasInlineEditCancelRequest,
   type CanvasInlineEditCancelResponse,
   type CanvasInlineEditRequest,
@@ -16,7 +18,7 @@ import {
   type CanvasSummary,
   type CanvasTheme
 } from '../../shared/canvas';
-import {formatAccessError,isAbortError,type RequestFn} from '../../shared/request';
+import {errorCode,formatAccessError,isAbortError,type RequestFn} from '../../shared/request';
 import type {RepoSnapshot,StoreNotifyFn} from './repoTypes';
 
 const MAX_CANVAS_DETAIL_CACHE=32;
@@ -26,6 +28,13 @@ export type CanvasSaveInput=Omit<CanvasSaveRequest,'root'|'requirement'>;
 export type CanvasPatchInput=Omit<CanvasPatchRequest,'root'|'requirement'>;
 export type CanvasInlineEditInput=Omit<CanvasInlineEditRequest,'root'|'requirement'>;
 export type CanvasInlineEditCancelInput=Omit<CanvasInlineEditCancelRequest,'root'|'requirement'>;
+export type CanvasExportRepoInput=Omit<CanvasExportRepoRequest,'root'|'requirement'>;
+
+export type CanvasExportRepoResult=
+  | {status:'exported';response:CanvasExportRepoResponse}
+  | {status:'exists';message:string}
+  | {status:'error';message:string}
+  | {status:'cancelled'};
 
 export type CanvasStoreDeps={
   request:RequestFn;
@@ -96,6 +105,12 @@ function isInlineEditCancelledError(err:unknown):boolean{
   return msg.includes('ERR_CANVAS_INLINE_EDIT_CANCELLED');
 }
 
+function isExportExistsError(err:unknown):boolean{
+  if(errorCode(err)==='ERR_CANVAS_EXPORT_EXISTS')return true;
+  const msg=err instanceof Error && err.message?err.message:String(err??'');
+  return msg.includes('ERR_CANVAS_EXPORT_EXISTS');
+}
+
 type ActiveInlineEdit={
   ctrl:AbortController;
   root:string;
@@ -113,6 +128,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
   const listLoading=signal(false);
   const saving=signal(false);
   const acting=signal(false);
+  const exporting=signal(false);
   const inlineEditing=signal(false);
   const lastError=signal('');
 
@@ -575,6 +591,48 @@ export function createCanvasStore(deps:CanvasStoreDeps){
     }
   }
 
+  async function exportToRepo(input:CanvasExportRepoInput):Promise<CanvasExportRepoResult>{
+    const root=deps.activeRepo(),rid=deps.requirement();
+    const relativePath=input.relativePath.trim();
+    if(disposed || deps.isClosed() || !root || !rid || !input.canvasId || !relativePath || deps.disconnected()){
+      return {status:'cancelled'};
+    }
+    const ctrl=trackController();
+    exporting.set(true);
+    lastError.set('');
+    try{
+      const response=await deps.request<CanvasExportRepoResponse>(
+        CANVAS_ROUTES.exportRepo,
+        {
+          root,
+          requirement:rid,
+          canvasId:input.canvasId,
+          ...(input.version!==undefined?{version:input.version}:{}),
+          relativePath,
+          ...(input.overwrite!==undefined?{overwrite:input.overwrite}:{})
+        },
+        {signal:ctrl.signal}
+      );
+      if(disposed || deps.isClosed() || !response)return {status:'cancelled'};
+      void deps.refresh(root).catch(()=>{});
+      return {status:'exported',response};
+    }catch(e){
+      if(isAbortError(e) || disposed)return {status:'cancelled'};
+      if(isExportExistsError(e)){
+        const raw=formatAccessError(e,'目标文件已存在');
+        const message=raw.replace(/^ERR_CANVAS_EXPORT_EXISTS:\s*/,'').trim() || '目标文件已存在';
+        return {status:'exists',message};
+      }
+      const msg=formatAccessError(e,'写入仓库文件失败');
+      lastError.set(msg);
+      deps.notify?.(msg,'danger');
+      return {status:'error',message:msg};
+    }finally{
+      releaseController(ctrl);
+      if(!disposed)exporting.set(false);
+    }
+  }
+
   function clear(){
     const activeInlineEdits=[...inlineEditControllers.values()];
     inlineEditControllers.clear();
@@ -597,6 +655,7 @@ export function createCanvasStore(deps:CanvasStoreDeps){
       archivedLists.set({});
       loadingKeys.set({});
       detailErrors.set({});
+      exporting.set(false);
       inlineEditing.set(false);
       lastError.set('');
     });
@@ -623,9 +682,11 @@ export function createCanvasStore(deps:CanvasStoreDeps){
     cancelInlineEdit,
     runAction,
     cacheMermaidSvg,
+    exportToRepo,
     listLoading,
     saving,
     acting,
+    exporting,
     inlineEditing,
     lastError,
     clear,

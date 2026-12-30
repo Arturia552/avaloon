@@ -1,9 +1,9 @@
 import {
-  cleanup,Clipboard,computed,effect,Image,linkedSignal,platform,signal,Text,untracked,View,WebView,
+  batch,cleanup,Clipboard,computed,effect,Image,linkedSignal,platform,signal,Text,untracked,View,WebView,
   type JSX,type WebViewRef
 } from 'nsh';
 import {
-  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,canvasKindLabel,parseSandboxPostMessage,sanitizeSvg,
+  CANVAS_SANDBOX_HOST,CANVAS_SANDBOX_ORIGIN,SANDBOX_CDN_TIMEOUT_MS,canvasKindLabel,parseSandboxPostMessage,sanitizeSvg,
   supportsViewportSwitch,wrapHtmlSandbox,wrapMermaidSandbox,wrapReactSandbox,wrapVueSandbox,
   type CanvasTheme,type CanvasViewportMode,type SandboxCanvasProps
 } from '../../../shared/canvas';
@@ -95,9 +95,17 @@ function formatWebViewErrorMessage(e:{message?:string;code?:string}):string{
 export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   let disposed=false;
   let webViewRef:WebViewRef|undefined;
+  let loadTimeoutTimer:ReturnType<typeof setTimeout>|null=null;
   let lastReportedSvgKey='';
   let lastReportedCompileErrKey='';
   let lastDocTheme:CanvasTheme|null=null;
+
+  function clearLoadWatchdog(){
+    if(loadTimeoutTimer!==null){
+      clearTimeout(loadTimeoutTimer);
+      loadTimeoutTimer=null;
+    }
+  }
 
   const webViewAvailable=signal<boolean|null>(cachedWebViewAvailable);
   const localViewport=signal<CanvasViewportMode>(p.viewport??'desktop');
@@ -107,6 +115,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   const zoom=signal(1);
 
   const isAppKind=computed(()=>p.kind==='react' || p.kind==='vue');
+  const isCdnKind=computed(()=>p.kind==='react' || p.kind==='vue' || p.kind==='mermaid');
   const canSwitchViewport=computed(()=>supportsViewportSwitch(p.kind));
   const isMobileViewport=computed(()=>canSwitchViewport() && viewport()==='mobile');
   const renderSignature=computed(()=>isAppKind()
@@ -130,6 +139,11 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     void effectiveReload();
     return null;
   });
+  const loadTimedOut=linkedSignal<boolean>(()=>{
+    void renderSignature();
+    void effectiveReload();
+    return false;
+  });
   const loading=linkedSignal<boolean>(()=>{
     void renderSignature();
     void effectiveReload();
@@ -142,24 +156,34 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     naturalSvgSize.set(null);
   });
 
-  let prevExternalReload=untracked(()=>p.reloadKey??0);
-  effect(()=>{
-    const next=p.reloadKey??0;
-    if(next===prevExternalReload)return;
-    prevExternalReload=next;
+  function resetForReload(bumpInternal:boolean){
+    clearLoadWatchdog();
     if(p.kind==='mermaid'){
       bypassCacheKey.set(untracked(renderSignature));
       svgImageFailed.set(false);
     }
-    webViewError.set(null);
-    runtimeError.set(null);
-    loading.set(true);
+    batch(()=>{
+      webViewError.set(null);
+      runtimeError.set(null);
+      loadTimedOut.set(false);
+      loading.set(true);
+      if(bumpInternal)internalReload.update(n=>n+1);
+    });
+    if(bumpInternal)p.onReload?.();
     if(webViewRef){
       remounting.set(true);
       queueMicrotask(()=>{
         if(!disposed)remounting.set(false);
       });
     }
+  }
+
+  let prevExternalReload=untracked(()=>p.reloadKey??0);
+  effect(()=>{
+    const next=p.reloadKey??0;
+    if(next===prevExternalReload)return;
+    prevExternalReload=next;
+    resetForReload(false);
   });
 
   if(cachedWebViewAvailable===null){
@@ -170,6 +194,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   cleanup(()=>{
     disposed=true;
+    clearLoadWatchdog();
     webViewRef=undefined;
   });
 
@@ -229,7 +254,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
   });
 
   function syncAppTheme(theme:CanvasTheme){
-    if(disposed || !webViewRef || !untracked(isAppKind))return;
+    if(disposed || !webViewRef || !untracked(isAppKind) || untracked(loadTimedOut))return;
     try{
       webViewRef.postMessage(JSON.stringify({type:'avaloon_theme',theme}));
       lastDocTheme=theme;
@@ -250,21 +275,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   function triggerReload(){
     hapticSelection();
-    if(p.kind==='mermaid'){
-      bypassCacheKey.set(untracked(renderSignature));
-      svgImageFailed.set(false);
-    }
-    webViewError.set(null);
-    runtimeError.set(null);
-    loading.set(true);
-    internalReload.update(n=>n+1);
-    p.onReload?.();
-    if(webViewRef){
-      remounting.set(true);
-      queueMicrotask(()=>{
-        if(!disposed)remounting.set(false);
-      });
-    }
+    resetForReload(true);
   }
 
   function adjustZoom(delta:number){
@@ -291,12 +302,17 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     if(!msg)return;
     switch(msg.type){
       case 'ready':
-        loading.set(false);
+        clearLoadWatchdog();
+        batch(()=>{
+          loadTimedOut.set(false);
+          loading.set(false);
+        });
         if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
         return;
       case 'resize':
         return;
       case 'runtime_error':{
+        clearLoadWatchdog();
         loading.set(false);
         const loc=msg.line!==undefined?(msg.col!==undefined?` (L${msg.line}:${msg.col})`:` (L${msg.line})`):'';
         runtimeError.set(msg.message+loc);
@@ -309,7 +325,11 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
         return;
       case 'mermaid_svg':{
         if(p.kind!=='mermaid')return;
-        loading.set(false);
+        clearLoadWatchdog();
+        batch(()=>{
+          loadTimedOut.set(false);
+          loading.set(false);
+        });
         const sanitized=sanitizeSvg(msg.svg).svg.trim();
         if(!sanitized){
           const err='Mermaid 渲染生成的 SVG 经净化后为空';
@@ -332,16 +352,17 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
 
   function handleWebViewError(e:{message:string;code?:string}){
     if(disposed)return;
+    clearLoadWatchdog();
     loading.set(false);
     const msg=formatWebViewErrorMessage(e);
     webViewError.set(msg);
     p.onRuntimeError?.(msg);
   }
 
-  function FallbackCard(opt:{title:string;detail:string;canReload?:boolean}){
+  function FallbackCard(opt:{title:string;detail:string;canReload?:boolean;cardTestID?:string}){
     return <View testID="canvas-sandbox-fallback" class="flex-1 items-center justify-center p-6 bg-background"
       style={{minHeight:180,paddingBottom:space.xl+(p.bottomInset??0)}}>
-      <View class="w-full bg-card border border-border rounded-[12px] p-5 gap-3" style={{maxWidth:460}}>
+      <View testID={opt.cardTestID??'canvas-sandbox-fallback-card'} class="w-full bg-card border border-border rounded-[12px] p-5 gap-3" style={{maxWidth:460}}>
         <Text class={`${headingClass} text-foreground`}>{opt.title}</Text>
         <Text class={`${captionClass} text-muted-foreground`}>{opt.detail}</Text>
         <View class="flex-row items-center gap-2" style={{flexWrap:'wrap'}}>
@@ -366,6 +387,38 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
     if(!svg)return {width:680,height:420};
     return naturalSvgSize()??parseSvgIntrinsicSize(svg);
   });
+
+  const needsCdnWatchdog=computed(()=>{
+    if(!isCdnKind())return false;
+    if(!loading() || loadTimedOut())return false;
+    if(webViewAvailable()===false)return false;
+    if(webViewError() || compileError() || runtimeError())return false;
+    if(remounting() || !sandboxDocument())return false;
+    return true;
+  });
+
+  effect(()=>{
+    const expectedSig=renderSignature();
+    const expectedReload=effectiveReload();
+    clearLoadWatchdog();
+    if(!needsCdnWatchdog())return;
+    loadTimeoutTimer=setTimeout(()=>{
+      loadTimeoutTimer=null;
+      if(disposed)return;
+      if(untracked(renderSignature)!==expectedSig || untracked(effectiveReload)!==expectedReload)return;
+      if(!untracked(loading) || untracked(runtimeError) || untracked(webViewError) || untracked(compileError))return;
+      webViewRef=undefined;
+      batch(()=>{
+        loading.set(false);
+        loadTimedOut.set(true);
+      });
+    },SANDBOX_CDN_TIMEOUT_MS);
+    return clearLoadWatchdog;
+  });
+
+  function timeoutDetail():string{
+    return `${canvasKindLabel(p.kind)} 沙箱预览超过 12 秒未就绪，可能是当前处于弱网、离线或外网受限环境。该预览依赖 esm.sh 与 cdn.jsdelivr.net 加载运行时，请检查网络连接后点击「重新加载」，或「切到源码」查看原始内容。`;
+  }
 
   function preparingLabel():string{
     if(p.kind==='mermaid')return '正在准备 Mermaid 沙箱...';
@@ -396,7 +449,7 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
       onMessage={handleMessage}
       onLoad={()=>{
         if(!disposed){
-          loading.set(false);
+          if(!untracked(isCdnKind))loading.set(false);
           if(untracked(isAppKind))syncAppTheme(untracked(()=>p.theme));
         }
       }}
@@ -424,7 +477,9 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
             </Toolbar>
           </If>
           <If when={p.kind==='mermaid' && !cachedMermaidSvg()}>
-            <Text class={`${typeClass.caption} text-muted-foreground`}>Mermaid 渲染中</Text>
+            <Text class={`${typeClass.caption} text-muted-foreground`}>
+              {loadTimedOut()?'Mermaid 加载超时':(webViewError() || runtimeError()?'Mermaid 渲染失败':'Mermaid 渲染中')}
+            </Text>
           </If>
         </View>
         <Toolbar axis="horizontal" accessibilityLabel="沙箱预览操作" class="flex-row items-center gap-1" style={{flexShrink:0}}>
@@ -463,35 +518,42 @@ export function SandboxWebCanvasView(p:SandboxWebCanvasViewProps):JSX.Element{
       <If when={webViewAvailable()===false} else={
         <If when={webViewError()} else={
           <If when={compileError()} else={
-            <If when={!remounting() && !!sandboxDocument()} else={
-              <View class="flex-1 items-center justify-center gap-2 bg-background p-6"
-                style={{paddingBottom:space.xl+(p.bottomInset??0)}}>
-                <Spinner size={20} tone="primary"/>
-                <Text class={`${captionClass} text-muted-foreground`}>
-                  {preparingLabel()}
-                </Text>
-              </View>
-            }>
-              <View class={'flex-1 '+(isMobileViewport()?'items-center bg-background p-4':'bg-card')}
-                style={{minHeight:0,minWidth:0,flexDirection:'column',paddingBottom:(isMobileViewport()?space.lg:0)+(p.bottomInset??0)}}>
-                <View
-                  class={isMobileViewport()?'flex-1 bg-card border border-border overflow-hidden':'flex-1'}
-                  style={isMobileViewport()
-                    ? {width:MOBILE_VIEWPORT_WIDTH,maxWidth:'100%',minHeight:0,borderRadius:radius.dialog,boxShadow:softShadow()}
-                    : {width:'100%',minHeight:0,minWidth:0,flexDirection:'column'}}>
-                  <If when={p.kind==='html'} else={<SandboxWebView incognito={false}/>}>
-                    <SandboxWebView incognito={true}/>
+            <If when={loadTimedOut()} else={
+              <If when={!remounting() && !!sandboxDocument()} else={
+                <View class="flex-1 items-center justify-center gap-2 bg-background p-6"
+                  style={{paddingBottom:space.xl+(p.bottomInset??0)}}>
+                  <Spinner size={20} tone="primary"/>
+                  <Text class={`${captionClass} text-muted-foreground`}>
+                    {preparingLabel()}
+                  </Text>
+                </View>
+              }>
+                <View class={'flex-1 '+(isMobileViewport()?'items-center bg-background p-4':'bg-card')}
+                  style={{minHeight:0,minWidth:0,flexDirection:'column',paddingBottom:(isMobileViewport()?space.lg:0)+(p.bottomInset??0)}}>
+                  <View
+                    class={isMobileViewport()?'flex-1 bg-card border border-border overflow-hidden':'flex-1'}
+                    style={isMobileViewport()
+                      ? {width:MOBILE_VIEWPORT_WIDTH,maxWidth:'100%',minHeight:0,borderRadius:radius.dialog,boxShadow:softShadow()}
+                      : {width:'100%',minHeight:0,minWidth:0,flexDirection:'column'}}>
+                    <If when={p.kind==='html'} else={<SandboxWebView incognito={false}/>}>
+                      <SandboxWebView incognito={true}/>
+                    </If>
+                  </View>
+                  <If when={loading()}>
+                    <View class="px-3 py-1 bg-sidebar border-t border-border/60 flex-row items-center gap-2">
+                      <Spinner size={12} tone="primary"/>
+                      <Text class={`${typeClass.micro} text-muted-foreground`}>
+                        {loadingLabel()}
+                      </Text>
+                    </View>
                   </If>
                 </View>
-                <If when={loading()}>
-                  <View class="px-3 py-1 bg-sidebar border-t border-border/60 flex-row items-center gap-2">
-                    <Spinner size={12} tone="primary"/>
-                    <Text class={`${typeClass.micro} text-muted-foreground`}>
-                      {loadingLabel()}
-                    </Text>
-                  </View>
-                </If>
-              </View>
+              </If>
+            }>
+              <FallbackCard
+                cardTestID="canvas-sandbox-timeout"
+                title={`${canvasKindLabel(p.kind)} 沙箱加载超时`}
+                detail={timeoutDetail()}/>
             </If>
           }>
             {err=><FallbackCard title={`${canvasKindLabel(p.kind)} 编译失败`} detail={err()}/>}

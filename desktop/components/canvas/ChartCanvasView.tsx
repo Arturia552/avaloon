@@ -58,44 +58,47 @@ function resolveInnerRadius(options:Record<string,unknown>):number|`${number}%`{
   return '45%';
 }
 
-function pivotBarData(spec:NormalizedChartSpec):{rows:Record<string,unknown>[];seriesKeys:string[]}{
+export function pivotCartesianSeriesData(spec:NormalizedChartSpec):{rows:Record<string,unknown>[];seriesKeys:string[]}{
   const xField=spec.xField??'x';
   const yField=spec.yField??'y';
   const seriesField=spec.seriesField;
   if(!seriesField || spec.seriesNames.length<=1){
     return {rows:spec.data,seriesKeys:[yField]};
   }
-  const byCat=new Map<string,Record<string,unknown>>();
-  const ordered:Record<string,unknown>[]=[];
   const keys=spec.seriesNames.map((_,idx)=>`__s${idx}`);
   const seriesToKey=new Map(spec.seriesNames.map((name,idx)=>[name,keys[idx]]));
-  for(const row of spec.data){
-    const cat=String(row[xField]??'');
-    let target=byCat.get(cat);
-    if(!target){
-      target={[xField]:cat};
-      byCat.set(cat,target);
-      ordered.push(target);
+  const linear=spec.xScaleType==='linear';
+  const byX=new Map<number|string,Record<string,unknown>>();
+  if(!linear){
+    for(const cat of spec.xCategories){
+      if(!byX.has(cat))byX.set(cat,{[xField]:cat});
     }
-    const sKey=seriesToKey.get(String(row[seriesField]??''));
-    if(sKey && typeof row[yField]==='number')target[sKey]=row[yField];
   }
-  return {rows:ordered,seriesKeys:keys};
-}
-
-function groupRowsBySeries(spec:NormalizedChartSpec):Array<{name:string;rows:Record<string,unknown>[]}>{
-  const seriesField=spec.seriesField;
-  if(!seriesField || spec.seriesNames.length<=1){
-    return [{name:spec.yField??'数值',rows:spec.data}];
-  }
-  const groups=new Map<string,Record<string,unknown>[]>();
-  for(const name of spec.seriesNames)groups.set(name,[]);
   for(const row of spec.data){
-    const key=String(row[seriesField]??'');
-    const bucket=groups.get(key);
-    if(bucket)bucket.push(row);
+    const rawX=row[xField];
+    let xKey:number|string;
+    if(linear){
+      const xNum=typeof rawX==='number'?rawX:Number(rawX);
+      if(!Number.isFinite(xNum))continue;
+      xKey=Object.is(xNum,-0)?0:xNum;
+    }else{
+      const cat=String(rawX??'').trim();
+      if(!cat)continue;
+      xKey=cat;
+    }
+    let target=byX.get(xKey);
+    if(!target){
+      target={[xField]:xKey};
+      byX.set(xKey,target);
+    }
+    const sKey=seriesToKey.get(String(row[seriesField]??'').trim());
+    const yVal=row[yField];
+    if(sKey && typeof yVal==='number' && Number.isFinite(yVal))target[sKey]=yVal;
   }
-  return [...groups.entries()].filter(([,rows])=>rows.length>0).map(([name,rows])=>({name,rows}));
+  const rows=linear
+    ? [...byX.entries()].sort((a,b)=>(a[0] as number)-(b[0] as number)).map(([,row])=>row)
+    : [...byX.values()];
+  return {rows,seriesKeys:keys};
 }
 
 function ChartLegend(p:{names:string[];colors:string[]}){
@@ -126,17 +129,15 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
     range:palette()
   }));
 
-  const barPivot=computed(()=>spec().chartType==='bar'?pivotBarData(spec()):{rows:spec().data,seriesKeys:[]});
-  const lineGroups=computed(()=>spec().chartType==='line' || spec().chartType==='area'?groupRowsBySeries(spec()):[]);
+  const stacked=()=>Boolean(spec().options.stacked);
+  const curve=()=>resolveCurve(spec().options);
+  const showCartesian=()=>spec().chartType==='bar' || spec().chartType==='line' || spec().chartType==='area';
+  const isMultiSeriesCartesian=computed(()=>showCartesian() && !!spec().seriesField && spec().seriesNames.length>1);
+  const cartesianPivot=computed(()=>showCartesian()
+    ? pivotCartesianSeriesData(spec())
+    : {rows:spec().data,seriesKeys:[]});
 
-  const plotData=computed(()=>{
-    const s=spec();
-    if(s.chartType==='bar')return barPivot().rows;
-    if((s.chartType==='line' || s.chartType==='area') && lineGroups().length>1){
-      return lineGroups()[0]?.rows??s.data;
-    }
-    return s.data;
-  });
+  const plotData=computed(()=>showCartesian()?cartesianPivot().rows:spec().data);
 
   const hoveredRow=computed(()=>{
     const idx=hovered();
@@ -158,33 +159,24 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
     return undefined;
   });
 
-  const stacked=()=>Boolean(spec().options.stacked);
-  const curve=()=>resolveCurve(spec().options);
-  const showCartesian=()=>spec().chartType==='bar' || spec().chartType==='line' || spec().chartType==='area';
-
   function formatRowTooltip(row:Record<string,unknown>):{title:string;lines:string[]}{
     const s=spec();
-    if(s.chartType==='bar'){
+    if(s.chartType==='bar' || s.chartType==='line' || s.chartType==='area'){
       const xField=s.xField??'x';
-      const title=String(row[xField]??'');
+      const xText=String(row[xField]??'');
       if(s.seriesField && s.seriesNames.length>1){
         const lines=s.seriesNames.map((name,idx)=>{
           const v=row[`__s${idx}`];
-          return `${name}：${typeof v==='number'?formatNum(v):'-'}`;
+          return `${name}：${typeof v==='number' && Number.isFinite(v)?formatNum(v):'-'}`;
         });
-        return {title,lines};
+        return {title:xText,lines};
       }
       const yField=s.yField??'y';
       const val=row[yField];
-      return {title,lines:[`${yField}：${typeof val==='number'?formatNum(val):String(val??'-')}`]};
-    }
-    if(s.chartType==='line' || s.chartType==='area'){
-      const xField=s.xField??'x';
-      const yField=s.yField??'y';
-      const val=row[yField];
-      const prefix=s.seriesField && row[s.seriesField]?`${String(row[s.seriesField])} · `:'';
+      const seriesLabel=s.seriesField?String(row[s.seriesField]??'').trim():'';
+      const prefix=(s.chartType==='line' || s.chartType==='area') && seriesLabel?`${seriesLabel} · `:'';
       return {
-        title:prefix+String(row[xField]??''),
+        title:prefix+xText,
         lines:[`${yField}：${typeof val==='number'?formatNum(val):String(val??'-')}`]
       };
     }
@@ -219,7 +211,7 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
         testID={`canvas-chart-plot-${spec().chartType}`}
         data={plotData()}
         x={spec().xScaleType==='linear'?(spec().xField??null):null}
-        y={showCartesian() && !(spec().chartType==='bar' && spec().seriesNames.length>1)?(spec().yField??null):null}
+        y={showCartesian() && !isMultiSeriesCartesian()?(spec().yField??null):null}
         xScale={xScale()}
         yScale={yScale()}
         colorScale={ordinalScale()}
@@ -268,10 +260,10 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
         </If>
 
         <If when={spec().chartType==='bar'}>
-          <Each of={barPivot().seriesKeys} key="index">
+          <Each of={cartesianPivot().seriesKeys} key="index">
             {(seriesKey,idx)=><Bar
               value={seriesKey()}
-              stack={stacked() && barPivot().seriesKeys.length>1?'all':undefined}
+              stack={stacked() && cartesianPivot().seriesKeys.length>1?'all':undefined}
               cornerRadii={{topLeft:4,topRight:4}}
               inactiveOpacity={0.35}
               style={{fill:palette()[idx()%palette().length]}}/>}
@@ -279,24 +271,22 @@ function RenderedPlot(p:{spec:NormalizedChartSpec;compact:boolean}){
         </If>
 
         <If when={spec().chartType==='line'}>
-          <Each of={lineGroups()} key="index">
-            {(group,idx)=><Line
-              data={lineGroups().length>1?group().rows:undefined}
+          <Each of={cartesianPivot().seriesKeys} key="index">
+            {(seriesKey,idx)=><Line
               x={spec().xScaleType==='linear'?(spec().xField??undefined):undefined}
-              y={spec().yField??'y'}
+              y={seriesKey()}
               curve={curve()}
-              dot={group().rows.length<=24}
+              dot={cartesianPivot().rows.length<=24}
               dotClass="w-1.5 h-1.5 rounded-full bg-card border-2 border-primary"
               style={{stroke:palette()[idx()%palette().length],strokeWidth:2}}/>}
           </Each>
         </If>
 
         <If when={spec().chartType==='area'}>
-          <Each of={lineGroups()} key="index">
-            {(group,idx)=><Area
-              data={lineGroups().length>1?group().rows:undefined}
+          <Each of={cartesianPivot().seriesKeys} key="index">
+            {(seriesKey,idx)=><Area
               x={spec().xScaleType==='linear'?(spec().xField??undefined):undefined}
-              y1={spec().yField??'y'}
+              y1={seriesKey()}
               curve={curve()}
               style={{
                 fill:withAlpha(palette()[idx()%palette().length],0.22),

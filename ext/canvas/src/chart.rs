@@ -677,3 +677,22 @@ pub fn prepare_chart_spec(raw_json: &str) -> PreparedChartSpec {
         },
     }
 }
+
+/// Validates a declarative chart JSON specification by reusing [`prepare_chart_spec`].
+///
+/// # Errors
+/// Returns an `ERR_CANVAS_CHART_INVALID:`-prefixed error when `source` cannot be parsed or
+/// normalized into a renderable chart specification.
+pub fn validate_chart_canvas(source: &str) -> anyhow::Result<()> {
+    let prepared = prepare_chart_spec(source);
+    if !prepared.ok {
+        let detail = prepared
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|msg| !msg.is_empty())
+            .unwrap_or("图表 JSON 规范无效");
+        anyhow::bail!("ERR_CANVAS_CHART_INVALID: {detail}");
+    }
+    Ok(())
+}

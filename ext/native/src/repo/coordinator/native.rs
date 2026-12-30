@@ -56,9 +56,10 @@ const NATIVE_TITLE_MAX_CHARS: usize = 80;
 const NATIVE_RECALL_HINT: &str = "提示：以上为结构化交接胶囊；如需查看胶囊水印前或被截断的历史对话、公告板帖子、验证/时间线日志或仓库记忆原文，可调用 context_search 检索并用 context_read 分页读取。";
 const NATIVE_READONLY_SYSTEM_PROMPT: &str = "\
 当前处于自动对话通道，请直接用自然语言清晰作答。\n\
-严格约束：严禁修改工作区任何文件，严禁执行写入、暂存、提交、切换分支或更改环境状态的命令；仅可只读查阅仓库、记忆与历史上下文，或通过画布工具（canvas_list / canvas_read / canvas_patch / canvas_upsert）读写会话画布（支持 markdown/code/svg/chart/mermaid/html/react/vue 八类）。\n\
-读写已有画布时：大画布优先用 canvas_read 传 startLine/endLine 按行读取；局部修改优先用 canvas_patch（传 expectedVersion），仅新建或整体重写时用 canvas_upsert。\n\
-当已通过 canvas_upsert 或 canvas_patch 将大段内容（如 SVG/HTML/React/Vue/Mermaid/长代码）写入画布时，回复正文只需简明概述设计要点或变更摘要并引导查看画布，除非用户明确要求，不要在正文重复粘贴完整源码。\n\
+严格约束：严禁修改工作区任何文件，严禁执行写入、暂存、提交、切换分支或更改环境状态的命令；仅可只读查阅仓库、记忆与历史上下文，或通过已常驻的画布工具（canvas_list / canvas_read / canvas_patch / canvas_upsert）读写会话画布（markdown/code/svg/chart/mermaid/html/react/vue）。\n\
+建画布门槛：独立交互原型、数据图表、长篇需迭代文档、复杂 SVG/Mermaid 或独立长代码模板使用画布；<=10 行短示例、普通问答解释、一次性排查命令以及直接修改仓库落盘的代码不用画布。\n\
+操作规范：大画布优先用 canvas_read 传 startLine/endLine 按行切片；局部修改已有画布优先用 canvas_patch（强制传 expectedVersion），仅新建或整体重写时用 canvas_upsert（按稳定 slug，单版本上限 512 KiB，二者共享每轮最多写入 6 次配额）；格式规范与沙箱硬边界以 canvas_upsert 参数说明为准。\n\
+写入画布后，回复正文仅做简要说明或变更摘要并引导查看画布，除非用户明确要求，不要在正文重复贴完整源码。\n\
 若用户诉求实际需要修改代码、修 Bug、规划或执行开发任务，请先给出分析思路并提示用户明确下达修改/执行指令（下一轮将自动切入任务编排）。";
 
 fn is_image_attachment(attachment: &Value) -> bool {
@@ -226,11 +227,189 @@ fn record_full_native_repo_memory(session: &mut Session, slice: &memory::MemoryC
     session.native_repo_memory_tracked = true;
 }
 
-fn prepend_native_repo_memory_supplement(supplement: Option<String>, prompt: String) -> String {
-    match supplement {
-        Some(block) if prompt.is_empty() => block,
-        Some(block) => format!("{block}\n\n{prompt}"),
-        None => prompt,
+fn prepend_native_supplements<'a>(
+    supplements: impl IntoIterator<Item = Option<&'a str>>,
+    prompt: String,
+) -> String {
+    let mut parts: Vec<&str> = supplements
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return prompt;
+    }
+    if !prompt.is_empty() {
+        parts.push(&prompt);
+    }
+    parts.join("\n\n")
+}
+
+fn native_canvas_digest(item: &canvas::CanvasSummary) -> String {
+    let summary = json!({
+        "id": item.id,
+        "slug": item.slug,
+        "title": truncate_chars_counted(item.title.trim(), 120).0,
+        "kind": item.kind,
+        "language": item
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        "currentVersion": item.current_version,
+        "pinned": item.pinned,
+    });
+    crate::state::json_hash(&summary).expect("canvas index summary is serializable")
+}
+
+fn diff_native_canvases<'a>(
+    session: &Session,
+    canvases: &'a [canvas::CanvasSummary],
+) -> (Vec<&'a canvas::CanvasSummary>, Vec<String>, Vec<(String, String)>) {
+    let slice = &canvases[..canvases.len().min(NATIVE_CANVAS_INDEX_MAX_ITEMS)];
+    let mut delta_items = Vec::new();
+    let mut updates = Vec::new();
+    let mut present = if session.native_canvases_tracked {
+        std::collections::HashSet::with_capacity(slice.len())
+    } else {
+        std::collections::HashSet::new()
+    };
+    for item in slice {
+        if session.native_canvases_tracked {
+            present.insert(item.id.as_str());
+        }
+        let hash = native_canvas_digest(item);
+        if !session.native_canvases_tracked
+            || session
+                .native_canvases
+                .get(&item.id)
+                .is_none_or(|old| *old != hash)
+        {
+            delta_items.push(item);
+            updates.push((item.id.clone(), hash));
+        }
+    }
+    let removed_ids = if session.native_canvases_tracked {
+        session
+            .native_canvases
+            .keys()
+            .filter(|id| !present.contains(id.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (delta_items, removed_ids, updates)
+}
+
+fn format_native_canvas_supplement(
+    changed: &[&canvas::CanvasSummary],
+    removed_ids: &[String],
+) -> Option<String> {
+    if changed.is_empty() && removed_ids.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "补充会话画布变更（本轮新增、版本更新或状态变化的活跃画布索引，不含正文）：",
+    );
+    for item in changed {
+        out.push('\n');
+        out.push_str(&format_canvas_index_line(item));
+    }
+    if !removed_ids.is_empty() {
+        let _ = write!(out, "\n已归档或删除画布 ID：{}", removed_ids.join(", "));
+    }
+    Some(out)
+}
+
+fn apply_native_canvas_updates(
+    session: &mut Session,
+    updates: Vec<(String, String)>,
+    removed_ids: &[String],
+) {
+    for id in removed_ids {
+        session.native_canvases.remove(id);
+    }
+    for (id, hash) in updates {
+        session.native_canvases.insert(id, hash);
+    }
+    session.native_canvases_tracked = true;
+}
+
+struct NativeResumeSupplements {
+    mem_supplement: Option<String>,
+    mem_updates: Vec<(String, String)>,
+    canvas_supplement: Option<String>,
+    canvas_updates: Vec<(String, String)>,
+    removed_canvas_ids: Vec<String>,
+}
+
+impl NativeResumeSupplements {
+    fn plan(
+        session: &Session,
+        repo_memory: &memory::MemoryContextSlice,
+        active_canvases: &[canvas::CanvasSummary],
+    ) -> Self {
+        let (delta_items, mem_updates) = diff_native_repo_memory(session, repo_memory);
+        let mem_supplement = format_native_repo_memory_supplement(&delta_items);
+        let (changed_canvases, removed_canvas_ids, canvas_updates) =
+            diff_native_canvases(session, active_canvases);
+        let canvas_supplement =
+            format_native_canvas_supplement(&changed_canvases, &removed_canvas_ids);
+        Self {
+            mem_supplement,
+            mem_updates,
+            canvas_supplement,
+            canvas_updates,
+            removed_canvas_ids,
+        }
+    }
+
+    fn prepend_all(&self, prompt: String) -> String {
+        prepend_native_supplements(
+            [
+                self.mem_supplement.as_deref(),
+                self.canvas_supplement.as_deref(),
+            ],
+            prompt,
+        )
+    }
+
+    fn apply_all(self, session: &mut Session) {
+        apply_native_repo_memory_updates(session, self.mem_updates);
+        apply_native_canvas_updates(session, self.canvas_updates, &self.removed_canvas_ids);
+    }
+
+    fn apply_canvases(self, session: &mut Session) {
+        apply_native_canvas_updates(session, self.canvas_updates, &self.removed_canvas_ids);
+    }
+}
+
+fn record_full_native_canvases(session: &mut Session, canvases: &[canvas::CanvasSummary]) {
+    session.native_canvases.clear();
+    for item in canvases.iter().take(NATIVE_CANVAS_INDEX_MAX_ITEMS) {
+        session
+            .native_canvases
+            .insert(item.id.clone(), native_canvas_digest(item));
+    }
+    session.native_canvases_tracked = true;
+}
+
+fn record_written_native_canvases(
+    session: &mut Session,
+    canvases: &[canvas::CanvasSummary],
+    written_ids: &[String],
+) {
+    if written_ids.is_empty() || !session.native_canvases_tracked {
+        return;
+    }
+    let written: std::collections::HashSet<&str> = written_ids.iter().map(String::as_str).collect();
+    for item in canvases.iter().take(NATIVE_CANVAS_INDEX_MAX_ITEMS) {
+        if written.contains(item.id.as_str()) {
+            session
+                .native_canvases
+                .insert(item.id.clone(), native_canvas_digest(item));
+        }
     }
 }
 
@@ -238,9 +417,7 @@ fn format_native_canvas_index(canvases: &[canvas::CanvasSummary]) -> Option<Stri
     if canvases.is_empty() {
         return None;
     }
-    let mut out = String::from(
-        "当前会话活跃画布索引（最多 16 条，原生对话与编排模式共享，不含正文；大画布可调用 canvas_read 按行读取、canvas_list 查看全部，局部修改优先用 canvas_patch，仅新建或整体重写用 canvas_upsert）：",
-    );
+    let mut out = String::from("当前会话活跃画布索引（最多 16 条，仅作只读上下文，不含正文）：");
     for item in canvases.iter().take(NATIVE_CANVAS_INDEX_MAX_ITEMS) {
         out.push('\n');
         out.push_str(&format_canvas_index_line(item));
@@ -540,7 +717,7 @@ pub(super) fn build_native_fallback_prompt_with_canvases(
     current_prompt: String,
     compact: bool,
 ) -> (String, bool) {
-    let (prompt, history, _) = build_native_fallback_prompt_full(
+    let (prompt, history, _, _) = build_native_fallback_prompt_full(
         repo_memory,
         active_canvases,
         None,
@@ -570,7 +747,7 @@ fn build_native_fallback_prompt_full(
     current_prompt: String,
     compact: bool,
     mut remaining: u64,
-) -> (String, bool, bool) {
+) -> (String, bool, bool, bool) {
     let wm_message_id = session_capsule.map_or(0, |rec| rec.watermarks.message_id);
     let wm_timeline_id = session_capsule.map_or(0, |rec| rec.watermarks.timeline_id);
     if wm_message_id > 0 {
@@ -662,6 +839,7 @@ fn build_native_fallback_prompt_full(
     let has_history = has_history || anchor_block.is_some();
     let canvases = format_native_canvas_index(active_canvases).filter(fits);
     let sent_memory = memory.is_some();
+    let sent_canvases = canvases.is_some();
     let current = (!current_prompt.is_empty()).then_some(current_prompt);
     let sections = [
         memory,
@@ -678,7 +856,7 @@ fn build_native_fallback_prompt_full(
         .flatten()
         .collect::<Vec<_>>()
         .join("\n\n");
-    (prompt, has_history, sent_memory)
+    (prompt, has_history, sent_memory, sent_canvases)
 }
 
 fn native_direct_title(db: &Connection, session_id: &str) -> Result<Option<String>> {
@@ -1188,6 +1366,7 @@ impl Analysis {
                     let root_commit = root.clone();
                     let session_commit = session.clone();
                     let cancel_commit = cancel.clone();
+                    let board_token_commit = board_token.clone();
                     let turn_lead_provider = turn_lead.provider.clone();
                     let (decision, mut provider_session) =
                         tokio::task::spawn_blocking(move || -> Result<(TurnCommitDecision, Session)> {
@@ -1248,6 +1427,17 @@ impl Analysis {
                                         insert_interrupted_reply(db, &r, partial_reply)?
                                     }
                                 };
+                                let written_canvas_ids = st_commit
+                                    .board_mcp
+                                    .take_canvas_writes_for_token(&board_token_commit);
+                                if let Some(msg_id) = reply_message_id {
+                                    canvas::bind_canvases_source_message(
+                                        db,
+                                        &session_commit,
+                                        &written_canvas_ids,
+                                        msg_id,
+                                    )?;
+                                }
                                 db.execute(
                                     "UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
                                      WHERE id=? AND analysis_state='running'",
@@ -1295,6 +1485,20 @@ impl Analysis {
                                         .map(|thread| (turn_lead.provider.clone(), thread));
                                     removed.or(fallback)
                                 } else {
+                                    if provider_session.native_canvases_tracked
+                                        && !written_canvas_ids.is_empty()
+                                    {
+                                        let latest_canvases = canvas::list_active_index_for_prompt(
+                                            db,
+                                            &session_commit,
+                                            NATIVE_CANVAS_INDEX_MAX_ITEMS,
+                                        )?;
+                                        record_written_native_canvases(
+                                            &mut provider_session,
+                                            &latest_canvases,
+                                            &written_canvas_ids,
+                                        );
+                                    }
                                     provider_session.commit_native_turn(
                                         db,
                                         &session_commit,
@@ -1576,37 +1780,37 @@ impl Analysis {
                                             &session_prep,
                                             next_source,
                                         )?;
-                                        let (next_prompt, next_memory_updates) =
+                                        let (next_prompt, next_supplements) =
                                             if provider_session.thread.is_some() {
-                                                let recalled = st_prep.read(|db| {
-                                                    let mut recall_query =
-                                                        memory::MemoryRecallQuery::default();
-                                                    recall_query
-                                                        .push_text(&next_prepared.raw_content);
-                                                    memory::relevant_memories_for_context(
-                                                        db,
-                                                        &root_prep,
-                                                        &recall_query,
-                                                        NATIVE_REPO_MEMORY_MAX_ITEMS,
-                                                        NATIVE_REPO_MEMORY_MAX_CHARS,
-                                                    )
-                                                })?;
-                                                let (delta_items, updates) =
-                                                    diff_native_repo_memory(
-                                                        &provider_session,
-                                                        &recalled,
-                                                    );
-                                                let supplement =
-                                                    format_native_repo_memory_supplement(
-                                                        &delta_items,
-                                                    );
-                                                (
-                                                    prepend_native_repo_memory_supplement(
-                                                        supplement,
-                                                        next_prepared.prompt,
-                                                    ),
-                                                    Some(updates),
-                                                )
+                                                let (recalled, active_canvases) =
+                                                    st_prep.read(|db| {
+                                                        let mut recall_query =
+                                                            memory::MemoryRecallQuery::default();
+                                                        recall_query
+                                                            .push_text(&next_prepared.raw_content);
+                                                        let recalled =
+                                                            memory::relevant_memories_for_context(
+                                                                db,
+                                                                &root_prep,
+                                                                &recall_query,
+                                                                NATIVE_REPO_MEMORY_MAX_ITEMS,
+                                                                NATIVE_REPO_MEMORY_MAX_CHARS,
+                                                            )?;
+                                                        let active_canvases =
+                                                            canvas::list_active_index_for_prompt(
+                                                                db,
+                                                                &session_prep,
+                                                                NATIVE_CANVAS_INDEX_MAX_ITEMS,
+                                                            )?;
+                                                        Ok((recalled, active_canvases))
+                                                    })?;
+                                                let plan = NativeResumeSupplements::plan(
+                                                    &provider_session,
+                                                    &recalled,
+                                                    &active_canvases,
+                                                );
+                                                let prompt = plan.prepend_all(next_prepared.prompt);
+                                                (prompt, Some(plan))
                                             } else {
                                                 (next_prepared.prompt, None)
                                             };
@@ -1626,11 +1830,8 @@ impl Analysis {
                                                 provider_session,
                                             ));
                                         }
-                                        if let Some(updates) = next_memory_updates {
-                                            apply_native_repo_memory_updates(
-                                                &mut provider_session,
-                                                updates,
-                                            );
+                                        if let Some(plan) = next_supplements {
+                                            plan.apply_all(&mut provider_session);
                                         }
                                         if provider_session.thread.is_some() {
                                             st_prep.write_silent(|db| {
@@ -2009,8 +2210,7 @@ impl Analysis {
             let wm_tl_id = session_capsule
                 .as_ref()
                 .map_or(0, |rec| rec.watermarks.timeline_id);
-            let (history, completed_tasks, repo_memory, active_canvases) =
-                if session.thread.is_none() {
+            let (history, completed_tasks) = if session.thread.is_none() {
                 let latest_lead_id: Option<i64> = db
                     .query_row(
                         "SELECT id FROM messages
@@ -2067,42 +2267,31 @@ impl Analysis {
                      ORDER BY summary_id ASC, ordinal ASC, task_rowid ASC",
                     params![s, NATIVE_COMPLETED_TASKS_LIMIT as i64, wm_tl_id],
                 )?;
-                let (mem_items, mem_chars) = if compact {
-                    (
-                        NATIVE_COMPACT_REPO_MEMORY_MAX_ITEMS,
-                        NATIVE_COMPACT_REPO_MEMORY_MAX_CHARS,
-                    )
-                } else {
-                    (NATIVE_REPO_MEMORY_MAX_ITEMS, NATIVE_REPO_MEMORY_MAX_CHARS)
-                };
-                let mut recall_query = memory::MemoryRecallQuery::default();
-                if let Some(content) = current_message["content"].as_str() {
-                    recall_query.push_text(content);
-                }
-                let repo_memory = memory::relevant_memories_for_context(
-                    db,
-                    &self.root,
-                    &recall_query,
-                    mem_items,
-                    mem_chars,
-                )?;
-                let active_canvases =
-                    canvas::list_active_index_for_prompt(db, s, NATIVE_CANVAS_INDEX_MAX_ITEMS)?;
-                (history, completed_tasks, repo_memory, active_canvases)
+                (history, completed_tasks)
             } else {
-                let mut recall_query = memory::MemoryRecallQuery::default();
-                if let Some(content) = current_message["content"].as_str() {
-                    recall_query.push_text(content);
-                }
-                let repo_memory = memory::relevant_memories_for_context(
-                    db,
-                    &self.root,
-                    &recall_query,
-                    NATIVE_REPO_MEMORY_MAX_ITEMS,
-                    NATIVE_REPO_MEMORY_MAX_CHARS,
-                )?;
-                (Vec::new(), Vec::new(), repo_memory, Vec::new())
+                (Vec::new(), Vec::new())
             };
+            let (mem_items, mem_chars) = if session.thread.is_none() && compact {
+                (
+                    NATIVE_COMPACT_REPO_MEMORY_MAX_ITEMS,
+                    NATIVE_COMPACT_REPO_MEMORY_MAX_CHARS,
+                )
+            } else {
+                (NATIVE_REPO_MEMORY_MAX_ITEMS, NATIVE_REPO_MEMORY_MAX_CHARS)
+            };
+            let mut recall_query = memory::MemoryRecallQuery::default();
+            if let Some(content) = current_message["content"].as_str() {
+                recall_query.push_text(content);
+            }
+            let repo_memory = memory::relevant_memories_for_context(
+                db,
+                &self.root,
+                &recall_query,
+                mem_items,
+                mem_chars,
+            )?;
+            let active_canvases =
+                canvas::list_active_index_for_prompt(db, s, NATIVE_CANVAS_INDEX_MAX_ITEMS)?;
             Ok((
                 session_row,
                 lead,
@@ -2130,9 +2319,8 @@ impl Analysis {
             .then_some(NATIVE_READONLY_SYSTEM_PROMPT);
         let estimate = |prompt: &str| request_tokens(&lead.provider, system, prompt, None, &images);
         let (prompt, sync_mode) = if session.thread.is_some() {
-            let (delta_items, updates) = diff_native_repo_memory(&session, &repo_memory);
-            let supplement = format_native_repo_memory_supplement(&delta_items);
-            let resumed = prepend_native_repo_memory_supplement(supplement, current_prompt.clone());
+            let plan = NativeResumeSupplements::plan(&session, &repo_memory, &active_canvases);
+            let resumed = plan.prepend_all(current_prompt.clone());
             let tokens = estimate(&resumed);
             if window.should_rebuild(tokens) {
                 let allow_llm_extract = session.allows_hot_capsule_extract(crate::state::now());
@@ -2168,8 +2356,19 @@ impl Analysis {
                 })));
             }
             if tokens <= budget.0 {
-                apply_native_repo_memory_updates(&mut session, updates);
+                plan.apply_all(&mut session);
                 (resumed, "resume")
+            } else if plan.mem_supplement.is_some() && plan.canvas_supplement.is_some() {
+                let with_canvases = prepend_native_supplements(
+                    [plan.canvas_supplement.as_deref()],
+                    current_prompt.clone(),
+                );
+                if estimate(&with_canvases) <= budget.0 {
+                    plan.apply_canvases(&mut session);
+                    (with_canvases, "resume")
+                } else {
+                    (current_prompt, "resume")
+                }
             } else {
                 (current_prompt, "resume")
             }
@@ -2201,23 +2400,28 @@ impl Analysis {
                 None
             };
             let remaining = budget.0.saturating_sub(estimate(&current_prompt));
-            let (prompt, has_history, sent_memory) = build_native_fallback_prompt_full(
-                &repo_memory,
-                &active_canvases,
-                workspace_anchor.as_deref(),
-                session_capsule.as_ref(),
-                &key_constraints,
-                history,
-                &completed_tasks,
-                current_prompt,
-                compact,
-                remaining,
-            );
+            let (prompt, has_history, sent_memory, sent_canvases) =
+                build_native_fallback_prompt_full(
+                    &repo_memory,
+                    &active_canvases,
+                    workspace_anchor.as_deref(),
+                    session_capsule.as_ref(),
+                    &key_constraints,
+                    history,
+                    &completed_tasks,
+                    current_prompt,
+                    compact,
+                    remaining,
+                );
             if sent_memory {
                 record_full_native_repo_memory(&mut session, &repo_memory);
             } else {
                 session.native_repo_memory_tracked = true;
             }
+            record_full_native_canvases(
+                &mut session,
+                if sent_canvases { &active_canvases } else { &[] },
+            );
             (prompt, if has_history { "fallback" } else { "direct" })
         };
         budget.check(estimate(&prompt))?;

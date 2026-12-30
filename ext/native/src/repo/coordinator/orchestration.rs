@@ -3,7 +3,7 @@
 use super::{
     Analysis, CandidateAction, ControlInterruptGuard, Decision, HotCapsulePlan, Intent,
     PreTurnInterruptAction, PreTurnThreadPolicy, PrepareStep, Prepared, PreparedMode, RunOutcome,
-    ScheduleDependencyConflicts, analysis_session, board, candidate, cleanup,
+    ScheduleDependencyConflicts, analysis_session, board, candidate, canvas, cleanup,
     close_native_analysis_preserving_direct, insert_interrupted_reply, log_agent_event,
     native_queue, promote_interrupt_target_gated, provider, publish_decision_board_posts,
     reply_excerpt, route_escalation_task_message, route_task_message_returning_reply_id, schedule,
@@ -39,6 +39,7 @@ enum OrchestrationLoopExit {
         prepared: Box<Prepared>,
         decision: Box<Decision>,
         turn_started: Instant,
+        written_canvas_ids: Vec<String>,
     },
     DegradeToNextTurn {
         next_source: i64,
@@ -220,6 +221,7 @@ impl Analysis {
         prepared: &Prepared,
         mut d: Decision,
         turn_duration_ms: u128,
+        written_canvas_ids: &[String],
     ) -> Result<(OrchestrationTurnDecision, PostCommitEffects)> {
         let PreparedMode::Coordinator(coord) = &prepared.mode else {
             unreachable!("commit_orchestration_completed requires coordinator mode");
@@ -301,6 +303,9 @@ impl Analysis {
                         && d.verify_existing(&r);
                     (stopped, pending, verify, created_posts, None, reply_id)
                 };
+            if let Some(msg_id) = reply_msg_id {
+                canvas::bind_canvases_source_message(db, &s, written_canvas_ids, msg_id)?;
+            }
             if let Some(event_id) = self.kind.escalation_event_id() {
                 db.execute(
                     "UPDATE timeline SET event = json_set(event, '$.status', 'completed') WHERE id = ?",
@@ -843,6 +848,8 @@ impl Analysis {
                                 } else {
                                     false
                                 };
+                                let written_canvas_ids =
+                                    st.board_mcp.take_canvas_writes_for_token(&board_token);
                                 if needs_repair {
                                     let mut guard = shared_blocking
                                         .lock()
@@ -853,6 +860,7 @@ impl Analysis {
                                         prepared: Box::new(prepared),
                                         decision: Box::new(parsed.0),
                                         turn_started,
+                                        written_canvas_ids,
                                     };
                                     return Ok(NativeNextTurn::Stop);
                                 }
@@ -872,6 +880,7 @@ impl Analysis {
                                         &prepared,
                                         parsed.0,
                                         turn_duration_ms,
+                                        &written_canvas_ids,
                                     )?;
                                 provider_session = turn_analysis.provider_session;
                                 drop(prepared);
@@ -935,7 +944,19 @@ impl Analysis {
                                     ) {
                                         log::warn!("无法记录协调员中断分析用量: {e}");
                                     }
-                                    insert_interrupted_reply(db, &r, "")?;
+                                    let interrupted_reply_id =
+                                        insert_interrupted_reply(db, &r, "")?;
+                                    let written_canvas_ids = st
+                                        .board_mcp
+                                        .take_canvas_writes_for_token(&board_token);
+                                    if let Some(msg_id) = interrupted_reply_id {
+                                        canvas::bind_canvases_source_message(
+                                            db,
+                                            &session,
+                                            &written_canvas_ids,
+                                            msg_id,
+                                        )?;
+                                    }
                                     if !turn_kind.is_board_escalation() {
                                         db.execute(
                                             "UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
@@ -1398,6 +1419,7 @@ impl Analysis {
                             prepared,
                             decision,
                             turn_started,
+                            mut written_canvas_ids,
                         } => {
                             let lead_provider = prepared.lead.provider.clone();
                             let repair_control = self
@@ -1412,6 +1434,7 @@ impl Analysis {
                                                 &prepared,
                                                 *decision,
                                                 guard.cancellation(),
+                                                &mut written_canvas_ids,
                                             )
                                             .await;
                                         let (control, interrupted) = guard.finish().await;
@@ -1441,6 +1464,7 @@ impl Analysis {
                                         PreTurnThreadPolicy::DiscardActive {
                                             lead_provider: Some(lead_provider),
                                         },
+                                        written_canvas_ids,
                                     )
                                     .await?
                                 {
@@ -1486,6 +1510,7 @@ impl Analysis {
                                         &prepared,
                                         repaired,
                                         turn_duration_ms,
+                                        &written_canvas_ids,
                                     );
                                     drop(prepared);
                                     (blocking.provider_session, blocking.repair_conflicts, res)

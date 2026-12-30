@@ -18,7 +18,7 @@ import {RepositoryWelcomeFolder} from './components/RepositoryWelcomeFolder';
 import {RepositoryLoadState} from './components/RepositoryLoadState';
 import {
   isDisconnectErrorMessage,isRequirementActive,parseWorkspaceChanges,repoBasename,
-  type BoardPost,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
+  type BoardPost,type CanvasSummary,type PeerRole,type RepoInfo,type RepoInspectorItem,type RepoInspectorTab,type RepoSnapshot,type RepoStore,type Requirement,type SessionBoardAttention
 } from './store/repoStore';
 import type {PetStore} from './store/petStore';
 import {petFocusModeLabel} from '../shared/pet';
@@ -70,6 +70,62 @@ export function bindWorkbenchNavigationReset(
       if(repo.mobile)actions.closeTerminal();
     });
     return ()=>{active=false;};
+  });
+}
+
+export function bindCanvasAutoPresent(
+  repo:Pick<RepoStore,'mobile'|'activeRepo'|'requirement'|'snapshot'|'activeInspector'|'openCanvasInspector'|'canvas'>
+){
+  if(repo.mobile)return;
+  let disposed=false;
+  let lastSession='';
+  const seenVersions=new Map<string,number>();
+  const hasSnapshot=computed(()=>!!repo.snapshot());
+  cleanup(()=>{disposed=true;});
+  effect(()=>{
+    const root=repo.activeRepo();
+    const currentRid=repo.requirement();
+    const ready=hasSnapshot();
+    const list=repo.canvas.snapshotCanvases();
+    if(!root || !currentRid || !ready){
+      lastSession='';
+      seenVersions.clear();
+      return;
+    }
+    const sessionKey=`${root}\0${currentRid}`;
+    if(sessionKey!==lastSession){
+      lastSession=sessionKey;
+      seenVersions.clear();
+      for(const item of list)seenVersions.set(item.id,item.currentVersion);
+      return;
+    }
+    let target:CanvasSummary|null=null;
+    let mapChanged=seenVersions.size!==list.length;
+    for(const item of list){
+      const prevVer=seenVersions.get(item.id);
+      if(prevVer!==item.currentVersion)mapChanged=true;
+      if(item.archived)continue;
+      const changed=prevVer===undefined || item.currentVersion>prevVer;
+      if(changed && item.createdByKind!=='user'){
+        if(!target || item.updatedAt>target.updatedAt){
+          target=item;
+        }
+      }
+    }
+    if(mapChanged){
+      seenVersions.clear();
+      for(const item of list)seenVersions.set(item.id,item.currentVersion);
+    }
+    if(!target)return;
+    const chosenId=target.id;
+    queueMicrotask(()=>{
+      if(disposed)return;
+      if(untracked(repo.activeRepo)!==root || untracked(repo.requirement)!==currentRid)return;
+      const cur=untracked(repo.activeInspector);
+      if(!cur || (cur.kind==='canvas' && cur.canvasId!==chosenId)){
+        repo.openCanvasInspector(chosenId);
+      }
+    });
   });
 }
 
@@ -350,6 +406,7 @@ export function RepositoryWorkbench(p:{
   const isWideDiff=()=>!mobileTerminalOpen() && canDock() && r.diffExpanded() && visibleInspector()?.kind==='diff';
   const inspectorSheetOpen=computed(()=>!!repo() && !mobileTerminalOpen() && !desktopTerminalMaximized() && !isWideDiff() && !canDock() && !!visibleInspector());
   const lastInspectorTab=createLastInspectorTab(r);
+  bindCanvasAutoPresent(r);
   const baseMotionActive=()=>(canDock() || !visibleInspector()) && !(r.mobile && !!p.mobileDrawerOpen?.()) && !mobileTerminalOpen() && !desktopTerminalMaximized();
   const dockEligible=computed(()=>!!repo() && !mobileTerminalOpen() && canDock() && !isWideDiff());
   const showDock=computed(()=>dockEligible() && !!visibleInspector());

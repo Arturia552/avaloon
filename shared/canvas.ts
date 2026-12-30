@@ -32,6 +32,7 @@ export const CANVAS_SANDBOX_ORIGIN='https://canvas.avaloon.invalid/';
 export const CANVAS_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
 export const CANVAS_APP_SANDBOX_CSP="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://esm.sh https://cdn.jsdelivr.net; style-src 'unsafe-inline' https://esm.sh https://cdn.jsdelivr.net; img-src data: blob: https:; font-src data: https:; connect-src https://esm.sh https://cdn.jsdelivr.net; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none';";
 const MERMAID_CDN_ESM_URL='https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs';
+export const SANDBOX_CDN_TIMEOUT_MS=12000;
 
 export const CANVAS_ROUTES={
   list:'/canvas/list',
@@ -40,6 +41,7 @@ export const CANVAS_ROUTES={
   patch:'/canvas/patch',
   action:'/canvas/action',
   cacheSvg:'/canvas/cache-svg',
+  exportRepo:'/canvas/export-repo',
   inlineEdit:'/canvas/inline-edit',
   inlineEditCancel:'/canvas/inline-edit/cancel'
 } as const;
@@ -216,6 +218,24 @@ export type CanvasCacheSvgRequest={
 export type CanvasCacheSvgResponse={
   ok:true;
   svg:string;
+};
+
+export type CanvasExportRepoRequest={
+  root:string;
+  requirement:string;
+  canvasId:string;
+  version?:number;
+  relativePath:string;
+  overwrite?:boolean;
+};
+
+export type CanvasExportRepoResponse={
+  ok:true;
+  canvasId:string;
+  version:number;
+  relativePath:string;
+  path:string;
+  bytes:number;
 };
 
 export type SanitizedSvg=NativeSanitizedSvg;
@@ -660,6 +680,32 @@ function jsonForScriptTag(value:unknown):string{
     .replace(/\u2029/g,'\\u2029');
 }
 
+const SANDBOX_STORAGE_ISOLATION_SCRIPT=`<script>(function(){`
+  +`function makeMemStorage(){var m=new Map();var api={`
+  +`get length(){return m.size;},`
+  +`key:function(i){var n=Number(i);if(!isFinite(n)||n<0)return null;n=Math.trunc(n);var k=Array.from(m.keys());return n<k.length?k[n]:null;},`
+  +`getItem:function(k){var s=String(k);return m.has(s)?m.get(s):null;},`
+  +`setItem:function(k,v){m.set(String(k),String(v));},`
+  +`removeItem:function(k){m.delete(String(k));},`
+  +`clear:function(){m.clear();}`
+  +`};`
+  +`if(typeof Proxy!=='function')return api;`
+  +`return new Proxy(api,{`
+  +`get:function(t,p,r){if(typeof p==='symbol'||p in t)return Reflect.get(t,p,r);var s=String(p);return m.has(s)?m.get(s):undefined;},`
+  +`set:function(t,p,v){if(typeof p==='symbol'||p in t)return false;m.set(String(p),String(v));return true;},`
+  +`deleteProperty:function(t,p){if(typeof p==='symbol'||p in t)return false;m.delete(String(p));return true;},`
+  +`has:function(t,p){return (p in t)||(typeof p!=='symbol'&&m.has(String(p)));},`
+  +`ownKeys:function(){return Array.from(m.keys());},`
+  +`getOwnPropertyDescriptor:function(t,p){if(typeof p!=='symbol'&&m.has(String(p)))return {configurable:true,enumerable:true,writable:true,value:m.get(String(p))};return Reflect.getOwnPropertyDescriptor(t,p);}`
+  +`});}`
+  +`var ls=makeMemStorage(),ss=makeMemStorage();`
+  +`try{Object.defineProperty(window,'localStorage',{configurable:true,enumerable:true,get:function(){return ls;}});}catch(_){}`
+  +`try{Object.defineProperty(window,'sessionStorage',{configurable:true,enumerable:true,get:function(){return ss;}});}catch(_){}`
+  +`try{Object.defineProperty(window,'indexedDB',{configurable:true,enumerable:true,get:function(){return undefined;}});}catch(_){}`
+  +`try{Object.defineProperty(window,'caches',{configurable:true,enumerable:true,get:function(){return undefined;}});}catch(_){}`
+  +`try{Object.defineProperty(document,'cookie',{configurable:true,enumerable:true,get:function(){return '';},set:function(){}});}catch(_){}`
+  +`})();</script>`;
+
 function htmlPreamble(theme:CanvasTheme):string{
   const dark=theme==='dark';
   const bg=dark?'#141514':'#f6f5f1';
@@ -669,6 +715,7 @@ function htmlPreamble(theme:CanvasTheme):string{
   return `<meta charset="utf-8">`
     +`<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`
     +`<meta http-equiv="Content-Security-Policy" content="${CANVAS_SANDBOX_CSP}">`
+    +SANDBOX_STORAGE_ISOLATION_SCRIPT
     +`<style>:where(html,body){color-scheme:${theme};background:${bg};color:${fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}:where(*,*::before,*::after){box-sizing:inherit;}:where(hr){border:0;border-top:1px solid ${border};}:where(small){color:${muted};}</style>`
     +`<script>(function(){var sent=0,lastErr=0,lastH=-1,resizeTimer=0;`
     +`function post(o){try{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}catch(_){}}`
@@ -793,12 +840,18 @@ function wrapMermaidSandboxFallback(source:string,theme:CanvasTheme):WrappedMerm
   const html=`<!doctype html><html lang="zh-CN"><head>`
     +`<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">`
     +`<meta http-equiv="Content-Security-Policy" content="${CANVAS_APP_SANDBOX_CSP}">`
+    +SANDBOX_STORAGE_ISOLATION_SCRIPT
     +`<style>html,body{color-scheme:${theme};background:${bg};color:${fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}#diagram{display:flex;justify-content:center;align-items:flex-start;min-height:48px;overflow:auto;}#diagram svg{max-width:100%;height:auto;}#error{display:none;padding:12px;border-radius:8px;background:${errBg};color:${errFg};font-size:13px;white-space:pre-wrap;word-break:break-word;}</style>`
     +`</head><body><div id="diagram"></div><pre id="error"></pre>`
-    +`<script type="module">const source=${jsonForScriptTag(source)};const config=${jsonForScriptTag(config)};const cdnUrl=${jsonForScriptTag(MERMAID_CDN_ESM_URL)};`
+    +`<script type="module">const source=${jsonForScriptTag(source)};const config=${jsonForScriptTag(config)};const cdnUrl=${jsonForScriptTag(MERMAID_CDN_ESM_URL)};const timeoutMs=${SANDBOX_CDN_TIMEOUT_MS};`
+    +`let loadTimer=0;`
+    +`function clearLoadTimer(){if(loadTimer){clearTimeout(loadTimer);loadTimer=0;}}`
     +`function post(o){try{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}catch(_){}}`
-    +`function fail(msg){var text=String(msg||'Mermaid 渲染失败');if(text.length>1800)text=text.slice(0,1800);var el=document.getElementById('error');if(el){el.textContent=text;el.style.display='block';}post({type:'runtime_error',message:text});}`
-    +`async function run(){try{const mod=await import(cdnUrl);const lib=mod&&(mod.default||mod);if(!lib||typeof lib.render!=='function'){fail('Mermaid 运行时未加载');return;}lib.initialize(config);const result=await lib.render('avaloon-mermaid-diagram',source);const svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');if(!svg){fail('Mermaid 未生成有效 SVG');return;}const host=document.getElementById('diagram');if(host)host.innerHTML=svg;post({type:'mermaid_svg',svg:svg});post({type:'ready'});const h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)post({type:'resize',height:h});}catch(err){fail(err&&err.message?err.message:String(err));}}`
+    +`function fail(msg){clearLoadTimer();var text=String(msg||'Mermaid 渲染失败');if(text.length>1800)text=text.slice(0,1800);var el=document.getElementById('error');if(el){el.textContent=text;el.style.display='block';}post({type:'runtime_error',message:text});}`
+    +`window.addEventListener('error',function(e){fail(e&&(e.message||(e.error&&e.error.message))||'Mermaid 运行错误');});`
+    +`window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;fail(r&&r.message?r.message:String(r||'Mermaid 异步错误'));});`
+    +`function importWithTimeout(url){return Promise.race([import(url).catch(function(err){var detail=err&&err.message?err.message:String(err||'网络不可达');throw new Error('Mermaid 运行时加载失败（需访问 cdn.jsdelivr.net，弱网或离线环境可切换源码查看）：'+detail);}),new Promise(function(_,reject){loadTimer=setTimeout(function(){reject(new Error('Mermaid 运行时加载超时（12 秒），当前可能处于弱网或离线环境，请检查 cdn.jsdelivr.net 连接后重试或切换源码查看'));},timeoutMs);})]);}`
+    +`async function run(){try{const mod=await importWithTimeout(cdnUrl);clearLoadTimer();const lib=mod&&(mod.default||mod);if(!lib||typeof lib.render!=='function'){fail('Mermaid 运行时未加载');return;}lib.initialize(config);const result=await lib.render('avaloon-mermaid-diagram',source);const svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');if(!svg){fail('Mermaid 未生成有效 SVG');return;}const host=document.getElementById('diagram');if(host)host.innerHTML=svg;post({type:'mermaid_svg',svg:svg});post({type:'ready'});const h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)post({type:'resize',height:h});}catch(err){fail(err&&err.message?err.message:String(err));}}`
     +`run();</script></body></html>`;
   return {html};
 }

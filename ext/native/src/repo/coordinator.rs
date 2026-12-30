@@ -562,6 +562,7 @@ impl Analysis {
         &mut self,
         turn_duration_ms: u128,
         thread_policy: PreTurnThreadPolicy,
+        written_canvas_ids: Vec<String>,
     ) -> Result<PreTurnInterruptAction> {
         let st = Arc::clone(&self.st);
         let root = self.root.clone();
@@ -591,7 +592,15 @@ impl Analysis {
                 ) {
                     log::warn!("无法记录协调员中断分析用量: {e}");
                 }
-                insert_interrupted_reply(db, &r, "")?;
+                let interrupted_reply_id = insert_interrupted_reply(db, &r, "")?;
+                if let Some(msg_id) = interrupted_reply_id {
+                    canvas::bind_canvases_source_message(
+                        db,
+                        &session,
+                        &written_canvas_ids,
+                        msg_id,
+                    )?;
+                }
                 if !kind.is_board_escalation() {
                     db.execute(
                         "UPDATE messages SET analysis_state=NULL,delivery_seq=(SELECT n+1 FROM sequence)
@@ -715,7 +724,11 @@ impl Analysis {
             if interrupted {
                 let turn_duration_ms = started.elapsed().as_millis();
                 match self
-                    .handle_interrupted_turn(turn_duration_ms, PreTurnThreadPolicy::KeepExisting)
+                    .handle_interrupted_turn(
+                        turn_duration_ms,
+                        PreTurnThreadPolicy::KeepExisting,
+                        Vec::new(),
+                    )
                     .await?
                 {
                     PreTurnInterruptAction::Stop { pure_stopped } => {
@@ -1242,10 +1255,14 @@ impl Analysis {
         schema: Option<&str>,
     ) -> Result<provider::Outcome> {
         let cancel = self.cancel.clone();
-        self.ask_with_cancel(target, policy, system_prompt, prompt, schema, &cancel)
+        self.ask_with_cancel(target, policy, system_prompt, prompt, schema, &cancel, None)
             .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinator model invocation takes explicit session, prompt, schema, cancellation, and canvas write sink"
+    )]
     async fn ask_with_cancel(
         &mut self,
         target: AskSession<'_>,
@@ -1254,6 +1271,7 @@ impl Analysis {
         prompt: &str,
         schema: Option<&str>,
         cancel: &Cancellation,
+        written_canvas_ids: Option<&mut Vec<String>>,
     ) -> Result<provider::Outcome> {
         let (lead, images, mode, record_opened, call_meta, board_token_spec, update_session) =
             match target {
@@ -1464,6 +1482,19 @@ impl Analysis {
             },
         )
         .await;
+        if let Some(sink) = written_canvas_ids
+            && let Some(endpoint) = board_endpoint.as_ref()
+        {
+            for id in self
+                .st
+                .board_mcp
+                .take_canvas_writes_for_token(endpoint.token())
+            {
+                if !sink.contains(&id) {
+                    sink.push(id);
+                }
+            }
+        }
         drop(_board_guard);
         drop(event_tx);
         let registered = writer
@@ -1493,6 +1524,7 @@ impl Analysis {
         prepared: &Prepared,
         d: Decision,
         cancel: &Cancellation,
+        written_canvas_ids: &mut Vec<String>,
     ) -> Result<Decision> {
         ensure!(!cancel.is_cancelled() && !self.cancel.is_cancelled(), "已停止");
         let blocking = self.clone_for_blocking();
@@ -1536,6 +1568,7 @@ impl Analysis {
                 &prompt,
                 Some(&schema),
                 cancel,
+                Some(written_canvas_ids),
             )
             .await?
             .reply?;

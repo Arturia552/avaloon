@@ -10,9 +10,23 @@ use serde_json::json;
 const MERMAID_CDN_ESM_URL: &str =
     "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";
 
+/// Timeout in milliseconds before reporting a CDN weak-network/offline error
+/// while loading Mermaid, React, or Vue runtime modules.
+pub(crate) const SANDBOX_CDN_TIMEOUT_MS: u32 = 12_000;
+
+/// Inline JS helper classifying weak-network/offline CDN module load errors.
+pub(crate) const SANDBOX_IS_CDN_ERROR_JS: &str = r#"function isCdnLoadError(err){const m=String(err&&err.message?err.message:err||'');return /failed to fetch|dynamically imported module|importing a module script failed|error loading|networkerror|load failed|failed to resolve module|timeout|err_internet|err_connection|err_name_not_resolved/i.test(m);}"#;
+
+/// Returns an inline `<script>` injected at the start of `<head>` (right after CSP) that isolates
+/// sandbox storage to a single-page in-memory `Map` for `localStorage`/`sessionStorage` and
+/// disables persistent `indexedDB`, `caches`, and `document.cookie` access.
+pub(crate) fn sandbox_storage_isolation_script() -> &'static str {
+    r#"<script>(function(){function def(t,k,d){try{Object.defineProperty(t,k,d);}catch(_){}}function lockWin(k,d){def(window,k,d);if(typeof Window!=='undefined'&&Window.prototype&&Object.prototype.hasOwnProperty.call(Window.prototype,k))def(Window.prototype,k,d);}function memStorage(){var m=new Map();var s={get length(){return m.size;},key:function(i){i=Number(i);if(!isFinite(i)||i<0)return null;var ks=Array.from(m.keys());var idx=Math.trunc(i);return idx<ks.length?ks[idx]:null;},getItem:function(k){k=String(k);return m.has(k)?m.get(k):null;},setItem:function(k,v){m.set(String(k),String(v));},removeItem:function(k){m.delete(String(k));},clear:function(){m.clear();}};if(typeof Proxy!=='function')return s;return new Proxy(s,{get:function(t,p,r){if(p in t)return Reflect.get(t,p,r);if(typeof p==='string')return m.has(p)?m.get(p):undefined;return undefined;},set:function(t,p,v){if(typeof p==='string'&&!(p in t)){m.set(p,String(v));return true;}return false;},deleteProperty:function(t,p){if(typeof p==='string'&&!(p in t)){m.delete(p);return true;}return false;},has:function(t,p){return (p in t)||(typeof p==='string'&&m.has(p));},ownKeys:function(){return Array.from(m.keys());},getOwnPropertyDescriptor:function(t,p){if(typeof p==='string'&&m.has(p))return{enumerable:true,configurable:true,value:m.get(p),writable:true};return Reflect.getOwnPropertyDescriptor(t,p);}});}var ls=memStorage(),ss=memStorage();lockWin('localStorage',{get:function(){return ls;},configurable:false,enumerable:true});lockWin('sessionStorage',{get:function(){return ss;},configurable:false,enumerable:true});lockWin('indexedDB',{get:function(){return undefined;},configurable:false,enumerable:true});lockWin('caches',{get:function(){return undefined;},configurable:false,enumerable:true});var noCookie={get:function(){return '';},set:function(){},configurable:false,enumerable:true};def(document,'cookie',noCookie);if(typeof Document!=='undefined'&&Document.prototype)def(Document.prototype,'cookie',noCookie);})();</script>"#
+}
+
 pub(crate) fn sandbox_monitor_bridge_script(app_mode: bool) -> String {
     let show_err_fn = if app_mode {
-        "function showErr(msg){var el=document.getElementById('avaloon-error');if(el){el.textContent=trunc(msg);el.style.display='block';}}"
+        "var pendingErr=null;function showErr(msg){var t=trunc(msg);var el=document.getElementById('avaloon-error');if(el){el.textContent=t;el.style.display='block';pendingErr=null;}else{pendingErr=t;}}"
     } else {
         ""
     };
@@ -27,6 +41,7 @@ window.__avaloonPost=post;\
 window.__avaloonEmitErr=emitErr;\
 window.__avaloonReportHeight=reportHeight;\
 window.__avaloonWatchResize=watchResize;\
+document.addEventListener('DOMContentLoaded',function(){if(pendingErr)showErr(pendingErr);});\
 window.addEventListener('message',function(e){var d=e&&e.data;if(typeof d==='string'){try{d=JSON.parse(d);}catch(_){return;}}if(d&&d.type==='avaloon_theme'&&(d.theme==='dark'||d.theme==='light'))applyTheme(d.theme);});"
     } else {
         "function onReady(){post({type:'ready'});watchResize();}\
@@ -58,11 +73,13 @@ fn html_sandbox_preamble(theme: CanvasTheme) -> String {
         CanvasTheme::Light => ("light", "#f6f5f1", "#1e201f", "#5a605d", "#e3e2db"),
         CanvasTheme::Dark => ("dark", "#141514", "#ecebe6", "#9a9e9a", "#2c302e"),
     };
+    let isolation = sandbox_storage_isolation_script();
     let bridge = sandbox_monitor_bridge_script(false);
     format!(
         "<meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{CANVAS_SANDBOX_CSP}\">\
+{isolation}\
 <style>:where(html,body){{color-scheme:{scheme};background:{bg};color:{fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;box-sizing:border-box;}}:where(*,*::before,*::after){{box-sizing:inherit;}}:where(hr){{border:0;border-top:1px solid {border};}}:where(small){{color:{muted};}}</style>\
 {bridge}"
     )
@@ -245,12 +262,14 @@ pub fn wrap_mermaid_sandbox(source: &str, theme: CanvasTheme) -> WrappedMermaidS
         "themeVariables": theme_vars
     }));
     let cdn_url_json = json_for_script_tag(MERMAID_CDN_ESM_URL);
+    let isolation = sandbox_storage_isolation_script();
 
     let html = format!(
         "<!doctype html><html lang=\"zh-CN\"><head>\
 <meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{CANVAS_APP_SANDBOX_CSP}\">\
+{isolation}\
 <style>\
 html,body{{color-scheme:{scheme};background:{bg};color:{fg};margin:0;padding:16px;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}}\
 #diagram{{display:flex;justify-content:center;align-items:flex-start;min-height:48px;overflow:auto;}}\
@@ -263,26 +282,51 @@ html,body{{color-scheme:{scheme};background:{bg};color:{fg};margin:0;padding:16p
 const source={source_json};\
 const config={config_json};\
 const cdnUrl={cdn_url_json};\
+const cdnTimeoutMs={SANDBOX_CDN_TIMEOUT_MS};\
+let settled=false;\
+let watchdog=0;\
 function post(o){{try{{if(window.nsh&&typeof window.nsh.postMessage==='function')window.nsh.postMessage(JSON.stringify(o));}}catch(_){{}}}}\
-function fail(msg){{let text=String(msg||'Mermaid 渲染失败');if(text.length>1800)text=text.slice(0,1800);const el=document.getElementById('error');if(el){{el.textContent=text;el.style.display='block';}}post({{type:'runtime_error',message:text}});}}\
+function clearWatchdog(){{if(watchdog){{clearTimeout(watchdog);watchdog=0;}}}}\
+function fail(msg){{clearWatchdog();let text=String(msg||'Mermaid 渲染失败');if(text.length>1800)text=text.slice(0,1800);const el=document.getElementById('error');if(el){{el.textContent=text;el.style.display='block';}}post({{type:'runtime_error',message:text}});}}\
+{SANDBOX_IS_CDN_ERROR_JS}\
+watchdog=setTimeout(()=>{{if(settled)return;settled=true;fail('Mermaid CDN 运行时加载超时（超过 12 秒），当前可能处于弱网、离线或无法访问 cdn.jsdelivr.net，请检查网络后点击重新加载，或切换至源码视图。');}},cdnTimeoutMs);\
 window.addEventListener('error',e=>fail(e&&(e.message||(e.error&&e.error.message))||'Mermaid 运行错误'));\
 window.addEventListener('unhandledrejection',e=>{{const r=e&&e.reason;fail(r&&r.message?r.message:String(r||'Mermaid 异步错误'));}});\
 async function run(){{\
 try{{\
-const mod=await import(cdnUrl);\
+let mod;\
+try{{\
+mod=await import(cdnUrl);\
+}}catch(cdnErr){{\
+if(settled)return;\
+settled=true;\
+const detail=cdnErr&&cdnErr.message?cdnErr.message:String(cdnErr||'');\
+fail('Mermaid CDN 运行时加载失败（当前可能处于弱网、离线或无法访问 cdn.jsdelivr.net）'+(detail?'：'+detail:''));\
+return;\
+}}\
+if(settled)return;\
 const lib=mod&&mod.default?mod.default:mod;\
-if(!lib||typeof lib.render!=='function'){{fail('Mermaid 运行时加载失败');return;}}\
+if(!lib||typeof lib.render!=='function'){{settled=true;fail('Mermaid 运行时加载失败');return;}}\
 lib.initialize(config);\
 const result=await lib.render('avaloon-mermaid-diagram',source);\
+if(settled)return;\
 const svg=typeof result==='string'?result:(result&&typeof result.svg==='string'?result.svg:'');\
-if(!svg){{fail('Mermaid 未生成有效 SVG');return;}}\
+if(!svg){{settled=true;fail('Mermaid 未生成有效 SVG');return;}}\
+settled=true;\
+clearWatchdog();\
 const host=document.getElementById('diagram');\
 if(host)host.innerHTML=svg;\
 post({{type:'mermaid_svg',svg}});\
 post({{type:'ready'}});\
 const h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);\
 if(h>0)post({{type:'resize',height:h}});\
-}}catch(err){{fail(err&&err.message?err.message:String(err));}}\
+}}catch(err){{\
+if(settled)return;\
+settled=true;\
+const detail=err&&err.message?err.message:String(err||'');\
+if(isCdnLoadError(err)){{fail('Mermaid CDN 资源加载失败（当前可能处于弱网、离线或无法访问 cdn.jsdelivr.net）'+(detail?'：'+detail:''));}}\
+else{{fail(detail);}}\
+}}\
 }}\
 run();\
 </script>\

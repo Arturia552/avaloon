@@ -182,6 +182,18 @@ pub(crate) struct CanvasActionResult {
     pub canvas: Option<CanvasSummary>,
 }
 
+/// Result returned by [`super::export_canvas_detail_to_repo`] and `POST /canvas/export-repo`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CanvasExportRepoResult {
+    pub ok: bool,
+    pub canvas_id: String,
+    pub version: i64,
+    pub relative_path: String,
+    pub path: String,
+    pub bytes: usize,
+}
+
 /// Serializable version row embedded in [`ExportedCanvas`] for cross-PC handoff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

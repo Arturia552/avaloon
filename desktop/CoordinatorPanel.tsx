@@ -71,17 +71,24 @@ export function resolveMessageCanvases(
 
   const latestAssistantId=assistantEntries.at(-1)?.id;
   for(const canvas of active){
-    if(canvas.sourceMessageId!=null && validMsgIds.has(canvas.sourceMessageId)){
-      push(canvas.sourceMessageId,canvas);
+    if(canvas.sourceMessageId!=null){
+      if(validMsgIds.has(canvas.sourceMessageId)){
+        push(canvas.sourceMessageId,canvas);
+      }
       continue;
     }
     if(latestAssistantId==null)continue;
+    const anchorAt=typeof canvas.createdAt==='number' && Number.isFinite(canvas.createdAt) && canvas.createdAt>0
+      ? canvas.createdAt
+      : (typeof canvas.updatedAt==='number' && Number.isFinite(canvas.updatedAt) && canvas.updatedAt>0
+        ? canvas.updatedAt
+        : null);
     let matchedId:number|undefined;
-    if(Number.isFinite(canvas.updatedAt) && canvas.updatedAt>0){
+    if(anchorAt!==null){
       for(const entry of assistantEntries){
         if(entry.createdAt===null)continue;
-        if(entry.createdAt>=canvas.updatedAt-1500
-          && (entry.prevUserAt===null || entry.prevUserAt<=canvas.updatedAt+1500)){
+        if(entry.createdAt>=anchorAt-1500
+          && (entry.prevUserAt===null || entry.prevUserAt<=anchorAt+1500)){
           matchedId=entry.id;
           break;
         }
@@ -89,7 +96,7 @@ export function resolveMessageCanvases(
       if(matchedId===undefined){
         for(let i=assistantEntries.length-1;i>=0;i--){
           const entry=assistantEntries[i];
-          if(entry.createdAt!==null && entry.createdAt<=canvas.updatedAt){
+          if(entry.createdAt!==null && entry.createdAt<=anchorAt){
             matchedId=entry.id;
             break;
           }

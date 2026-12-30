@@ -6,8 +6,8 @@ use super::{
         handle_inline_edit_cancel,
     },
     store::{
-        apply_canvas_action, cache_rendered_svg, get_canvas, list_canvases, patch_canvas,
-        upsert_canvas,
+        apply_canvas_action, cache_rendered_svg, export_canvas_detail_to_repo, get_canvas,
+        list_canvases, normalize_export_relative_path, patch_canvas, upsert_canvas,
     },
     types::{
         CanvasAction, CanvasAuthorKind, CanvasKind, CanvasPatchEdit, CanvasTheme,
@@ -25,6 +25,7 @@ pub(crate) const SAVE_ROUTE: &str = "/canvas/save";
 pub(crate) const PATCH_ROUTE: &str = "/canvas/patch";
 pub(crate) const ACTION_ROUTE: &str = "/canvas/action";
 pub(crate) const CACHE_SVG_ROUTE: &str = "/canvas/cache-svg";
+pub(crate) const EXPORT_REPO_ROUTE: &str = "/canvas/export-repo";
 
 pub(crate) fn is_route(path: &str) -> bool {
     matches!(
@@ -35,6 +36,7 @@ pub(crate) fn is_route(path: &str) -> bool {
             | PATCH_ROUTE
             | ACTION_ROUTE
             | CACHE_SVG_ROUTE
+            | EXPORT_REPO_ROUTE
             | INLINE_EDIT_ROUTE
             | INLINE_EDIT_CANCEL_ROUTE
     )
@@ -172,6 +174,22 @@ pub(crate) fn handle_route(st: &Arc<State>, route: &str, body: &Value) -> Result
                 cache_rendered_svg(db, root, requirement, canvas_id, version, theme, svg)
             })?;
             Ok(json!({ "ok": true, "svg": sanitized }))
+        }
+        EXPORT_REPO_ROUTE => {
+            let canvas_id = required_nonempty(body, "canvasId")?;
+            let version = optional_i64(body, "version")?;
+            if let Some(ver) = version {
+                ensure!(ver >= 1, "版本号无效");
+            }
+            let relative_path = field(body, "relativePath")?;
+            let overwrite = optional_bool(body, "overwrite")?.unwrap_or(false);
+            let normalized_path = normalize_export_relative_path(relative_path)?;
+            let detail = st
+                .read_snapshot(|db| get_canvas(db, root, requirement, canvas_id, version, None))?
+                .context("画布或指定版本不存在")?;
+            let exported =
+                export_canvas_detail_to_repo(root, &detail, &normalized_path, overwrite)?;
+            Ok(serde_json::to_value(exported)?)
         }
         INLINE_EDIT_ROUTE => handle_inline_edit(st, body),
         INLINE_EDIT_CANCEL_ROUTE => handle_inline_edit_cancel(st, body),

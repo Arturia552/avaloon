@@ -349,11 +349,11 @@ impl BoardTokenSpec {
     fn initialize_instructions(&self) -> String {
         match &self.principal {
             BoardPrincipal::Coordinator => format!(
-                "Session board MCP for session {} as coordinator (board read/post/pin, memory read/propose, context search/read, canvas list/read with line-range slicing/upsert/patch enabled; prefer canvas_patch for targeted edits).",
+                "Session board MCP for session {} as coordinator (board_read, board_post with pin, memory_read, memory_propose, context_search, context_read, canvas_list, canvas_read, canvas_upsert, canvas_patch).",
                 self.requirement
             ),
             BoardPrincipal::Orchestrator => format!(
-                "Session board MCP for session {} as orchestration coordinator (board_read with cursor tracking, memory_read, memory_propose for user approval, context_search, context_read, canvas_list, canvas_read with line-range slicing, canvas_upsert, canvas_patch; prefer canvas_patch for targeted edits). Publish posts only through Decision.boardPosts.",
+                "Session board MCP for session {} as orchestration coordinator (board_read with cursor tracking, memory_read, memory_propose, context_search, context_read, canvas_list, canvas_read, canvas_upsert, canvas_patch). Publish posts only through Decision.boardPosts.",
                 self.requirement
             ),
             BoardPrincipal::Worker {
@@ -367,12 +367,12 @@ impl BoardTokenSpec {
                     TaskWorkspace::Worktree => "worktree",
                 };
                 format!(
-                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board read/post/sleep, memory read/propose, context search/read, canvas list/read with line-range slicing/upsert/patch enabled; prefer canvas_patch for targeted edits).",
+                    "Session board MCP for session {} as worker {task_key} (workspace={ws}; board_read, board_post, board_sleep, memory_read, memory_propose, context_search, context_read, canvas_list, canvas_read, canvas_upsert, canvas_patch).",
                     self.requirement
                 )
             }
             BoardPrincipal::NativeChat => format!(
-                "Session board MCP for session {} as native chat (board_read, memory_read, context_search, and context_read read-only; canvas_list, canvas_read with line-range slicing, canvas_upsert, and canvas_patch enabled; prefer canvas_patch for targeted edits).",
+                "Session board MCP for session {} as native chat (read-only board_read, memory_read, context_search, context_read; read-write canvas_list, canvas_read, canvas_upsert, canvas_patch).",
                 self.requirement
             ),
             BoardPrincipal::Observer { actor_key } => format!(
@@ -449,6 +449,7 @@ pub(crate) struct BoardMcpServer {
     tokens: Mutex<HashMap<[u8; 32], Arc<BoardTokenSpec>>>,
     worker_memory_proposals: Mutex<HashMap<WorkerAttemptKey, HashSet<String>>>,
     canvas_writes: Mutex<HashMap<CanvasWriteKey, u32>>,
+    token_canvas_writes: Mutex<HashMap<[u8; 32], Vec<String>>>,
 }
 
 impl BoardMcpServer {
@@ -569,6 +570,10 @@ impl BoardMcpServer {
             .lock()
             .expect("board mcp canvas write lock poisoned")
             .remove(&CanvasWriteKey::Token(*token_hash));
+        self.token_canvas_writes
+            .lock()
+            .expect("board mcp canvas write ids lock poisoned")
+            .remove(token_hash);
     }
 
     pub(super) fn try_reserve_canvas_write(
@@ -602,12 +607,42 @@ impl BoardMcpServer {
         }
     }
 
+    pub(super) fn record_canvas_write_id(&self, key: &CanvasWriteKey, canvas_id: &str) {
+        let CanvasWriteKey::Token(token_hash) = *key else {
+            return;
+        };
+        let id = canvas_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .token_canvas_writes
+            .lock()
+            .expect("board mcp canvas write ids lock poisoned");
+        let ids = guard.entry(token_hash).or_default();
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_owned());
+        }
+    }
+
+    pub(crate) fn take_canvas_writes_for_token(&self, raw_token: &str) -> Vec<String> {
+        self.token_canvas_writes
+            .lock()
+            .expect("board mcp canvas write ids lock poisoned")
+            .remove(&hash_token(raw_token))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn reset_canvas_writes_for_token(&self, raw_token: &str) {
         let hash = hash_token(raw_token);
         self.canvas_writes
             .lock()
             .expect("board mcp canvas write lock poisoned")
             .remove(&CanvasWriteKey::Token(hash));
+        self.token_canvas_writes
+            .lock()
+            .expect("board mcp canvas write ids lock poisoned")
+            .remove(&hash);
     }
 
     pub(super) fn worker_memory_proposal_count(
@@ -702,6 +737,10 @@ impl BoardMcpServer {
         self.canvas_writes
             .lock()
             .expect("board mcp canvas write lock poisoned")
+            .clear();
+        self.token_canvas_writes
+            .lock()
+            .expect("board mcp canvas write ids lock poisoned")
             .clear();
     }
 }

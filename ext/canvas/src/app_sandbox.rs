@@ -1,7 +1,10 @@
 //! OXC-powered React 19 TSX/JSX and Vue 3 SFC compilation, import validation,
 //! and CDN-backed WebView sandbox HTML shell builders.
 
-use crate::sandbox::sandbox_monitor_bridge_script;
+use crate::sandbox::{
+    SANDBOX_CDN_TIMEOUT_MS, SANDBOX_IS_CDN_ERROR_JS, sandbox_monitor_bridge_script,
+    sandbox_storage_isolation_script,
+};
 use crate::types::{
     CANVAS_APP_SANDBOX_CSP, CANVAS_MAX_CONTENT_BYTES, CanvasTheme, WrappedAppSandbox,
     escape_html_text, json_for_script_tag,
@@ -12,6 +15,7 @@ use std::collections::BTreeMap;
 
 const TAILWIND_BROWSER_CDN_URL: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4";
 const ALLOWED_CDN_PREFIXES: &[&str] = &["https://esm.sh/", "https://cdn.jsdelivr.net/"];
+const APP_FORMAT_IMPORT_ERR_JS: &str = r#"function formatImportErr(stage,err){const detail=err&&err.message?err.message:String(err||'');if(isCdnLoadError(err)){return stage+'失败（当前可能处于弱网、离线或 CDN 不可达，无法访问 esm.sh / cdn.jsdelivr.net）'+(detail?'：'+detail:'');}return detail||(stage+'失败');}"#;
 
 const REACT_CORE_IMPORTS: &[(&str, &str)] = &[
     ("react", "https://esm.sh/react@19.1.0"),
@@ -222,6 +226,7 @@ fn app_sandbox_head(theme: CanvasTheme, import_map_json: &str, extra_css: &str) 
     } else {
         format!("<style>{}</style>", escape_style_closing_tags(extra_css))
     };
+    let isolation = sandbox_storage_isolation_script();
     let bridge = sandbox_monitor_bridge_script(true);
 
     format!(
@@ -229,8 +234,10 @@ fn app_sandbox_head(theme: CanvasTheme, import_map_json: &str, extra_css: &str) 
 <meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{CANVAS_APP_SANDBOX_CSP}\">\
+{isolation}\
+{bridge}\
 <script type=\"importmap\">{import_map_json}</script>\
-<script src=\"{TAILWIND_BROWSER_CDN_URL}\"></script>\
+<script async src=\"{TAILWIND_BROWSER_CDN_URL}\" onerror=\"if(!window.__avaloonCdnFatal&&window.__avaloonEmitErr)window.__avaloonEmitErr('Tailwind CSS CDN 脚本加载失败（当前可能处于弱网、离线或无法访问 cdn.jsdelivr.net），页面样式可能无法完整显示')\"></script>\
 <style type=\"text/tailwindcss\">@custom-variant dark (&:where(.dark, .dark *));</style>\
 <style>\
 :root{{--avaloon-bg:#f6f5f1;--avaloon-fg:#1e201f;--avaloon-err-bg:#fdf2f1;--avaloon-err-fg:#a83b32;--avaloon-err-border:#f2c9c4;color-scheme:light;}}\
@@ -240,7 +247,7 @@ html.dark{{--avaloon-bg:#141514;--avaloon-fg:#ecebe6;--avaloon-err-bg:#2d1c1b;--
 #avaloon-error{{display:none;margin:16px;padding:12px 14px;border-radius:10px;border:1px solid var(--avaloon-err-border);background:var(--avaloon-err-bg);color:var(--avaloon-err-fg);font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}}\
 </style>\
 {extra_style}\
-{bridge}</head>"
+</head>"
     )
 }
 
@@ -265,46 +272,89 @@ fn compile_error_html(framework: AppFramework, theme: CanvasTheme, error: &str) 
     )
 }
 
-fn assemble_react_html(theme: CanvasTheme, compiled_js: &str, imports: &[String]) -> String {
-    let import_map_json = build_import_map_json(AppFramework::React, imports);
-    let head = app_sandbox_head(theme, &import_map_json, "");
+#[allow(clippy::too_many_arguments)]
+fn assemble_app_html(
+    framework: AppFramework,
+    theme: CanvasTheme,
+    root_id: &str,
+    extra_css: &str,
+    extra_vars: &str,
+    compiled_js: &str,
+    imports: &[String],
+    mount_body: &str,
+) -> String {
+    let label = framework.label();
+    let import_map_json = build_import_map_json(framework, imports);
+    let head = app_sandbox_head(theme, &import_map_json, extra_css);
     let code_json = json_for_script_tag(compiled_js);
     format!(
-        "{head}<body><div id=\"root\"></div><pre id=\"avaloon-error\"></pre>\
+        "{head}<body><div id=\"{root_id}\"></div><pre id=\"avaloon-error\"></pre>\
 <script type=\"module\">\
-import React from 'react';\
-import {{ createRoot }} from 'react-dom/client';\
+const cdnTimeoutMs={SANDBOX_CDN_TIMEOUT_MS};\
 const userCode={code_json};\
-class AvaloonErrorBoundary extends React.Component {{\
-constructor(props){{super(props);this.state={{error:null}};}}\
-static getDerivedStateFromError(error){{return {{error}};}}\
-componentDidCatch(error){{window.__avaloonEmitErr(error&&error.message?error.message:String(error||'React 渲染异常'));}}\
-render(){{\
-if(this.state.error){{return React.createElement('div',{{style:{{padding:'16px',color:'var(--avaloon-err-fg)',background:'var(--avaloon-err-bg)',border:'1px solid var(--avaloon-err-border)',borderRadius:'10px',margin:'16px',fontSize:'13px',whiteSpace:'pre-wrap'}}}},String(this.state.error&&this.state.error.message?this.state.error.message:this.state.error));}}\
-return this.props.children;\
-}}\
-}}\
+{extra_vars}\
+let settled=false;\
+let watchdog=0;\
+function clearWatchdog(){{if(watchdog){{clearTimeout(watchdog);watchdog=0;}}}}\
+{SANDBOX_IS_CDN_ERROR_JS}\
+{APP_FORMAT_IMPORT_ERR_JS}\
+function failFatal(msg,cdnFatal){{clearWatchdog();if(settled)return;settled=true;if(cdnFatal)window.__avaloonCdnFatal=true;window.__avaloonEmitErr(msg);}}\
+async function loadRuntime(loader){{try{{return await loader();}}catch(cdnErr){{const detail=cdnErr&&cdnErr.message?cdnErr.message:String(cdnErr||'');failFatal('{label} CDN 运行时加载失败（当前可能处于弱网、离线或无法访问 esm.sh）'+(detail?'：'+detail:''),true);return undefined;}}}}\
+async function loadUserMod(){{const url=URL.createObjectURL(new Blob([userCode],{{type:'text/javascript'}}));try{{return await import(url);}}catch(modErr){{failFatal(formatImportErr('{label} 组件模块或 CDN 依赖动态导入',modErr),isCdnLoadError(modErr));return undefined;}}finally{{URL.revokeObjectURL(url);}}}}\
+watchdog=setTimeout(()=>{{failFatal('{label} CDN 依赖加载超时（超过 12 秒），当前可能处于弱网、离线或无法访问 esm.sh / cdn.jsdelivr.net，请检查网络后点击重新加载，或切换至源码视图。',true);}},cdnTimeoutMs);\
 async function mount(){{\
-let blobUrl=null;\
 try{{\
-blobUrl=URL.createObjectURL(new Blob([userCode],{{type:'text/javascript'}}));\
-const mod=await import(blobUrl);\
-URL.revokeObjectURL(blobUrl);\
-blobUrl=null;\
-const Comp=mod.default||mod.App||Object.values(mod).find(v=>typeof v==='function'||(v&&typeof v==='object'&&v.$$typeof));\
-if(!Comp){{window.__avaloonEmitErr('React 画布缺少可渲染组件导出，请使用 export default function App()');return;}}\
-const host=document.getElementById('root');\
-const root=createRoot(host);\
-root.render(React.createElement(AvaloonErrorBoundary,null,React.createElement(Comp)));\
-window.__avaloonPost({{type:'ready'}});\
-window.__avaloonWatchResize();\
+{mount_body}\
 }}catch(err){{\
-if(blobUrl)URL.revokeObjectURL(blobUrl);\
-window.__avaloonEmitErr(err&&err.message?err.message:String(err));\
+failFatal(formatImportErr('{label} 画布加载',err),false);\
 }}\
 }}\
 mount();\
 </script></body></html>"
+    )
+}
+
+fn assemble_react_html(theme: CanvasTheme, compiled_js: &str, imports: &[String]) -> String {
+    const REACT_MOUNT_BODY: &str = "\
+const rt=await loadRuntime(()=>Promise.all([import('react'),import('react-dom/client')]));\
+if(settled)return;\
+const [reactMod,reactDomMod]=rt||[];\
+const React=reactMod&&(reactMod.default||reactMod);\
+const createRoot=reactDomMod&&reactDomMod.createRoot;\
+if(!React||typeof React.Component!=='function'||typeof createRoot!=='function'){\
+failFatal('React CDN 运行时模块不完整（当前可能处于弱网或 CDN 响应异常）',true);\
+return;\
+}\
+class AvaloonErrorBoundary extends React.Component {\
+constructor(props){super(props);this.state={error:null};}\
+static getDerivedStateFromError(error){return {error};}\
+componentDidCatch(error){window.__avaloonEmitErr(error&&error.message?error.message:String(error||'React 渲染异常'));}\
+render(){\
+if(this.state.error){return React.createElement('div',{style:{padding:'16px',color:'var(--avaloon-err-fg)',background:'var(--avaloon-err-bg)',border:'1px solid var(--avaloon-err-border)',borderRadius:'10px',margin:'16px',fontSize:'13px',whiteSpace:'pre-wrap'}},String(this.state.error&&this.state.error.message?this.state.error.message:this.state.error));}\
+return this.props.children;\
+}\
+}\
+const mod=await loadUserMod();\
+clearWatchdog();\
+if(settled)return;\
+const Comp=mod.default||mod.App||Object.values(mod).find(v=>typeof v==='function'||(v&&typeof v==='object'&&v.$$typeof));\
+if(!Comp){failFatal('React 画布缺少可渲染组件导出，请使用 export default function App()',false);return;}\
+const host=document.getElementById('root');\
+const root=createRoot(host);\
+root.render(React.createElement(AvaloonErrorBoundary,null,React.createElement(Comp)));\
+window.__avaloonPost({type:'ready'});\
+settled=true;\
+window.__avaloonWatchResize();";
+
+    assemble_app_html(
+        AppFramework::React,
+        theme,
+        "root",
+        "",
+        "",
+        compiled_js,
+        imports,
+        REACT_MOUNT_BODY,
     )
 }
 
@@ -316,47 +366,46 @@ fn assemble_vue_html(
     imports: &[String],
     is_async_setup: bool,
 ) -> String {
-    let import_map_json = build_import_map_json(AppFramework::Vue, imports);
-    let head = app_sandbox_head(theme, &import_map_json, styles_css);
-    let code_json = json_for_script_tag(compiled_js);
+    const VUE_MOUNT_BODY: &str = "\
+const vueMod=await loadRuntime(()=>import('vue'));\
+if(settled)return;\
+const {createApp,defineComponent,h,Suspense}=vueMod||{};\
+if(typeof createApp!=='function'||typeof defineComponent!=='function'){\
+failFatal('Vue CDN 运行时模块不完整（当前可能处于弱网或 CDN 响应异常）',true);\
+return;\
+}\
+const mod=await loadUserMod();\
+clearWatchdog();\
+if(settled)return;\
+const rawComp=mod.default||mod.App||Object.values(mod).find(v=>v&&(typeof v==='object'||typeof v==='function'));\
+if(!rawComp&&!sfcTemplate){failFatal('Vue 3 画布缺少 <template> 或默认导出组件',false);return;}\
+const base=typeof rawComp==='function'?{setup:rawComp}:Object.assign({},rawComp||{});\
+if(sfcTemplate&&!base.template)base.template=sfcTemplate;\
+const inner=defineComponent(base);\
+const rootComp=isAsyncSetup?defineComponent({render(){return h(Suspense,null,{default:()=>h(inner),fallback:()=>h('div',{style:'padding:16px;opacity:0.7;font-size:13px'},'加载组件中...')});}}):inner;\
+const app=createApp(rootComp);\
+app.config.errorHandler=(err,_inst,info)=>{const detail=err&&err.message?err.message:String(err||'Vue 渲染异常');window.__avaloonEmitErr(info?detail+' ('+info+')':detail);};\
+app.config.warnHandler=(msg,_inst,trace)=>{if(/template compilation|failed to resolve/i.test(String(msg))){window.__avaloonEmitErr(String(msg)+(trace?'\\n'+trace:''));}};\
+app.mount('#app');\
+window.__avaloonPost({type:'ready'});\
+settled=true;\
+window.__avaloonWatchResize();";
+
     let template_json = match template {
         Some(t) => json_for_script_tag(t),
         None => "null".to_owned(),
     };
     let async_flag = if is_async_setup { "true" } else { "false" };
-    format!(
-        "{head}<body><div id=\"app\"></div><pre id=\"avaloon-error\"></pre>\
-<script type=\"module\">\
-import {{ createApp, defineComponent, h, Suspense }} from 'vue';\
-const userCode={code_json};\
-const sfcTemplate={template_json};\
-const isAsyncSetup={async_flag};\
-async function mount(){{\
-let blobUrl=null;\
-try{{\
-blobUrl=URL.createObjectURL(new Blob([userCode],{{type:'text/javascript'}}));\
-const mod=await import(blobUrl);\
-URL.revokeObjectURL(blobUrl);\
-blobUrl=null;\
-const rawComp=mod.default||mod.App||Object.values(mod).find(v=>v&&(typeof v==='object'||typeof v==='function'));\
-if(!rawComp&&!sfcTemplate){{window.__avaloonEmitErr('Vue 3 画布缺少 <template> 或默认导出组件');return;}}\
-const base=typeof rawComp==='function'?{{setup:rawComp}}:Object.assign({{}},rawComp||{{}});\
-if(sfcTemplate&&!base.template)base.template=sfcTemplate;\
-const inner=defineComponent(base);\
-const rootComp=isAsyncSetup?defineComponent({{render(){{return h(Suspense,null,{{default:()=>h(inner),fallback:()=>h('div',{{style:'padding:16px;opacity:0.7;font-size:13px'}},'加载组件中...')}});}}}}):inner;\
-const app=createApp(rootComp);\
-app.config.errorHandler=(err,_inst,info)=>{{const detail=err&&err.message?err.message:String(err||'Vue 渲染异常');window.__avaloonEmitErr(info?detail+' ('+info+')':detail);}};\
-app.config.warnHandler=(msg,_inst,trace)=>{{if(/template compilation|failed to resolve/i.test(String(msg))){{window.__avaloonEmitErr(String(msg)+(trace?'\\n'+trace:''));}}}};\
-app.mount('#app');\
-window.__avaloonPost({{type:'ready'}});\
-window.__avaloonWatchResize();\
-}}catch(err){{\
-if(blobUrl)URL.revokeObjectURL(blobUrl);\
-window.__avaloonEmitErr(err&&err.message?err.message:String(err));\
-}}\
-}}\
-mount();\
-</script></body></html>"
+    let extra_vars = format!("const sfcTemplate={template_json};const isAsyncSetup={async_flag};");
+    assemble_app_html(
+        AppFramework::Vue,
+        theme,
+        "app",
+        styles_css,
+        &extra_vars,
+        compiled_js,
+        imports,
+        VUE_MOUNT_BODY,
     )
 }
 
@@ -375,8 +424,8 @@ mod oxc_impl {
     use oxc_codegen::Codegen;
     use oxc_diagnostics::Diagnostics;
     use oxc_parser::Source;
-    use oxc_semantic::SemanticBuilder;
-    use oxc_span::{GetSpan, SourceType};
+    use oxc_semantic::{NodeId, Semantic, SemanticBuilder};
+    use oxc_span::{GetSpan, SourceType, Span};
     use oxc_transformer::{JsxOptions, JsxRuntime, TransformOptions, Transformer, TypeScriptOptions};
     use std::path::Path;
 
@@ -649,12 +698,65 @@ mod oxc_impl {
         }
     }
 
-    fn analyze_script_setup(semantic: &oxc_semantic::Semantic<'_>) -> (bool, bool) {
+    fn is_wrapped_by_with_defaults(
+        semantic: &Semantic<'_>,
+        call_node_id: NodeId,
+        call_span: Span,
+    ) -> bool {
+        for kind in semantic.nodes().ancestor_kinds(call_node_id) {
+            match kind {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSNonNullExpression(_)
+                | AstKind::TSTypeAssertion(_) => continue,
+                AstKind::CallExpression(parent_call) => {
+                    let is_with_defaults = matches!(
+                        parent_call.callee.without_parentheses(),
+                        Expression::Identifier(id) if id.name == "withDefaults"
+                    );
+                    if !is_with_defaults || parent_call.arguments.len() < 2 {
+                        return false;
+                    }
+                    return parent_call.arguments.first().is_some_and(|arg| {
+                        let arg_span = arg.span();
+                        arg_span.start <= call_span.start && call_span.end <= arg_span.end
+                    });
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn validate_and_analyze_script_setup(
+        source: &str,
+        semantic: &Semantic<'_>,
+        line_offset: usize,
+        analyze_setup: bool,
+    ) -> Result<(bool, bool)> {
         let mut is_async = false;
         let mut uses_define_model = false;
         for node in semantic.nodes().iter() {
             match node.kind() {
-                AstKind::AwaitExpression(_) if !is_async => {
+                AstKind::CallExpression(call) => {
+                    let is_define_props = matches!(
+                        call.callee.without_parentheses(),
+                        Expression::Identifier(id) if id.name == "defineProps"
+                    );
+                    if is_define_props
+                        && call.type_arguments.is_some()
+                        && call.arguments.is_empty()
+                        && !is_wrapped_by_with_defaults(semantic, node.id(), call.span)
+                    {
+                        let (line, col) =
+                            offset_to_line_col(source, call.span.start as usize, line_offset);
+                        bail!(
+                            "ERR_CANVAS_COMPILE: L{line}:{col}: 当前沙箱不支持无 withDefaults 的纯泛型 defineProps<...>()，请改用运行时对象/数组声明或配合 withDefaults(defineProps<...>(), {{ ... }})"
+                        );
+                    }
+                }
+                AstKind::AwaitExpression(_) if analyze_setup && !is_async => {
                     let inside_nested_fn = semantic.nodes().ancestor_kinds(node.id()).any(|kind| {
                         matches!(
                             kind,
@@ -667,16 +769,15 @@ mod oxc_impl {
                         is_async = true;
                     }
                 }
-                AstKind::IdentifierReference(id) if id.name == "defineModel" => {
+                AstKind::IdentifierReference(id)
+                    if analyze_setup && !uses_define_model && id.name == "defineModel" =>
+                {
                     uses_define_model = true;
                 }
                 _ => {}
             }
-            if is_async && uses_define_model {
-                break;
-            }
         }
-        (is_async, uses_define_model)
+        Ok((is_async, uses_define_model))
     }
 
     fn has_default_export(stmts: &[Statement<'_>]) -> bool {
@@ -701,7 +802,7 @@ mod oxc_impl {
         virtual_path: &str,
         line_offset: usize,
         options: &TransformOptions,
-        analyze_setup: bool,
+        is_script_setup: bool,
         collect_imports: bool,
     ) -> Result<TransformedModule<'a>> {
         let parsed = Source::from_str(source, source_type, allocator).parse();
@@ -723,8 +824,13 @@ mod oxc_impl {
 
         let imports =
             collect_and_validate_imports(source, &semantic_ret.semantic, line_offset, collect_imports)?;
-        let (is_async_setup, uses_define_model) = if analyze_setup {
-            analyze_script_setup(&semantic_ret.semantic)
+        let (is_async_setup, uses_define_model) = if is_script_setup {
+            validate_and_analyze_script_setup(
+                source,
+                &semantic_ret.semantic,
+                line_offset,
+                collect_imports,
+            )?
         } else {
             (false, false)
         };
@@ -779,6 +885,10 @@ mod oxc_impl {
             false,
             emit_code,
         )?;
+        ensure!(
+            has_default_export(&transformed.program.body),
+            "ERR_CANVAS_COMPILE: React 画布缺少默认导出，请使用 export default 导出组件"
+        );
         let code = if emit_code {
             Codegen::new().build(&transformed.program).code
         } else {
@@ -909,6 +1019,16 @@ mod oxc_impl {
                     let tag_line = count_newlines_before(raw, tag_start) + 1;
                     bail!("ERR_CANVAS_COMPILE: L{tag_line}:1: Vue SFC 中 <style> 标签未闭合");
                 };
+                let is_scoped = tag
+                    .attrs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("scoped"));
+                if is_scoped {
+                    push_warning(
+                        &mut warnings,
+                        "Vue SFC <style scoped> 在当前沙箱中不会隔离样式作用域，已按全局 CSS 注入",
+                    );
+                }
                 let lang = tag
                     .attrs
                     .iter()
@@ -1040,7 +1160,7 @@ mod oxc_impl {
             virtual_path,
             block.line_offset,
             &options,
-            emit_code,
+            true,
             emit_code,
         )?;
 

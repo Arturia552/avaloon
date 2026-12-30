@@ -1,5 +1,7 @@
-import {batch,cleanup,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,signal,Text,untracked,View,type JSX} from 'nsh';
+import {batch,cleanup,Clipboard,colorScheme,computed,effect,linkedSignal,openUrl,signal,Text,untracked,View,windowSize,type JSX} from 'nsh';
 import {DiffView} from 'nsh/base';
+import {FileDialog,isAvailable as desktopAvailable} from 'nsh/desktop';
+import {writeFile} from 'fs/promises';
 import {
   canvasKindLabel,
   isWebSandboxKind,
@@ -12,12 +14,13 @@ import {
   type CanvasViewportMode,
   type SandboxCanvasProps
 } from '../../shared/canvas';
+import {formatAccessError} from '../../shared/request';
 import {sourceCodeReference} from '../store/diffReference';
 import type {RepoStore} from '../store/repoStore';
 import {
-  Action,AppSelect,AppSwitch,AppTab,AppTabs,Glyph,IconButton,Spinner,
-  captionClass,codeFont,hapticImpact,hapticSelection,mobileGlassCardSurface,mobileTouchSize,
-  pushToast,space,tabular,typeClass
+  Action,AppDialog,AppInput,AppMenu,AppMenuItem,AppMenuSeparator,AppSelect,AppTab,AppTabs,Glyph,IconButton,Spinner,
+  captionClass,codeFont,confirmAlert,dialogStyles,hapticImpact,hapticSelection,mobileGlassCardSurface,mobileTouchSize,
+  pushToast,space,tabular,typeClass,typeScale
 } from '../../shared/ui';
 import {CanvasStandaloneWindow,canOpenStandaloneCanvasWindow} from './canvas/CanvasStandaloneWindow';
 import {ChartCanvasView} from './canvas/ChartCanvasView';
@@ -39,6 +42,23 @@ export type RepoInspectorCanvasProps={
   onExportCanvas?:(detail:CanvasDetail)=>Promise<void>|void;
 };
 
+const CODE_EXT_ALIASES:Record<string,string>={
+  typescript:'ts',
+  javascript:'js',
+  python:'py',
+  rust:'rs',
+  markdown:'md',
+  bash:'sh',
+  shell:'sh',
+  zsh:'sh',
+  powershell:'ps1',
+  pwsh:'ps1',
+  csharp:'cs',
+  ruby:'rb',
+  kotlin:'kt',
+  yaml:'yml'
+};
+
 function defaultExtension(kind:CanvasKind,language?:string|null):string{
   switch(kind){
     case 'markdown':return 'md';
@@ -50,11 +70,18 @@ function defaultExtension(kind:CanvasKind,language?:string|null):string{
     case 'vue':return 'vue';
     case 'code':{
       const lang=(language??'').trim().toLowerCase();
+      if(CODE_EXT_ALIASES[lang])return CODE_EXT_ALIASES[lang];
       if(lang && /^[a-z0-9]+$/.test(lang))return lang;
       return 'txt';
     }
   }
 }
+
+type ExportRepoTarget={
+  canvasId:string;
+  version:number;
+  title:string;
+};
 
 function sourceLanguageFor(detail:CanvasDetail):string{
   switch(detail.kind){
@@ -98,6 +125,20 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     void r.requirement();
     return false;
   });
+  const moreMenuOpen=linkedSignal(()=>{
+    void r.activeRepo();
+    void r.requirement();
+    return false;
+  });
+  const exportRepoTarget=linkedSignal<ExportRepoTarget|null>(()=>{
+    void r.activeRepo();
+    void r.requirement();
+    return null;
+  });
+  const exportRepoPath=signal('');
+  const exportRepoError=signal('');
+  const exportRepoConfirming=signal(false);
+  let disposed=false;
 
   const isCompact=()=>!!p.compact || r.mobile;
   const isPhone=()=>r.mobile;
@@ -216,6 +257,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
   });
 
   cleanup(()=>{
+    disposed=true;
     cancelInlineEdit(lastInlineCanvasId);
   });
 
@@ -255,6 +297,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     return !r.mobile && !r.readOnly() && !r.disconnected() && !s.archived && d.version===s.currentVersion;
   });
 
+  const canExportFile=()=>!!p.onExportCanvas || (desktopAvailable && !r.mobile);
+  const exportRepoBusy=()=>r.canvas.exporting() || exportRepoConfirming();
+
   async function copyContent(){
     const d=detail();
     if(!d)return;
@@ -268,19 +313,143 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
 
   async function exportContent(){
     const d=detail();
-    if(!d)return;
+    if(!d || !canExportFile())return;
     if(p.onExportCanvas){
       await p.onExportCanvas(d);
       return;
     }
     const ext=defaultExtension(d.kind,d.language);
     const filename=`${d.slug}-v${d.version}.${ext}`;
+    const repoRoot=r.activeRepo().trim();
+    const defaultDir=!r.isRemotePeer && /^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(repoRoot)?repoRoot:undefined;
     try{
-      await Clipboard.writeText(d.content);
-      pushToast(`已复制导出内容（建议文件名：${filename}）`,'success');
-    }catch{
-      pushToast('导出复制失败','danger');
+      const targetPath=await FileDialog.saveFile({
+        title:'导出画布文件',
+        buttonLabel:'导出',
+        fileName:filename,
+        ...(defaultDir?{directory:defaultDir}:{}),
+        filters:[{name:`${canvasKindLabel(d.kind)} (*.${ext})`,extensions:[ext]}]
+      });
+      if(disposed || !targetPath)return;
+      await writeFile(targetPath,d.content);
+      if(!disposed)pushToast(`已导出到 ${targetPath}`,'success');
+    }catch(e){
+      if(!disposed)pushToast(formatAccessError(e,'导出文件失败'),'danger');
     }
+  }
+
+  function openExportRepoDialog(){
+    const d=detail();
+    if(!d || r.readOnly() || r.disconnected())return;
+    const ext=defaultExtension(d.kind,d.language);
+    const defaultName=d.slug.toLowerCase().endsWith('.'+ext)?d.slug:`${d.slug}.${ext}`;
+    batch(()=>{
+      exportRepoTarget.set({
+        canvasId:d.id,
+        version:d.version,
+        title:d.title
+      });
+      exportRepoPath.set(defaultName);
+      exportRepoError.set('');
+    });
+  }
+
+  function closeExportRepoDialog(){
+    if(exportRepoBusy())return;
+    batch(()=>{
+      exportRepoTarget.set(null);
+      exportRepoError.set('');
+    });
+  }
+
+  async function submitExportToRepo(){
+    const target=exportRepoTarget();
+    const relativePath=exportRepoPath().trim();
+    if(!target || !relativePath || exportRepoBusy() || r.readOnly() || r.disconnected())return;
+    exportRepoError.set('');
+    const req={canvasId:target.canvasId,version:target.version,relativePath};
+    let overwritten=false;
+    let res=await r.canvas.exportToRepo({...req,overwrite:false});
+    if(disposed)return;
+    if(res.status==='exists'){
+      exportRepoConfirming.set(true);
+      let answer:Awaited<ReturnType<typeof confirmAlert>>|undefined;
+      try{
+        answer=await confirmAlert({
+          title:'覆盖已有文件？',
+          description:`仓库中已存在 ${relativePath}，是否使用画布「${target.title}」(v${target.version}) 的内容覆盖该文件？`,
+          closeOnEscape:true,
+          closeOnBackdropPress:true,
+          actions:[
+            {id:'cancel',label:'取消',role:'cancel'},
+            {id:'overwrite',label:'覆盖写入',role:'destructive'}
+          ]
+        });
+      }finally{
+        if(!disposed)exportRepoConfirming.set(false);
+      }
+      if(disposed || answer?.action!=='overwrite')return;
+      overwritten=true;
+      res=await r.canvas.exportToRepo({...req,overwrite:true});
+      if(disposed)return;
+    }
+    if(res.status==='exported'){
+      batch(()=>{
+        exportRepoTarget.set(null);
+        exportRepoError.set('');
+      });
+      pushToast(`${overwritten?'已覆盖写入':'已写入仓库文件'} ${res.response.relativePath}`,'success');
+    }else if(res.status==='error'){
+      exportRepoError.set(res.message);
+    }
+  }
+
+  async function deleteCurrentCanvas(){
+    const s=selectedSummary();
+    if(!s || r.readOnly() || r.disconnected() || r.canvas.acting())return;
+    const answer=await confirmAlert({
+      title:`删除画布「${s.title}」？`,
+      description:`将永久删除画布 ${s.slug} 及其全部 ${s.currentVersion} 个版本，此操作不可撤销。`,
+      closeOnEscape:true,
+      closeOnBackdropPress:true,
+      actions:[
+        {id:'cancel',label:'取消',role:'cancel'},
+        {id:'delete',label:'删除画布',role:'destructive'}
+      ]
+    });
+    if(disposed || answer?.action!=='delete')return;
+    const deletedId=s.id;
+    const deletedTitle=s.title;
+    const listBefore=canvases();
+    const idxBefore=listBefore.findIndex(item=>item.id===deletedId);
+    const remaining=listBefore.filter(item=>item.id!==deletedId);
+    const nextTarget=remaining[Math.min(Math.max(0,idxBefore),remaining.length-1)]??null;
+    await r.canvas.runAction(deletedId,'delete');
+    if(disposed || untracked(r.canvas.lastError) || canvases().some(item=>item.id===deletedId))return;
+    batch(()=>{
+      cancelInlineEdit(deletedId);
+      runtimeError.set('');
+      if(standaloneOpen())standaloneOpen.set(false);
+      if(nextTarget){
+        selectedId.set(nextTarget.id);
+        selectedVersion.set(nextTarget.currentVersion);
+      }else{
+        selectedId.set('');
+        selectedVersion.set(0);
+      }
+    });
+    const curInsp=r.activeInspector();
+    if(curInsp?.kind==='canvas' && curInsp.canvasId===deletedId){
+      r.openInspector(nextTarget?{kind:'canvas',canvasId:nextTarget.id}:{kind:'canvas'},{replace:true});
+    }
+    pushToast(`已删除画布「${deletedTitle}」`,'success');
+  }
+
+  function openStandalonePreview(){
+    const cur=detail();
+    if(!cur || !canOpenStandalone())return;
+    if(p.onOpenStandaloneWindow)p.onOpenStandaloneWindow(cur);
+    else standaloneOpen.set(true);
   }
 
   async function saveEditedContent(nextContent:string,changeNote?:string):Promise<boolean>{
@@ -444,6 +613,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     if(d.kind==='code'){
       return <CodeCanvasView
         content={d.content}
+        kind={d.kind}
         language={d.language}
         label={'画布代码 '+d.title}
         editable={canEditCurrent()}
@@ -491,6 +661,9 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
     const next=canvases().find(item=>item.id===id);
     if(next)selectedVersion.set(next.currentVersion);
     runtimeError.set('');
+    if(r.activeInspector()?.kind==='canvas' && r.activeInspector()?.canvasId!==id){
+      r.openInspector({kind:'canvas',canvasId:id},{replace:true});
+    }
   }
 
   function handleVersionChange(e:{value?:unknown}){
@@ -557,10 +730,60 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
           <AppTab label="桌面" selected={viewport()==='desktop'} onPress={()=>viewport.set('desktop')}/>
           <AppTab label="手机" selected={viewport()==='mobile'} onPress={()=>viewport.set('mobile')}/>
         </AppTabs>
-        <IconButton size="sm" compact icon="refresh" label="重载沙箱"
-          onPress={()=>{runtimeError.set('');reloadKey.set(reloadKey()+1);}}/>
       </If>
     </View>;
+  }
+
+  function renderMoreMenu(){
+    return <AppMenu open={moreMenuOpen()} onOpenChange={e=>moreMenuOpen.set(e.open)}
+      placement="bottom" align="end" minWidth={200}
+      trigger={<IconButton size="sm" compact touch={isCompact()} icon="more" label="更多画布操作"
+        expanded={moreMenuOpen()} selected={includeArchived()}/>}>
+      <>
+        <If when={selectedSummary()}>
+          {s=><>
+            <AppMenuItem size="sm" icon="copy" label="复制内容" disabled={!detail()}
+              onSelect={()=>{moreMenuOpen.set(false);void copyContent();}}/>
+            <If when={canExportFile()}>
+              <AppMenuItem size="sm" icon="down" label="导出文件" disabled={!detail()}
+                onSelect={()=>{moreMenuOpen.set(false);void exportContent();}}/>
+            </If>
+            <If when={!r.readOnly()}>
+              <AppMenuItem size="sm" icon="folderPlus" label="写入仓库文件"
+                disabled={!detail() || r.disconnected() || r.canvas.exporting()}
+                onSelect={()=>{moreMenuOpen.set(false);openExportRepoDialog();}}/>
+            </If>
+            <If when={canOpenStandalone()}>
+              <AppMenuItem size="sm" icon="expand" label="独立窗口预览" disabled={!detail()}
+                onSelect={()=>{moreMenuOpen.set(false);openStandalonePreview();}}/>
+            </If>
+            <AppMenuSeparator/>
+            <If when={!r.readOnly()}>
+              <AppMenuItem size="sm" icon={s().pinned?'check':'focus'}
+                label={s().pinned?'取消置顶':'置顶画布'}
+                disabled={r.canvas.acting() || r.disconnected()}
+                onSelect={()=>{moreMenuOpen.set(false);void togglePin();}}/>
+              <AppMenuItem size="sm" icon={s().archived?'reuse':'files'}
+                label={s().archived?'恢复归档':'归档画布'}
+                disabled={r.canvas.acting() || r.disconnected()}
+                onSelect={()=>{moreMenuOpen.set(false);void toggleArchive();}}/>
+            </If>
+          </>}
+        </If>
+
+        <AppMenuItem size="sm" icon={includeArchived()?'check':'files'}
+          label={includeArchived()?'隐藏已归档画布':'显示已归档画布'}
+          disabled={r.canvas.listLoading()}
+          onSelect={()=>{moreMenuOpen.set(false);includeArchived.set(!includeArchived());}}/>
+
+        <If when={!!selectedSummary() && !r.readOnly()}>
+          <AppMenuSeparator/>
+          <AppMenuItem size="sm" icon="trash" label="删除画布" danger
+            disabled={r.canvas.acting() || r.disconnected()}
+            onSelect={()=>{moreMenuOpen.set(false);void deleteCurrentCanvas();}}/>
+        </If>
+      </>
+    </AppMenu>;
   }
 
   function renderCanvasActions(summary:()=>CanvasSummary){
@@ -569,30 +792,12 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         <Action size="sm" compact variant="tonal" leadingIcon="reuse" label={`恢复 v${detail()!.version}`}
           busy={r.canvas.acting()} onPress={()=>void restoreViewingVersion()}/>
       </If>
-      <IconButton size="sm" compact touch={isCompact()} icon="copy" label="复制内容" disabled={!detail()} onPress={()=>void copyContent()}/>
-      <Action size="sm" compact variant="ghost" label="导出" disabled={!detail()} onPress={()=>void exportContent()}/>
       <If when={!r.readOnly()}>
-        <Action size="sm" compact variant={summary().pinned?'tonal':'ghost'}
-          label={summary().pinned?'已置顶':'置顶'}
-          disabled={r.canvas.acting()}
-          onPress={()=>void togglePin()}/>
-        <Action size="sm" compact variant="ghost"
-          label={summary().archived?'恢复':'归档'}
-          disabled={r.canvas.acting()}
-          onPress={()=>void toggleArchive()}/>
         <Action size="sm" compact variant="secondary" leadingIcon="quote" label="引用到对话"
           disabled={!detail()}
           onPress={quoteCanvasToChat}/>
       </If>
-      <If when={canOpenStandalone() && !!detail()}>
-        <IconButton size="sm" compact touch={isCompact()} icon="expand" label="独立窗口预览"
-          onPress={()=>{
-            const cur=detail();
-            if(!cur)return;
-            if(p.onOpenStandaloneWindow)p.onOpenStandaloneWindow(cur);
-            else standaloneOpen.set(true);
-          }}/>
-      </If>
+      {renderMoreMenu()}
     </View>;
   }
 
@@ -603,17 +808,17 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         : 'border-b border-border/70 bg-card/85 px-3 py-2 gap-2'}
       style={{minWidth:0}}>
       <If when={isCompact()} else={
-        <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-          <View class="flex-1 flex-row items-center gap-2" style={{minWidth:140}}>
+        <View class="flex-row items-center gap-2" style={{minWidth:0}}>
+          <View class="flex-1 flex-row items-center gap-2" style={{minWidth:0}}>
             <If when={canvasSelectItems().length>0} else={
               <Text class={captionClass}>暂无画布产物</Text>
             }>
               <AppSelect compact accessibilityLabel="选择画布产物"
                 items={canvasSelectItems()}
                 value={selectedSummary()?.id??''}
-                minWidth={180} maxWidth={320}
+                minWidth={160} maxWidth={320}
                 class={selectClass('flex-1')}
-                style={{minWidth:0,maxWidth:280,...selectSurfaceStyle()}}
+                style={{minWidth:0,...selectSurfaceStyle()}}
                 onChange={handleCanvasChange}/>
             </If>
 
@@ -621,34 +826,27 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
               <AppSelect compact accessibilityLabel="选择画布版本"
                 items={versionSelectItems()}
                 value={String(selectedVersion())}
-                minWidth={112} maxWidth={240}
+                minWidth={104} maxWidth={240}
                 class={selectClass('shrink-0')}
-                style={{maxWidth:148,...selectSurfaceStyle()}}
+                style={{maxWidth:136,...selectSurfaceStyle()}}
                 onChange={handleVersionChange}/>
             </If>
           </View>
 
-          <View class="shrink-0 flex-row items-center gap-2">
-            <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
-              disabled={r.canvas.listLoading()}
-              onChange={e=>includeArchived.set(e.checked)}>
-              <Text class={captionClass}>含归档</Text>
-            </AppSwitch>
+          <View class="shrink-0 flex-row items-center gap-1">
             <IconButton size="sm" compact icon="refresh" label="刷新画布"
               busy={r.canvas.listLoading() || detailLoading()}
               onPress={refreshActiveCanvas}/>
+            <If when={!selectedSummary()}>
+              {renderMoreMenu()}
+            </If>
           </View>
         </View>
       }>
         <View class="flex-row items-center gap-2" style={{minWidth:0}}>
           <If when={canvasSelectItems().length>0} else={
-            <View class="flex-1 flex-row items-center justify-between gap-2" style={{minWidth:0}}>
+            <View class="flex-1 flex-row items-center" style={{minWidth:0}}>
               <Text class={captionClass}>暂无画布产物</Text>
-              <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
-                disabled={r.canvas.listLoading()}
-                onChange={e=>includeArchived.set(e.checked)}>
-                <Text class={captionClass}>含归档</Text>
-              </AppSwitch>
             </View>
           }>
             <AppSelect compact accessibilityLabel="选择画布产物"
@@ -672,37 +870,22 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
               onChange={handleVersionChange}/>
           </If>
 
-          <View class="shrink-0">
+          <View class="shrink-0 flex-row items-center gap-1">
             <IconButton size="sm" compact touch icon="refresh" label="刷新画布"
               busy={r.canvas.listLoading() || detailLoading()}
               onPress={refreshActiveCanvas}/>
+            <If when={!selectedSummary()}>
+              {renderMoreMenu()}
+            </If>
           </View>
         </View>
       </If>
 
       <If when={selectedSummary()}>
-        {summary=><If when={isCompact()} else={
-          <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-            {renderViewControls(summary)}
-            {renderCanvasActions(summary)}
-          </View>
-        }>
-          <View class="gap-2" style={{minWidth:0}}>
-            <View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
-              {renderViewControls(summary)}
-
-              <View class="shrink-0">
-                <AppSwitch compact accessibilityLabel="显示已归档画布" checked={includeArchived()}
-                  disabled={r.canvas.listLoading()}
-                  onChange={e=>includeArchived.set(e.checked)}>
-                  <Text class={captionClass}>含归档</Text>
-                </AppSwitch>
-              </View>
-            </View>
-
-            {renderCanvasActions(summary)}
-          </View>
-        </If>}
+        {summary=><View class="flex-row flex-wrap items-center justify-between gap-2" style={{minWidth:0}}>
+          {renderViewControls(summary)}
+          {renderCanvasActions(summary)}
+        </View>}
       </If>
     </View>
 
@@ -759,6 +942,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
               <If when={loaded().kind==='code'}>
                 <CodeCanvasView
                   content={loaded().content}
+                  kind={loaded().kind}
                   language={loaded().language}
                   label={'画布代码 '+loaded().title}
                   editable={canEditCurrent()}
@@ -842,6 +1026,7 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
             <If when={mode()==='source'}>
               <CodeCanvasView
                 content={loaded().content}
+                kind={loaded().kind}
                 language={sourceLanguageFor(loaded())}
                 label={'画布源码 '+loaded().title}
                 editable={canEditCurrent()}
@@ -905,6 +1090,48 @@ export function RepoInspectorCanvas(p:RepoInspectorCanvasProps){
         </If>
       </View>}
     </If>
+
+    <AppDialog open={!!exportRepoTarget()} testID="canvas-export-repo-dialog" accessibilityLabel="写入仓库文件"
+      padding={isCompact()?space.lg:space.xxl}
+      closeOnEscape={!exportRepoBusy()} closeOnBackdropPress={!exportRepoBusy()}
+      onOpenChange={e=>{if(!e.open)closeExportRepoDialog();}}
+      cardStyle={{width:Math.min(440,Math.max(280,windowSize().width-space.gutter)),...dialogStyles.form}}>
+      <If when={exportRepoTarget()}>
+        {target=><>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text role="header" accessibilityLevel={2} class="text-foreground" style={dialogStyles.title}>写入仓库文件</Text>
+            <IconButton size="md" touch={isCompact()} icon="close" label="关闭写入仓库文件"
+              disabled={exportRepoBusy()} onPress={closeExportRepoDialog}/>
+          </View>
+          <Text class={captionClass} style={dialogStyles.description}>
+            {`将画布「${target().title}」(v${target().version}) 写入当前仓库目录，缺失的父目录将自动创建。`}
+          </Text>
+          <View class="gap-2">
+            <Text class="text-foreground" style={dialogStyles.label}>仓库内相对路径</Text>
+            <AppInput autoFocus autoCorrect={false} accessibilityLabel="仓库内相对路径"
+              placeholder="例如 docs/design.md"
+              submitBehavior="submit"
+              disabled={exportRepoBusy()}
+              onSubmit={()=>void submitExportToRepo()}
+              value={exportRepoPath()}
+              onChange={e=>{
+                exportRepoPath.set(e.value);
+                if(exportRepoError())exportRepoError.set('');
+              }}/>
+          </View>
+          <If when={exportRepoError()}>
+            {err=><Text class="text-destructive" style={{...typeScale.label,fontWeight:400}}>{err()}</Text>}
+          </If>
+          <View style={dialogStyles.actions}>
+            <Action variant="ghost" label="取消" disabled={exportRepoBusy()} onPress={closeExportRepoDialog}/>
+            <Action variant="primary" label="写入文件"
+              disabled={exportRepoBusy() || !exportRepoPath().trim()}
+              busy={r.canvas.exporting()} busyLabel="正在写入"
+              onPress={()=>void submitExportToRepo()}/>
+          </View>
+        </>}
+      </If>
+    </AppDialog>
 
     <If when={standaloneDetail()}>
       {d=><CanvasStandaloneWindow

@@ -6,15 +6,17 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeContextSnapshot {
     #[serde(default)]
-    repo_memory: BTreeMap<String, String>,
+    repo_memory: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    canvases: Option<BTreeMap<String, String>>,
 }
 
 pub(crate) const NATIVE_DIRECT_PROTOCOL_VERSION: i64 = -1;
@@ -45,6 +47,8 @@ pub(super) struct Session {
     pub effort_override: bool,
     pub native_repo_memories: BTreeMap<String, String>,
     pub native_repo_memory_tracked: bool,
+    pub native_canvases: BTreeMap<String, String>,
+    pub native_canvases_tracked: bool,
 }
 
 struct CommittedSessionMeta {
@@ -65,18 +69,25 @@ impl Session {
         let seen_capsule_version = usage["seenCapsuleVersion"].as_i64().unwrap_or(0).max(0);
         let model_override = usage["modelOverride"] == true;
         let effort_override = usage["effortOverride"] == true;
-        let (native_repo_memories, native_repo_memory_tracked) =
-            if saved.protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION {
-                let tracked = saved
-                    .context_snapshot
-                    .as_object()
-                    .is_some_and(|obj| obj.contains_key("repoMemory"));
-                let parsed = serde_json::from_value::<NativeContextSnapshot>(saved.context_snapshot)
-                    .unwrap_or_default();
-                (parsed.repo_memory, tracked)
-            } else {
-                (BTreeMap::new(), false)
-            };
+        let (
+            native_repo_memories,
+            native_repo_memory_tracked,
+            native_canvases,
+            native_canvases_tracked,
+        ) = if saved.protocol_version == NATIVE_DIRECT_PROTOCOL_VERSION {
+            let parsed = serde_json::from_value::<NativeContextSnapshot>(saved.context_snapshot)
+                .unwrap_or_default();
+            let tracked_memory = parsed.repo_memory.is_some();
+            let tracked_canvases = parsed.canvases.is_some();
+            (
+                parsed.repo_memory.unwrap_or_default(),
+                tracked_memory,
+                parsed.canvases.unwrap_or_default(),
+                tracked_canvases,
+            )
+        } else {
+            (BTreeMap::new(), false, BTreeMap::new(), false)
+        };
         Ok(Self {
             thread: Some(saved.thread),
             last_message_id: saved.last_message_id.max(0),
@@ -90,6 +101,8 @@ impl Session {
             effort_override,
             native_repo_memories,
             native_repo_memory_tracked,
+            native_canvases,
+            native_canvases_tracked,
         })
     }
 
@@ -327,9 +340,13 @@ impl Session {
         last_message_id: i64,
         lead: &AgentConfig,
     ) -> Result<()> {
-        let snapshot = serde_json::to_value(NativeContextSnapshot {
-            repo_memory: self.native_repo_memories.clone(),
-        })?;
+        if self.thread.is_none() {
+            return Ok(());
+        }
+        let snapshot = json!({
+            "repoMemory": &self.native_repo_memories,
+            "canvases": &self.native_canvases,
+        });
         if let Some(meta) = self.commit_state_fields(
             db,
             session_id,
@@ -346,6 +363,7 @@ impl Session {
             self.model_override = meta.model_override;
             self.effort_override = meta.effort_override;
             self.native_repo_memory_tracked = true;
+            self.native_canvases_tracked = true;
         }
         Ok(())
     }

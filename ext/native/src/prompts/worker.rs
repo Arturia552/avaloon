@@ -215,7 +215,7 @@ fn format_worker_active_canvases(canvases: &[crate::repo::canvas::CanvasSummary]
         return String::new();
     }
     let mut out = String::from(
-        "当前会话活跃画布索引（最多 16 条，仅作只读上下文，不含正文；大画布请用 canvas_read 按行读取，局部修改优先用 canvas_patch，仅新建或整体重写用 canvas_upsert）：\n",
+        "当前会话活跃画布索引（最多 16 条，仅作只读上下文，不含正文）：\n",
     );
     for item in canvases.iter().take(16) {
         out.push_str(&format_canvas_index_line(item));

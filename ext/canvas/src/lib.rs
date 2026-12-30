@@ -12,7 +12,7 @@ pub mod types;
 pub use app_sandbox::{
     validate_react_canvas, validate_vue_canvas, wrap_react_sandbox, wrap_vue_sandbox,
 };
-pub use chart::prepare_chart_spec;
+pub use chart::{prepare_chart_spec, validate_chart_canvas};
 pub use patch::{
     AppliedCanvasPatch, CANVAS_DEFAULT_READ_CHARS, CANVAS_MAX_PATCH_EDITS, CANVAS_MAX_READ_CHARS,
     CanvasDiffHunk, CanvasLineSlice, CanvasPatchEdit, ComposedInlineDiffReview,

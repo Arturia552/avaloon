@@ -9,6 +9,7 @@ import {
   composeInlineDiffReview,
   type CanvasDiffHunk,
   type CanvasInlineEditResponse,
+  type CanvasKind,
   type InlineDiffBlockLayout,
   type InlineDiffDecision
 } from '../../../shared/canvas';
@@ -26,6 +27,7 @@ export type CodeCanvasInlineEditRequest={
 
 export type CodeCanvasViewProps={
   content:string;
+  kind?:CanvasKind;
   language?:string|null;
   label:string;
   editable?:boolean;
@@ -57,11 +59,75 @@ type InlineReviewSession={
   hunks:CanvasDiffHunk[];
 };
 
-const INLINE_EDIT_PRESETS=[
+type InlineEditPreset={
+  readonly label:string;
+  readonly instruction:string;
+};
+
+type InlineEditKindConfig={
+  readonly presets:readonly InlineEditPreset[];
+  readonly placeholder:string;
+  readonly unchangedFallback:string;
+};
+
+const CODE_INLINE_EDIT_PRESETS:readonly InlineEditPreset[]=[
   {label:'简化重构',instruction:'简化重构选中代码，提高可读性与可维护性，保持原有行为不变'},
   {label:'补全错误处理',instruction:'为选中代码补全边界校验与错误处理，避免静默失败'},
   {label:'添加注释',instruction:'为选中代码补充简洁清晰的中文注释，说明关键逻辑与边界条件'}
-] as const;
+];
+
+const MARKDOWN_INLINE_EDIT_PRESETS:readonly InlineEditPreset[]=[
+  {label:'润色表达',instruction:'润色选中文档段落，提升表达清晰度与专业度，保持原意与 Markdown 结构'},
+  {label:'精简结构',instruction:'精简选中文档内容，删减冗余表述并优化标题与列表层次'},
+  {label:'补全细节',instruction:'为选中文档补充关键细节、示例或上下文说明，使内容更完整'}
+];
+
+const CHART_INLINE_EDIT_PRESETS:readonly InlineEditPreset[]=[
+  {label:'优化标题与配置',instruction:'优化图表 JSON 的标题、副标题与展示 options 配置，保持合法图表规范'},
+  {label:'调整数据与字段',instruction:'调整选中区域的图表数据项或字段映射，保持数值有效且结构一致'},
+  {label:'校验修复结构',instruction:'检查并修复图表 JSON 的语法、必填字段与数据类型错误，确保可正常渲染'}
+];
+
+const GRAPHIC_INLINE_EDIT_PRESETS:readonly InlineEditPreset[]=[
+  {label:'优化布局配色',instruction:'优化选中图形的布局层次、间距与配色对比度，保持视觉清晰'},
+  {label:'简化节点结构',instruction:'简化选中图形的冗余节点、路径或连线结构，提升可读性并保持核心含义'},
+  {label:'补充标注说明',instruction:'为选中图形补充清晰的文字标注、分组标题或关键流向说明'}
+];
+
+function resolveInlineEditConfig(kind?:CanvasKind):InlineEditKindConfig{
+  switch(kind??'code'){
+    case 'markdown':
+      return {
+        presets:MARKDOWN_INLINE_EDIT_PRESETS,
+        placeholder:'输入文档改写指令（如润色、精简、补全），回车提交...',
+        unchangedFallback:'AI 未产生文档变更，请调整指令后重试'
+      };
+    case 'chart':
+      return {
+        presets:CHART_INLINE_EDIT_PRESETS,
+        placeholder:'输入图表 JSON 修改指令（如优化配置、调整字段），回车提交...',
+        unchangedFallback:'AI 未产生图表变更，请调整指令后重试'
+      };
+    case 'svg':
+      return {
+        presets:GRAPHIC_INLINE_EDIT_PRESETS,
+        placeholder:'输入 SVG 图形修改指令（如优化布局、配色、标注），回车提交...',
+        unchangedFallback:'AI 未产生图形变更，请调整指令后重试'
+      };
+    case 'mermaid':
+      return {
+        presets:GRAPHIC_INLINE_EDIT_PRESETS,
+        placeholder:'输入 Mermaid 图表修改指令（如优化布局、简化节点），回车提交...',
+        unchangedFallback:'AI 未产生图形变更，请调整指令后重试'
+      };
+    default:
+      return {
+        presets:CODE_INLINE_EDIT_PRESETS,
+        placeholder:'输入代码改写指令（如重构、错误处理、加注释），回车提交...',
+        unchangedFallback:'AI 未产生代码变更，请调整指令后重试'
+      };
+  }
+}
 
 const BLOCK_HEADER_PT=32;
 const BLOCK_LINE_PT=18;
@@ -173,6 +239,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
   const canEdit=()=>!!p.editable && platform.desktop && !!p.onSave;
   const canAiEdit=()=>!!p.canInlineEdit && platform.desktop && !!p.onRequestInlineEdit && !!p.onSave;
   const reviewActive=()=>!!reviewSession();
+  const inlineEditConfig=computed(()=>resolveInlineEditConfig(p.kind));
 
   const composedReview=computed(()=>{
     const session=reviewSession();
@@ -355,11 +422,17 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
     });
   }
 
-  let lastResetKey=untracked(()=>`${p.label}\0${p.content}`);
+  let lastResetKind=untracked(()=>p.kind??'code');
+  let lastResetLabel=untracked(()=>p.label);
+  let lastResetContent=untracked(()=>p.content);
   effect(()=>{
-    const nextKey=`${p.label}\0${p.content}`;
-    if(nextKey===lastResetKey)return;
-    lastResetKey=nextKey;
+    const nextKind=p.kind??'code';
+    const nextLabel=p.label;
+    const nextContent=p.content;
+    if(nextKind===lastResetKind && nextLabel===lastResetLabel && nextContent===lastResetContent)return;
+    lastResetKind=nextKind;
+    lastResetLabel=nextLabel;
+    lastResetContent=nextContent;
     resetAllInlineState();
   });
 
@@ -539,7 +612,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
       if(!res)return;
       if(res.unchanged || !res.hunks.length){
         const note=res.summary?.trim();
-        inlineError.set(note && note!=='无需修改'?note:'AI 未产生代码变更，请调整指令后重试');
+        inlineError.set(note && note!=='无需修改'?note:untracked(inlineEditConfig).unchangedFallback);
         return;
       }
       const initialDecisions:InlineDiffDecision[]=res.hunks.map(()=>'pending');
@@ -990,7 +1063,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
           </View>
 
           <View class="flex-row flex-wrap items-center gap-1">
-            <Each of={INLINE_EDIT_PRESETS} key={item=>item.label}>
+            <Each of={inlineEditConfig().presets} key={item=>item.label}>
               {preset=><Action size="sm" variant="chip" compact
                 label={preset().label}
                 disabled={inlineLoading()}
@@ -1002,7 +1075,7 @@ export function CodeCanvasView(p:CodeCanvasViewProps){
             ref={node=>{promptInputRef=node;}}
             accessibilityLabel="AI 改写指令"
             value={instruction()}
-            placeholder="输入改写指令，回车提交..."
+            placeholder={inlineEditConfig().placeholder}
             autoFocus
             readonly={inlineLoading()}
             submitBehavior="submit"

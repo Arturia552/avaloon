@@ -1,20 +1,29 @@
 //! SQLite CRUD, version retention/compression, SVG sanitization, render caching, and handoff sync.
 
 use super::types::{
-    CanvasAction, CanvasActionResult, CanvasAuthorKind, CanvasDetail, CanvasKind,
-    CanvasPatchResult, CanvasReadPage, CanvasSummary, CanvasTheme, CanvasVersionMeta,
+    CanvasAction, CanvasActionResult, CanvasAuthorKind, CanvasDetail, CanvasExportRepoResult,
+    CanvasKind, CanvasPatchResult, CanvasReadPage, CanvasSummary, CanvasTheme, CanvasVersionMeta,
     ExportedCanvas, ExportedCanvasVersion, PatchCanvasInput, UpsertCanvasInput,
 };
-use crate::state::{id as new_uuid, now};
+use crate::{
+    files,
+    state::{id as new_uuid, now},
+};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
+    path::{Component, Path, PathBuf},
+    str::FromStr,
+};
 use avaloon_canvas::{
     CANVAS_CONTENT_ENCODING_PLAIN, CANVAS_MAX_ACTIVE_PER_SESSION, CANVAS_MAX_CONTENT_BYTES,
     CANVAS_MAX_VERSIONS_PER_CANVAS, apply_canvas_patch_edits, canvas_render_cache_key,
     compress_canvas_content, compute_line_diff_hunks, count_canvas_lines,
     decompress_canvas_content, sanitize_svg, sha256_hex, slice_canvas_lines,
-    validate_react_canvas, validate_vue_canvas,
+    validate_chart_canvas, validate_react_canvas, validate_vue_canvas,
 };
 
 const MAX_SLUG_CHARS: usize = 128;
@@ -492,7 +501,7 @@ pub(crate) fn read_canvas_lines(
     })
 }
 
-fn prepare_validated_content(
+pub(super) fn prepare_validated_content(
     kind: CanvasKind,
     author_kind: CanvasAuthorKind,
     raw_content: &str,
@@ -504,6 +513,9 @@ fn prepare_validated_content(
 
     if author_kind != CanvasAuthorKind::User {
         match kind {
+            CanvasKind::Chart => {
+                validate_chart_canvas(raw_content)?;
+            }
             CanvasKind::React => {
                 validate_react_canvas(raw_content)?;
             }
@@ -902,6 +914,273 @@ pub(crate) fn apply_canvas_action(
     Ok(CanvasActionResult {
         ok: true,
         canvas: updated,
+    })
+}
+
+/// Binds `source_message_id` for the specified canvases within `requirement` without refreshing
+/// `updated_at`, returning `Ok(0)` when `canvas_ids` is empty or `message_id` does not belong to
+/// `requirement`.
+pub(crate) fn bind_canvases_source_message(
+    db: &Connection,
+    requirement: &str,
+    canvas_ids: &[String],
+    message_id: i64,
+) -> Result<usize> {
+    if canvas_ids.is_empty() {
+        return Ok(0);
+    }
+    let Some(valid_message_id) = validate_source_message(db, requirement, Some(message_id))? else {
+        return Ok(0);
+    };
+
+    let mut seen = HashSet::with_capacity(canvas_ids.len());
+    let mut stmt = db.prepare_cached(
+        "UPDATE session_canvases
+         SET source_message_id = ?1
+         WHERE requirement = ?2 AND id = ?3",
+    )?;
+    let mut updated = 0usize;
+    for raw_id in canvas_ids {
+        let canvas_id = raw_id.trim();
+        if canvas_id.is_empty() || !seen.insert(canvas_id) {
+            continue;
+        }
+        updated += stmt.execute(params![valid_message_id, requirement, canvas_id])?;
+    }
+    Ok(updated)
+}
+
+fn is_git_segment(segment: &str) -> bool {
+    segment
+        .trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(".git")
+}
+
+fn is_git_internal_relative(base: &Path, target: &Path) -> bool {
+    let mut base_it = base.components();
+    let mut target_it = target.components();
+    for b_comp in &mut base_it {
+        let Some(t_comp) = target_it.next() else {
+            return false;
+        };
+        #[cfg(windows)]
+        let matched = b_comp.as_os_str().eq_ignore_ascii_case(t_comp.as_os_str());
+        #[cfg(not(windows))]
+        let matched = b_comp == t_comp;
+        if !matched {
+            return false;
+        }
+    }
+    target_it.any(|part| {
+        matches!(
+            part,
+            Component::Normal(name) if name.to_str().is_some_and(is_git_segment)
+        )
+    })
+}
+
+fn resolve_export_path_within_repo(
+    canon_root: &Path,
+    path: &Path,
+    norm_rel: &str,
+    canonicalize_err: &str,
+) -> Result<PathBuf> {
+    let resolved = files::canonicalize_local_path(path)
+        .with_context(|| format!("{canonicalize_err}: {norm_rel}"))?;
+    ensure!(
+        files::canonical_path_within(canon_root, &resolved),
+        "导出路径位于仓库外: {norm_rel}"
+    );
+    ensure!(
+        !is_git_internal_relative(canon_root, &resolved),
+        "禁止导出到 .git 目录: {norm_rel}"
+    );
+    Ok(resolved)
+}
+
+/// Validates and normalizes a repository-relative canvas export path into forward-slash form.
+pub(crate) fn normalize_export_relative_path(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.chars().any(char::is_control),
+        "导出路径不能包含控制字符"
+    );
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "导出路径不能为空");
+    ensure!(
+        !trimmed.starts_with('/') && !trimmed.starts_with('\\'),
+        "导出路径必须为仓库内相对路径"
+    );
+    ensure!(
+        !trimmed.ends_with('/') && !trimmed.ends_with('\\'),
+        "导出路径必须指向文件而非目录"
+    );
+    let bytes = trimmed.as_bytes();
+    ensure!(
+        !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'),
+        "导出路径必须为仓库内相对路径"
+    );
+    ensure!(
+        !trimmed.split(['/', '\\']).any(|seg| seg == ".."),
+        "导出路径不能包含上级目录跳转"
+    );
+
+    let normalized = trimmed.replace('\\', "/");
+    let mut parts = Vec::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg.to_str().context("导出路径包含无效 UTF-8")?;
+                ensure!(!s.is_empty(), "导出路径无效");
+                ensure!(!is_git_segment(s), "禁止导出到 .git 目录");
+                #[cfg(windows)]
+                ensure!(!s.contains(':'), "导出路径包含非法字符");
+                parts.push(s);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("导出路径必须为仓库内相对路径: {raw}");
+            }
+        }
+    }
+    ensure!(!parts.is_empty(), "导出路径无效");
+    Ok(parts.join("/"))
+}
+
+/// Writes `detail`'s UTF-8 content to `relative_path` inside `root`, rejecting symlink escapes,
+/// `.git` targets, and existing targets when `overwrite` is false (`ERR_CANVAS_EXPORT_EXISTS:`).
+pub(crate) fn export_canvas_detail_to_repo(
+    root: &str,
+    detail: &CanvasDetail,
+    relative_path: &str,
+    overwrite: bool,
+) -> Result<CanvasExportRepoResult> {
+    let norm_rel = normalize_export_relative_path(relative_path)?;
+    let root_path = Path::new(root);
+    ensure!(root_path.is_absolute(), "仓库根目录必须是绝对路径");
+    let canon_root = files::canonicalize_local_path(root_path)
+        .with_context(|| format!("无法访问仓库根目录 {root}"))?;
+    ensure!(canon_root.is_dir(), "仓库根目录不存在或不是目录");
+
+    let rel = Path::new(&norm_rel);
+    let mut cur = canon_root.clone();
+    let mut parent_exists = true;
+    if let Some(parent_rel) = rel.parent()
+        && !parent_rel.as_os_str().is_empty()
+    {
+        for comp in parent_rel.components() {
+            let Component::Normal(seg) = comp else {
+                bail!("导出路径必须为仓库内相对路径: {norm_rel}");
+            };
+            cur.push(seg);
+            if !parent_exists {
+                continue;
+            }
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    let is_symlink = meta.file_type().is_symlink();
+                    if !is_symlink {
+                        ensure!(meta.is_dir(), "导出父路径不是目录: {norm_rel}");
+                    }
+                    let err_prefix = if is_symlink {
+                        "导出父路径符号链接无效"
+                    } else {
+                        "无法解析导出父目录"
+                    };
+                    let resolved =
+                        resolve_export_path_within_repo(&canon_root, &cur, &norm_rel, err_prefix)?;
+                    if is_symlink {
+                        ensure!(resolved.is_dir(), "导出父路径不是目录: {norm_rel}");
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    parent_exists = false;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("无法访问导出父目录: {norm_rel}"));
+                }
+            }
+        }
+    }
+
+    let file_name = rel.file_name().context("导出路径无效")?;
+    let target = cur.join(file_name);
+    let mut existing_canon_target = None;
+    if parent_exists {
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                let is_symlink = meta.file_type().is_symlink();
+                if !is_symlink {
+                    ensure!(!meta.is_dir(), "导出目标路径是目录而非文件: {norm_rel}");
+                }
+                let err_prefix = if is_symlink {
+                    "导出目标符号链接无效或逃逸仓库根目录"
+                } else {
+                    "无法解析导出目标路径"
+                };
+                let resolved =
+                    resolve_export_path_within_repo(&canon_root, &target, &norm_rel, err_prefix)?;
+                if is_symlink {
+                    ensure!(
+                        !fs::metadata(&resolved)?.is_dir(),
+                        "导出目标路径是目录而非文件: {norm_rel}"
+                    );
+                }
+                if !overwrite {
+                    bail!("ERR_CANVAS_EXPORT_EXISTS: 文件已存在: {norm_rel}");
+                }
+                existing_canon_target = Some(resolved);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("无法访问导出目标路径: {norm_rel}"));
+            }
+        }
+    }
+
+    if !parent_exists {
+        fs::create_dir_all(&cur).with_context(|| format!("无法创建导出父目录: {norm_rel}"))?;
+        if let Some(parent_rel) = rel.parent()
+            && !parent_rel.as_os_str().is_empty()
+        {
+            resolve_export_path_within_repo(
+                &canon_root,
+                &cur,
+                &norm_rel,
+                "无法解析导出父目录",
+            )?;
+        }
+    }
+
+    let bytes = detail.content.as_bytes();
+    if overwrite {
+        fs::write(&target, bytes).with_context(|| format!("无法写入导出文件: {norm_rel}"))?;
+    } else {
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                bail!("ERR_CANVAS_EXPORT_EXISTS: 文件已存在: {norm_rel}");
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("无法创建导出文件: {norm_rel}"));
+            }
+        };
+        file.write_all(bytes)
+            .with_context(|| format!("无法写入导出文件: {norm_rel}"))?;
+    }
+
+    let canon_target = existing_canon_target
+        .unwrap_or_else(|| files::canonicalize_local_path(&target).unwrap_or(target));
+    Ok(CanvasExportRepoResult {
+        ok: true,
+        canvas_id: detail.summary.id.clone(),
+        version: detail.version,
+        relative_path: norm_rel,
+        path: canon_target.to_string_lossy().into_owned(),
+        bytes: bytes.len(),
     })
 }
 
